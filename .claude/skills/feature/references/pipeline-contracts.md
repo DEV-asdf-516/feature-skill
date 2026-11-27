@@ -129,6 +129,8 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 | 프로젝트 빠른 검사 `FAST_CHECK_CMD` | 모든 unit 뒤, 리뷰어 호출 직전마다 | 피처 전체 변경 | `worker-check-fix.md` → 재검사 → 리뷰 | `MAX_TEST_RETRIES` — 피처 누적 |
 | 위험도별 추가 검증 `RISK_VERIFY_CMD` | 리뷰 승인 뒤, `TEST_CMD` 앞(verify 진입마다) | 승인된 코드 | 기존 `worker-fix.md` → 재리뷰 → 재검증 | `MAX_TEST_RETRIES` — 최종 테스트 수정과 공유 |
 
+**검사 설정 요약 · 필수 검사.** 러너는 첫 모델 호출 전에(DONE 재실행·`--finalize` 는 그 전에 끝난다) 실제 게이트와 같은 판정 함수(`*_configured`)로 `[CHECKS] UNIT_CHECK=ENABLED|SKIPPED FAST_CHECK=… RISK_VERIFY=… TEST=ENABLED LINT=ENABLED | REQUIRED_CHECKS=…` 한 줄을 출력한다(stdout 전용 — 워커 프롬프트·검사 계획·정책 지문에 들어가지 않는다). `config.sh` 의 `REQUIRED_CHECKS`(선택, 공백 구분, 허용 값 `UNIT_CHECK FAST_CHECK RISK_VERIFY`)에 든 검사가 미설정이면 모델·검사 명령 0회로 `ENV_ERROR` 로 멈추고, 허용 값 밖의 값도 오타로 보고 같은 방식으로 멈춘다. 비어 있거나 줄이 없으면 종전 그대로다.
+
 같은 비싼 검사를 두 곳에 걸지 않는다: Unit 검사에는 빠르고 국소적인 규칙(변경 파일의 formatter 검사·lint), 빠른 검사에는 전역 규칙(아키텍처 의존성·전체 범위 규칙), 위험도 검증에는 기본 테스트가 다루지 않는 위험(권한 우회·멱등성·마이그레이션 등)을 둔다. `FAST_CHECK_CMD` 를 unit 마다 자동으로 되풀이하지 않는다.
 
 **Unit 정적 검사** (`scripts/feature-run.sh` 의 `run_unit`)

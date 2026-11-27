@@ -142,13 +142,13 @@ skill_reference_hint() { # status reason — 한 줄 출력(없으면 무출력)
   echo "[SKILL REFERENCE] $1${2:+($2)} — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): $paths$(conventions_read_hint "$1")"
 }
 # 문서를 쓰거나 고칠 수 있는 반환(NEED_DOCS 전부, NEED_USER 의 문서 동기화)에는 worktree conventions.md 의 경로를 같은 줄에 싣는다.
-# NEED_DOCS 출력 끝의 [PROJECT CONVENTIONS] 본문 블록만으로는 전달이 보장되지 않는다 — 오케스트레이터는 러너를 백그라운드 로그로 돌리거나
-# 출력을 head/grep 으로 줄여 읽는다(실제 실행에서 본문 블록을 한 번도 읽지 않은 채 문서를 써 컨벤션 위반 구조가 REQUIRED 로 확정된 적이 있다).
-# 그때 살아남는 것은 이 [SKILL REFERENCE] 한 줄이다. 그래서 본문이 아니라 "파일을 Read 도구로 직접 읽으라" 는 지시를 이 줄에 둔다.
+# 러너는 conventions.md 본문을 출력하지 않는다 — 오케스트레이터는 러너를 백그라운드 로그로 돌리거나 출력을 head/grep 으로 줄여 읽고
+# (실제 실행에서 출력 끝 본문 블록을 한 번도 읽지 않은 채 문서를 써 컨벤션 위반 구조가 REQUIRED 로 확정된 적이 있다), SKILL.md 는 어차피 파일을 Read 로 다시 읽게 한다.
+# 그때 살아남는 것은 이 [SKILL REFERENCE] 한 줄이다. 그래서 본문이 아니라 "파일을 Read 도구로 직접 읽으라" 는 지시와 경로만 이 줄에 둔다.
 conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 없으면 무출력)
   case "$1" in NEED_DOCS|NEED_USER) ;; *) return 0;; esac
   [ -n "${CONVENTIONS_FILE:-}" ] && [ -f "$CONVENTIONS_FILE" ] || return 0
-  printf ' || [CONVENTIONS] 설계·구현 문서를 쓰거나 고치기 전에 이 파일을 Read 도구로 처음부터 끝까지 직접 읽고 규칙별로 대조한다(러너 출력의 블록·세션 기억·절 번호 나열로 대신하지 않는다): %s' "$CONVENTIONS_FILE"
+  printf ' || [CONVENTIONS] 설계·구현 문서를 쓰거나 고치기 전에 이 파일을 Read 도구로 처음부터 끝까지 직접 읽고 규칙별로 대조한다(세션 기억·이전에 읽은 내용·절 번호 나열로 대신하지 않는다): %s' "$CONVENTIONS_FILE"
 }
 
 # ---------- 인자 ----------
@@ -338,28 +338,11 @@ stop_need_user() { # reason detail
   skill_reference_hint NEED_USER "$1"
   exit 2
 }
-# 오케스트레이터가 문서를 쓰기 직전에 읽는 유일한 출력이 이 반환이다. 그래서 설계·구현 문서 요청(DESIGN_MISSING / IMPL_DOCS_MISSING)에는
-# 이 worktree 의 conventions.md 본문을 그대로 덧붙여 "작성 직전 재대조" 를 강제한다 — 세션 첫 프롬프트에 주입된 원본 conventions 는
-# 긴 세션에서 멀어지고 snapshot 된 worktree 사본과 다를 수 있다. CONVENTIONS_FILE 은 위에서 worktree 로 재바인딩돼 있다.
-# 훅(PreToolUse 거부)으로 하지 않는 이유: 거부는 대조를 강제하지 못하고 문서 본문 재출력만 만든다. 러너 흐름 밖의 임의 문서 수정은
-# 검증자(v18 부터 impl 검증자도 conventions 수신)가 하류에서 잡는다.
-print_conventions_for_docs() { # reason
-  case "$1" in DESIGN_MISSING|IMPL_DOCS_MISSING) ;; *) return 0;; esac
-  [ -f "$CONVENTIONS_FILE" ] || return 0
-  local doc_names="design.md"
-  [ "$1" = IMPL_DOCS_MISSING ] && doc_names="implementation.md·approach.md"
-  echo
-  echo "[PROJECT CONVENTIONS] ($CONVENTIONS_FILE) — $doc_names 작성 직전 재대조용. 이 worktree 사본이 기준이다."
-  echo "대조 절차: ① 아래 규칙 중 이번 문서의 변경 대상·계약·책임 배치에 적용되는 항목을 고른다 ② 그 항목이 요구하는 방식을 문서에 명시 반영한다(명시적 project convention 이 직접 요구한 방식은 material decision 이다 — 워커 재량으로 남기지 않는다) ③ 적용 규칙이 하나도 없으면 문서 전제·비범위 절에 '적용 conventions: 없음 — <사유>' 한 줄을 남긴다(decisions.md 는 합의 지문 대상이므로 거기엔 쓰지 않는다)."
-  cat "$CONVENTIONS_FILE"
-  echo
-}
 stop_need_docs() {
   log "NEED_DOCS ($1): $2"
   write_state "$STAGE" NEED_DOCS "$1" "$2"
   report_usage_on_exit
   skill_reference_hint NEED_DOCS "$1"
-  print_conventions_for_docs "$1"
   exit 3
 }
 # ---------- native Agent 인계 (scripts/native-agent-bridge.sh) ----------
@@ -828,6 +811,35 @@ if [ "$STAGE" = verify ] && fast_check_configured; then
   log "프로젝트 빠른 검사 설정됨 — verify 로 바로 가지 않고 review 를 지난다(승인 재사용 전 검사 재실행, 승인이 유효하면 리뷰어 호출 없음)"; STAGE=review
 fi
 log "시작 stage: $STAGE (test_retries=$TEST_RETRIES, fast_check_retries=$FAST_CHECK_RETRIES)"
+
+# ---------- 검사 설정 요약 · 필수 검사 (첫 모델 호출 전) ----------
+# 선택 검사가 빠졌다는 사실을 실행 도중이 아니라 시작할 때 알 수 있게, 실제 게이트가 쓰는 같은 판정 함수(scripts/fast-check.sh 의 *_configured)로
+# 유효 설정을 한 줄 출력한다. 출력은 stdout 전용이다 — 워커 프롬프트·검사 계획·정책 지문에 넣지 않는다.
+# REQUIRED_CHECKS(config.sh, 선택)에 든 검사가 미설정이면 모델 호출 0회로 멈춘다. DONE 재실행·--finalize 는 이 지점 전에 끝나므로 영향이 없다.
+check_settings_gate() {
+  local name summary="" missing="" bad=""
+  for name in UNIT_CHECK FAST_CHECK RISK_VERIFY; do
+    if check_configured_by_name "$name"; then summary="$summary $name=ENABLED"; else summary="$summary $name=SKIPPED"; fi
+  done
+  log "[CHECKS]$summary TEST=ENABLED LINT=ENABLED | REQUIRED_CHECKS=${REQUIRED_CHECKS:-(없음)}"
+  for name in ${REQUIRED_CHECKS:-}; do
+    case "$name" in
+      UNIT_CHECK|FAST_CHECK|RISK_VERIFY) check_configured_by_name "$name" || missing="$missing ${name}_CMD" ;;
+      *) bad="$bad $name" ;;
+    esac
+  done
+  [ -z "$bad" ] || env_error "config.sh REQUIRED_CHECKS 에 알 수 없는 값:$bad — 허용 값은 UNIT_CHECK FAST_CHECK RISK_VERIFY 다. 모델 호출 0회"
+  [ -z "$missing" ] || env_error "필수 검사 미설정:$missing — config.sh REQUIRED_CHECKS 가 요구하는 검사 명령이 비어 있다. 명령을 채우거나 REQUIRED_CHECKS 에서 빼고 재실행. 모델 호출 0회"
+}
+check_configured_by_name() { # UNIT_CHECK|FAST_CHECK|RISK_VERIFY
+  case "$1" in
+    UNIT_CHECK) unit_check_configured ;;
+    FAST_CHECK) fast_check_configured ;;
+    RISK_VERIFY) risk_verify_configured ;;
+    *) return 1 ;;
+  esac
+}
+check_settings_gate
 
 # ---------- native Agent 정의 사전 준비 (첫 모델 호출 전) ----------
 # 역할을 처음 부르는 순간에 정의를 만들면, 세션 시작 때 없던 정의로 dispatch 해 'Agent type … not found' → DISPATCHING(실행 여부 불명)에 갇힌다.

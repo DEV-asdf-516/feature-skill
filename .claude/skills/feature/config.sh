@@ -148,6 +148,13 @@ CHECK_GUIDE_FILE=""
 RISK_VERIFY_CMD=""
 RISK_VERIFY_TIMEOUT_SEC=600  # 제한 시간(초, 양의 정수). 넘으면 실행 오류(RISK_VERIFY_ERROR/TIMEOUT)
 
+# ── 필수 검사 (선택 설정) ─────────────────────────────────────
+# 러너는 첫 모델 호출 전에 유효 검사 설정을 한 줄로 출력한다: [CHECKS] UNIT_CHECK=ENABLED|SKIPPED FAST_CHECK=… RISK_VERIFY=… TEST=ENABLED LINT=ENABLED.
+# 위 세 선택 검사 중 이 프로젝트에서 빠지면 안 되는 것을 공백으로 나열하면, 그중 하나라도 비어 있을 때 모델 호출 0회로 ENV_ERROR 로 멈춘다.
+# 허용 값: UNIT_CHECK FAST_CHECK RISK_VERIFY (그 밖의 값은 오타로 보고 ENV_ERROR). 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 종전 그대로다.
+# TEST_CMD·LINT_CMD 는 원래 필수다(CHANGE_ME 면 시작하지 않는다). 예: REQUIRED_CHECKS="UNIT_CHECK FAST_CHECK"
+REQUIRED_CHECKS=""
+
 # --- ntfy 완료 푸시 알림 (선택) ---
 # DONE(리뷰 승인 + 테스트·린트 통과, FINALIZED 아님) 기록 직후 1회 발송한다(scripts/notify-done.sh 의 notify_feature_done).
 # OS 독립 — curl HTTP 호출 하나뿐이고 uname/OS 분기가 없다. 미설정이면 로그만 남기고 생략하며,

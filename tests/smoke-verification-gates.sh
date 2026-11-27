@@ -257,7 +257,7 @@ reset_tree() { # 소스·산출물·mock 플래그·검사 설정을 처음 상�
   rm -f .agent-work/reviews/verify-* .agent-work/reviews/verify.history.jsonl .agent-work/reviews/worker-* .agent-work/post-run-report.json .agent-work/post-run-report.error.log*
   : > .agent-work/decisions.md
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
-  set_cfg UNIT_CHECK_CMD ""; set_cfg RISK_VERIFY_CMD ""; set_cfg UNIT_CHECK_POLICY_PATHS ""
+  set_cfg UNIT_CHECK_CMD ""; set_cfg RISK_VERIFY_CMD ""; set_cfg UNIT_CHECK_POLICY_PATHS ""; set_cfg REQUIRED_CHECKS ""
 }
 BASE_SEQ="worker:01|test-01|worker:02|test-02|reviewer|full-test|full-lint"
 
@@ -276,11 +276,47 @@ jq -e '.verification_summary.unit.unit_check.configured==false and .verification
 LLM_BASE="$(llm)"
 reset_tree
 cp "$CFG" "$TMP/config.keep"
-grep -v '^UNIT_CHECK_\|^RISK_VERIFY_\|^FAST_CHECK_' "$TMP/config.keep" > "$CFG"   # UNIT_CHECK_POLICY_PATHS 줄도 없는 config
+grep -v '^UNIT_CHECK_\|^RISK_VERIFY_\|^FAST_CHECK_\|^REQUIRED_CHECKS=' "$TMP/config.keep" > "$CFG"   # UNIT_CHECK_POLICY_PATHS·REQUIRED_CHECKS 줄도 없는 config
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "$BASE_SEQ" ] || fail "U1: 설정 줄이 없는 기존 config.sh 에서 종전 흐름이 아님(exit $rc): $(seq_all)"
 cp "$TMP/config.keep" "$CFG"
 pass "U1: 미설정(빈 값·설정 줄 없는 기존 config) — 종전 흐름 그대로, '생략' 로그, 실행 기록 없음, 보고서는 SKIPPED"
+
+# ===================== 검사 설정 요약 · 필수 검사 =====================
+# ===== C1: 첫 모델 호출 전에 유효 설정 한 줄 — 미설정은 SKIPPED, 필수 없음 =====
+grep -q '\[CHECKS\] UNIT_CHECK=SKIPPED FAST_CHECK=SKIPPED RISK_VERIFY=SKIPPED TEST=ENABLED LINT=ENABLED | REQUIRED_CHECKS=(없음)' "$TMP/run.log" \
+  || fail "C1: 설정 줄 없는 config 실행에 [CHECKS] 요약이 없거나 값이 다름: $(grep -F '[CHECKS]' "$TMP/run.log")"
+[ "$(grep -cF '[CHECKS]' "$TMP/run.log")" -eq 1 ] || fail "C1: [CHECKS] 요약이 한 실행에 한 번이 아님"
+pass "C1: [CHECKS] 요약 — 실행당 1회(첫 모델 호출 전인지는 C2 의 0회 정지가 보인다), 미설정은 SKIPPED, REQUIRED_CHECKS 없음 표시"
+
+# ===== C2: 필수 검사 미설정 → 모델·검사 명령 0회 ENV_ERROR =====
+reset_tree; set_cfg REQUIRED_CHECKS "UNIT_CHECK RISK_VERIFY"; set_cfg RISK_VERIFY_CMD "tools/risk.sh"
+rc="$(run_runner)"
+[ "$rc" -eq 1 ] && [ "$(status)" = ENV_ERROR ] || fail "C2: ENV_ERROR(exit 1) 기대(exit $rc, $(status)/$(reason))"
+[ -z "$(seq_all)" ] || fail "C2: 필수 검사 미설정인데 모델·검사 명령이 호출됨: $(seq_all)"
+grep -q '필수 검사 미설정: UNIT_CHECK_CMD — ' "$TMP/run.log" || fail "C2: 미설정 필수 검사 이름이 안내되지 않음"
+grep -q '필수 검사 미설정:.*RISK_VERIFY_CMD' "$TMP/run.log" && fail "C2: 설정된 RISK_VERIFY 를 미설정으로 보고함"
+grep -q '\[CHECKS\] UNIT_CHECK=SKIPPED FAST_CHECK=SKIPPED RISK_VERIFY=ENABLED .*REQUIRED_CHECKS=UNIT_CHECK RISK_VERIFY' "$TMP/run.log" || fail "C2: 멈추기 전 [CHECKS] 요약이 없음"
+pass "C2: 필수 검사(UNIT_CHECK) 미설정 → 모델·검사 명령 0회 ENV_ERROR, 빠진 명령 이름 안내"
+
+# ===== C3: 알 수 없는 값은 무시하지 않는다 =====
+reset_tree; set_cfg REQUIRED_CHECKS "UNIT_CHEK"
+rc="$(run_runner)"
+[ "$rc" -eq 1 ] && [ "$(status)" = ENV_ERROR ] && [ -z "$(seq_all)" ] || fail "C3: 오타 값에서 0회 ENV_ERROR 가 아님(exit $rc, $(status), 호출 $(seq_all))"
+grep -q 'REQUIRED_CHECKS 에 알 수 없는 값: UNIT_CHEK' "$TMP/run.log" || fail "C3: 알 수 없는 값 안내가 없음"
+pass "C3: REQUIRED_CHECKS 오타 → 0회 ENV_ERROR"
+
+# ===== C4: 필수 검사가 설정돼 있으면 종전 흐름 / C5: DONE 재실행은 게이트 전에 끝난다 =====
+reset_tree; set_cfg REQUIRED_CHECKS "UNIT_CHECK"; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "C4: DONE 기대(exit $rc, $(status)/$(reason))"
+[ "$(seq_all)" = "worker:01|ucheck:01|test-01|worker:02|ucheck:02|test-02|reviewer|full-test|full-lint" ] || fail "C4: 호출 순서 불일치: $(seq_all)"
+grep -q '\[CHECKS\] UNIT_CHECK=ENABLED FAST_CHECK=SKIPPED RISK_VERIFY=SKIPPED TEST=ENABLED LINT=ENABLED | REQUIRED_CHECKS=UNIT_CHECK' "$TMP/run.log" || fail "C4: [CHECKS] 요약 값이 다름"
+set_cfg UNIT_CHECK_CMD ""
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ -z "$(seq_all)" ] || fail "C5: DONE 재실행이 필수 검사 게이트에 걸림(exit $rc, $(status), 호출 $(seq_all))"
+grep -qF '[CHECKS]' "$TMP/run.log" && fail "C5: DONE 재실행에서 [CHECKS] 요약이 출력됨(게이트 전에 끝나야 한다)"
+pass "C4: 필수 검사 설정됨 → 종전 흐름·ENABLED 표시 / C5: DONE 재실행은 게이트 전에 모델 0회 종료"
 
 # ===== U2: PASS → targeted test → unit DONE =====
 reset_tree; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"

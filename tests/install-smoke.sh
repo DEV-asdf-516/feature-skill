@@ -676,7 +676,7 @@ set +e
 new_rc=$?
 set -e
 [ "$new_rc" = 3 ] || fail "live.log 아카이브: 새 피처 초기화 종료 코드가 3이 아님 ($new_rc)"
-# NEED_DOCS 반환은 worktree conventions.md 를 덧붙인다 — 이 시점엔 conventions.md 가 없으므로 블록이 없어야 한다
+# NEED_DOCS 반환은 conventions.md 본문을 출력하지 않는다(파일 유무와 무관) — 이 시점엔 파일도 없다
 grep -q '\[PROJECT CONVENTIONS\]' "$LOG_TARGET/.need-docs-design.out" \
   && fail "NEED_DOCS conventions 주입: conventions.md 가 없는데 블록이 출력됨"
 # 로딩 경로: 종료 상태마다 러너가 다음 행동 전에 읽을 참조 문서의 절대 경로를 알려 준다(파일이 실제로 있어야 한다)
@@ -706,19 +706,17 @@ printf 'SMOKE-CONV-RULE-1: 러너 NEED_DOCS 주입 확인용\n' > "$LOG_TARGET/c
 resume_rc=$?
 set -e
 [ "$resume_rc" = 3 ] || fail "중첩 tee: 설계 합의 후 구현 문서 대기 종료 코드가 3이 아님 ($resume_rc)"
-# IMPL_DOCS_MISSING 반환 출력 끝에 그 worktree 의 conventions.md 본문이 [PROJECT CONVENTIONS] 블록으로 붙어야 한다(오케스트레이터 작성 직전 재대조)
+# 러너는 conventions.md 가 있어도 본문을 출력하지 않는다 — 오케스트레이터는 아래 [SKILL REFERENCE] 줄의 [CONVENTIONS] 경로를 Read 로 직접 읽는다(중복 전달 제거)
 grep -q '\[PROJECT CONVENTIONS\]' "$LOG_TARGET/.need-docs-impl.out" \
-  || fail "NEED_DOCS conventions 주입: IMPL_DOCS_MISSING 출력에 [PROJECT CONVENTIONS] 블록 없음"
+  && fail "NEED_DOCS conventions: IMPL_DOCS_MISSING 출력에 [PROJECT CONVENTIONS] 본문 블록이 다시 출력됨"
 grep -q 'SMOKE-CONV-RULE-1' "$LOG_TARGET/.need-docs-impl.out" \
-  || fail "NEED_DOCS conventions 주입: conventions.md 본문이 출력에 없음"
-grep -q 'implementation.md·approach.md 작성 직전' "$LOG_TARGET/.need-docs-impl.out" \
-  || fail "NEED_DOCS conventions 주입: 대상 문서 안내(implementation.md·approach.md)가 없음"
+  && fail "NEED_DOCS conventions: conventions.md 본문이 러너 출력에 들어감"
 ref_hint_ok "$LOG_TARGET/.need-docs-impl.out" 'NEED_DOCS(IMPL_DOCS_MISSING)' impl-docs.md \
   || fail "로딩 경로: IMPL_DOCS_MISSING 반환에 references/impl-docs.md 안내가 없음: $(grep 'SKILL REFERENCE' "$LOG_TARGET/.need-docs-impl.out")"
 # impl-docs.md 는 conventions 재대조·material decision 확인 절차를 phase0-design.md(3번·4번)에 위임한다 — 구현 문서 분기도 그 파일을 함께 안내해야 한다
 ref_hint_ok "$LOG_TARGET/.need-docs-impl.out" 'NEED_DOCS(IMPL_DOCS_MISSING)' phase0-design.md \
   || fail "로딩 경로: IMPL_DOCS_MISSING 반환에 references/phase0-design.md(conventions 대조 절차) 안내가 없음: $(grep 'SKILL REFERENCE' "$LOG_TARGET/.need-docs-impl.out")"
-# 출력을 head/grep 으로 줄여 읽어도 살아남는 [SKILL REFERENCE] 줄에 worktree conventions.md 경로와 직접 Read 지시가 있어야 한다(본문 블록은 잘릴 수 있다)
+# 출력을 head/grep 으로 줄여 읽어도 살아남는 [SKILL REFERENCE] 줄에 worktree conventions.md 경로와 직접 Read 지시가 있어야 한다(러너는 본문을 출력하지 않는다)
 grep '^\[SKILL REFERENCE\] NEED_DOCS(IMPL_DOCS_MISSING)' "$LOG_TARGET/.need-docs-impl.out" | grep -Fq "[CONVENTIONS]" \
   || fail "로딩 경로: IMPL_DOCS_MISSING 의 [SKILL REFERENCE] 줄에 conventions.md 직접 Read 지시가 없음"
 grep '^\[SKILL REFERENCE\] NEED_DOCS(IMPL_DOCS_MISSING)' "$LOG_TARGET/.need-docs-impl.out" | grep -Fq "/conventions.md" \
