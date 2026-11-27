@@ -206,8 +206,10 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
             ├── config-layout.sh # config.sh 소유권 판정(feature_config_runtime_lines) — 로더와 install.sh 가 같이 쓴다, 실행문 없음
             ├── runtime.sh       # 계약·포맷 버전 상수·JQ_PATH_DEFS·프롬프트/규칙 로더·tree 스냅샷·sha256/지문·JSON Schema 검사
             ├── backend/
-            │   ├── session.sh   # 세션 정책·claude 세션 인자/확정·codex 세션 어댑터·role_session_accept
-            │   └── router.sh    # 역할 → CLI/backend 라우팅·run_readonly_json_role·워커 CLI 도구 제한·run_edit_role
+            │   ├── session.sh   # 세션 정책·claude 세션 인자/확정·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 codex-cli.sh 로 위임)
+            │   ├── router.sh    # 역할 → CLI/backend 라우팅·run_readonly_json_role/run_edit_role(backend 별 구현으로 위임만)
+            │   ├── claude-cli.sh # claude_cli backend(legacy_cli) — claude -p 실행 본문·워커 CLI 도구 제한
+            │   └── codex-cli.sh # codex_cli backend(legacy_exec) — codex exec/exec resume 실행 본문·원장 확정
             ├── contract/
             │   ├── scope.sh     # feature-scope manifest·기준선 가드·CLI 종료 코드≠의미적 완료·결과/경로/범위 가드
             │   ├── unit.sh      # 구현 단위 manifest·unit 유효 계약 스냅샷·rolling implementation context

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # .claude/skills/feature/scripts/lib/backend/session.sh
-# CLI 독립 세션 정책·claude 세션 인자/확정·session_exists·role_contract_version·codex 세션 어댑터·role_session_accept.
+# CLI 독립 세션 정책·claude 세션 인자/확정·session_exists·role_contract_version·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 backend/codex-cli.sh 로 위임).
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.
 # (분리 전 config.sh 기준 384–576)
 # =============================================================
@@ -178,7 +178,7 @@ claude_session_cli_guard() { # ROLE key
 # 호출자가 결과를 수용한 뒤에만 세션 확정 — claude 는 .new session id 커밋, codex 는 원장 .new 확정 + resume marker 해제.
 # 재사용하지 않는 역할(합의 루프 검증자)은 호출마다 고유 key 를 쓰고 accept 를 부르지 않는다 — 스테이징은 커밋되지 않고 다음 key 와 만나지도 않는다.
 role_session_accept() { # ROLE key [label]
-  local role="$1" key="$2" label="${3:-}" cli ledger
+  local role="$1" key="$2" label="${3:-}" cli
   cli="$(role_cli "$role")" || return 1
   # native Agent: typed 원장(.session-<key>.native.json)의 .new 를 확정한다 — 검증 계약(게이트 통과 뒤에만 accept)은 세 backend 공통이다.
   if [ "$(role_backend "$role")" = claude_native ]; then native_session_accept "$role" "$key" "$label"; return $?; fi
@@ -186,15 +186,6 @@ role_session_accept() { # ROLE key [label]
   if [ "$(role_backend "$role")" = codex_app_server ]; then codex_app_session_accept "$role" "$key" "$label"; return $?; fi
   case "$cli" in
     claude) claude_session_commit "$key" ;;
-    codex)
-      ledger="$(codex_session_ledger "$key")"
-      if [ -f "$ledger.new" ]; then mv "$ledger.new" "$ledger"; fi
-      # accept 를 부른다는 것은 이 key 의 세션 재사용이 계약이라는 뜻이다 — 확정할 세션이 없으면(첫 호출의 thread.started 미확정)
-      # 조용히 넘어가 다음 라운드가 소리 없이 fresh 로 돌지 않게 명시적 오류를 낸다(GOAL: 세션 확정 금지 + 명시적 오류).
-      [ -f "$ledger" ] || { echo "[FAIL] $key: 확정할 codex 세션이 없음 — 이번 호출의 이벤트 JSONL 에서 thread.started.thread_id 를 얻지 못했다." >&2; return 1; }
-      jq --arg label "$label" --arg now "$(date '+%FT%T%z')" '.last_accepted_label=$label | .last_accepted_at=$now' \
-        "$ledger" > "$ledger.tmp" && mv "$ledger.tmp" "$ledger"
-      rm -f "$(codex_resume_marker "$key")"
-      ;;
+    codex)  codex_cli_session_accept "$key" "$label" ;;
   esac
 }
