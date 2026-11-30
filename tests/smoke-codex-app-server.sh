@@ -14,6 +14,7 @@
 #   H 핸드셰이크 / N 신규·재개 / S 스키마·결과 / P 역할 정책(읽기 전용 사후 대조·스냅샷 실패·하위 Agent 금지의 유효 적용 확인 포함) / C 재개 안전성(고유 key 역할·불명 호출의 세션 확정 거부 포함)
 #   G 편집 역할의 필수 훅 게이트(hooks/list 로 등록·활성·신뢰 확인 — 워커·수정자·디자이너, 실패는 FAILED_BEFORE_SEND, linked worktree, 단독 판정 명령, 리뷰 루프·합의 루프)
 #   T 완료 분기 / B 세션·backend 변경 / I 격리·설치 / U 사용량 / L 리뷰 루프·합의 루프 통합(불명 편집 결과는 다음 리뷰어·검증자로 가지 않는다) / X 단독 명령(상대·절대·심볼릭 링크 경로, worktree 루트)
+#   A thread 보관(호출 끝 archive·재개 전 unarchive — 표시 정리라 판정 불변, 불명은 보관하지 않음)
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -93,7 +94,7 @@ expect_fail() { # 사례이름 로그파일 기대문자열... (직전 명령이
 reset_case
 ro_call h1 "$TMP/side/h1.json" > "$TMP/h1.log" 2>&1 || { cat "$TMP/h1.log"; fail "H1: 정상 호출 실패"; }
 [ "$(jq -c . "$TMP/side/h1.json")" = '{"ok":true}' ] || fail "H1: 결과 JSON 불일치: $(cat "$TMP/side/h1.json")"
-[ "$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)" = "initialize initialized thread/start turn/start" ] \
+[ "$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)" = "initialize initialized thread/start turn/start thread/archive" ] \
   || fail "H1: 프로토콜 순서 불일치: $(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)"
 grep -q '^rpc initialize client=feature-skill optOut=[1-9]' "$FAKE_LOG" || fail "H1: 델타 알림 opt-out 이 전달되지 않음: $(grep '^rpc initialize' "$FAKE_LOG")"
 [ "$(state_of h1)" = CONSUMED ] || fail "H1: 기록 상태가 CONSUMED 가 아님: $(state_of h1)"
@@ -595,7 +596,7 @@ PREFLIGHT_CACHE=".agent-work/.codex-app-server-preflight.json"
 # 사용자 설정이 multi_agent_v2 를 켠 상태: 워커 프로세스 인자가 그 프로세스에서만 끄고, 런타임이 유효 값을 읽어 확인한 뒤에 turn 을 보낸다.
 reset_case; printf '%s' "$WORKER_DONE" > "$FAKE_STATE/reply-default.txt"
 FAKE_USER_MULTI_AGENT_V2=1 edit_call WORKER p4 "$TMP/side/p4.log" "$WORKER_SCHEMA_FILE" "$TMP/side/p4-result.json" > "$TMP/p4.log" 2>&1 || { cat "$TMP/p4.log"; fail "P4: multi_agent_v2 를 켠 사용자 설정에서 워커 호출 실패"; }
-[ "$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)" = "initialize initialized config/read experimentalFeature/list experimentalFeature/list hooks/list thread/start config/read experimentalFeature/list experimentalFeature/list hooks/list turn/start" ] \
+[ "$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)" = "initialize initialized config/read experimentalFeature/list experimentalFeature/list hooks/list thread/start config/read experimentalFeature/list experimentalFeature/list hooks/list turn/start thread/archive" ] \
   || fail "P4: 금지 확인이 thread 생성 전·turn 전송 전에 끝 페이지까지 돌지 않음: $(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)"
 grep -q "^rpc config/read cwd=$ROOT\$" "$FAKE_LOG" && grep -q '^rpc experimentalFeature/list thread=thr-1 cursor=page-2' "$FAKE_LOG" || fail "P4: 유효 설정 조회의 cwd·thread 기준 조회·페이지 이어 읽기 불일치"
 jq -e '.agents_policy.ok==true and .agents_policy.observed.config["agents.enabled"]==false and .agents_policy.observed.config["features.multi_agent_v2"]==false
@@ -786,7 +787,7 @@ for role in WORKER FIXER DESIGNER; do
   reset_case; printf '%s' "$WORKER_DONE" > "$FAKE_STATE/reply-default.txt"
   g_call "$role" "g1$role" > "$TMP/g1.log" 2>&1 || { cat "$TMP/g1.log"; fail "G1($role): 훅이 건강한데 호출 실패"; }
   seq="$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | grep -v 'config/read\|experimentalFeature/list' | paste -sd' ' -)"
-  [ "$seq" = "initialize initialized hooks/list thread/start hooks/list turn/start" ] || fail "G1($role): 훅 확인이 thread 생성 전·turn 전송 직전에 돌지 않음: $seq"
+  [ "$seq" = "initialize initialized hooks/list thread/start hooks/list turn/start thread/archive" ] || fail "G1($role): 훅 확인이 thread 생성 전·turn 전송 직전에 돌지 않음: $seq"
   grep -q "^rpc hooks/list thread=- cwds=$ROOT\$" "$FAKE_LOG" && grep -q '^rpc hooks/list thread=thr-1 cwds=-$' "$FAKE_LOG" || fail "G1($role): cwd 기준·thread 기준 조회 인자 불일치"
   jq -e --arg root "$ROOT" '.role_kind=="edit" and .required_hook.event=="preToolUse" and .required_hook.script==".codex/hooks/worker_guard.sh" and .required_hook.script_contract=="WORKER_GUARD_CONTRACT=3" and .required_hook.command=="bash .codex/hooks/worker_guard.sh" and .required_hook.list_supported==true and (.required_hook.reviewed_sha256 | length)==1 and (.required_hook.reviewed_sha256[0] | test("^[0-9a-f]{64}$"))
     and (.required_hook.source_paths | index($root + "/.codex/hooks.json") != null)
@@ -1109,6 +1110,63 @@ rm -f "$(rec x2)"
   || { cat "$TMP/x2.err" "$TMP/x2.out"; fail "X2: worktree 에서 실행한 reconcile 이 그 worktree 의 기록을 복구하지 않음(rc=$rc)"; }
 git worktree remove --force "$TMP/wt2" >/dev/null 2>&1; git branch -q -D smoke-wt2 >/dev/null 2>&1
 pass "X2: 단독 명령은 현재 worktree(또는 FEATURE_PROJECT_ROOT)의 기록만 다룬다 — git 밖·무관한 저장소·다른 루트의 기록은 거부"
+
+# ===== A1~A8: thread 보관(archive) — 호출이 연 thread 는 끝에 보관하고, 재개 전에 원장의 id 로 되살린다(판정·종료 코드 불변, 목록 조회 없음) =====
+th_archived() { jq -r --arg t "$1" '.threads[$t].archived // false' "$FAKE_STATE/threads.json"; }
+# A1: 신규 호출 — 결과를 받은 뒤 그 thread 를 보관하고 기록에 남긴다
+reset_case
+ro_call a1 "$TMP/side/a1.json" > "$TMP/a1.log" 2>&1 || { cat "$TMP/a1.log"; fail "A1: 호출 실패"; }
+[ "$(th_archived thr-1)" = true ] || fail "A1: 호출이 연 thread 가 보관되지 않음"
+jq -e '.thread_archive.status=="archived" and .thread_archive.thread_id=="thr-1"' "$(rec a1)" >/dev/null || fail "A1: 보관 기록 없음: $(jq -c .thread_archive "$(rec a1)")"
+# A2: accept 뒤 같은 key — 원장의 thread id 로 되살림 → 재개 → turn → 다시 보관(이 순서만), 목록 조회 없음
+accept REVIEWER a1 || fail "A2: accept 실패"
+: > "$FAKE_LOG"
+ro_call a1 "$TMP/side/a2.json" > "$TMP/a2.log" 2>&1 || { cat "$TMP/a2.log"; fail "A2: 보관된 thread 의 재개 호출 실패"; }
+seq="$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)"
+[ "$seq" = "initialize initialized thread/unarchive thread/resume turn/start thread/archive" ] || fail "A2: 되살림→재개→turn→보관 순서가 아님: $seq"
+grep -q '^rpc thread/unarchive thread=thr-1$' "$FAKE_LOG" && grep -q '^rpc thread/resume thread=thr-1 ' "$FAKE_LOG" || fail "A2: 원장의 thread id 로 되살리거나 재개하지 않음"
+[ "$(th_archived thr-1)" = true ] && jq -e '.thread_archive.unarchived_before_resume==true and .thread_archive.status=="archived"' "$(rec a1)" >/dev/null \
+  || fail "A2: 재개 뒤 보관 상태·기록 불일치: $(jq -c .thread_archive "$(rec a1)")"
+[ "$(jq -c . "$TMP/side/a2.json")" = '{"ok":true}' ] || fail "A2: 재개 결과 불일치"
+! grep -Eq 'thread/list|thread/loaded/list' "$FAKE_LOG" || fail "A2: 목록 조회가 쓰였다"
+# A3: 보관 실패 — 결과·상태·종료 코드는 그대로, WARN 과 기록만 남는다
+reset_case
+FAKE_SCENARIO=archive_error ro_call a3 "$TMP/side/a3.json" > "$TMP/a3.log" 2>&1 || { cat "$TMP/a3.log"; fail "A3: 보관 실패가 호출을 실패시킴"; }
+[ "$(jq -c . "$TMP/side/a3.json")" = '{"ok":true}' ] && [ "$(state_of a3)" = CONSUMED ] || fail "A3: 보관 실패가 결과·상태를 바꿈: $(state_of a3)"
+jq -e '.thread_archive.status=="failed"' "$(rec a3)" >/dev/null && grep -q 'thread/archive) 실패' "$TMP/a3.log" || { cat "$TMP/a3.log"; fail "A3: 보관 실패가 기록·WARN 으로 남지 않음"; }
+# A4: 보관 기능이 없는 서버(구버전) — 신규·재개 모두 종전처럼 진행된다(되살림 실패는 기록만)
+reset_case
+FAKE_SCENARIO=archive_unsupported ro_call a4 "$TMP/side/a4.json" >/dev/null 2>&1 && accept REVIEWER a4 || fail "A4: 준비 실패"
+FAKE_SCENARIO=archive_unsupported ro_call a4 "$TMP/side/a4b.json" > "$TMP/a4.log" 2>&1 || { cat "$TMP/a4.log"; fail "A4: 보관 기능이 없는 서버에서 재개 호출이 실패"; }
+grep -q '^rpc thread/resume thread=thr-1 ' "$FAKE_LOG" && [ "$(turns)" -eq 2 ] || fail "A4: 되살림 실패(미지원) 뒤 재개·turn 이 이어지지 않음"
+jq -e '.thread_archive.unarchived_before_resume==false and .thread_archive.status=="failed" and any(.notes[]; test("thread/unarchive"))' "$(rec a4)" >/dev/null \
+  || fail "A4: 기록 불일치: $(jq -c '{thread_archive,notes}' "$(rec a4)")"
+# A5: 보관된 thread 를 되살리지 못함 — 재개가 거부되어 모델 0회 전송 전 실패(새 thread 로 대체하지 않는다)
+reset_case
+ro_call a5 "$TMP/side/a5.json" >/dev/null 2>&1 && accept REVIEWER a5 || fail "A5: 준비 실패"
+: > "$FAKE_LOG"
+FAKE_SCENARIO=unarchive_error ro_call a5 "$TMP/side/a5b.json" > "$TMP/a5.log" 2>&1 && fail "A5: 되살리지 못한 보관 thread 의 재개가 성공"
+[ "$(state_of a5)" = FAILED_BEFORE_SEND ] && [ "$(code_of a5)" = CODEX_APP_SERVER_THREAD_ERROR ] && [ "$(turns)" -eq 0 ] || fail "A5: 모델 0회 전송 전 실패가 아님: $(state_of a5) $(code_of a5) turns=$(turns)"
+jq -e '.outcome.detail | test("archived")' "$(rec a5)" >/dev/null && ! grep -q '^rpc thread/start' "$FAKE_LOG" || fail "A5: 거부 사유(보관됨)가 기록에 없거나 새 thread 를 만들었다"
+# A6: 되살림 요청에 응답이 없음 — 되살렸는지 알 수 없으므로 재개하지 않고 멈춘다
+reset_case
+ro_call a6 "$TMP/side/a6.json" >/dev/null 2>&1 && accept REVIEWER a6 || fail "A6: 준비 실패"
+: > "$FAKE_LOG"
+CODEX_APP_SERVER_RPC_TIMEOUT_SEC=1 FAKE_SCENARIO=unarchive_hang ro_call a6 "$TMP/side/a6b.json" > "$TMP/a6.log" 2>&1 && fail "A6: 응답 없는 되살림 뒤 진행됨"
+[ "$(state_of a6)" = FAILED_BEFORE_SEND ] && [ "$(code_of a6)" = CODEX_APP_SERVER_RPC_TIMEOUT ] && ! grep -q '^rpc thread/resume' "$FAKE_LOG" && [ "$(turns)" -eq 0 ] \
+  || fail "A6: 상태/코드/전송 불일치: $(state_of a6) $(code_of a6)"
+# A7: 완료 불명(UNKNOWN) — 서버가 살아 있어도 보관하지 않는다(turn 이 아직 돌 수 있고 사용자가 확인·reconcile 해야 한다)
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=1 FAKE_SCENARIO=hang_turn ro_call a7 "$TMP/side/a7.json" > "$TMP/a7.log" 2>&1 && fail "A7: 끝나지 않는 turn 이 성공"
+[ "$(state_of a7)" = UNKNOWN ] && ! grep -q '^rpc thread/archive' "$FAKE_LOG" && [ "$(th_archived thr-1)" = false ] && jq -e '.thread_archive == null' "$(rec a7)" >/dev/null \
+  || fail "A7: 불명 호출의 thread 를 보관함: $(state_of a7) $(jq -c .thread_archive "$(rec a7)")"
+# A8: thread 를 연 뒤의 전송 전 실패(설정 불일치) — turn 없이 멈추고 그 thread 는 보관한다
+reset_case
+FAKE_SCENARIO=settings_model ro_call a8 "$TMP/side/a8.json" > "$TMP/a8.log" 2>&1 && fail "A8: 설정 불일치가 성공"
+[ "$(state_of a8)" = FAILED_BEFORE_SEND ] && [ "$(code_of a8)" = CODEX_APP_SERVER_SETTINGS_MISMATCH ] && [ "$(turns)" -eq 0 ] && [ "$(th_archived thr-1)" = true ] \
+  || fail "A8: 상태/코드/보관 불일치: $(state_of a8) $(code_of a8) archived=$(th_archived thr-1)"
+[ "$(execs)" -eq 0 ] || fail "A: codex exec 가 호출됨"
+pass "A1~A8: 호출이 연 thread 는 끝에 보관(실패는 WARN·기록만, 판정 불변), 재개는 원장 id 로 되살린 뒤(목록 조회 없음), 되살리지 못하면 재개 거부로 모델 0회 실패, 응답 없음은 멈춤, 불명은 보관 안 함, 전송 전 실패도 보관"
 
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====
 rm -rf "$TMP"

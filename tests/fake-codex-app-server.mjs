@@ -22,6 +22,10 @@
 //   FAKE_HOOK_SOURCE  hooks/list 가 프로젝트 훅의 sourcePath·key 로 돌려줄 hooks.json 경로(기본: 요청 cwd 의 .codex/hooks.json).
 //                 linked worktree 에서 실제 서버가 원본 저장소의 hooks.json 을 돌려주는 동작을 흉내 낼 때 쓴다
 //   FAKE_APP_EDIT_CMD turn 실행 중 sh -c 로 돌리는 명령(편집 역할 흉내 — 가짜 claude 의 FAKE_EDIT_CMD 와 이름을 나눈다)
+//
+// thread 보관(실제 서버 codex-cli 0.172.0 관측과 같은 의미): thread/archive · thread/unarchive.
+//   보관된 thread 는 thread/resume 이 거부하고, 보관 안 된 thread 의 unarchive·이미 보관된 thread 의 archive 는 오류다.
+//   시나리오: archive_unsupported(두 메서드 모두 method not found) / archive_error / unarchive_error / unarchive_hang(응답 없음)
 // =============================================================
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,7 +39,8 @@ const scenario = new Set((process.env.FAKE_SCENARIO || '').split(',').map((s) =>
 const has = (s) => scenario.has(s);
 const log = (line) => fs.appendFileSync(LOG, `${line}\n`);
 
-const REQUESTS = ['initialize', 'thread/start', 'thread/resume', 'turn/start', 'turn/interrupt', 'thread/read', 'thread/turns/list', 'thread/items/list', 'config/read', 'experimentalFeature/list', 'hooks/list'];
+const REQUESTS = ['initialize', 'thread/start', 'thread/resume', 'turn/start', 'turn/interrupt', 'thread/read', 'thread/turns/list', 'thread/items/list', 'config/read', 'experimentalFeature/list', 'hooks/list',
+  'thread/archive', 'thread/unarchive'];
 const NOTIFICATIONS = ['thread/started', 'turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'thread/tokenUsage/updated', 'model/rerouted', 'error', 'configWarning', 'thread/compacted'];
 const FIELDS = {
   'v2/TurnStartParams.json': ['threadId', 'input', 'outputSchema', 'effort', 'model', 'clientUserMessageId', 'cwd', 'approvalPolicy'],
@@ -214,6 +219,7 @@ rl.on('line', (line) => {
       const s = load(); const t = s.threads[p.threadId];
       log(`rpc thread/resume thread=${p.threadId} model=${p.model} sandbox=${p.sandbox} approval=${p.approvalPolicy} excludeTurns=${p.excludeTurns} cwd=${p.cwd}`);
       if (!t) { send({ id: msg.id, error: { code: -32600, message: `thread not found: ${p.threadId}` } }); break; }
+      if (t.archived) { send({ id: msg.id, error: { code: -32600, message: `session ${p.threadId} is archived. Run \`codex unarchive ${p.threadId}\` to unarchive it first.` } }); break; }
       const id = has('resume_wrong_thread') ? 'thr-999' : p.threadId;
       send({ id: msg.id, result: threadResponse(id, t, p) });
       // 실제 서버의 동작(codex-cli 0.169.1 관측): 재개 직후, turn/start 응답 전에 직전 turn 의 id 로 마지막 사용량 이벤트를 한 번 다시 보낸다.
@@ -221,6 +227,18 @@ rl.on('line', (line) => {
       // no_resume_replay: 보내지 않는다 / resume_replay_dup: 두 번 / resume_replay_early: 재개 응답과 같은 묶음으로도 한 번 / resume_replay_late: turn 이 시작된 뒤에도 한 번
       if (!has('no_resume_replay')) replayOnTurnStart = has('resume_replay_dup') ? 2 : 1;
       if (has('resume_replay_early')) replayLastUsage(p.threadId, t);
+      break;
+    }
+    case 'thread/archive': case 'thread/unarchive': {
+      const s = load(); const t = s.threads[p.threadId]; const want = msg.method === 'thread/archive';
+      log(`rpc ${msg.method} thread=${p.threadId}`);
+      if (has('archive_unsupported')) { send({ id: msg.id, error: { code: -32601, message: `method not found: ${msg.method}` } }); break; }
+      if (has(want ? 'archive_error' : 'unarchive_error')) { send({ id: msg.id, error: { code: -32000, message: `fake ${msg.method} failure` } }); break; }
+      if (!want && has('unarchive_hang')) break;
+      if (!t || !!t.archived === want) { send({ id: msg.id, error: { code: -32600, message: want ? `no rollout found for thread id ${p.threadId}` : `no archived rollout found for thread id ${p.threadId}` } }); break; }
+      t.archived = want; save(s);
+      send({ id: msg.id, result: want ? {} : { thread: threadView(p.threadId, t) } });
+      notify(want ? 'thread/archived' : 'thread/unarchived', { threadId: p.threadId });
       break;
     }
     case 'turn/start': runTurn(msg.id, p); break;

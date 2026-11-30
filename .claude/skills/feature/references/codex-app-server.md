@@ -18,11 +18,13 @@ feature-run.sh / consensus-loop.sh / impl-review-loop.sh
       └─ codex 모델  → scripts/codex-app-server.sh (사전 검사·게이트·기록·원장·사용량)
                          └─ node scripts/codex-app-server.mjs run <호출 기록>
                               └─ codex app-server  (호출 1회 = 프로세스 1개 = turn 1개)
-                                   initialize → initialized → thread/start | thread/resume → turn/start → item/* · turn/completed
+                                   initialize → initialized → thread/start | (thread/unarchive →) thread/resume → turn/start → item/* · turn/completed → thread/archive
 ```
 
 - native Agent 와 달리 **exit 42 가 없다.** Shell 이 자식 프로세스를 직접 띄우므로 메인 세션이 중계할 것이 없다. Codex 역할 호출은 한 번의 러너 실행 안에서 끝난다.
 - 프로세스는 호출마다 뜨고 끝난다(daemon·네트워크 listener 없음). 이어지는 것은 codex 가 디스크에 저장하는 thread(`ephemeral:false`)이고, 다음 호출은 세션 원장의 thread id 로만 `thread/resume` 한다(`thread/list`·최근 thread 검색 없음).
+- **thread 보관(archive).** 호출이 연 thread 는 그 호출이 끝날 때 `thread/archive` 로 보관한다. 하네스 호출이 사용자의 Codex 스레드 목록(대화형 source `vscode` 로 기록된다)에 쌓이지 않게 하는 표시 정리이고, 호출 기록의 상태·결과·종료 코드·세션 원장은 바꾸지 않는다. 보관 실패는 stderr `[WARN]` 과 호출 기록의 `thread_archive.status: failed` 로만 남는다. 완료 불명(`UNKNOWN`)이나 서버가 이미 끝난 호출은 보관하지 않는다 — 그 thread 는 확인·`reconcile` 대상이다.
+  보관된 thread 는 `thread/resume` 이 거부하므로(codex-cli 0.172.0 관측) 재개 호출은 원장의 thread id 로 `thread/unarchive` 를 먼저 보낸다(모델 0회). 서버가 오류로 답하면(보관돼 있지 않음·구버전) 기록만 남기고 재개를 시도하고, 그래도 보관된 채라면 `thread/resume` 거부로 `FAILED_BEFORE_SEND`(`CODEX_APP_SERVER_THREAD_ERROR`)다. 되살림 요청에 응답이 없거나 서버가 끝나면 재개하지 않고 멈춘다. 보관된 thread 는 Codex 의 보관함에서 다시 꺼낼 수 있다(`codex unarchive <thread id>`).
 - 실패해도 `codex exec` 로 자동 대체하지 않는다. 모델·thread 를 바꿔 다시 보내지도 않는다.
 
 ## 호출 한 번의 계약

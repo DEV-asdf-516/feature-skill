@@ -572,6 +572,7 @@ writer 는 append-only 원시 기록만 하고 session 별 delta·누적 total·
 세션은 key 로 관리하고 CLI 와 독립이다 — stage/attempt 단위(`designer-design`/`designer-impl`, `reviewer-a01`, `fixer-a01`)와 Feature 단위(워커 — `feature-worker` 세션 하나를 unit 턴으로 이어 쓴다, `worker-session.json` 저널). 합의 루프의 검증자만 호출마다 fresh 세션이다(`validator-<target>-round-NN-<invocation id>`).
 같은 key 안의 라운드·재시도만 잇고(claude `--resume` / codex 는 원장 `.session-<key>.codex.json` 의 thread id 로 App Server `thread/resume`, legacy_exec 는 `exec resume <thread_id>`) 다른 stage/attempt 로는 대화 문맥을 넘기지 않는다(상태는 문서·JSON·체크포인트·지문으로만).
 codex thread id 는 그 호출이 만든 thread 에서만 얻으며(App Server: `thread/start` 응답 / legacy_exec: 최초 실행 이벤트 JSONL 의 `thread.started`), resume 실패·원장 불일치·수용 미확인(App Server: 호출 기록 `.session-<key>.codex-turn.json` 의 상태 / legacy_exec: `.resume-pending.json` marker)은 새 세션으로 조용히 대체하지 않고 중단한다.
+App Server 호출이 연 thread 는 호출이 끝날 때 보관(`thread/archive`)해 Codex 스레드 목록에 쌓이지 않게 하고, 재개 전에 원장의 thread id 로 되살린다(`thread/unarchive` — 판정·원장 불변, 불명 호출은 보관하지 않음. 상세는 `references/codex-app-server.md`).
 Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은 `thread/tokenUsage/updated` 의 thread 누적값에서 그 호출의 turn 이벤트만 골라 `마지막 누적 − 기준 누적`(새 thread 는 0, 재개는 직전 호출 기록의 누적값)으로 낸다. 기준·이벤트가 없거나 손상되면 토큰·비용은 `null`(unknown)이다 — `codex exec` 이벤트 파서에 넣지 않는다.
 
 ```json

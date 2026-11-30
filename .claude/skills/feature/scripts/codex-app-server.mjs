@@ -22,6 +22,9 @@
 //     훅 정의는 사양의 명령과 글자 그대로 같고 matcher 가 없어야 한다(일부 도구에만 걸리는 훅은 통과가 아니다). 가드 스크립트는 선언(계약 세대 줄)에 더해
 //     파일 지문(sha256)을 사양의 검토된 지문 목록과 대조한다. 이 런타임은 가드 스크립트를 실행하지 않는다 — 훅의 신뢰가 확인되기 전에, sandbox 밖에서
 //     작업 루트의 스크립트를 실행하면 그 파일이 변조돼 있을 때 조회 명령만으로 임의 코드가 사용자 권한으로 돈다. turn 전후로 가드·훅 정의 파일의 지문을 대조하고, 바뀌었으면 그 결과를 쓰지 않는다.
+//   - 이 호출이 연 thread 는 호출이 끝날 때 보관(thread/archive)한다 — 사용자의 Codex 스레드 목록에 하네스 호출이 쌓이지 않게 하는 표시 정리이고,
+//     판정·종료 코드·세션 원장과 무관하다(실패는 WARN 기록만). 불명(UNKNOWN)·서버 종료 뒤에는 보관하지 않는다. 보관된 thread 는 thread/resume 이 거부하므로
+//     재개 전에 원장의 thread id 로 되살린다(thread/unarchive — 모델 0회. 목록 조회 없음. 되살리지 못한 채 보관돼 있으면 thread/resume 거부 = FAILED_BEFORE_SEND).
 //   - 이 파일은 프로토콜 전송과 기록만 맡는다. 스키마·계약·범위 판정은 호출자(Shell 게이트)가 한다.
 //
 // run 종료 코드:  0 RESULT_READY / 10 turn/start 미전송(모델 0회) / 20 turn 은 끝났지만 쓸 결과 없음 / 30 전송·완료 불명(UNKNOWN) / 2 사용법·기록 오류
@@ -37,6 +40,7 @@ const EXIT = { OK: 0, USAGE: 2, NOT_SENT: 10, TURN_FAILED: 20, UNKNOWN: 30 };
 const MAX_LINE_BYTES = 64 * 1024 * 1024;   // 한 줄(JSONL 메시지 1개) 상한 — 넘으면 이벤트 파싱 오류로 본다
 const MAX_TRACKED_TURNS = 16;              // turn/start 응답 전에 도착한 알림을 turn id 별로 잠시 모으는 상한
 const MAX_NOTES = 8;
+const ARCHIVE_RPC_MS = 30000;              // 호출 끝의 thread 보관 요청 대기 상한 — 표시 정리라 판정을 오래 붙잡지 않는다
 const SECRET_KEY = /(token|secret|api[_-]?key|authorization|password|credential)s?$/i;
 
 const nowIso = () => new Date().toISOString();
@@ -399,7 +403,7 @@ async function run(recFile) {
   const j = new Journal(recFile); const rec = j.rec;
   if (rec.state !== 'PREPARED') { diag(`기록 상태가 PREPARED 가 아님(${rec.state}) — 실행하지 않는다: ${recFile}`); return EXIT.USAGE; }
   const rpcMs = (rec.timeouts?.rpc_ms ?? 120000), turnMs = (rec.timeouts?.turn_ms ?? 0), graceMs = (rec.timeouts?.shutdown_ms ?? 5000);
-  let sent = false, server = null, finished = false;
+  let sent = false, server = null, finished = false, openedThread = null;   // openedThread: 이 호출이 열었거나 되살린 thread — 끝에 보관한다
   const notes = []; const note = (s) => { if (notes.length < MAX_NOTES) notes.push(clip(s, 300)); };
   const serverRequests = [];
   const finish = async (state, code, detail, exit, patch = {}) => {
@@ -408,6 +412,14 @@ async function run(recFile) {
     try { j.transition(state, { outcome: { code, detail: clip(detail, 600) }, notes, server_requests: serverRequests, events: server ? server.stats : null, ...patch }); }
     catch (e) { owned = false; diag(`기록을 쓰지 못했다(${e.code || e.message}) — 결과를 넘기지 않는다`); }
     if (!owned) { if (server) await server.shutdown(graceMs); return sent ? EXIT.UNKNOWN : EXIT.NOT_SENT; }
+    // 이 호출이 연 thread 를 보관한다(표시 정리 — 위에서 확정한 상태·결과·종료 코드를 바꾸지 않는다). 실패는 WARN 과 기록만 남긴다.
+    // 불명(UNKNOWN)은 보관하지 않는다: turn 이 서버 쪽에서 아직 돌 수 있고, 사용자가 그 thread 를 확인·reconcile 할 수 있어야 한다. 서버가 이미 끝났으면 보낼 수 없다.
+    if (openedThread && state !== 'UNKNOWN' && server && !server.exited) {
+      let ta;
+      try { await server.request('thread/archive', { threadId: openedThread }, Math.min(rpcMs, ARCHIVE_RPC_MS)); ta = { status: 'archived' }; }
+      catch (e) { ta = { status: 'failed', detail: clip(e.message, 300) }; diag(`[WARN] thread ${openedThread} 보관(thread/archive) 실패 — 판정·결과에는 영향 없음(Codex 스레드 목록에 남는다): ${clip(e.message, 200)}`); }
+      try { j.patch({ thread_archive: { ...(j.rec.thread_archive || {}), thread_id: openedThread, ...ta, at: nowIso() } }); } catch (e) { diag(`보관 결과 기록 실패: ${e.code || e.message}`); }
+    }
     // 정상 완료한 turn 뒤에 서버 프로세스가 스스로 비정상 종료한 경우만 anomaly 로 남긴다(우리가 강제 종료한 것은 제외) — 결과 판정은 바꾸지 않는다.
     if (server) { const info = await server.shutdown(graceMs); try { j.patch({ server: { ...info, exit_anomaly: state === 'RESULT_READY' && !info.forced && (info.signal !== null || (info.exit_code !== null && info.exit_code !== 0)) } }); } catch (e) { diag(`서버 종료 정보 기록 실패: ${e.code || e.message}`); } }
     diag(`${rec.role}/${rec.key} ${rec.invocation_id}: ${state} ${code}${detail ? ` — ${clip(detail, 300)}` : ''}`);
@@ -470,6 +482,7 @@ async function run(recFile) {
       // 하위 Agent item 은 어느 thread·turn 에 붙어 오든 본다(자식 thread 의 이벤트일 수 있다)
       if ((msg.method === 'item/started' || msg.method === 'item/completed') && SUBAGENT_ITEM_TYPES.has(p.item?.type)) subagentSeen(`${msg.method} ${p.item.type}`);
       if (msg.method === 'configWarning' || msg.method === 'warning' || msg.method === 'deprecationNotice') { note(`${msg.method}: ${p.summary || p.message || ''}`); return; }
+      if (msg.method === 'thread/archived' || msg.method === 'thread/unarchived') return;   // 이 런타임이 보낸 보관·복원 요청의 알림 — turn 이벤트가 아니다
       if (!p.threadId) return;
       if (threadId === null || p.threadId !== threadId) { foreign += 1; return; }   // 다른 thread 의 이벤트는 결과·사용량 어디에도 쓰지 않는다
       const tid = msg.method === 'turn/completed' || msg.method === 'turn/started' ? p.turn?.id : p.turnId;
@@ -532,6 +545,19 @@ async function run(recFile) {
 
     // ---- thread (new | resume) ----
     const common = { model: rec.model, cwd: rec.project_root, approvalPolicy: 'never', sandbox: rec.sandbox };
+    // 이 런타임은 호출을 마친 thread 를 보관한다(finish). 보관된 thread 는 thread/resume 이 거부하므로(codex-cli 0.172.0 관측) 재개 전에 원장의 그 thread id 로 되살린다.
+    // 목록 조회(thread/list)로 보관 여부를 묻지 않는다 — thread 는 원장의 id 로만 다룬다. 보관돼 있지 않으면 서버가 오류로 답한다(보관 실패·이 수정 전의 thread·구버전):
+    // 그 RPC 오류는 기록만 하고 재개를 시도한다. 그래도 보관된 채라면 thread/resume 이 거부해 아래에서 FAILED_BEFORE_SEND 로 멈춘다(모델 0회).
+    // 응답 없음·서버 종료는 되살렸는지 알 수 없으므로 그 자리에서 멈춘다.
+    if (rec.mode === 'resume') {
+      let unarchiveErr = null;
+      try { await server.request('thread/unarchive', { threadId: rec.thread_id }, rpcMs); } catch (e) { unarchiveErr = e; }
+      if (unarchiveErr?.kind === 'RPC_TIMEOUT') return await failEarly('CODEX_APP_SERVER_RPC_TIMEOUT', `thread/unarchive ${rec.thread_id}: ${unarchiveErr.message}`);
+      if (unarchiveErr?.kind === 'SERVER_EXITED') return await failEarly('CODEX_APP_SERVER_EXITED', `thread/unarchive ${rec.thread_id}: ${unarchiveErr.message}`);
+      if (unarchiveErr) note(`thread/unarchive(보관돼 있지 않거나 되살리지 못함 — 재개를 시도한다): ${unarchiveErr.message}`);
+      else openedThread = rec.thread_id;   // 되살렸으면 재개가 실패해도 끝에 다시 보관한다
+      j.patch({ thread_archive: { unarchived_before_resume: !unarchiveErr } });
+    }
     let th;
     try {
       th = rec.mode === 'resume'
@@ -542,6 +568,7 @@ async function run(recFile) {
       return await failEarly(code, `${rec.mode === 'resume' ? 'thread/resume' : 'thread/start'}: ${e.message}`);
     }
     const tid = th?.thread?.id;
+    if (typeof tid === 'string' && tid.length > 0) openedThread = rec.mode === 'resume' ? rec.thread_id : tid;   // 열린 thread — 아래 검사에서 멈춰도 끝에 보관한다
     if (typeof tid !== 'string' || tid.length === 0) return await failEarly('CODEX_APP_SERVER_THREAD_ERROR', '응답에 thread.id 가 없다');
     if (rec.mode === 'resume' && tid !== rec.thread_id) return await failEarly('CODEX_APP_SERVER_THREAD_MISMATCH', `요청 ${rec.thread_id} / 응답 ${tid}`);
     const echo = { model: th.model ?? null, model_provider: th.modelProvider ?? null, reasoning_effort: th.reasoningEffort ?? null, approval_policy: th.approvalPolicy ?? null,
