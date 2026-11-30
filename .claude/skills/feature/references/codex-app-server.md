@@ -197,6 +197,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 | `CODEX_APP_SERVER_REQUEST_DENIED` | 서버가 승인·입력을 요청했다(수락하지 않았다) | 그 역할이 sandbox 밖 동작을 시도했다는 뜻이다. 권한을 넓혀 재실행하지 않는다 — 사용자에게 보고 |
 | `CODEX_APP_SERVER_MODEL_REROUTED` | 서버가 요청 모델을 다른 모델로 돌렸다 | 그 결과를 쓰지 않는다. 사용자에게 보고 |
 | `CODEX_APP_SERVER_TURN_TIMEOUT` | `CODEX_APP_SERVER_TURN_TIMEOUT_SEC` 안에 끝나지 않았다(기본 0 = 한도 없음) | `UNKNOWN` — 수리 절차 |
+| `CODEX_APP_SERVER_OUTPUT_DEGENERATE` | 최종 메시지(agentMessage delta)가 공백 문자만 `CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT`(기본 2000, 0 = 끔)자 이상 이어졌다 — 출력 스키마 JSON 의 공백 퇴화로 추정. 런타임이 `turn/interrupt` 를 보내고 결과를 쓰지 않는다. interrupted/failed 로 끝나면 `TURN_FAILED`, completed 면 `REJECTED`, `CODEX_APP_SERVER_WHITESPACE_GRACE_SEC`(기본 30) 안에 끝나지 않으면 서버를 종료하고 `UNKNOWN` | 자동 재전송 없음. 기록의 `output_degenerate` 를 사용자에게 보고하고, 재실행 여부는 사용자가 정한다(`UNKNOWN` 이면 수리 절차 — `reconcile` 은 이 호출의 완료 출력을 복구하지 않는다) |
 
 ## 수리 — 불명 상태의 확인과 정리
 
@@ -213,11 +214,12 @@ bash .claude/skills/feature/scripts/codex-app-server.sh hooks            # 편�
 - 프로젝트 루트는 native 브리지의 단독 명령과 같은 규칙으로 정한다: `FEATURE_PROJECT_ROOT` 명시 > 현재 디렉터리가 속한 git worktree(이 스킬이 설치된 저장소의 worktree 일 때만) > 그 밖(git 밖·무관한 저장소)에서는 멈춘다. 설치 저장소의 기록으로 조용히 넘어가지 않는다.
 - `reconcile`·`discard` 는 기록의 `project_root` 가 지금 정한 루트와 다르면 실행하지 않는다(다른 루트의 기록을 찾아 처리하지 않는다).
 
-1. `status` 로 무엇이 멈췄는지 본다. 원본은 `<출력 경로>.appserver.jsonl`(서버 stdout 원문), `.appserver.sent.jsonl`(보낸 요청 — 프롬프트는 지문만), `.stderr.log`.
+1. `status` 로 무엇이 멈췄는지 본다. 원본은 `<출력 경로>.appserver.jsonl`(서버 stdout 원문 — 공백 폭주 감시용으로만 받는 `item/agentMessage/delta` 줄은 남기지 않는다. 최종 메시지는 `item/completed` 가 원본이다), `.appserver.sent.jsonl`(보낸 요청 — 프롬프트는 지문만), `.stderr.log`.
 2. `reconcile` 은 저장된 thread 를 조회만 한다. `turn/start` 도 `thread/resume` 도 보내지 않는다. 판정:
    - `RECOVERED` — 같은 thread 에서 그 turn(turn id 또는 이 호출의 invocation id 가 `clientId` 로 붙은 사용자 메시지)을 찾았고, prompt 증거와 `completed` 상태·최종 메시지가 있다. 기록이 `RESULT_READY` 가 된다. 읽기 전용 역할이면 **그대로 재실행**하면 새 turn 없이 그 결과가 호출자 검사로 간다.
    - `TURN_FAILED` — 그 turn 이 failed/interrupted 로 끝난 것이 확인됐다.
    - `STILL_RUNNING` · `INSUFFICIENT_EVIDENCE` · `NOT_FOUND` · `QUERY_FAILED` — 기록을 바꾸지 않는다. `NOT_FOUND` 는 "실행되지 않았다"는 판정이 아니다.
+   - `OUTPUT_DEGENERATE` — 기록에 공백 폭주 감지(`output_degenerate`)가 있는 호출의 turn 이 `completed` 로 남아 있다. 실행 중이었다면 거부했을 출력이므로 결과로 복구하지 않는다(기록 그대로). 3번으로 간다.
 3. 사용자가 원본 로그와 작업 트리 변경을 확인하고 **이 호출을 버리기로 정한 뒤에만** `discard` 를 실행한다. 그 뒤의 재실행은 같은 key 로 새 turn 을 보낸다(직전 turn 이 남긴 작업 트리 변경은 그대로다 — 되돌릴지는 사용자가 정한다).
 
 오케스트레이터는 `discard` 를 스스로 실행하지 않고, 호출 기록·세션 원장을 손으로 고치거나 지우지 않으며, `CODEX_BACKEND` 를 바꿔 우회하지 않는다. 판정과 명령을 사용자에게 보고하고 결정을 받는다.

@@ -26,6 +26,13 @@
 // thread 보관(실제 서버 codex-cli 0.172.0 관측과 같은 의미): thread/archive · thread/unarchive.
 //   보관된 thread 는 thread/resume 이 거부하고, 보관 안 된 thread 의 unarchive·이미 보관된 thread 의 archive 는 오류다.
 //   시나리오: archive_unsupported(두 메서드 모두 method not found) / archive_error / unarchive_error / unarchive_hang(응답 없음)
+//
+// 알림 opt-out: initialize 의 capabilities.optOutNotificationMethods 에 든 알림은 보내지 않는다(실제 서버와 같다).
+// 최종 메시지 공백 폭주(출력 스키마 JSON 이 공백만 계속 내는 퇴화 흉내):
+//   ws_flood           첫 조각 뒤 공백만인 delta 를 FAKE_WS_CHARS(기본 3000)자만큼 여러 조각으로 보내고 멈춘다 — turn/interrupt 를 받으면 interrupted 로 끝낸다
+//   ws_ignore_interrupt  ws_flood 에서 turn/interrupt 를 받아도 끝내지 않는다
+//   ws_flood_complete  ws_flood 뒤 interrupt 를 기다리지 않고 바로 completed 로 끝낸다
+//   ws_below           한도보다 짧은 공백 덩어리(FAKE_WS_CHARS 자)를 글자 사이에 두 번 끼운 delta 를 보내고 정상 완료한다
 // =============================================================
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,7 +48,7 @@ const log = (line) => fs.appendFileSync(LOG, `${line}\n`);
 
 const REQUESTS = ['initialize', 'thread/start', 'thread/resume', 'turn/start', 'turn/interrupt', 'thread/read', 'thread/turns/list', 'thread/items/list', 'config/read', 'experimentalFeature/list', 'hooks/list',
   'thread/archive', 'thread/unarchive'];
-const NOTIFICATIONS = ['thread/started', 'turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'thread/tokenUsage/updated', 'model/rerouted', 'error', 'configWarning', 'thread/compacted'];
+const NOTIFICATIONS = ['thread/started', 'turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'item/reasoning/textDelta', 'thread/tokenUsage/updated', 'model/rerouted', 'error', 'configWarning', 'thread/compacted'];
 const FIELDS = {
   'v2/TurnStartParams.json': ['threadId', 'input', 'outputSchema', 'effort', 'model', 'clientUserMessageId', 'cwd', 'approvalPolicy'],
   'v2/ThreadStartParams.json': ['ephemeral', 'sandbox', 'approvalPolicy', 'cwd', 'model'],
@@ -79,7 +86,8 @@ const stateFile = path.join(STATE, 'threads.json');
 const load = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return { seq: 0, turnSeq: 0, threads: {} }; } };
 const save = (s) => fs.writeFileSync(stateFile, JSON.stringify(s));
 const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
-const notify = (method, params) => send({ method, params, emittedAtMs: Date.now() });
+let optOut = new Set();   // initialize 가 보낸 optOutNotificationMethods
+const notify = (method, params) => { if (!optOut.has(method)) send({ method, params, emittedAtMs: Date.now() }); };
 const ZERO = { inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };
 const add = (a, b) => Object.fromEntries(Object.keys(ZERO).map((k) => [k, a[k] + b[k]]));
 const SANDBOX = { 'read-only': { type: 'readOnly', networkAccess: false }, 'workspace-write': { type: 'workspaceWrite', writableRoots: [], networkAccess: false } };
@@ -102,6 +110,7 @@ function replayLastUsage(threadId, t) {
 }
 let replayOnTurnStart = 0;   // 이 프로세스가 thread 를 재개했으면 다음 turn/start 응답 앞에 보낼 재전송 횟수
 let pendingApproval = null;   // {threadId, turnId, finish}
+let pendingInterrupt = null;  // {turnId, finish} — ws_flood 가 중단을 기다리는 turn
 const threadView = (id, t) => ({ id, ephemeral: has('ephemeral_true'), cliVersion: '9.9.9-fake', cwd: t.cwd, createdAt: 0, updatedAt: 0, modelProvider: 'openai', preview: '', projectId: 'p', sessionId: id, source: 'appServer', status: { type: 'idle' }, turns: [] });
 const threadResponse = (id, t, p) => ({ thread: threadView(id, t), model: has('settings_model') ? 'some-other-model' : p.model, modelProvider: 'openai',
   approvalPolicy: has('settings_approval') ? 'on-request' : p.approvalPolicy, approvalsReviewer: 'user', cwd: p.cwd,
@@ -146,6 +155,10 @@ function runTurn(id, p) {
     if (has('subagent_thread')) notify('thread/started', { thread: threadView('thr-child', load().threads[p.threadId]) });
     if (has('rerouted')) notify('model/rerouted', { threadId: p.threadId, turnId, fromModel: p.model, toModel: 'gpt-safe-fallback', reason: 'highRiskCyberActivity' });
     notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: reply.slice(0, 5) });
+    const wsChars = Number(process.env.FAKE_WS_CHARS || 3000);
+    const wsChunks = (total) => { const out = []; for (let left = total; left > 0; left -= 64) out.push(' \n  '.repeat(16).slice(0, Math.min(64, left))); return out; };
+    if (has('ws_flood') || has('ws_flood_complete')) for (const c of wsChunks(wsChars)) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: c });
+    if (has('ws_below')) for (const part of [...wsChunks(wsChars), 'x', ...wsChunks(wsChars), 'y']) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: part });
     if (has('garbage_mid_turn')) process.stdout.write('{"method":"item/completed","params":{broken\n');
     if (has('compaction')) notify('thread/compacted', { threadId: p.threadId, turnId });
     // 사용량: 이 turn 안에서 모델 요청 2번(600 + 400 입력). total 은 thread 누적이다.
@@ -177,6 +190,7 @@ function runTurn(id, p) {
       if (has('hang_turn')) return;
       notify('turn/completed', { threadId: p.threadId, turn: turn(st, st === 'failed' ? { error: { message: 'fake model failure' } } : {}) });
     };
+    if (has('ws_flood') && !has('ws_flood_complete')) { pendingInterrupt = { turnId, finish }; return; }
     if (has('approval')) {
       pendingApproval = { threadId: p.threadId, turnId, finish };
       send({ id: 9001, method: 'item/commandExecution/requestApproval', params: { threadId: p.threadId, turnId, itemId: 'cmd-1', startedAtMs: 1, command: 'curl example.invalid' } });
@@ -199,7 +213,8 @@ rl.on('line', (line) => {
   }
   switch (msg.method) {
     case 'initialize':
-      log(`rpc initialize client=${p.clientInfo?.name} optOut=${(p.capabilities?.optOutNotificationMethods || []).length}`);
+      optOut = new Set(p.capabilities?.optOutNotificationMethods || []);
+      log(`rpc initialize client=${p.clientInfo?.name} optOut=${optOut.size} deltaOptOut=${optOut.has('item/agentMessage/delta') ? 'yes' : 'no'}`);
       if (has('init_error')) { send({ id: msg.id, error: { code: -32000, message: 'fake init failure' } }); break; }
       if (has('init_hang')) break;
       send({ id: msg.id, result: { userAgent: 'fake', codexHome: '/nonexistent', platformFamily: 'unix', platformOs: 'macos' } });
@@ -246,6 +261,7 @@ rl.on('line', (line) => {
       log(`rpc turn/interrupt thread=${p.threadId} turn=${p.turnId}`);
       send({ id: msg.id, result: {} });
       if (pendingApproval && pendingApproval.turnId === p.turnId) { const a = pendingApproval; pendingApproval = null; a.finish('interrupted'); }
+      if (pendingInterrupt && pendingInterrupt.turnId === p.turnId && !has('ws_ignore_interrupt')) { const a = pendingInterrupt; pendingInterrupt = null; a.finish('interrupted'); }
       break;
     case 'config/read': {
       log(`rpc config/read cwd=${p.cwd}`);

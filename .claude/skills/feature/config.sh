@@ -66,6 +66,7 @@ CODEX_BACKEND="app_server"
 CODEX_APP_SERVER_NODE_BIN="${CODEX_APP_SERVER_NODE_BIN:-node}"               # Node.js 18+ 실행 파일
 CODEX_APP_SERVER_RPC_TIMEOUT_SEC="${CODEX_APP_SERVER_RPC_TIMEOUT_SEC:-120}"   # initialize · thread/start · thread/resume · turn/start '응답' 대기 한도(초). turn/start 응답이 이 안에 없으면 불명(UNKNOWN)으로 멈춘다
 CODEX_APP_SERVER_TURN_TIMEOUT_SEC="${CODEX_APP_SERVER_TURN_TIMEOUT_SEC:-0}"   # turn 완료 대기 한도(초). 0 = 한도 없음(codex exec 와 같다). 넘으면 재전송 없이 불명(UNKNOWN)으로 멈춘다
+CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT="${CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT:-2000}"   # 최종 메시지가 공백 문자만 이만큼(자) 이어지면 turn 을 중단하고 결과를 쓰지 않는다(출력 폭주 감시, 재전송 없음). 0 = 끔
 # 프로젝트에 맞게 고쳐 쓴 .codex/hooks/worker_guard.sh 를 직접 검토한 뒤 등록하는 지문(sha256, 공백으로 여러 개). 비워 두면 배포본 가드만 통과한다.
 # 편집 역할의 필수 훅 게이트는 가드를 실행하지 않고 지문만 대조한다(references/codex-app-server.md). 이 줄이 없는 예전 config.sh 는 빈 값으로 동작한다.
 CODEX_APP_GUARD_REVIEWED_SHA256="${CODEX_APP_GUARD_REVIEWED_SHA256:-}"

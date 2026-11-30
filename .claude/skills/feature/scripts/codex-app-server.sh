@@ -86,6 +86,28 @@ codex_app_timeout_ms() { # 변수이름 기본값(초) → ms (정수가 아니�
   case "$v" in ''|*[!0-9]*) echo "[FAIL] ENV_ERROR: $1='$v' — 0 이상의 정수(초)여야 한다" >&2; return 1;; esac
   printf '%s' "$((v * 1000))"
 }
+codex_app_nonneg_int() { # 변수이름 기본값 → 값 (0 이상의 정수가 아니면 1)
+  local v="${!1:-$2}"
+  case "$v" in ''|*[!0-9]*) echo "[FAIL] ENV_ERROR: $1='$v' — 0 이상의 정수여야 한다" >&2; return 1;; esac
+  printf '%s' "$((10#$v))"
+}
+# 최종 메시지 공백 폭주 감시 사양(JSON) — 인자: 캐시의 opt-out 목록(JSON 배열). 출력 두 줄: 감시 사양, 서버에 보낼 opt-out 목록.
+# 한도가 0 보다 크면 opt-out 목록에서 item/agentMessage/delta 만 뺀다(후보 목록·preflight 캐시는 그대로 — 예전 캐시도 같은 결과다).
+# 캐시 목록에 delta 가 없으면 설치된 codex 가 그 알림을 내지 않는다는 뜻이다 — 감시는 꺼진 채(active:false) WARN 만 남긴다.
+codex_app_watchdog_spec() {
+  local opt="$1" chars grace active=false
+  chars="$(codex_app_nonneg_int CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT 2000)" || return 1
+  grace="$(codex_app_timeout_ms CODEX_APP_SERVER_WHITESPACE_GRACE_SEC 30)" || return 1
+  if [ "$chars" -gt 0 ]; then
+    if printf '%s' "$opt" | jq -e 'index("item/agentMessage/delta") != null' >/dev/null 2>&1; then
+      opt="$(printf '%s' "$opt" | jq -c 'map(select(. != "item/agentMessage/delta"))')" || return 1; active=true
+    else
+      echo "[WARN] 설치된 codex 가 item/agentMessage/delta 알림을 내지 않는다 — 최종 메시지 공백 폭주 감시(CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT)가 이 호출에서 동작하지 않는다." >&2
+    fi
+  fi
+  jq -nc --argjson c "$chars" --argjson g "$grace" --argjson a "$active" '{whitespace_run_chars:$c, grace_ms:$g, active:$a}' || return 1
+  printf '%s\n' "$opt"
+}
 
 # ---------- 사전 검사 (모델 0회) ----------
 # 설치된 codex 가 내는 프로토콜 스키마에서 이 런타임이 쓰는 메서드·필드를 확인한다. 특정 버전의 필드를 가정하지 않고, 없으면 실행 전에 멈춘다(무스키마·exec 대체 없음).
@@ -301,7 +323,7 @@ codex_app_result_reusable() { # record role model effort sandbox prompt_sha sche
 #           CODEX_APP_GATE_CODE(멈춘 사유 코드 — 호출자 진단용)
 codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
   local role="$1" kind="$2" key="$3" label="$4" schema="$5" base="$6" prompt="$7"
-  local model effort sandbox ledger rec st cv prompt_sha schema_sha inv baseline='null' opt disable_agents=false rpc_ms turn_ms pid prev_mode prev_kind required_hook='null'
+  local model effort sandbox ledger rec st cv prompt_sha schema_sha inv baseline='null' opt disable_agents=false rpc_ms turn_ms watchdog wd_out pid prev_mode prev_kind required_hook='null'
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cv="$(role_contract_version "$role")"
   case "$kind" in readonly) sandbox="read-only";; edit) sandbox="workspace-write";; *) echo "[FAIL] codex_app_begin: kind '$kind'" >&2; return 1;; esac
   # 읽기 전용 역할: 호출 전 작업 트리·index 를 먼저 잰다 — sandbox(read-only)가 1차 강제이고, 호출 뒤 대조가 2차 확인이다(native Agent 의 NATIVE_READONLY_VIOLATION 과 같은 뜻).
@@ -431,20 +453,22 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
   opt="$(jq -c '.opt_out_notifications // []' "$(codex_app_preflight_cache)" 2>/dev/null)"; [ -n "$opt" ] || opt='[]'
   rpc_ms="$(codex_app_timeout_ms CODEX_APP_SERVER_RPC_TIMEOUT_SEC 120)" || return 1
   turn_ms="$(codex_app_timeout_ms CODEX_APP_SERVER_TURN_TIMEOUT_SEC 0)" || return 1
+  wd_out="$(codex_app_watchdog_spec "$opt")" || return 1
+  watchdog="$(printf '%s\n' "$wd_out" | sed -n 1p)"; opt="$(printf '%s\n' "$wd_out" | sed -n 2p)"
   mkdir -p "$(dirname "$base")" || return 1
   printf '%s' "$prompt" > "$base.invocation-$inv.prompt.txt" || return 1
   jq -n --argjson v "$CODEX_APP_RECORD_VERSION" --arg inv "$inv" --arg key "$key" --arg role "$role" --arg kind "$kind" --arg label "$label" \
     --arg mode "$CODEX_APP_MODE" --arg tid "$CODEX_APP_THREAD" --arg root "$PROJECT_ROOT" --arg model "$model" --arg effort "$effort" --arg sandbox "$sandbox" \
     --arg cv "$cv" --argjson da "$disable_agents" --arg schema "$schema" --arg ss "$schema_sha" --arg pf "$base.invocation-$inv.prompt.txt" --arg ps "$prompt_sha" \
     --argjson pb "$(printf '%s' "$prompt" | wc -c | tr -d ' ')" --arg rt "$base.invocation-$inv.result.tmp" --arg ev "$base.appserver.jsonl" --arg sl "$base.appserver.sent.jsonl" \
-    --arg el "$base.stderr.log" --arg bin "$CODEX_BIN" --arg cver "$(jq -r '.codex_version // ""' "$(codex_app_preflight_cache)" 2>/dev/null)" --argjson opt "$opt" \
+    --arg el "$base.stderr.log" --arg bin "$CODEX_BIN" --arg cver "$(jq -r '.codex_version // ""' "$(codex_app_preflight_cache)" 2>/dev/null)" --argjson opt "$opt" --argjson wd "$watchdog" \
     --argjson rpc "$rpc_ms" --argjson turn "$turn_ms" --argjson base "$baseline" --argjson pid "$$" --arg pt "$pre_tree" --arg pi "$pre_index" --arg ov "$CODEX_APP_WORKER_POLICY_OVERRIDES" --argjson rh "$required_hook" --arg now "$(date -u '+%FT%TZ')" '
     { version:$v, backend:"app_server", state:"PREPARED", invocation_id:$inv, key:$key, role:$role, role_kind:$kind, label:$label,
       mode:$mode, thread_id:(if $tid=="" then null else $tid end), turn_id:null, project_root:$root, model:$model, effort:$effort, sandbox:$sandbox,
       approval_policy:"never", contract_version:$cv, disable_agents:$da, required_hook:$rh,
       agents_policy_overrides:(if $da then ($ov | split(" ") | map(select(length>0))) else [] end), schema_file:(if $schema=="" then null else $schema end), schema_sha256:$ss,
       prompt_file:$pf, prompt_sha256:$ps, prompt_bytes:$pb, result_tmp:$rt, events_log:$ev, sent_log:$sl, stderr_log:$el,
-      codex_bin:$bin, codex_version:$cver, opt_out_notifications:$opt, timeouts:{rpc_ms:$rpc, turn_ms:$turn, shutdown_ms:5000},
+      codex_bin:$bin, codex_version:$cver, opt_out_notifications:$opt, timeouts:{rpc_ms:$rpc, turn_ms:$turn, shutdown_ms:5000}, watchdog:$wd,
       usage_baseline:$base, runner_pid:$pid, pre_tree:(if $pt=="" then null else $pt end), pre_index:(if $pi=="" then null else $pi end),
       created_at:$now, updated_at:$now, history:[{state:"PREPARED", at:$now}] }' > "$rec.new-$inv" || return 1
   # 원자적 생성: 그 사이 다른 실행이 같은 key 의 기록을 만들었으면 덮어쓰지 않고 멈춘다.

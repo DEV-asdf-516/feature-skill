@@ -144,6 +144,7 @@ class AppServer {
       if (this.partialBytes > MAX_LINE_BYTES) { this.partial = []; this.partialBytes = 0; this.stats.parse_errors += 1; this.#log(this.events, '{"feature_skill_note":"line over size limit dropped"}'); this.onParseError('oversize'); }
     }
   }
+  note(obj) { this.#log(this.events, JSON.stringify({ feature_skill_note: obj })); }
   #log(stream, text) {
     if (!stream.write(`${text}\n`) && stream === this.events && this.child && !this.child.stdout.isPaused()) {
       this.child.stdout.pause(); stream.once('drain', () => this.child.stdout.resume());   // 디스크가 느리면 읽기를 멈춘다(메모리에 쌓지 않는다)
@@ -156,7 +157,8 @@ class AppServer {
     let msg;
     try { msg = JSON.parse(text); } catch { msg = undefined; }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) { this.stats.parse_errors += 1; this.#log(this.events, text); this.onParseError('not-json'); return; }
-    const r = redact(msg); this.#log(this.events, r.changed ? JSON.stringify(r.out) : text);
+    // 최종 메시지 delta 는 공백 폭주 감시용으로만 받는다 — 원문 로그에는 남기지 않는다(개수는 stats.by_method, 결과는 item/completed 가 원본이다)
+    if (msg.method !== 'item/agentMessage/delta') { const r = redact(msg); this.#log(this.events, r.changed ? JSON.stringify(r.out) : text); }
     if (typeof msg.method === 'string') {
       this.stats.by_method[msg.method] = (this.stats.by_method[msg.method] || 0) + 1;
       if (msg.id !== undefined && msg.id !== null) this.onServerRequest(msg); else this.onNotification(msg);
@@ -403,6 +405,9 @@ async function run(recFile) {
   const j = new Journal(recFile); const rec = j.rec;
   if (rec.state !== 'PREPARED') { diag(`기록 상태가 PREPARED 가 아님(${rec.state}) — 실행하지 않는다: ${recFile}`); return EXIT.USAGE; }
   const rpcMs = (rec.timeouts?.rpc_ms ?? 120000), turnMs = (rec.timeouts?.turn_ms ?? 0), graceMs = (rec.timeouts?.shutdown_ms ?? 5000);
+  // 최종 메시지 공백 폭주 감시: 같은 agentMessage item 안에서 공백 문자만 wsLimit 자 이상 이어지면 turn 을 중단한다(기록에 사양이 없거나 active 가 아니면 끈다)
+  const wsLimit = rec.watchdog?.active === true && Number.isInteger(rec.watchdog.whitespace_run_chars) ? rec.watchdog.whitespace_run_chars : 0;
+  const wsGraceMs = Number.isInteger(rec.watchdog?.grace_ms) ? rec.watchdog.grace_ms : 30000;
   let sent = false, server = null, finished = false, openedThread = null;   // openedThread: 이 호출이 열었거나 되살린 thread — 끝에 보관한다
   const notes = []; const note = (s) => { if (notes.length < MAX_NOTES) notes.push(clip(s, 300)); };
   const serverRequests = [];
@@ -511,6 +516,19 @@ async function run(recFile) {
           u.count += 1; u.final = { total, last, window: Number.isFinite(p.tokenUsage?.modelContextWindow) ? p.tokenUsage.modelContextWindow : null };
           break;
         }
+        case 'item/agentMessage/delta': {
+          if (wsLimit <= 0 || acc.degenerate || typeof p.delta !== 'string' || typeof p.itemId !== 'string') break;
+          if (!acc.wsRuns) acc.wsRuns = new Map();
+          const d = p.delta, tail = /\s*$/.exec(d)[0].length;
+          const run = tail === d.length ? (acc.wsRuns.get(p.itemId) || 0) + d.length : tail;   // 공백만인 조각은 이어 붙이고, 아니면 끝의 공백부터 다시 센다
+          if (acc.wsRuns.size < 4096 || acc.wsRuns.has(p.itemId)) acc.wsRuns.set(p.itemId, run);
+          if (run >= wsLimit) {
+            acc.degenerate = { item_id: p.itemId, whitespace_run_chars: run, limit: wsLimit, at: nowIso() };
+            server.note({ output_degenerate: acc.degenerate });
+            wake();
+          }
+          break;
+        }
         case 'turn/completed': if (!acc.completed) acc.completed = p.turn; wake(); break;
         case 'model/rerouted': acc.rerouted.push({ from: p.fromModel, to: p.toModel, reason: p.reason }); break;
         case 'error': if (acc.errors.length < 4) acc.errors.push({ message: clip(p.error?.message, 300), will_retry: p.willRetry === true }); break;
@@ -612,7 +630,7 @@ async function run(recFile) {
     const logParams = { ...params, input: [{ type: 'text', text_sha256: rec.prompt_sha256, text_bytes: Buffer.byteLength(prompt) }], outputSchema: schema ? { sha256: rec.schema_sha256 } : undefined };
     let startRes = null, startErr = null;
     const startP = server.request('turn/start', params, rpcMs, logParams).then((r) => { startRes = r; }, (e) => { startErr = e; }).finally(() => wake());
-    let turnTimer = null, timedOut = false, exitSeen = false;
+    let turnTimer = null, timedOut = false, exitSeen = false, degenTimer = null, degenInterrupted = false, degenTimedOut = false;
     if (turnMs > 0) turnTimer = setTimeout(() => { timedOut = true; wake(); }, turnMs);
 
     const unknown = (code, detail, patch) => finish('UNKNOWN', code, detail, EXIT.UNKNOWN, patch);
@@ -634,15 +652,22 @@ async function run(recFile) {
       }
       const acc = turnId ? turns.get(turnId) : null;
       if (acc?.completed) break;
-      if (timedOut) { if (turnId) server.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); return await unknown('CODEX_APP_SERVER_TURN_TIMEOUT', `${turnMs}ms 안에 turn/completed 없음`); }
+      // 공백 폭주: turn id 가 확정된 뒤 한 번만 중단을 보낸다. 유예 안에 turn 이 끝나면 아래 판정으로, 아니면 불명으로 멈춘다(서버 종료로 생성도 끊는다)
+      if (acc?.degenerate && !degenInterrupted) {
+        degenInterrupted = true;
+        server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {});
+        degenTimer = setTimeout(() => { degenTimedOut = true; wake(); }, wsGraceMs);
+      }
+      if (degenTimedOut) { clearTimeout(turnTimer); return await unknown('CODEX_APP_SERVER_OUTPUT_DEGENERATE', `최종 메시지가 공백만 ${acc.degenerate.whitespace_run_chars}자 이어져(한도 ${wsLimit}) turn/interrupt 를 보냈지만 ${wsGraceMs}ms 안에 turn/completed 가 없다`, { output_degenerate: acc.degenerate }); }
+      if (timedOut) { clearTimeout(degenTimer); if (turnId) server.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); return await unknown('CODEX_APP_SERVER_TURN_TIMEOUT', `${turnMs}ms 안에 turn/completed 없음`); }
       if (server.exited) {
         if (!exitSeen) { exitSeen = true; await startP; continue; }   // 종료 직전에 도착한 응답·완료 이벤트를 한 번 더 반영한 뒤에 판정한다
-        clearTimeout(turnTimer);
+        clearTimeout(turnTimer); clearTimeout(degenTimer);
         return await unknown('CODEX_APP_SERVER_EXITED', `turn 완료 전 서버 종료(exit ${server.exited.exit_code}, signal ${server.exited.signal})`, { usage: summarizeUsage(turnId ? turns.get(turnId)?.usage : null, j.rec, true) });
       }
       await waiter();
     }
-    clearTimeout(turnTimer);
+    clearTimeout(turnTimer); clearTimeout(degenTimer);
 
     // ---- 판정: 이 호출의 turn 에 결속된 관측만 쓴다 ----
     const acc = turns.get(turnId); const turn = acc.completed; const status = turn?.status;
@@ -660,6 +685,14 @@ async function run(recFile) {
     }
     if (subagent.length && ['completed', 'failed', 'interrupted'].includes(status)) return await finish('REJECTED', 'CODEX_APP_SERVER_SUBAGENT_OBSERVED',
       `하위 Agent 금지 확인을 지났는데 turn 중 하위 Agent 활동이 관측됐다(${subagent.map((x) => x.what).join('; ')}) — 결과를 쓰지 않는다`, EXIT.TURN_FAILED, base);
+    if (acc.degenerate) {
+      // 폭주를 감지한 turn 의 출력은 어느 상태로 끝났든 결과로 쓰지 않는다. 완료로 끝났으면 결과 거부, 실패·중단이면 결과 없음 확정, 그 밖은 불명이다.
+      base.output_degenerate = acc.degenerate;
+      const why = `최종 메시지가 공백만 ${acc.degenerate.whitespace_run_chars}자 이어졌다(한도 ${wsLimit}, item ${acc.degenerate.item_id}) — turn 을 중단했고 결과를 쓰지 않는다(turn.status=${status})`;
+      if (status === 'completed') return await finish('REJECTED', 'CODEX_APP_SERVER_OUTPUT_DEGENERATE', why, EXIT.TURN_FAILED, base);
+      if (status === 'failed' || status === 'interrupted') return await finish('TURN_FAILED', 'CODEX_APP_SERVER_OUTPUT_DEGENERATE', why, EXIT.TURN_FAILED, base);
+      return await unknown('CODEX_APP_SERVER_OUTPUT_DEGENERATE', why, base);
+    }
     if (status === 'failed') return await finish('TURN_FAILED', 'CODEX_APP_SERVER_TURN_FAILED', turn?.error?.message || 'turn failed', EXIT.TURN_FAILED, base);
     if (status === 'interrupted') return await finish(serverRequests.length ? 'REJECTED' : 'TURN_FAILED', serverRequests.length ? 'CODEX_APP_SERVER_REQUEST_DENIED' : 'CODEX_APP_SERVER_TURN_INTERRUPTED',
       serverRequests.length ? `서버 요청 ${serverRequests.map((r) => r.method).join(',')} 을 수락하지 않고 turn 을 중단했다` : 'turn interrupted', EXIT.TURN_FAILED, base);
@@ -724,6 +757,8 @@ async function reconcile(recFile) {
       return await done(say('TURN_FAILED', `turn 이 ${target.status} 로 끝났다 — 결과 없음`, { evidence }));
     }
     if (target.status !== 'completed') return await done(say('INSUFFICIENT_EVIDENCE', `turn.status=${target.status}`, { evidence }));
+    // 실행 중 최종 메시지 공백 폭주를 감지한 호출이다 — 완료로 기록돼 있어도 그 출력을 결과로 복구하지 않는다(실행 경로가 완료를 REJECTED 로 거부하는 것과 같은 뜻). 기록은 그대로 두고 버릴지는 사용자가 정한다.
+    if (rec.output_degenerate) return await done(say('OUTPUT_DEGENERATE', `이 호출은 최종 메시지가 공백만 ${rec.output_degenerate.whitespace_run_chars}자 이어져(한도 ${rec.output_degenerate.limit}) 중단됐다 — 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`, { evidence }));
     const acc = newTurnAcc();
     for (const it of items) if (it?.type === 'agentMessage' && typeof it.text === 'string') { const m = { id: it.id, text: it.text, phase: it.phase ?? null }; acc.messages += 1; acc.lastAny = m; if (m.phase === 'final_answer') acc.lastFinal = m; }
     const fin = pickFinal(acc);

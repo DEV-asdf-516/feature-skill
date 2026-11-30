@@ -15,6 +15,7 @@
 #   G 편집 역할의 필수 훅 게이트(hooks/list 로 등록·활성·신뢰 확인 — 워커·수정자·디자이너, 실패는 FAILED_BEFORE_SEND, linked worktree, 단독 판정 명령, 리뷰 루프·합의 루프)
 #   T 완료 분기 / B 세션·backend 변경 / I 격리·설치 / U 사용량 / L 리뷰 루프·합의 루프 통합(불명 편집 결과는 다음 리뷰어·검증자로 가지 않는다) / X 단독 명령(상대·절대·심볼릭 링크 경로, worktree 루트)
 #   A thread 보관(호출 끝 archive·재개 전 unarchive — 표시 정리라 판정 불변, 불명은 보관하지 않음)
+#   W 최종 메시지 공백 폭주 감시(감지 → turn/interrupt, 결과 불수용, 재전송 없음)
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,7 +97,8 @@ ro_call h1 "$TMP/side/h1.json" > "$TMP/h1.log" 2>&1 || { cat "$TMP/h1.log"; fail
 [ "$(jq -c . "$TMP/side/h1.json")" = '{"ok":true}' ] || fail "H1: 결과 JSON 불일치: $(cat "$TMP/side/h1.json")"
 [ "$(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)" = "initialize initialized thread/start turn/start thread/archive" ] \
   || fail "H1: 프로토콜 순서 불일치: $(grep '^rpc ' "$FAKE_LOG" | awk '{print $2}' | paste -sd' ' -)"
-grep -q '^rpc initialize client=feature-skill optOut=[1-9]' "$FAKE_LOG" || fail "H1: 델타 알림 opt-out 이 전달되지 않음: $(grep '^rpc initialize' "$FAKE_LOG")"
+# 기본 설정은 최종 메시지 공백 폭주 감시(CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT=2000)가 켜져 있어 agentMessage delta 만 구독한다(한도 0 의 종전 opt-out 은 W5)
+grep -q '^rpc initialize client=feature-skill optOut=1 deltaOptOut=no$' "$FAKE_LOG" || fail "H1: 기본 감시 설정에서 agentMessage delta 만 구독하고 나머지 후보(reasoning delta)는 opt-out 해야 한다: $(grep '^rpc initialize' "$FAKE_LOG")"
 [ "$(state_of h1)" = CONSUMED ] || fail "H1: 기록 상태가 CONSUMED 가 아님: $(state_of h1)"
 [ "$(jq -r '[.history[].state] | join(">")' "$(rec h1)")" = "PREPARED>THREAD_READY>SEND_UNCONFIRMED>RUNNING>RESULT_READY>CONSUMED" ] \
   || fail "H1: 상태 전이 기록 불일치: $(jq -c '.history' "$(rec h1)")"
@@ -1167,6 +1169,74 @@ FAKE_SCENARIO=settings_model ro_call a8 "$TMP/side/a8.json" > "$TMP/a8.log" 2>&1
   || fail "A8: 상태/코드/보관 불일치: $(state_of a8) $(code_of a8) archived=$(th_archived thr-1)"
 [ "$(execs)" -eq 0 ] || fail "A: codex exec 가 호출됨"
 pass "A1~A8: 호출이 연 thread 는 끝에 보관(실패는 WARN·기록만, 판정 불변), 재개는 원장 id 로 되살린 뒤(목록 조회 없음), 되살리지 못하면 재개 거부로 모델 0회 실패, 응답 없음은 멈춤, 불명은 보관 안 함, 전송 전 실패도 보관"
+
+# ===== W: 최종 메시지 공백 폭주 감시(출력 스키마 JSON 이 공백만 계속 내는 퇴화) — 감지하면 turn 을 중단하고 결과를 쓰지 않는다, 재전송 없음 =====
+interrupts() { grep -c '^rpc turn/interrupt ' "$FAKE_LOG" || true; }
+evlog() { jq -r '.events_log' "$(rec "$1")"; }
+# W1: 여러 delta 에 걸쳐 공백이 누적돼 기본 한도(2000)를 넘음 → interrupt 1회 → interrupted 로 끝남 → TURN_FAILED, 결과·세션 없음
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO=ws_flood ro_call w1 "$TMP/side/w1.json" > "$TMP/w1.log" 2>&1 && fail "W1: 공백 폭주 turn 이 성공"
+[ "$(state_of w1)" = TURN_FAILED ] && [ "$(code_of w1)" = CODEX_APP_SERVER_OUTPUT_DEGENERATE ] || { cat "$TMP/w1.log"; fail "W1: 상태/코드 불일치: $(state_of w1) $(code_of w1)"; }
+[ "$(turns)" -eq 1 ] && [ "$(interrupts)" -eq 1 ] || fail "W1: turn/start $(turns)회·turn/interrupt $(interrupts)회 — 각각 1회여야 한다"
+[ ! -f "$TMP/side/w1.json" ] && [ ! -f .agent-work/.session-w1.codex.json.new ] || fail "W1: 결과·세션이 생김"
+grep -q '^rpc initialize .* optOut=1 deltaOptOut=no$' "$FAKE_LOG" || fail "W1: 감시 중인데 delta 를 opt-out 했다: $(grep '^rpc initialize' "$FAKE_LOG")"
+jq -e '.watchdog == {whitespace_run_chars:2000, grace_ms:30000, active:true} and .output_degenerate.whitespace_run_chars >= 2000 and .output_degenerate.item_id == "m-1"' "$(rec w1)" >/dev/null \
+  || fail "W1: 기록의 감시 사양·감지 정보 불일치: $(jq -c '{watchdog, output_degenerate}' "$(rec w1)")"
+grep -q '"feature_skill_note":{"output_degenerate"' "$(evlog w1)" && ! grep -q '"item/agentMessage/delta"' "$(evlog w1)" || fail "W1: 이벤트 로그에 감지 메모가 없거나 delta 원문이 남음"
+[ "$(grep -c . .agent-work/usage.jsonl)" -eq 1 ] || fail "W1: usage 행이 1개가 아님"
+# W2: 서버가 중단을 받아들이지 않음 → 유예 뒤 UNKNOWN(서버 종료로 생성도 끊는다), thread 보관 안 함, 재실행은 모델 0회
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 CODEX_APP_SERVER_WHITESPACE_GRACE_SEC=1 FAKE_SCENARIO=ws_flood,ws_ignore_interrupt ro_call w2 "$TMP/side/w2.json" > "$TMP/w2.log" 2>&1 && fail "W2: 중단되지 않은 폭주 turn 이 성공"
+[ "$(state_of w2)" = UNKNOWN ] && [ "$(code_of w2)" = CODEX_APP_SERVER_OUTPUT_DEGENERATE ] && [ "$(interrupts)" -eq 1 ] && ! grep -q '^rpc thread/archive' "$FAKE_LOG" \
+  || { cat "$TMP/w2.log"; fail "W2: 상태/코드/중단/보관 불일치: $(state_of w2) $(code_of w2) interrupts=$(interrupts)"; }
+jq -e '.server.forced != null or .server.exit_code != null or .server.signal != null' "$(rec w2)" >/dev/null || fail "W2: 서버 종료 정보가 기록에 없음: $(jq -c .server "$(rec w2)")"
+: > "$FAKE_LOG"
+FAKE_SCENARIO=ws_flood ro_call w2 "$TMP/side/w2.json" > "$TMP/w2b.log" 2>&1 && fail "W2: 불명 기록 위 재실행이 성공"
+[ "$(turns)" -eq 0 ] || fail "W2: 불명 기록 위 재실행이 새 turn 을 보냈다(자동 재전송)"
+# W3: 감지 뒤 서버가 completed 로 끝냄 → 결과 거부(REJECTED), 결과 파일 없음
+reset_case
+FAKE_SCENARIO=ws_flood_complete ro_call w3 "$TMP/side/w3.json" > "$TMP/w3.log" 2>&1 && fail "W3: 감지된 turn 의 완료 결과를 썼다"
+[ "$(state_of w3)" = REJECTED ] && [ "$(code_of w3)" = CODEX_APP_SERVER_OUTPUT_DEGENERATE ] && [ ! -f "$TMP/side/w3.json" ] || fail "W3: 상태/코드/결과 불일치: $(state_of w3) $(code_of w3)"
+# W4: 한도보다 짧은 공백 덩어리(글자로 끊김)는 정상 완료
+reset_case
+FAKE_WS_CHARS=1500 FAKE_SCENARIO=ws_below ro_call w4 "$TMP/side/w4.json" > "$TMP/w4.log" 2>&1 || { cat "$TMP/w4.log"; fail "W4: 한도 미만 공백에서 실패"; }
+[ "$(jq -c . "$TMP/side/w4.json")" = '{"ok":true}' ] && [ "$(interrupts)" -eq 0 ] && jq -e '.output_degenerate == null' "$(rec w4)" >/dev/null || fail "W4: 한도 미만 공백을 폭주로 봤다"
+# W5: 한도 0 = 감시 끔 — delta 를 종전대로 opt-out 하고 폭주 뒤 완료도 결과로 쓴다(종전 동작)
+reset_case
+CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT=0 FAKE_SCENARIO=ws_flood_complete ro_call w5 "$TMP/side/w5.json" > "$TMP/w5.log" 2>&1 || { cat "$TMP/w5.log"; fail "W5: 감시를 끈 호출이 실패"; }
+grep -q '^rpc initialize .* optOut=2 deltaOptOut=yes$' "$FAKE_LOG" && jq -e '.watchdog.active == false and (.state == "CONSUMED" or .state == "RESULT_READY")' "$(rec w5)" >/dev/null && [ "$(interrupts)" -eq 0 ] \
+  || fail "W5: 감시를 껐는데 delta 를 구독했거나 중단함: $(grep '^rpc initialize' "$FAKE_LOG") $(jq -c '{state, watchdog}' "$(rec w5)")"
+# W6: 설정 값 오류 → 전송 전 실패(모델 0회)
+reset_case
+CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT=abc ro_call w6 "$TMP/side/w6.json" > "$TMP/w6.log" 2>&1 && fail "W6: 잘못된 한도 값으로 실행됨"
+expect_fail W6 "$TMP/w6.log" "CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT='abc'"
+[ "$(turns)" -eq 0 ] && [ "$(spawns)" -eq 0 ] || fail "W6: 설정 오류인데 서버를 띄웠다"
+# W7: 설치된 codex 가 delta 알림을 내지 않음 → WARN, 감시 꺼짐(active:false), 호출은 종전대로
+reset_case; rm -f .agent-work/.codex-app-server-preflight.json
+FAKE_SCHEMA_DROP=item/agentMessage/delta ro_call w7 "$TMP/side/w7.json" > "$TMP/w7.log" 2>&1 || { cat "$TMP/w7.log"; fail "W7: delta 미지원 codex 에서 호출 실패"; }
+grep -q 'item/agentMessage/delta 알림을 내지 않는다' "$TMP/w7.log" && jq -e '.watchdog.active == false' "$(rec w7)" >/dev/null || fail "W7: 미지원 경고 또는 active:false 기록 없음"
+rm -f .agent-work/.codex-app-server-preflight.json
+# W8: 설정한 한도가 실제 기준이다 — 폭주량(3000)보다 큰 한도(5000)면 감지하지 않고 turn 한도에서 멈춘다(감지 코드 아님)
+reset_case
+CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT=5000 CODEX_APP_SERVER_TURN_TIMEOUT_SEC=2 FAKE_SCENARIO=ws_flood ro_call w8 "$TMP/side/w8.json" > "$TMP/w8.log" 2>&1 && fail "W8: 끝나지 않는 turn 이 성공"
+[ "$(state_of w8)" = UNKNOWN ] && [ "$(code_of w8)" = CODEX_APP_SERVER_TURN_TIMEOUT ] && jq -e '.output_degenerate == null and .watchdog.whitespace_run_chars == 5000' "$(rec w8)" >/dev/null \
+  || fail "W8: 한도 미만 폭주를 감지했거나 설정 한도가 기록되지 않음: $(state_of w8) $(code_of w8)"
+# W9: 감지 뒤 유예 안에 turn/completed 가 오지 않아 UNKNOWN 이 됐지만 thread 기록에는 그 turn 이 completed 로 남은 경우 —
+#     reconcile 은 결과로 복구하지 않는다(실행 경로의 W3 거부와 같은 뜻). 기록 그대로, 결과 없음, 재실행은 불명으로 멈추고 새 turn 없음
+reset_case
+CODEX_APP_SERVER_WHITESPACE_GRACE_SEC=1 FAKE_SCENARIO=ws_flood_complete,hang_turn ro_call w9 "$TMP/side/w9.json" > "$TMP/w9.log" 2>&1 && fail "W9: 완료 이벤트 없이 멈춘 폭주 turn 이 성공"
+[ "$(state_of w9)" = UNKNOWN ] && [ "$(code_of w9)" = CODEX_APP_SERVER_OUTPUT_DEGENERATE ] && jq -e '.output_degenerate.whitespace_run_chars >= 2000' "$(rec w9)" >/dev/null \
+  || { cat "$TMP/w9.log"; fail "W9: 상태/코드/감지 기록 불일치: $(state_of w9) $(code_of w9)"; }
+cp "$(rec w9)" "$TMP/w9-record.json"
+verdict="$(cli reconcile w9 2>"$TMP/w9r.err")" || { cat "$TMP/w9r.err"; fail "W9: reconcile 실행 실패"; }
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = OUTPUT_DEGENERATE ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.turn_status')" = completed ] \
+  || fail "W9: 폭주를 감지한 호출의 완료 turn 을 reconcile 이 복구 대상으로 봤다: $verdict"
+cmp -s "$(rec w9)" "$TMP/w9-record.json" && [ ! -f "$TMP/side/w9.json" ] && [ "$(turns)" -eq 1 ] || fail "W9: reconcile 이 기록을 바꿨거나 결과·새 turn 이 생김"
+ro_call w9 "$TMP/side/w9.json" > "$TMP/w9b.log" 2>&1 && fail "W9: 불명 기록 위 재실행이 성공"
+expect_fail W9 "$TMP/w9b.log" CODEX_TURN_UNCERTAIN
+[ "$(turns)" -eq 1 ] && [ ! -f "$TMP/side/w9.json" ] || fail "W9: 재실행이 새 turn 을 보냈거나 결과를 썼다"
+[ "$(execs)" -eq 0 ] || fail "W: codex exec 가 호출됨"
+pass "W1~W9: 공백 폭주(여러 delta 누적) 감지 → interrupt 1회·결과 없음(TURN_FAILED), 중단 불응은 유예 뒤 UNKNOWN·재실행 모델 0회, 감지 뒤 완료는 결과 거부, 한도 미만은 정상, 한도 0 은 종전 동작, 값 오류는 전송 전 실패, delta 미지원은 WARN·감시 꺼짐, 설정 한도가 실제 기준(W8), 불명 뒤 reconcile 은 완료 출력을 복구하지 않음(W9)"
 
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====
 rm -rf "$TMP"
