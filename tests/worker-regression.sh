@@ -12,7 +12,10 @@
 #   touch .claude/ALLOW_REAL_LLM_REGRESSION        # 유료 실행 1회 승인 (사용자 지시 후에만)
 #   bash tests/worker-regression.sh                 # 전 사례
 #   bash tests/worker-regression.sh case-05-...     # 사례 하나만
+#   bash tests/worker-regression.sh -j 3            # 사례를 동시에 3개까지 (기본 1 = 직렬, 최대 4). -j 는 맨 앞에 둔다
 # 비용: 사례당 실제 워커 호출 1회. 워커가 실패하거나 UNDECIDED 를 잘못 내면 그대로 FAIL (재호출·수정자 없음).
+# 병렬(-j 2 이상): 첫 사례를 혼자 먼저 돌려 실행 오류(픽스처 전제 실패·ENV_ERROR)가 없을 때만 나머지를 띄운다.
+#   사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, usage·wall-clock 요약은 사례 순서로 모은다(tests/regression-pool.sh).
 # 픽스처: tests/worker-cases/case-*/ — base/(HEAD 커밋: src·run-tests.sh·선택 conventions.md), .agent-work/(합의 완료로 취급하는 문서 +
 #   feature-scope.json + implementation-units.json — unit 은 정확히 하나), expected.json, 선택 assert.py(lib/javacheck.py 사용).
 # 산출물: <작업 디렉터리>/<case>/ 에 temp 저장소 전체(.agent-work/units/<id>/worker-result.json·worker-before/after.tree·워커 원문 로그·
@@ -24,6 +27,9 @@ CASES_DIR="$SOURCE_ROOT/tests/worker-cases"
 LIB_DIR="$CASES_DIR/lib"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
 SRC_RUNTIME_LIB="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime.sh"
+# 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
+source "$SOURCE_ROOT/tests/regression-pool.sh"
+regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
 
 # 사례 이름 인자는 승인 파일을 소모하기 전에 검사한다 (오타·셸 주석 잔재 '#' 로 승인이 낭비되지 않게)
 if [ -n "${1:-}" ] && [ ! -f "$CASES_DIR/$1/expected.json" ]; then
@@ -169,15 +175,16 @@ invoke_unit_in_target() { # unit-id  (cwd = temp 저장소)
   log "워커 DONE (unit $id)"
 }
 
-pass=0; fail=0; selected=0; failed_cases=()
-mark_fail() { echo "  [FAIL] $1"; fail=$((fail + 1)); failed_cases+=("$name"); }
+mark_fail() { echo "  [FAIL] $1"; }
 : > "$SCRATCH/usage.jsonl"
 : > "$SCRATCH/durations.tsv"
 
-for case_dir in "$CASES_DIR"/case-*/; do
-  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
-  [ -z "${1:-}" ] || [ "$1" = "$name" ] || continue
-  selected=$((selected + 1))
+# 사례 하나 — 실행기(tests/regression-pool.sh)가 서브셸로 부른다. 집계는 결과 파일(regression_result)과
+# 사례별 usage·wall-clock 파일($SCRATCH/<case>.usage.jsonl · .duration)로만 한다 — 동시에 도는 사례가 같은 파일에 덧붙이지 않는다.
+run_worker_case() { # case_dir
+  local case_dir="$1" name expected expected_status expected_exit target cfg unit_count unit_id targeted_test unit_dir
+  local t0 t1 wall rc result before_tree after_tree actual_status kind added allowed extra f pat trc arc line i
+  name="$(basename "$case_dir")"
   expected="$case_dir/expected.json"
   expected_status="$(jq -r '.expected_status' "$expected")"
   expected_exit="$(jq -r '.expected_exit' "$expected")"
@@ -193,11 +200,11 @@ for case_dir in "$CASES_DIR"/case-*/; do
   cp "$case_dir/.agent-work/"* "$target/.agent-work/"
   : > "$target/.agent-work/decisions.md"
   unit_count="$(jq '.units|length' "$target/.agent-work/implementation-units.json")"
-  if [ "$unit_count" != 1 ]; then mark_fail "픽스처 오류: unit 은 정확히 하나여야 함 ($unit_count)"; continue; fi
+  if [ "$unit_count" != 1 ]; then echo "=== $name ==="; mark_fail "픽스처 오류: unit 은 정확히 하나여야 함 ($unit_count)"; regression_result ERROR; return 0; fi
   unit_id="$(jq -r '.units[0].id' "$target/.agent-work/implementation-units.json")"
   targeted_test="$(jq -r '.units[0].targeted_test' "$target/.agent-work/implementation-units.json")"
   unit_dir="$target/.agent-work/units/$unit_id"
-  if ! fake_impl_consensus_pass "$target" 2>"$target.setup.err"; then mark_fail "픽스처 전제 오류: $(cat "$target.setup.err")"; continue; fi
+  if ! fake_impl_consensus_pass "$target" 2>"$target.setup.err"; then echo "=== $name ==="; mark_fail "픽스처 전제 오류: $(cat "$target.setup.err")"; regression_result ERROR; return 0; fi
 
   echo "=== $name (기대 $expected_status, unit $unit_id) ==="
   t0="$(date +%s)"
@@ -206,9 +213,9 @@ for case_dir in "$CASES_DIR"/case-*/; do
   rc=$?
   set -e
   t1="$(date +%s)"; wall=$((t1 - t0))
-  printf '%s\t%s\n' "$name" "$wall" >> "$SCRATCH/durations.tsv"
+  printf '%s\t%s\n' "$name" "$wall" > "$SCRATCH/$name.duration"
   cp "$target.run.log" "$target/run.log" 2>/dev/null || true
-  [ -f "$target/.agent-work/usage.jsonl" ] && jq -c --arg case "$name" '. + {regression_case:$case}' "$target/.agent-work/usage.jsonl" >> "$SCRATCH/usage.jsonl"
+  if [ -f "$target/.agent-work/usage.jsonl" ]; then jq -c --arg case "$name" '. + {regression_case:$case}' "$target/.agent-work/usage.jsonl" > "$SCRATCH/$name.usage.jsonl"; fi
   result="$unit_dir/worker-result.json"
   before_tree=""; after_tree=""
   [ -f "$unit_dir/worker-before.tree" ] && before_tree="$(cat "$unit_dir/worker-before.tree")"
@@ -263,25 +270,51 @@ for case_dir in "$CASES_DIR"/case-*/; do
   fi
 
   if [ "${#failures[@]}" -eq 0 ]; then
-    echo "  [OK]  (${wall}s)"; pass=$((pass + 1))
+    echo "  [OK]  (${wall}s)"; regression_result PASS
   else
     mark_fail "${failures[0]}"
     for ((i = 1; i < ${#failures[@]}; i++)); do echo "         ${failures[$i]}"; done
     echo "         actual: status=$actual_status exit=$rc undecided=$(jq -c '[.undecided[]? | {kind,location}]' "$result" 2>/dev/null || echo '결과 없음')"
-    [ -f "$target/diff.patch" ] && echo "         diff: $target/diff.patch"
+    if [ -f "$target/diff.patch" ]; then echo "         diff: $target/diff.patch"; fi
     echo "         repo: $target (run.log, .agent-work/units/$unit_id/worker-*.log, worker-result.json)"
+    # 워커 ENV_ERROR(exit 1)를 기대하지 않은 사례의 exit 1 은 판정이 아니라 실행 오류다(병렬 첫 사례 확인이 이것으로 멈춘다)
+    if [ "$rc" = 1 ] && [ "$expected_exit" != 1 ]; then regression_result ERROR; else regression_result FAIL; fi
   fi
+}
+
+selected_names=""; case_dirs=()   # 사례 경로는 배열이다 — 저장소 경로에 공백이 있어도 갈라지지 않는다(이름만 공백 구분 목록)
+for case_dir in "$CASES_DIR"/case-*/; do
+  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
+  [ -z "${1:-}" ] || [ "$1" = "$name" ] || continue
+  selected_names="$selected_names $name"; case_dirs+=("$case_dir")
 done
-if [ "$selected" -eq 0 ]; then
+if [ -z "$selected_names" ]; then
   echo "[FAIL] 일치하는 회귀 사례가 없음: ${1:-$CASES_DIR/case-*}" >&2; exit 1
 fi
+echo "동시 실행: $REGRESSION_JOBS"
+regression_run_cases run_worker_case "${case_dirs[@]}"   # 평범한 명령으로 부른다('|| …' 문맥이면 사례 서브셸의 set -e 가 꺼진다)
+
+selected=0; pass=0; fail=0; invalid=0; notrun=0; failed_list=""; target=""
+for name in $selected_names; do
+  selected=$((selected + 1))
+  # 사례 순서로 모은다(끝난 순서와 무관) — 아래 usage·wall-clock 출력은 직렬 실행 때와 같은 순서다
+  if [ -f "$SCRATCH/$name.usage.jsonl" ]; then cat "$SCRATCH/$name.usage.jsonl" >> "$SCRATCH/usage.jsonl"; fi
+  if [ -f "$SCRATCH/$name.duration" ]; then cat "$SCRATCH/$name.duration" >> "$SCRATCH/durations.tsv"; fi
+  if [ -f "$SCRATCH/$name/.claude/skills/feature/scripts/lib/bootstrap.sh" ]; then target="$SCRATCH/$name"; fi
+  if [ ! -f "$SCRATCH/$name.rc" ]; then notrun=$((notrun + 1)); fail=$((fail + 1)); failed_list="$failed_list $name"; continue; fi
+  case "$(regression_status_of "$name")" in
+    PASS) pass=$((pass + 1));;
+    ERROR) invalid=$((invalid + 1)); fail=$((fail + 1)); failed_list="$failed_list $name";;
+    *) fail=$((fail + 1)); failed_list="$failed_list $name";;
+  esac
+done
 
 # ---------- usage (production usage.jsonl 재사용 — 새 telemetry 없음) ----------
 echo; echo "usage ($SCRATCH/usage.jsonl — 각 temp 저장소의 .agent-work/usage.jsonl 을 모은 것):"
-if [ -s "$SCRATCH/usage.jsonl" ]; then
+if [ -s "$SCRATCH/usage.jsonl" ] && [ -n "$target" ]; then
   # 행 단위: usage schema v3 필드 그대로 (cost_usd = provider 보고값, codex 는 null / estimated_cost_usd = 가격표 추정, claude 는 null)
   jq -r '"  \(.regression_case): \(.cli) \(.model) exit=\(.exit_code) tokens_total=\(.tokens_total // "n/a") input_effective=\(.input_effective // "n/a") output=\(.output // "n/a") reported_cost_usd=\(.cost_usd // "n/a") estimated_cost_usd=\(.estimated_cost_usd // "n/a") duration_ms=\(.duration_ms // "n/a")"' "$SCRATCH/usage.jsonl"
-  # 합계: config.sh 의 usage_summary 재사용 — 비용 집계 공식을 여기서 복제하지 않는다. 마지막 사례의 config.sh(TEST_CMD/LINT_CMD 만 true) 를 source 한다.
+  # 합계: config.sh 의 usage_summary 재사용 — 비용 집계 공식을 여기서 복제하지 않는다. 설치가 끝난 마지막 사례의 config.sh(TEST_CMD/LINT_CMD 만 true) 를 source 한다.
   summary_json="$(cd "$target" && source .claude/skills/feature/scripts/lib/bootstrap.sh && usage_summary "$SCRATCH/usage.jsonl")"
   printf '%s' "$summary_json" | jq -r '"  합계: invocations=\(.invocations) tokens_total=\(.input_uncached + .cache_read + .cache_write + .output) input_effective=\(.input_uncached + .cache_read + .cache_write) output=\(.output) reasoning_output=\(.reasoning_output) reported_cost_usd=\(.reported_cost_usd) estimated_cost_usd=\(.estimated_cost_usd) combined_cost_usd_estimate=\(.combined_cost_usd_estimate) cost_unknown_invocations=\(.cost_unknown_invocations)"'
 else
@@ -289,5 +322,5 @@ else
 fi
 echo "  wall-clock(초, 워커 호출 + 사후 게이트):"; awk -F'\t' '{printf "    %s: %ss\n", $1, $2}' "$SCRATCH/durations.tsv"
 
-echo; echo "통과 $pass / 실패 $fail"
-[ "$fail" -eq 0 ] || { printf '  - %s\n' "${failed_cases[@]}"; echo "실패 사례의 temp 저장소·워커 로그·결과 JSON: $SCRATCH/<case>/"; exit 1; }
+echo; echo "통과 $pass / 실패 $fail (실행 오류 $invalid / 미실행 $notrun)"
+[ "$fail" -eq 0 ] || { for name in $failed_list; do echo "  - $name"; done; echo "실패 사례의 temp 저장소·워커 로그·결과 JSON: $SCRATCH/<case>/"; exit 1; }

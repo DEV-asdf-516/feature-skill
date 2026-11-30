@@ -8,11 +8,12 @@
 #   B. 가짜 DONE 워커 → run_worker exit 0 / status DONE (case-07 은 UNDECIDED 기대라 하네스가 그 불일치를 정확히 보고)
 #   C. provenance 가드 불변: PASS 리뷰를 BLOCK 으로 바꾸면 같은 헬퍼가 즉시 false — 하네스가 가드를 우회하지 않았다
 #   D. usage summary: usage_summary(schema v3) 재사용 — codex 행 reported=null 이어도 estimated/combined 가 0 이 아니고 cost_unknown=0
+#   저장소 사본 경로에 공백이 있다 — A·B 가 통과하면 하네스가 사례 경로를 공백으로 가르지 않는다는 뜻이다
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
-COPY="$TMP/repo"; mkdir -p "$COPY" "$TMP/bin" "$TMP/state"
+COPY="$TMP/re po"; mkdir -p "$COPY" "$TMP/bin" "$TMP/state"   # 저장소 경로에 공백 — 하네스의 사례 경로 목록이 경로를 가르지 않는다(옛 공백 구분 목록은 여기서 ERROR)
 fail() { echo "[FAIL] $1" >&2; echo "   작업 디렉터리: $TMP" >&2; exit 1; }
 pass() { echo "[OK] $1"; }
 for bin in jq uuidgen envsubst git python3 javac java; do command -v "$bin" >/dev/null 2>&1 || fail "'$bin' 미설치"; done

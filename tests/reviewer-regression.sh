@@ -4,8 +4,10 @@
 # 사용법:
 #   bash tests/reviewer-regression.sh                 # 전 사례
 #   bash tests/reviewer-regression.sh case-03-...     # 사례 하나만
+#   bash tests/reviewer-regression.sh -j 3            # 사례를 동시에 3개까지 (기본 1 = 직렬, 최대 4). -j 는 맨 앞에 둔다
 #   bash tests/reviewer-regression.sh compare <reviewer-round-json> <expected.json>   # 결과 파일만 대조
 # 비용: 사례당 실제 리뷰어 호출 1회(Round 2 사례도 1회 — Round 1 리뷰와 수정자는 고정 픽스처로 대체).
+# 병렬(-j 2 이상): 첫 사례를 혼자 먼저 돌려 실행 오류가 없을 때만 나머지를 띄운다. 사례 출력은 끝난 순서대로 사례 단위로 묶여 나온다(tests/regression-pool.sh).
 # 대조 기준: verdict 일치 + issues 개수 일치 + expected.issues 각각을 만족하는 이슈 존재.
 #   expected 이슈 필드는 정확 일치(action, category …) 또는 `<field>_any_of` 배열로 허용 집합을 준다.
 # 픽스처: base/(HEAD 커밋) → changed/(워커 결과 작업 트리). Round 2 사례는 changed/ 가 Round 1 시점이고
@@ -16,6 +18,9 @@ set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/reviewer-cases"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
+# 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
+source "$SOURCE_ROOT/tests/regression-pool.sh"
+regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
 
 compare() { # result.json expected.json → 0 일치 / 1 불일치 (차이는 stdout)
   jq -e --slurpfile exp "$2" '
@@ -89,8 +94,34 @@ else
   SCRATCH="$(mktemp -d)"
 fi
 echo "작업 디렉터리: $SCRATCH (결과 JSON·로그 보존)"
-pass=0; fail=0; selected=0; failed_cases=()
-mark_fail() { echo "  [FAIL] $1"; fail=$((fail + 1)); failed_cases+=("$name"); }
+mark_fail() { echo "  [FAIL] $1"; }
+
+# DOC_GAP 사례의 전제: 리뷰어 DOC_GAP 을 기록하는 _doc_gap_write 는 impl 문서가 승인된 상태(consensus-impl.json PASS 가
+# 현재 입력 지문에 유효)를 요구한다. 픽스처 문서를 "합의 완료로 간주" 하는 것만으로는 그 기록이 거부돼 exit 1 로 끝난다.
+# 워커 회귀(tests/worker-regression.sh)의 fake_impl_consensus_pass 와 같은 방식으로 production consensus-loop.sh 를
+# 가짜 검증자(PASS 리뷰를 -o 경로에 씀)로 한 번 돌려 러너가 인정하는 체크포인트를 만든다. 검증·지문 로직은 복제하지 않는다.
+SRC_RUNTIME_LIB="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime.sh"
+VALIDATOR_CONTRACT_CFG="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$SRC_RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
+[ -n "$VALIDATOR_CONTRACT_CFG" ] || { echo "[FAIL] scripts/lib/runtime.sh 의 VALIDATOR_CONTRACT_VERSION 을 읽지 못함" >&2; exit 1; }
+FAKE_PASS_CODEX="$SCRATCH/fake-codex-pass"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'out=""; while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; *) shift;; esac; done' \
+  '[ -n "$out" ] || exit 9' \
+  'printf '\''{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}\n'\'' "$FAKE_PASS_CONTRACT" > "$out"' \
+  > "$FAKE_PASS_CODEX"
+chmod +x "$FAKE_PASS_CODEX"
+fake_impl_consensus_pass() { # target-root → 0 성공 / 1 실패(메시지 stderr). 로그는 저장소 밖(target 의 형제 파일)
+  local root="$1" cfg="$1/.claude/skills/feature/config.sh"
+  # sed 의 백업 파일이 원본 보관본이다 — 합의 루프 뒤 그대로 되돌린다(리뷰어·수정자 호출은 케이스별 래퍼로)
+  sed -i.fixture-keep "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_PASS_CODEX\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|" "$cfg"
+  if ! (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT_CFG" FEATURE_LIVE_TEE=1 bash .claude/skills/feature/scripts/consensus-loop.sh impl) > "$root.consensus-setup.log" 2>&1; then
+    mv "$cfg.fixture-keep" "$cfg"; echo "impl 합의 PASS 체크포인트 생성 실패 — $root.consensus-setup.log" >&2; return 1
+  fi
+  mv "$cfg.fixture-keep" "$cfg"
+  (cd "$root" && source .claude/skills/feature/scripts/lib/bootstrap.sh && consensus_pass_current impl) \
+    || { echo "impl 합의 PASS 가 현재 입력 지문에 유효하지 않음(production consensus_pass_current) — $root/.agent-work/consensus-impl.json" >&2; return 1; }
+}
 
 # 실제 CLI 래퍼: Claude Code 세션 안에서 돌릴 때 중첩 실행 차단 변수를 지운다(밖에서는 무해). codex 도 같은 형태로 감싼다.
 # 호출 카운터와 픽스처는 저장소 밖(target 의 형제 디렉터리)에 둔다 — 저장소 안에 두면 리뷰 중 작업 트리 지문이 바뀐다.
@@ -113,6 +144,9 @@ EOF
 set -euo pipefail
 kind="\$1"; shift
 is_reviewer=0; out=""
+# CLI 능력 확인(--help/--version — 예: codex exec resume --help)은 역할 호출이 아니다. 실제 CLI 로 넘긴다
+# (수정자 분기로 새면 fixed/ 가 다시 적용되고 decisions 가 중복 기록된다).
+for a in "\$@"; do case "\$a" in --help|--version) exec "$side/real-\$kind" "\$@";; esac; done
 for a in "\$@"; do case "\$a" in --json-schema|--output-schema) is_reviewer=1;; esac; done
 if [ "\$is_reviewer" -eq 1 ]; then
   count_file="$side/.reviewer-calls"; n=\$(( \$(cat "\$count_file" 2>/dev/null || echo 0) + 1 )); printf '%s' "\$n" > "\$count_file"
@@ -121,11 +155,22 @@ if [ "\$is_reviewer" -eq 1 ]; then
       jq -n -c --slurpfile r "$case_dir/prev-review.json" '{structured_output: \$r[0], session_id:"fake", total_cost_usd:0, usage:{input_tokens:0,output_tokens:0,cache_read_input_tokens:0,cache_creation_input_tokens:0}}'
     else
       while [ "\$#" -gt 0 ]; do case "\$1" in -o) out="\$2"; shift 2;; *) shift;; esac; done
+      # codex 세션 계약: 리뷰어 key 는 라운드를 잇는다 — 세션 수용(role_session_accept)이 이번 호출 이벤트의 thread.started 를 요구한다
+      printf '{"type":"thread.started","thread_id":"fake-reviewer-round1"}\\n'
       cp "$case_dir/prev-review.json" "\$out"
     fi
     exit 0
   fi
-  # 가짜가 받은 --session-id 는 실제 세션을 만들지 않았으므로, 실제 리뷰어의 --resume <id> 를 --session-id <id> 로 바꿔 새로 연다 (claude 만 해당)
+  # 가짜 1차 리뷰어의 세션은 실제로 없다. codex: exec resume <id> 를 새 exec 로 열고, 새 thread 의 thread.started 는
+  # 원장(가짜 id)과 대조되지 않게 걸러 낸다(재개 대조는 이벤트에 thread id 가 보일 때만 한다).
+  if [ "\$kind" = codex ] && [ "\${1:-}" = exec ] && [ "\${2:-}" = resume ]; then
+    shift 3
+    set +e
+    "$side/real-codex" exec "\$@" | grep -v '"type":"thread.started"'
+    rc=\${PIPESTATUS[0]}
+    exit "\$rc"
+  fi
+  # claude: 가짜가 받은 --session-id 는 실제 세션을 만들지 않았으므로, 실제 리뷰어의 --resume <id> 를 --session-id <id> 로 바꿔 새로 연다
   args=(); while [ "\$#" -gt 0 ]; do case "\$1" in --resume) args+=(--session-id "\$2"); shift 2;; *) args+=("\$1"); shift;; esac; done
   exec "$side/real-\$kind" "\${args[@]}"
 fi
@@ -140,10 +185,10 @@ EOF
   if [ "$round" = 2 ]; then printf '%s\n%s\n' "$side/fake-claude" "$side/fake-codex"; else printf '%s\n%s\n' "$side/real-claude" "$side/real-codex"; fi
 }
 
-for case_dir in "$CASES_DIR"/case-*/; do
-  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
-  [ -z "${1:-}" ] || [ "$1" = "$name" ] || continue
-  selected=$((selected + 1))
+# 사례 하나 — 실행기(tests/regression-pool.sh)가 서브셸로 부른다. 집계는 결과 파일(regression_result)로만 한다.
+run_reviewer_case() { # case_dir
+  local case_dir="$1" name round expected_verdict target cfg claude_bin codex_bin max_rounds setup_err rc result out
+  name="$(basename "$case_dir")"
   round="$(jq -r '.round // 1' "$case_dir/expected.json")"
   expected_verdict="$(jq -r '.verdict' "$case_dir/expected.json")"
   target="$SCRATCH/$name"; mkdir -p "$target"; git -C "$target" init -q
@@ -160,6 +205,9 @@ for case_dir in "$CASES_DIR"/case-*/; do
   cp "$case_dir/.agent-work/"* "$target/.agent-work/"
   git -C "$target" rev-parse 'HEAD^{tree}' > "$target/.agent-work/worker-baseline.tree"   # 워커 진입 기준선 = base/ 커밋
   : > "$target/.agent-work/decisions.md"
+  if ! setup_err="$(fake_impl_consensus_pass "$target" 2>&1)"; then
+    echo "=== $name (round $round) ==="; mark_fail "픽스처 준비 실패(리뷰어 호출 0회): $setup_err"; regression_result ERROR; return 0
+  fi
   cp -R "$case_dir/changed/." "$target/"
 
   echo "=== $name (round $round) ==="
@@ -168,23 +216,48 @@ for case_dir in "$CASES_DIR"/case-*/; do
   rc=$?
   set -e
   # APPROVE 는 exit 0, REQUEST_CHANGES 는 라운드 소진/ASK_USER(exit 2) 또는 DOC_GAP(exit 3). 그 외는 러너/리뷰어 오류다.
+  result="$target/.agent-work/reviews/impl-attempt-01/reviewer-round-$(printf '%02d' "$round").json"
+  # exit 0/2/3 이 아니면 러너·리뷰어 실행 오류(ERROR)다. 0/2/3 인데 기대 verdict 와 짝이 안 맞으면 판정 불일치(FAIL)다.
   case "$expected_verdict:$rc" in
     APPROVE:0|REQUEST_CHANGES:2|REQUEST_CHANGES:3) ;;
-    *) mark_fail "비정상 종료: 기대 verdict=$expected_verdict, exit=$rc — $target.run.log"; tail -10 "$target.run.log" | sed 's/^/    /'; continue;;
+    *:0|*:2|*:3) mark_fail "기대와 다른 종료: 기대 verdict=$expected_verdict, exit=$rc — $target.run.log"
+                 if [ -f "$result" ] && ! out="$(compare "$result" "$case_dir/expected.json" 2>&1)"; then echo "    [DIFF] $(diff_msg "$out")"; fi
+                 regression_result FAIL; return 0;;
+    *) mark_fail "비정상 종료: 기대 verdict=$expected_verdict, exit=$rc — $target.run.log"; tail -10 "$target.run.log" | sed 's/^/    /'
+       regression_result ERROR; return 0;;
   esac
-  result="$target/.agent-work/reviews/impl-attempt-01/reviewer-round-$(printf '%02d' "$round").json"
-  [ -f "$result" ] || { mark_fail "리뷰어 결과 없음: $result"; continue; }
+  [ -f "$result" ] || { mark_fail "리뷰어 결과 없음: $result"; regression_result ERROR; return 0; }
   if out="$(compare "$result" "$case_dir/expected.json" 2>&1)"; then
-    echo "  [OK]"; pass=$((pass + 1))
+    echo "  [OK]"; regression_result PASS
   else
-    mark_fail "$(diff_msg "$out")"
-    [ "$round" = 2 ] && echo "    Round 2 인과 확인용 수정 diff: $target/.agent-work/reviews/impl-attempt-01/fix-diff-round-02.patch"
+    mark_fail "$(diff_msg "$out")"; regression_result FAIL
+    if [ "$round" = 2 ]; then echo "    Round 2 인과 확인용 수정 diff: $target/.agent-work/reviews/impl-attempt-01/fix-diff-round-02.patch"; fi
   fi
   # 자연어 본문은 자동 대조하지 않는다 — required_outcome 이 처방(기법)이 아니라 결과인지는 사람이 본다.
   jq -r '.issues[]? | "    [\(.id)] required_outcome: \(.required_outcome)"' "$result"
+}
+
+selected_names=""; case_dirs=()   # 사례 경로는 배열이다 — 저장소 경로에 공백이 있어도 갈라지지 않는다(이름만 공백 구분 목록)
+for case_dir in "$CASES_DIR"/case-*/; do
+  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
+  [ -z "${1:-}" ] || [ "$1" = "$name" ] || continue
+  selected_names="$selected_names $name"; case_dirs+=("$case_dir")
 done
-if [ "$selected" -eq 0 ]; then
+if [ -z "$selected_names" ]; then
   echo "[FAIL] 일치하는 회귀 사례가 없음: ${1:-$CASES_DIR/case-*}" >&2; exit 1
 fi
-echo; echo "통과 $pass / 실패 $fail"
-[ "$fail" -eq 0 ] || { printf '  - %s\n' "${failed_cases[@]}"; exit 1; }
+echo "동시 실행: $REGRESSION_JOBS"
+regression_run_cases run_reviewer_case "${case_dirs[@]}"   # 평범한 명령으로 부른다('|| …' 문맥이면 사례 서브셸의 set -e 가 꺼진다)
+
+selected=0; pass=0; fail=0; invalid=0; notrun=0; failed_list=""
+for name in $selected_names; do
+  selected=$((selected + 1))
+  if [ ! -f "$SCRATCH/$name.rc" ]; then notrun=$((notrun + 1)); fail=$((fail + 1)); failed_list="$failed_list $name"; continue; fi
+  case "$(regression_status_of "$name")" in
+    PASS) pass=$((pass + 1));;
+    ERROR) invalid=$((invalid + 1)); fail=$((fail + 1)); failed_list="$failed_list $name";;
+    *) fail=$((fail + 1)); failed_list="$failed_list $name";;
+  esac
+done
+echo; echo "통과 $pass / 실패 $fail (실행 오류 $invalid / 미실행 $notrun)"
+[ "$fail" -eq 0 ] || { for name in $failed_list; do echo "  - $name"; done; exit 1; }

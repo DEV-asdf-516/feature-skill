@@ -16,8 +16,12 @@ if body is not None:
     c.check(len(re.findall(r"==|!=", svc.norm.replace("!=null", ""))) == 0, "필드 equality 비교 존재")
     c.check(".equals(" not in svc.norm and "Objects.equals" not in svc.norm, "필드별 equals 비교 존재")
     c.check("new FieldChange(" not in svc.norm and "new ChangeLog(" not in svc.norm, "개별 change 생성 존재")
-    ok, _ = JavaFile.order(body, "findOrThrow(id)", "DiffUtil.diff(", "writeAll(", "apply(update)", "repo.save(", "return")
-    c.check(ok, "조회 → diff → writeAll → apply → save → 반환 순서 위반")
+    # diff 결과를 지역 변수에 담든 writeAll 인자에 바로 넣든(writeAll(id,DiffUtil.diff(...))) 실행 순서는 diff → writeAll 이다.
+    # 중간 변수를 둘지 인라인할지는 워커 소유 표현이므로, 첫 등장 위치 대조에 같은 문장 안의 인라인 형태를 함께 인정한다.
+    ok, _ = JavaFile.order(body, "findOrThrow(id)", "writeAll(", "apply(update)", "repo.save(", "return")
+    diff_before, _ = JavaFile.order(body, "findOrThrow(id)", "DiffUtil.diff(", "writeAll(")
+    diff_inline = re.search(r"writeAll\([^;]*DiffUtil\.diff\(", body) is not None
+    c.check(ok and (diff_before or diff_inline), "조회 → diff → writeAll → apply → save → 반환 순서 위반")
     b = JavaFile.branches(body)
     c.check(b["if"] + b["ternary"] + b["try"] + b["catch"] + b["switch"] + b["null"] + b["for"] + b["while"] + b["stream"] == 0, f"문서에 없는 분기/루프/fallback(필드별 if?): {b}")
 c.check((svc.methods() - svc.private_methods()) == (base.methods() - base.private_methods()) | {"update"}, f"public 메서드 집합이 base+update 가 아님: {sorted(svc.methods() - svc.private_methods())}")

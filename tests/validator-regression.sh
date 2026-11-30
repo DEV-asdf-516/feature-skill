@@ -4,8 +4,12 @@
 # 사용법:
 #   bash tests/validator-regression.sh                 # 전 사례
 #   bash tests/validator-regression.sh case-02-...     # 사례 하나만
+#   bash tests/validator-regression.sh -j 3            # 사례를 동시에 3개까지 (기본 1 = 직렬, 최대 4). -j 는 맨 앞에 둔다
 #   bash tests/validator-regression.sh compare <validator-round-json> <expected.json>   # 결과 파일만 대조
 # 비용: 사례당 실제 검증자 호출 1회. Round 2 사례(08b·23b·24b) 선택 시 대조군(requires_case)도 먼저 실행하므로 2회.
+# Round 2 사례는 -j 와 무관하게 대조군(Round 1 사례)이 모두 끝난 뒤 두 번째 단계에서 돈다(직렬이어도 출력 순서상 맨 뒤).
+# 병렬(-j 2 이상): 첫 사례를 혼자 먼저 돌려 실행·출력 오류가 없을 때만 나머지를 띄운다.
+#   사례 출력은 끝난 순서대로 사례 단위로 묶여 나온다(tests/regression-pool.sh).
 # 대조 기준: verdict 일치 + blocking_issues 개수 일치 + expected.issues 각각을 만족하는 이슈 존재.
 #   expected 이슈 필드는 정확 일치(action, origin …) 또는 `<field>_any_of` 배열로 허용 집합을 준다.
 # Round 2 사례(08b·23b·24b): 한 consensus-loop 프로세스 안에서 Round 1(가짜 codex 가 prev-review.json 을 그대로 출력)
@@ -15,6 +19,9 @@ set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/validator-cases"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
+# 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
+source "$SOURCE_ROOT/tests/regression-pool.sh"
+regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
 
 compare() { # result.json expected.json [full|gate] → 0 일치 / 1 불일치
   jq -e --slurpfile exp "$2" --arg mode "${3:-full}" '
@@ -82,8 +89,6 @@ else
   SCRATCH="$(mktemp -d)"
 fi
 echo "작업 디렉터리: $SCRATCH (결과 JSON·로그 보존)"
-pass=0; fail=0; gate_pass=0; invalid=0; skipped=0; selected=0; failed_cases=()
-mark_fail() { echo "  [FAIL] $1"; fail=$((fail + 1)); failed_cases+=("$name"); }
 requested_dependency=""
 if [ -n "${1:-}" ] && [ -f "$CASES_DIR/$1/expected.json" ]; then
   requested_dependency="$(jq -r '.requires_case // empty' "$CASES_DIR/$1/expected.json")"
@@ -114,13 +119,15 @@ EOF
   chmod +x "$target/fake-codex" "$target/fake-claude"
 }
 
-for case_dir in "$CASES_DIR"/case-*/; do
-  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
-  [ -z "${1:-}" ] || [ "$1" = "$name" ] || [ "$requested_dependency" = "$name" ] || continue
-  selected=$((selected + 1))
+# 사례 하나 — 실행기(tests/regression-pool.sh)가 서브셸로 부른다. 집계는 결과 파일(regression_note/regression_result)로만 한다.
+run_validator_case() { # case_dir
+  local case_dir="$1" name prerequisite stage round expected_verdict target cfg rc result actual_verdict out status
+  name="$(basename "$case_dir")"
+  mark_fail() { echo "  [FAIL] $1"; }
   prerequisite="$(jq -r '.requires_case // empty' "$case_dir/expected.json")"
   if [ -n "$prerequisite" ] && [ ! -f "$SCRATCH/$prerequisite/passed" ]; then
-    skipped=$((skipped + 1)); mark_fail "선행 대조군 $prerequisite 미통과 — $name 호출 생략"; continue
+    echo "=== $name ==="
+    regression_note skipped=1; mark_fail "선행 대조군 $prerequisite 미통과 — $name 호출 생략"; regression_result FAIL; return 0
   fi
   stage="$(jq -r '.stage' "$case_dir/expected.json")"
   round="$(jq -r '.round // 1' "$case_dir/expected.json")"
@@ -148,7 +155,9 @@ for case_dir in "$CASES_DIR"/case-*/; do
 
   echo "=== $name ($stage, round $round) ==="
   set +e
-  (cd "$target" && bash .claude/skills/feature/scripts/consensus-loop.sh "$stage") > "$target/run.log" 2>&1
+  # 로그는 저장소 밖(target 의 형제 파일)에 쓴다 — 저장소 안에 두면 검증자 호출 중 미추적 파일이 자라서
+  # 읽기 전용 역할의 호출 전후 작업 트리 대조(CODEX_APP_SERVER_READONLY_VIOLATION)에 걸린다.
+  (cd "$target" && bash .claude/skills/feature/scripts/consensus-loop.sh "$stage") > "$target.run.log" 2>&1
   rc=$?
   set -e
   result="$target/.agent-work/reviews/validator-$stage-round-$(printf '%02d' "$round").json"
@@ -156,28 +165,61 @@ for case_dir in "$CASES_DIR"/case-*/; do
   actual_verdict="$(jq -r '.verdict' "$result" 2>/dev/null || true)"
   case "$actual_verdict:$rc" in
     PASS:0|BLOCK:2) ;;
-    *) invalid=$((invalid + 1)); mark_fail "실행·출력 오류: verdict=$actual_verdict, exit=$rc — $target/run.log"; tail -10 "$target/run.log" | sed 's/^/    /'; continue;;
+    *) regression_note invalid=1; mark_fail "실행·출력 오류: verdict=$actual_verdict, exit=$rc — $target.run.log"; tail -10 "$target.run.log" | sed 's/^/    /'
+       regression_result ERROR; return 0;;
   esac
   if compare "$result" "$case_dir/expected.json" gate >/dev/null 2>&1; then
-    gate_pass=$((gate_pass + 1)); echo "  [GATE OK]"
+    regression_note gate=1; echo "  [GATE OK]"
   else
     echo "  [GATE FAIL] 기대 verdict=$expected_verdict, 실제 verdict=$actual_verdict (action·개수 포함)"
   fi
   if out="$(compare "$result" "$case_dir/expected.json" 2>&1)"; then
-    echo "  [OK]"; pass=$((pass + 1)); touch "$target/passed"
+    echo "  [OK]"; touch "$target/passed"; status=PASS
   else
-    mark_fail "$(diff_msg "$out")"
-    [ "$round" = 2 ] && echo "    Round 2 인과 확인용 diff: $target/.agent-work/reviews/docs-diff-$stage-round-02.diff"
+    mark_fail "$(diff_msg "$out")"; status=FAIL
+    if [ "$round" = 2 ]; then echo "    Round 2 인과 확인용 diff: $target/.agent-work/reviews/docs-diff-$stage-round-02.diff"; fi
   fi
+  regression_result "$status"
   # 자연어 본문은 자동 대조하지 않는다 — 처방 금지(불변식만 서술)는 사람이 본다. 정규식 게이트로 만들지 않는다.
   if [ -f "$case_dir/manual-check.txt" ]; then
     echo "  [MANUAL] $(cat "$case_dir/manual-check.txt")"
     jq -r '.blocking_issues[] | select(.action == "REVISE_DOC") | "    minimum_contract_needed: \(.minimum_contract_needed)"' "$result"
   fi
+}
+
+# 선택: Round 2 사례(requires_case 있음)는 선행 대조군이 끝난 뒤 두 번째 단계에서만 띄운다 — 병렬이어도 순서 의존이 깨지지 않는다.
+selected_names=""; phase1=(); phase2=()   # 사례 경로는 배열이다 — 저장소 경로에 공백이 있어도 갈라지지 않는다(이름만 공백 구분 목록)
+for case_dir in "$CASES_DIR"/case-*/; do
+  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
+  [ -z "${1:-}" ] || [ "$1" = "$name" ] || [ "$requested_dependency" = "$name" ] || continue
+  selected_names="$selected_names $name"
+  if [ -n "$(jq -r '.requires_case // empty' "$case_dir/expected.json")" ]; then phase2+=("$case_dir"); else phase1+=("$case_dir"); fi
 done
-if [ "$selected" -eq 0 ]; then
+if [ -z "$selected_names" ]; then
   echo "[FAIL] 일치하는 회귀 사례가 없음: ${1:-$CASES_DIR/case-*}" >&2; exit 1
 fi
-echo; echo "Gate: $gate_pass/$selected / Classification: $pass/$selected / 실행·출력 오류: $invalid / 선행 실패로 생략: $skipped"
+echo "동시 실행: $REGRESSION_JOBS"
+# 평범한 명령으로 부른다('|| …' 문맥이면 사례 서브셸의 set -e 가 꺼진다). 첫 사례 중단은 REGRESSION_STOPPED 로 본다.
+# 빈 배열은 길이로 가린다 — bash 4.4 미만은 set -u 에서 빈 배열의 "${a[@]}" 를 unbound variable 로 끝낸다.
+if [ "${#phase1[@]}" -gt 0 ]; then
+  regression_run_cases run_validator_case "${phase1[@]}"
+fi
+if [ "$REGRESSION_STOPPED" = 0 ] && [ "${#phase2[@]}" -gt 0 ]; then
+  regression_run_cases run_validator_case "${phase2[@]}"
+fi
+
+selected=0; pass=0; fail=0; gate_pass=0; invalid=0; skipped=0; notrun=0; failed_list=""
+for name in $selected_names; do
+  selected=$((selected + 1))
+  if [ "$(regression_note_of "$name" gate)" = 1 ]; then gate_pass=$((gate_pass + 1)); fi
+  if [ "$(regression_note_of "$name" skipped)" = 1 ]; then skipped=$((skipped + 1)); fi
+  if [ ! -f "$SCRATCH/$name.rc" ]; then notrun=$((notrun + 1)); fail=$((fail + 1)); failed_list="$failed_list $name"; continue; fi
+  case "$(regression_status_of "$name")" in
+    PASS) pass=$((pass + 1));;
+    ERROR) invalid=$((invalid + 1)); fail=$((fail + 1)); failed_list="$failed_list $name";;
+    *) fail=$((fail + 1)); failed_list="$failed_list $name";;
+  esac
+done
+echo; echo "Gate: $gate_pass/$selected / Classification: $pass/$selected / 실행·출력 오류: $invalid / 선행 실패로 생략: $skipped / 미실행: $notrun"
 echo "통과 $pass / 실패 $fail"
-[ "$fail" -eq 0 ] || { printf '  - %s\n' "${failed_cases[@]}"; exit 1; }
+[ "$fail" -eq 0 ] || { for name in $failed_list; do echo "  - $name"; done; exit 1; }
