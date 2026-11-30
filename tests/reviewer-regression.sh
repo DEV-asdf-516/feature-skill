@@ -21,6 +21,7 @@ SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
 # 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
 source "$SOURCE_ROOT/tests/regression-pool.sh"
 regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
+regression_apply_config   # tests/regression.config.sh 덮어쓰기 → SRC_CONFIG(승인 파일 소모 전에 검사)
 
 compare() { # result.json expected.json → 0 일치 / 1 불일치 (차이는 stdout)
   jq -e --slurpfile exp "$2" '
@@ -260,4 +261,5 @@ for name in $selected_names; do
   esac
 done
 echo; echo "통과 $pass / 실패 $fail (실행 오류 $invalid / 미실행 $notrun)"
+echo "$REGRESSION_CONFIG_SUMMARY"
 [ "$fail" -eq 0 ] || { for name in $failed_list; do echo "  - $name"; done; exit 1; }

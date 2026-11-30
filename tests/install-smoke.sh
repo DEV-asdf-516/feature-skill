@@ -1249,6 +1249,7 @@ echo "[OK] 11d. verify worker-fix 기준선 변조 → 미복구 재진입은 �
 # ---------- 12. 유료 회귀 승인 게이트 (실제 LLM 호출 없음) ----------
 GATE_SOURCE="$SCRATCH/gate-source"
 cp -R "$SOURCE_ROOT" "$GATE_SOURCE"
+: > "$GATE_SOURCE/tests/regression.config.sh"   # 저장소의 회귀 전용 설정이 아래 CHANGE_ME 정지를 덮어 실제 호출로 넘어가지 않게 비워 고정한다
 rm -f "$GATE_SOURCE/.claude/ALLOW_REAL_LLM_REGRESSION"
 for script in reviewer-regression.sh validator-regression.sh; do
   set +e; bash "$GATE_SOURCE/tests/$script" > "$SCRATCH/gate.log" 2>&1; gate_rc=$?; set -e

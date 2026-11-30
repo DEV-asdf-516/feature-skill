@@ -30,6 +30,7 @@ SRC_RUNTIME_LIB="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime.sh"
 # 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
 source "$SOURCE_ROOT/tests/regression-pool.sh"
 regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
+regression_apply_config   # tests/regression.config.sh 덮어쓰기 → SRC_CONFIG(승인 파일 소모 전에 검사)
 
 # 사례 이름 인자는 승인 파일을 소모하기 전에 검사한다 (오타·셸 주석 잔재 '#' 로 승인이 낭비되지 않게)
 if [ -n "${1:-}" ] && [ ! -f "$CASES_DIR/$1/expected.json" ]; then
@@ -323,4 +324,5 @@ fi
 echo "  wall-clock(초, 워커 호출 + 사후 게이트):"; awk -F'\t' '{printf "    %s: %ss\n", $1, $2}' "$SCRATCH/durations.tsv"
 
 echo; echo "통과 $pass / 실패 $fail (실행 오류 $invalid / 미실행 $notrun)"
+echo "$REGRESSION_CONFIG_SUMMARY"
 [ "$fail" -eq 0 ] || { for name in $failed_list; do echo "  - $name"; done; echo "실패 사례의 temp 저장소·워커 로그·결과 JSON: $SCRATCH/<case>/"; exit 1; }

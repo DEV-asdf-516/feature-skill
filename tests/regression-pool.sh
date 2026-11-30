@@ -16,6 +16,51 @@
 # 실행 중 목록(_RP_RUNNING)만 공백 구분 문자열이다 — 항목은 pid:사례 이름이고 사례 이름(case-*)에는 공백이 없다.
 # =============================================================
 
+# ---------- 회귀 전용 역할 설정 (tests/regression.config.sh) ----------
+# 운영 config.sh($SRC_CONFIG)에 회귀 덮어쓰기를 합친 유효 config 를 임시 파일로 만들고 SRC_CONFIG 를 그 파일로 바꾼다.
+# 호출자는 SRC_CONFIG 를 정하고 이 파일을 source 한 직후, 승인 파일을 소모하기 전에 부른다. 이후 코드는 SRC_CONFIG 만 읽으므로 그대로다.
+# 덮어쓰기 파일은 source 하지 않는다(값만 읽는다 — 임의 코드 실행 없음). 덮어쓴 값이 없으면 SRC_CONFIG 를 바꾸지 않는다.
+REGRESSION_CONFIG_SUMMARY=""
+regression_apply_config() {
+  local file="${REGRESSION_CONFIG_FILE:-$SOURCE_ROOT/tests/regression.config.sh}" line key val role field prod merged="" changed="" bad=""
+  REGRESSION_CONFIG_SUMMARY="[REGRESSION CONFIG] 운영 config.sh 의 역할 설정 그대로(덮어쓰기 없음)"
+  if [ ! -f "$file" ]; then
+    [ -z "${REGRESSION_CONFIG_FILE:-}" ] || { echo "[FAIL] REGRESSION_CONFIG_FILE 이 가리키는 파일이 없음: $file" >&2; exit 1; }
+    echo "$REGRESSION_CONFIG_SUMMARY"; return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"; line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$line" ] || continue
+    case "$line" in *=*) ;; *) bad="$bad\n  형식 오류: $line"; continue;; esac
+    key="${line%%=*}"; val="${line#*=}"; val="${val#\"}"; val="${val%\"}"
+    case "$key" in
+      REGRESSION_VALIDATOR_*|REGRESSION_REVIEWER_*|REGRESSION_FIXER_*|REGRESSION_WORKER_*) ;;
+      *) bad="$bad\n  모르는 키: $key"; continue;;
+    esac
+    role="${key#REGRESSION_}"; field="${role##*_}"; role="${role%_*}"
+    case "$field" in MODEL|EFFORT|CLI) ;; *) bad="$bad\n  모르는 키: $key"; continue;; esac
+    [ -n "$val" ] || continue
+    printf '%s' "$val" | grep -Eq '^[A-Za-z0-9._:/-]+$' || { bad="$bad\n  값 형식 오류: $key=\"$val\""; continue; }
+    if [ "$field" = CLI ]; then case "$val" in claude|codex) ;; *) bad="$bad\n  CLI 는 claude 또는 codex: $key=\"$val\""; continue;; esac; fi
+    prod="$(sed -n "s/^${role}_${field}=\"\{0,1\}\([^\"#]*\)\"\{0,1\}[[:space:]]*\(#.*\)\{0,1\}\$/\1/p" "$SRC_CONFIG" | tail -1 | sed 's/[[:space:]]*$//')"
+    # 운영 값이 CHANGE_ME 면 덮어쓰지 않는다 — "CHANGE_ME 인 설정으로는 실제 호출이 나가지 않는다"는 회귀 스크립트의 CHANGE_ME 검사를 덮어쓰기가 우회하지 못하게 한다
+    case "$prod" in *CHANGE_ME*) bad="$bad\n  운영 config.sh 의 ${role}_${field} 가 CHANGE_ME 다 — 운영 값을 먼저 채운다(회귀 설정으로 대신하지 않는다): $key"; continue;; esac
+    if [ -z "$merged" ]; then merged="$(mktemp "${TMPDIR:-/tmp}/regression-config.XXXXXX")"; cp "$SRC_CONFIG" "$merged"; fi
+    if grep -q "^${role}_${field}=" "$merged"; then
+      sed -i.bak "s|^${role}_${field}=.*|${role}_${field}=\"$val\"   # tests/regression.config.sh 덮어쓰기|" "$merged" && rm -f "$merged.bak"
+    else
+      printf '%s_%s="%s"   # tests/regression.config.sh 덮어쓰기\n' "$role" "$field" "$val" >> "$merged"
+    fi
+    changed="$changed ${role}_${field}=$val(운영 ${prod:-빈 값})"
+  done < "$file"
+  if [ -n "$bad" ]; then printf '[FAIL] 회귀 설정 %s 오류 — 승인 파일을 소모하지 않고 멈춘다:%b\n' "$file" "$bad" >&2; exit 1; fi
+  if [ -n "$changed" ]; then
+    SRC_CONFIG="$merged"
+    REGRESSION_CONFIG_SUMMARY="[REGRESSION CONFIG] 운영과 다른 역할 설정($file):$changed — 이 결과는 운영 설정의 판정 증거가 아니다"
+  fi
+  echo "$REGRESSION_CONFIG_SUMMARY"
+}
+
 REGRESSION_JOBS=1
 REGRESSION_SHIFT=0
 REGRESSION_STOPPED=0

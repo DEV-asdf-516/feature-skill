@@ -53,6 +53,8 @@ CFG="$COPY/.claude/skills/feature/config.sh"
 RUNTIME_LIB="$COPY/.claude/skills/feature/scripts/lib/runtime.sh"
 sed -i.bak "s|^WORKER_MODEL=.*|WORKER_MODEL=\"gpt-6-luna\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/fake-codex-worker\"|; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/stub-claude\"|" "$CFG"
 grep -q "fake-codex-worker" "$CFG" || fail "사본 config.sh 에 가짜 워커 CLI 를 고정하지 못함"
+# 저장소의 회귀 전용 설정(tests/regression.config.sh)이 워커 모델·CLI 를 바꾸면 위 고정이 무너진다 — 사본에서는 덮어쓰기 없음으로 고정(사례 E·F 는 REGRESSION_CONFIG_FILE 로 따로 준다)
+: > "$COPY/tests/regression.config.sh"
 
 run_harness() { # mode case → stdout 을 $TMP/state/<mode>.out 에, rc 반환
   local mode="$1" case="$2" rc=0
@@ -122,5 +124,56 @@ comb="$(printf '%s' "$summary" | sed -n 's/.* combined_cost_usd_estimate=\([0-9.
 grep -q 'reported_cost_usd=n/a estimated_cost_usd=0.000735' "$TMP/state/DOCGAP.out" || fail "D: 행 단위 출력에 reported(n/a)/estimated 가 없음 — $TMP/state/DOCGAP.out"
 ! grep -q 'cost_usd(보고된 행만)\|input_effective(claude)\|tokens_total(codex)' "$TMP/state/DOCGAP.out" || fail "D: 옛 provider 라벨이 남아 있음"
 pass "D. usage summary: usage_summary(schema v3) 재사용 — codex 행 reported=null 이어도 estimated/combined 비용·tokens_total·cost_unknown=0 이 provider 중립 라벨로 출력"
+
+# ===== E: 회귀 전용 설정(tests/regression.config.sh 형식) 덮어쓰기 =====
+# 덮어쓰기가 없으면 운영 설정 그대로라고 표시한다(위 B 실행 — 사본의 tests/regression.config.sh 는 전부 빈 값)
+grep -q '^\[REGRESSION CONFIG\] 운영 config.sh 의 역할 설정 그대로(덮어쓰기 없음)$' "$TMP/state/DONE.out" || fail "E: 덮어쓰기 없는 실행에 운영 설정 그대로 표시가 없음"
+printf '# 회귀 전용\nREGRESSION_WORKER_EFFORT="low"   # 싸게\nREGRESSION_WORKER_MODEL=""\n' > "$TMP/reg-low.sh"
+: > "$FAKE_WORKER_LOG"; touch "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION"
+set +e
+(cd "$COPY" && FAKE_WORKER_MODE=DONE WORKER_REGRESSION_DIR="$TMP/wr-E" REGRESSION_CONFIG_FILE="$TMP/reg-low.sh" bash tests/worker-regression.sh case-07-doc-gap-no-new-decision) > "$TMP/state/E.out" 2>&1
+set -e
+[ ! -f "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION" ] || fail "E: 승인 파일이 소모되지 않음"
+[ "$(grep -c '^\[REGRESSION CONFIG\] 운영과 다른 역할 설정(.*reg-low.sh): WORKER_EFFORT=low(운영 [^)]*) — 이 결과는 운영 설정의 판정 증거가 아니다$' "$TMP/state/E.out")" = 2 ] \
+  || fail "E: 시작·마지막 집계에 덮어쓰기 표시가 각각 한 번씩 없음 — $TMP/state/E.out"
+grep -q '^Worker effort: low$' "$TMP/state/E.out" && grep -q '^Worker model: gpt-6-luna$' "$TMP/state/E.out" || fail "E: 하네스가 덮어쓴 effort(빈 MODEL 은 운영 값)를 쓰지 않음"
+TE="$(ls -d "$TMP"/wr-E/run.*/case-07-doc-gap-no-new-decision)"
+grep -q '^WORKER_EFFORT="low"' "$TE/.claude/skills/feature/config.sh" || fail "E: 사례 저장소 config.sh 에 덮어쓴 effort 가 없음"
+grep -q '^WORKER_EFFORT="low"' "$CFG" && fail "E: 운영(사본) config.sh 가 바뀜"
+[ "$(grep -c '^worker DONE$' "$FAKE_WORKER_LOG")" = 1 ] || fail "E: 워커 호출이 정확히 1회가 아님"
+pass "E. 회귀 전용 설정 — 빈 값은 운영 그대로, 덮어쓴 effort 만 사례 config 에 반영, 운영 config 불변, [REGRESSION CONFIG] 표시 2회(시작·집계)"
+
+# ===== F: 모르는 키·잘못된 값은 승인 파일을 소모하기 전에 멈춘다 =====
+for bad in 'REGRESSION_WORKR_EFFORT="low"' 'REGRESSION_WORKER_CLI="gemini"' 'REGRESSION_WORKER_MODEL="a b"'; do
+  printf '%s\n' "$bad" > "$TMP/reg-bad.sh"
+  : > "$FAKE_WORKER_LOG"; touch "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION"
+  set +e
+  (cd "$COPY" && FAKE_WORKER_MODE=DONE WORKER_REGRESSION_DIR="$TMP/wr-F" REGRESSION_CONFIG_FILE="$TMP/reg-bad.sh" bash tests/worker-regression.sh case-07-doc-gap-no-new-decision) > "$TMP/state/F.out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = 1 ] || fail "F($bad): exit 1 이 아님(exit $rc)"
+  grep -q '회귀 설정 .* 오류 — 승인 파일을 소모하지 않고 멈춘다' "$TMP/state/F.out" || fail "F($bad): 오류 안내 없음 — $TMP/state/F.out"
+  [ -f "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION" ] || fail "F($bad): 설정 오류인데 승인 파일이 소모됨"
+  [ ! -s "$FAKE_WORKER_LOG" ] || fail "F($bad): 설정 오류인데 워커가 호출됨"
+done
+rm -f "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION"
+pass "F. 회귀 설정 오류(모르는 키·CLI 값·형식) → exit 1, 승인 파일 보존, 워커 0회"
+
+# ===== G: 운영 값이 CHANGE_ME 인 역할은 회귀 설정으로 덮어쓸 수 없다(CHANGE_ME 정지를 우회해 실제 호출로 가지 않는다) =====
+cp "$CFG" "$TMP/cfg.keep"
+sed -i.bak 's/^WORKER_EFFORT=.*/WORKER_EFFORT="CHANGE_ME"/' "$CFG"
+printf 'REGRESSION_WORKER_EFFORT="low"\n' > "$TMP/reg-cm.sh"
+: > "$FAKE_WORKER_LOG"; touch "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION"
+set +e
+(cd "$COPY" && FAKE_WORKER_MODE=DONE WORKER_REGRESSION_DIR="$TMP/wr-G" REGRESSION_CONFIG_FILE="$TMP/reg-cm.sh" bash tests/worker-regression.sh case-07-doc-gap-no-new-decision) > "$TMP/state/G.out" 2>&1
+rc=$?
+set -e
+cp "$TMP/cfg.keep" "$CFG"
+[ "$rc" = 1 ] || fail "G: CHANGE_ME 운영 값을 덮어쓴 설정이 exit 1 로 멈추지 않음(exit $rc)"
+grep -q 'WORKER_EFFORT 가 CHANGE_ME 다' "$TMP/state/G.out" || fail "G: CHANGE_ME 덮어쓰기 거부 안내 없음 — $TMP/state/G.out"
+[ -f "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION" ] || fail "G: 승인 파일이 소모됨"
+[ ! -s "$FAKE_WORKER_LOG" ] || fail "G: 워커가 호출됨"
+rm -f "$COPY/.claude/ALLOW_REAL_LLM_REGRESSION"
+pass "G. 운영 값이 CHANGE_ME 인 역할의 덮어쓰기 → exit 1, 승인 파일 보존, 워커 0회"
 
 echo; echo "smoke-worker-regression 전부 통과 ($TMP)"
