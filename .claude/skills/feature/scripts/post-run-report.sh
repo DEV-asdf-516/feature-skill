@@ -8,7 +8,8 @@
 #
 # 이 파일이 하는 일과 하지 않는 일:
 #   - 읽기만 한다: usage.jsonl(+ scripts/lib/telemetry.sh usage_summary 의 같은 숫자), run-state.json, fast-check/·units/<id>/unit-check/·risk-verify/ 의 history.jsonl,
-#     units/<id>/targeted-test.history.jsonl, reviews/verify.history.jsonl, reviews/impl-attempt-*/reviewer-round-*.json, cli-anomalies.jsonl.
+#     units/<id>/targeted-test.history.jsonl, reviews/verify.history.jsonl, reviews/impl-attempt-*/reviewer-round-*.json, cli-anomalies.jsonl,
+#     native-agent/origin-changes.jsonl(native 요청 중 원본 저장소 변경 경고 — native-agent-bridge.sh native_origin_check).
 #     그 파일들을 다시 쓰거나 지우지 않고, 프로덕션 코드·git index·계약 문서·승인 지문을 건드리지 않는다. 쓰는 파일은 보고서 하나뿐이다.
 #   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
 #     보고서를 치우고 다시 만들어도 같은 입력이면 같은 내용이 나온다(비용·이슈가 두 번 세어지지 않는다 — 매번 원본 기록에서 처음부터 집계한다).
@@ -71,7 +72,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
 
-  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean
+  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes
   local unit_hist=() test_hist=() d
   for d in "$WORK_DIR"/units/*/; do
     [ -d "$d" ] || continue
@@ -92,11 +93,12 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   tests="$(_prr_jsonl ${test_hist[@]+"${test_hist[@]}"})" || return 1
   fast="$(_prr_jsonl "$WORK_DIR/fast-check/history.jsonl")" || return 1
   risk="$(_prr_jsonl "$WORK_DIR/risk-verify/history.jsonl")" || return 1
+  origin_changes="$(_prr_jsonl "$WORK_DIR/native-agent/origin-changes.jsonl")" || return 1
   verify="$(_prr_jsonl "$WORK_DIR/reviews/verify.history.jsonl")" || return 1
   reviews="$(_prr_reviews)" || return 1
   corrupt="$( { _prr_corrupt usage "$WORK_DIR/usage.jsonl"; _prr_corrupt unit_check ${unit_hist[@]+"${unit_hist[@]}"}; _prr_corrupt targeted_test ${test_hist[@]+"${test_hist[@]}"}
                 _prr_corrupt fast_check "$WORK_DIR/fast-check/history.jsonl"; _prr_corrupt risk_verify "$WORK_DIR/risk-verify/history.jsonl"
-                _prr_corrupt final_verify "$WORK_DIR/reviews/verify.history.jsonl"; } | jq -cs 'add // []')" || return 1
+                _prr_corrupt final_verify "$WORK_DIR/reviews/verify.history.jsonl"; _prr_corrupt native_origin "$WORK_DIR/native-agent/origin-changes.jsonl"; } | jq -cs 'add // []')" || return 1
   units='[]'; [ ! -f "$WORK_DIR/implementation-units.lock.json" ] || units="$(jq -c '[.units[].id]' "$WORK_DIR/implementation-units.lock.json")" || return 1
   # verify 단계의 worker-fix(최종 테스트·위험도 검증 실패 수정)는 unit 워커 턴과 label 접두(worker-)가 같다 — 원문 로그가 reviews/ 에 있는 것으로 구분한다
   verify_labels="$( { for d in "$WORK_DIR"/reviews/worker-*.log; do [ -f "$d" ] || continue; basename "$d" .log; done; } | jq -R . | jq -cs '.')" || return 1
@@ -107,7 +109,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg done_at "$done_at" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
-    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --slurpfile state "$state" \
+    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --slurpfile state "$state" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
     --argjson risk_on "$(risk_verify_configured && echo true || echo false)" '
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
@@ -232,6 +234,11 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
             | {type: "ENVIRONMENT_ERROR", count: $n, evidence: ($check_errors | map(.log) | unique),
                detail: {env_error_stops: ($hist | map(select(.status=="ENV_ERROR")) | length), check_execution_errors: ($check_errors | map({kind, log})), cli_exit_anomalies: $anomalies},
                candidate_cause: "실행 환경 문제(도구·CLI·검사 어댑터)"}),
+          (select(($origin | length) > 0)
+            | {type: "NATIVE_ORIGIN_CHANGED", count: ($origin | map(.request_id) | unique | length), evidence: ["native-agent/origin-changes.jsonl"],
+               detail: {records: ($origin | length), not_comparable: ($origin | map(select(.comparable == false)) | length),
+                        paths: ($origin | map((.paths // [])[] | .path) | unique | .[0:50]), corrupt_records: bad("native_origin")},
+               candidate_cause: "다른 피처의 finalize·사용자 편집 또는 native Agent 의 원본 직접 수정(구별하지 않는다 — 경로를 확인한다)"}),
           (($hist | map(select(.reason=="REVIEW_OUTPUT_INVALID")) | length) as $n | select($n > 0)
             | {type: "REVIEW_OUTPUT_INVALID", count: $n, evidence: ["reviews/invalid-review.json"], candidate_cause: "리뷰어 출력 계약 또는 검사기 문제"}),
           (select(($need_user | length) > 0) | {type: "USER_INTERVENTION", count: ($need_user | map(.count) | add), by_reason: $need_user, evidence: ["run-state.json#history"], candidate_cause: null})

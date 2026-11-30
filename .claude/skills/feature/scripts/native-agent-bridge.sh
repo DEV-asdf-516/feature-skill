@@ -336,13 +336,68 @@ native_session_accept() { # ROLE key label
   jq --arg label "$3" --arg now "$(date '+%FT%T%z')" '.last_accepted_label=$label | .last_accepted_at=$now' "$ledger" > "$ledger.tmp" && mv "$ledger.tmp" "$ledger"
 }
 
-# 원본 저장소(메인 세션의 cwd 일 수 있다)의 tracked+untracked 상태 지문 — Agent 가 worktree 대신 원본을 고쳤는지 본다. worktree 와 같으면 빈 값.
-native_origin_state() {
-  local o; o="$(native_origin_root)"
-  [ "$o" != "$PROJECT_ROOT" ] || { printf ''; return 0; }
-  git -C "$o" rev-parse --show-toplevel >/dev/null 2>&1 || { printf ''; return 0; }
-  { git -C "$o" rev-parse HEAD 2>/dev/null; git -C "$o" status --porcelain=v1 --untracked-files=all -- . ':(exclude).claude/agents' 2>/dev/null
-    git -C "$o" diff 2>/dev/null; } | sha256_stdin
+# 원본 저장소(메인 세션의 cwd 일 수 있다)의 작업 상태 스냅샷 — {"head":…,"tree":…}: tracked+untracked(gitignore 제외) 내용의 tree, .claude/agents(이 브리지가 쓰는 정의) 제외.
+# worktree 와 같거나 git 저장소가 아니면 빈 출력(비교 대상 아님). 실패하면 1 — 호출자는 막지 않고 '비교 불가' 경고로 처리한다.
+# 단계마다 상태를 직접 본다(호출자가 || 나 if 안에서 불러 errexit 가 꺼져도 실패가 '변경 없음'으로 새지 않는다). 임시 index 는 피처 worktree 의 native 디렉터리에 둔다(원본 작업 트리에 쓰지 않는다).
+native_origin_snapshot() {
+  local o idx head tree
+  o="$(native_origin_root)"
+  [ "$o" != "$PROJECT_ROOT" ] || return 0
+  git -C "$o" rev-parse --show-toplevel >/dev/null 2>&1 || return 0
+  mkdir -p "$(native_dir)" || return 1
+  idx="$(native_dir)/.origin-snapshot-index.${BASHPID:-$$}"
+  rm -f "$idx"
+  if head="$(git -C "$o" rev-parse --verify -q HEAD 2>/dev/null)"; then
+    GIT_INDEX_FILE="$idx" git -C "$o" read-tree HEAD 2>/dev/null || { rm -f "$idx"; return 1; }
+  else
+    head=""; GIT_INDEX_FILE="$idx" git -C "$o" read-tree --empty 2>/dev/null || { rm -f "$idx"; return 1; }
+  fi
+  GIT_INDEX_FILE="$idx" git -C "$o" add -A >/dev/null 2>&1 || { rm -f "$idx"; return 1; }
+  GIT_INDEX_FILE="$idx" git -C "$o" rm -r -q --cached --ignore-unmatch -- .claude/agents >/dev/null 2>&1 || { rm -f "$idx"; return 1; }
+  tree="$(GIT_INDEX_FILE="$idx" git -C "$o" write-tree 2>/dev/null)" || { rm -f "$idx"; return 1; }
+  rm -f "$idx"
+  [ -n "$tree" ] || return 1
+  jq -nc --arg h "$head" --arg t "$tree" '{head:(if $h=="" then null else $h end), tree:$t}'
+}
+# 요청 발행 뒤 원본 저장소가 바뀌었으면 경고하고 기록한다 — 수용·redispatch 를 막지 않는다.
+#   2026-11-30 사용자 결정: CLI 호출 시절처럼 다른 피처의 finalize·사용자 편집·커밋으로 정상 결과를 버리지 않는다(종전 NATIVE_WORKTREE_CONFUSION 불수용을 대체).
+#   바뀐 경로가 Agent 의 원본 직접 수정인지 다른 변경인지는 구별하지 않는다 — 경로를 보여 주고 사용자가 확인한다(자동 원복 없음).
+#   비교 기준은 언제나 요청 발행 시점이다(redispatch 가 기준을 다시 잡지 않는다 — 그 사이의 변경이 수용 때 경고에서 사라지지 않게).
+#   기록: <native 디렉터리>/origin-changes.jsonl(append-only — DONE 사후 보고서가 NATIVE_ORIGIN_CHANGED 로 집계). 바뀌지 않았으면 출력·기록 없음. 항상 0 을 돌려준다.
+native_origin_check() { # stage(accept|redispatch)
+  local stage="$1" req o before now="" why="" paths='[]' total=0 shown hb ha
+  req="$(native_request_file)"; o="$(native_origin_root)"
+  before="$(jq -c 'if has("origin_snapshot") then .origin_snapshot
+                   elif (.origin_state // "") != "" then {unavailable:"이 런타임 이전에 발행된 요청이라 원본 스냅샷이 없다"} else null end' "$req" 2>/dev/null)" \
+    || before='{"unavailable":"요청 파일에서 원본 스냅샷을 읽지 못했다"}'
+  [ -n "$before" ] && [ "$before" != null ] || return 0   # 발행 때 비교 대상이 아니었다(원본 = 작업 트리 또는 git 밖)
+  if why="$(jq -r '.unavailable // empty' <<< "$before" 2>/dev/null)" && [ -n "$why" ]; then :
+  elif ! now="$(native_origin_snapshot)"; then why="지금 원본 저장소 스냅샷을 만들지 못했다"
+  elif [ -z "$now" ]; then why="지금 원본 저장소가 비교 대상이 아니다(작업 트리와 같거나 git 밖)"
+  fi
+  if [ -z "$why" ]; then
+    [ "$(jq -c . <<< "$before")" != "$(jq -c . <<< "$now")" ] || return 0
+    hb="$(jq -r '.head // ""' <<< "$before")"; ha="$(jq -r '.head // ""' <<< "$now")"
+    if paths="$(git -C "$o" diff-tree -r --no-renames --name-status "$(jq -r .tree <<< "$before")" "$(jq -r .tree <<< "$now")" 2>/dev/null \
+                | jq -R 'select(length > 0) | capture("^(?<status>[A-Z])[0-9]*\t(?<path>.*)$")' | jq -cs '.')"; then
+      total="$(jq 'length' <<< "$paths")"
+    else
+      paths='[]'; total=null
+    fi
+  fi
+  shown="$(jq -r 'map(.status + " " + .path) | .[0:20] | join(", ")' <<< "$paths" 2>/dev/null)"
+  if [ -n "$why" ]; then
+    echo "[WARN] NATIVE_ORIGIN_CHANGED($stage): 요청 $(jq -r '.request_id' "$req") — 원본 저장소($o)의 변경 여부를 비교할 수 없다: $why. 결과 처리는 막지 않는다 — Agent 가 worktree 대신 원본을 고치지 않았는지 직접 확인하라(자동 원복 없음)" >&2
+  else
+    echo "[WARN] NATIVE_ORIGIN_CHANGED($stage): 요청 $(jq -r '.request_id' "$req") 발행 뒤 원본 저장소($o)가 바뀌었다 — 결과 처리는 막지 않는다. 다른 피처의 finalize·사용자 편집일 수도, Agent 가 worktree 대신 원본을 고친 흔적일 수도 있다 — 확인하라(자동 원복 없음): HEAD ${hb:0:12}→${ha:0:12}, 경로 ${total}개${shown:+: $shown}" >&2
+  fi
+  jq -nc --arg now "$(date '+%FT%T%z')" --arg stage "$stage" --arg o "$o" --arg why "$why" --argjson b "$before" --argjson a "${now:-null}" --argjson p "$paths" --argjson n "$total" \
+     --slurpfile r "$req" '{timestamp:$now, kind:"NATIVE_ORIGIN_CHANGED", stage:$stage, request_id:$r[0].request_id, role:$r[0].role, label:$r[0].label,
+       worktree_root:$r[0].worktree_root, origin_root:$o, comparable:($why==""), reason:(if $why=="" then null else $why end),
+       head_before:($b.head // null), head_after:($a.head // null), tree_before:($b.tree // null), tree_after:($a.tree // null), paths_total:$n, paths:($p | .[0:200])}' \
+     >> "$(native_dir)/origin-changes.jsonl" 2>/dev/null \
+     || echo "[WARN] 원본 변경 기록을 $(native_dir)/origin-changes.jsonl 에 남기지 못했다 — 위 경고 줄이 유일한 기록이다" >&2
+  return 0
 }
 
 native_write_json() { # path  (stdin → 원자 쓰기)
@@ -542,7 +597,7 @@ $(cat "$3")
 # ---------- PREPARE ----------
 native_prepare() { # mode ROLE session label prompt conv schema
   local mode="$1" role="$2" session="$3" label="$4" prompt="$5" conv="$6" schema="$7"
-  local model effort id dir req payload_file role_payload pre_tree origin_state pre_state
+  local model effort id dir req payload_file role_payload pre_tree origin_snap pre_state
   model="$(role_model "$role")"; effort="$(role_effort "$role")"
   native_env_precheck "$model" "$effort" || return 1
   native_definition_ensure "$role" "$model" "$effort" || return 1
@@ -552,7 +607,12 @@ native_prepare() { # mode ROLE session label prompt conv schema
   dir="$(native_dir)"; mkdir -p "$dir/requests" "$dir/results" || return 1
   id="native-$(new_invocation_id)"; req="$dir/requests/$id.json"; payload_file="$dir/requests/$id.prompt.txt"
   pre_tree="$(snapshot_worktree_tree)" || { echo "[FAIL] native 요청: 호출 전 tree 스냅샷 실패" >&2; return 1; }
-  origin_state="$(native_origin_state)"
+  # 원본 저장소 스냅샷 — 수용 때 원본 변경을 경고하는 기준(막지 않는다). 만들지 못해도 요청은 발행하고, 수용 때 '비교 불가'로 경고한다.
+  if origin_snap="$(native_origin_snapshot)"; then [ -n "$origin_snap" ] || origin_snap='null'
+  else
+    origin_snap='{"unavailable":"요청 발행 때 원본 저장소 스냅샷을 만들지 못했다"}'
+    echo "[WARN] native 요청: 원본 저장소($(native_origin_root)) 스냅샷을 만들지 못했다 — 이 요청은 수용 때 원본 변경을 비교하지 못한다(NATIVE_ORIGIN_CHANGED 비교 불가로 기록)" >&2
+  fi
   pre_state="$(native_pre_collect_json)" || return 1
   role_payload="$(native_role_payload "$prompt" "$conv" "$schema")" || return 1
   { printf 'FEATURE-NATIVE-REQUEST %s\n' "$req"
@@ -568,14 +628,14 @@ native_prepare() { # mode ROLE session label prompt conv schema
     --arg defpath "$NATIVE_DEF_PATH" --arg defsha "$NATIVE_DEF_SHA" --arg defw "$NATIVE_DEF_WRITTEN" --arg session "$session" --arg intent "$NATIVE_SESSION_MODE" --arg resume "$NATIVE_SESSION_AGENT_ID" \
     --arg slot "$(native_slot "$role" "$label")" --arg label "$label" --arg ppath "$payload_file" --arg psha "$(printf '%s' "$role_payload" | sha256_stdin)" \
     --arg dsha "$(native_sha256_file "$payload_file")" --arg schema "$schema" --arg ssha "$([ -z "$schema" ] || native_sha256_file "$schema")" \
-    --arg skill "$(native_skill_fingerprint)" --arg infp "${NATIVE_INPUT_FP:-}" --arg pre "$pre_tree" --arg ostate "$origin_state" \
+    --arg skill "$(native_skill_fingerprint)" --arg infp "${NATIVE_INPUT_FP:-}" --arg pre "$pre_tree" --argjson osnap "$origin_snap" \
     --arg owner "${CLAUDE_CODE_SESSION_ID:-}" --arg req "$req" --argjson prestate "$pre_state" --arg now "$(date '+%FT%T%z')" \
     '{version:$v, request_id:$id, state:"PREPARED", feature_id:$feature, worktree_root:$root, origin_root:$origin, role:$role, mode:$mode,
       backend:"claude_native", model:$model, effort:$effort, agent_definition:$agent, agent_definition_path:$defpath, agent_definition_sha256:$defsha, agent_definition_written:(if $defw=="" then null else $defw end),
       session_key:$session, session_intent:$intent, resume_agent_id:(if $resume=="" then null else $resume end), slot:$slot, label:$label,
       request_path:$req, prompt_path:$ppath, prompt_sha256:$psha, dispatch_sha256:$dsha, dispatch_line:("FEATURE-NATIVE-DISPATCH " + $req),
       schema_path:(if $schema=="" then null else $schema end), schema_sha256:(if $ssha=="" then null else $ssha end),
-      skill_fingerprint:$skill, input_fingerprint:$infp, pre_tree:$pre, origin_state:$ostate,
+      skill_fingerprint:$skill, input_fingerprint:$infp, pre_tree:$pre, origin_snapshot:$osnap,
       owner_session_id:(if $owner=="" then null else $owner end), pre_state:$prestate, created_at:$now}' | native_write_json "$req" || return 1
   # 요청 파일이 먼저, pending 포인터가 나중 — 포인터가 가리키는 요청은 항상 완전하다.
   jq -n --arg id "$id" --arg req "$req" --arg slot "$(native_slot "$role" "$label")" --arg role "$role" --arg now "$(date '+%FT%T%z')" \
@@ -626,9 +686,7 @@ native_verify_binding() { # mode ROLE session label prompt conv schema
     [ "$(printf '%s' "$role_payload" | sha256_stdin)" = "$(jq -r '.prompt_sha256' "$req")" ] \
       || native_reject NATIVE_STALE_REQUEST "지금 렌더링한 역할 프롬프트가 요청에 실린 것과 다르다 — 요청 발행 뒤 프롬프트 입력(템플릿·문서 경로·라운드 문맥)이 바뀌었다"
   fi
-  v="$(native_origin_state)"
-  [ "$v" = "$(jq -r '.origin_state' "$req")" ] \
-    || native_reject NATIVE_WORKTREE_CONFUSION "요청 발행 뒤 원본 저장소($(native_origin_root))의 작업 상태가 바뀌었다 — Agent 가 피처 worktree($PROJECT_ROOT) 대신 원본을 고쳤을 수 있다. 변경을 확인하라(자동 원복 없음)"
+  native_origin_check accept   # 원본 저장소 변경은 경고·기록만 한다(불수용 아님 — native_origin_check 주석)
   if [ "$mode" = readonly ]; then
     v="$(snapshot_worktree_tree)" || native_reject NATIVE_CAPTURE_INVALID "작업 트리 스냅샷 실패"
     [ "$v" = "$(jq -r '.pre_tree' "$req")" ] \
@@ -737,7 +795,8 @@ native_role_call() { # mode ROLE session label prompt conv schema out raw
 # ---------- 단독 실행: redispatch / discard (사용자 결정 뒤의 명시적 수리) ----------
 # 사용:
 #   bash native-agent-bridge.sh redispatch <request_id>   거부가 확인된 dispatch 시도를 이력으로 옮기고 같은 요청을 PREPARED 로 되돌린다.
-#        조건: state DISPATCHING + 그 시도의 거부가 메인 전사에서 확인됨(native_dispatch_evidence == DENIED) + 작업 트리·원본 저장소가 요청 발행 시점 그대로.
+#        조건: state DISPATCHING + 그 시도의 거부가 메인 전사에서 확인됨(native_dispatch_evidence == DENIED) + 작업 트리가 요청 발행 시점 그대로.
+#        원본 저장소 변경은 막지 않고 경고·기록만 한다(native_origin_check — 2026-11-30 사용자 결정).
 #        요청 id·session_intent·payload 는 그대로다 — 새 요청도 새 Agent(fresh)도 만들지 않는다. 불명·실행됨이면 거부한다.
 #   bash native-agent-bridge.sh discard <request_id>      요청을 버린다(재실행하면 같은 호출 지점이 새 요청을 발행한다).
 #        작업 트리가 요청의 호출 전 tree 와 같을 때만 pending 을 abandoned/ 로 옮긴다 — Agent 가 남긴 변경 위에서 조용히 새 요청을 만들지 않는다.
@@ -837,8 +896,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
     [ "$NATIVE_EVID" = DENIED ] || { echo "[FAIL] 이 dispatch 시도의 거부가 확인되지 않았다($NATIVE_EVID: $NATIVE_EVID_DETAIL) — 실행됐을 수 있는 요청은 다시 보내지 않는다. 요청을 버리려면 사용자 결정 뒤 discard" >&2; exit 1; }
     [ "$cur" = "$(native_request_field '.pre_tree')" ] \
       || { echo "[FAIL] 작업 트리($cur)가 요청의 호출 전 tree($(native_request_field '.pre_tree'))와 다르다 — 거부된 호출인데 변경이 있다. 요청의 호출 전 상태가 더는 맞지 않으므로 다시 보내지 않는다(변경을 확인한 뒤 discard)" >&2; exit 1; }
-    [ "$(native_origin_state)" = "$(native_request_field '.origin_state')" ] \
-      || { echo "[FAIL] 요청 발행 뒤 원본 저장소($(native_origin_root))의 작업 상태가 바뀌었다 — 다시 보내도 수용 단계가 NATIVE_WORKTREE_CONFUSION 으로 거부한다. 변경을 확인한 뒤 discard" >&2; exit 1; }
+    native_origin_check redispatch   # 원본 저장소 변경은 경고·기록만 한다(수용 단계도 막지 않는다 — native_origin_check 주석)
     native_request_set '.dispatch_history=((.dispatch_history // []) + [.dispatch_attempt + {outcome:"DENIED", denial:$d, released_at:$now}])
         | del(.dispatch_attempt) | del(.last_denial) | del(.post_tool) | .state="PREPARED"' --arg d "$NATIVE_EVID_DETAIL" --arg now "$(date '+%FT%T%z')"
     echo "[OK] native 요청 $2 의 거부된 dispatch 시도를 이력으로 옮기고 PREPARED 로 되돌렸다 — 같은 요청(같은 id·같은 payload·session_intent $(native_request_field '.session_intent'))이다."

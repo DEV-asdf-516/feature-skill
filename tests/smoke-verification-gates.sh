@@ -35,6 +35,7 @@
 #           재생성해도 같은 내용 · 생성 실패해도 DONE · 프로덕션 파일·승인 지문 불변 · DONE 재실행 = 모델·검증 명령 0회 · 완료 알림 중복 없음
 #   D13. 손상된 실행 기록(JSONL)은 조용히 빠지지 않는다 — record_integrity 와 해당 집계의 corrupt_records 로 드러난다(미관측과 구분)
 #   D14. usage.jsonl 이 손상돼도 보고서는 생성된다 — 읽힌 줄만의 하한값임을 밝히고(unreadable_usage_records·totals_are_lower_bound), 빠진 줄을 0 달러로 세지 않는다
+#   D15. native 요청 중 원본 저장소 변경 경고(native-agent/origin-changes.jsonl)는 failure_analysis 의 NATIVE_ORIGIN_CHANGED 로 집계된다
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN   # 사용자 셸의 알림 설정이 DONE 사례에서 실제 발송으로 이어지지 않게 한다(D 사례만 mock curl 로 명시 설정)
@@ -828,6 +829,22 @@ rmdir .agent-work/post-run-report.json.tmp
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ -f "$REPORT" ] && [ ! -s "$MOCK_LOG" ] || fail "D9: 원인 해소 뒤 재실행이 모델 호출 없이 보고서를 만들지 못함(exit $rc): $(seq_all)"
 pass "D9: 분석 실패는 경고·진단만 남기고 DONE(exit 0) 유지 — 원인 해소 뒤 재실행이 모델 호출 없이 보고서를 만든다"
+
+# D15: native 요청 중 원본 저장소 변경 경고(native-agent/origin-changes.jsonl)는 failure_analysis 의 NATIVE_ORIGIN_CHANGED 로 집계된다(근본 원인 단정 없음, 손상 줄은 record_integrity)
+mkdir -p .agent-work/native-agent
+{ printf '%s\n' '{"kind":"NATIVE_ORIGIN_CHANGED","stage":"redispatch","request_id":"native-x","comparable":true,"paths":[{"status":"M","path":"o.txt"}]}' \
+                '{"kind":"NATIVE_ORIGIN_CHANGED","stage":"accept","request_id":"native-x","comparable":true,"paths":[{"status":"M","path":"o.txt"},{"status":"A","path":"n.txt"}]}' \
+                '{"kind":"NATIVE_ORIGIN_CHANGED","stage":"accept","request_id":"native-y","comparable":false,"reason":"r","paths":[]}' 'not json'; } > .agent-work/native-agent/origin-changes.jsonl
+mv "$REPORT" "$TMP/report.d14"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ -f "$REPORT" ] && [ ! -s "$MOCK_LOG" ] || fail "D15: 보고서 재생성 실패 또는 모델 호출(exit $rc): $(seq_all)"
+jq -e '[.failure_analysis[] | select(.type=="NATIVE_ORIGIN_CHANGED")] | length==1 and (.[0] | .count==2 and .detail.records==3 and .detail.not_comparable==1
+  and .detail.paths==["n.txt","o.txt"] and .detail.corrupt_records==1 and .root_cause=="UNKNOWN" and .confirmed==false and .evidence==["native-agent/origin-changes.jsonl"])' "$REPORT" >/dev/null \
+  || fail "D15: 원본 변경 경고 집계 불일치: $(jq -c '.failure_analysis' "$REPORT")"
+jq -e '.record_integrity.complete==false and (.record_integrity.corrupt | map(select(.source=="native_origin")) | .[0].corrupt_lines)==1' "$REPORT" >/dev/null \
+  || fail "D15: 손상된 원본 변경 기록이 record_integrity 에 없음: $(jq -c '.record_integrity' "$REPORT")"
+rm -f .agent-work/native-agent/origin-changes.jsonl
+pass "D15: native 원본 변경 경고는 NATIVE_ORIGIN_CHANGED(요청 수·기록 수·비교 불가·경로)로 집계 — 근본 원인 UNKNOWN, 손상 줄은 record_integrity"
 
 # D13: 손상된 실행 기록은 조용히 빠지지 않는다 — 읽힌 줄만 센 집계라는 사실이 보고서에 남는다
 reset_tree; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; flag fail-test-01

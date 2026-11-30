@@ -77,12 +77,18 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 | `NATIVE_OWNER_SESSION_MISMATCH` / `NATIVE_SESSION_MISMATCH` / `NATIVE_AGENT_TYPE_MISMATCH` | 다른 메인 세션·다른 Agent 의 결과다 |
 | `NATIVE_STALE_REQUEST` | 요청 발행 뒤 config 의 모델·effort, agent 정의, 스킬(프롬프트·스키마·브리지), 이 호출의 입력(문서·작업 트리)이 바뀌었다. 워커는 Agent 가 도는 동안 계약 입력(request·design·implementation·approach·decisions, 범위·unit 선언, 워커 규칙·conventions)이 바뀐 경우다 — 워커가 고친 소스는 해당하지 않는다. 수정자는 Agent 가 도는 동안 계약 문서(request·design·implementation·approach)나 고칠 리뷰 JSON 이 바뀌었거나, `decisions.md` 의 기존 내용이 바뀌었거나, 수정자 권한 밖 기록(`[USER-QUESTION]` 줄, 다른 라운드의 `[fix round M]` 줄)이 추가된 경우다 — 이번 라운드의 `[fix round N]` ACCEPT/REJECT/DEFER 추가 기록과 수정자가 고친 소스는 해당하지 않는다 |
 | `NATIVE_READONLY_VIOLATION` | 읽기 전용 역할(검증자·리뷰어) 호출 전후로 작업 트리가 다르다 |
-| `NATIVE_WORKTREE_CONFUSION` / `NATIVE_WORKTREE_MISMATCH` | Agent 가 피처 worktree 가 아닌 원본 저장소를 고쳤거나, 요청의 worktree 와 러너의 작업 트리가 다르다 |
+| `NATIVE_WORKTREE_MISMATCH` | 요청의 worktree 와 러너의 작업 트리가 다르다 |
+| `NATIVE_WORKTREE_CONFUSION` | 더는 내지 않는다(옛 런타임의 기록에만 있다). 요청 발행 뒤 원본 저장소 변경은 아래 `NATIVE_ORIGIN_CHANGED` 경고로 바뀌었다 |
 | `NATIVE_PENDING_BACKEND_CHANGED` | 처리되지 않은 요청이 남았는데 그 역할이 더는 native 로 라우팅되지 않는다(요청 발행 뒤 모델·`CLAUDE_BACKEND` 변경). 같은 호출 지점이어도 CLI 를 부르지 않는다. 요청 state 는 그대로다 — 설정을 되돌려 재실행하면 같은 요청이 이어지고, 변경이 의도라면 사용자 결정 뒤 discard 한다 |
 | `NATIVE_DISPATCH_DENIED` | dispatch 가 실행 전에 거부됐다(다른 PreToolUse 훅·권한 규칙·사용자 거절). Agent 는 실행되지 않았고 요청 state 는 `DISPATCHING` 그대로다 — 위 "`NATIVE_DISPATCH_DENIED`" 절차를 따른다 |
 | `NATIVE_PENDING_MISMATCH` | 처리되지 않은 요청이 남았는데 러너가 다른 호출 지점에 도달했다(그 사이 문서·설정·체크포인트가 바뀜) |
 
 복구는 사용자가 정한다(`NATIVE_DISPATCH_DENIED` 의 재시도는 `redispatch` — 위 절). 요청을 버리고 같은 호출 지점에서 새 요청을 받으려면, 사용자 승인 뒤 **피처 worktree 루트에서** `bash <skill_dir>/scripts/native-agent-bridge.sh discard <request_id>` 를 실행한다 — 작업 트리가 요청의 호출 전 tree 와 같을 때만 치운다. Agent 가 남긴 변경이 있으면 거부하므로, 변경을 유지할지 되돌릴지 사용자가 먼저 정한다(자동 원복 없음).
+
+## 경고 `NATIVE_ORIGIN_CHANGED` (중단 아님)
+
+- native Agent 는 메인 세션의 cwd(보통 원본 저장소)에서 돈다. 브리지는 요청 발행 때 원본의 HEAD·작업 상태 tree 를 기록하고, 수용·`redispatch` 때 달라졌으면 `[WARN] NATIVE_ORIGIN_CHANGED(<stage>)` 로 HEAD 변화와 바뀐 경로를 보이고 `.agent-work/native-agent/origin-changes.jsonl` 에 남긴다. 결과 수용은 막지 않는다(2026-11-30 사용자 결정 — CLI 호출 시절처럼 다른 피처의 finalize·사용자 편집·커밋으로 정상 결과를 버리지 않는다). 비교하지 못했으면 같은 코드에 `comparable:false`·사유가 붙는다.
+- 다른 피처의 finalize·사용자 편집인지, Agent 가 worktree 대신 원본을 고친 것인지는 구별하지 않는다. 이 경고(러너 출력·`live.log`)를 보았거나 `origin-changes.jsonl` 에 새 행이 있으면 다음 보고에서 request id·바뀐 경로를 **그대로 사용자에게 전달**한다. DONE 사후 보고서의 `failure_analysis` 에도 `NATIVE_ORIGIN_CHANGED` 로 집계된다. 원본을 되돌리지 않는다.
 
 ## 그 밖의 중단
 

@@ -689,17 +689,79 @@ RC=0; ( set -e; source "$LOADER"; NATIVE_INPUT_FP=fp-2 run_readonly_json_role VA
 reset_native
 pass "R28. 요청 발행 뒤 스킬·프롬프트·입력 지문이 바뀌면 낡은 결과 거부"
 
-# ================= R23 피처 worktree 와 원본 저장소가 다름 =================
+# ================= R23 피처 worktree 와 원본 저장소가 다름 — 원본 변경은 경고·기록만 한다(불수용 아님) =================
+# 2026-11-30 사용자 결정: CLI 호출 시절처럼 다른 피처의 finalize·사용자 편집·커밋으로 정상 결과를 버리지 않는다(종전 NATIVE_WORKTREE_CONFUSION 불수용을 대체).
+# 원본 변경은 [WARN] NATIVE_ORIGIN_CHANGED + native-agent/origin-changes.jsonl 로 드러내고, 원본은 되돌리지 않는다.
 mkdir -p "$TMP/origin" && ( cd "$TMP/origin" && git init -q && echo o > o.txt && git add -A && git -c user.email=s@t -c user.name=s commit -qm o ) || fail "R23: 원본 저장소 준비 실패"
 export FEATURE_ORIGIN_ROOT="$TMP/origin"
-role_ro VALIDATOR "validator-design-01-a" "design-validator-round-01" "$TMP/v7.json"; [ "$RC" = 42 ] || { cat "$TMP/last.log"; fail "R23: 요청 발행 실패"; }
+OCH="$ND/origin-changes.jsonl"
+r23_issue() { # key-suffix → 요청 발행(42)
+  role_ro VALIDATOR "validator-design-01-$1" "design-validator-round-01" "$TMP/v7.json"; [ "$RC" = 42 ] || { cat "$TMP/last.log"; fail "R23($1): 요청 발행 실패 (rc $RC)"; }
+}
+r23_accept() { # key-suffix → 수용(0) + 결과 파일
+  role_ro VALIDATOR "validator-design-01-$1" "design-validator-round-01" "$TMP/v7.json"
+  [ "$RC" = 0 ] && [ "$(jq -r '.verdict' "$TMP/v7.json" 2>/dev/null)" = PASS ] || { cat "$TMP/last.log"; fail "R23($1): 원본 저장소 상태와 무관하게 결과가 수용돼야 한다 (rc $RC)"; }
+  ! grep -q NATIVE_WORKTREE_CONFUSION "$TMP/last.log" || fail "R23($1): 더는 내지 않는 NATIVE_WORKTREE_CONFUSION 이 나왔다"
+}
+# R23a: 원본이 그대로면 경고도 기록도 없다(요청에는 원본 스냅샷이 남는다)
+rm -f "$TMP/v7.json"; r23_issue a
 [ "$(req_get '.worktree_root')" = "$(pwd -P)" -o "$(req_get '.worktree_root')" = "$(pwd)" ] && [ -f "$TMP/origin/.claude/agents/feature-validator.md" ] || fail "R23: worktree_root·agent 정의 위치가 틀림"
 grep -q "worktree_root $(req_get '.worktree_root')" "$(req_get '.prompt_path')" || fail "R23: payload 가 worktree_root 를 전달하지 않음"
-SIM_SIDE="echo wrong >> $TMP/origin/o.txt" sim_agent "$PASS_JSON" || fail "R23: dispatch 실패"
-role_ro VALIDATOR "validator-design-01-b" "design-validator-round-01" "$TMP/v7.json"
-[ "$RC" = 43 ] && grep -q NATIVE_WORKTREE_CONFUSION "$TMP/last.log" || { cat "$TMP/last.log"; fail "R23: 원본 저장소가 바뀌었는데 결과가 수용됨 (rc $RC)"; }
+[ "$(req_get '.origin_snapshot.tree | type')" = string ] && [ "$(req_get '.origin_snapshot.head')" = "$(git -C "$TMP/origin" rev-parse HEAD)" ] && [ "$(req_get 'has("origin_state")')" = false ] \
+  || fail "R23a: 요청에 원본 스냅샷(head·tree)이 없음: $(req_get '.origin_snapshot|tostring')"
+sim_agent "$PASS_JSON" || fail "R23a: dispatch 실패"
+r23_accept b
+! grep -q NATIVE_ORIGIN_CHANGED "$TMP/last.log" && [ ! -e "$OCH" ] || { cat "$TMP/last.log"; fail "R23a: 원본이 그대로인데 경고·기록이 생김"; }
+reset_native
+# R23b: Agent(또는 다른 변경)가 원본 파일을 고침 → 수용, 경고에 경로, 기록 1행(comparable), 원본은 되돌리지 않음
+rm -f "$TMP/v7.json"; r23_issue a
+SIM_SIDE="echo wrong >> $TMP/origin/o.txt" sim_agent "$PASS_JSON" || fail "R23b: dispatch 실패"
+r23_accept b
+grep -q 'NATIVE_ORIGIN_CHANGED(accept)' "$TMP/last.log" && grep -q 'M o.txt' "$TMP/last.log" || { cat "$TMP/last.log"; fail "R23b: 원본 변경 경고(경로 포함)가 없음"; }
+[ "$(grep -c . "$OCH")" = 1 ] && jq -e '.kind=="NATIVE_ORIGIN_CHANGED" and .stage=="accept" and .comparable==true and .paths_total==1 and .paths==[{"status":"M","path":"o.txt"}] and .head_before==.head_after and .tree_before!=.tree_after' "$OCH" >/dev/null \
+  || fail "R23b: 원본 변경 기록 불일치: $(cat "$OCH" 2>/dev/null)"
+grep -q '^wrong$' "$TMP/origin/o.txt" || fail "R23b: 원본 변경이 되돌려졌다(자동 원복 금지)"
+reset_native
+# R23c: 원본 HEAD 만 움직임(다른 피처의 finalize 뒤 커밋 등, 작업 상태 내용은 같음) → 수용, 경고에 HEAD 변화·경로 0개
+rm -f "$TMP/v7.json"; r23_issue a
+SIM_SIDE="git -C $TMP/origin -c user.email=s@t -c user.name=s commit -q --allow-empty -m moved" sim_agent "$PASS_JSON" || fail "R23c: dispatch 실패"
+r23_accept b
+grep -q 'NATIVE_ORIGIN_CHANGED(accept)' "$TMP/last.log" && grep -q '경로 0개' "$TMP/last.log" || { cat "$TMP/last.log"; fail "R23c: HEAD 변화 경고가 없음"; }
+jq -e '.comparable==true and .head_before!=.head_after and .paths_total==0 and .tree_before==.tree_after' "$OCH" >/dev/null || fail "R23c: HEAD 변화 기록 불일치: $(cat "$OCH" 2>/dev/null)"
+reset_native
+# R23d: 수용 때 원본 스냅샷을 만들 수 없음(읽을 수 없는 파일) → 막지 않고 '비교할 수 없다' 경고·comparable:false 기록
+rm -f "$TMP/v7.json"; r23_issue a
+SIM_SIDE="echo s > $TMP/origin/secret.txt && chmod 000 $TMP/origin/secret.txt" sim_agent "$PASS_JSON" || fail "R23d: dispatch 실패"
+r23_accept b
+grep -q '비교할 수 없다' "$TMP/last.log" && jq -e '.comparable==false and (.reason|type=="string") and .paths==[]' "$OCH" >/dev/null \
+  || { cat "$TMP/last.log"; fail "R23d: 스냅샷 실패가 비교 불가 경고·기록으로 남지 않음: $(cat "$OCH" 2>/dev/null)"; }
+chmod 644 "$TMP/origin/secret.txt"; rm -f "$TMP/origin/secret.txt"
+reset_native
+# R23f: 요청 발행 때 원본 스냅샷을 만들 수 없음 → 요청은 발행(경고, origin_snapshot.unavailable), 수용은 막지 않고 비교 불가로 기록
+rm -f "$TMP/v7.json"; echo s > "$TMP/origin/secret.txt" && chmod 000 "$TMP/origin/secret.txt"
+r23_issue a
+grep -q '스냅샷을 만들지 못했다' "$TMP/last.log" && [ "$(req_get '.origin_snapshot.unavailable | type')" = string ] || { cat "$TMP/last.log"; fail "R23f: 발행 때 스냅샷 실패가 경고·요청 기록으로 남지 않음: $(req_get '.origin_snapshot|tostring')"; }
+chmod 644 "$TMP/origin/secret.txt"; rm -f "$TMP/origin/secret.txt"
+sim_agent "$PASS_JSON" || fail "R23f: dispatch 실패"
+r23_accept b
+grep -q '비교할 수 없다' "$TMP/last.log" && jq -e '.comparable==false and (.reason | test("요청 발행 때"))' "$OCH" >/dev/null \
+  || { cat "$TMP/last.log"; fail "R23f: 발행 때 스냅샷이 없는 요청의 수용이 비교 불가로 기록되지 않음: $(cat "$OCH" 2>/dev/null)"; }
+reset_native
+# R23e: 거부가 확인된 dispatch 의 redispatch 는 원본이 바뀌어도 진행(경고), 기준은 요청 발행 시점 그대로라 수용 때 같은 변경을 다시 경고한다
+rm -f "$TMP/v7.json"; r23_issue a; ide="$(req_get '.request_id')"
+sim_pre; tue="$SIM_TU"; sim_main_result "$tue" permission-rule "$DENY_TEXT"
+role_ro VALIDATOR "validator-design-01-c" "design-validator-round-01" "$TMP/v7.json"; [ "$RC" = 43 ] && grep -q NATIVE_DISPATCH_DENIED "$TMP/last.log" || { cat "$TMP/last.log"; fail "R23e: 거부 확인(43)이 아님 (rc $RC)"; }
+echo moved >> "$TMP/origin/o.txt"
+( bash "$BR" redispatch "$ide" ) > "$TMP/last.log" 2>&1 || { cat "$TMP/last.log"; fail "R23e: 원본이 바뀌었다고 redispatch 가 거부됨"; }
+grep -q 'NATIVE_ORIGIN_CHANGED(redispatch)' "$TMP/last.log" && [ "$(req_get '.state')" = PREPARED ] || { cat "$TMP/last.log"; fail "R23e: redispatch 경고가 없거나 PREPARED 로 돌아가지 않음"; }
+role_ro VALIDATOR "validator-design-01-d" "design-validator-round-01" "$TMP/v7.json"; [ "$RC" = 42 ] || { cat "$TMP/last.log"; fail "R23e: redispatch 뒤 재제시 실패 (rc $RC)"; }
+sim_agent "$PASS_JSON" || fail "R23e: 재시도 dispatch 실패"
+r23_accept e
+grep -q 'NATIVE_ORIGIN_CHANGED(accept)' "$TMP/last.log" && [ "$(grep -c . "$OCH")" = 2 ] && [ "$(jq -sr 'map(.stage) | join(",")' "$OCH")" = "redispatch,accept" ] \
+  && jq -se 'all(.[]; .paths==[{"status":"M","path":"o.txt"}] and .request_id=="'"$ide"'")' "$OCH" >/dev/null \
+  || { cat "$TMP/last.log"; fail "R23e: redispatch·수용 경고 기록 불일치: $(cat "$OCH" 2>/dev/null)"; }
 unset FEATURE_ORIGIN_ROOT; reset_native
-pass "R23. Agent 가 worktree 대신 원본 저장소를 고치면 결과 불수용(경로 혼선 중단)"
+pass "R23. 원본 저장소 변경은 불수용이 아니라 경고·기록(경로·HEAD 변화, 수용·발행 때 비교 불가 포함), 원본 불변 시 무경고, redispatch 도 막지 않고 기준은 발행 시점"
 
 # ================= R14 R24 합의 루프 종단: 검증자(native) BLOCK → 디자이너(native) → 검증자 PASS =================
 LOOP=".claude/skills/feature/scripts/consensus-loop.sh"
