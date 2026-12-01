@@ -517,14 +517,24 @@ async function run(recFile) {
           break;
         }
         case 'item/agentMessage/delta': {
-          if (wsLimit <= 0 || acc.degenerate || typeof p.delta !== 'string' || typeof p.itemId !== 'string') break;
+          if (wsLimit <= 0 || acc.degenerate || typeof p.delta !== 'string' || typeof p.itemId !== 'string' || p.delta.length === 0) break;
           if (!acc.wsRuns) acc.wsRuns = new Map();
-          const d = p.delta, tail = /\s*$/.exec(d)[0].length;
-          const run = tail === d.length ? (acc.wsRuns.get(p.itemId) || 0) + d.length : tail;   // 공백만인 조각은 이어 붙이고, 아니면 끝의 공백부터 다시 센다
-          if (acc.wsRuns.size < 4096 || acc.wsRuns.has(p.itemId)) acc.wsRuns.set(p.itemId, run);
-          if (run >= wsLimit) {
-            acc.degenerate = { item_id: p.itemId, whitespace_run_chars: run, limit: wsLimit, at: nowIso() };
+          // 조각 안의 공백 덩어리를 모두 잰다. 앞 조각 끝에서 이어진 공백(carry)은 이 조각 앞머리 덩어리에 더하고, 다음 조각에는 끝의 덩어리를 넘긴다(공백만인 조각은 carry + 길이).
+          const d = p.delta, carry = acc.wsRuns.get(p.itemId) || 0;
+          let peak = 0, next = 0;
+          for (const m of d.matchAll(/\s+/g)) {
+            const len = m[0].length + (m.index === 0 ? carry : 0);
+            if (len > peak) peak = len;
+            if (m.index + m[0].length === d.length) next = len;
+          }
+          if (acc.wsRuns.size < 4096 || acc.wsRuns.has(p.itemId)) acc.wsRuns.set(p.itemId, next);
+          if (peak >= wsLimit) {
+            acc.degenerate = { item_id: p.itemId, turn_id: tid, whitespace_run_chars: peak, limit: wsLimit, at: nowIso() };
             server.note({ output_degenerate: acc.degenerate });
+            // 감지 즉시 호출 기록에 남긴다 — 이 뒤 turn 시간 초과·서버 종료·러너 시그널·강제 종료 어느 경로로 끝나도 reconcile 이 그 turn 의 완료 출력을 복구하지 않게 한다.
+            // turn id 확정 전 감지(turn/start 응답보다 delta 를 먼저 읽은 경우)도 그 turn id 를 붙여 남긴다 — 확정하면 RUNNING 전이가 이 호출 turn 의 감지로 바로잡는다.
+            // 이 처리기는 run() 의 try 밖(서버 stdout 콜백)에서 돈다 — 기록 실패는 메모만 남기고 던지지 않는다(판정은 acc.degenerate 로 그대로 한다).
+            if (sent && !finished) { try { j.patch({ output_degenerate: acc.degenerate }); } catch (e) { note(`output_degenerate 기록 실패: ${e.code || e.message}`); } }
             wake();
           }
           break;
@@ -645,7 +655,9 @@ async function run(recFile) {
         if (typeof id !== 'string' || id.length === 0) { clearTimeout(turnTimer); return await unknown('CODEX_APP_SERVER_TURN_ID_MISSING', 'turn/start 응답에 turn.id 가 없다'); }
         turnId = id;
         for (const k of [...turns.keys()]) if (k !== turnId) { turns.delete(k); foreign += 1; }
-        j.transition('RUNNING', { turn_id: turnId });
+        // 확정 전에 기록한 공백 폭주 감지를 이 호출 turn 의 것으로 바로잡는다(다른 turn 의 감지였으면 지운다 — 감지가 없던 기록에는 필드를 만들지 않는다)
+        const ownDegenerate = turns.get(turnId)?.degenerate ?? null;
+        j.transition('RUNNING', { turn_id: turnId, ...(ownDegenerate || j.rec.output_degenerate ? { output_degenerate: ownDegenerate } : {}) });
         if (subagent.length && !subagentInterrupted) { subagentInterrupted = true; server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {}); }
         const st = startRes.turn.status;
         if ((st === 'failed' || st === 'interrupted') && !turns.get(turnId)?.completed) accFor(turnId).completed = startRes.turn;
@@ -758,7 +770,9 @@ async function reconcile(recFile) {
     }
     if (target.status !== 'completed') return await done(say('INSUFFICIENT_EVIDENCE', `turn.status=${target.status}`, { evidence }));
     // 실행 중 최종 메시지 공백 폭주를 감지한 호출이다 — 완료로 기록돼 있어도 그 출력을 결과로 복구하지 않는다(실행 경로가 완료를 REJECTED 로 거부하는 것과 같은 뜻). 기록은 그대로 두고 버릴지는 사용자가 정한다.
-    if (rec.output_degenerate) return await done(say('OUTPUT_DEGENERATE', `이 호출은 최종 메시지가 공백만 ${rec.output_degenerate.whitespace_run_chars}자 이어져(한도 ${rec.output_degenerate.limit}) 중단됐다 — 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`, { evidence }));
+    // 감지 기록의 turn_id 가 찾은 turn 과 다르면(turn id 확정 전에 같은 thread 의 다른 turn 에서 감지) 이 turn 의 감지가 아니다. turn_id 가 없는 예전 기록은 거부 쪽으로 본다.
+    const degen = rec.output_degenerate;
+    if (degen && (!degen.turn_id || degen.turn_id === target.id)) return await done(say('OUTPUT_DEGENERATE', `이 호출은 최종 메시지가 공백만 ${rec.output_degenerate.whitespace_run_chars}자 이어져(한도 ${rec.output_degenerate.limit}) 중단됐다 — 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`, { evidence }));
     const acc = newTurnAcc();
     for (const it of items) if (it?.type === 'agentMessage' && typeof it.text === 'string') { const m = { id: it.id, text: it.text, phase: it.phase ?? null }; acc.messages += 1; acc.lastAny = m; if (m.phase === 'final_answer') acc.lastFinal = m; }
     const fin = pickFinal(acc);

@@ -33,6 +33,9 @@
 //   ws_ignore_interrupt  ws_flood 에서 turn/interrupt 를 받아도 끝내지 않는다
 //   ws_flood_complete  ws_flood 뒤 interrupt 를 기다리지 않고 바로 completed 로 끝낸다
 //   ws_below           한도보다 짧은 공백 덩어리(FAKE_WS_CHARS 자)를 글자 사이에 두 번 끼운 delta 를 보내고 정상 완료한다
+//   ws_inner           한 delta 안에 공백 덩어리(FAKE_WS_CHARS 자) 두 개를 글자 하나씩 사이에 두고 넣어 보낸 뒤 정상 완료한다(조각 안쪽 연속 공백)
+//   ws_split           공백 덩어리(FAKE_WS_CHARS 자)를 두 delta 의 끝과 앞머리로 나눠 보낸 뒤 정상 완료한다(조각 경계에 걸친 연속 공백)
+//   ws_other_turn      같은 thread 의 다른 turn id(turn-other)로 공백만인 delta 를 FAKE_WS_CHARS 자 보낸다 — 이 호출의 turn 은 정상 완료(reorder 와 함께 쓴다)
 // =============================================================
 import fs from 'node:fs';
 import path from 'node:path';
@@ -159,6 +162,13 @@ function runTurn(id, p) {
     const wsChunks = (total) => { const out = []; for (let left = total; left > 0; left -= 64) out.push(' \n  '.repeat(16).slice(0, Math.min(64, left))); return out; };
     if (has('ws_flood') || has('ws_flood_complete')) for (const c of wsChunks(wsChars)) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: c });
     if (has('ws_below')) for (const part of [...wsChunks(wsChars), 'x', ...wsChunks(wsChars), 'y']) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: part });
+    const wsRun = (len) => ' \n  '.repeat(Math.ceil(len / 4)).slice(0, len);
+    if (has('ws_inner')) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: `a${wsRun(wsChars)}b${wsRun(wsChars)}c` });
+    if (has('ws_split')) {
+      const half = Math.ceil(wsChars / 2);
+      for (const part of [`a${wsRun(half)}`, `${wsRun(wsChars - half)}b`]) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: part });
+    }
+    if (has('ws_other_turn')) for (const c of wsChunks(wsChars)) notify('item/agentMessage/delta', { threadId: p.threadId, turnId: 'turn-other', itemId: 'm-other', delta: c });
     if (has('garbage_mid_turn')) process.stdout.write('{"method":"item/completed","params":{broken\n');
     if (has('compaction')) notify('thread/compacted', { threadId: p.threadId, turnId });
     // 사용량: 이 turn 안에서 모델 요청 2번(600 + 400 입력). total 은 thread 누적이다.
