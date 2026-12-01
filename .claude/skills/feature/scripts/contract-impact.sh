@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# =============================================================
+# .claude/skills/feature/scripts/contract-impact.sh
+# unit 계약 영향 확정 요구·적용, 완료 체크포인트의 현재 계약 게이트, --contract-impact 미리 보기
+# feature-run.sh 가 source 한다(함수 정의만 — source 시점 부작용·새 전역 없음). 직접 실행하지 않는다.
+# =============================================================
+
+apply_unit_contract_impact() { # unit-id affected|unaffected
+  local id="$1" dec="$2" ud="$WORK_DIR/units/$1" dir meta compose
+  dir="$(unit_contract_dir "$id")"; meta="$dir/contract.json"
+  unit_contract_current "$id" || env_error "unit $id: 계약 렌더링 실패 — $UC_WHY"
+  if [ "$dec" = unaffected ]; then
+    if [ -f "$meta" ]; then
+      compose="$WORK_DIR/.unit-contract/$id.rebase"
+      mkdir -p "$compose" && cp "$dir/baseline/contract.txt" "$compose/contract.txt" && cp "$UC_DIR/global.txt" "$compose/global.txt" || env_error "unit $id: 기준 계약 전역 부분 갱신 준비 실패"
+      unit_contract_write_baseline "$id" user-confirmed-unaffected "$compose" || env_error "unit $id: 기준 계약 기록 실패"
+    else
+      unit_contract_write_baseline "$id" user-confirmed-unaffected "$UC_DIR" || env_error "unit $id: 기준 계약 기록 실패"
+      # 사용자가 '현재 문서 == 첫 시도 당시 문서'로 확정했다 — 이미 있는 워커 결과가 받은 계약도 현재 계약으로 본다(테스트-only 재개 판정용)
+      if [ -f "$ud/worker-result.json" ] && [ ! -f "$ud/worker-contract.json" ]; then
+        jq -n --arg id "$id" --arg l "$UC_LOCAL" --arg g "$UC_GLOBAL" --arg fp "$(unit_contract_fingerprint_of "$UC_LOCAL" "$UC_GLOBAL")" --arg now "$(date '+%FT%T%z')" \
+          '{unit_id:$id, kind:"USER_CONFIRMED_BASELINE", local_fingerprint:$l, global_fingerprint:$g, fingerprint:$fp, previous_fingerprint:$fp, recorded_at:$now}' \
+          > "$ud/worker-contract.json.tmp" && mv "$ud/worker-contract.json.tmp" "$ud/worker-contract.json" || env_error "unit $id: worker-contract.json 기록 실패"
+      fi
+    fi
+    if [ -f "$ud/done.json" ]; then
+      jq --argjson v "$UNIT_DONE_VERSION" --arg fp "$(jq -r '.fingerprint' "$meta")" --arg tfp "$(jq -r '.target_fingerprint' "$UNIT_CONTRACT_IMPACT_FILE")" --arg now "$(date '+%FT%T%z')" \
+        '.contract_determinations=((.contract_determinations // []) + [{decision:"unaffected", by:"unit-contract-impact.json", target_fingerprint:$tfp, from_version:.version, at:$now}])
+         | .version=$v | .unit_contract_fingerprint=$fp' "$ud/done.json" > "$ud/done.json.tmp" && mv "$ud/done.json.tmp" "$ud/done.json" || env_error "unit $id: done.json 갱신 실패"
+    fi
+  elif [ -f "$meta" ]; then
+    jq --arg g "$UC_GLOBAL" --arg now "$(date '+%FT%T%z')" '.impact_confirmed_global=$g | .impact_confirmed_at=$now' "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta" || env_error "unit $id: contract.json 갱신 실패"
+  else
+    unit_contract_write_baseline "$id" user-confirmed-affected "" || env_error "unit $id: 기준 계약 기록 실패"
+  fi
+}
+units_contract_preflight() { # check | apply
+  local mode="$1" id ud st need="" why="" unresolved="" dir bad ts targets="" target_fp
+  [ -f "$UNITS_MANIFEST_LOCK" ] || return 0
+  for id in $(unit_ids); do
+    ud="$WORK_DIR/units/$id"
+    { [ -f "$ud/done.json" ] || [ -f "$ud/worker-before.tree" ] || [ -f "$ud/worker-result.json" ]; } || continue
+    st="$(unit_contract_status "$id")"
+    case "$st" in
+      UNRESOLVED) unit_contract_current "$id" || true; unresolved="$unresolved[$id] $UC_WHY ; ";;
+      NO_BASELINE)
+        unit_contract_current "$id" || env_error "unit $id: 계약 렌더링 실패 — $UC_WHY"
+        targets="$targets$id"$'\t'"$st"$'\t'"$UC_LOCAL"$'\t'"$UC_GLOBAL"$'\n'
+        need="$need$id "; why="$why[$id] 계약 스냅샷 없음(이 기능 이전의 산출물 — 현재 문서가 첫 시도 당시와 같은지 증명할 수 없다) ; ";;
+      IMPACT_REQUIRED)
+        # 전역 입력만 바뀐 완료 unit. 구현 후 gap 의 사용자 해결은 전역 계약을 바꾸지 않으므로(unit_contract_drift_covered ②) 그 예외는 여기 해당하지 않는다.
+        if [ -f "$ud/done.json" ]; then
+          dir="$(unit_contract_dir "$id")"
+          unit_contract_current "$id" || env_error "unit $id: 계약 렌더링 실패 — $UC_WHY"
+          { diff -u -L "previous/global.txt" -L "current/global.txt" "$dir/baseline/global.txt" "$UC_DIR/global.txt" || true; } > "$ud/global-impact.diff"
+          targets="$targets$id"$'\t'"$st"$'\t'"$UC_LOCAL"$'\t'"$UC_GLOBAL"$'\n'
+          need="$need$id "; why="$why[$id] 완료된 unit 인데 전역 입력이 바뀜(diff: $ud/global-impact.diff) ; "
+        fi;;
+    esac
+  done
+  if [ -n "$unresolved" ] && [ "$mode" = apply ]; then
+    stop_need_user UNIT_CONTRACT_IMPACT_REQUIRED "이미 진행된 unit 의 references 를 현재 문서에서 해석할 수 없다 — '영향 없음'으로 넘어가지 않는다(모델 호출 0회). ${unresolved}가리키던 절이 삭제·개명됐거나 같은 heading 이 둘 이상이다. 문서의 heading 을 복구하거나 implementation-units.json 의 references 를 정확한 절(design.md#… 포함)로 고친 뒤 재실행(범위·분할이 바뀌면 impl 재합의)"
+  fi
+  [ -n "$need" ] || return 0
+  need="${need% }"
+  # 확정 대상 지문: 대상 unit 의 (id, 상태, local 계약 지문, 전역 계약 지문). 사용자가 본 계약과 적용 시점의 계약이 같은지 이 값 하나로 대조한다.
+  target_fp="$(printf '%s' "$targets" | sha256_stdin)"
+  printf '%s' "$targets" | jq -Rn --arg fp "$target_fp" --arg now "$(date '+%FT%T%z')" \
+    '{version:2, target_fingerprint:$fp, units:[inputs | select(length>0) | split("\t") | {id:.[0], status:.[1], local_fingerprint:.[2], global_fingerprint:.[3]}], generated_at:$now}' \
+    > "$UNIT_CONTRACT_IMPACT_REQUEST.tmp" && mv "$UNIT_CONTRACT_IMPACT_REQUEST.tmp" "$UNIT_CONTRACT_IMPACT_REQUEST" || env_error "unit-contract-impact.request.json 기록 실패"
+  if [ ! -f "$UNIT_CONTRACT_IMPACT_FILE" ]; then
+    stop_need_user UNIT_CONTRACT_IMPACT_REQUIRED "unit 계약의 영향 여부를 코드가 정할 수 없다(모델 호출 0회, 자동 재실행·자동 원복 없음): ${why}영향 unit 을 명시적으로 확정하라 — $UNIT_CONTRACT_IMPACT_FILE 에 {\"version\":2,\"target_fingerprint\":\"$target_fp\",\"affected_units\":[…],\"unaffected_units\":[…]} 를 쓰고 재실행. target_fingerprint 는 지금 확정 대상인 계약의 지문이다(대상별 내역: $UNIT_CONTRACT_IMPACT_REQUEST) — 확정 뒤 계약 문서가 다시 바뀌면 이 값이 달라져 같은 확정이 적용되지 않는다. 대상 unit($need)을 빠짐없이 둘 중 한 목록에만 넣는다. unaffected = 이 변경이 그 unit 의 구현 계약에 영향이 없음(스냅샷 없던 unit 은 '현재 문서가 구현 당시와 같음')을 사용자가 확정 — 완료 체크포인트 유지. affected = 그 unit 을 변경 계약으로 다시 돌린다(뒤 unit 이 이미 완료돼 있으면 기존 UNIT_CHECKPOINT_CHAIN_STALE 정책대로 멈춘다). 다음부터 전역 변경에 덜 걸리려면 unit references 에 의존하는 design.md#<절> 을 명시한다"
+  fi
+  # 확정 파일의 형식·대상 일치는 check 단계에서도 본다 — 틀린 파일을 들고 합의 단계(유료 검증자)까지 갔다가 worker 진입에서 거부되지 않게 한다
+  # 지문 대조는 check·apply 모두에서 한다 — apply 는 check 뒤에 합의 단계(디자이너의 문서 수정)를 지났을 수 있으므로 적용 직전의 현재 계약으로 다시 계산한 값이다.
+  bad="$(jq -r --arg need "$need" --arg fp "$target_fp" '
+    ($need | split(" ")) as $n
+    | if type=="object" and .version==1 then "지문 없는 옛 형식(version 1) — 어떤 계약을 보고 확정했는지 증명할 수 없다. version 2 로 다시 확정하라(target_fingerprint 필수)"
+      elif type!="object" or .version!=2 or (.target_fingerprint|type)!="string" or ((.affected_units // [])|type)!="array" or ((.unaffected_units // [])|type)!="array" then "형식이 {version:2, target_fingerprint:\"…\", affected_units:[], unaffected_units:[]} 가 아님"
+      elif .target_fingerprint != $fp then "확정 당시의 계약 지문(\(.target_fingerprint))이 현재 확정 대상의 지문(\($fp))과 다름 — 확정한 뒤 계약 문서(절 본문·전역 입력·사용자 결정)나 대상 unit 이 다시 바뀌었다. 이전 판단을 그대로 적용하지 않는다: 현재 diff 를 다시 확인하고 target_fingerprint 를 현재 값으로 고쳐 다시 확정하라"
+      elif (((.affected_units // []) + (.unaffected_units // [])) | sort) != ($n | sort) then "두 목록의 합집합이 확정 대상 unit(\($n|join(", ")))과 정확히 같지 않음(누락·중복·대상 아닌 unit)"
+      else "" end' "$UNIT_CONTRACT_IMPACT_FILE" 2>/dev/null)" || bad="JSON 파싱 실패"
+  [ -z "$bad" ] || stop_need_user UNIT_CONTRACT_IMPACT_REQUIRED "$UNIT_CONTRACT_IMPACT_FILE 을 적용할 수 없다(모델 호출 0회) — $bad. 확정 대상: $need (${why}), 현재 target_fingerprint: $target_fp (내역: $UNIT_CONTRACT_IMPACT_REQUEST). 파일을 고친 뒤 재실행"
+  [ "$mode" = apply ] || return 0
+  for id in $(jq -r '(.unaffected_units // [])[]' "$UNIT_CONTRACT_IMPACT_FILE"); do apply_unit_contract_impact "$id" unaffected; done
+  for id in $(jq -r '(.affected_units // [])[]' "$UNIT_CONTRACT_IMPACT_FILE"); do apply_unit_contract_impact "$id" affected; done
+  ts="$(date '+%Y%m%d-%H%M%S')"
+  log "unit 계약 영향 확정 적용 — unaffected: $(jq -r '(.unaffected_units // []) | join(",")' "$UNIT_CONTRACT_IMPACT_FILE") / affected: $(jq -r '(.affected_units // []) | join(",")' "$UNIT_CONTRACT_IMPACT_FILE") (기록: $WORK_DIR/unit-contract-impact.used.$ts.json)"
+  mv "$UNIT_CONTRACT_IMPACT_FILE" "$WORK_DIR/unit-contract-impact.used.$ts.json" || env_error "unit-contract-impact.json 소비 실패"
+  mv "$UNIT_CONTRACT_IMPACT_REQUEST" "$WORK_DIR/unit-contract-impact.request.used.$ts.json" || env_error "unit-contract-impact.request.json 소비 실패"
+}
+# review / verify / DONE 진입 직전: 모든 unit 의 완료 체크포인트가 **현재 계약**에 대해 유효해야 한다(같은 실행 안에서 문서·결정이 바뀐 경우까지 잡는다).
+require_units_contract_current() { # 다음-단계
+  [ -f "$UNITS_MANIFEST_LOCK" ] || return 0
+  all_units_done && return 0
+  stop_need_user UNIT_CONTRACT_STALE "$1 진입 전 검사: 구현 단위 완료 체크포인트가 현재 계약(문서 절·사용자 결정·unit JSON)에 대해 전부 유효하지 않다 — 이전 완료·승인을 재사용하지 않는다. 그대로 재실행하면 러너가 합의 상태를 다시 확인한 뒤 첫 stale unit 부터 변경 계약으로 워커를 돌린다(자동 원복 없음)"
+}
+
+# 기준 계약 → 현재 계약에서 달라진 블록의 머리줄('=== … ===' 단위 대조, 판정 없음). gap 연결은 보지 않는다.
+contract_impact_changed_blocks() { # unit-id
+  local dir; dir="$(unit_contract_dir "$1")"
+  [ -f "$dir/baseline/contract.txt" ] || return 1
+  unit_contract_current "$1" || return 1   # 상태 판정은 subshell 에서 돌았다 — 현재 계약 렌더링 경로(UC_DIR)를 이 셸에서 다시 잡는다
+  jq -nr --rawfile a "$dir/baseline/contract.txt" --rawfile b "$UC_DIR/contract.txt" '
+    def blocks: split("\n") | reduce .[] as $l ({cur:"", m:{}};
+      if ($l|test("^=== .* ===$")) then .cur=$l | .m[$l]="" else .m[.cur] = ((.m[.cur] // "") + $l + "\n") end) | .m;
+    ($a|blocks) as $A | ($b|blocks) as $B
+    | [(($A + $B) | keys[]) | select($A[.] != $B[.]) | sub("^=== "; "") | sub(" ===$"; "")] | join(" / ")'
+}
+contract_impact_report() {
+  local t note invalid="" id ud st blocks later seen u rerun="" confirm="" progressed="" first_rerun="" has_design done_state=0 missing_gates=""
+  [ -f "$STATE" ] && jq -e '.status=="DONE"' "$STATE" >/dev/null 2>&1 && done_state=1
+  if [ "$done_state" -eq 1 ]; then
+    echo "[CONTRACT IMPACT] 읽기 전용 미리 보기 — 모델·검사 명령 0회, run-state·체크포인트 불변. 이 피처는 이미 DONE 이다($ROOT/$WORK_DIR)"
+    echo "  [DONE] 일반 재실행은 합의·unit 을 다시 확인하지 않고 모델 0회로 즉시 끝난다. 아래의 '재실행하면 …'은 실제로 일어날 일이 아니라 DONE 이 아니었다면의 판정, 곧 문서 변경의 잠재적 영향이다"
+  else
+    echo "[CONTRACT IMPACT] 읽기 전용 미리 보기 — 모델·검사 명령 0회, run-state·체크포인트 불변. 지금 문서 상태로 재실행하면 일어날 일이다($ROOT/$WORK_DIR)"
+  fi
+  [ -z "$IMPACT_GATE_SOURCE" ] || missing_gates="$(feature_worktree_missing_gates "$IMPACT_GATE_SOURCE" "$ROOT" | paste -sd' ' -)"
+  [ -z "$missing_gates" ] || echo "  [주의] 이 worktree 에 안전 게이트 설정이 없다: $missing_gates — 미리 보기는 복사하지 않는다(일반 재실행이 원본 $IMPACT_GATE_SOURCE 에서 복사한다)"
+  if [ ! -f "$WORK_DIR/design.md" ]; then echo "  design.md 없음 — 설계 전이다. 아직 고정된 계약이 없다"; return 0; fi
+  echo "■ 합의"
+  for t in design impl; do
+    if consensus_pass_current "$t"; then note="유효(검증자 PASS) — 검증자 재호출 없음"
+    elif user_escalation_resolved_current "$t"; then note="유효(사용자 수리 USER_RESOLVED) — 검증자 재호출 없음"
+    elif [ "$t" = impl ] && doc_gap_resolved_current; then note="유효(사용자가 해결한 gap 의 반영) — 검증자 재호출 없음"
+    elif [ "$t" = impl ] && doc_gap_pending; then note="구현 후 gap 대기 중($(doc_gap_next_step)) — gap 경로가 먼저다(검증자 재호출 없음). gap 답·approach.md 동기화 밖의 변경은 그 경로에서 거부된다"
+    elif [ ! -f "$WORK_DIR/consensus-$t.json" ]; then note="아직 합의 전"
+    else note="무효 — 합의 입력(문서 전체·이 단계의 사용자 결정·conventions)이 PASS 당시와 다르다 → 재실행하면 $t 검증자부터 다시 돈다(유료 호출)"; invalid="$invalid$t "
+    fi
+    echo "  $t: $note"
+  done
+  if [ ! -f "$UNITS_MANIFEST_LOCK" ] && ! units_manifest_present; then
+    echo "■ 구현 단위: 없음 — 워커 진입 전이다. 문서 수정은 unit 재실행을 일으키지 않는다"; return 0
+  fi
+  if [ ! -f "$UNITS_MANIFEST_LOCK" ]; then echo "■ 구현 단위: 워커 진입 전(lock 없음) — 진행된 unit 이 없어 문서 수정은 unit 재실행을 일으키지 않는다"; return 0; fi
+  echo "■ 구현 단위 ($(basename "$UNITS_MANIFEST_LOCK") 순서)"
+  if units_manifest_present && ! cmp -s "$UNITS_MANIFEST_FILE" "$UNITS_MANIFEST_LOCK"; then
+    echo "  [주의] implementation-units.json 이 워커 진입 때 확정한 lock 과 다르다 → 재실행하면 UNITS_MANIFEST_CHANGED 로 멈춘다(아래는 lock 기준)"
+  fi
+  for id in $(unit_ids); do
+    ud="$WORK_DIR/units/$id"
+    if ! { [ -f "$ud/done.json" ] || [ -f "$ud/worker-before.tree" ] || [ -f "$ud/worker-result.json" ]; }; then
+      if unit_contract_current "$id"; then echo "  $id: 미시작 — 현재 문서로 처음 실행된다(문서 변경으로 다시 드는 비용 없음)"
+      else echo "  $id: 미시작 — references 를 현재 문서에서 해석할 수 없다($UC_WHY) → 워커 호출 전에 멈춘다"; fi
+      continue
+    fi
+    progressed="$progressed$id "
+    if [ ! -f "$ud/done.json" ]; then
+      if unit_worker_contract_current "$id" "$ud"; then echo "  $id: 진행 중 — 워커가 받은 계약 그대로다. 이어서 실행된다"
+      else echo "  $id: 진행 중 — 워커가 받은 계약과 현재 계약이 다르다 → 변경 계약으로 워커 턴을 다시 돈다(워커 호출)"; rerun="$rerun$id "; [ -n "$first_rerun" ] || first_rerun="$id"; fi
+      continue
+    fi
+    st="$(unit_contract_status "$id")"
+    if unit_done_valid "$id"; then
+      if [ "$st" = CURRENT ]; then echo "  $id: 완료 유지 — 계약 그대로(워커 0회)"
+      else echo "  $id: 완료 유지 — 달라진 절은 사용자가 해결한 gap 의 반영으로 확인된다(워커 0회)"; fi
+      continue
+    fi
+    case "$st" in
+      IMPACT_REQUIRED) confirm="$confirm$id "
+        echo "  $id: 완료 — 전역 입력(request.md·conventions.md·unit 에 묶이지 않은 사용자 결정·references 에 절이 없는 design.md)만 바뀌었다 → UNIT_CONTRACT_IMPACT_REQUIRED: 사용자가 영향 여부를 확정해야 한다(모델 0회로 멈춘다)";;
+      NO_BASELINE) confirm="$confirm$id "
+        echo "  $id: 완료 — 계약 스냅샷이 없는 과거 산출물 → UNIT_CONTRACT_IMPACT_REQUIRED: 사용자가 영향 여부를 확정해야 한다";;
+      UNRESOLVED) confirm="$confirm$id "; unit_contract_current "$id" || true
+        echo "  $id: 완료 — references 를 현재 문서에서 해석할 수 없다($UC_WHY) → UNIT_CONTRACT_IMPACT_REQUIRED: heading 을 복구하거나 references 를 고쳐야 한다";;
+      *) rerun="$rerun$id "; [ -n "$first_rerun" ] || first_rerun="$id"
+        blocks="$(contract_impact_changed_blocks "$id" 2>/dev/null)" || blocks=""
+        echo "  $id: 완료였지만 계약이 바뀌었다 → 재실행하면 변경 계약으로 워커 턴 + targeted test 를 다시 돈다(워커 호출)"
+        echo "      바뀐 부분: ${blocks:-(특정하지 못함 — 완료 기록의 spec·형식 불일치일 수 있다)}"
+        echo "      되돌릴 원문: $(unit_contract_dir "$id")/baseline/contract.txt (본문을 이 내용과 같게 되돌리면 완료 체크포인트가 그대로 쓰인다)";;
+    esac
+  done
+  if [ -n "$first_rerun" ]; then
+    later=""; seen=0
+    for u in $(unit_ids); do
+      if [ "$seen" -eq 1 ] && [ -f "$WORK_DIR/units/$u/done.json" ]; then later="$later$u "; fi
+      [ "$u" != "$first_rerun" ] || seen=1
+    done
+    [ -z "$later" ] || echo "  [사슬] $first_rerun 뒤에 완료된 unit(${later% })이 있다 → 워커를 부르기 전에 UNIT_CHECKPOINT_CHAIN_STALE 로 멈춘다. 변경을 유지하려면 사용자가 worktree 를 $first_rerun 시작 시점으로 되돌리고 그 unit 들도 다시 실행해야 한다"
+  fi
+  echo "■ 고치면 비용이 드는 곳"
+  echo "  합의 문서 전체: request.md·design.md 는 design 과 impl, implementation.md·approach.md·implementation-units.json·feature-scope.json 은 impl 합의의 입력이다 — 참조되지 않는 절·메모 한 줄도 그 단계 검증자 재합의를 부른다"
+  if [ -n "$progressed" ]; then
+    echo "  진행된 unit 이 참조하는 절(본문이 한 글자라도 바뀌면 그 unit 이 다시 실행된다):"
+    for id in $progressed; do
+      has_design=0
+      while IFS= read -r t; do
+        [ -n "$t" ] || continue
+        echo "    $t  ← $id"
+        case "$t" in design.md*) has_design=1;; esac
+      done < <(jq -r '.references[]' <<< "$(unit_json "$id")")
+      [ "$has_design" -eq 1 ] || echo "    design.md 전체(이 unit 의 references 에 design.md#<절> 이 없다 — 어디를 고쳐도 영향 확정이 필요하다)  ← $id"
+    done
+    echo "  전역 입력(request.md·conventions.md·unit 태그 없는 [USER-QUESTION] 줄): 바뀌면 완료 unit 마다 사용자의 영향 확정이 필요하다"
+  fi
+  echo "  측정 결과·관찰·진행 메모는 합의 문서가 아닌 별도 파일(예: $WORK_DIR/notes.md — 어떤 지문에도 들어가지 않는다)에 적는다"
+  echo "■ 요약: 검증자 재합의 ${invalid:-없음 }/ 워커 재실행 unit ${rerun:-없음 }/ 사용자 영향 확정 필요 unit ${confirm:-없음}"
+  if [ "$done_state" -eq 1 ] && [ -n "$invalid$rerun$confirm" ]; then
+    echo "  [DONE] 위 항목은 잠재적 영향이다 — run-state 가 DONE 이라 일반 재실행은 이 가운데 아무것도 다시 돌리지 않는다(모델 0회). 즉 지금의 문서 변경은 재실행으로 구현에 반영되지 않고, 완료된 구현은 변경 전 문서를 기준으로 한다. 의도한 변경이 아니면 문서를 원문으로 되돌린 뒤 이 명령으로 다시 확인한다. 변경을 구현에 반영해야 하면 러너가 DONE 을 스스로 풀지 않으므로 위 범위를 사용자에게 알리고 결정을 받는다"
+  elif [ "$done_state" -eq 1 ]; then
+    echo "  [DONE] 문서는 완료 당시 계약 그대로다 — 일반 재실행도 모델 0회로 즉시 끝난다"
+  elif [ -n "$invalid$rerun$confirm" ]; then
+    echo "  워커가 코드를 다시 고치면 전체 리뷰(리뷰어 호출)와 최종 테스트도 다시 지난다. 의도한 계약 변경이 아니면 문서를 원문으로 되돌린 뒤 이 명령으로 다시 확인한다. 의도한 변경이면 위 재실행 범위를 사용자에게 알리고 결정을 받은 뒤 재실행한다"
+  else
+    echo "  지금 재실행해도 문서 변경 때문에 다시 드는 모델 호출은 없다"
+  fi
+}

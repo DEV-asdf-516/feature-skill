@@ -60,6 +60,7 @@ cp .agent-work/feature-scope.json .agent-work/feature-scope.lock.json
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' > .agent-work/worker-result.json
 ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
 REVIEW_LOOP=".claude/skills/feature/scripts/impl-review-loop.sh"
+REVIEW_OUTPUT=".claude/skills/feature/scripts/review-output.sh"   # validate_review_output 정의가 있는 파일(R8·R11 이 정의를 글자로 다룬다)
 V="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 export MOCK_LOG="$TMP/calls.log" MOCK_STATE="$TMP/mock-state" FEATURE_LIVE_TEE=1
 mkdir -p "$MOCK_STATE"
@@ -308,7 +309,7 @@ pass "R3b: 파일 mode 만 바뀐 변경은 임의의 줄 번호(L999999)도 L1 
 # ===== R8: 검사기 버전만 바뀜 → 저장된 APPROVE 도 그대로 믿지 않고 로컬 재검증 =====
 K="$(grep -E '^REVIEW_CHECKER_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 bump_checker() { sed -i.bak "s/^REVIEW_CHECKER_VERSION=.*/REVIEW_CHECKER_VERSION=$1/" "$RUNTIME_LIB" && mv "$RUNTIME_LIB.bak" "$TMP/side/runtime.bak.$1"; }
-LOOP_GOOD="$TMP/side/impl-review-loop.good.sh"; cp "$REVIEW_LOOP" "$LOOP_GOOD"
+OUTPUT_GOOD="$TMP/side/review-output.good.sh"; cp "$REVIEW_OUTPUT" "$OUTPUT_GOOD"
 reset_case
 review_of > "$MOCK_STATE/review-1.json"
 rc="$(run_loop)"; [ "$rc" -eq 0 ] && jq -e --argjson k "$K" '.next_step=="APPROVE" and .checker_version==$k' .agent-work/review-impl.json >/dev/null || { tail -20 "$TMP/loop.log"; fail "R8: 전제(승인 + 체크포인트에 검사기 버전 기록) 실패 (rc $rc)"; }
@@ -320,11 +321,11 @@ bump_checker "$((K + 1))"
 jq -e --argjson k "$((K + 1))" '.next_step=="APPROVE" and .checker_version==$k and .attempt==1' .agent-work/review-impl.json >/dev/null && ( source "$LOADER"; impl_approval_current ) || fail "R8: 재검증 뒤 체크포인트의 검사기 버전이 갱신되지 않음"
 # 새 검사기가 저장된 승인 출력을 거부하면 승인을 재사용하지 않는다(새 attempt 로 리뷰)
 bump_checker "$((K + 2))"
-perl -0pi -e 's/(validate_review_output\(\) \{[^\n]*\n)/$1  printf "%s" \x27[{"issue_id":"","field":"(root)","observed":"simulated stricter checker","expected":"x","rule_id":"SIMULATED"}]\x27; return 0\n/' "$REVIEW_LOOP"
-grep -q 'simulated stricter checker' "$REVIEW_LOOP" || fail "R8: 더 엄격한 검사기 픽스처 실패"
+perl -0pi -e 's/(validate_review_output\(\) \{[^\n]*\n)/$1  printf "%s" \x27[{"issue_id":"","field":"(root)","observed":"simulated stricter checker","expected":"x","rule_id":"SIMULATED"}]\x27; return 0\n/' "$REVIEW_OUTPUT"
+grep -q 'simulated stricter checker' "$REVIEW_OUTPUT" || fail "R8: 더 엄격한 검사기 픽스처 실패"
 review_of > "$MOCK_STATE/review-2.json"
 : > "$MOCK_LOG"; rc="$(run_loop)"
-cp "$LOOP_GOOD" "$REVIEW_LOOP"
+cp "$OUTPUT_GOOD" "$REVIEW_OUTPUT"
 grep -q '승인을 재사용하지 않는다' "$TMP/loop.log" && [ "$(codex_calls)" -eq 1 ] && [ -f .agent-work/reviews/impl-attempt-02/reviewer-round-01.json ] || { tail -20 "$TMP/loop.log"; fail "R8: 새 검사기로 무효인 승인이 재사용됨 (rc $rc, 리뷰어 $(codex_calls)회)"; }
 [ "$rc" -eq 4 ] || fail "R8: (픽스처의 검사기는 모든 출력을 거부한다) 새 리뷰가 REVIEW_OUTPUT_INVALID 가 아님 (rc $rc)"
 pass "R8: 검사기 버전만 바뀌어도 저장된 APPROVE 는 로컬 재검증 뒤에만 재사용(리뷰어 0회), 새 검사기로 무효면 승인 미재사용"
@@ -367,7 +368,7 @@ r11_invalid 디렉터리 '["src"]' 'code_refs[0]' '디렉터리'
 : > "$MOCK_LOG"; rc="$(run_loop)"; [ "$rc" -eq 4 ] && [ "$(codex_calls)" -eq 0 ] || fail "R11: 거부된 출력의 재실행이 리뷰어를 다시 부름 (rc $rc)"
 # 정규화: 줄 범위(여러 구간)와 선행 "./" 만 뗀다 — 검사기와 gap 기록이 같은 정의(code_ref_path)를 쓴다. FIX_CODE 의 code_refs 는 이 검사 대상이 아니다
 r11_errors() { ( set -- "$1"; source "$LOADER"; SCHEMA_FILE="$PROJECT_ROOT/.claude/skills/feature/schemas/impl-review.schema.json"
-  eval "$(sed -n '/^validate_review_output() {/,/^}/p' "$REVIEW_LOOP")"; validate_review_output "$1" 1 "" "" "" | jq -c '[.[].rule_id]' ); }
+  eval "$(sed -n '/^validate_review_output() {/,/^}/p' "$REVIEW_OUTPUT")"; validate_review_output "$1" 1 "" "" "" | jq -c '[.[].rule_id]' ); }
 review_of "$(docgap '["./src/u01.txt:L3-L3,L8-L8","src/u01.txt"]')" > "$TMP/r11-ok.json"
 [ "$(r11_errors "$TMP/r11-ok.json")" = '[]' ] || fail "R11: 정규화 가능한 code_refs(선행 ./·여러 줄 범위·줄 범위 없음)가 거부됨: $(r11_errors "$TMP/r11-ok.json")"
 [ "$( ( source "$LOADER"; jq -c "$JQ_PATH_DEFS"'[.issues[].code_refs[] | code_ref_path | select(plain_file_path)] | unique' "$TMP/r11-ok.json" ) )" = '["src/u01.txt"]' ] || fail "R11: gap 기록의 paths 정규화가 검사기와 다름"

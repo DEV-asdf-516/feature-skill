@@ -193,14 +193,20 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
     ├── schemas/                 # 검증자/리뷰어/워커 판정 JSON 스키마 + implementation-units
     └── scripts/
         ├── feature-run.sh       # 러너 — 단계 연결·재개 지점·종료 코드 (--feature <id> 로 전용 worktree 확정)
+        ├── contract-impact.sh   # unit 계약 영향 확정·완료 체크포인트 현재성 게이트·--contract-impact 미리 보기 — feature-run.sh 가 source
+        ├── check-fix-resume.sh  # 빠른 검사 수정 턴(check-fix) 재개 판정·수용 — feature-run.sh 가 source
+        ├── unit-run.sh          # unit 실행·검증(run_unit — 워커 턴·Unit 정적 검사·targeted test·done.json) — feature-run.sh 가 source
         ├── feature-worktree.sh  # 피처 전용 worktree 부트스트랩(dirty 원본을 snapshot tree 로 materialize, 재실행 재사용) + finalize(B/O/F 3-way 무커밋 반영·archive·정리)
         ├── consensus-loop.sh    # 문서 합의 루프 — `design` | `impl` 인자 겸용, blocker 근거·Round 2 연계 검사
         ├── impl-review-loop.sh  # 구현 리뷰 수렴 루프 — 리뷰어 게이트, issue 근거·Round 2 연계 검사, 교착 감지 (리뷰어 호출 직전 프로젝트 빠른 검사 게이트)
+        ├── review-output.sh     # 리뷰어 출력 계약 검사·무효 출력(REVIEW_OUTPUT_INVALID) 기록 — impl-review-loop.sh 가 source
         ├── fast-check.sh        # 프로젝트 빠른 검사 연결(선택, FAST_CHECK_CMD) — worktree 루트 실행·타임아웃·결과 구분(통과/위반/실행 오류)·읽기 전용 확인·실행 기록. 같은 엔진으로 Unit 정적 검사(UNIT_CHECK_CMD)·위험도별 추가 검증(RISK_VERIFY_CMD)도 실행한다
+        ├── check-plan.sh        # 검사 계획(check-plan.json) 사전 전달 — fast-check.sh 가 source
         ├── codex-app-server.sh  # Codex App Server backend 연결부(로더가 source) — 모델 0회 사전 검사·재전송 차단 게이트·호출 기록·세션 원장·사용량 행, 직접 실행하면 status/reconcile/discard/preflight
         ├── codex-app-server.mjs # Codex App Server 런타임(Node.js 18+, 외부 패키지 없음) — `codex app-server` 자식 프로세스·JSON-RPC·이벤트 수집·상태 전이 기록
         ├── post-run-report.sh   # DONE 뒤 사후 분석 보고서(post-run-report.json) — 비용·검증·실패 회고·규칙 개선 후보. 기존 기록 집계만(모델 호출 0회), 실패해도 DONE 유지
         ├── worker-invoke.sh     # run_worker(워커 1회 호출 + 사후 게이트) — feature-run.sh 가 source. tests/worker-regression.sh 가 같은 경로로 실제 워커를 부른다
+        ├── worker-session.sh    # Feature Worker 세션 관리(세션 계약 지문·저널·handoff 회전) — worker-invoke.sh 가 source
         └── lib/                 # 런타임(스킬 코드 — 설치·업데이트가 갱신한다). 진입점은 bootstrap.sh 하나
             ├── bootstrap.sh     # 단일 로더 — 경로 초기화·필수 모듈 검사·config.sh 소유권 판정(source 전)·config.sh·모듈·브리지/App Server 연결·설정 가드
             ├── config-layout.sh # config.sh 소유권 판정(feature_config_runtime_lines) — 로더와 install.sh 가 같이 쓴다, 실행문 없음

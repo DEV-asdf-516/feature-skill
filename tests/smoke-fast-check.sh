@@ -603,6 +603,22 @@ bash .claude/skills/feature/scripts/impl-review-loop.sh > "$TMP/run.log" 2>&1; r
 [ "$rc" -eq 1 ] && grep -q '스크립트 없음: .*fast-check.sh' "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] || fail "K: 리뷰 루프가 fast-check.sh 누락을 막지 않음(exit $rc)"
 mv "$TMP/fast-check.sh.keep" .claude/skills/feature/scripts/fast-check.sh
 pass "K: scripts/fast-check.sh 누락(혼합 설치) — 러너·리뷰 루프 모두 모델 0회로 중단"
+# 러너·리뷰 루프가 source 하는 하위 모듈(scripts/ 의 source 전용 파일)도 같다 — 하나라도 없으면 모델 호출 전에 멈춘다
+for mod in contract-impact.sh check-fix-resume.sh unit-run.sh worker-session.sh check-plan.sh; do
+  reset_tree
+  mv ".claude/skills/feature/scripts/$mod" "$TMP/$mod.keep"
+  rc="$(run_runner)"
+  mv "$TMP/$mod.keep" ".claude/skills/feature/scripts/$mod"
+  [ "$rc" -eq 1 ] && grep -q "스크립트 없음: .*$mod" "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] || fail "K: 러너가 $mod 누락을 모델 호출 전에 막지 않음(exit $rc): $(seq_all)"
+done
+for mod in review-output.sh check-plan.sh; do
+  reset_tree
+  mv ".claude/skills/feature/scripts/$mod" "$TMP/$mod.keep"
+  bash .claude/skills/feature/scripts/impl-review-loop.sh > "$TMP/run.log" 2>&1; rc=$?
+  mv "$TMP/$mod.keep" ".claude/skills/feature/scripts/$mod"
+  [ "$rc" -eq 1 ] && grep -q "스크립트 없음: .*$mod" "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] || fail "K: 리뷰 루프가 $mod 누락을 막지 않음(exit $rc)"
+done
+pass "K: 러너·리뷰 루프가 source 하는 하위 모듈 누락(혼합 설치) — 모델 0회로 중단"
 
 # ===== 사례 J: --feature worktree — 검사는 피처 worktree 루트에서, 위반 중단 상태의 finalize 는 거부 =====
 SRC="$TMP/wt/proj"; WT="$TMP/wt/proj-feature-fc"

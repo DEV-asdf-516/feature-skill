@@ -63,7 +63,7 @@ unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세�
 
 ## 프로젝트 빠른 검사 (선택 — 리뷰 전 결정론적 검사)
 
-적용 프로젝트가 제공한 빠른 컨벤션 검사 명령을 LLM 구현 리뷰어 호출 전에 실행해, 명백한 위반에 리뷰 호출을 쓰지 않게 한다. 하네스는 명령 연결·결과 구분·증거 보존·실패 처리만 한다 — 어떤 도구로 무엇을 검사할지는 프로젝트가 정하고, 언어·프레임워크별 규칙은 스킬에 없다. 구현: `scripts/fast-check.sh`(실행), `scripts/impl-review-loop.sh`(게이트), `scripts/feature-run.sh`(위반·오류 처리).
+적용 프로젝트가 제공한 빠른 컨벤션 검사 명령을 LLM 구현 리뷰어 호출 전에 실행해, 명백한 위반에 리뷰 호출을 쓰지 않게 한다. 하네스는 명령 연결·결과 구분·증거 보존·실패 처리만 한다 — 어떤 도구로 무엇을 검사할지는 프로젝트가 정하고, 언어·프레임워크별 규칙은 스킬에 없다. 구현: `scripts/fast-check.sh`(실행), `scripts/impl-review-loop.sh`(게이트), `scripts/feature-run.sh`·`scripts/check-fix-resume.sh`(위반·오류 처리).
 
 **설정** (`config.sh` 사용자 설정 영역, 둘 다 선택)
 
@@ -133,7 +133,7 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 
 같은 비싼 검사를 두 곳에 걸지 않는다: Unit 검사에는 빠르고 국소적인 규칙(변경 파일의 formatter 검사·lint), 빠른 검사에는 전역 규칙(아키텍처 의존성·전체 범위 규칙), 위험도 검증에는 기본 테스트가 다루지 않는 위험(권한 우회·멱등성·마이그레이션 등)을 둔다. `FAST_CHECK_CMD` 를 unit 마다 자동으로 되풀이하지 않는다.
 
-**Unit 정적 검사** (`scripts/feature-run.sh` 의 `run_unit`)
+**Unit 정적 검사** (`scripts/unit-run.sh` 의 `run_unit`)
 
 - 환경 변수: `UNIT_CHECK_ROOT`, `UNIT_CHECK_UNIT_ID`, `UNIT_CHECK_CHANGED_FILES`(그 unit 의 시작 tree `units/<id>/before.tree` → 현재, unit scope 안, 삭제 제외 — 한 줄에 경로 하나). 목록은 입력이지 강제 범위가 아니다 — 파일 목록만으로 안전성을 판단할 수 없는 검사기는 더 넓게 검사해도 된다.
 - 결과: PASS → targeted test / SKIPPED(미설정) → targeted test / VIOLATION → targeted test 까지 돌린 뒤 **수정 턴 1회**(검사 진단과 테스트 결과를 `units/<id>/unit-verify-NN.diag.log` 로 묶어 `${TEST_LOG}` 로 전달 — 검사용·테스트용 턴을 따로 쓰지 않는다) → 검사·테스트 재실행 / ERROR → 워커·테스트 호출 없이 `UNIT_CHECK_ERROR`.
@@ -168,7 +168,7 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 
 워커가 코드를 쓰고 난 뒤에야 검사 규칙을 알게 되면 수정 턴(unit test-fix · check-fix)이 한 번씩 더 든다. 러너는 워커 호출 **직전**에 설정값과 작업 트리만으로 작은 검사 계획을 만들고(검사 명령·모델 호출 0회), 긴 검사 출력은 코드로 색인해 요약만 먼저 보게 한다. 새 stage·새 검사 엔진·새 수정 턴·새 리뷰어 호출은 없다 — 실제 검사는 종전 위치에서 종전대로 다시 돌고, 판정은 종료 코드다.
 
-**검사 계획 (`check-plan.json`)** — `scripts/fast-check.sh` 의 `check_plan_prepare`
+**검사 계획 (`check-plan.json`)** — `scripts/check-plan.sh` 의 `check_plan_prepare`
 - 위치: unit 턴은 `units/<id>/check-plan.json`, 그 밖의 워커 턴(check-fix · verify worker-fix · review-gap)은 `check-plan.json`. 둘 다 그 worktree 의 산출물 디렉터리 안이다.
 - 내용: `unit_id` · `unit_scope`(scope.json 경로) · `checks[]`(unit-check / fast-check 각각 설정 여부·명령·실행 시점·`policy_paths`·`rule_sources`) · `guide`(선택 안내 문서의 경로·지문) · `conventions` · `targeted_test` · `later_stages`(TEST/LINT/RISK 의 실행 시점만) · `fingerprint` · `changed_since_previous` · `advisory:true`.
 - `policy_paths` 는 **선언된 것만**이다: `UNIT_CHECK_POLICY_PATHS` 와, 명령 문자열의 토큰 중 작업 트리의 파일인 것(정책 지문과 같은 규칙). 명령 문자열을 해석해 규칙을 추측하지 않는다 — 선언된 경로가 없으면 `rule_sources` 는 `"unknown"` 이다.
