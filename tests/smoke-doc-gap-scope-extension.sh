@@ -606,12 +606,13 @@ lib impl_doc_citation_violations > "$TMP/cites.out" || fail "C1: 검사 실행 �
 got="$(sed -E 's/^approach\.md:[0-9]+: ([^ ]+) — .*/\1/' "$TMP/cites.out" | paste -sd' ' -)"
 [ "$got" = "src/missing.txt:L3 same.txt:L1 nothing.txt:L2 conventions.md:L1" ] || fail "C1: 인용 판정 불일치 — 실제: $got / $(cat "$TMP/cites.out")"
 grep -q '같은 이름의 파일이 2개' "$TMP/cites.out" || fail "C1: 모호한 이름 사유가 없음"
-printf '{"version":1,"files":["src/u01.txt","src/u02.txt","src/u03.txt","src/new.txt"],"new_file_roots":["gen/"]}\n' > .agent-work/feature-scope.json
+printf '{"version":1,"files":["src/u01.txt","src/u02.txt","src/u03.txt","src/new.txt","new-root.yml"],"new_file_roots":["gen/"]}\n' > .agent-work/feature-scope.json
 cp .agent-work/implementation.md "$TMP/impl.md.saved"
-printf 'near: src/new.txt:L1, gen/x/y.txt:L2\n' >> .agent-work/implementation.md
-lib impl_doc_citation_violations | grep -q '^implementation\.md' && fail "C1: feature-scope 가 만드는 경로(files·new_file_roots)를 위반으로 판정함"
+printf 'near: src/new.txt:L1, gen/x/y.txt:L2, new-root.yml:L1\n' >> .agent-work/implementation.md
+lib impl_doc_citation_violations | grep -q '^implementation\.md' && fail "C1: feature-scope 가 만드는 경로(files·new_file_roots, 아직 없는 루트 파일 포함)를 위반으로 판정함: $(lib impl_doc_citation_violations | grep '^implementation\.md')"
+lib impl_doc_citation_violations | grep -q 'nothing\.txt:L2' || fail "C1: scope 밖의 없는 루트 파일 인용을 통과시킴"
 cp "$TMP/impl.md.saved" .agent-work/implementation.md; cp "$TMP/orig-scope.json" .agent-work/feature-scope.json; rm -rf src/a src/b
-pass "C1: 인용 경로 판정 — 있는 파일·유일한 이름·합의 문서·scope 가 만드는 경로는 통과, 없음·모호·없는 conventions 는 위반, 코드 블록·URL·낱말은 제외, 줄 범위는 보지 않음"
+pass "C1: 인용 경로 판정 — 있는 파일·유일한 이름·합의 문서·scope 가 만드는 경로(아직 없는 루트 파일 포함)는 통과, 없음·모호·없는 conventions 는 위반, 코드 블록·URL·낱말은 제외, 줄 범위는 보지 않음"
 # C2: 러너 — 검증자 호출 전 NEED_DOCS(모델 0), 고치면 impl 합의로 진행
 reset_tree
 printf '\n## 결정 C2 (REQUIRED)\n근거: src/missing.txt:L1\n' >> .agent-work/approach.md

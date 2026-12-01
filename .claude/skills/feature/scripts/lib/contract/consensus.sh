@@ -182,8 +182,10 @@ impl_doc_citation_violations() {
           elif feature_scope_present && path_in_feature_scope "$p"; then :
           else why="작업 트리에 없고 feature-scope(files/new_file_roots)가 만드는 경로도 아님"; fi;;
         *)
+          # 루트 파일 이름도 '/' 가 든 경로와 같이 feature-scope 가 만드는 파일이면 통과다(아직 없는 새 루트 파일) — 그 다음에만 같은 이름 검색으로 넘어간다
           if [ -f "$PROJECT_ROOT/$p" ]; then :
           elif [ "${p#*.}" = "$p" ]; then continue
+          elif feature_scope_present && path_in_feature_scope "$p"; then :
           else
             n="$(git -C "$PROJECT_ROOT" ls-files -co --exclude-standard -- "*/$p" 2>/dev/null | awk -v b="$p" '{ k = $0; sub(/.*\//, "", k); if (k == b) c++ } END { print c + 0 }')"
             if [ "${n:-0}" -eq 0 ]; then why="그 이름의 파일이 저장소에 없음"; elif [ "$n" -gt 1 ]; then why="같은 이름의 파일이 ${n}개 — 저장소 상대 경로로 적는다"; fi
