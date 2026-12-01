@@ -353,6 +353,8 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
 
 - 구 런타임이 발행하고 아직 수용되지 않은 native 요청(`.agent-work/native-agent/pending.json`)은 브리지 파일의 해시가 바뀌어 새 런타임의 수용 단계에서 `NATIVE_STALE_REQUEST` 로 거부된다(자동 재발행·discard 없음).
   업데이트 전에 같은 명령을 재실행해 수용까지 끝내거나, 사용자 결정으로 기존 `redispatch`/`discard` 절차를 밟는다.
+  `install.sh` 는 대상 저장소의 모든 worktree 에서 미수용 `pending.json` 이나 살아 있는 러너 락(`.runner.lock/pid`)을 찾으면 활성 코드를 바꾸기 전에 `[FAIL]` 로 멈춘다.
+  거부를 감수하고 설치하려면 `./install.sh --allow-inflight <대상>` 으로 실행한다(경고만 낸다).
 - 완료 불명 Codex App Server turn 은 종전 정책대로 막힌다. 업데이트 전에 `bash .claude/skills/feature/scripts/codex-app-server.sh status` 로 확인·수리한다.
 - 설치기는 실행 중인 러너를 검사하지 않는다. 러너가 도는 동안에는 설치하지 않는다.
 

@@ -115,6 +115,45 @@ rerun_output="$(bash "$SOURCE_ROOT/install.sh" "$TARGET")"
 grep -q WARN <<< "$rerun_output" && fail "재실행: 변경 없는데 WARN 발생"
 echo "[OK] 2. 재실행 멱등성"
 
+# ---------- 2a. 진행 중 작업 사전 검사 — 미수용 native 요청·살아 있는 러너가 있으면 활성 코드를 바꾸기 전에 멈춘다 ----------
+# 피처 worktree 의 요청도 본다. --allow-inflight 만 통과시킨다(WARN). 죽은 pid 의 러너 락은 막지 않는다.
+INFLIGHT_SENTINEL="$TARGET_SKILL/SKILL.md"
+inflight_expect_block() { # 라벨 → 설치가 [FAIL] 로 멈추고 SKILL.md 가 그대로여야 한다
+  printf 'sentinel\n' > "$INFLIGHT_SENTINEL"
+  local out rc=0
+  out="$(bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1)" || rc=$?
+  [ "$rc" = 1 ] && grep -q '진행 중인 피처 작업' <<< "$out" || { echo "$out" >&2; fail "2a $1: 진행 중 작업이 있는데 설치가 멈추지 않음 (rc $rc)"; }
+  [ "$(cat "$INFLIGHT_SENTINEL")" = sentinel ] || fail "2a $1: 멈췄다면서 활성 코드를 바꿈"
+}
+mkdir -p "$TARGET/.agent-work/native-agent"
+printf '{"version":1,"request_id":"req-main","role":"worker","created_at":"t"}\n' > "$TARGET/.agent-work/native-agent/pending.json"
+inflight_expect_block "main 트리 pending"
+grep -q 'req-main' <<< "$(bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1 || true)" || fail "2a: 안내에 request_id 가 없음"
+rm "$TARGET/.agent-work/native-agent/pending.json"
+git -C "$TARGET" -c user.email=t@t -c user.name=t commit -q --allow-empty -m wt-base
+INFLIGHT_WT="$SCRATCH/target-wt"
+git -C "$TARGET" worktree add -q "$INFLIGHT_WT" -b inflight-wt
+mkdir -p "$INFLIGHT_WT/.agent-work/native-agent"
+printf '{"version":1,"request_id":"req-wt","role":"worker","created_at":"t"}\n' > "$INFLIGHT_WT/.agent-work/native-agent/pending.json"
+inflight_expect_block "피처 worktree pending"
+rm "$INFLIGHT_WT/.agent-work/native-agent/pending.json"
+mkdir -p "$TARGET/.agent-work/.runner.lock"; printf '%s\n' "$$" > "$TARGET/.agent-work/.runner.lock/pid"
+inflight_expect_block "살아 있는 러너 락"
+dead_pid=99999; while kill -0 "$dead_pid" 2>/dev/null; do dead_pid=$((dead_pid + 1)); done
+printf '%s\n' "$dead_pid" > "$TARGET/.agent-work/.runner.lock/pid"
+bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null 2>&1 || fail "2a: 죽은 pid 의 러너 락이 설치를 막음"
+cmp -s "$INFLIGHT_SENTINEL" "$SOURCE_ROOT/.claude/skills/feature/SKILL.md" || fail "2a: 죽은 락일 때 설치가 SKILL.md 를 갱신하지 않음"
+rm -rf "$TARGET/.agent-work/.runner.lock"
+printf '{"version":1,"request_id":"req-force","role":"worker","created_at":"t"}\n' > "$TARGET/.agent-work/native-agent/pending.json"
+printf 'sentinel\n' > "$INFLIGHT_SENTINEL"
+force_out="$(bash "$SOURCE_ROOT/install.sh" --allow-inflight "$TARGET" 2>&1)" || { echo "$force_out" >&2; fail "2a: --allow-inflight 인데 설치 실패"; }
+grep -q 'allow-inflight' <<< "$force_out" && grep -q 'req-force' <<< "$force_out" || fail "2a: --allow-inflight 경고에 요청이 없음"
+cmp -s "$INFLIGHT_SENTINEL" "$SOURCE_ROOT/.claude/skills/feature/SKILL.md" || fail "2a: --allow-inflight 인데 SKILL.md 가 갱신되지 않음"
+rm "$TARGET/.agent-work/native-agent/pending.json"
+git -C "$TARGET" worktree remove --force "$INFLIGHT_WT"
+git -C "$TARGET" branch -q -D inflight-wt
+echo "[OK] 2a. 진행 중 작업 사전 검사(main·worktree pending, 살아 있는 러너 → 멈춤·활성 코드 불변 / 죽은 락 통과 / --allow-inflight 경고 후 설치)"
+
 # ---------- 2b. native Agent 정의 — backend 는 로더가 읽은 값으로 판정(설정 표기 무관)·대상 루트에서 실행·호출 쪽 경로/세션 변수 격리 ----------
 # 설치기는 config.sh 의 문자열을 보지 않고 prepare-agents 를 부른다. 따옴표·export·환경 변수 표현식·주석이 붙은 줄도 같은 판정이어야 한다.
 # 설치기는 다른 프로젝트의 Claude Code 세션에서 실행되기도 한다 — 그 세션의 경로 변수·CLAUDE_PID 가 대상 프로젝트의 판정에 섞이면 안 된다.

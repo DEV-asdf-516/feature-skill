@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # feature 파이프라인 설치/업데이트 스크립트
-# 사용법: ./install.sh /path/to/target-project
+# 사용법: ./install.sh [--allow-inflight] /path/to/target-project
 #
 # 원칙:
 #  - 대상의 기존 settings.json / .codex/hooks.json 은 절대 수정하지 않는다.
@@ -13,9 +13,17 @@
 set -euo pipefail
 
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_ROOT="${1:-}"
+TARGET_ROOT=""
+ALLOW_INFLIGHT=0
+for install_arg in "$@"; do
+  case "$install_arg" in
+    --allow-inflight) ALLOW_INFLIGHT=1 ;;
+    -*) echo "[FAIL] 알 수 없는 옵션: $install_arg (사용법: ./install.sh [--allow-inflight] /path/to/target-project)" >&2; exit 1 ;;
+    *) [ -z "$TARGET_ROOT" ] || { echo "[FAIL] 대상 경로는 하나만 받는다" >&2; exit 1; }; TARGET_ROOT="$install_arg" ;;
+  esac
+done
 
-[ -n "$TARGET_ROOT" ] || { echo "사용법: ./install.sh /path/to/target-project" >&2; exit 1; }
+[ -n "$TARGET_ROOT" ] || { echo "사용법: ./install.sh [--allow-inflight] /path/to/target-project" >&2; exit 1; }
 [ -d "$TARGET_ROOT" ] || { echo "[FAIL] 대상 디렉터리 없음: $TARGET_ROOT" >&2; exit 1; }
 TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
 git -C "$TARGET_ROOT" rev-parse --show-toplevel >/dev/null 2>&1 \
@@ -73,6 +81,47 @@ if [ -f "$TARGET_CONFIG" ]; then
       ;;
     *) echo "[FAIL] 대상 config.sh 를 읽을 수 없음: $TARGET_CONFIG (활성 코드는 변경하지 않았음)" >&2; exit 1 ;;
   esac
+fi
+
+# ---------- 0b. 진행 중 작업 사전 검사 (활성 코드를 바꾸기 전에 중단 판단) ----------
+# 미수용 native 요청(pending.json)이 남은 채 스킬을 바꾸면, Agent 가 다 돈 뒤 수용 단계에서 스킬 지문이 달라 NATIVE_STALE_REQUEST 로 거부되고
+# 그 결과는 되살릴 수 없다(원복 → discard → 재실행). 살아 있는 러너도 실행 도중 스크립트가 바뀐다. 둘 다 설치 전에 멈춘다.
+# 피처 worktree 에서 도는 러너는 그 worktree 의 WORK_DIR 에 요청·락을 두므로 대상 저장소의 worktree 전부를 본다.
+# WORK_DIR 은 대상 config.sh 의 값을 쓴다(위 0단계를 통과한 설정 전용 파일 — 런타임은 로드하지 않는다). 못 읽으면 기본값 .agent-work.
+inflight_work_dir=""
+if [ -f "$TARGET_CONFIG" ]; then
+  inflight_work_dir="$(cd "$TARGET_ROOT" && env -u WORK_DIR -u BASH_ENV -u ENV bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${WORK_DIR:-}"' _ "$TARGET_CONFIG" 2>/dev/null </dev/null || true)"
+fi
+[ -n "$inflight_work_dir" ] || inflight_work_dir=".agent-work"
+inflight_found=""
+while IFS= read -r inflight_tree; do
+  [ -n "$inflight_tree" ] && [ -d "$inflight_tree" ] || continue
+  case "$inflight_work_dir" in /*) inflight_dir="$inflight_work_dir" ;; *) inflight_dir="$inflight_tree/$inflight_work_dir" ;; esac
+  inflight_pending="$inflight_dir/native-agent/pending.json"
+  if [ -f "$inflight_pending" ]; then
+    inflight_found="${inflight_found}         - 미수용 native 요청: $inflight_pending ($(jq -r '"request_id=" + (.request_id // "?") + " role=" + (.role // "?") + " created_at=" + (.created_at // "?")' "$inflight_pending" 2>/dev/null || echo '읽기 실패'))"$'\n'
+  fi
+  inflight_lock_pid=""
+  [ -f "$inflight_dir/.runner.lock/pid" ] && IFS= read -r inflight_lock_pid < "$inflight_dir/.runner.lock/pid" || true
+  case "$inflight_lock_pid" in
+    ''|*[!0-9]*) ;;
+    *) kill -0 "$inflight_lock_pid" 2>/dev/null && inflight_found="${inflight_found}         - 실행 중인 러너: pid $inflight_lock_pid ($inflight_dir/.runner.lock)"$'\n' ;;
+  esac
+done < <(inflight_trees="$(git -C "$TARGET_ROOT" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"; printf '%s\n' "${inflight_trees:-$TARGET_ROOT}")
+if [ -n "$inflight_found" ]; then
+  if [ "$ALLOW_INFLIGHT" = 1 ]; then
+    echo "[WARN] 진행 중 작업이 있지만 --allow-inflight 로 설치를 계속한다 — 아래 요청은 새 런타임이 NATIVE_STALE_REQUEST 로 거부한다:" >&2
+    printf '%s' "$inflight_found" >&2
+  else
+    {
+      echo "[FAIL] 대상에 진행 중인 피처 작업이 있다. 활성 코드는 변경하지 않았음."
+      printf '%s' "$inflight_found"
+      echo "       지금 스킬을 바꾸면 도는 중인 Agent 의 결과가 스킬 지문 불일치(NATIVE_STALE_REQUEST)로 거부되고, 원복 → discard → 재실행 말고는 복구할 길이 없다."
+      echo "       ① 그 피처를 마치거나(결과 수용까지) 멈춘 뒤 다시 설치하세요. 버릴 요청이면 사용자 승인 뒤 native-agent-bridge.sh discard <request_id> (작업 트리가 호출 전 상태일 때만)."
+      echo "       ② 거부를 감수하고 설치하려면: ./install.sh --allow-inflight $TARGET_ROOT"
+    } >&2
+    exit 1
+  fi
 fi
 
 # ---------- 1. 스킬 본체 (config.sh 는 사용자 편집 파일로 별도 처리) ----------
