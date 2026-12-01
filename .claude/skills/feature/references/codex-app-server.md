@@ -219,7 +219,7 @@ bash .claude/skills/feature/scripts/codex-app-server.sh hooks            # 편�
    - `RECOVERED` — 같은 thread 에서 그 turn(turn id 또는 이 호출의 invocation id 가 `clientId` 로 붙은 사용자 메시지)을 찾았고, prompt 증거와 `completed` 상태·최종 메시지가 있다. 기록이 `RESULT_READY` 가 된다. 읽기 전용 역할이면 **그대로 재실행**하면 새 turn 없이 그 결과가 호출자 검사로 간다.
    - `TURN_FAILED` — 그 turn 이 failed/interrupted 로 끝난 것이 확인됐다.
    - `STILL_RUNNING` · `INSUFFICIENT_EVIDENCE` · `NOT_FOUND` · `QUERY_FAILED` — 기록을 바꾸지 않는다. `NOT_FOUND` 는 "실행되지 않았다"는 판정이 아니다.
-   - `OUTPUT_DEGENERATE` — 기록에 공백 폭주 감지(`output_degenerate`)가 있는 호출의 turn 이 `completed` 로 남아 있다(어느 중단 코드로 끝났든, 감지의 `turn_id` 가 찾은 turn 과 같거나 비어 있을 때). 실행 중이었다면 거부했을 출력이므로 결과로 복구하지 않는다(기록 그대로). 3번으로 간다.
+   - `OUTPUT_DEGENERATE` — 기록에 공백 폭주 감지(`output_degenerate`)가 있는 호출의 turn 이 `completed` 로 남아 있다(어느 중단 코드로 끝났든 — 찾은 turn 의 id 가 turn 별 감지 기록 `output_degenerate_turns` 에 있거나, 요약 `output_degenerate` 의 `turn_id` 가 그 turn 과 같거나 비어 있을 때. turn id 확정 전에는 같은 thread 의 여러 turn 이 감지될 수 있어 turn 별로 남긴다). 실행 중이었다면 거부했을 출력이므로 결과로 복구하지 않는다(기록 그대로). 3번으로 간다.
 3. 사용자가 원본 로그와 작업 트리 변경을 확인하고 **이 호출을 버리기로 정한 뒤에만** `discard` 를 실행한다. 그 뒤의 재실행은 같은 key 로 새 turn 을 보낸다(직전 turn 이 남긴 작업 트리 변경은 그대로다 — 되돌릴지는 사용자가 정한다).
 
 오케스트레이터는 `discard` 를 스스로 실행하지 않고, 호출 기록·세션 원장을 손으로 고치거나 지우지 않으며, `CODEX_BACKEND` 를 바꿔 우회하지 않는다. 판정과 명령을 사용자에게 보고하고 결정을 받는다.

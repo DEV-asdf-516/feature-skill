@@ -1272,8 +1272,28 @@ reset_case
 FAKE_SCENARIO=ws_split ro_call w14 "$TMP/side/w14.json" > "$TMP/w14.log" 2>&1 && fail "W14: 조각 경계에 걸친 공백 폭주 turn 의 결과를 썼다"
 [ "$(state_of w14)" = REJECTED ] && [ "$(code_of w14)" = CODEX_APP_SERVER_OUTPUT_DEGENERATE ] && jq -e '.output_degenerate.whitespace_run_chars == 3000' "$(rec w14)" >/dev/null && [ ! -f "$TMP/side/w14.json" ] \
   || { cat "$TMP/w14.log"; fail "W14: 조각 경계에 걸친 공백 3000자를 놓쳤다: $(state_of w14) $(code_of w14) $(jq -c .output_degenerate "$(rec w14)")"; }
+# W15: turn id 확정 전에 이 호출의 turn(turn-1)과 같은 thread 의 다른 turn(turn-other)이 차례로 폭주한 뒤 서버가 죽음 —
+#      뒤 감지가 앞 감지를 덮어쓰지 않고 turn 별로 남아, reconcile 이 clientId 로 찾은 turn-1 을 복구하지 않는다
+reset_case
+FAKE_SCENARIO=reorder,ws_flood_complete,ws_other_turn,crash_before_completed ro_call w15 "$TMP/side/w15.json" > "$TMP/w15.log" 2>&1 && fail "W15: 죽은 서버의 폭주 turn 이 성공"
+[ "$(state_of w15)" = UNKNOWN ] && [ "$(code_of w15)" = CODEX_APP_SERVER_EXITED ] \
+  && jq -e '.turn_id == null and (.output_degenerate_turns | keys) == ["turn-1","turn-other"] and .output_degenerate.turn_id == "turn-1"' "$(rec w15)" >/dev/null \
+  || { cat "$TMP/w15.log"; fail "W15: turn 별 감지 기록이 남지 않음: $(state_of w15) $(code_of w15) $(jq -c '{turn_id, output_degenerate, output_degenerate_turns}' "$(rec w15)")"; }
+verdict="$(cli reconcile w15 2>"$TMP/w15r.err")" || { cat "$TMP/w15r.err"; fail "W15: reconcile 실행 실패"; }
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = OUTPUT_DEGENERATE ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.turn_id')" = turn-1 ] && [ ! -f "$TMP/side/w15.json" ] \
+  || fail "W15: 다른 turn 의 감지가 덮어써 이 호출의 폭주 turn 을 reconcile 이 복구 대상으로 봤다: $verdict"
+# W15b: 순서를 뒤집어 다른 turn(turn-other)이 먼저 폭주 → 요약(output_degenerate)은 turn-other 를 가리킨다.
+#       reconcile 이 요약이 아니라 turn 별 기록으로 turn-1 의 감지를 찾아야 복구하지 않는다(요약만 보면 RECOVERED)
+reset_case
+FAKE_SCENARIO=reorder,ws_other_turn_first,ws_flood_complete,crash_before_completed ro_call w15b "$TMP/side/w15b.json" > "$TMP/w15b.log" 2>&1 && fail "W15b: 죽은 서버의 폭주 turn 이 성공"
+[ "$(state_of w15b)" = UNKNOWN ] && [ "$(code_of w15b)" = CODEX_APP_SERVER_EXITED ] \
+  && jq -e '.turn_id == null and (.output_degenerate_turns | keys) == ["turn-1","turn-other"] and .output_degenerate.turn_id == "turn-other"' "$(rec w15b)" >/dev/null \
+  || { cat "$TMP/w15b.log"; fail "W15b: 역순 감지 기록 불일치: $(state_of w15b) $(code_of w15b) $(jq -c '{turn_id, output_degenerate, output_degenerate_turns}' "$(rec w15b)")"; }
+verdict="$(cli reconcile w15b 2>"$TMP/w15br.err")" || { cat "$TMP/w15br.err"; fail "W15b: reconcile 실행 실패"; }
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = OUTPUT_DEGENERATE ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.turn_id')" = turn-1 ] && [ ! -f "$TMP/side/w15b.json" ] \
+  || fail "W15b: 요약이 다른 turn 을 가리킬 때 reconcile 이 turn 별 기록을 보지 않고 복구 대상으로 봤다: $verdict"
 [ "$(execs)" -eq 0 ] || fail "W: codex exec 가 호출됨"
-pass "W1~W14: 공백 폭주(여러 delta 누적) 감지 → interrupt 1회·결과 없음(TURN_FAILED), 중단 불응은 유예 뒤 UNKNOWN·재실행 모델 0회, 감지 뒤 완료는 결과 거부, 한도 미만은 정상, 한도 0 은 종전 동작, 값 오류는 전송 전 실패, delta 미지원은 WARN·감시 꺼짐, 설정 한도가 실제 기준(W8), 불명 뒤 reconcile 은 완료 출력을 복구하지 않음(W9), 감지는 즉시 기록돼 시간 초과·서버 종료로 끝나도 reconcile 이 복구하지 않음(W10·W11 — turn id 확정 전 감지 포함), 다른 turn 의 폭주는 이 호출과 무관(W12), 조각 안쪽·조각 경계의 연속 공백도 잰다(W13·W14)"
+pass "W1~W15b: 공백 폭주(여러 delta 누적) 감지 → interrupt 1회·결과 없음(TURN_FAILED), 중단 불응은 유예 뒤 UNKNOWN·재실행 모델 0회, 감지 뒤 완료는 결과 거부, 한도 미만은 정상, 한도 0 은 종전 동작, 값 오류는 전송 전 실패, delta 미지원은 WARN·감시 꺼짐, 설정 한도가 실제 기준(W8), 불명 뒤 reconcile 은 완료 출력을 복구하지 않음(W9), 감지는 즉시 기록돼 시간 초과·서버 종료로 끝나도 reconcile 이 복구하지 않음(W10·W11 — turn id 확정 전 감지 포함), 다른 turn 의 폭주는 이 호출과 무관(W12), 조각 안쪽·조각 경계의 연속 공백도 잰다(W13·W14), turn id 확정 전 여러 turn 의 감지는 turn 별로 남아 서로 덮어쓰지 않고, 요약이 다른 turn 을 가리켜도 reconcile 은 turn 별 기록으로 판정한다(W15·W15b)"
 
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====
 rm -rf "$TMP"

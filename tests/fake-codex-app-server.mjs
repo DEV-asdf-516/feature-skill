@@ -36,6 +36,7 @@
 //   ws_inner           한 delta 안에 공백 덩어리(FAKE_WS_CHARS 자) 두 개를 글자 하나씩 사이에 두고 넣어 보낸 뒤 정상 완료한다(조각 안쪽 연속 공백)
 //   ws_split           공백 덩어리(FAKE_WS_CHARS 자)를 두 delta 의 끝과 앞머리로 나눠 보낸 뒤 정상 완료한다(조각 경계에 걸친 연속 공백)
 //   ws_other_turn      같은 thread 의 다른 turn id(turn-other)로 공백만인 delta 를 FAKE_WS_CHARS 자 보낸다 — 이 호출의 turn 은 정상 완료(reorder 와 함께 쓴다)
+//   ws_other_turn_first  ws_other_turn 과 같은 delta 를 이 호출의 turn 의 delta 보다 먼저 보낸다(감지 순서를 뒤집는다)
 // =============================================================
 import fs from 'node:fs';
 import path from 'node:path';
@@ -157,9 +158,10 @@ function runTurn(id, p) {
     if (has('subagent_item')) notify('item/started', { threadId: p.threadId, turnId, startedAtMs: 1, item: { type: 'collabAgentToolCall', id: 'c-1', tool: 'spawnAgent', status: 'inProgress' } });
     if (has('subagent_thread')) notify('thread/started', { thread: threadView('thr-child', load().threads[p.threadId]) });
     if (has('rerouted')) notify('model/rerouted', { threadId: p.threadId, turnId, fromModel: p.model, toModel: 'gpt-safe-fallback', reason: 'highRiskCyberActivity' });
-    notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: reply.slice(0, 5) });
     const wsChars = Number(process.env.FAKE_WS_CHARS || 3000);
     const wsChunks = (total) => { const out = []; for (let left = total; left > 0; left -= 64) out.push(' \n  '.repeat(16).slice(0, Math.min(64, left))); return out; };
+    if (has('ws_other_turn_first')) for (const c of wsChunks(wsChars)) notify('item/agentMessage/delta', { threadId: p.threadId, turnId: 'turn-other', itemId: 'm-other', delta: c });
+    notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: reply.slice(0, 5) });
     if (has('ws_flood') || has('ws_flood_complete')) for (const c of wsChunks(wsChars)) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: c });
     if (has('ws_below')) for (const part of [...wsChunks(wsChars), 'x', ...wsChunks(wsChars), 'y']) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: part });
     const wsRun = (len) => ' \n  '.repeat(Math.ceil(len / 4)).slice(0, len);

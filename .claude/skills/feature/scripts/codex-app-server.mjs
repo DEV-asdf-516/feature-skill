@@ -532,9 +532,14 @@ async function run(recFile) {
             acc.degenerate = { item_id: p.itemId, turn_id: tid, whitespace_run_chars: peak, limit: wsLimit, at: nowIso() };
             server.note({ output_degenerate: acc.degenerate });
             // 감지 즉시 호출 기록에 남긴다 — 이 뒤 turn 시간 초과·서버 종료·러너 시그널·강제 종료 어느 경로로 끝나도 reconcile 이 그 turn 의 완료 출력을 복구하지 않게 한다.
-            // turn id 확정 전 감지(turn/start 응답보다 delta 를 먼저 읽은 경우)도 그 turn id 를 붙여 남긴다 — 확정하면 RUNNING 전이가 이 호출 turn 의 감지로 바로잡는다.
+            // turn id 확정 전 감지(turn/start 응답보다 delta 를 먼저 읽은 경우)도 남긴다. 확정 전에는 같은 thread 의 여러 turn 이 감지될 수 있으므로 turn 별 기록
+            // (output_degenerate_turns)에 누적하고 서로 덮어쓰지 않는다 — reconcile 은 찾은 turn 의 id 로 이 기록을 본다. output_degenerate(보고용 요약)는 비어 있을 때만 채우고,
+            // 확정하면 RUNNING 전이가 이 호출 turn 의 감지로 바로잡는다.
             // 이 처리기는 run() 의 try 밖(서버 stdout 콜백)에서 돈다 — 기록 실패는 메모만 남기고 던지지 않는다(판정은 acc.degenerate 로 그대로 한다).
-            if (sent && !finished) { try { j.patch({ output_degenerate: acc.degenerate }); } catch (e) { note(`output_degenerate 기록 실패: ${e.code || e.message}`); } }
+            if (sent && !finished) {
+              try { j.patch({ output_degenerate_turns: { ...(j.rec.output_degenerate_turns || {}), [tid]: acc.degenerate }, ...(j.rec.output_degenerate ? {} : { output_degenerate: acc.degenerate }) }); }
+              catch (e) { note(`output_degenerate 기록 실패: ${e.code || e.message}`); }
+            }
             wake();
           }
           break;
@@ -655,7 +660,8 @@ async function run(recFile) {
         if (typeof id !== 'string' || id.length === 0) { clearTimeout(turnTimer); return await unknown('CODEX_APP_SERVER_TURN_ID_MISSING', 'turn/start 응답에 turn.id 가 없다'); }
         turnId = id;
         for (const k of [...turns.keys()]) if (k !== turnId) { turns.delete(k); foreign += 1; }
-        // 확정 전에 기록한 공백 폭주 감지를 이 호출 turn 의 것으로 바로잡는다(다른 turn 의 감지였으면 지운다 — 감지가 없던 기록에는 필드를 만들지 않는다)
+        // 확정 전에 기록한 공백 폭주 감지 요약을 이 호출 turn 의 것으로 바로잡는다(다른 turn 의 감지였으면 지운다 — 감지가 없던 기록에는 필드를 만들지 않는다).
+        // turn 별 기록(output_degenerate_turns)은 관측 증거라 그대로 둔다.
         const ownDegenerate = turns.get(turnId)?.degenerate ?? null;
         j.transition('RUNNING', { turn_id: turnId, ...(ownDegenerate || j.rec.output_degenerate ? { output_degenerate: ownDegenerate } : {}) });
         if (subagent.length && !subagentInterrupted) { subagentInterrupted = true; server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {}); }
@@ -770,9 +776,12 @@ async function reconcile(recFile) {
     }
     if (target.status !== 'completed') return await done(say('INSUFFICIENT_EVIDENCE', `turn.status=${target.status}`, { evidence }));
     // 실행 중 최종 메시지 공백 폭주를 감지한 호출이다 — 완료로 기록돼 있어도 그 출력을 결과로 복구하지 않는다(실행 경로가 완료를 REJECTED 로 거부하는 것과 같은 뜻). 기록은 그대로 두고 버릴지는 사용자가 정한다.
-    // 감지 기록의 turn_id 가 찾은 turn 과 다르면(turn id 확정 전에 같은 thread 의 다른 turn 에서 감지) 이 turn 의 감지가 아니다. turn_id 가 없는 예전 기록은 거부 쪽으로 본다.
-    const degen = rec.output_degenerate;
-    if (degen && (!degen.turn_id || degen.turn_id === target.id)) return await done(say('OUTPUT_DEGENERATE', `이 호출은 최종 메시지가 공백만 ${rec.output_degenerate.whitespace_run_chars}자 이어져(한도 ${rec.output_degenerate.limit}) 중단됐다 — 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`, { evidence }));
+    // 찾은 turn 의 감지는 turn 별 기록(output_degenerate_turns)에서 그 turn id 로 찾는다 — turn id 확정 전에는 같은 thread 의 여러 turn 이 감지될 수 있어 요약 하나로는 가릴 수 없다.
+    // 요약(output_degenerate)의 turn_id 가 찾은 turn 과 같거나, turn_id 가 없는 예전 기록이면 그것도 거부 쪽으로 본다.
+    const byTurn = rec.output_degenerate_turns && typeof rec.output_degenerate_turns === 'object' ? rec.output_degenerate_turns : {};
+    const summary = rec.output_degenerate;
+    const degen = (Object.prototype.hasOwnProperty.call(byTurn, target.id) && byTurn[target.id]) || (summary && (!summary.turn_id || summary.turn_id === target.id) ? summary : null);
+    if (degen) return await done(say('OUTPUT_DEGENERATE', `이 호출의 turn(${target.id})은 최종 메시지가 공백만 ${degen.whitespace_run_chars}자 이어져(한도 ${degen.limit}) 중단됐다 — 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`, { evidence }));
     const acc = newTurnAcc();
     for (const it of items) if (it?.type === 'agentMessage' && typeof it.text === 'string') { const m = { id: it.id, text: it.text, phase: it.phase ?? null }; acc.messages += 1; acc.lastAny = m; if (m.phase === 'final_answer') acc.lastFinal = m; }
     const fin = pickFinal(acc);
