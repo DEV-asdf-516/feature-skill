@@ -49,7 +49,7 @@ FIXER_CLI=""
 #                돌아가며, 메인이 dispatch 한 뒤 같은 명령을 재실행하면 훅이 캡처한 원문 결과를 Shell 이 검증·수용한다(scripts/native-agent-bridge.sh).
 #                `claude -p` 는 부르지 않는다. 실행 불가 시 CLI 로 자동 대체하지도 않는다.
 #   legacy_cli : 종전의 `claude -p` 비대화형 실행(CLAUDE_BIN). 이미 `claude -p` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다.
-# 기본값은 native 다. 이 줄이 없는 예전 config.sh 는 legacy_cli 로 동작한다(install 은 기존 config.sh 를 덮어쓰지 않는다).
+# 기본값은 native 다. 이 줄이 없거나 빈 값이어도 native 로 동작한다 — legacy_cli 는 명시했을 때만이다(install 은 기존 config.sh 를 덮어쓰지 않는다).
 # gpt-*/o*/codex* 모델은 이 값과 무관하게 codex CLI 다. native 에서는 모델 이름과 어긋나는 <ROLE>_CLI 재정의를 허용하지 않는다(명시적 오류).
 # 진행 중인 피처의 세션(.session-*)은 backend 를 바꿔도 자동으로 옮겨 가지 않는다 — SESSION_CLI_MISMATCH / WORKER_SESSION_MISMATCH 로 멈춘다.
 CLAUDE_BACKEND="native"
@@ -60,7 +60,7 @@ CLAUDE_BACKEND="native"
 #                 로컬 codex 바이너리(CODEX_BIN)와 기존 codex 인증·설정을 그대로 쓰고, 추가로 Node.js 18+ 가 필요하다(외부 패키지·daemon·네트워크 listener 없음).
 #                 `codex exec` / `codex exec resume` 은 부르지 않는다. 실패해도 codex exec 로 자동 대체하지 않는다.
 #   legacy_exec : 종전의 `codex exec` / `codex exec resume`. 이미 codex exec 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다.
-# 기본값은 app_server 다. 이 줄이 없는 예전 config.sh 는 legacy_exec 로 동작한다(install 은 기존 config.sh 를 덮어쓰지 않는다 — 전환은 이 줄을 직접 옮겨 적는 것이다).
+# 기본값은 app_server 다. 이 줄이 없거나 빈 값이어도 app_server 로 동작한다 — legacy_exec 는 명시했을 때만이다(install 은 기존 config.sh 를 덮어쓰지 않는다).
 # 진행 중인 피처의 세션(.session-*)은 backend 를 바꿔도 자동으로 옮겨 가지 않는다 — SESSION_BACKEND_MISMATCH / WORKER_SESSION_MISMATCH 로 멈춘다.
 CODEX_BACKEND="app_server"
 CODEX_APP_SERVER_NODE_BIN="${CODEX_APP_SERVER_NODE_BIN:-node}"               # Node.js 18+ 실행 파일

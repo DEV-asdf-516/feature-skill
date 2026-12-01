@@ -852,13 +852,20 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
   if [ "$1" = prepare-agents ]; then
     _abs="$_skill_dir/scripts/native-agent-bridge.sh"
     [ "$0" = "$_abs" ] || exec "${BASH:-bash}" "$_abs" "$@"
+    _prep_cwd="$PWD"
     FEATURE_CONFIG_QUERY_ONLY_PID=$$
     source "$_skill_dir/scripts/lib/bootstrap.sh"
     FEATURE_CONFIG_QUERY_ONLY_PID=""
-    # 로더가 config.sh 를 읽은 뒤의 값(따옴표·export·환경 변수 표현식을 평가한 결과). install.sh 가 이 줄로 판정한다 — 형식을 바꾸지 않는다(빈 값 = 미설정 → legacy_cli).
+    # 로더가 config.sh 를 읽은 뒤의 값(따옴표·export·환경 변수 표현식을 평가한 결과). install.sh 가 이 줄들로 판정한다 — 형식을 바꾸지 않는다
+    # (CLAUDE_BACKEND 빈 값 = 미설정 → native, CODEX_BACKEND 빈 값 = 미설정 → app_server, CODEX_APP_SERVER_NODE_BIN 빈 값 = node).
     printf '[native-agents] effective CLAUDE_BACKEND=%s\n' "${CLAUDE_BACKEND:-}"
+    printf '[native-agents] effective CODEX_BACKEND=%s\n' "${CODEX_BACKEND:-}"
+    printf '[native-agents] effective CODEX_APP_SERVER_NODE_BIN=%s\n' "${CODEX_APP_SERVER_NODE_BIN:-}"
+    # Node 실행 파일 조회도 config.sh 를 평가한 이 프로세스(PATH 변경 포함)에서, 실행한 디렉터리(프로젝트 루트) 기준으로 한다 — 설치기는 결과만 받는다.
+    if (cd "$_prep_cwd" && command -v "${CODEX_APP_SERVER_NODE_BIN:-node}" >/dev/null 2>&1); then _node_found=1; else _node_found=0; fi
+    printf '[native-agents] effective CODEX_APP_SERVER_NODE_FOUND=%s\n' "$_node_found"
     _rc=0; native_definitions_ensure_all || _rc=1
-    echo "[native-agents] agent 정의 디렉터리: $(native_agents_dir) (CLAUDE_BACKEND=${CLAUDE_BACKEND:-legacy_cli})"
+    echo "[native-agents] agent 정의 디렉터리: $(native_agents_dir) (CLAUDE_BACKEND=${CLAUDE_BACKEND:-native})"
     printf '%s' "$NATIVE_PREP_REPORT"
     if [ "$NATIVE_PREP_NATIVE" = 0 ] && [ "$_rc" = 0 ]; then
       echo "[native-agents] native 로 라우팅되는 역할이 없다 — 아무것도 쓰지 않았다"

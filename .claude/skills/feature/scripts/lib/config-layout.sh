@@ -22,7 +22,7 @@ feature_config_runtime_lines() { # config-file → stdout: 위반 줄(줄번호:
   [ -f "$1" ] && [ -r "$1" ] || return 2
   local lib f out rc=0
   lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 2
-  for f in "$lib"/*.sh "$lib"/*/*.sh; do [ -f "$f" ] && [ -r "$f" ] || return 2; done
+  for f in "$lib"/*.sh "$lib"/*/*.sh "$lib"/*/*/*.sh; do [ -f "$f" ] && [ -r "$f" ] || return 2; done
   # 앞의 파일들(모듈)에서 함수 이름을 모으고, 표식 뒤 stdin(config.sh)의 줄을 판정한다. 모듈에서 이름을 하나도 못 모으면 판정할 수 없다(2).
   # 위반은 awk 종료 코드 3 이다 — 1·2 는 셸(리다이렉트 실패)·awk 자신의 오류와 겹치므로 판정 실패(2)로 본다.
   out="$(awk -v vars="FEATURE_RUNTIME_CONTRACT_VERSION VALIDATOR_CONTRACT_VERSION REVIEWER_CONTRACT_VERSION REVIEW_CHECKER_VERSION CONSENSUS_CHECKPOINT_VERSION REVIEW_CHECKPOINT_VERSION PROJECT_ROOT FEATURE_SKILL_DIR" '
@@ -50,6 +50,6 @@ feature_config_runtime_lines() { # config-file → stdout: 위반 줄(줄번호:
         if (a in owned_var) { print FNR ":" $0; bad = 1 }
       }
     }
-    END { if (nf == 0 || !incfg) exit 2; exit bad ? 3 : 0 }' "$lib"/*.sh "$lib"/*/*.sh incfg=1 - < "$1")" || rc=$?
+    END { if (nf == 0 || !incfg) exit 2; exit bad ? 3 : 0 }' "$lib"/*.sh "$lib"/*/*.sh "$lib"/*/*/*.sh incfg=1 - < "$1")" || rc=$?
   case "$rc" in 0) return 0 ;; 3) printf '%s\n' "$out"; return 1 ;; *) return 2 ;; esac
 }

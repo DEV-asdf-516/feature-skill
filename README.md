@@ -17,7 +17,7 @@ Claude Code용 다중 에이전트 합의 파이프라인 스킬.
 | `native` (기본값) | 현재 대화형 메인 Claude Code 세션의 네이티브 Agent(`.claude/agents/feature-<역할>.md`) | `claude -p` 0회. Shell 이 요청을 발행하고 exit 42(`NATIVE_AGENT_REQUIRED`)로 돌아오면 메인이 dispatch 한 줄로 `Agent`/`SendMessage` 를 호출하고 같은 명령을 재실행한다. 훅(`feature_native_agent.sh`)이 전사에서 캡처한 원문만 Shell 이 검증·수용한다. 모델 이름과 어긋나는 `<ROLE>_CLI` 재정의는 오류다 |
 | `legacy_cli` | 종전의 `claude -p` | 이미 `claude -p` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀용 |
 
-- 현재 상태(2026-11-23): 다섯 역할 모두 native 인계가 연결돼 있고 mock 스모크 세 개를 통과한다 — `tests/smoke-native-bridge.sh`(브리지·훅 계약), `tests/smoke-native-worker.sh`(워커: unit 직렬·test-fix·verify worker-fix·세대 교체·결과 불확실), `tests/smoke-native-pipeline.sh`(설정은 다섯 역할 전부 native 지만 이 종단 시나리오가 실제로 호출하는 역할은 검증자·워커·리뷰어·수정자 넷이다 — 검증자가 PASS 하므로 디자이너 호출이 없다: 합의 → 워커 → check-fix → 리뷰어 → 수정자 → 종결 리뷰 → DONE, 리뷰 출력 계약 위반, 리뷰어 DOC_GAP → review-gap 워커, 수정자 실행 중 계약 문서·리뷰 JSON 변경과 `decisions.md` 기존 내용 변경·권한 밖 기록 추가의 불수용. native 디자이너는 `smoke-native-bridge.sh` 의 합의 루프 사례(BLOCK → 디자이너 → PASS)가 검증한다 — 다섯 역할을 한 번에 도는 단일 종단 사례는 없다). 기본값은 `native` 다(2026-11-23 전환). `claude -p` 어댑터를 검증하는 기존 스모크는 `CLAUDE_BACKEND="legacy_cli"` 를 명시해 고정한다. 이미 설치된 프로젝트의 `config.sh` 는 install 이 덮어쓰지 않으므로 그쪽 값이 그대로 유지된다(`CLAUDE_BACKEND` 줄이 없으면 `legacy_cli`).
+- 현재 상태(2026-11-23): 다섯 역할 모두 native 인계가 연결돼 있고 mock 스모크 세 개를 통과한다 — `tests/smoke-native-bridge.sh`(브리지·훅 계약), `tests/smoke-native-worker.sh`(워커: unit 직렬·test-fix·verify worker-fix·세대 교체·결과 불확실), `tests/smoke-native-pipeline.sh`(설정은 다섯 역할 전부 native 지만 이 종단 시나리오가 실제로 호출하는 역할은 검증자·워커·리뷰어·수정자 넷이다 — 검증자가 PASS 하므로 디자이너 호출이 없다: 합의 → 워커 → check-fix → 리뷰어 → 수정자 → 종결 리뷰 → DONE, 리뷰 출력 계약 위반, 리뷰어 DOC_GAP → review-gap 워커, 수정자 실행 중 계약 문서·리뷰 JSON 변경과 `decisions.md` 기존 내용 변경·권한 밖 기록 추가의 불수용. native 디자이너는 `smoke-native-bridge.sh` 의 합의 루프 사례(BLOCK → 디자이너 → PASS)가 검증한다 — 다섯 역할을 한 번에 도는 단일 종단 사례는 없다). 기본값은 `native` 다(2026-11-23 전환). `claude -p` 어댑터를 검증하는 기존 스모크는 `CLAUDE_BACKEND="legacy_cli"` 를 명시해 고정한다. 이미 설치된 프로젝트의 `config.sh` 는 install 이 덮어쓰지 않으므로 그쪽 값이 그대로 유지된다. `CLAUDE_BACKEND` 줄이 없거나 빈 값이면 `native` 다(2026-12-01 변경 — 그전에는 `legacy_cli`). `legacy_cli` 는 명시했을 때만이다.
 - **실모델 검증 범위**(Claude Code 2.1.330, 2026-11-23): 디자이너·워커·리뷰어·수정자의 신규 `Agent` 호출과 `SendMessage` 재개가 Shell 수용까지 확인됐다 — PreToolUse `updatedInput` 적용(프롬프트 해시 일치), agent 정의의 full model ID·effort 적용, 같은 agent id·대화 문맥 유지, 세션 cwd 밖 worktree 읽기·쓰기, SubagentStop 캡처. 검증자·리뷰어를 codex 로 둔 혼합 구성의 작은 피처 종단(DONE)도 확인됐다. 실모델 미검증: 검증자 native, 워커의 test-fix·check-fix·review-gap·verify worker-fix 호출 지점, 세대 교체, `--feature` worktree 모드, 다섯 역할 전부 Claude 인 종단, 그리고 PostToolUse 실행 확인(`DISPATCHING → DISPATCHED`)의 실제 페이로드(mock 과 기존 전사 대조만 했다). 관측된 주의점: `.claude/agents/` 디렉터리가 세션 시작 때 없었으면 세션 재시작이 필요하고, SubagentStop 이 보고 레코드가 전사에 쓰이기 전에 발화할 수 있어 훅이 잠깐 기다리며 다시 읽는다(끝까지 없으면 `NO_REPORT` — 성공으로 받지 않는다).
 - dispatch 상태는 `PREPARED → DISPATCHING → DISPATCHED → RESULT_READY → CONSUMED` 다. PreToolUse 는 시도만 기록하고(`DISPATCHING`), 같은 `tool_use_id` 의 PostToolUse 가 실행 성공을 확인해야 `DISPATCHED` 가 된다. 다른 PreToolUse 훅이 호출을 거부하면 러너가 메인 전사에서 거부를 확인해 `NATIVE_DISPATCH_DENIED`(NEED_USER)로 올린다 — 재시도는 사용자 결정 뒤 `native-agent-bridge.sh redispatch <request_id>`(같은 요청), 정리는 `discard`. 실행 여부가 불명인 요청은 자동으로 다시 보내지 않는다.
 - agent 정의(`.claude/agents/feature-<역할>.md`)는 역할을 처음 부를 때가 아니라 미리 만든다. `install.sh` 가 설치 때 native 로 라우팅되는 역할 전부의 정의를 쓴다. `config.sh` 의 모델·effort 를 바꿨으면 Claude Code 세션을 열기 전에 `bash .claude/skills/feature/scripts/native-agent-bridge.sh prepare-agents` 를 실행한다. 러너는 피처 시작(유료 호출 전)과 요청 발행 직전에 정의를 다시 대조한다. 정의가 메인 Claude Code 프로세스(`CLAUDE_PID`)보다 나중에 쓰였으면 요청을 만들지 않고 `NEED_USER` `NATIVE_AGENT_RESTART_REQUIRED` 로 멈춘다. 그때는 세션을 다시 시작(같은 대화 재개)한 뒤 같은 명령을 재실행한다. 세션 도중 만든 정의로 dispatch 하면 `Agent type … not found` 로 돌아오고, 그 요청은 `DISPATCHING`(실행 여부 불명, `discard` 로만 정리)에 갇힌다. 이 판정은 수정 시각을 대조하는 대리 증거이고, Claude Code 의 등록 동작 자체는 검증하지 않았다.
@@ -28,7 +28,7 @@ Claude Code용 다중 에이전트 합의 파이프라인 스킬.
 | 값 | 실행 | 비고 |
 |---|---|---|
 | `app_server` (기본값) | 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄워 thread/turn 을 관리한다(`scripts/codex-app-server.sh` + `codex-app-server.mjs`) | `codex exec` 0회. 로컬 codex 바이너리와 기존 codex 인증·설정을 그대로 쓰고 Node.js 18+ 가 추가로 필요하다(외부 패키지·daemon·네트워크 listener 없음). 실패해도 `codex exec` 로 자동 대체하지 않는다 |
-| `legacy_exec` | 종전의 `codex exec` / `codex exec resume` | 이미 `codex exec` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀용. `CODEX_BACKEND` 줄이 없는 예전 `config.sh` 도 이 값으로 동작한다 |
+| `legacy_exec` | 종전의 `codex exec` / `codex exec resume` | 이미 `codex exec` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀용. 명시했을 때만 쓰인다 — `CODEX_BACKEND` 줄이 없거나 빈 값이면 `app_server` 다(2026-12-01 변경) |
 
 - native Agent 와 달리 exit 42 가 없다 — Shell 이 자식 프로세스를 직접 띄우므로 Codex 역할 호출은 한 번의 러너 실행 안에서 끝난다. 호출 1회 = 프로세스 1개 = turn 1개이고, 이어지는 것은 codex 가 저장하는 thread 다(수용된 key 는 세션 원장의 thread id 로만 `thread/resume`).
 - `turn/start` 를 보내기 전에 전송 의도를 `.agent-work/.session-<key>.codex-turn.json` 에 남기고 `PREPARED → THREAD_READY → SEND_UNCONFIRMED → RUNNING → RESULT_READY → CONSUMED → ACCEPTED` 로 전이한다. 전송 뒤 서버 종료·timeout·스트림 손상은 `UNKNOWN` 이고, 재실행은 모델 호출 0회로 멈춘다(`CODEX_TURN_UNCERTAIN`). 확인은 조회 전용 `codex-app-server.sh status|reconcile`, 정리는 사용자가 정한 뒤의 `discard` 다.
@@ -212,10 +212,11 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
             ├── config-layout.sh # config.sh 소유권 판정(feature_config_runtime_lines) — 로더와 install.sh 가 같이 쓴다, 실행문 없음
             ├── runtime.sh       # 계약·포맷 버전 상수·JQ_PATH_DEFS·프롬프트/규칙 로더·tree 스냅샷·sha256/지문·JSON Schema 검사
             ├── backend/
-            │   ├── session.sh   # 세션 정책·claude 세션 인자/확정·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 codex-cli.sh 로 위임)
+            │   ├── session.sh   # 세션 정책·claude 세션 인자/확정·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 legacy/codex-cli.sh 로 위임)
             │   ├── router.sh    # 역할 → CLI/backend 라우팅·run_readonly_json_role/run_edit_role(backend 별 구현으로 위임만)
-            │   ├── claude-cli.sh # claude_cli backend(legacy_cli) — claude -p 실행 본문·워커 CLI 도구 제한
-            │   └── codex-cli.sh # codex_cli backend(legacy_exec) — codex exec/exec resume 실행 본문·원장 확정
+            │   └── legacy/      # 명시했을 때만 쓰는 레거시 backend(기본값은 native·app_server) — 로더가 항상 source 한다
+            │       ├── claude-cli.sh # claude_cli backend(CLAUDE_BACKEND=legacy_cli) — claude -p 실행 본문·워커 CLI 도구 제한
+            │       └── codex-cli.sh  # codex_cli backend(CODEX_BACKEND=legacy_exec) — codex exec/exec resume 실행 본문·원장 확정
             ├── contract/
             │   ├── scope.sh     # feature-scope manifest·기준선 가드·CLI 종료 코드≠의미적 완료·결과/경로/범위 가드
             │   ├── unit.sh      # 구현 단위 manifest·unit 유효 계약 스냅샷·rolling implementation context
@@ -317,9 +318,9 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
    그래서 런타임·버전 상수만 바뀐 업데이트는 `config.sh` 병합이 필요 없다. 기존 `config.sh` 는 보존되고, 소스 템플릿과 다르면 `config.sh.new` 가 새 선택 설정의 설명·기본값 참고용으로 놓인다(`[INFO]`, 수동 단계 아님).
    모델별 지원 effort가 다르므로 모델과 effort를 함께 맞춘다. 실제 허용 여부는 각 CLI가 검증한다.
    빈 값이나 `CHANGE_ME`가 남으면 config.sh 가드가 스크립트 실행을 거부한다(예외: 프로젝트 명령을 실행하지 않는 조회 전용 `codex-app-server.sh status|preflight|hooks` 는 `TEST_CMD`/`LINT_CMD` 의 `CHANGE_ME` 를 넘어간다).
-   **기존 설치의 Codex backend 전환**: `install.sh` 는 기존 `config.sh` 를 덮어쓰지 않으므로 `CODEX_BACKEND` 줄이 없는 설정은 종전대로 `codex exec`(legacy_exec)로 돈다(설치가 `[INFO]` 로 알린다).
-   App Server 로 바꾸려면 ① 진행 중인 피처를 먼저 마치고 ② `config.sh.new` 의 `Codex 모델의 실행 backend` 블록(`CODEX_BACKEND`·`CODEX_APP_SERVER_*`)을 사용자 설정 영역에 옮겨 적은 뒤
-   ③ `bash .claude/skills/feature/scripts/codex-app-server.sh preflight` 로 codex·Node.js 호환성을 확인한다. 런타임 분리 이전의 `config.sh`(런타임 코드·버전 상수가 든 것) 위에는 새 스크립트가 설치되지 않는다 — 아래 "구 설치 이관".
+   **기존 설치의 backend**: `install.sh` 는 기존 `config.sh` 를 덮어쓰지 않는다. `CLAUDE_BACKEND`·`CODEX_BACKEND` 줄이 없는 설정은 기본값 `native`·`app_server` 로 돈다(설치가 `[INFO]` 로 알린다).
+   `claude -p`·`codex exec` 로 시작한 진행 중 피처는 자동으로 옮겨 가지 않고 `SESSION_CLI_MISMATCH`/`SESSION_BACKEND_MISMATCH` 로 멈춘다 — 그 피처를 마치려면 `legacy_cli`/`legacy_exec` 를 명시한다.
+   App Server 를 쓰기 전에 `bash .claude/skills/feature/scripts/codex-app-server.sh preflight` 로 codex·Node.js 호환성을 확인한다. 런타임 분리 이전의 `config.sh`(런타임 코드·버전 상수가 든 것) 위에는 새 스크립트가 설치되지 않는다 — 아래 "구 설치 이관".
 3. (선택) 프로젝트별 보호가 필요하면 훅을 추가한다. 생성 코드·마이그레이션 편집 금지 같은 규칙은
    `.codex/hooks/worker_guard.sh` 와 claude `PreToolUse` 훅에 같은 패턴(경로 grep → exit 2)으로 넣는다.
 4. (선택) 저장소 루트에 `conventions.md`를 두면 모든 역할에 주입된다. 파일이 없으면 생략한다. `core_rules.md`는 워커에게만 별도로 주입된다.
@@ -344,9 +345,8 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
 3. 이관(둘 중 하나):
    - (i) `config.sh.new` 를 새 `config.sh` 로 삼고 기존 사용자 값(모델·effort·CLI·backend·명령·한도·경로·알림·환경 변수 표현식)을 그대로 옮긴다.
    - (ii) 기존 `config.sh` 에서 위반 줄을 지운다 — `# 헬퍼` 구분선 이하 전부, 검증자·리뷰어 계약 버전·체크포인트 포맷 버전 블록, `PROJECT_ROOT`·`FEATURE_SKILL_DIR` 두 줄.
-4. **backend 줄이 없던 설정**: 기존 `config.sh` 에 `CLAUDE_BACKEND` 줄이 없으면 종전 의미는 `legacy_cli`(`claude -p`), `CODEX_BACKEND` 줄이 없으면 `legacy_exec`(`codex exec`)다.
-   이관으로 그 의미가 native/app_server 로 바뀌지 않게 `config.sh.new` 에는 그 줄을 `legacy_cli`/`legacy_exec` 로 적어 둔다(설치 안내가 줄마다 알린다). (ii) 로 이관하면 줄을 새로 넣지 않으면 된다.
-   native·app_server 로의 전환은 진행 중인 피처가 없을 때 직접 한다.
+4. **backend 줄이 없던 설정**: `config.sh.new` 는 소스 템플릿 그대로(`native`·`app_server`)다. 기존 `config.sh` 에 backend 줄이 없어도 기본값 `native`·`app_server` 로 돈다.
+   `claude -p`·`codex exec` 로 진행 중인 피처를 마쳐야 하면 `CLAUDE_BACKEND="legacy_cli"`·`CODEX_BACKEND="legacy_exec"` 를 직접 명시한다.
 5. `install.sh` 를 다시 실행한다. 판정을 통과할 때까지 활성 코드는 바뀌지 않는다.
 
 **호환성 제한.** 지문 계산식·입력·버전 값은 바뀌지 않으므로 기존 완료 피처·합의 PASS·완료 unit·리뷰 승인 기록은 그대로 유효하다. 예외는 하나다.

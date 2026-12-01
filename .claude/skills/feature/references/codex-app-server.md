@@ -9,7 +9,7 @@
 | 값 | 실행 | 비고 |
 |---|---|---|
 | `app_server` (기본값) | 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄우고 thread/turn 을 관리한다 | `codex exec` 0회. 로컬 codex 바이너리와 기존 codex 인증·설정을 그대로 쓴다. Node.js 18+ 필요(외부 패키지 없음) |
-| `legacy_exec` | 종전의 `codex exec` / `codex exec resume` | 이미 `codex exec` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다. 이 줄이 없는 예전 `config.sh` 도 이 값으로 동작한다 |
+| `legacy_exec` | 종전의 `codex exec` / `codex exec resume` | 이미 `codex exec` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다. 이 줄이 없거나 빈 값인 `config.sh` 는 `app_server` 로 동작한다 |
 
 ```text
 feature-run.sh / consensus-loop.sh / impl-review-loop.sh

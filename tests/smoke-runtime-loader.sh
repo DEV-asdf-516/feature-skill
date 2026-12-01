@@ -159,7 +159,7 @@ SMOKE_AWK_PROG='
 function smoke_awk_fn(a, b) { return a }
 '
 EOF
-mods=(); for m in "$LIB"/*.sh "$LIB"/*/*.sh; do [ "$(basename "$m")" = bootstrap.sh ] || mods+=("$m"); done
+mods=(); for m in "$LIB"/*.sh "$LIB"/*/*.sh "$LIB"/*/*/*.sh; do [ "$(basename "$m")" = bootstrap.sh ] || mods+=("$m"); done
 truth_mods="$(env -i PATH="$PATH" bash --norc --noprofile -c 'for m in "$@"; do source "$m" || exit 1; done; declare -F | sed "s/^declare -f //"' _ "${mods[@]}")" \
   || fail "L5d: lib 모듈을 bash 로 읽지 못함"
 # bootstrap.sh 의 대체 정의는 브리지·App Server 파일이 없을 때만 생긴다 — 두 파일을 잠시 치우고 로드해 bash 가 정의한 함수를 모은다
@@ -170,7 +170,7 @@ truth_boot="$(cd "$ROOT" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/
 mv "$TMP/bridge.aside" "$SK/scripts/native-agent-bridge.sh" && mv "$TMP/appserver.aside" "$SK/scripts/codex-app-server.sh" || fail "L5d: 브리지·App Server 복원 실패"
 [ "$trc" -eq 0 ] || fail "L5d: 브리지·App Server 없이 로더가 로드되지 않음(rc $trc)"
 truth="$(printf '%s\n%s\n' "$truth_mods" "$truth_boot" | sed '/^$/d' | sort -u)"
-cands="$( { grep -ohE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\)|function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$LIB"/*.sh "$LIB"/*/*.sh \
+cands="$( { grep -ohE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\)|function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$LIB"/*.sh "$LIB"/*/*.sh "$LIB"/*/*/*.sh \
   | sed -E 's/^function[[:space:]]+//; s/[[:space:]]*\(\)$//'; printf '%s\n' "$truth"; } | sort -u)"
 for n in fname smoke_awk_fn; do
   printf '%s\n' "$cands" | grep -qx "$n" || fail "L5d: 후보에 awk 함수 이름 $n 이 없음(사례가 비었다)"

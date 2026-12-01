@@ -143,15 +143,40 @@ printf 'native\n' > "$TARGET/.smoke-native-backend"
 install_with_backend_line 'CLAUDE_BACKEND="$(cat .smoke-native-backend 2>/dev/null || echo legacy_cli)"'
 [ "$(native_defs_count "$TARGET/.claude/agents")" = "$expected_native_defs" ] || fail "2b: prepare-agents 를 대상 루트가 아닌 곳에서 실행함(cwd 상대 설정이 legacy 로 읽힘): $(cat "$NATIVE_DEFS_LOG")"
 rm -f "$TARGET/.smoke-native-backend"
-# native 가 아닌 설정: 정의를 쓰지 않고, legacy_cli 를 적었으면 '미설정' 안내를 내지 않는다. 줄이 없으면 종전 의미(legacy_cli) 안내를 낸다
+# native 가 아닌 설정: 정의를 쓰지 않고, legacy_cli 를 적었으면 '미설정' 안내를 내지 않는다. 줄이 없으면 기본값 native 로 정의를 쓰고 미설정 안내를 낸다
 install_with_backend_line 'CLAUDE_BACKEND="legacy_cli"'
 [ "$(native_defs_count "$TARGET/.claude/agents")" = 0 ] && grep -q 'native 로 라우팅되는 역할이 없다 — 아무것도 쓰지 않았다' "$NATIVE_DEFS_LOG" \
   || fail "2b: legacy_cli 에서 정의를 썼거나 판정 결과를 알리지 않음: $(cat "$NATIVE_DEFS_LOG")"
 ! grep -q 'CLAUDE_BACKEND 가 설정되지 않았습니다' "$NATIVE_DEFS_LOG" && ! grep -q '^\[WARN\] native Agent' "$NATIVE_DEFS_LOG" \
   || fail "2b: legacy_cli 를 적었는데 미설정 안내·정의 대조 경고를 냄: $(cat "$NATIVE_DEFS_LOG")"
 install_with_backend_line ''
-[ "$(native_defs_count "$TARGET/.claude/agents")" = 0 ] && grep -q 'CLAUDE_BACKEND 가 설정되지 않았습니다 — 종전대로' "$NATIVE_DEFS_LOG" \
-  || fail "2b: CLAUDE_BACKEND 줄이 없는 설정에서 정의를 썼거나 legacy_cli 안내가 없음: $(cat "$NATIVE_DEFS_LOG")"
+[ "$(native_defs_count "$TARGET/.claude/agents")" = "$expected_native_defs" ] && grep -q 'CLAUDE_BACKEND 가 설정되지 않았습니다 — 기본값 native' "$NATIVE_DEFS_LOG" \
+  || fail "2b: CLAUDE_BACKEND 줄이 없는 설정에서 native 정의 ${expected_native_defs}개를 쓰지 않았거나 기본값 native 안내가 없음: $(cat "$NATIVE_DEFS_LOG")"
+! grep -q '^\[WARN\] native Agent' "$NATIVE_DEFS_LOG" || fail "2b: CLAUDE_BACKEND 줄이 없는 설정에서 정의 대조 경고: $(cat "$NATIVE_DEFS_LOG")"
+# Codex backend·Node 판정도 config.sh 문자열이 아니라 로더가 평가한 값으로 한다(작은따옴표·환경 변수 표현식·export·빈 값·사용자 지정 Node 경로)
+CODEX_LOG="$SCRATCH/codex-backend.log"
+install_with_codex_lines() { # CODEX_BACKEND 줄, CODEX_APP_SERVER_NODE_BIN 줄
+  awk -v b="$1" -v n="$2" '/^CODEX_BACKEND=/{print b; next} /^CODEX_APP_SERVER_NODE_BIN=/{print n; next} {print}' "$SRC_SKILL/config.sh" > "$TARGET_SKILL/config.sh"
+  (cd "$NATIVE_DEFS_CWD" && env -u SMOKE_CODEX_MODE -u SMOKE_NODE_BIN -u CODEX_BACKEND -u CODEX_APP_SERVER_NODE_BIN bash "$SOURCE_ROOT/install.sh" "$TARGET") > "$CODEX_LOG" 2>&1 || fail "2c: 설치 실패 [$1 / $2]: $(cat "$CODEX_LOG")"
+  ! grep -q 'effective CODEX_' "$CODEX_LOG" || fail "2c: [$1] 판정용 줄을 사용자 출력에 그대로 옮김"
+}
+MISSING_NODE="$SCRATCH/no-such-node-bin"
+for codex_line in "CODEX_BACKEND='app_server'" 'CODEX_BACKEND="${SMOKE_CODEX_MODE:-app_server}"' 'export CODEX_BACKEND=app_server' "CODEX_BACKEND=''"; do
+  install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'"
+  grep -qF "Node.js 실행 파일 '$MISSING_NODE'" "$CODEX_LOG" || fail "2c: [$codex_line] app_server 인데 평가된 Node 경로 누락 경고가 없음: $(cat "$CODEX_LOG")"
+done
+grep -q 'CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server' "$CODEX_LOG" || fail "2c: 빈 CODEX_BACKEND 에서 기본값 app_server 안내가 없음: $(cat "$CODEX_LOG")"
+install_with_codex_lines 'export CODEX_BACKEND=legacy_exec' "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'"
+! grep -q 'Node.js 실행 파일' "$CODEX_LOG" && ! grep -q 'CODEX_BACKEND 가 설정되지 않았습니다' "$CODEX_LOG" \
+  || fail "2c: export legacy_exec 인데 app_server 로 판정함: $(cat "$CODEX_LOG")"
+FAKE_NODE="$SCRATCH/custom-node"; printf '#!/bin/sh\nexit 0\n' > "$FAKE_NODE"; chmod +x "$FAKE_NODE"
+install_with_codex_lines 'CODEX_BACKEND="app_server"' 'CODEX_APP_SERVER_NODE_BIN="${SMOKE_NODE_BIN:-'"$FAKE_NODE"'}"'
+! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: 사용자 지정 Node 경로가 있는데 경고함(기본 node 만 검사): $(cat "$CODEX_LOG")"
+# config.sh 가 PATH 를 바꾸고 Node 를 이름으로만 적어도, 판정은 설치기의 PATH 가 아니라 config.sh 를 평가한 프로세스의 PATH 로 한다
+NODE_PATH_DIR="$SCRATCH/config-path-bin"; mkdir -p "$NODE_PATH_DIR"; cp "$FAKE_NODE" "$NODE_PATH_DIR/smoke-config-path-node"
+install_with_codex_lines 'CODEX_BACKEND="app_server"' 'export PATH="'"$NODE_PATH_DIR"':$PATH"; CODEX_APP_SERVER_NODE_BIN="smoke-config-path-node"'
+! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: config.sh 가 PATH 에 추가한 Node 를 설치기 PATH 로 찾다가 경고함: $(cat "$CODEX_LOG")"
+echo "[OK] 2c. Codex backend·Node 판정은 평가된 값 기준(작은따옴표·환경 변수 표현식·export·빈 값·legacy_exec·사용자 지정 Node 경로·config.sh 의 PATH 변경)"
 # 호출 쪽 변수 격리: 다른 프로젝트(미끼)를 가리키는 경로 변수·살아 있는 CLAUDE_PID 를 둔 채, 미끼 프로젝트 안에서 설치기를 부른다
 cp "$SCRATCH/config.before-native-defs" "$TARGET_SKILL/config.sh"
 rm -rf "$TARGET/.claude/agents"
@@ -297,7 +322,7 @@ grep -q 'PROJECT CONVENTIONS\|conventions:' <<< "$noconv_out" && fail "압축 �
 [ -z "$(printf '%s' '{"session_id":"x"}' | CLAUDE_PROJECT_DIR="$NOCONV_TARGET" TMPDIR="$HOOK_TMP" bash "$NOCONV_TARGET/.claude/hooks/inject_conventions.sh")" ] \
   || fail "conventions 훅: conventions.md 부재인데 출력함"
 # run_*_role 의 claude 호출은 FEATURE_ROLE_CHILD=1 을 붙인다 (두 헬퍼 모두)
-[ "$(grep -c 'FEATURE_ROLE_CHILD=1 "\$CLAUDE_BIN" -p' "$TARGET_SKILL/scripts/lib/backend/claude-cli.sh")" = 2 ] || fail "child 중복 주입: run_readonly_json_role/run_edit_role 의 claude 호출에 FEATURE_ROLE_CHILD=1 누락"
+[ "$(grep -c 'FEATURE_ROLE_CHILD=1 "\$CLAUDE_BIN" -p' "$TARGET_SKILL/scripts/lib/backend/legacy/claude-cli.sh")" = 2 ] || fail "child 중복 주입: run_readonly_json_role/run_edit_role 의 claude 호출에 FEATURE_ROLE_CHILD=1 누락"
 grep -Fq '${WORKER_RULES}' "$TARGET_SKILL/prompts/worker-unit.md" || fail "규칙 전달: unit 워커 프롬프트 누락"
 grep -Fq '${WORKER_RULES}' "$TARGET_SKILL/prompts/worker-unit-fix.md" || fail "규칙 전달: unit 수정 프롬프트 누락"
 grep -Fq '${PROJECT_CONVENTIONS}' "$TARGET_SKILL/prompts/validator-review-design.md" || fail "규칙 전달: 검증자 conventions 누락"
@@ -334,7 +359,7 @@ grep -Fq 'run_readonly_json_role REVIEWER "reviewer-a$attempt_tag"' "$TARGET_SKI
   && grep -Eq 'run_edit_role FIXER .*"\$PROJECT_CONVENTIONS"' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
   && grep -Fq 'run_readonly_json_role VALIDATOR "validator-$TARGET-round-$tag-$(new_invocation_id)"' "$TARGET_SKILL/scripts/consensus-loop.sh" \
   && grep -Fq 'run_edit_role DESIGNER "designer-$TARGET"' "$TARGET_SKILL/scripts/consensus-loop.sh" \
-  && grep -Fq -- '--append-system-prompt "$conv"' "$TARGET_SKILL/scripts/lib/backend/claude-cli.sh" \
+  && grep -Fq -- '--append-system-prompt "$conv"' "$TARGET_SKILL/scripts/lib/backend/legacy/claude-cli.sh" \
   || fail "규칙 전달: 리뷰어/수정자 conventions 전달 누락 또는 세션 이름이 stage/attempt 단위(합의 검증자는 호출별 fresh)가 아님"
 # 컨벤션 파일 경로는 본문과 별개로 리뷰어·수정자 프롬프트에 치환된다(basis_refs 인용용). 본문은 여전히 PROJECT_CONVENTIONS 한 번만.
 grep -Fq '${CONVENTIONS_FILE}' "$TARGET_SKILL/prompts/reviewer.md" || fail "컨벤션 경로: reviewer.md 에 \${CONVENTIONS_FILE} 없음"
@@ -394,7 +419,7 @@ grep -q 'REQUIRED_RUNTIME_CONTRACT_VERSION=' "$TARGET_SKILL/scripts/feature-run.
 echo "[OK] 4a. 구 설정 요소(함수 정의·런타임 계약 표식·옛 계약 버전·경로 초기화) 남은 config → 혼합 설치 차단 + 사용자 설정 보존"
 cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.settings-only"   # 뒤 추가 사례(4a-2·4d·4e)가 되돌아올 설정 전용 상태(사용자 값 포함)
 
-# ---------- 4a-2. backend 줄이 없는 구 설정 → 거부 + .new 에 legacy backend / 방법 (ii) 이관 뒤 설치·종전 의미 유지 ----------
+# ---------- 4a-2. backend 줄이 없는 구 설정 → 거부 + .new 는 소스 템플릿 그대로 / 방법 (ii) 이관 뒤 설치·기본값 native·app_server ----------
 { grep -v '^CLAUDE_BACKEND=\|^CODEX_BACKEND=' "$SRC_SKILL/config.sh" \
     | sed -e 's/^TEST_CMD=.*/TEST_CMD="${SMOKE_TEST_CMD:-npm test}"/' -e 's/^LINT_CMD=.*/LINT_CMD="true"/' -e 's/^WORKER_MODEL=.*/WORKER_MODEL="claude-sonnet-5-5"/'
   printf '%s\n' 'render_prompt() { :; }'; } > "$TARGET_SKILL/config.sh"
@@ -405,23 +430,23 @@ if bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/nobackend.log" 2>&1; the
 [ -f "$TARGET_SKILL/scripts/.pre-update-sentinel" ] || fail "backend 줄 없는 구 설정: 중단 전에 활성 코드가 교체됨"
 ls "$TARGET_SKILL"/.install-stage-* >/dev/null 2>&1 && fail "backend 줄 없는 구 설정: 스테이징 잔여물 남음"
 cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-backend-old" || fail "backend 줄 없는 구 설정: 거부했는데 config.sh 가 바뀜"
-grep -q '^CLAUDE_BACKEND="legacy_cli"' "$TARGET_SKILL/config.sh.new" && grep -q '^CODEX_BACKEND="legacy_exec"' "$TARGET_SKILL/config.sh.new" \
-  || fail "backend 줄 없는 구 설정: config.sh.new 의 backend 줄이 legacy 값이 아님"
+cmp -s "$TARGET_SKILL/config.sh.new" "$SRC_SKILL/config.sh" \
+  || fail "backend 줄 없는 구 설정: config.sh.new 가 소스 템플릿과 다름(backend 줄을 legacy 로 고쳐 쓰면 안 됨)"
 ( source "$SRC_SKILL/scripts/lib/config-layout.sh"; feature_config_runtime_lines "$TARGET_SKILL/config.sh.new" >/dev/null ) \
   || fail "backend 줄 없는 구 설정: config.sh.new 가 설정 전용 판정을 통과하지 못함"
-grep -q 'legacy_cli' "$SCRATCH/nobackend.log" && grep -q 'legacy_exec' "$SCRATCH/nobackend.log" && grep -qF "$TARGET_SKILL/config.sh.pre-runtime-split" "$SCRATCH/nobackend.log" \
-  || fail "backend 줄 없는 구 설정: 안내에 두 backend 의 legacy 의미·백업 명령이 없음: $(cat "$SCRATCH/nobackend.log")"
+grep -qF "$TARGET_SKILL/config.sh.pre-runtime-split" "$SCRATCH/nobackend.log" && ! grep -q 'legacy_cli\|legacy_exec' "$SCRATCH/nobackend.log" \
+  || fail "backend 줄 없는 구 설정: 안내에 백업 명령이 없거나 legacy backend 고정 안내가 남음: $(cat "$SCRATCH/nobackend.log")"
 # 방법 (ii): 위반 줄(함수 정의)만 지운다 — backend 줄은 새로 넣지 않는다
 grep -vxF 'render_prompt() { :; }' "$SCRATCH/config.no-backend-old" > "$SCRATCH/config.no-backend-migrated"
 cp "$SCRATCH/config.no-backend-migrated" "$TARGET_SKILL/config.sh"
 bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/nobackend2.log" 2>&1 || fail "backend 줄 없는 구 설정: 이관 뒤 설치 실패: $(cat "$SCRATCH/nobackend2.log")"
 cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-backend-migrated" || fail "backend 줄 없는 구 설정: 이관 뒤 설치가 config.sh 를 바꿈"
 migrated_load="$(env -u SMOKE_TEST_CMD bash -c 'source "$1"; printf "%s|%s|%s" "$(role_backend WORKER)" "$(role_backend REVIEWER)" "$TEST_CMD"' _ "$TARGET_LOADER")"
-[ "$migrated_load" = "claude_cli|codex_cli|npm test" ] || fail "backend 줄 없는 구 설정: 이관 뒤 종전 의미(legacy)·환경 변수 표현식이 유지되지 않음 ($migrated_load)"
+[ "$migrated_load" = "claude_native|codex_app_server|npm test" ] || fail "backend 줄 없는 구 설정: 이관 뒤 기본값(native·app_server)·환경 변수 표현식이 맞지 않음 ($migrated_load)"
 migrated_custom="$(SMOKE_TEST_CMD=custom bash -c 'source "$1"; printf "%s" "$TEST_CMD"' _ "$TARGET_LOADER")"
 [ "$migrated_custom" = custom ] || fail "backend 줄 없는 구 설정: 이관 뒤 TEST_CMD 의 환경 변수 표현식이 평가되지 않음 ($migrated_custom)"
 cp "$SCRATCH/config.settings-only" "$TARGET_SKILL/config.sh"
-echo "[OK] 4a-2. backend 줄 없는 구 설정 → 거부·.new 에 legacy backend·안내 / 방법 (ii) 이관 뒤 설치·claude_cli/codex_cli·환경 변수 표현식 유지"
+echo "[OK] 4a-2. backend 줄 없는 구 설정 → 거부·.new 는 소스 템플릿 그대로·안내 / 방법 (ii) 이관 뒤 설치·claude_native/codex_app_server·환경 변수 표현식 유지"
 
 # ---------- 4d. 분리 이후 업데이트 — 런타임·버전 상수만 바뀐 소스는 config.sh 병합 없이 런타임만 갱신 ----------
 UPDATE_SOURCE="$SCRATCH/update-source"

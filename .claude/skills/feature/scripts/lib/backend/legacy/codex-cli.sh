@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
-# .claude/skills/feature/scripts/lib/backend/codex-cli.sh
+# .claude/skills/feature/scripts/lib/backend/legacy/codex-cli.sh
 # codex_cli backend(CODEX_BACKEND=legacy_exec)의 `codex exec`/`exec resume` 실행 본문(codex_cli_run_readonly·codex_cli_run_edit)과 그 원장 확정(codex_cli_session_accept).
 # codex 세션 어댑터(codex_session_*·codex_resume_*)는 App Server·러너와 함께 쓰므로 backend/session.sh 에 있다. 라우터·role_session_accept 만 이 함수들을 부른다.
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.

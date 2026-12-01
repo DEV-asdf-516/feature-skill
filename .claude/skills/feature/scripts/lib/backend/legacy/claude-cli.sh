@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
-# .claude/skills/feature/scripts/lib/backend/claude-cli.sh
+# .claude/skills/feature/scripts/lib/backend/legacy/claude-cli.sh
 # claude_cli backend(CLAUDE_BACKEND=legacy_cli)의 `claude -p` 실행 본문(claude_cli_run_readonly·claude_cli_run_edit)과 워커 CLI 도구 제한.
 # 세션 인자·확정(claude_session_*)과 claude_session_cli_guard 는 backend/session.sh 에 있다. 라우터(backend/router.sh)만 이 함수들을 부른다.
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.

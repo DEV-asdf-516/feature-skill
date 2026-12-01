@@ -184,6 +184,8 @@ r="$(bash -c 'source "$1"; VALIDATOR_MODEL=gpt-6.2-astra REVIEWER_MODEL=gpt-5.6-
 [ "$r" = "claude_native codex_cli claude_native codex_cli claude_native | claude_native claude_native codex_cli codex_cli claude_native " ] || fail "R03: 교차 변경 라우팅 불일치: $r"
 r="$(bash -c 'source "$1"; CLAUDE_BACKEND=legacy_cli; printf "%s %s" "$(role_backend VALIDATOR)" "$(REVIEWER_CLI=codex role_backend REVIEWER)"' _ "$LOADER")"
 [ "$r" = "claude_cli codex_cli" ] || fail "R03: legacy_cli 가 종전 의미가 아님: $r"
+r="$(bash -c 'source "$1"; CLAUDE_BACKEND=""; printf "%s " "$(role_backend VALIDATOR)"; unset CLAUDE_BACKEND; printf "%s" "$(role_backend VALIDATOR)"' _ "$LOADER")"
+[ "$r" = "claude_native claude_native" ] || fail "R03: 빈 값·미설정 CLAUDE_BACKEND 가 native 가 아님: $r"
 # R02 실행 확인: codex 모델이면 native 요청 0개, codex CLI 1회
 RC=0; ( set -e; source "$LOADER"; VALIDATOR_MODEL=gpt-6.2-astra; run_readonly_json_role VALIDATOR "validator-x-$RANDOM" "design-validator-round-01" "$SCHEMA" "$TMP/codex-out.json" "p" "" ) > "$TMP/last.log" 2>&1 || RC=$?
 [ "$RC" = 0 ] && [ "$(grep -c '^codex' "$CLI_LOG")" = 1 ] && [ ! -e "$ND/pending.json" ] || { cat "$TMP/last.log"; fail "R02: codex 역할이 기존 CLI 경로로 가지 않음 (rc $RC)"; }

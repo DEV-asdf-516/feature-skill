@@ -54,26 +54,9 @@ if [ -f "$TARGET_CONFIG" ]; then
   case "$layout_rc" in
     0) ;;
     1)
-      # 이관 템플릿: 소스 config.sh 그대로이되, 기존 설정에 backend 줄이 없으면 그 의미(legacy)가 바뀌지 않게 소스 템플릿의 그 줄만 legacy 값으로 적는다.
-      # 사용자 파일의 줄은 해석·복사하지 않는다.
-      migration_sed=""
-      missing_claude_backend=0
-      missing_codex_backend=0
-      if ! grep -q '^CLAUDE_BACKEND=' "$TARGET_CONFIG"; then
-        missing_claude_backend=1
-        migration_sed="${migration_sed}s|^CLAUDE_BACKEND=\"native\"\$|CLAUDE_BACKEND=\"legacy_cli\"   # 이관: 기존 config.sh 에 이 줄이 없었다 — 종전 의미 legacy_cli 유지. native 전환은 진행 중인 피처가 없을 때 직접 한다|"$'\n'
-      fi
-      if ! grep -q '^CODEX_BACKEND=' "$TARGET_CONFIG"; then
-        missing_codex_backend=1
-        migration_sed="${migration_sed}s|^CODEX_BACKEND=\"app_server\"\$|CODEX_BACKEND=\"legacy_exec\"   # 이관: 기존 config.sh 에 이 줄이 없었다 — 종전 의미 legacy_exec 유지. app_server 전환은 진행 중인 피처가 없을 때 직접 한다|"$'\n'
-      fi
-      sed "$migration_sed" "$SOURCE_CONFIG" > "$TARGET_CONFIG.new"
-      if [ "$missing_claude_backend" -eq 1 ] && ! grep -q '^CLAUDE_BACKEND="legacy_cli"' "$TARGET_CONFIG.new"; then
-        echo "[FAIL] 소스 config.sh 에 CLAUDE_BACKEND=\"native\" 줄이 없어 이관 템플릿을 만들 수 없음: $TARGET_CONFIG.new (활성 코드는 변경하지 않았음)" >&2; exit 1
-      fi
-      if [ "$missing_codex_backend" -eq 1 ] && ! grep -q '^CODEX_BACKEND="legacy_exec"' "$TARGET_CONFIG.new"; then
-        echo "[FAIL] 소스 config.sh 에 CODEX_BACKEND=\"app_server\" 줄이 없어 이관 템플릿을 만들 수 없음: $TARGET_CONFIG.new (활성 코드는 변경하지 않았음)" >&2; exit 1
-      fi
+      # 이관 템플릿: 소스 config.sh 그대로다. 사용자 파일의 줄은 해석·복사하지 않는다.
+      # backend 줄이 없는 기존 설정도 legacy 로 고정하지 않는다 — 줄이 없거나 빈 값이면 런타임이 native / app_server 로 실행한다.
+      cp "$SOURCE_CONFIG" "$TARGET_CONFIG.new"
       {
         echo "[FAIL] 기존 $TARGET_CONFIG 에 런타임 소유 줄이 있다(분리 이전 설정 — 혼합 설치 방지). 활성 코드는 변경하지 않았음."
         echo "       위반 줄(줄번호:내용, 최대 20줄):"
@@ -84,13 +67,7 @@ if [ -f "$TARGET_CONFIG" ]; then
         echo "       ③ 이관(둘 중 하나):"
         echo "          (i)  $TARGET_CONFIG.new 를 새 config.sh 로 삼고 기존 사용자 값(모델·effort·CLI·backend·명령·한도·경로·알림·환경 변수 표현식)을 그대로 옮긴다"
         echo "          (ii) 기존 config.sh 에서 위반 줄('# 헬퍼' 구분선 이하 전부, 검증자·리뷰어 계약 버전·체크포인트 포맷 버전 블록, PROJECT_ROOT·FEATURE_SKILL_DIR 두 줄)을 지운다"
-        if [ "$missing_claude_backend" -eq 1 ]; then
-          echo "       ④ 기존 config.sh 에 CLAUDE_BACKEND 줄이 없다 — 종전 의미는 legacy_cli('claude -p')다. $TARGET_CONFIG.new 에 CLAUDE_BACKEND=\"legacy_cli\" 로 적었다((ii) 로 이관하면 이 줄을 새로 넣지 않으면 된다)."
-        fi
-        if [ "$missing_codex_backend" -eq 1 ]; then
-          echo "       ④ 기존 config.sh 에 CODEX_BACKEND 줄이 없다 — 종전 의미는 legacy_exec('codex exec')다. $TARGET_CONFIG.new 에 CODEX_BACKEND=\"legacy_exec\" 로 적었다((ii) 로 이관하면 이 줄을 새로 넣지 않으면 된다)."
-        fi
-        echo "       ⑤ 이관한 뒤 install.sh 를 다시 실행하세요(README '설치' 의 '구 설치 이관'). 판정을 통과할 때까지 활성 코드는 바뀌지 않습니다."
+        echo "       ④ 이관한 뒤 install.sh 를 다시 실행하세요(README '설치' 의 '구 설치 이관'). 판정을 통과할 때까지 활성 코드는 바뀌지 않습니다."
       } >&2
       exit 1
       ;;
@@ -231,7 +208,7 @@ for agent_template in "$TARGET_SKILL_DIR"/agents/feature-*.md; do
   fi
 done
 # backend 는 설치기가 config.sh 의 문자열로 판정하지 않는다. 항상 prepare-agents 를 부르고, 그 명령이 로더로 config.sh 를 읽은 실제 값(따옴표·export·
-# 환경 변수 표현식을 평가한 결과)으로 역할마다 판정한다 — native 로 라우팅되는 역할이 없으면(legacy_cli 등) 아무것도 쓰지 않는다.
+# 환경 변수 표현식을 평가한 결과)으로 역할마다 판정한다 — native 로 라우팅되는 역할이 없으면(CLAUDE_BACKEND="legacy_cli" 명시 등) 아무것도 쓰지 않는다.
 # TEST_CMD/LINT_CMD 의 CHANGE_ME 는 막지 않는다(이 명령은 프로젝트 명령을 실행하지 않는다).
 # 대상 프로젝트 루트에서 실행하고, 이 설치기를 부른 쪽(다른 프로젝트의 Claude Code 세션 등)의 변수는 넘기지 않는다:
 #   FEATURE_PROJECT_ROOT·FEATURE_ORIGIN_ROOT·FEATURE_NATIVE_AGENTS_DIR(프로젝트 루트·정의 위치 재지정), FEATURE_CONFIG_QUERY_ONLY_PID(설정 가드 예외 표식 — prepare-agents 가 스스로 적는다),
@@ -241,7 +218,7 @@ prepare_agents_cmd="cd $TARGET_ROOT && bash .claude/skills/feature/scripts/nativ
 prepare_agents_ok=1
 prepare_agents_out="$(cd "$TARGET_ROOT" && env -u FEATURE_PROJECT_ROOT -u FEATURE_ORIGIN_ROOT -u FEATURE_NATIVE_AGENTS_DIR -u FEATURE_CONFIG_QUERY_ONLY_PID \
   -u CLAUDE_PID -u CLAUDE_PROJECT_DIR -u BASH_ENV -u ENV bash "$TARGET_SKILL_DIR/scripts/native-agent-bridge.sh" prepare-agents 2>&1)" || prepare_agents_ok=0
-# prepare-agents 가 config.sh 를 읽은 뒤 적는 한 줄(빈 값 = 미설정 → legacy_cli). 이 줄이 없으면 config.sh 를 읽기 전에 실패한 것이다 — 값을 추측하지 않는다.
+# prepare-agents 가 config.sh 를 읽은 뒤 적는 한 줄(빈 값 = 미설정 → native). 이 줄이 없으면 config.sh 를 읽기 전에 실패한 것이다 — 값을 추측하지 않는다.
 effective_claude_backend_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CLAUDE_BACKEND=/=/p')"
 prepare_agents_relay="$(printf '%s\n' "$prepare_agents_out" | grep -v -e '^\[native\] ' -e '^\[native-agents\] effective ' || true)"
 if [ "$prepare_agents_ok" = 1 ]; then
@@ -253,17 +230,31 @@ else
   manual_steps=1
 fi
 if [ "$effective_claude_backend_line" = "=" ]; then
-  echo "[INFO] $TARGET_SKILL_DIR/config.sh 를 읽은 결과 CLAUDE_BACKEND 가 설정되지 않았습니다 — 종전대로 claude 모델을 'claude -p' 로 실행합니다(legacy_cli). native Agent 로 바꾸려면 config.sh.new 의 'Claude 모델의 실행 backend' 블록을 옮겨 적으세요(진행 중인 피처가 없을 때)."
+  echo "[INFO] $TARGET_SKILL_DIR/config.sh 를 읽은 결과 CLAUDE_BACKEND 가 설정되지 않았습니다 — 기본값 native 로 claude 모델을 이 세션의 native Agent 로 실행합니다. 'claude -p' 가 필요하면 CLAUDE_BACKEND=\"legacy_cli\" 를 명시하세요(claude -p 로 시작한 진행 중 피처는 SESSION_CLI_MISMATCH 로 멈춥니다)."
 fi
-# Codex 모델의 실행 backend: 보존된 기존 config.sh 에 CODEX_BACKEND 줄이 없으면 종전의 codex exec(legacy_exec)로 그대로 동작한다 — 설치가 backend 를 바꾸지 않는다.
-# 전환은 사용자가 그 줄을 직접 옮겨 적는 명시적 절차다(진행 중인 피처의 세션은 backend 를 바꿔도 옮겨 가지 않고 SESSION_BACKEND_MISMATCH 로 멈춘다).
-if ! grep -q '^CODEX_BACKEND=' "$TARGET_SKILL_DIR/config.sh"; then
-  echo "[INFO] $TARGET_SKILL_DIR/config.sh 에 CODEX_BACKEND 줄이 없습니다 — 종전대로 codex 모델을 'codex exec' 로 실행합니다(legacy_exec, 설정 변경 없음)."
-  echo "       Codex App Server backend 로 바꾸려면: ① 진행 중인 피처를 먼저 마치고 ② config.sh.new 의 'Codex 모델의 실행 backend' 블록(CODEX_BACKEND / CODEX_APP_SERVER_*)을"
-  echo "       사용자 설정 영역에 옮겨 적은 뒤 ③ 'bash $TARGET_SKILL_DIR/scripts/codex-app-server.sh preflight' 로 설치된 codex·Node.js(18+)의 호환성을 확인하세요(모델 호출 0회)."
-elif grep -q '^CODEX_BACKEND="\{0,1\}app_server' "$TARGET_SKILL_DIR/config.sh"; then
-  command -v node >/dev/null 2>&1 \
-    || echo "[WARN] CODEX_BACKEND=app_server 인데 PATH 에 node 가 없습니다 — Codex 역할 호출이 실행 전에 멈춥니다(codex exec 로 대체하지 않음). Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 지정하세요."
+# Codex 모델의 실행 backend: config.sh 문자열을 파싱하지 않고 prepare-agents 가 로더로 읽은 실제 값(따옴표·export·환경 변수 표현식 평가 결과)으로 판정한다.
+# 빈 값 = 미설정 → app_server(legacy_exec 는 명시했을 때만). 진행 중인 피처의 세션은 backend 를 바꿔도 옮겨 가지 않고 SESSION_BACKEND_MISMATCH 로 멈춘다.
+# 판정 줄이 없으면 config.sh 를 읽기 전에 실패한 것이다 — 위 [WARN] 으로 이미 알렸고, 값을 추측하지 않는다.
+effective_codex_backend_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_BACKEND=/=/p')"
+effective_codex_node_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_BIN=/=/p')"
+# Node 존재 여부는 config.sh 를 평가한 prepare-agents 프로세스가 그 PATH·프로젝트 루트 기준으로 확인한 결과(1/0)만 받는다 — 설치기의 PATH 로 다시 찾지 않는다.
+effective_codex_node_found="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_FOUND=//p')"
+if [ -n "$effective_codex_backend_line" ]; then
+  effective_codex_backend="${effective_codex_backend_line#=}"
+  if [ -z "$effective_codex_backend" ]; then
+    echo "[INFO] $TARGET_SKILL_DIR/config.sh 를 읽은 결과 CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server 로 codex 모델을 'codex app-server' 로 실행합니다. 'codex exec' 가 필요하면 CODEX_BACKEND=\"legacy_exec\" 를 명시하세요(codex exec 로 시작한 진행 중 피처는 SESSION_BACKEND_MISMATCH 로 멈춥니다)."
+    echo "       'bash $TARGET_SKILL_DIR/scripts/codex-app-server.sh preflight' 로 설치된 codex·Node.js(18+)의 호환성을 확인하세요(모델 호출 0회)."
+    effective_codex_backend=app_server
+  fi
+  case "$effective_codex_backend" in
+    app_server)
+      effective_codex_node="${effective_codex_node_line#=}"
+      [ -n "$effective_codex_node" ] || effective_codex_node=node
+      [ "$effective_codex_node_found" = 1 ] \
+        || echo "[WARN] CODEX_BACKEND=app_server 인데 Node.js 실행 파일 '$effective_codex_node'(CODEX_APP_SERVER_NODE_BIN, 비면 node)를 찾을 수 없습니다 — Codex 역할 호출이 실행 전에 멈춥니다(codex exec 로 대체하지 않음). Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요." ;;
+    legacy_exec) ;;
+    *) echo "[WARN] config.sh 를 읽은 결과 CODEX_BACKEND='$effective_codex_backend' — app_server 또는 legacy_exec 만 허용합니다. Codex 역할 호출이 실행 전에 멈춥니다."; manual_steps=1 ;;
+  esac
 fi
 
 # ---------- 4. Codex 훅 ----------

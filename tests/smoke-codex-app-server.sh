@@ -459,7 +459,7 @@ grep '^rpc thread/start ' "$FAKE_LOG" | tail -1 | grep -q "cwd=$WT\$" && grep '^
 git worktree remove --force "$TMP/wt" >/dev/null 2>&1; git branch -q -D smoke-wt >/dev/null 2>&1
 pass "I1: 작업 루트마다(복사본·git worktree) 세션·호출 기록·thread 가 분리되고, 다른 루트의 원장은 project_root 불일치로 거부된다"
 
-# ===== I2: 설치 — 새 설치는 app_server, 기존 config.sh 는 보존(줄이 없으면 legacy_exec), 혼합 버전은 사전 거부 =====
+# ===== I2: 설치 — 새 설치는 app_server, 기존 config.sh 는 보존(줄이 없어도 app_server), 혼합 버전은 사전 거부 =====
 INST="$TMP/install-target"; mkdir -p "$INST" && git -C "$INST" init -q
 bash "$PROJECT_SRC/install.sh" "$INST" > "$TMP/i2.log" 2>&1 || { tail -20 "$TMP/i2.log"; fail "I2: 새 설치 실패"; }
 ICFG="$INST/.claude/skills/feature/config.sh"
@@ -469,8 +469,9 @@ sed -i.bak '/^CODEX_BACKEND=/d; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LIN
 cp "$ICFG" "$TMP/i2-config.keep"
 bash "$PROJECT_SRC/install.sh" "$INST" > "$TMP/i2b.log" 2>&1 || { tail -20 "$TMP/i2b.log"; fail "I2: 재설치 실패"; }
 cmp -s "$ICFG" "$TMP/i2-config.keep" || fail "I2: 재설치가 기존 config.sh 를 바꿨다"
-grep -q 'CODEX_BACKEND 줄이 없습니다' "$TMP/i2b.log" && grep -q 'legacy_exec' "$TMP/i2b.log" || fail "I2: 명시적 전환 안내가 없다"
-[ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && role_backend REVIEWER )" = codex_cli ] || fail "I2: CODEX_BACKEND 줄이 없는 기존 설정이 조용히 새 backend 로 취급됨"
+grep -q 'CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server' "$TMP/i2b.log" && grep -qF 'CODEX_BACKEND="legacy_exec" 를 명시' "$TMP/i2b.log" || fail "I2: 기본값 app_server·legacy_exec 명시 안내가 없다"
+[ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: CODEX_BACKEND 줄이 없는 기존 설정이 기본값 app_server 로 라우팅되지 않음"
+[ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && CODEX_BACKEND="" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: 빈 CODEX_BACKEND 가 app_server 로 라우팅되지 않음"
 printf 'FEATURE_RUNTIME_CONTRACT_VERSION=2\n' >> "$ICFG"   # 구 설정: 런타임 소유 줄(분리 이전의 런타임 계약 표식)이 남은 config.sh
 cp "$ICFG" "$TMP/i2-config.old"
 bash "$PROJECT_SRC/install.sh" "$INST" > "$TMP/i2c.log" 2>&1 && fail "I2: 옛 config.sh 본문(런타임 계약 2) 위에 새 스크립트가 설치됨"

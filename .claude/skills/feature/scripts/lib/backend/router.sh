@@ -2,7 +2,7 @@
 # =============================================================
 # .claude/skills/feature/scripts/lib/backend/router.sh
 # 역할 → CLI/backend 라우팅(role_cli·role_backend·role_bin·require_role_bins)·run_readonly_json_role/run_edit_role(backend 별 구현으로 위임만)·role_raw_diag_tail.
-# 레거시 실행 본문은 backend/claude-cli.sh(claude -p·워커 CLI 도구 제한)·backend/codex-cli.sh(codex exec)에, native·App Server 는 브리지·연결부에 있다.
+# 레거시 실행 본문은 backend/legacy/claude-cli.sh(claude -p·워커 CLI 도구 제한)·backend/legacy/codex-cli.sh(codex exec)에, native·App Server 는 브리지·연결부에 있다.
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.
 # (분리 전 config.sh 기준 577–887)
 # =============================================================
@@ -30,8 +30,8 @@ role_cli() { # ROLE(DESIGNER|VALIDATOR|WORKER|REVIEWER|FIXER) → claude|codex
       *) echo "[FAIL] config.sh $override_var='$override' — claude 또는 codex 만 허용" >&2; return 1 ;;
     esac
     # native 라우팅에서는 모델 이름이 backend 를 정한다 — 이름으로 판정되는 모델을 반대 CLI 로 강제하는 모순된 재정의를 조용히 받지 않는다.
-    # (이름으로 판정할 수 없는 모델에 대한 명시 지정은 그대로 허용한다. legacy_cli 는 종전 의미 그대로다.)
-    if [ "${CLAUDE_BACKEND:-legacy_cli}" = native ]; then
+    # (이름으로 판정할 수 없는 모델에 대한 명시 지정은 그대로 허용한다. legacy_cli 는 종전 의미 그대로다. 줄이 없거나 빈 값이면 native 다.)
+    if [ "${CLAUDE_BACKEND:-native}" = native ]; then
       local by_name; by_name="$(cli_for_model "$model" || true)"
       if [ -n "$by_name" ] && [ "$by_name" != "$override" ]; then
         echo "[FAIL] ROLE_CLI_CONFLICT: $role 모델 '$model' 은 이름으로 $by_name 인데 config.sh $override_var='$override' 가 반대로 강제한다 — 모델 기준 라우팅(CLAUDE_BACKEND=native)에서는 허용하지 않는다. $override_var 를 비우거나 모델을 바꿔라" >&2
@@ -44,20 +44,21 @@ role_cli() { # ROLE(DESIGNER|VALIDATOR|WORKER|REVIEWER|FIXER) → claude|codex
     || { echo "[FAIL] 모델 '$model'($role) 의 CLI 를 이름으로 정하지 못함 — config.sh 에 $override_var=claude|codex 를 지정" >&2; return 1; }
 }
 # 실행 backend: 모델(→ role_cli)과 CLAUDE_BACKEND 가 정한다. 역할 이름으로 분기하지 않는다.
-#   codex_cli        = `codex exec` / `codex exec resume` (CODEX_BACKEND=legacy_exec — 이 줄이 없는 예전 config.sh 포함)
-#   codex_app_server = 하네스가 직접 띄운 `codex app-server` JSON-RPC (CODEX_BACKEND=app_server)
+#   codex_cli        = `codex exec` / `codex exec resume` (CODEX_BACKEND=legacy_exec — 명시했을 때만)
+#   codex_app_server = 하네스가 직접 띄운 `codex app-server` JSON-RPC (CODEX_BACKEND=app_server — 이 줄이 없거나 빈 값인 config.sh 포함)
+#   CLAUDE_BACKEND 도 같다: 줄이 없거나 빈 값이면 native, legacy_cli 는 명시했을 때만.
 # role_cli 는 모델 계열(claude|codex)만 답한다 — 실행 수단은 반드시 이 함수로 가린다(codex 라는 이유로 exec 경로에 들어가지 않게).
 role_backend() { # ROLE → claude_native | claude_cli | codex_cli | codex_app_server
   local cli; cli="$(role_cli "$1")" || return 1
   case "$cli" in
     codex)
-      case "${CODEX_BACKEND:-legacy_exec}" in
+      case "${CODEX_BACKEND:-app_server}" in
         app_server) printf 'codex_app_server' ;;
         legacy_exec) printf 'codex_cli' ;;
         *) echo "[FAIL] config.sh CODEX_BACKEND='${CODEX_BACKEND}' — app_server 또는 legacy_exec 만 허용" >&2; return 1 ;;
       esac ;;
     claude)
-      case "${CLAUDE_BACKEND:-legacy_cli}" in
+      case "${CLAUDE_BACKEND:-native}" in
         native) printf 'claude_native' ;;
         legacy_cli) printf 'claude_cli' ;;
         *) echo "[FAIL] config.sh CLAUDE_BACKEND='${CLAUDE_BACKEND}' — native 또는 legacy_cli 만 허용" >&2; return 1 ;;

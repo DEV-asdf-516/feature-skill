@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # .claude/skills/feature/scripts/lib/backend/session.sh
-# CLI 독립 세션 정책·claude 세션 인자/확정·session_exists·role_contract_version·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 backend/codex-cli.sh 로 위임).
+# CLI 독립 세션 정책·claude 세션 인자/확정·session_exists·role_contract_version·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 backend/legacy/codex-cli.sh 로 위임).
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.
 # (분리 전 config.sh 기준 384–576)
 # =============================================================
