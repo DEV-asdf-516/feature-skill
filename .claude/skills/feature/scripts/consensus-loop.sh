@@ -74,6 +74,10 @@ touch "$WORK_DIR/decisions.md"
 # scope 없는 옛 형식의 사용자 결정은 어느 단계 지문에 넣을지 추정하지 않는다 — 유료 호출 전에 중단(러너 preflight 와 같은 검사).
 unscoped_decisions="$(consensus_unscoped_user_decisions)"
 [ -z "$unscoped_decisions" ] || { echo "[FAIL] DECISION_SCOPE_REQUIRED: decisions.md 에 scope 없는 [USER-QUESTION] 줄이 있음 — '[USER-QUESTION][scope=design]' 또는 '[USER-QUESTION][scope=impl]' 로 직접 고친 뒤 재실행. 해당 줄: $(printf '%s' "$unscoped_decisions" | paste -sd'|' -)" >&2; exit 1; }
+# [units=…] 영향 범위 태그(scripts/lib/contract/unit.sh)도 러너 preflight 와 같은 검사를 한다 — 단독 실행에서 무효한 태그가 붙은 에스컬레이션 답으로
+# 사용자 수리(USER_RESOLVED)를 발급하지 않는다(아래 WAITING_USER 수리 전, 유료 호출 전).
+bad_units_tags="$(decision_units_tag_violations)" || { echo "[FAIL] decisions.md 의 [units=…] 태그 검사 실패" >&2; exit 1; }
+[ -z "$bad_units_tags" ] || { echo "[FAIL] DECISION_UNITS_INVALID: decisions.md 의 [units=…] 영향 범위 태그를 쓸 수 없다(검증자·디자이너 0회, 수리 없음) — scope=impl 결정에만, worker-gap/review-issue 줄에는 쓰지 않고, unit id 는 implementation-units.json 의 id 그대로다. decisions.md 는 append-only — 사용자와 확인한 뒤 고치고 재실행. 해당 줄: $(printf '%s' "$bad_units_tags" | paste -sd'|' -)" >&2; exit 1; }
 
 SCHEMA_FILE="$SKILL_DIR/schemas/spec-review.schema.json"
 [ -f "$SCHEMA_FILE" ] || { echo "[FAIL] 스키마 없음: $SCHEMA_FILE" >&2; exit 1; }

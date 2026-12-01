@@ -85,6 +85,8 @@ user_escalation_premise_violation() { # target → 깨진 전제 한 줄(없으�
 # blocker id 의 답 줄: 발생 뒤에 추가된 줄 중 scope=<target> + [escalation=<id>] + 그 blocker 의 질문·쟁점 문구 + 실제 답. 아래는 답이 아니다:
 #   빈 답 / 다른 scope / 다른 id / 질문 문구가 그 blocker 의 것과 다름(공백 차이는 무시 — 보고문의 "답 형식" 줄을 그대로 복사하면 맞는다) /
 #   답이 꺾쇠 플레이스홀더 그대로(`→ <답>`, `→ <선택한 option>` 처럼 `<…>` 하나뿐인 답 — 안내 형식을 채우지 않은 것이지 사용자 결정이 아니다).
+# escalation 태그 바로 뒤에 unit 영향 범위 태그 하나([units=<unit id>,…] / [units=global] — scripts/lib/contract/unit.sh)를 붙인 줄도 같은 답이다.
+#   태그의 유효성(scope=impl·manifest 의 unit id)은 러너의 DECISION_UNITS_INVALID 검사가 따로 본다 — 여기서는 답 인정 여부만 정한다.
 user_escalation_answer_line() { # target id
   local n id_re q line ans found=""; n="$(user_escalation_field "$1" '.decisions_lines')"
   id_re="$(printf '%s' "$2" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
@@ -96,7 +98,7 @@ user_escalation_answer_line() { # target id
     [[ "$ans" =~ ^\<[^\<\>]*\>$ ]] && continue
     [[ "$(printf '%s' "${line%→*}" | tr -s '[:space:]' ' ')" == *"$q"* ]] || continue
     found="$line"
-  done < <(tail -n +"$((n + 1))" "$WORK_DIR/decisions.md" | { grep -E "^[[:space:]]*- \[USER-QUESTION\]\[scope=$1\]\[escalation=$id_re\] .*→[[:space:]]*[^[:space:]]" || true; })
+  done < <(tail -n +"$((n + 1))" "$WORK_DIR/decisions.md" | { grep -E "^[[:space:]]*- \[USER-QUESTION\]\[scope=$1\]\[escalation=$id_re\](\[units=[^]]*\])? .*→[[:space:]]*[^[:space:]]" || true; })
   printf '%s' "$found"
 }
 user_escalation_unanswered() { # target → 답 없는 blocker id, 한 줄 하나
@@ -146,6 +148,8 @@ user_escalation_supersede() { # target why
 user_escalation_report() { # target
   jq -r --arg t "$1" '.issues[] | "  [\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then "\n      선택지: \(.options | join(" | "))" else "" end)
     + "\n      근거: \((.basis_refs + .conflict_refs + .code_refs) | join(", "))\n      답 형식(질문 문구는 그대로 두고 <답> 자리를 실제 결정으로 바꾼다): - [USER-QUESTION][scope=\($t)][\(.tag)] \(.question | gsub("\\s+"; " ")) → <답>"' "$(user_escalation_file "$1")"
+  # impl 결정이 특정 구현 단위에만 영향을 주면 사용자가 그 범위를 확정해 태그로 남길 수 있다(없으면 종전대로 전역 입력 — 완료 unit 마다 영향 확정)
+  [ "$1" != impl ] || printf '  (이 결정이 특정 구현 단위에만 영향을 주면, 사용자에게 그 unit 을 확인받은 뒤 escalation 태그 바로 뒤에 [units=<unit id>,…] 를 붙인다 — 예: [%s][units=<unit id>]. 범위를 확정할 수 없으면 붙이지 않는다)\n' "$(jq -r '.issues[0].tag' "$(user_escalation_file "$1")")"
 }
 # 다음 단계로 가도 되는 합의 단계 상태: 검증자 PASS 가 현재 입력에 유효하거나, 사용자가 에스컬레이션의 모든 blocker 를 결정한 수리 지문이 현재 입력과 같다.
 consensus_stage_accepted() { consensus_pass_current "$1" || user_escalation_resolved_current "$1"; } # design | impl

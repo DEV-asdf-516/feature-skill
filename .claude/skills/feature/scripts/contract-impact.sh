@@ -192,7 +192,7 @@ contract_impact_report() {
       done < <(jq -r '.references[]' <<< "$(unit_json "$id")")
       [ "$has_design" -eq 1 ] || echo "    design.md 전체(이 unit 의 references 에 design.md#<절> 이 없다 — 어디를 고쳐도 영향 확정이 필요하다)  ← $id"
     done
-    echo "  전역 입력(request.md·conventions.md·unit 태그 없는 [USER-QUESTION] 줄): 바뀌면 완료 unit 마다 사용자의 영향 확정이 필요하다"
+    echo "  전역 입력(request.md·conventions.md·unit 태그 없는 [USER-QUESTION] 줄 — [units=<id>] 로 묶인 줄은 그 unit 의 계약): 바뀌면 완료 unit 마다 사용자의 영향 확정이 필요하다"
   fi
   echo "  측정 결과·관찰·진행 메모는 합의 문서가 아닌 별도 파일(예: $WORK_DIR/notes.md — 어떤 지문에도 들어가지 않는다)에 적는다"
   echo "■ 요약: 검증자 재합의 ${invalid:-없음 }/ 워커 재실행 unit ${rerun:-없음 }/ 사용자 영향 확정 필요 unit ${confirm:-없음}"

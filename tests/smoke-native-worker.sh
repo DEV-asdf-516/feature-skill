@@ -16,6 +16,7 @@
 #   G. R27 : backend 필드 없는(= claude -p 로 시작한) 저널 → WORKER_SESSION_MISMATCH, 묵시적 마이그레이션 없음.
 #   H. 워커 실행 중 계약 문서(approach.md·decisions.md·design.md) 변경 → NATIVE_STALE_REQUEST(입력 지문 대조 — 재실행 pass 는 프롬프트를 다시 조립하지 않는다).
 #   I. 워커 요청 대기 중 WORKER_MODEL 을 codex 모델로 변경 → NATIVE_PENDING_BACKEND_CHANGED, CLI 0회, 설정 원복 시 같은 요청 수용.
+#   M. 구현 후 DOC_GAP 범위 확장 → 검증자·디자이너 0회로 같은 Agent RESUME, 확장된 파일을 만든 결과 수용 → DONE.
 # check-fix·review-gap 호출 지점의 native 재실행 pass 는 tests/smoke-native-pipeline.sh 가 실행한다.
 # =============================================================
 set -u
@@ -505,5 +506,39 @@ l_setup "빠른 검사 제한 시간"; kcfg FAST_CHECK_TIMEOUT_SEC "77"
 l_stale "FAST_CHECK_TIMEOUT_SEC"
 kcfg UNIT_CHECK_CMD ""; kcfg UNIT_CHECK_POLICY_PATHS ""; kcfg CHECK_GUIDE_FILE ""; kcfg UNIT_CHECK_TIMEOUT_SEC "120"; kcfg FAST_CHECK_TIMEOUT_SEC "120"
 pass "L. 검사 입력 지문 — scope 안 정책 파일을 고친 워커 결과는 수용(지문 불변), scope 밖 정책 파일은 지문 포함·불수용, 무관한 파일은 지문 밖, 안내 문서 내용·두 제한 시간의 변경은 NATIVE_STALE_REQUEST"
+
+# ================= M. 구현 후 DOC_GAP 범위 확장 뒤 같은 Agent 의 RESUME =================
+# unit 02 native 워커가 범위 밖 파일이 필요한 미결정을 낸다 → 사용자 답(답 줄에 확인한 파일 목록) + 범위 확장 요청 → 러너가 manifest 를 확장하고
+# 검증자·디자이너 없이 같은 Agent 에 RESUME 요청 → 그 턴이 확장된 파일을 만들고 수용된다(NATIVE_STALE_REQUEST·WORKER_SESSION_MISMATCH 없음) → DONE.
+reset_tree; [ ! -f .agent-work/doc-gap-resume.json ] || mv .agent-work/doc-gap-resume.json "$TMP/doc-gap-resume.before-M.json"
+cp .agent-work/feature-scope.json "$TMP/scope.before-M.json"; cp .agent-work/implementation-units.json "$TMP/units.before-M.json"
+cp .agent-work/decisions.md "$TMP/decisions.before-M.md"; cp .agent-work/approach.md "$TMP/approach.before-M.md"
+GAP_JSON='{"status":"UNDECIDED","undecided":[{"kind":"DOC_GAP","location":"src/u02.txt","paths":["src/u02.txt"],"decision_needed":"설정 위치 02","options":["범위 밖 설정 파일","코드 안"]}],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}'
+run; expect_req 01-intake worker NEW "M/unit01"
+SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "M: unit01 dispatch 실패"
+agentm="$SIM_LAST_AGENT"
+run; expect_req 02-drop worker RESUME "M/unit02"
+sim_agent "$GAP_JSON" || fail "M: unit02(gap) dispatch 실패"
+run; [ "$RC" = 2 ] && [ "$(reason)" = UNDECIDED ] && [ "$(jq -r '.unit_id' .agent-work/doc-gap-resume.json)" = 02-drop ] || { tail -15 "$TMP/run.log"; fail "M: native 워커 gap 이 UNDECIDED 로 기록되지 않음 (rc $RC, $(status) / $(reason))"; }
+printf -- '- [USER-QUESTION][scope=impl][worker-gap=02-drop#1] 설정 위치 02 → 범위 밖 설정 파일 [scope-ext=02-drop:src/u02-extra.txt]\n' >> .agent-work/decisions.md
+printf '\n## 결정 02 (REQUIRED)\n설정은 src/u02-extra.txt 에 둔다.\n' >> .agent-work/approach.md
+jq -n --arg fp "$(jq -r .gap_impl_fingerprint .agent-work/doc-gap-resume.json)" '{version:1, gap_tag:"worker-gap=02-drop#1", gap_impl_fingerprint:$fp, unit_files:{"02-drop":["src/u02-extra.txt"]}}' > .agent-work/doc-gap-scope-extension.json
+: > "$CLI_LOG"
+run; expect_req 02-drop worker RESUME "M/확장 뒤 unit02"
+[ "$(req_get '.resume_agent_id')" = "$agentm" ] || fail "M: 확장 뒤 unit02 가 같은 Agent 재개가 아님"
+jq -e '.scope_extension.state == "APPLIED" and .next_step == "WORKER_PENDING"' .agent-work/doc-gap-resume.json >/dev/null || fail "M: 확장 적용·수리 기록이 아님: $(jq -c '{next_step, scope_extension:.scope_extension.state}' .agent-work/doc-gap-resume.json)"
+grep -q 'src/u02-extra.txt' "$(req_get '.prompt_path')" || fail "M: RESUME payload 에 확장된 파일이 없음"
+! grep -q '^codex validator\|^codex other' "$CLI_LOG" || fail "M: 확장 뒤 검증자·디자이너가 호출됨: $(cat "$CLI_LOG")"
+SIM_SIDE='echo "worker 02" >> src/u02.txt; echo "extra" > src/u02-extra.txt' sim_agent "$DONE_JSON" || fail "M: 확장 뒤 unit02 dispatch 실패"
+run; expect_req 03-reassign worker RESUME "M/unit03"
+[ -f .agent-work/units/02-drop/done.json ] && [ -f src/u02-extra.txt ] && ! grep -q 'NATIVE_STALE_REQUEST\|WORKER_SESSION_MISMATCH' "$TMP/run.log" || { tail -12 "$TMP/run.log"; fail "M: 확장 뒤 RESUME 결과가 수용되지 않음"; }
+SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "M: unit03 dispatch 실패"
+run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || { tail -15 "$TMP/run.log"; fail "M: DONE 이 아님 (rc $RC, $(status) / $(reason))"; }
+! grep -q '^claude\|codex WORKER\|^codex validator' "$CLI_LOG" || fail "M: 워커 CLI·검증자가 불림: $(cat "$CLI_LOG")"
+[ "$(jq -r '.next_step' .agent-work/doc-gap-resume.json)" = RESOLVED ] || fail "M: doc-gap 이 RESOLVED 가 아님"
+pass "M. native unit 워커 gap → 답 줄 결속 + 범위 확장 → 검증자·디자이너 0회로 같은 Agent RESUME, 확장된 파일을 만든 결과 수용(NATIVE_STALE_REQUEST·세션 불일치 없음) → DONE"
+mv .agent-work/doc-gap-resume.json "$TMP/doc-gap-resume.after-M.json"
+cp "$TMP/scope.before-M.json" .agent-work/feature-scope.json; cp "$TMP/units.before-M.json" .agent-work/implementation-units.json
+cp "$TMP/decisions.before-M.md" .agent-work/decisions.md; cp "$TMP/approach.before-M.md" .agent-work/approach.md; mv src/u02-extra.txt "$TMP/u02-extra.after-M.txt"
 
 echo "[SMOKE OK] native worker — check-fix·review-gap 호출 지점은 tests/smoke-native-pipeline.sh"

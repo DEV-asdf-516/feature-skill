@@ -29,6 +29,7 @@ Phase 0의 2·3 수행 후 재실행
 ### `IMPL_DOCS_MISSING` — exit 3 `NEED_DOCS`
 
 설계 합의 완료. 아래 "구현 문서 작성" 후 재실행. `implementation-units.json` 이 없거나 스키마에 어긋나거나 unit scope 가 전체 범위 밖일 때도 이 reason 이며 `detail` 에 사유가 있다 — 고친 뒤 재실행하면 impl 재합의를 거친다
+implementation.md·approach.md 의 근거 인용(`<경로>:L<n>`)이 가리키는 파일을 확인할 수 없을 때도 이 reason 이다(impl 검증자 호출 전, 모델 0회) — detail 의 `<문서>:<행>: <인용> — <사유>`(없는 파일·같은 이름이 여럿인 파일 이름·없는 conventions) 를 보고 근거를 실제로 다시 열어 저장소 상대 경로로 고친다. 러너는 경로만 본다 — 줄 범위와 인용 내용이 문서 주장과 맞는지는 종전대로 검증자가 본다
 
 ### `ASK_USER` — exit 2 `NEED_USER`
 
@@ -46,12 +47,23 @@ Phase 0의 2·3 수행 후 재실행
 — 검증자가 사용자 결정을 다시 심판하지 않는다. impl 의 `scope=impl` 결정은 design PASS 를 깨지 않는다). `consensus-*.json`·`user-escalation-resume-*.json` 지문 재계산·리뷰 JSON 수정 같은 수동 복구는 없다. **이 우회가 성립하지 않는 경우**(종전 규칙대로 Round 1 부터 재합의):
 대기 중 `request.md`·`conventions.md`·(impl) `design.md`·`feature-scope.json`·`implementation-units.json`·`scope=design` 결정·`decisions.md` 기존 줄을 바꿨거나, 검증 계약·체크포인트 버전이 바뀌었거나, 수리 뒤 문서·결정·범위를 **또** 바꾼 경우
 — 에스컬레이션 체크포인트는 `SUPERSEDED` 로 남고 정상 재합의한다. 사용자 결정 없이 문서를 다시 써서 재검증받고 싶으면 `user-escalation-resume-<stage>.json` 을 치우고 재실행한다
+(`ASK_USER`·`DEADLOCK`·`MAX_ROUNDS` 공통) impl 단계 결정이 특정 구현 단위에만 영향을 주면 **사용자에게 그 unit 을 확인받은 뒤** escalation 태그 바로 뒤에 영향 범위 태그를 붙일 수 있다 — `- [USER-QUESTION][scope=impl][escalation=<id>][units=<unit id>,…] <쟁점> → <답>`. 그 줄은 나열한 unit 의 계약에만 들어가 다른 완료 unit 의 영향 확정(`UNIT_CONTRACT_IMPACT_REQUIRED`)을 부르지 않고, 답 인정·합의 지문은 태그 없는 줄과 같다. 범위를 확정할 수 없으면 붙이지 않는다(종전대로 전역 입력, 아래 `DECISION_UNITS_INVALID`)
 
 ### `UNDECIDED` — exit 2 `NEED_USER`
 
 워커(unit 워커·review-gap 워커·verify 의 worker-fix)가 `undecided`를 냄 — `DOC_GAP`(제품 동작은 정해져 있는데 approach.md 에 그 material 결정만 빠짐)이든 `USER_DECISION`(어느 문서에도 없는 제품 정책)이든 **구현 시점에 워커가 정할 권한이 없는 material 선택이므로 둘 다 사용자 판단**이다(kind 는 진단 정보일 뿐, 정책은 같다).
 러너는 `doc-gap-resume.json`(WAITING_USER, 발생 시점 source tree·문서 지문·pending gap 목록)을 남기고 멈춘다. 각 항목의 `decision_needed`·`options`·위치를 **그대로** 사용자에게 전달하고, 답을 `- [USER-QUESTION][scope=impl][worker-gap=<unit id>#<n>] <질문> → <답>`(태그는 detail 에 그대로 있다
 — 같은 번호의 미결정이 앞서 있었으면 `#<n>@2` 처럼 `@N` 이 붙어 있으니 표기된 값 그대로 쓴다, 빈 답 불가)으로 기록 → 오케스트레이터가 그 결정을 `approach.md` 에 최소한으로 동기화 → 재실행. **검증자·디자이너(child DESIGNER)를 부르지 않는다** — 재실행은 impl 재합의 없이 같은 unit(완료된 앞 unit 은 건너뜀)부터 워커를 다시 돌린다
+
+**unit 워커 gap 의 결정이 그 unit scope 밖 파일을 요구하면(범위 확장)** — 결정을 구현하려면 설정 파일·인접 코드처럼 scope 에 없는 파일을 고쳐야 할 때 — `implementation-units.json`·`feature-scope.json` 을 직접 고치지 않는다(손편집은 `DOC_GAP_SCOPE_EXCEEDED`). 사용자에게 **추가할 정확한 파일 목록과 그 파일이 들어갈 unit** 을 확인받은 뒤, 그 gap 의 답 줄(질문 문구 그대로·실제 결정) 끝에 확인받은 목록을 `[scope-ext=<unit id>:<경로>,<경로>;<unit id>:<경로>]` 로 적고(이 목록이 사용자 승인의 기록이다), approach.md 동기화와 함께 `.agent-work/doc-gap-scope-extension.json` 에 같은 목록으로 `{"version":1,"gap_tag":"<detail 의 tag>","gap_impl_fingerprint":"<detail 의 값>","unit_files":{"<gap unit id>":["<저장소 상대 경로>",…],"<진행 흔적 없는 뒤 unit id>":[…]}}` 를 쓰고 재실행한다.
+러너가 검증해 manifest 원본·lock 에 **경로 추가만** 적용하고 검증자·디자이너·impl 재합의 없이 그 unit 부터 이어 간다 — gap unit 워커는 `[CHANGED CONTRACT]` 로 추가 파일을 받는다.
+허용: gap unit 키(필수)와 아직 진행 흔적이 없는 뒤 unit 에 정확한 파일 경로를 더하기(feature-scope 의 `files` 에도 같이 더해진다).
+불가: 기존 경로 제거·`new_file_roots`·unit 순서/분할/targeted test 변경, 완료·진행 중인 다른 unit, 하네스 게이트·VCS 영역(`.agent-work`·`.git`·`.codex`, `.claude` 의 hooks·settings·agents·`ALLOW_*` 플래그, 지금 실행 중인 스킬 디렉터리 — 그 밖의 `.claude` 경로와 러너 사본으로 고치는 스킬 소스는 허용)·gitignore 된 경로·디렉터리·제어 문자(탭·줄바꿈 등)가 든 경로·conventions 파일·검사 정책 입력(테스트·검사 명령과 **모든 unit 의 `targeted_test`** 가 가리키는 파일, `UNIT_CHECK_POLICY_PATHS`).
+검사 정책 입력은 명령을 실행하지 않고 문자열로만 판정한다(따옴표·`./`·저장소 루트 절대경로·`$VAR/`·`$(…)/` 표기도 같은 파일) — 명령이 간접으로 읽는 설정이나 계산된 경로는 `config.sh` 의 `UNIT_CHECK_POLICY_PATHS` 에 선언해야 막힌다(Unit 정적 검사를 쓰지 않으면 그 선언으로 재검증이 늘지는 않지만, 설정값은 native 요청의 검사 입력 지문에 들어가므로 요청 대기 중에 바꾸면 그 요청이 낡는다).
+적용 기록은 `doc-gap-resume.json` 의 `scope_extension` 이고(다음 gap 체크포인트로 `prior_scope_extensions` 승계) 요청 파일은 `doc-gap-scope-extension.used.<ts>.json` 으로 소비된다.
+승인 지문은 기록(`APPLYING`) 때 한 번 정한다 — 중단 뒤 재실행은 기록된 해시로 이어 가되, 기록 뒤 `implementation.md`·그 gap 의 답 줄(승인 목록 포함)이 바뀌었으면 이어 적용하지 않는다. 하네스 게이트·conventions·검사 정책·디렉터리·gitignore 판정은 재개(`APPLYING`·`APPLIED`)마다 지금 설정·무시 규칙(`.gitignore`·`.git/info/exclude`)으로 다시 보고, 추가 경로를 막아야 하면 이어 적용·요청 소비·수리를 하지 않는다. `git check-ignore` 가 0/1 이 아닌 종료(심볼릭 링크 아래 경로 등)면 무시되지 않은 경로로 보지 않고 `ENV_ERROR` 로 멈춘다.
+확장은 답을 기다리는 unit 워커 gap 에만, 체크포인트마다 한 번이다 — 리뷰·review-gap·verify 의 gap 이나 분할·범위 자체를 바꿔야 하면 종전대로 impl 재합의다.
+러너는 결정이 검증을 약화하는지 판정하지 않는다(추가 파일의 변경은 전체 리뷰 diff 에 그대로 들어간다) — 규칙·검사 설정을 완화하는 결정이면 그 점을 사용자에게 분명히 확인한다
 
 ### `REVIEW_DOC_GAP` — exit 2 `NEED_USER`
 
@@ -72,6 +84,11 @@ gap 과 무관한 절은 이 경로에서 고치지 않는다. 재실행은 검�
 
 `decisions.md`에 scope 없는 옛 형식 `- [USER-QUESTION] …` 줄이 있음(LLM 호출 전 preflight). 러너는 어느 단계의 결정인지 추정하지 않는다 — detail 의 행번호를 보고 사용자와 확인해 `[USER-QUESTION][scope=design]`(요구·외부 동작·설계에 영향) 또는 `[USER-QUESTION][scope=impl]`(구현 수단에만 영향) 로 고친 뒤 재실행.
 이미 scope 가 붙은 과거 줄을 문구로 추정해 일괄 재분류하지 않는다
+
+### `DECISION_UNITS_INVALID` — exit 2 `NEED_USER`
+
+`decisions.md` 의 `[units=…]` 영향 범위 태그를 쓸 수 없다(LLM 호출 전 preflight, 모델 0회). 형식은 `- [USER-QUESTION][scope=impl][…][units=<unit id>,<unit id>] <질문> → <답>`(첫 태그 묶음 안 — 첫 공백 전) 또는 `[units=global]` 이다. 거부: scope=impl 이 아닌 줄 / `worker-gap`·`review-issue` 줄(이미 unit·gap 에 묶여 있다 — 다른 unit 에도 영향이 있으면 태그를 붙인 별도 결정 줄) / 구현 단위 manifest 에 없는 id(전체 id 그대로 — 번호만 쓰지 않는다) / 빈 값·중복·`global` 혼용 / 태그 둘 이상. 유효한 태그가 붙은 줄은 unit 전역 입력에서 빠지고 나열된 unit 의 local 계약에만 들어간다 — 그 줄이 바뀌면 그 unit 들만 다시 돌고, 나머지 완료 unit 에 영향 확정을 요구하지 않는다. 합의 지문·검증자 입력에는 종전대로 들어간다. **범위는 사용자가 확정한 것만 적는다** — 오케스트레이터가 추정해 붙이지 않는다. decisions.md 는 append-only 이므로 잘못 적은 줄을 고칠 때는 사용자와 확인한다(기존 줄 수정은 합의·gap 체크포인트의 전제를 깰 수 있다)
+구현 단위 manifest 가 아직 없는 설계 단계에서도 형식 규칙(scope=impl 결정에만 등)은 본다(unit id 대조만 건너뛴다). 단독 `consensus-loop.sh` 도 같은 검사로 `[FAIL] DECISION_UNITS_INVALID` exit 1 — 무효 태그가 붙은 에스컬레이션 답으로 `USER_RESOLVED` 를 발급하지 않는다
 
 ### `TEST_RETRIES_EXHAUSTED` / `APPROVAL_STALE_REPEATED` — exit 2 `NEED_USER`
 
@@ -136,6 +153,7 @@ unit 계약의 영향 여부를 러너가 정할 수 없음(모델 0회): ① �
 ①② 는 detail 의 대상 unit 을 사용자와 확인해 `.agent-work/unit-contract-impact.json` 에 `{"version":2,"target_fingerprint":"<detail·unit-contract-impact.request.json 의 값 그대로>","affected_units":[…],"unaffected_units":[…]}`(대상을 빠짐없이 한쪽에만)로 확정하고 재실행.
 `target_fingerprint` 는 사용자가 본 계약(대상 unit 의 절 본문·전역 입력)의 지문이다 — 확정한 뒤 계약 문서가 또 바뀌면(합의 단계의 디자이너 수정 포함) 같은 파일은 적용되지 않고 모델 0회로 다시 멈추므로, 새 diff 를 사용자에게 다시 보여 주고 새 지문으로 다시 확정한다(값만 바꿔 끼우지 않는다).
 지문 없는 version 1 은 거부된다 — `unaffected` 는 완료 체크포인트 유지, `affected` 는 그 unit 이 변경 계약으로 다시 돈다. ③ 은 heading 을 복구하거나 references 를 정확한 절로 고친다. 오케스트레이터가 임의로 '영향 없음'을 적지 않는다(각 unit 의 `global-impact.diff` 를 사용자에게 보여 준다)
+특정 unit 에만 영향을 주는 impl 결정은 사용자 확인 뒤 `[units=<unit id>]` 태그로 남기면 전역 입력이 되지 않아 이 확정을 부르지 않는다(`DECISION_UNITS_INVALID` 절의 형식)
 
 ### `UNIT_CONTRACT_STALE` — exit 2 `NEED_USER`
 
@@ -214,6 +232,7 @@ unit 의 `targeted_test` 가 `MAX_TEST_RETRIES` 회 수정 뒤에도 실패. `un
 답 줄 원문·리뷰 내용 해시가 기록에 없어 확인할 수 없는 해결도 세지 않는다). gap 과 연결되지 않은 unit 의 절, 같은 unit 의 다른 절, tag 표시가 없는 절 변경은 덮이지 않고 그 unit 의 완료 체크포인트는 재사용되지 않는다(러너는 절과 gap 의 관계를 추정하지 않는다). detail 의 unit·절 목록을 사용자에게 보고하고, 의도하지 않은 변경이면 gap 발생 시점으로 되돌린 뒤 재실행, gap 해결로 고친 절인데 표시만 빠졌으면 사용자 확인 뒤 tag 를 적고
 재실행(둘 다 같은 체크포인트), gap 과 무관하게 의도한 변경이면 새 구현 제안이므로 `doc-gap-resume.json` 을 치우고 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 이미 `WORKER_PENDING` 이상으로 고정된 체크포인트에서 문서를 다시 고쳤으면 러너는 새 지문을 묵시적으로 발급하지 않는다
 — 고정 시점 상태로 되돌리거나 사용자 확인 뒤 명시적으로 재시작한다. 오케스트레이터가 임의로 되돌리지 않는다
+unit 워커 gap 을 풀려고 manifest 에 파일을 손으로 더했으면 lock 과 같게 되돌리고 `UNDECIDED` 절의 범위 확장 요청으로 다시 한다 — detail 에 요청 형식과 이 체크포인트의 값이 있다
 
 ### `DOC_GAP_LOCATION_UNRESOLVED` — exit 2 `NEED_USER`
 
@@ -221,6 +240,16 @@ gap 의 위치를 파일 경로로 확정할 수 없다(모델 0회, 체크포�
 `paths` 가 없는 옛 체크포인트에서만 생긴다 — 리뷰 gap 은 내용이 확인된 원본 리뷰의 `code_refs`, 그 밖에는 자유 문자열 위치를 해석하며(근거 참조 `basis_refs` 는 코드 위치로 쓰지 않는다), basename 뿐인 위치가 잠긴 scope·units manifest 의 파일 0개 또는 2개 이상과 맞는 경우다.
 러너는 경로를 추정하거나 저장소를 검색하지 않고, 이것을 "무관한 unit 의 계약 변경"(`DOC_GAP_SCOPE_EXCEEDED`)으로 단정하지도 않는다. detail 의 원문·후보를 사용자에게 그대로 보고한다: 그 절 변경이 이 gap 의 해결이 아니면 되돌리고 재실행, 위치가 확정된 다른 gap 의 해결이면 그 tag 를 적고 재실행(같은 체크포인트), 그 gap 의 해결로만 설명되거나 ⓑ 이면 사용자 확인 뒤 명시적으로 재시작(`doc-gap-resume.json` 을 옮기고 재실행 →
 impl 재합의). 체크포인트를 손으로 고치지 않는다
+
+### `DOC_GAP_SCOPE_EXTENSION_INVALID` — exit 2 `NEED_USER`
+
+범위 확장 요청(`doc-gap-scope-extension.json`)을 적용할 수 없다(모델 0회, 체크포인트는 `WAITING_USER`, manifest 불변 — 적용 도중이면 기록된 지점에서 멈춤): 형식·버전·알 수 없는 필드 / `gap_tag`·`gap_impl_fingerprint` 가 이 체크포인트와 다름 / gap unit 키 없음 / 완료·진행 중이거나 gap unit 앞의 unit / 허용되지 않는 경로(하네스 게이트·VCS 영역·gitignore·디렉터리·conventions·검사 정책 입력·이미 그 unit scope 에 있음·비정규 경로·glob) / manifest 손편집(원본≠lock, gap 시점과 다름) / 리뷰·review-gap·verify 의 gap 또는 이미 수리된 체크포인트 / 이미 기록된 확장 위의 다른 요청 / 적용 도중 manifest 가 적용 전·후 어느 쪽도 아닌 내용이 됨 / 확장을 기록한 뒤 그 gap 의 답 줄 또는 `implementation.md` 가 바뀜 / 기록·적용 뒤 설정·무시 규칙이 바뀌어 추가 경로를 막아야 함(검사 정책 입력·gitignore 등) — 설정·무시 규칙을 기록 때로 되돌리거나 사용자 확인 뒤 impl 재합의.
+답 줄 결속 거부: 그 gap 의 마지막 답 줄이 gap 의 질문 문구를 담지 않음 / 답이 비었거나 꺾쇠 플레이스홀더(`<…>`) 그대로 / 답 끝의 승인 목록 `[scope-ext=…]` 이 없거나 둘 이상 / 그 목록이 요청 `unit_files` 와 unit·경로 집합으로 다름(detail 에 요청과 같은 목록 표기가 있다 — 사용자에게 그 목록을 확인받은 뒤 답 줄을 새로 추가한다).
+detail 의 사유를 사용자에게 보고하고, 요청을 고치거나(파일 목록은 사용자 확인) 의도하지 않은 변경을 되돌린 뒤 재실행한다. 분할·범위 자체를 바꿔야 하면 사용자 확인 뒤 `doc-gap-resume.json` 을 옮기고 재실행(impl 재합의). `doc-gap-resume.json` 의 `scope_extension`·manifest·lock 을 손으로 고치지 않는다 — 적용 도중 중단은 재실행이 기록된 해시로 이어 간다
+
+### `DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE` — exit 2 `NEED_USER`
+
+범위에 더하려는 파일에 이 피처가 만들지 않은 변경이 있다 — 워커 진입 기준선(`worker-baseline.tree`)과 gap 시점 source tree 사이에 그 파일의 tree entry(내용·실행 권한·파일 종류)가 달라졌다(모델 0회, 확장 미적용 — 내용이 같고 mode 만 바뀐 것도 변경이다). 다른 세션·사용자의 변경일 수 있으므로 소유권을 확인하기 전에는 이 피처의 범위로 가져오지 않는다. 사용자와 변경의 소유자를 확인한 뒤 그 변경을 정리해 기준선과 같게 하거나, 그 파일을 요청에서 빼고 재실행한다. 자동 원복 없음. 이미 이 피처의 범위(`files`)에 있던 파일은 이 판정 대상이 아니다. gap 뒤의 작업 트리 변경은 이 사유가 아니라 `DOC_GAP_SOURCE_CHANGED` 다
 
 ### `RESOLVED_GAP_REPEATED` — exit 2 `NEED_USER`
 

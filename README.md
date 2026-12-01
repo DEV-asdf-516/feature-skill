@@ -639,6 +639,7 @@ bash tests/smoke-worker-tool-policy.sh    # 워커 CLI 도구 제한: claude --d
 bash tests/smoke-claude-result-events.sh  # claude stream-json result 이벤트 1개만 수용, 0/복수/깨짐 → 가드·원본 보존·재호출 0회·세션 미확정, 예기치 않은 종료에도 비용 보고 1회. LLM 호출 없음
 bash tests/smoke-review-output-contract.sh # 리뷰 출력 계약: fix_ref(수정 후 소스 경로·hunk 교차, 패치 파일 거부)·origin 별 필드, REVIEW_OUTPUT_INVALID 구조화 진단·재실행 리뷰어 0회·resume marker 보존·로컬 재검증·--new-attempt, 재검증 중 세션 확정 실패 재실행, 계약 문서 변경 시 저장 출력 미재사용, hunk 없는 변경의 fix_ref 거부, 검사기 버전 변경 시 승인 캐시 재검증, 스키마 전체 검사(필드 누락·enum·minItems), 계약 문서·conventions.md 변경 시 승인 캐시 미재사용. LLM 호출 없음
 bash tests/smoke-unit-contract.sh         # unit 유효 계약 스냅샷: 절 본문 변경 → stale·[UNIT TURN]/[CHANGED CONTRACT] diff, 테스트-only 재개 금지, 무관 unit 유지, 연쇄 stale, 전역 변경·해석 불가 references fail-closed, 영향 확정의 계약 지문 결속, 리뷰 DOC_GAP 예외의 unit·gap tag 절 한정, 연속 DOC_GAP 의 앞선 해결 기록(prior_gaps — 검증 근거 없는 기록 불인정)·tag 유일화, 범위 안 conventions.md 의 지문 고정과 최신본 전달, 결정 scope(최초 영향 단계). LLM 호출 없음
+bash tests/smoke-doc-gap-scope-extension.sh # unit 워커 gap 의 범위 확장(사용자가 확인한 파일만 manifest 원본·lock 에 추가, 검증자·디자이너 0, [CHANGED CONTRACT] 전달, 무효·미승인·외부 변경·중복·중단 복구·후속 gap 승계), 결정의 [units=…] 영향 범위 태그, 구현 문서 인용 경로 검사. LLM 호출 없음
 bash tests/smoke-resolved-gap-context.sh  # unit 미결정 해결 후 재개 프롬프트(ID·질문·답), 동일 ID·질문·위치 재질문 → RESOLVED_GAP_REPEATED(세션 미수용, 턴 이전 tree 복구 후 재개), 다른 위치·새 질문 오탐 없음. LLM 호출 없음
 touch .claude/ALLOW_REAL_LLM_REGRESSION   # 유료 회귀 1회 승인 — 사용자 지시 후에만. 없으면 회귀 스크립트가 exit 3 으로 차단
 bash tests/validator-regression.sh   # 검증자 판정 감도. 사례당 실제 검증자 호출 1회

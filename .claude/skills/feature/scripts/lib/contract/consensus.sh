@@ -149,3 +149,52 @@ consensus_pass_current() { # design | impl
   [ "$review" = "$WORK_DIR/reviews/validator-$target-round-$(printf '%02d' "$round").json" ] || return 1
   valid_spec_pass_review "$review"
 }
+# ---------- 구현 문서의 근거 인용 경로 검사(결정론적 — 모델 호출 0회) ----------
+# material decision 의 근거는 줄 범위 인용(`<경로>:L<n>[-L<m>]`)으로 남는다(references/phase0-design.md 4번·references/impl-docs.md). 인용이 가리키는 파일이
+# 없거나 어느 파일인지 정할 수 없으면 검증자가 그 근거를 확인할 수 없다 — 그 부분만 러너가 impl 검증자 호출 전에 가린다(검증자 프롬프트·계약은 그대로).
+#   본다: implementation.md·approach.md 의 인용(코드 블록 ``` / ~~~ 안은 제외)의 경로 부분.
+#     · 합의 문서 이름(request.md·design.md·implementation.md·approach.md·decisions.md·feature-scope.json·implementation-units.json) → WORK_DIR 의 그 파일
+#     · conventions.md → CONVENTIONS_FILE(또는 저장소 루트의 같은 이름)
+#     · "/" 가 있는 경로 → 작업 트리의 파일이거나, 이 피처가 만들 수 있는 경로(feature-scope 의 files 정확 일치·new_file_roots 아래)
+#     · "/" 없는 파일 이름(확장자 있음) → 저장소 루트의 그 파일, 또는 추적·미추적(무시 제외) 파일 중 그 이름이 정확히 하나(0개 = 없음, 2개 이상 = 모호)
+#       확장자도 "/" 도 없는 낱말은 루트에 그 파일이 없으면 인용으로 보지 않는다(본문의 "단계:L1" 같은 표기를 오탐하지 않는다)
+#   보지 않는다: 줄 범위(워커가 파일을 고치면 줄이 밀려 재합의 때 오탐이 된다), 인용 내용이 문서 주장과 맞는지(종전대로 검증자), 근거가 빠진 결정(문서 규칙·검증자).
+#     절대 경로·URL 은 저장소 인용 형식이 아니므로 건너뛴다.
+# 출력: "<문서>:<행>: <인용> — <사유>" 한 줄 하나(빈 출력 = 통과).
+impl_doc_citation_violations() {
+  local doc label ln tok p why n
+  for doc in "$WORK_DIR/implementation.md" "$WORK_DIR/approach.md"; do
+    [ -f "$doc" ] || continue
+    label="${doc##*/}"
+    while IFS=$'\t' read -r ln tok; do
+      [ -n "$tok" ] || continue
+      p="${tok%%:L*}"; p="${p#./}"
+      case "$p" in /*|*//*|'') continue;; esac
+      why=""
+      case "$p" in
+        request.md|design.md|implementation.md|approach.md|decisions.md|feature-scope.json|implementation-units.json)
+          [ -f "$WORK_DIR/$p" ] || why="합의 문서 $WORK_DIR/$p 가 없음";;
+        conventions.md)
+          if { [ -n "${CONVENTIONS_FILE:-}" ] && [ -f "$CONVENTIONS_FILE" ]; } || [ -f "$PROJECT_ROOT/$p" ]; then :; else why="conventions 파일이 없음"; fi;;
+        */*)
+          if [ -f "$PROJECT_ROOT/$p" ]; then :
+          elif [ -d "$PROJECT_ROOT/$p" ]; then why="디렉터리다(파일 인용이 아님)"
+          elif feature_scope_present && path_in_feature_scope "$p"; then :
+          else why="작업 트리에 없고 feature-scope(files/new_file_roots)가 만드는 경로도 아님"; fi;;
+        *)
+          if [ -f "$PROJECT_ROOT/$p" ]; then :
+          elif [ "${p#*.}" = "$p" ]; then continue
+          else
+            n="$(git -C "$PROJECT_ROOT" ls-files -co --exclude-standard -- "*/$p" 2>/dev/null | awk -v b="$p" '{ k = $0; sub(/.*\//, "", k); if (k == b) c++ } END { print c + 0 }')"
+            if [ "${n:-0}" -eq 0 ]; then why="그 이름의 파일이 저장소에 없음"; elif [ "$n" -gt 1 ]; then why="같은 이름의 파일이 ${n}개 — 저장소 상대 경로로 적는다"; fi
+          fi;;
+      esac
+      [ -z "$why" ] || printf '%s:%s: %s — %s\n' "$label" "$ln" "$tok" "$why"
+    done < <(awk '
+      /^[ \t]*(```|~~~)/ { infence = !infence; next }
+      infence { next }
+      { line = $0
+        while (match(line, "[A-Za-z0-9_@+./-]+:L[0-9]+")) { print NR "\t" substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH) } }' "$doc")
+  done
+  return 0
+}

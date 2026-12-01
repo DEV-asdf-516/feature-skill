@@ -4,7 +4,7 @@
 
 ### 구현 문서 작성 (`IMPL_DOCS_MISSING` 반환 시)
 
-합의된 `design.md` 기반으로 네 파일을 쓴다. 설계 합의를 재해석·번복하지 않는다. 쓰기 직전에 피처 worktree 의 `conventions.md` 를(파일이 존재하는 경우 — 선택 파일이며, 없으면 `[CONVENTIONS]` 경로가 붙지 않고 이 읽기·대조 없이 진행한다) Read 도구로 처음부터 끝까지 직접 읽고(경로: 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤 — 출력 끝의 `[PROJECT CONVENTIONS]` 블록은 같은 내용의 사본이지만 출력을 `head`/`grep`/백그라운드 로그로 받으면 보이지 않는다) 대조해 적용 규칙을 REQUIRED 로 반영한다(Phase 0 3번과 같은 절차). `REQUIRED` 로 정하는 구조·호출 흐름·이름과 참조 구현으로 인용하는 기존 코드를 규칙별로 대조한다 — 인용하려는 기존 코드가 규칙과 다르면 그 부분을 선례로 삼지 않고 규칙을 따르는 형태를 적는다(Phase 0 4번 B). material decision 마다 Phase 0 4번의 세 가지(요구 출처 · 컨벤션 대조 · 실제 코드 경로)를 확인한 뒤에 적는다 — design 에 없는 제품 동작을 구현 문서에서 새로 추가하지 않는다.
+합의된 `design.md` 기반으로 네 파일을 쓴다. 설계 합의를 재해석·번복하지 않는다. 쓰기 직전에 피처 worktree 의 `conventions.md` 를(파일이 존재하는 경우 — 선택 파일이며, 없으면 `[CONVENTIONS]` 경로가 붙지 않고 이 읽기·대조 없이 진행한다) Read 도구로 처음부터 끝까지 직접 읽고(경로: 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤 — 출력 끝의 `[PROJECT CONVENTIONS]` 블록은 같은 내용의 사본이지만 출력을 `head`/`grep`/백그라운드 로그로 받으면 보이지 않는다) 대조해 적용 규칙을 REQUIRED 로 반영한다(Phase 0 3번과 같은 절차). `REQUIRED` 로 정하는 구조·호출 흐름·이름과 참조 구현으로 인용하는 기존 코드를 규칙별로 대조한다 — 인용하려는 기존 코드가 규칙과 다르면 그 부분을 선례로 삼지 않고 규칙을 따르는 형태를 적는다(Phase 0 4번 B). material decision 마다 Phase 0 4번의 확인(요구 출처 · 컨벤션 대조 · 실제 코드 경로 · 근거 경로)을 거친 뒤에 적는다 — design 에 없는 제품 동작을 구현 문서에서 새로 추가하지 않는다.
 
 1. `.agent-work/implementation.md` — **무엇을** 구현하는가(도메인 지식)를 **material implementation contract** 수준으로 확정한다. 계획서가 아니지만 코드 blueprint 도 아니다 — 워커가 제품·아키텍처·책임 경계·재사용 관계·비용 특성을 새로 선택하지 않을 만큼만 구체화한다.
    구현 대상마다 필요한 것만 확정한다: 변경·생성 대상 / material public·package symbol 과 signature / 입력·출력 계약 / 책임 경계(누가 판단·조립하는가) / 외부 상태 변경 / 중요한 호출 관계 / 중요한 상태 변경 순서 / 테스트할 observable behavior / 테스트 계약.
@@ -18,6 +18,7 @@
    ```
 3. `.agent-work/feature-scope.json` — 이번 피처가 변경·생성하는 **정확한 경로 목록**. `implementation.md` 의 파일 목록을 기계가 읽는 형태로 옮긴 것이며 자연어 목록을 러너가 해석하지 않는다. `files` 의 경로는 생성·수정·삭제가 모두 허용된다. 정확한 파일명을 미리 정할 수 없는 생성 경로(마이그레이션 등)만 `new_file_roots` 에 디렉터리 접두로 최소한만 두며, **그 아래는 워커 진입
    기준선(`worker-baseline.tree`)에 없던 경로의 생성·수정(A/M)만 허용**된다 — 이 피처가 만든 파일은 이후 라운드의 수정자·worker-fix 가 다시 고칠 수 있지만 삭제·유형 변경(D/T)은 위반이고, 기준선에 있던 파일의 수정·삭제도 `SCOPE_VIOLATION` 이다(소유 분류는 호출별 A/M 이 아니라 기준선 존재 여부).
+   material decision 이 기대는 **설정·인접 파일**(타입 매핑·코드 생성 규칙이 있는 빌드 설정, 프레임워크 설정, 함께 바뀌어야 하는 테스트 지원 코드)도 그 결정 때문에 바뀌면 여기와 해당 unit scope 에 넣는다 — 빠뜨리면 워커가 구현 중 범위 밖 파일 때문에 DOC_GAP 으로 멈춘다(Phase 0 4번 D).
    기준선 tree 는 호출 전에 읽어 사후 판정에 넘기며 호출 중 파일이 바뀌면 `SCOPE_BASELINE_CHANGED` 로 중단한다. 경로는 canonical 이어야 한다(선행 `./`·후행 `/`·`..` 금지). 러너는 워커 진입 시 이 파일을 `feature-scope.lock.json` 으로 확정하고, 이후 모든 검사·diff·지문은 lock 을 쓴다
    — 워커·수정자가 manifest 를 고쳐 범위를 넓히면 `SCOPE_MANIFEST_CHANGED` 로 중단한다. 범위를 바꾸려면 원본을 고치고 lock 을 지운 뒤 재실행한다(impl PASS 지문에 manifest 가 포함돼 재합의를 거친다).
    ```json
@@ -43,7 +44,7 @@
      for each item in removals: result.add(componentB.removed(context, item))
      return result
      ```
-     여기까지 내려가는 것이 허용된다. 근거는 줄 범위 인용(`path:L40-L68`) 또는 표준 기법 + 선택 이유다.
+     여기까지 내려가는 것이 허용된다. 근거는 줄 범위 인용(`path:L40-L68`) 또는 표준 기법 + 선택 이유다. 인용 경로는 저장소 상대 경로로 적는다(같은 이름의 파일이 여럿이면 전체 경로) — 러너가 impl 검증자 호출 전에 그 파일이 있는지(또는 feature-scope 가 만드는 파일인지) 확인하고, 아니면 `NEED_DOCS(IMPL_DOCS_MISSING)` 로 돌려보낸다(줄 범위는 보지 않는다).
    - **DELEGATED — material contract 를 지키는 범위의 local implementation expression.** private helper 추출 여부, local 이름, local intermediate 유무, if/switch, for/stream, 동등 overload, 작은 local collection 표현.
      "아무렇게나" 가 아니다 — 워커는 명시적 project convention → 이미 선택된 material contract → 직접 범위의 명백한 기존 표현 → 언어·플랫폼 관용 표현 → 가장 단순한 직접 구현 순으로 정하며, 새 abstraction 을 만들어 자유도를 소비하는 것은 DELEGATED 의 기본 권한이 아니다.
      DELEGATED 결정에는 기법을 적지 않으며, 워커는 결과 JSON 의 `delegated_choices` 에 material contract 에 가까워 리뷰어가 확인할 가치가 있는 선택만 보고한다. 리뷰어는 그 목록을 참고만 하고 코드 위치로 판정한다.

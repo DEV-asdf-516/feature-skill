@@ -72,6 +72,9 @@
 #   0 DONE        완료
 #   2 NEED_USER   사용자 판단 필요 (reason: ASK_USER | DEADLOCK | MAX_ROUNDS | UNDECIDED(워커 DOC_GAP/USER_DECISION) | REVIEW_DOC_GAP | DOC_GAP_SOURCE_CHANGED | DOC_GAP_SCOPE_EXCEEDED |
 #                 DOC_GAP_LOCATION_UNRESOLVED(gap 위치를 파일 경로로 확정할 수 없음 — 범위 위반과 구분, 체크포인트는 WAITING_USER 유지) |
+#                 DOC_GAP_SCOPE_EXTENSION_INVALID(unit 워커 gap 의 범위 확장 요청이 허용 범위·형식 밖이거나 적용 도중 manifest·결정이 바뀜) |
+#                 DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE(범위에 더하려는 파일에 이 피처가 만들지 않은 변경 — 소유권 확인 전 미적용) |
+#                 DECISION_UNITS_INVALID(사용자 결정의 [units=…] 영향 범위 태그가 형식·대상 unit 밖) |
 #                 TEST_RETRIES_EXHAUSTED | APPROVAL_STALE_REPEATED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | REVIEW_OUTPUT_INVALID |
 #                 FAST_CHECK_RETRIES_EXHAUSTED(빠른 검사 규칙 위반이 자동 수정 한도 뒤에도 남음) | FAST_CHECK_ERROR(빠른 검사 실행 오류 — 자동 수정 없음) |
 #                 UNIT_CHECK_RETRIES_EXHAUSTED(Unit 정적 검사 위반이 unit 수정 한도 뒤에도 남음) | UNIT_CHECK_ERROR(Unit 정적 검사 실행 오류·읽기 전용 위반) |
@@ -430,6 +433,10 @@ source "$SKILL_DIR/scripts/fast-check.sh"
 # agent 정의 일괄 준비·등록 증거 게이트(아래 재개 지점 결정 뒤에 부른다). 옛 브리지면 정의 충돌로 오인되는 실패가 아니라 혼합 설치로 멈춘다.
 declare -F native_definitions_preflight native_definition_gate >/dev/null \
   || env_error "scripts/native-agent-bridge.sh 에 native_definitions_preflight/native_definition_gate 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+# 구현 후 DOC_GAP 범위 확장·사용자 결정의 unit 영향 범위 태그·구현 문서 인용 경로 검사는 scripts/lib/ 의 함수다. 런타임 계약 표식은 올리지 않는다
+# (그 값은 native 요청의 스킬 지문에 들어가 진행 중 요청을 무효로 만든다) — 대신 이름으로 혼합 설치를 가린다.
+declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint decision_units_tag_violations impl_doc_citation_violations >/dev/null \
+  || env_error "scripts/lib/ 에 doc_gap_scope_extension_apply/doc_gap_scope_extension_hint/decision_units_tag_violations/impl_doc_citation_violations 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
 # Codex App Server backend 런타임(연결부 + Node 런타임). 한쪽만 있거나 없으면 혼합 설치다 — Codex 역할을 codex exec 로 조용히 돌리지 않고 여기서 멈춘다.
 for f in codex-app-server.sh codex-app-server.mjs; do
   [ -f "$SKILL_DIR/scripts/$f" ] || env_error "스크립트 없음: $f (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
@@ -488,6 +495,11 @@ fi
 # impl 결정이 design PASS 를 깨는 버그가 유지되고, impl 로 보면 과거 design 결정을 잃는다). LLM 호출 전에 사람이 태그를 붙이게 멈춘다.
 unscoped_decisions="$(consensus_unscoped_user_decisions)"
 [ -z "$unscoped_decisions" ] || stop_need_user DECISION_SCOPE_REQUIRED "decisions.md 에 scope 없는 [USER-QUESTION] 줄이 있음 — 각 줄을 그 결정이 **처음 영향을 주는 단계**에 따라 '[USER-QUESTION][scope=design]'(요구·외부 동작·design.md 에 영향 — 질문이 impl/워커/리뷰 단계에서 나왔어도) 또는 '[USER-QUESTION][scope=impl]'(합의된 설계는 그대로이고 implementation.md·approach.md·unit 분할·범위에만 영향) 로 직접 고친 뒤 재실행. 자동 추정 없음. 해당 줄(행번호:내용): $(printf '%s' "$unscoped_decisions" | paste -sd'|' -)"
+# [units=…] 영향 범위 태그(scripts/lib/contract/unit.sh)는 사용자가 확정한 unit 결속이다. 형식·대상이 틀린 태그를 조용히 전역 입력으로 돌리면 사용자가 의도한 범위가
+# 계약에 반영되지 않은 채 진행된다 — 모델 호출 전에 멈춘다(구현 단위 manifest 가 아직 없는 설계 단계에서는 unit id 대조만 건너뛰고 형식 규칙은 본다.
+# 단독 consensus-loop.sh 도 같은 함수로 같은 검사를 한다).
+bad_units_tags="$(decision_units_tag_violations)" || env_error "decisions.md 의 [units=…] 태그 검사 실패"
+[ -z "$bad_units_tags" ] || stop_need_user DECISION_UNITS_INVALID "decisions.md 의 [units=…] 영향 범위 태그를 쓸 수 없다(모델 호출 0회): $(printf '%s' "$bad_units_tags" | paste -sd'|' -). 형식은 '- [USER-QUESTION][scope=impl][…][units=<unit id>,<unit id>] <질문> → <답>'(또는 [units=global]) — scope=impl 결정에만, worker-gap/review-issue 줄에는 쓰지 않고, unit id 는 implementation-units.json 의 id 그대로다. decisions.md 는 append-only 이므로 기존 줄을 고치면 합의·gap 체크포인트의 전제가 깨질 수 있다 — 사용자와 확인한 뒤 고치고 재실행. 자동 수정 없음"
 
 # 실시간 로그 뷰어. 저장소별 lock을 먼저 선점해 러너 재실행·동시 실행이
 # 같은 뷰어 터미널을 여러 개 열지 못하게 한다.
@@ -731,7 +743,7 @@ source "$SKILL_DIR/scripts/unit-run.sh"
 escalation_detail() { # target docs
   if [ "$(user_escalation_step "$1")" != WAITING_USER ]; then printf '%s' "$WORK_DIR/state.json 의 status 와 사유를 확인"; return 0; fi
   local unanswered; unanswered="$(user_escalation_unanswered "$1" | paste -sd, -)"
-  printf '%s' "사용자 결정이 최종이다 — 아래 blocker **전부**에 답을 decisions.md 에 추가하고(blocker 마다 한 줄: '- [USER-QUESTION][scope=$1][escalation=<id>] <질문·쟁점> → <답>', <질문·쟁점> 은 아래 항목의 문구 그대로, <답> 은 실제 결정으로 바꾼다 — 빈 답·'<답>' 같은 플레이스홀더·다른 scope·다른 id·질문 문구 불일치는 인정되지 않는다. 검증자 요구를 기각하는 것도 같은 형식의 답이다) 결정 내용을 $2 에 반영한 뒤(ASK_USER 는 문서가 발생 시점과 같으면 수리되지 않는다) 재실행하면 $1 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(USER_RESOLVED — 검증자 PASS 아님). 답이 일부만 있으면 모델 호출 0회로 다시 멈춘다. request.md·상위 문서·범위(feature-scope/implementation-units)·conventions 를 함께 바꾸면 이 우회 대상이 아니라 Round 1 부터 재합의한다. 체크포인트·리뷰 JSON 을 손으로 고치지 않는다. 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 문서 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: $(user_escalation_field "$1" '[.issues[] | "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)] | join(" ; ")')"
+  printf '%s' "사용자 결정이 최종이다 — 아래 blocker **전부**에 답을 decisions.md 에 추가하고(blocker 마다 한 줄: '- [USER-QUESTION][scope=$1][escalation=<id>] <질문·쟁점> → <답>', <질문·쟁점> 은 아래 항목의 문구 그대로, <답> 은 실제 결정으로 바꾼다 — 빈 답·'<답>' 같은 플레이스홀더·다른 scope·다른 id·질문 문구 불일치는 인정되지 않는다. 검증자 요구를 기각하는 것도 같은 형식의 답이다$( [ "$1" != impl ] || printf '%s' '. impl 결정이 특정 구현 단위에만 영향을 주면 사용자에게 그 unit 을 확인받은 뒤 escalation 태그 바로 뒤에 [units=<unit id>,…] 를 붙인다 — 그 줄은 나열한 unit 의 계약에만 들어가 다른 완료 unit 의 영향 확정을 부르지 않는다. 확정할 수 없으면 붙이지 않는다(전역 입력)')) 결정 내용을 $2 에 반영한 뒤(ASK_USER 는 문서가 발생 시점과 같으면 수리되지 않는다) 재실행하면 $1 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(USER_RESOLVED — 검증자 PASS 아님). 답이 일부만 있으면 모델 호출 0회로 다시 멈춘다. request.md·상위 문서·범위(feature-scope/implementation-units)·conventions 를 함께 바꾸면 이 우회 대상이 아니라 Round 1 부터 재합의한다. 체크포인트·리뷰 JSON 을 손으로 고치지 않는다. 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 문서 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: $(user_escalation_field "$1" '[.issues[] | "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)] | join(" ; ")')"
 }
 consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자 수리인지 로그에 남긴다(둘은 다른 provenance)
   [ "$(jq -r '.status // ""' "$WORK_DIR/state.json" 2>/dev/null)" != USER_RESOLVED ] \
@@ -766,6 +778,9 @@ while :; do
         fi
         stop_need_docs IMPL_DOCS_MISSING "implementation-units.json 의 references 가 문서의 절을 정확히 가리키지 않는다: $bad_refs. references 는 'implementation.md#<heading>' / 'approach.md#<heading>' / 'design.md#<heading>'(heading 텍스트 또는 slug, 문서 안에서 유일) 형식이어야 한다 — 러너가 그 절의 본문으로 unit 별 계약 변경을 판정한다. 고친 뒤 재실행"
       fi
+      # material decision 의 근거 인용(`<경로>:L<n>`)이 가리키는 파일을 검증자 호출 전에 확인한다 — 경로만 본다(줄 범위·내용은 보지 않는다, 모델 0회).
+      bad_cites="$(impl_doc_citation_violations | awk 'NR <= 20' | paste -sd';' -)" || env_error "구현 문서 인용 경로 검사 실패"
+      [ -z "$bad_cites" ] || stop_need_docs IMPL_DOCS_MISSING "implementation.md·approach.md 의 근거 인용이 가리키는 파일을 확인할 수 없다(검증자 호출 전, 모델 0회): $bad_cites. 인용은 저장소 상대 경로(또는 합의 문서 이름)로 지금 있는 파일이나 feature-scope 가 만드는 파일을 가리켜야 하고, 같은 이름의 파일이 여럿이면 전체 경로로 적는다 — 근거를 실제로 다시 열어 확인한 뒤 고치고 재실행"
       set +e; bash "$SKILL_DIR/scripts/consensus-loop.sh" impl; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
@@ -847,22 +862,38 @@ while :; do
       if [ "$gap_step" != WAITING_USER ] && ! doc_gap_resolved_current; then
         stop_need_user DOC_GAP_SCOPE_EXCEEDED "사용자 해결 체크포인트($gap_step)의 provenance 가 현재 상태와 맞지 않는다 — 수리 뒤 approach.md/decisions.md 를 다시 고침(수리 시점에 고정한 지문과 불일치), 답 줄 삭제, implementation.md/units/scope 변경, decisions.md 기존 줄 수정, 또는 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED) 무효. 이미 고정된 체크포인트에는 새 승인 지문을 묵시적으로 발급하지 않는다 — 해당 변경을 수리 시점 상태로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 치우고 재실행(impl 재합의). 자동 복구 없음"
       fi
+      # 범위 확장 요청은 사용자 답을 기다리는(WAITING_USER) unit 워커 gap 에만 받는다 — 이미 수리된 체크포인트 위의 요청을 조용히 무시하거나 적용하지 않는다(모델 0회)
+      if [ "$gap_step" != WAITING_USER ] && [ -f "$DOC_GAP_SCOPE_EXT_FILE" ]; then
+        stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청($DOC_GAP_SCOPE_EXT_FILE)이 있지만 DOC_GAP 체크포인트가 이미 수리됐다($gap_step — 지문 고정) — 확장은 사용자 답을 기다리는 unit 워커 gap 에서만 적용한다. 요청 파일을 치우고 재실행하거나, 파일을 더 넣어야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 적용 없음"
+      fi
       case "$gap_step" in
         WAITING_USER)
           unanswered="$(doc_gap_unanswered)"
           if [ -n "$unanswered" ]; then
             log "사용자 결정 대기 중 — 답 없는 gap: $(printf '%s' "$unanswered" | paste -sd, -)"; doc_gap_report
-            stop_need_user "$gap_reason" "구현 중 발견된 미결정 사항 — 사용자 결정이 최종이며 검증자·디자이너를 다시 부르지 않는다. 각 gap 의 답을 decisions.md 에 '- [USER-QUESTION][scope=impl][<tag>] <질문> → <답>'(빈 답 불가) 으로 기록하고 approach.md 에 그 결정을 최소한으로 반영한 뒤 재실행. 답 없는 gap: $(printf '%s' "$unanswered" | paste -sd, -). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")))"] | join(" ; ")')"
+            stop_need_user "$gap_reason" "구현 중 발견된 미결정 사항 — 사용자 결정이 최종이며 검증자·디자이너를 다시 부르지 않는다. 각 gap 의 답을 decisions.md 에 '- [USER-QUESTION][scope=impl][<tag>] <질문> → <답>'(빈 답 불가) 으로 기록하고 approach.md 에 그 결정을 최소한으로 반영한 뒤 재실행.$(doc_gap_scope_extension_hint) 답 없는 gap: $(printf '%s' "$unanswered" | paste -sd, -). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")')"
           fi
           doc_gap_approach_synced \
             || stop_need_user "$gap_reason" "모든 gap 에 답은 있지만 approach.md 가 DOC_GAP 발생 시점과 같다 — 사용자 결정을 approach.md 에 반영(동기화)한 뒤 재실행. 러너·디자이너가 대신 쓰지 않는다"
           doc_gap_source_unchanged \
             || stop_need_user DOC_GAP_SOURCE_CHANGED "사용자 결정을 기다리는 동안 source worktree 가 DOC_GAP 발생 시점 tree($(doc_gap_field '.source_tree'))와 달라졌다 — 기존 리뷰·워커 결과를 조용히 재사용하지 않는다. 변경을 확인한 뒤 ① 그 tree 로 명시적으로 되돌리고 재실행하거나 ② 변경을 유지하려면 doc-gap-resume.json 을 치우고 재실행(새 리뷰가 필요). 자동 원복 없음"
+          # unit 워커 gap 의 범위 확장(요청 파일 또는 적용 중인 기록): 답·동기화·source tree 확인 뒤, 해결 범위 검사 전에 러너가 manifest 를 고친다(모델 0회).
+          # 적용은 journal(APPLYING) → 네 manifest tmp+mv → APPLIED 이고, 중간에 죽으면 여기서 이어 간다. 요청이 없으면 아무것도 하지 않는다.
+          if doc_gap_scope_extension_apply; then
+            log "DOC_GAP 범위 확장 적용됨($(doc_gap_field '.scope_extension.gap_tag')): $(doc_gap_field '[.scope_extension.unit_files | to_entries[] | "\(.key) +\(.value | join(","))"] | join(" ; ")') — manifest 원본·lock 갱신, impl 재합의 없음"
+          else
+            case $? in
+              1) ;;
+              2) stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청을 적용할 수 없다(모델 호출 0회, manifest·체크포인트 단계는 그대로 WAITING_USER) — $DOC_GAP_EXT_DETAIL. 허용되는 것은 이 unit 워커 gap 의 unit(과 진행 흔적 없는 뒤 unit)의 scope 에 정확한 파일 경로를 더하는 것뿐이고, 그 목록은 사용자가 확인한 것으로 gap 답 줄(질문 문구 그대로·실제 결정) 끝의 [scope-ext=<unit id>:<경로>,…] 와 같아야 한다. 요청($DOC_GAP_SCOPE_EXT_FILE)이나 답 줄(decisions.md 는 새 줄 추가)을 고쳐 재실행하거나, 범위·분할 자체를 바꿔야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음";;
+              3) stop_need_user DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE "범위에 더하려는 파일에 이 피처가 만들지 않은 변경이 있다(워커 기준선 → gap 시점, 모델 호출 0회, 확장 미적용) — $DOC_GAP_EXT_DETAIL. 누가 바꿨는지(다른 세션·사용자) 확인하기 전에는 이 피처의 범위로 가져오지 않는다. 변경의 소유자를 확인한 뒤 ① 그 변경을 정리(커밋·이동)하고 기준선과 같게 만든 뒤 재실행하거나 ② 그 파일을 요청에서 빼고 재실행. 자동 원복 없음";;
+              *) env_error "DOC_GAP 범위 확장 기록·적용 실패${DOC_GAP_EXT_DETAIL:+ — $DOC_GAP_EXT_DETAIL} — doc-gap-resume.json 의 scope_extension 과 manifest 를 손으로 고치지 않는다(재실행하면 기록된 해시로 이어 간다)";;
+            esac
+          fi
           # 해결 범위 밖 변경(implementation.md/units/scope 변경, decisions.md 기존 줄 삭제·수정)은 gap 해결이 아니라 새 제안 — 사용자 해결 경로로 우회하지 않는다.
           # 여기부터 확정(doc_gap_accept) 전까지는 체크포인트를 바꾸지 않는다: 어느 검사에서 멈추든 WAITING_USER 그대로라 사용자가 고친 뒤 같은 체크포인트로 재실행할 수 있다.
           if doc_gap_accept_precheck; then :; else
             case $? in
-              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "gap 해결 범위(approach.md 반영 + decisions.md 추가) 밖의 impl 입력이 바뀌었다(implementation.md/implementation-units.json/feature-scope.json 변경 또는 decisions.md 기존 줄 삭제·수정). 사용자 해결 경로로는 impl 재합의를 우회할 수 없다 — 의도한 새 구현 제안이면 doc-gap-resume.json 을 치우고 재실행(impl 재합의), 아니면 그 문서를 gap 발생 시점으로 되돌리고 재실행";;
+              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "gap 해결 범위(approach.md 반영 + decisions.md 추가 + 러너가 적용한 범위 확장) 밖의 impl 입력이 바뀌었다(implementation.md/implementation-units.json/feature-scope.json 변경 또는 decisions.md 기존 줄 삭제·수정). 사용자 해결 경로로는 impl 재합의를 우회할 수 없다 — 의도한 새 구현 제안이면 doc-gap-resume.json 을 치우고 재실행(impl 재합의), 아니면 그 문서를 gap 발생 시점으로 되돌리고 재실행.$(doc_gap_scope_extension_hint)";;
               *) env_error "doc-gap-resume.json 의 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED)이 유효하지 않음 — 체크포인트·consensus-impl.json·user-escalation-resume-impl.json 을 손으로 고치지 않는다";;
             esac
           fi

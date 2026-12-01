@@ -78,9 +78,9 @@ unit_spec_hash() { jq -Sc --arg id "$1" '.units[] | select(.id==$id)' "$(units_m
 # 계약 본문을 스냅샷으로 남기고, 완료 판정·테스트-only 재개·DONE 확정·review 진입이 전부 같은 지문을 본다.
 #   local  (그 unit 의 계약 — 바뀌면 그 unit 만 stale):
 #     · lock 의 unit JSON(정렬) · references 가 가리키는 design.md/implementation.md/approach.md 절의 **본문**(heading 줄 + 조상 heading 경로 포함)
-#     · 이 unit 에 묶인 사용자 결정(decisions.md 의 [USER-QUESTION]…[worker-gap=<unit id>#N] 줄)
+#     · 이 unit 에 묶인 사용자 결정(decisions.md 의 [USER-QUESTION]…[worker-gap=<unit id>#N] 줄, 그리고 유효한 [units=…] 태그에 이 unit 이 나열된 [scope=impl] 줄)
 #   global (전역 입력 — 바뀌면 영향 unit 을 코드가 추정하지 않는다):
-#     · request.md · conventions.md · unit 에 묶이지 않은 사용자 결정([worker-gap=…]/[review-issue=…] 태그가 없는 [USER-QUESTION] 줄)
+#     · request.md · conventions.md · unit 에 묶이지 않은 사용자 결정([worker-gap=…]/[review-issue=…]/유효한 [units=<id>…] 태그가 없는 [USER-QUESTION] 줄 — [units=global] 은 전역)
 #     · design.md 전체 — 단, 그 unit 이 design.md#… 절을 references 에 하나라도 적었으면 그 절만 local 로 보고 전체는 global 에서 뺀다.
 # references 형식: "<design.md|implementation.md|approach.md>#<anchor>"(절) 또는 "#" 없는 문서 이름(문서 전체). anchor 는 heading 텍스트 그대로,
 # 그 GitHub 식 slug, 또는 heading 끝의 명시적 {#id} 와 대조하고, 정확히 맞는 heading 이 없을 때만 slug 의 단어 경계 접두(예: "결정-1" ↔ "## 결정 1: 없는 id 처리",
@@ -127,14 +127,71 @@ unit_contract_section() { # doc-path anchor
   if [ "$n" -eq 0 ]; then return 1; elif [ "$n" -gt 1 ]; then return 2; fi
   jq -r '.text' <<< "$out"
 }
+# ---------- 사용자 결정의 unit 영향 범위 태그 [units=…] ----------
+# 형식: `- [USER-QUESTION][scope=impl]…[units=<unit id>(,<unit id>)*] <질문> → <답>`(첫 태그 묶음 안 — 첫 공백 전), 또는 [units=global].
+#   그 결정이 영향을 주는 unit 을 **사용자가 확정한** 표시다 — 오케스트레이터가 추정해 붙이지 않는다. 합의 에스컬레이션 답에도 쓴다: [escalation=<id>][units=…].
+#   유효한 태그(scope=impl, worker-gap/review-issue 태그 없음, unit id 가 전부 구현 단위 manifest 에 있고 빈 값·중복 없음)가 붙은 줄은
+#   unit 전역 입력(global.txt)에서 빠지고 나열된 unit 의 local 계약(contract.txt 끝의 별도 블록)에 들어간다 — 그 줄이 바뀌면 그 unit 들만 stale 이고,
+#   나열되지 않은 완료 unit 에 영향 확정(UNIT_CONTRACT_IMPACT_REQUIRED)을 요구하지 않는다. 합의 지문·검증자 입력에는 줄 전체가 종전대로 들어간다(합의 단계의 결정 검증 불변).
+#   [units=global]·태그 없는 줄은 종전대로 전역 입력이다. 무효한 태그가 붙은 줄도 전역 입력으로 남고(fail closed) 러너가 DECISION_UNITS_INVALID 로 멈춘다.
+#   태그가 하나도 없으면 렌더링은 이 기능 이전과 바이트 단위로 같다(진행 중 피처의 unit 계약 지문 불변).
+# id JSON 배열(인자 manifest 들의 합집합 — 없는 파일은 건너뛴다)
+_decision_units_manifest_ids() { # manifest...
+  local f out='[]' a
+  for f in "$@"; do
+    [ -f "$f" ] || continue
+    a="$(jq -c '[.units[]?.id | select(type == "string")]' "$f" 2>/dev/null)" || a='[]'
+    out="$(jq -nc --argjson a "$out" --argjson b "${a:-[]}" '$a + $b | unique')" || return 1
+  done
+  printf '%s' "$out"
+}
+# decisions.md 의 units 태그가 붙은 [USER-QUESTION] 줄 → JSON 배열 [{n, line, value, units:[…]|null, why}] (why == "" 이면 유효). id 대조는 인자 배열로 한다.
+#   인자가 null 이면(구현 단위 manifest 가 아직 없음) id 대조만 건너뛰고 형식 규칙은 그대로 본다.
+_decision_units_rows() { # ids-json | null
+  [ -f "$WORK_DIR/decisions.md" ] || { printf '[]'; return 0; }
+  jq -Rsc --argjson ids "$1" '
+    [ split("\n") | to_entries[]
+      | select(.value | test("^\\s*- \\[USER-QUESTION\\]"))
+      | (.key + 1) as $n | .value as $l
+      | [($l | capture("^\\s*- \\[USER-QUESTION\\](?<t>(\\[[^\\]]*\\])*)").t) | scan("\\[([^\\]]*)\\]") | .[0]] as $t
+      | [$t[] | select(startswith("units="))] as $u
+      | select(($u | length) > 0)
+      | ($u[0] | ltrimstr("units=")) as $v | ($v | split(",")) as $list
+      | {n:$n, line:$l, value:$v, units:(if $v == "global" then null else $list end),
+         why:(if ($u | length) > 1 then "units 태그가 둘 이상"
+              elif ([$t[] | select(startswith("scope="))][0] // "") != "scope=impl" then "units 태그는 [scope=impl] 결정에만 쓴다"
+              elif any($t[]; startswith("worker-gap=") or startswith("review-issue=")) then "worker-gap/review-issue 줄은 이미 unit·gap 에 묶여 있다 — 다른 unit 에도 영향이 있으면 units 태그를 붙인 별도 결정 줄로 적는다"
+              elif $v == "global" then ""
+              elif $v == "" or any($list[]; . == "") then "빈 unit id"
+              elif any($list[]; . == "global") then "global 은 unit id 와 함께 쓰지 않는다"
+              elif ($list | unique | length) != ($list | length) then "중복 unit id"
+              elif $ids != null and any($list[]; . as $x | $ids | index($x) == null) then "구현 단위 manifest 에 없는 unit id(\([$list[] | select(. as $x | $ids | index($x) == null)] | join(",")))"
+              else "" end)} ]' "$WORK_DIR/decisions.md"
+}
+# 무효한 [units=…] 태그 → "<행>: <사유> — <줄>" 한 줄 하나(빈 출력 = 통과). 러너(feature-run.sh)와 단독 합의 루프(consensus-loop.sh)가 모델 호출 전에 같은 함수로 본다.
+# manifest(lock·원본)가 하나도 없으면(설계 단계) 대조할 unit 이 없으므로 id 대조만 건너뛰고, 형식 규칙(scope=impl 결정에만·worker-gap/review-issue 줄 금지·빈 값·중복·global 혼용)은 본다.
+# id 는 lock 과 원본의 합집합으로 대조한다 — 원본에만 있는 id 는 lock 갱신(impl 재합의) 전이라 렌더링에서는 전역으로 남지만(fail closed) 여기서 따로 멈추지 않는다.
+decision_units_tag_violations() {
+  local ids=null rows
+  if [ -f "$UNITS_MANIFEST_LOCK" ] || [ -f "$UNITS_MANIFEST_FILE" ]; then
+    ids="$(_decision_units_manifest_ids "$UNITS_MANIFEST_LOCK" "$UNITS_MANIFEST_FILE")" || return 1
+  fi
+  rows="$(_decision_units_rows "$ids")" || return 1
+  jq -r '.[] | select(.why != "") | "\(.n): \(.why) — \(.line)"' <<< "$rows"
+}
 # unit 의 현재 유효 계약을 out-dir/{contract.txt,global.txt} 로 렌더링한다. 1 = 해석 불가(사유는 UC_WHY) — 호출자는 '영향 없음'으로 넘어가지 않는다.
 UC_WHY=""; UC_LOCAL=""; UC_GLOBAL=""; UC_DIR=""
 unit_contract_render() { # unit-id out-dir
-  local id="$1" out="$2" uj ref doc anchor path body rc has_design=0
+  local id="$1" out="$2" uj ref doc anchor path body rc has_design=0 units_ids units_rows units_bound units_bound_all
   UC_WHY=""
   uj="$(unit_json "$id")"
   [ -n "$uj" ] || { UC_WHY="unit $id 가 구현 단위 manifest 에 없음"; return 1; }
   mkdir -p "$out" || { UC_WHY="렌더링 디렉터리 생성 실패: $out"; return 1; }
+  # [units=…] 결속(지금 manifest 기준 — lock 이 있으면 lock): 이 unit 에 묶인 줄과, 어느 unit 에든 묶여 전역에서 빠지는 줄
+  units_ids="$(_decision_units_manifest_ids "$(units_manifest_file)")" || { UC_WHY="구현 단위 manifest 의 unit id 를 읽지 못함"; return 1; }
+  units_rows="$(_decision_units_rows "$units_ids")" || { UC_WHY="decisions.md 의 [units=…] 태그를 해석하지 못함(jq 오류)"; return 1; }
+  units_bound="$(jq -r --arg id "$id" '.[] | select(.why == "" and .units != null and (.units | index($id)) != null) | .line' <<< "$units_rows")" || { UC_WHY="[units=…] 결속 계산 실패"; return 1; }
+  units_bound_all="$(jq -r '.[] | select(.why == "" and .units != null) | .line' <<< "$units_rows")" || { UC_WHY="[units=…] 결속 계산 실패"; return 1; }
   {
     printf '=== unit (implementation-units.json) ===\n'; jq -S . <<< "$uj"
     while IFS= read -r ref; do
@@ -161,6 +218,8 @@ unit_contract_render() { # unit-id out-dir
     done < <(jq -r '.references[]' <<< "$uj")
     printf '\n=== user decisions bound to this unit (decisions.md [worker-gap=%s#N]) ===\n' "$id"
     if [ -f "$WORK_DIR/decisions.md" ]; then grep -E "^[[:space:]]*- \[USER-QUESTION\](\[[^]]*\])*\[worker-gap=$id#[0-9]+(@[0-9]+)?\]" "$WORK_DIR/decisions.md" || true; fi
+    # [units=…] 로 이 unit 에 묶인 결정 — 있을 때만 블록을 낸다(없으면 이 기능 이전과 같은 바이트)
+    if [ -n "$units_bound" ]; then printf '\n=== user decisions bound to this unit (decisions.md [units=…]) ===\n%s\n' "$units_bound"; fi
   } > "$out/contract.txt"
   {
     printf '=== request.md ===\n'; if [ -f "$WORK_DIR/request.md" ]; then cat "$WORK_DIR/request.md"; else printf '(absent)\n'; fi
@@ -171,7 +230,9 @@ unit_contract_render() { # unit-id out-dir
     fi
     printf '\n=== user decisions not bound to a unit (decisions.md) ===\n'
     if [ -f "$WORK_DIR/decisions.md" ]; then
-      { grep -E '^[[:space:]]*- \[USER-QUESTION\]' "$WORK_DIR/decisions.md" || true; } | { grep -vE '\[(worker-gap|review-issue)=[^]]*\]' || true; }
+      # 유효한 [units=…] 로 unit 에 묶인 줄은 그 unit 들의 local 계약으로 갔다 — 여기서 뺀다(묶인 줄이 없으면 종전 출력 그대로)
+      { grep -E '^[[:space:]]*- \[USER-QUESTION\]' "$WORK_DIR/decisions.md" || true; } | { grep -vE '\[(worker-gap|review-issue)=[^]]*\]' || true; } \
+        | if [ -n "$units_bound_all" ]; then { grep -vxF -f <(printf '%s\n' "$units_bound_all") || true; }; else cat; fi
     fi
   } > "$out/global.txt"
 }

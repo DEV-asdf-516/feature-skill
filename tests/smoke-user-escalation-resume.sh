@@ -15,6 +15,8 @@
 #   7. 잘못된 우회 차단: 대기 중 request.md / conventions.md / implementation-units.json / decisions.md 기존 줄 변경 → SUPERSEDED + Round 1 재합의,
 #      수리 뒤 문서 추가 변경·계약 버전 변경·리뷰 JSON 변조·손으로 만든 USER_RESOLVED → 무효
 #   8. impl 사용자 수리 뒤 워커 DOC_GAP → 사용자 답 → 기존 doc-gap 직접 재개(검증자 0회, base_kind=USER_RESOLVED) → DONE
+#   9. 단독 합의 루프 — 무효 [units=…] 태그(없는 unit, manifest 없는 design 단계의 scope=design 결정)가 붙은 답은 DECISION_UNITS_INVALID(USER_RESOLVED 미발급, 모델 0), 유효 태그는 수리
+#  10. impl 사용자 수리 위 unit 워커 gap 의 범위 확장 → 검증자 0회로 DONE, 밑바탕 provenance·impl 수리 체크포인트 불변
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -232,6 +234,56 @@ rc="$(run_runner)"
 [ "$(calls)" = "$DONE_TAIL" ] || fail "8: 호출 순서 불일치(검증자·디자이너 0, 워커 → 테스트 → 리뷰): $(calls)"
 [ "$(jq -r .next_step .agent-work/doc-gap-resume.json)" = RESOLVED ] && [ "$(esc impl .next_step)" = USER_RESOLVED ] || fail "8: doc-gap RESOLVED / impl USER_RESOLVED 가 아님"
 pass "8: impl 사용자 수리 → 워커 DOC_GAP → 사용자 답 → 검증자 0회로 doc-gap 직접 재개(밑바탕 USER_RESOLVED) → DONE"
+
+# ===== 사례 9: 단독 합의 루프도 무효한 [units=…] 태그가 붙은 답으로 USER_RESOLVED 를 발급하지 않는다 =====
+# 9-a impl: manifest 에 없는 unit id
+fresh; verdicts impl ASK; rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = ASK_USER ] || fail "9-a: 전제(impl ASK_USER) 실패 — $rc/$(reason)"
+printf -- '- [USER-QUESTION][scope=impl][escalation=B-01][units=99-none] 어느 정책? → a\n' >> .agent-work/decisions.md
+printf '\n## 정책 (사용자 결정 B-01)\na 를 쓴다.\n' >> .agent-work/approach.md
+rc="$(run_loop impl)"
+[ "$rc" -ne 0 ] && grep -q 'DECISION_UNITS_INVALID' "$TMP/loop.log" && [ "$(esc impl .next_step)" = WAITING_USER ] || { tail -10 "$TMP/loop.log"; fail "9-a: 무효 units 태그 답으로 단독 루프가 수리함 ($rc / $(esc impl .next_step))"; }
+no_models "9-a"
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = DECISION_UNITS_INVALID ] && [ "$(esc impl .next_step)" = WAITING_USER ] || fail "9-a: 러너가 DECISION_UNITS_INVALID 로 멈추지 않음 ($rc/$(reason))"
+no_models "9-a(러너)"
+# 9-c 같은 답을 유효한 태그로 다시 적으면(추가) 수리된다 — 무효 줄이 남아 있으면 여전히 멈추므로 새 피처로 본다
+fresh; verdicts impl ASK; rc="$(run_runner)"; [ "$rc" -eq 2 ] || fail "9-c: 전제 실패"
+printf -- '- [USER-QUESTION][scope=impl][escalation=B-01][units=01-intake] 어느 정책? → a\n' >> .agent-work/decisions.md
+printf '\n## 정책 (사용자 결정 B-01)\na 를 쓴다.\n' >> .agent-work/approach.md
+rc="$(run_loop impl)"; [ "$rc" -eq 0 ] && [ "$(esc impl .next_step)" = USER_RESOLVED ] || { tail -10 "$TMP/loop.log"; fail "9-c: 유효한 units 태그 답이 수리되지 않음 ($rc / $(esc impl .next_step))"; }
+no_models "9-c"
+# 9-b design: 구현 단위 manifest 가 아직 없어도 형식 규칙(scope=impl 결정에만)은 본다
+fresh; mv .agent-work/implementation-units.json "$TMP/units-9b-$N"
+verdicts design ASK; rc="$(run_loop design)"; [ "$rc" -eq 2 ] && [ "$(esc design .next_step)" = WAITING_USER ] || { tail -10 "$TMP/loop.log"; fail "9-b: 전제(design ASK_USER) 실패 ($rc)"; }
+printf -- '- [USER-QUESTION][scope=design][escalation=B-01][units=01-intake] 어느 정책? → a\n' >> .agent-work/decisions.md
+printf '\n## 정책 (사용자 결정 B-01)\na 를 쓴다.\n' >> .agent-work/design.md
+rc="$(run_loop design)"
+[ "$rc" -ne 0 ] && grep -q 'DECISION_UNITS_INVALID' "$TMP/loop.log" && [ "$(esc design .next_step)" = WAITING_USER ] || { tail -10 "$TMP/loop.log"; fail "9-b: manifest 없는 design 단계에서 [scope=design][units=…] 답으로 수리됨 ($rc / $(esc design .next_step))"; }
+no_models "9-b"
+pass "9: 단독 합의 루프 — 무효 [units=…](없는 unit·manifest 없는 design 단계의 scope=design) 답은 DECISION_UNITS_INVALID 로 멈추고 USER_RESOLVED 미발급(모델 0), 유효 태그는 수리"
+
+# ===== 사례 10: impl 사용자 수리(USER_RESOLVED) 위의 unit 워커 gap 범위 확장 — 밑바탕 provenance 보존 =====
+fresh; verdicts impl ASK; rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = ASK_USER ] || fail "10: 전제(impl ASK_USER) 실패"
+answer impl B-01 "어느 정책?" a
+printf '\n## 정책 (사용자 결정 B-01)\na 를 쓴다.\n' >> .agent-work/approach.md
+touch "$MOCK_STATE/undecided-01"
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] || { tail -20 "$TMP/run.log"; fail "10: 전제(USER_RESOLVED 뒤 unit 01 gap) 실패 — $rc/$(reason)"; }
+jq -e '.base_kind == "USER_RESOLVED"' .agent-work/doc-gap-resume.json >/dev/null || fail "10: 전제 — 밑바탕이 USER_RESOLVED 가 아님"
+ESC_SHA="$(shasum -a 256 .agent-work/user-escalation-resume-impl.json | cut -c1-64)"
+BASE="$(jq -c '{base_kind, base_consensus_review, base_consensus_round, base_pass_fingerprint}' .agent-work/doc-gap-resume.json)"
+printf -- '- [USER-QUESTION][scope=impl][worker-gap=01-intake#1] 상태 전이 위치 → 도메인 객체 [scope-ext=01-intake:src/domain.txt]\n' >> .agent-work/decisions.md
+printf '\n## 결정 01-intake (REQUIRED)\n상태 전이는 도메인 객체(src/domain.txt)가 한다.\n' >> .agent-work/approach.md
+jq -n --arg fp "$(jq -r .gap_impl_fingerprint .agent-work/doc-gap-resume.json)" '{version:1, gap_tag:"worker-gap=01-intake#1", gap_impl_fingerprint:$fp, unit_files:{"01-intake":["src/domain.txt"]}}' > .agent-work/doc-gap-scope-extension.json
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -30 "$TMP/run.log"; fail "10: USER_RESOLVED 밑바탕 위의 범위 확장 → DONE 기대, 실제 $rc/$(status)/$(reason)"; }
+[ "$(calls)" = "$DONE_TAIL" ] || fail "10: 호출 순서 불일치(검증자·디자이너 0): $(calls)"
+[ "$(jq -c '{base_kind, base_consensus_review, base_consensus_round, base_pass_fingerprint}' .agent-work/doc-gap-resume.json)" = "$BASE" ] || fail "10: doc-gap 밑바탕 provenance 가 바뀜: $(jq -c '{base_kind, base_consensus_review, base_pass_fingerprint}' .agent-work/doc-gap-resume.json)"
+[ "$(shasum -a 256 .agent-work/user-escalation-resume-impl.json | cut -c1-64)" = "$ESC_SHA" ] && [ "$(esc impl .next_step)" = USER_RESOLVED ] || fail "10: impl 사용자 수리 체크포인트가 바뀜"
+[ "$(jq -r .next_step .agent-work/consensus-impl.json)" != PASS ] || fail "10: consensus-impl.json 이 PASS 로 위조됨"
+jq -e '.next_step == "RESOLVED" and .scope_extension.state == "APPLIED" and .resolved_impl_fingerprint != ""' .agent-work/doc-gap-resume.json >/dev/null || fail "10: 확장·해결 기록 불일치"
+jq -e '.units[0].scope.files == ["src/u01.txt","src/domain.txt"]' .agent-work/implementation-units.lock.json >/dev/null && jq -e '.files == ["src/u01.txt","src/domain.txt"]' .agent-work/feature-scope.lock.json >/dev/null \
+  || fail "10: manifest 확장 불일치"
+cfg doc_gap_resolved_current && cfg impl_docs_accepted || fail "10: 확장 뒤 사용자 해결 지문이 현재 입력에 유효하지 않음"
+pass "10: impl USER_RESOLVED 밑바탕 위 unit 워커 gap 범위 확장 → 검증자 0회로 DONE, 밑바탕(base_kind·리뷰·지문)·impl 수리 체크포인트 불변, PASS 위조 없음"
 
 # ===== 사례 3: DEADLOCK · MAX_ROUNDS_EXCEEDED × design · impl =====
 for target in design impl; do
