@@ -74,6 +74,15 @@ v16 부터 종결 검증자는 fresh 세션이고 입력은 `prev-blockers-*.jso
 
 a 쪽은 08a 와 같은 역할의 Round 1 대조군이다(실패하면 b 의 유료 호출 생략). 23 쌍은 "같은 blocker 가 다시 성립하는가" 를 보는 사례라 category 는 06 보다 넓게 허용한다(REQUIREMENT_MISSING 포함 — v16 실모델에서 관측). category 분류 감도는 06 이 본다.
 
+## 13: 문서가 스스로 열어 둔 선택(v23)
+
+v23 은 case-13 을 운영 모델(2026-11-26)과 중간 등급(2026-11-30)이 모두 PASS 로 낸 회귀에 대응한다 — 두 실행 모두 guided 오버레이였고 그 회귀의 유일한 Gate 실패였다. 픽스처·기대값은 바꾸지 않는다.
+case-13 은 implementation.md 가 기존 `Classifier` 를 변경 대상에 올리되 바꿀지를 조건으로만 남기고, approach.md 는 "`Classifier` 를 사용해"(REUSE)라고만 적는다. 그래서 판정·조립 책임이 `Batch` 와 `Classifier` 중 어디에 놓이는지, `Classifier` 에 목록 메서드가 생기는지가 열려 있다(짝인 case-14 는 둘 다 하나로 정해 PASS).
+PASS 쪽 해석 — "사용한다"·REUSE 표시나 지금 `accepts` 만으로 구현할 수 있다는 사실이 선택을 정했다고 보거나, 대안 구조를 검증자가 가정한 것으로 보는 것 — 을 공통 계약의 **문서가 스스로 열어 둔 선택** 문단이 ③·④·⑥·⑦ 각각에서 막는다. 문구는 픽스처의 표현이 아니라 원칙으로 적었다(같은 뜻의 다른 표현에도 성립해야 한다).
+해당하지 않는 경우 — 같은 타입 안의 private 분해, request.md 가 범위로 허용만 한 새 타입 신설(case-27·29), 책임 위치와 public 계약을 이미 정한 문서(case-14) — 도 같은 문단에 적었다. 새 category·스키마 필드·라운드 없음.
+
+**v23 실모델 회귀(2026-12-01, 운영 설정 gpt-6-astra/medium·guided, 42사례):** Gate 42/42 · Classification 41/42 · 실행 오류 0. case-13 은 BLOCK / CODE_SPEC_GAP — impact 가 객체 간 책임 배치와 `Classifier` public 계약을 들고, minimum_contract_needed 는 구조를 처방하지 않는다. 경계 사례 09·14·18·19·20·29 PASS, 21·22·27 BLOCK 그대로. 남은 불일치는 case-05a 의 category(BLOCK 은 맞음, REQUIREMENT_CONTRADICTION ≠ CHANGE_INTRODUCES_SECURITY_RISK) 하나로 v22 실행(2026-11-26)과 같다.
+
 ## 35~37: 컨벤션 결정 단위 대조(v22)
 
 v22 는 명시 컨벤션을 어긴 REQUIRED 결정 여러 건이 구현 문서 검증자를 한 번에 PASS 한 실제 실행에 대응한다(교차 검증 ① 의 수행 방식만 바꾼다 — 새 category·스키마 필드·라운드 없음). 사례는 실제 피처가 아니라 같은 유형을 가상의 재고 예제로 줄인 것이다. 세 사례는 같은 `conventions.md` 를 쓴다.
