@@ -150,9 +150,43 @@ force_out="$(bash "$SOURCE_ROOT/install.sh" --allow-inflight "$TARGET" 2>&1)" ||
 grep -q 'allow-inflight' <<< "$force_out" && grep -q 'req-force' <<< "$force_out" || fail "2a: --allow-inflight 경고에 요청이 없음"
 cmp -s "$INFLIGHT_SENTINEL" "$SOURCE_ROOT/.claude/skills/feature/SKILL.md" || fail "2a: --allow-inflight 인데 SKILL.md 가 갱신되지 않음"
 rm "$TARGET/.agent-work/native-agent/pending.json"
+# 사용자 지정 WORK_DIR(런타임 변수 의존) — 로더와 같은 상태로 평가해 그 위치의 요청을 찾는다
+INFLIGHT_CONFIG="$TARGET_SKILL/config.sh"
+cp "$INFLIGHT_CONFIG" "$SCRATCH/inflight-config.bak"
+sed -i.tmp 's|^WORK_DIR=.*|WORK_DIR="${PROJECT_ROOT:?}/custom-state"|' "$INFLIGHT_CONFIG"
+grep -q '^WORK_DIR="${PROJECT_ROOT:?}/custom-state"' "$INFLIGHT_CONFIG" || fail "2a: 사용자 지정 WORK_DIR 준비 실패"
+mkdir -p "$TARGET/custom-state/native-agent"
+printf '{"version":1,"request_id":"req-custom","role":"worker","created_at":"t"}\n' > "$TARGET/custom-state/native-agent/pending.json"
+inflight_expect_block "사용자 지정 WORK_DIR pending"
+mv "$TARGET/custom-state/native-agent/pending.json" "$SCRATCH/inflight-custom-pending.json"
+# 검사 자체의 실패 — 설정 평가 실패·worktree 목록 실패는 --allow-inflight 로도 넘기지 못하고 활성 코드를 바꾸지 않는다
+inflight_expect_check_fail() { # 라벨 [추가 env...]
+  local label="$1" out rc mode; shift
+  for mode in plain allow; do
+    printf 'sentinel\n' > "$INFLIGHT_SENTINEL"; rc=0
+    if [ "$mode" = allow ]; then out="$(env "$@" bash "$SOURCE_ROOT/install.sh" --allow-inflight "$TARGET" 2>&1)" || rc=$?
+    else out="$(env "$@" bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1)" || rc=$?; fi
+    [ "$rc" = 1 ] && grep -q '사전 검사 실패' <<< "$out" || { echo "$out" >&2; fail "2a $label ($mode): 검사 실패인데 설치가 멈추지 않음 (rc $rc)"; }
+    [ "$(cat "$INFLIGHT_SENTINEL")" = sentinel ] || fail "2a $label ($mode): 검사 실패인데 활성 코드를 바꿈"
+  done
+}
+sed -i.tmp 's|^WORK_DIR=.*|WORK_DIR="${INFLIGHT_UNDEFINED_VAR:?}/x"|' "$INFLIGHT_CONFIG"
+inflight_expect_check_fail "WORK_DIR 평가 실패" -u INFLIGHT_UNDEFINED_VAR
+cp "$SCRATCH/inflight-config.bak" "$INFLIGHT_CONFIG"
+mv "$INFLIGHT_CONFIG.tmp" "$SCRATCH/inflight-config.sed-backup"
+INFLIGHT_GIT_STUB="$SCRATCH/inflight-git-stub"
+mkdir -p "$INFLIGHT_GIT_STUB"
+INFLIGHT_REAL_GIT="$(command -v git)"
+cat > "$INFLIGHT_GIT_STUB/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = worktree ] && { echo "stub: worktree list 실패" >&2; exit 128; }; done
+exec "$INFLIGHT_REAL_GIT" "\$@"
+EOF
+chmod +x "$INFLIGHT_GIT_STUB/git"
+inflight_expect_check_fail "worktree 목록 실패" PATH="$INFLIGHT_GIT_STUB:$PATH"
 git -C "$TARGET" worktree remove --force "$INFLIGHT_WT"
 git -C "$TARGET" branch -q -D inflight-wt
-echo "[OK] 2a. 진행 중 작업 사전 검사(main·worktree pending, 살아 있는 러너 → 멈춤·활성 코드 불변 / 죽은 락 통과 / --allow-inflight 경고 후 설치)"
+echo "[OK] 2a. 진행 중 작업 사전 검사(main·worktree·사용자 지정 WORK_DIR pending, 살아 있는 러너 → 멈춤·활성 코드 불변 / 죽은 락 통과 / --allow-inflight 경고 후 설치 / 설정 평가·worktree 목록 실패는 --allow-inflight 로도 멈춤)"
 
 # ---------- 2b. native Agent 정의 — backend 는 로더가 읽은 값으로 판정(설정 표기 무관)·대상 루트에서 실행·호출 쪽 경로/세션 변수 격리 ----------
 # 설치기는 config.sh 의 문자열을 보지 않고 prepare-agents 를 부른다. 따옴표·export·환경 변수 표현식·주석이 붙은 줄도 같은 판정이어야 한다.

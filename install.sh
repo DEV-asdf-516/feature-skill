@@ -87,15 +87,31 @@ fi
 # 미수용 native 요청(pending.json)이 남은 채 스킬을 바꾸면, Agent 가 다 돈 뒤 수용 단계에서 스킬 지문이 달라 NATIVE_STALE_REQUEST 로 거부되고
 # 그 결과는 되살릴 수 없다(원복 → discard → 재실행). 살아 있는 러너도 실행 도중 스크립트가 바뀐다. 둘 다 설치 전에 멈춘다.
 # 피처 worktree 에서 도는 러너는 그 worktree 의 WORK_DIR 에 요청·락을 두므로 대상 저장소의 worktree 전부를 본다.
-# WORK_DIR 은 대상 config.sh 의 값을 쓴다(위 0단계를 통과한 설정 전용 파일 — 런타임은 로드하지 않는다). 못 읽으면 기본값 .agent-work.
+# WORK_DIR 은 대상 config.sh 를 로더(scripts/lib/bootstrap.sh)가 config.sh 를 읽기 직전과 같은 상태(PROJECT_ROOT·FEATURE_SKILL_DIR 정의, cwd = 대상 루트,
+# set -e)에서 읽은 값이다 — 런타임 모듈은 로드하지 않는다. 러너는 worktree 안에서도 원본 스킬의 config.sh 를 쓰므로(feature-run.sh 재바인딩) 이 값 하나를 모든 worktree 에 적용한다.
+# 검사 자체가 실패하면(설정 평가 실패·worktree 목록 실패) --allow-inflight 와 무관하게 멈춘다 — 그 옵션은 '찾은' 작업만 넘긴다.
+# 한계: 사전 검사일 뿐 락이 아니다. 검사 직후 시작한 러너는 막지 못한다 — 설치 중에는 러너를 시작하지 않는다.
+inflight_check_fail() {
+  echo "[FAIL] 진행 중 작업 사전 검사 실패: $1 — 활성 코드는 변경하지 않았음. 원인을 고친 뒤 다시 실행하세요(--allow-inflight 로 넘길 수 없음)." >&2
+  exit 1
+}
 inflight_work_dir=""
 if [ -f "$TARGET_CONFIG" ]; then
-  inflight_work_dir="$(cd "$TARGET_ROOT" && env -u WORK_DIR -u BASH_ENV -u ENV bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${WORK_DIR:-}"' _ "$TARGET_CONFIG" 2>/dev/null </dev/null || true)"
+  inflight_work_dir="$(cd "$TARGET_ROOT" && env -u WORK_DIR -u BASH_ENV -u ENV -u FEATURE_PROJECT_ROOT bash -c 'set -e; PROJECT_ROOT="$2"; FEATURE_SKILL_DIR="$3"; source "$1" >/dev/null; printf "%s" "${WORK_DIR:-}"' _ "$TARGET_CONFIG" "$TARGET_ROOT" "$TARGET_SKILL_DIR" </dev/null)" \
+    || inflight_check_fail "$TARGET_CONFIG 에서 WORK_DIR 를 평가하지 못함(위 오류 참고)"
 fi
+# 빈 값이면 런타임은 설정 가드에서 멈추므로 그 설정으로 생긴 작업은 없다 — 기본 위치만 본다
 [ -n "$inflight_work_dir" ] || inflight_work_dir=".agent-work"
+inflight_trees_file="$(mktemp "${TMPDIR:-/tmp}/feature-install-worktrees.XXXXXX")" || inflight_check_fail "임시 파일 생성 실패"
+git -C "$TARGET_ROOT" worktree list --porcelain -z > "$inflight_trees_file" \
+  || { rm -f "$inflight_trees_file"; inflight_check_fail "git worktree list 실패"; }
 inflight_found=""
-while IFS= read -r inflight_tree; do
-  [ -n "$inflight_tree" ] && [ -d "$inflight_tree" ] || continue
+inflight_tree_count=0
+while IFS= read -r -d '' inflight_record; do
+  case "$inflight_record" in "worktree "*) ;; *) continue ;; esac
+  inflight_tree="${inflight_record#worktree }"
+  inflight_tree_count=$((inflight_tree_count + 1))
+  [ -d "$inflight_tree" ] || continue
   case "$inflight_work_dir" in /*) inflight_dir="$inflight_work_dir" ;; *) inflight_dir="$inflight_tree/$inflight_work_dir" ;; esac
   inflight_pending="$inflight_dir/native-agent/pending.json"
   if [ -f "$inflight_pending" ]; then
@@ -107,7 +123,9 @@ while IFS= read -r inflight_tree; do
     ''|*[!0-9]*) ;;
     *) kill -0 "$inflight_lock_pid" 2>/dev/null && inflight_found="${inflight_found}         - 실행 중인 러너: pid $inflight_lock_pid ($inflight_dir/.runner.lock)"$'\n' ;;
   esac
-done < <(inflight_trees="$(git -C "$TARGET_ROOT" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"; printf '%s\n' "${inflight_trees:-$TARGET_ROOT}")
+done < "$inflight_trees_file"
+rm -f "$inflight_trees_file"
+[ "$inflight_tree_count" -gt 0 ] || inflight_check_fail "git worktree list 가 worktree 를 하나도 돌려주지 않음"
 if [ -n "$inflight_found" ]; then
   if [ "$ALLOW_INFLIGHT" = 1 ]; then
     echo "[WARN] 진행 중 작업이 있지만 --allow-inflight 로 설치를 계속한다 — 아래 요청은 새 런타임이 NATIVE_STALE_REQUEST 로 거부한다:" >&2

@@ -356,7 +356,8 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
   `install.sh` 는 대상 저장소의 모든 worktree 에서 미수용 `pending.json` 이나 살아 있는 러너 락(`.runner.lock/pid`)을 찾으면 활성 코드를 바꾸기 전에 `[FAIL]` 로 멈춘다.
   거부를 감수하고 설치하려면 `./install.sh --allow-inflight <대상>` 으로 실행한다(경고만 낸다).
 - 완료 불명 Codex App Server turn 은 종전 정책대로 막힌다. 업데이트 전에 `bash .claude/skills/feature/scripts/codex-app-server.sh status` 로 확인·수리한다.
-- 설치기는 실행 중인 러너를 검사하지 않는다. 러너가 도는 동안에는 설치하지 않는다.
+- 이 검사는 설치 시작 시점의 사전 검사일 뿐 락이 아니다. 검사 직후 시작한 러너는 막지 못하므로 설치하는 동안에는 러너를 시작하지 않는다.
+  WORK_DIR 평가나 worktree 목록 조회가 실패하면 `--allow-inflight` 와 무관하게 설치를 멈춘다.
 
 ## 사용
 
