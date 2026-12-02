@@ -424,7 +424,13 @@ usage_summary() {
         (map(select(.num_turns != null))) as $t
         | if ($t | map(.num_turns) | add // 0) > 0
           then (($t | map(.cache_read // 0) | add) / ($t | map(.num_turns) | add))
-          else null end)
+          else null end),
+      # 워커 세션 관측(native 워커 행만 값이 있다): 숫자가 아닌 값은 빼고, 해당 값이 하나도 없으면 null(0 으로 적지 않는다). cache_write 는 cache_read 와 같이 null 을 0 으로 본다
+      cache_write: (map(.cache_write // 0) | add),
+      num_turns_unobserved_invocations: (map(select(.num_turns == null)) | length),
+      context_peak_max: (map(.context_peak | numbers) | max),
+      context_compactions: (map(.context_compactions | numbers) | if length == 0 then null else add end),
+      compaction_pre_tokens_max: (map(.compaction_pre_tokens | numbers) | max)
     };
     def grouped(key): group_by(key) | map({key: (.[0] | key), value: metrics}) | from_entries;
     metrics + {
@@ -437,7 +443,9 @@ usage_summary() {
       by_session: grouped(.session // "none"),
       by_cli: grouped(.cli // "legacy"),
       by_source: grouped(.source // "legacy"),
-      by_model: grouped(.model // "legacy")
+      by_model: grouped(.model // "legacy"),
+      by_unit: grouped(.unit_id // "none"),
+      by_worker_generation: grouped(if .worker_generation == null then "none" else (.worker_generation | tostring) end)
     }' "$f"
 }
 # [Added] 러너 완료 보고용 한 줄 요약 — usage_summary 와 같은 숫자를 쓴다(별도 계산 없음). usage.jsonl 이 없으면 빈 출력.

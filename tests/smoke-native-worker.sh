@@ -16,6 +16,7 @@
 #   G. R27 : backend 필드 없는(= claude -p 로 시작한) 저널 → WORKER_SESSION_MISMATCH, 묵시적 마이그레이션 없음.
 #   H. 워커 실행 중 계약 문서(approach.md·decisions.md·design.md) 변경 → NATIVE_STALE_REQUEST(입력 지문 대조 — 재실행 pass 는 프롬프트를 다시 조립하지 않는다).
 #   I. 워커 요청 대기 중 WORKER_MODEL 을 codex 모델로 변경 → NATIVE_PENDING_BACKEND_CHANGED, CLI 0회, 설정 원복 시 같은 요청 수용.
+#   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 800000)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치/뒤처짐)·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
 #   M. 구현 후 DOC_GAP 범위 확장 → 검증자·디자이너 0회로 같은 Agent RESUME, 확장된 파일을 만든 결과 수용 → DONE.
 # check-fix·review-gap 호출 지점의 native 재실행 pass 는 tests/smoke-native-pipeline.sh 가 실행한다.
 # =============================================================
@@ -27,7 +28,7 @@ mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/transcripts" "$TMP/state"
 fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/run.log" ] || tail -25 "$TMP/run.log" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'rm -rf "$TMP"' EXIT
-unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKER_SESSION_ROTATE_INPUT_TOKENS
+unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS WORKER_SESSION_ROTATE_CONTEXT_RATIO
 # 메인 Claude Code 프로세스 pid — 이 세션 안에서 돌리면 물려받는다. 남겨 두면 방금 만든 임시 agent 정의가 그 프로세스보다 새것이라 러너의 등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED)가 멈춘다. 그 게이트는 tests/smoke-native-agent-definitions.sh 가 본다
 unset CLAUDE_PID
 export CLAUDE_CODE_SESSION_ID="sess-main" FEATURE_LIVE_TEE=1
@@ -126,9 +127,10 @@ reset_tree() { # 테스트 환경 정리 — 파이프라인 동작 아님
 SIM_OUT=""; SIM_LAST_AGENT=""; SIM_LAST_TOOL=""; SIM_SEQ=0; SIM_TU=""
 MAIN_TR="$TMP/transcripts/main-sess-main.jsonl"; mkdir -p "$TMP/transcripts"; : > "$MAIN_TR"
 # SIM_USAGE_1 / SIM_USAGE_2: 전사의 두 API 요청(작업 요청 · 보고 요청)이 싣는 usage(JSON). 지정하지 않으면 아래 기본값이다.
+# SIM_MID: 두 요청 사이에 그대로 넣을 전사 레코드(JSON 줄 — 추가 요청·compact_boundary 등).
 SIM_USAGE_1_DEFAULT='{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":50}'
 SIM_USAGE_2_DEFAULT='{"input_tokens":5,"cache_read_input_tokens":2000,"cache_creation_input_tokens":0,"output_tokens":70}'
-sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY SIM_USAGE_1 SIM_USAGE_2
+sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY SIM_USAGE_1 SIM_USAGE_2 SIM_MID
   local req report="$1" prompt aid tr model effort intent tool
   req="$(req_file)"; intent="$(jq -r '.session_intent' "$req")"
   SIM_SEQ=$((SIM_SEQ + 1)); SIM_TU="toolu_sim_$SIM_SEQ"
@@ -170,6 +172,7 @@ sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY 
     fi
     jq -nc --arg a "$aid" --arg m "$model" --arg e "$effort" --argjson u "${SIM_USAGE_1:-$SIM_USAGE_1_DEFAULT}" \
       '{type:"assistant", agentId:$a, sessionId:"sess-main", requestedModel:$m, effort:$e, message:{id:("m1-" + ($a)), model:$m, stop_reason:"tool_use", usage:$u, content:[{type:"tool_use", name:"Edit", input:{}}]}}'
+    [ -z "${SIM_MID:-}" ] || printf '%s\n' "$SIM_MID"
     jq -nc --arg a "$aid" --arg m "$model" --arg e "$effort" --arg r "$report" --argjson u "${SIM_USAGE_2:-$SIM_USAGE_2_DEFAULT}" \
       '{type:"assistant", agentId:$a, sessionId:"sess-main", requestedModel:$m, effort:$e, message:{id:("m2-" + ($a)), model:$m, stop_reason:"tool_use", usage:$u, content:[{type:"tool_use", name:"SubagentHandback", input:{message:$r}}]}}'
   } >> "$tr"
@@ -220,6 +223,16 @@ run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "A: verify worker-fix 수�
   && [ "$(jq -sr '[.[] | select(.role=="WORKER") | .agent_id] | unique | length' .agent-work/usage.jsonl)" = 1 ] \
   && [ "$(jq -sr '[.[] | select(.role=="WORKER") | .cost_kind] | unique | join(",")' .agent-work/usage.jsonl)" = unknown ] \
   || fail "A: WORKER usage 4행·agent id 1개·비용 unknown 이 아님"
+# 워커 행 표식: unit 호출은 그 unit id, unit 밖 호출(verify worker-fix)은 null. 교체가 없었으므로 세대는 모두 1
+[ "$(jq -sc '[.[] | select(.role=="WORKER") | [.unit_id, .worker_generation]]' .agent-work/usage.jsonl)" = '[["01-intake",1],["02-drop",1],["03-reassign",1],[null,1]]' ] \
+  || fail "A: WORKER 행의 unit_id·worker_generation 표식이 맞지 않음: $(jq -sc '[.[] | select(.role=="WORKER") | {unit_id, worker_generation}]' .agent-work/usage.jsonl)"
+# 세대·unit 집계(usage_summary)와 사후 보고서의 worker_sessions — 같은 숫자를 옮긴다
+jq -e '(.by_unit | .["01-intake"].invocations == 1 and .["02-drop"].invocations == 1 and .["03-reassign"].invocations == 1)
+  and .by_worker_generation["1"].invocations == 4 and has("cache_write") and (.by_worker_generation["1"] | has("cache_write") and has("context_peak_max") and has("num_turns_unobserved_invocations"))' \
+  .agent-work/usage-summary.json >/dev/null || fail "A: usage-summary.json 의 by_unit·by_worker_generation·cache_write 가 맞지 않음: $(jq -c '{by_unit, by_worker_generation}' .agent-work/usage-summary.json)"
+jq -e '.version == 2 and (.worker_sessions.generations | length == 1 and .[0].generation == 1 and .[0].invocations == 4)
+  and ([.worker_sessions.units[].unit_id] == ["01-intake","02-drop","03-reassign"]) and .worker_sessions.rotations == []' .agent-work/post-run-report.json >/dev/null \
+  || fail "A: post-run-report.json 의 버전·worker_sessions 가 맞지 않음: $(jq -c '{version, worker_sessions}' .agent-work/post-run-report.json)"
 pass "A. R16 — unit 01(NEW)→02→03(같은 Agent 재개) + verify worker-fix 가 exit 42 를 거쳐 DONE, 결과 없는 재실행은 같은 요청 재제시, 워커 CLI 0회"
 
 # ================= B. 범위 위반 =================
@@ -270,6 +283,9 @@ jq -e '.generation==2 and .next_unit=="02-drop"' .agent-work/worker-handoff.json
 SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "E: 새 세대 dispatch 실패"
 [ "$SIM_LAST_TOOL" = Agent ] && [ "$SIM_LAST_AGENT" != "$agent_e1" ] || fail "E: 새 세대가 새 Agent 가 아님"
 run; [ "$RC" = 42 ] && [ -f .agent-work/units/02-drop/done.json ] || fail "E: 새 세대의 재실행 pass 가 handoff 의 source tree 대조 등에 걸림 (rc $RC, $(status) / $(reason))"
+# 워커 행 표식: 교체 전 unit 01 행은 세대 1, 교체 뒤 새 Agent 의 unit 02 행은 세대 2
+[ "$(jq -sc '[.[] | select(.role=="WORKER") | [.unit_id, .worker_generation]]' .agent-work/usage.jsonl)" = '[["01-intake",1],["02-drop",2]]' ] \
+  || fail "E: 교체 뒤 unit 02 워커 행의 worker_generation 이 2 가 아님: $(jq -sc '[.[] | select(.role=="WORKER") | {unit_id, worker_generation}]' .agent-work/usage.jsonl)"
 # handoff 변조: unit 03 의 (또 새 세대) 요청을 치우고 handoff 를 깨뜨린다 → 검증 없는 fresh Agent 금지
 discard; n="$(req_count)"; echo '{}' > .agent-work/worker-handoff.json
 run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
@@ -301,7 +317,9 @@ e2_unit01 100000 "$E2_ADVISOR"; expect_req 02-drop worker RESUME "E2-1(유지)"
 e2_unit01 97612 "$E2_ADVISOR"; expect_req 02-drop worker NEW "E2-2(교체)"
 jq -e '.generation==2 and .last_completed_unit=="01-intake" and .next_unit=="02-drop"' .agent-work/worker-handoff.json >/dev/null && [ -f .agent-work/.session-feature-worker.native.json.gen1 ] \
   || fail "E2-2: 임계치 이상인데 handoff·세대 교체가 없음"
-grep -q '세션 교체 예약: context_last_turn(실측, 창 크기 관측 불가 → 고정 임계치) 97612tok' "$TMP/run.log" || fail "E2-2: 교체 근거가 마지막 본 모델 호출의 실측(97612)이 아님"
+# native 워커의 교체 근거는 unit·세대·Agent 의 모든 호출 행의 context_peak 이다(design 7절 — 수치·교체 여부는 그대로, 근거 문구만 native 판정으로 바뀐다)
+grep -qF '세션 교체 예약: context_peak(실측 최대, unit 01-intake generation 1 호출 1건) 97612tok ≥ 고정 임계치 97612tok(창 크기 관측 불가)' "$TMP/run.log" \
+  || fail "E2-2: 교체 근거가 본 모델 호출의 실측 최대(97612)·고정 임계치 문구가 아님"
 # (3) 앞선 요청의 usage 가 불완전(필수 필드 누락), 마지막 요청은 정상 → 비용 unknown, 컨텍스트는 판단 가능(2005 ≥ 2005 → 교체 / 2005 < 2006 → 유지)
 E2_BROKEN_FIRST='{"input_tokens":10,"output_tokens":50}'
 e2_unit01 2005 "$SIM_USAGE_2_DEFAULT" "$E2_BROKEN_FIRST"; expect_req 02-drop worker NEW "E2-3(교체)"
@@ -309,15 +327,30 @@ e2_unit01 2005 "$SIM_USAGE_2_DEFAULT" "$E2_BROKEN_FIRST"; expect_req 02-drop wor
   || fail "E2-3: 앞선 요청이 불완전할 때 마지막 요청의 컨텍스트가 남지 않음: $(e2_row 01-intake)"
 e2_unit01 2006 "$SIM_USAGE_2_DEFAULT" "$E2_BROKEN_FIRST"; expect_req 02-drop worker RESUME "E2-3(유지)"
 [ ! -e .agent-work/worker-handoff.json ] && ! grep -q '세션 교체 판단 보류' "$TMP/run.log" || fail "E2-3: 임계치 미만 유지가 측정값에 근거하지 않음"
-# (4) 마지막 본 모델 호출이 불완전 → 비용 unknown, 교체 판단 보류(세션 유지 — 불명확하다고 새 세션을 만들지 않는다). 임계치 1 이라 값이 하나라도 잡혔으면 교체됐다
+# (4) 마지막 본 모델 호출이 불완전 → 비용 unknown, context_last_turn·context_source 는 null. native 판정은 그 호출의 모든 본 모델 호출을 보므로(design 7절)
+#     첫 요청(유효, 1110)이 관측값이 되어 임계치 1 에서 교체된다(종전: 마지막 호출만 보아 판단 보류). 둘째 변형은 유효한 본 모델 항목 88643 이 peak 이다
+e2_n=0
 for e2_bad in '{"input_tokens":5,"output_tokens":70}' \
               "{\"input_tokens\":4,\"cache_read_input_tokens\":186251,\"cache_creation_input_tokens\":0,\"output_tokens\":411,$E2_STD,\"iterations\":[{\"type\":\"message\",\"input_tokens\":2,\"output_tokens\":121,\"cache_read_input_tokens\":88641,\"cache_creation_input_tokens\":0},{\"type\":\"message\",\"input_tokens\":2,\"output_tokens\":290,\"cache_creation_input_tokens\":0}]}" \
               "{\"input_tokens\":4,\"cache_read_input_tokens\":186251,\"cache_creation_input_tokens\":0,\"output_tokens\":411,$E2_STD,\"iterations\":[{\"type\":\"advisor_message\",\"input_tokens\":96060,\"output_tokens\":10356,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}]}" \
               "{\"input_tokens\":5,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":0,\"output_tokens\":70,$E2_STD,\"iterations\":\"n/a\"}" \
               "{\"input_tokens\":5,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":0,\"output_tokens\":70,$E2_STD,\"iterations\":[null,{\"type\":\"message\",\"input_tokens\":\"x\",\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":0}]}"; do
-  e2_unit01 1 "$e2_bad"; expect_req 02-drop worker RESUME "E2-4(보류)"
-  [ "$(e2_row 01-intake | jq -r '[.cost_kind, .context_last_turn, .context_source, .success] | @csv')" = '"unknown",,,true' ] || fail "E2-4: 불완전한 마지막 호출에서 컨텍스트 값이 기록됨: $(e2_row 01-intake) ← $e2_bad"
-  [ ! -e .agent-work/worker-handoff.json ] && grep -q '세션 교체 판단 보류' "$TMP/run.log" && [ -f .agent-work/units/01-intake/done.json ] || fail "E2-4: 측정값이 없는데 교체됐거나 보류 로그·unit 완료가 없음 ← $e2_bad"
+  e2_n=$((e2_n + 1)); e2_peak=1110; [ "$e2_n" != 2 ] || e2_peak=88643
+  e2_unit01 1 "$e2_bad"; expect_req 02-drop worker NEW "E2-4(첫 요청 관측으로 교체)"
+  [ "$(e2_row 01-intake | jq -r '[.cost_kind, .context_last_turn, .context_source, .success, .context_peak] | @csv')" = "\"unknown\",,,true,$e2_peak" ] \
+    || fail "E2-4: 불완전한 마지막 호출에서 context_last_turn 이 기록됐거나 context_peak 이 $e2_peak 이 아님: $(e2_row 01-intake) ← $e2_bad"
+  jq -e '.generation==2 and .last_completed_unit=="01-intake"' .agent-work/worker-handoff.json >/dev/null && ! grep -q '세션 교체 판단 보류' "$TMP/run.log" \
+    || fail "E2-4: 앞선 유효 관측이 있는데 교체되지 않았거나 판단 보류 로그가 남음 ← $e2_bad"
+done
+# (4b) 유효한 관측 없음 → 판단 보류: 첫 요청도 불완전하면 어느 본 모델 호출도 쓸 수 없다 → context_peak null, 보류 로그, 세션 유지(측정값이 없다고 새 세션을 만들지 않는다)
+for e2_bad in '{"input_tokens":5,"output_tokens":70}' \
+              "{\"input_tokens\":4,\"cache_read_input_tokens\":186251,\"cache_creation_input_tokens\":0,\"output_tokens\":411,$E2_STD,\"iterations\":[{\"type\":\"advisor_message\",\"input_tokens\":96060,\"output_tokens\":10356,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}]}" \
+              "{\"input_tokens\":5,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":0,\"output_tokens\":70,$E2_STD,\"iterations\":\"n/a\"}" \
+              "{\"input_tokens\":5,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":0,\"output_tokens\":70,$E2_STD,\"iterations\":[null,{\"type\":\"message\",\"input_tokens\":\"x\",\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":0}]}"; do
+  e2_unit01 1 "$e2_bad" "$E2_BROKEN_FIRST"; expect_req 02-drop worker RESUME "E2-4b(보류)"
+  [ "$(e2_row 01-intake | jq -r '[.context_peak, .context_last_turn] | @csv')" = ',' ] || fail "E2-4b: 유효한 호출이 없는데 관측값이 기록됨: $(e2_row 01-intake) ← $e2_bad"
+  [ ! -e .agent-work/worker-handoff.json ] && grep -q '\[WARN\] 세션 교체 판단 보류' "$TMP/run.log" && [ -f .agent-work/units/01-intake/done.json ] \
+    || fail "E2-4b: 측정값이 없는데 교체됐거나 보류 로그·unit 완료가 없음 ← $e2_bad"
 done
 # (5) 보조 모델 호출이 없는 정상 호출: 비용 추정·교체 동작 그대로(2005 ≥ 2005 → 교체, 2005 < 2006 → 유지). iterations 가 type message 하나뿐인 요청도 정상 관측이다
 e2_unit01 2005 "$SIM_USAGE_2_DEFAULT"; expect_req 02-drop worker NEW "E2-5(교체)"
@@ -329,7 +362,170 @@ e2_unit01 2005 "{\"input_tokens\":5,\"cache_read_input_tokens\":2000,\"cache_cre
 expect_req 02-drop worker NEW "E2-5(iterations 가 본 모델 호출뿐 — 교체)"
 [ "$(e2_row 01-intake | jq -r '[.cost_kind, .usage_observation_status, .context_last_turn, .context_source] | @csv')" = '"estimated","transcript",2005,"last_message_iteration"' ] || fail "E2-5: 본 모델 호출뿐인 iterations 가 정상 관측·추정이 아님: $(e2_row 01-intake)"
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS
-pass "E2. 컨텍스트 측정 분리 — 보조 모델 호출 포함(97612: 미만 유지·이상 교체, 합계 186255 미사용), 앞선 요청 불완전(판단 가능), 마지막 호출 불완전(판단 보류·세션 유지), 정상 호출(기존 동작)"
+pass "E2. 컨텍스트 측정 분리 — 보조 모델 호출 포함(97612: 미만 유지·이상 교체, 합계 186255 미사용), 앞선 요청 불완전(판단 가능), 마지막 호출 불완전(앞선 유효 관측으로 판단), 유효 관측 없음(판단 보류·세션 유지), 정상 호출(기존 동작)"
+
+# ================= N. native 워커의 교체 판단 — unit·세대·Agent 의 모든 호출 행, 비율·고정 임계치·절대 상한, 경계 재평가 =================
+N_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'   # 본 모델 호출 하나의 컨텍스트 850000(T 기본 1000000 미만, C 기본 800000 이상)
+N_COMPACT='{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"auto","preTokens":850000}}'
+n_rotated() { # 사례 — 교체 뒤 상태: handoff 세대 2·은퇴한 원장 .gen1·저널 세대 2
+  jq -e '.generation==2' .agent-work/worker-handoff.json >/dev/null 2>&1 && [ -f .agent-work/.session-feature-worker.native.json.gen1 ] \
+    && [ "$(jq -r '.generation' .agent-work/worker-session.json)" = 2 ] || fail "$1: handoff 세대 2·은퇴한 원장(.gen1)·저널 세대 2 가 아님"
+}
+n_kept() { # 사례 — 세션 유지: unit 02 가 같은 Agent RESUME, handoff·보류 로그 없음
+  expect_req 02-drop worker RESUME "$1"
+  [ ! -e .agent-work/worker-handoff.json ] && ! grep -q '세션 교체 판단 보류' "$TMP/run.log" || fail "$1: 교체됐거나 판단 보류 로그가 남음"
+}
+n_unit01() { # unit 01 을 한 번 수용시킨다(환경의 SIM_USAGE_1/2·SIM_MID 그대로) — 뒤의 run 은 호출자가 한다
+  reset_tree
+  run; expect_req 01-intake worker NEW "N"
+  SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N: unit01 dispatch 실패"
+}
+n_row() { jq -cs --arg u "$1" '[ .[] | select(.role=="WORKER" and .unit_id==$u) ] | last' .agent-work/usage.jsonl; }
+
+# (비율) 창 크기가 있는 행(실제 native 행은 창 크기를 내지 않으므로 픽스처 행)이 비율 0.8 이상 → 교체. T 는 아주 크게, 상한은 끔
+export WORKER_SESSION_ROTATE_INPUT_TOKENS=999999999 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+n_unit01
+jq -nc --arg a "$SIM_LAST_AGENT" '{role:"WORKER", backend:"claude_native", cli:"claude_native", label:"fixture-ratio", unit_id:"01-intake", worker_generation:1, agent_id:$a,
+  context_peak:800, context_last_turn:800, context_window:1000, context_window_source:"fixture"}' >> .agent-work/usage.jsonl
+echo 'not json {' >> .agent-work/usage.jsonl   # 읽을 수 없는 줄은 건너뛴다 — 증거 전체를 버리지 않는다
+run; expect_req 02-drop worker NEW "N-비율"
+n_rotated "N-비율"
+jq -e '.rotations | length == 1 and .[0].reasons == ["ratio"] and .[0].from_generation == 1 and .[0].to_generation == 2 and .[0].next_unit == "02-drop"
+  and .[0].observed.context_window == 1000 and .[0].observed.context_window_source == "fixture" and .[0].thresholds.context_ratio == 0.8 and .[0].thresholds.native_max_context_tokens == 0' \
+  .agent-work/worker-session.json >/dev/null || fail "N-비율: rotations 기록이 비율 교체가 아님: $(jq -c '.rotations' .agent-work/worker-session.json)"
+grep -qF '비율 0.8(창 1000tok)' "$TMP/run.log" || fail "N-비율: 교체 근거에 비율·창 크기가 없음"
+unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+pass "N-비율. 창 크기가 있는 행 → 비율 0.8 로 교체, rotations.reasons [ratio], 읽을 수 없는 줄은 건너뜀"
+
+# (절대 상한 + 기본값) 템플릿 config.sh 에 새 설정 줄이 없어도 800000 — context_peak 850000(T 기본 1000000 미만) → 교체
+cp "$CFG" "$TMP/cfg.orig"
+grep -v '^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=' "$TMP/cfg.orig" > "$CFG"
+! grep -q '^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=' "$CFG" || fail "N-상한: 픽스처 — 설정 줄을 빼지 못함"
+SIM_USAGE_1="$N_BIG" n_unit01
+run; expect_req 02-drop worker NEW "N-상한"
+n_rotated "N-상한"
+jq -e '.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"] and .[0].thresholds.native_max_context_tokens == 800000
+  and .[0].thresholds.rotate_input_tokens == 1000000 and .[0].observed.context_peak == 850000 and .[0].observed.context_window == null and .[0].observed.context_window_source == null' \
+  .agent-work/worker-session.json >/dev/null || fail "N-상한: rotations 기록이 절대 상한(기본 800000) 교체가 아님: $(jq -c '.rotations' .agent-work/worker-session.json)"
+grep -qF 'context_peak(실측 최대, unit 01-intake generation 1 호출 1건) 850000tok ≥ native 절대 상한 800000tok' "$TMP/run.log" || fail "N-상한: 교체 근거 문구가 다름"
+cp "$TMP/cfg.orig" "$CFG"
+pass "N-상한. 설정 줄이 없는 config.sh 에서도 절대 상한 800000 → context_peak 850000 으로 교체, rotations.reasons [native_absolute_cap]"
+
+# (모든 임계치 미만) 기본 설정·sim 기본 usage → 유지
+n_unit01; run; n_kept "N-미만"
+pass "N-미만. 모든 임계치 미만 → 세션 유지(RESUME), handoff·보류 로그 없음"
+
+# (압축) 한 호출 안에 850000 요청 → compact_boundary → 낮은 마지막 요청: 마지막 호출만 보면 놓치는 초과를 context_peak 이 잡는다
+SIM_USAGE_1="$N_BIG" SIM_MID="$N_COMPACT" n_unit01
+run; expect_req 02-drop worker NEW "N-압축"
+n_rotated "N-압축"
+n_row 01-intake | jq -e '.context_last_turn == 2005 and .context_peak == 850000 and .context_compacted == true and .context_compactions == 1 and .compaction_pre_tokens == 850000' >/dev/null \
+  || fail "N-압축: 행의 마지막 컨텍스트·peak·압축 관측이 다름: $(n_row 01-intake)"
+jq -e '.rotations[0].observed | .compactions == 1 and .compaction_pre_tokens == 850000 and .context_last_turn == 2005' .agent-work/worker-session.json >/dev/null \
+  || fail "N-압축: rotations 의 압축 관측이 다름: $(jq -c '.rotations' .agent-work/worker-session.json)"
+pass "N-압축. 압축 뒤 마지막 호출이 낮아도 context_peak 850000 → 교체, rotations 에 압축 1회 기록"
+
+# (앞 호출 초과 → 수정 진행 중 → 마지막 감소) 초과는 unit 진행 중에는 교체를 일으키지 않고, 증거로 남아 unit 경계에서 교체한다
+reset_tree; touch "$MOCK_STATE/fail-test-01"
+run; expect_req 01-intake worker NEW "N-진행"
+SIM_USAGE_1="$N_BIG" SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N-진행: dispatch 실패"; n_agent="$SIM_LAST_AGENT"
+run; expect_req 01-intake test-fix-01 RESUME "N-진행/test-fix"
+[ "$(req_get '.resume_agent_id')" = "$n_agent" ] && [ ! -e .agent-work/worker-handoff.json ] || fail "N-진행: unit 진행 중(test-fix)에 교체됨"
+n_id="$(req_get '.request_id')"
+run; expect_req 01-intake test-fix-01 RESUME "N-진행/test-fix 재실행"
+[ "$(req_get '.request_id')" = "$n_id" ] || fail "N-진행: 결과 없는 재실행이 새 요청을 냄"
+SIM_SIDE='echo "fix 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N-진행: test-fix dispatch 실패"
+run; expect_req 02-drop worker NEW "N-진행/unit02"
+n_rotated "N-진행"
+jq -e '.rotations[0] | .reasons == ["native_absolute_cap"] and .observed.context_peak == 850000 and .observed.context_last_turn == 2005' .agent-work/worker-session.json >/dev/null \
+  || fail "N-진행: 앞선 호출의 peak(850000)·마지막 호출의 context_last_turn(2005)이 기록되지 않음: $(jq -c '.rotations' .agent-work/worker-session.json)"
+pass "N-진행. 워커 턴이 초과 → test-fix 는 같은 Agent(교체 없음) → 마지막 호출이 낮아도 unit 경계에서 교체"
+
+# (누적만 초과) 두 요청 각각 T 미만·합은 T 이상 → 유지(누적 입력은 컨텍스트 크기가 아니다)
+export WORKER_SESSION_ROTATE_INPUT_TOKENS=1500 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+N_HALF='{"input_tokens":0,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":5}'
+SIM_USAGE_1="$N_HALF" SIM_USAGE_2="$N_HALF" n_unit01; run; n_kept "N-누적"
+n_row 01-intake | jq -e '.input_effective >= 1500 and .context_peak == 1000' >/dev/null || fail "N-누적: 행의 누적 입력·peak 이 픽스처와 다름: $(n_row 01-intake)"
+unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+pass "N-누적. 요청별 컨텍스트는 T 미만·누적만 T 이상 → 유지"
+
+# (경계 재평가 — 저널 일치) unit 01 을 상한 꺼짐으로 마쳐(850000 < T, 유지) unit 02 요청이 나온 뒤, 그 요청을 치우고 상한 기본값으로 재실행 → unit 02 시작 전에 unit 01 의 증거로 교체
+export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "N-재평가/유지"
+unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+discard; n_tree="$(jq -r '.last_completed_tree' .agent-work/worker-session.json)"
+run; expect_req 02-drop worker NEW "N-재평가"
+n_rotated "N-재평가"
+grep -qF '세션 교체 경계 재평가: unit 02-drop 시작 전 직전 unit 01-intake 의 증거로 교체한다' "$TMP/run.log" || fail "N-재평가: 재평가 로그가 없음"
+jq -e --arg t "$n_tree" '.last_completed_unit == "01-intake" and .next_unit == "02-drop" and .source_tree == $t' .agent-work/worker-handoff.json >/dev/null \
+  || fail "N-재평가: handoff 가 직전 unit·저널의 완료 tree 를 가리키지 않음: $(cat .agent-work/worker-handoff.json)"
+pass "N-재평가. 경계 판단이 빠진 경계(설정 변경 뒤 재실행) → 다음 unit 시작 전 재평가로 교체, source tree = 저널의 완료 tree"
+
+# (경계 재평가 — 저널 뒤처짐) 저널 갱신 전에 중단된 상태(테스트 픽스처: 저널의 완료 기록을 null 로) → source tree = units/02-drop/before.tree
+export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "N-재평가2/유지"
+unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+discard
+jq '.last_completed_unit_id = null | .last_completed_tree = null' .agent-work/worker-session.json > "$TMP/ws.json" && cp "$TMP/ws.json" .agent-work/worker-session.json
+run; expect_req 02-drop worker NEW "N-재평가2"
+n_rotated "N-재평가2"
+jq -e --arg t "$(cat .agent-work/units/02-drop/before.tree)" '.last_completed_unit == "01-intake" and .source_tree == $t' .agent-work/worker-handoff.json >/dev/null \
+  || fail "N-재평가2: handoff source_tree 가 unit 02 의 시작 tree 가 아님: $(cat .agent-work/worker-handoff.json)"
+pass "N-재평가2. 저널 갱신 전 중단 → 재평가의 source tree 는 다음 unit 의 시작 tree"
+
+# (마지막 unit) unit 01·02 는 낮게, unit 03 은 850000 → unit 03 뒤에는 교체하지 않고 로그만, verify worker-fix 는 같은 Agent RESUME
+reset_tree; touch "$MOCK_STATE/fail-full"
+run; expect_req 01-intake worker NEW "N-마지막/01"
+SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N-마지막: unit01 dispatch 실패"; n_agent="$SIM_LAST_AGENT"
+run; expect_req 02-drop worker RESUME "N-마지막/02"
+SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-마지막: unit02 dispatch 실패"
+run; expect_req 03-reassign worker RESUME "N-마지막/03"
+SIM_USAGE_1="$N_BIG" SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "N-마지막: unit03 dispatch 실패"
+run; expect_req verify-fix worker RESUME "N-마지막/verify-fix"
+[ "$(req_get '.resume_agent_id')" = "$n_agent" ] && [ ! -e .agent-work/worker-handoff.json ] || fail "N-마지막: 마지막 unit 뒤에 교체됨"
+grep -qF '다음 unit 이 없어 교체하지 않는다(마지막 unit 03-reassign)' "$TMP/run.log" || fail "N-마지막: 마지막 unit 로그가 없음"
+pass "N-마지막. 마지막 unit 의 초과 → 교체 없이 로그, verify worker-fix 는 같은 Agent RESUME"
+
+# (handoff 변조) 절대 상한 교체 뒤 unit 02 요청을 치우고 handoff 를 깨뜨린다 → 검증 없는 fresh Agent 금지
+SIM_USAGE_1="$N_BIG" n_unit01; run; expect_req 02-drop worker NEW "N-변조"
+discard; n="$(req_count)"; echo '{}' > .agent-work/worker-handoff.json
+run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
+  || fail "N-변조: 변조된 handoff 로 fresh Agent 요청이 나감 (rc $RC, $(reason), 요청 $(req_count)개)"
+pass "N-변조. 절대 상한 교체 뒤 변조된 handoff → WORKER_SESSION_MISMATCH, 새 요청 없음"
+
+# (전체 비활성) T=0 → 판단 전체를 하지 않는다(850000 이어도 유지, 보류 로그 없음)
+export WORKER_SESSION_ROTATE_INPUT_TOKENS=0
+SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "N-비활성"
+unset WORKER_SESSION_ROTATE_INPUT_TOKENS
+pass "N-비활성. WORKER_SESSION_ROTATE_INPUT_TOKENS=0 → 교체 판단 없음"
+
+# (상한만 끔) C=0, T 기본 → 850000 은 유지
+export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "N-상한끔"
+unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+pass "N-상한끔. WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0 → 상한만 꺼지고 고정 임계치 미만이라 유지"
+
+# (설정 형식 오류) 새 피처의 첫 실행에서 상한이 정수가 아님 → 워커 호출 0회(native 요청 없음)로 env_error. T=0 과 함께여도 같다
+for n_t in "" 0; do
+  reset_tree
+  if [ -n "$n_t" ]; then export WORKER_SESSION_ROTATE_INPUT_TOKENS="$n_t"; fi
+  WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=abc run
+  [ "$RC" != 0 ] && [ "$RC" != 42 ] && grep -qF "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: 'abc'" "$TMP/run.log" && [ "$(req_count)" = 0 ] \
+    || fail "N-형식(T='$n_t'): 정수가 아닌 상한으로 env_error 가 아니거나 워커 요청이 나감 (rc $RC, 요청 $(req_count)개)"
+  unset WORKER_SESSION_ROTATE_INPUT_TOKENS
+done
+pass "N-형식. 정수가 아닌 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS → 첫 워커 호출 전 env_error(요청 0개), T=0 이어도 같음"
+
+# (보고서) unit 01 에서 절대 상한 교체 → unit 02·03 은 새 Agent(세대 2) → DONE: worker_sessions 가 세대별 호출·peak·교체 기록을 담는다
+SIM_USAGE_1="$N_BIG" n_unit01; run; expect_req 02-drop worker NEW "N-보고서/02"
+SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-보고서: unit02 dispatch 실패"
+run; expect_req 03-reassign worker RESUME "N-보고서/03"
+SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "N-보고서: unit03 dispatch 실패"
+run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "N-보고서: DONE 이 아님 (rc $RC, $(status) / $(reason))"
+jq -e '.version == 2 and ([.worker_sessions.generations[] | [.generation, .invocations]] == [[1,1],[2,2]]) and .worker_sessions.generations[0].context_peak_max == 850000
+  and (.worker_sessions.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"])' .agent-work/post-run-report.json >/dev/null \
+  || fail "N-보고서: worker_sessions 의 세대별 지표·교체 기록이 맞지 않음: $(jq -c '.worker_sessions' .agent-work/post-run-report.json)"
+pass "N-보고서. 교체가 있는 DONE → post-run-report worker_sessions 에 세대 1·2(호출 1·2건), 세대 1 peak 850000, rotations 1건"
 
 # ================= F. R17 부모 세션 소실 =================
 reset_tree

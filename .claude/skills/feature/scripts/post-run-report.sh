@@ -25,7 +25,7 @@
 # =============================================================
 
 POST_RUN_REPORT="$WORK_DIR/post-run-report.json"
-POST_RUN_REPORT_VERSION=1
+POST_RUN_REPORT_VERSION=2
 
 _prr_jsonl() { # file... → JSON 객체로 읽히는 줄만 모은 배열. 읽지 못한 줄은 버리는 것이 아니라 _prr_corrupt 가 따로 센다(없는 파일 = 미관측)
   local f
@@ -105,11 +105,13 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   signatures="$( { _prr_rule_signatures unit_check ${unit_hist[@]+"${unit_hist[@]}"}; _prr_rule_signatures fast_check "$WORK_DIR/fast-check/history.jsonl"
                    _prr_rule_signatures risk_verify "$WORK_DIR/risk-verify/history.jsonl"; } | jq -cs 'add // []')" || return 1
   [ ! -f "$WORK_DIR/cli-anomalies.jsonl" ] || anomalies="$(grep -c . "$WORK_DIR/cli-anomalies.jsonl" || true)"
+  # worker_sessions 의 교체 기록: 저널(worker-session.json)의 rotations 를 그대로 옮긴다 — 저널이 없으면 빈 입력(/dev/null)을 읽어 [] 가 된다
+  local journal="$WORK_DIR/worker-session.json"; [ -f "$journal" ] || journal=/dev/null
 
   jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg done_at "$done_at" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
-    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --slurpfile state "$state" \
+    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
     --argjson risk_on "$(risk_verify_configured && echo true || echo false)" '
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
@@ -121,6 +123,10 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
       cost_unknown_invocations: (rows | map(select(.cost_usd == null and .estimated_cost_usd == null)) | length)
     };
     def pick_cost: {invocations, reported_cost_usd, estimated_cost_usd, combined_cost_usd_estimate, cost_unknown_invocations};
+    # worker_sessions 의 세대·unit 지표 — usage_summary 묶음(metrics)의 값을 옮기기만 한다(다시 계산하지 않는다)
+    def pick_session: {invocations, api_requests: .num_turns, api_requests_unobserved_invocations: .num_turns_unobserved_invocations,
+                       cache_read, cache_write, output, estimated_cost_usd, cost_unknown_invocations, usage_unobserved_invocations,
+                       context_peak_max, context_compactions, compaction_pre_tokens_max};
     def tally(rows): {runs: (rows | length), pass: (rows | map(select(.status=="PASS")) | length), violation: (rows | map(select(.status=="VIOLATION")) | length),
                       error: (rows | map(select(.status=="ERROR")) | length), needs_user: (rows | map(select(.status=="NEEDS_USER")) | length)};
     def secs(rows): (rows | map(.duration_sec // 0) | add // 0);
@@ -186,6 +192,14 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
               risk_verify_violations: ($risk | map(select(.status=="VIOLATION")) | length)
             }
           }
+        },
+        worker_sessions: {
+          source: "usage_summary 의 by_worker_generation·by_unit(usage.jsonl 집계와 같은 숫자) + worker-session.json 의 rotations",
+          generations: [($sum.by_worker_generation // {}) | to_entries[] | select(.key != "none")] | sort_by(.key | tonumber)
+                       | map({generation: (.key | tonumber)} + (.value | pick_session)),
+          units: [$units[] as $id | ($sum.by_unit // {})[$id] | select(. != null) | {unit_id: $id} + pick_session],
+          rotations: (($ws[0] // {}).rotations // []),
+          note: "native 워커 행만 세대·unit 표식(worker_generation·unit_id)을 갖는다 · 표식 없는 행(이 기능 이전 기록·다른 backend 의 워커·다른 역할)은 여기에 없다 · api_requests 는 num_turns 합이며 num_turns 가 null 인 행은 api_requests_unobserved_invocations 로 따로 센다"
         },
         verification_summary: {
           unit: {

@@ -160,7 +160,11 @@ run_unit() { # unit-id
   local np_tag=""
   ! native_worker_pending "$id" || np_tag="$(native_worker_pending_tag)"
   # 세션 전제는 워커 호출 여부와 무관하게 unit 진입 시 확정한다(이전 체계 산출물의 묵시적 마이그레이션도 여기서 막힌다)
-  [ -n "$np_tag" ] || ensure_feature_worker_session
+  # 그 앞에서 native 워커의 경계 재평가: 직전 unit 완료 뒤 경계 판단 전에 중단됐으면 그 판단을 여기서 다시 한다(교체할 때만 로그).
+  if [ -z "$np_tag" ]; then
+    worker_rotation_boundary_recheck "$id"
+    ensure_feature_worker_session
+  fi
   # ---------- 재개 판정: 대화 진도가 아니라 결과 JSON + 실제 tree ----------
   # 직전 시도의 마지막 결과(worker → test-fix-NN 순)가 유효한 DONE 이고 그 after-tree 가 현재 tree 와 같으면
   # CLI 호출은 끝났고 targeted test 전(또는 중)에 죽은 것이다 — 같은 워커를 재호출하지 않고 테스트부터 재개한다.

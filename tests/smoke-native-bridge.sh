@@ -400,6 +400,41 @@ role_ro VALIDATOR "validator-design-44-b" "design-validator-round-44" "$TMP/v44.
 [ "$( ( source "$LOADER"; usage_summary | jq -r '[.usage_unobserved_invocations >= 5, .estimated_cost_usd < 0.01] | @csv' ) )" = 'true,true' ] || fail "U1: 불완전 관측 행이 미관측 집계에 들어가지 않음"
 pass "U1. 불완전한 usage(필수 필드 누락·음수·비숫자·일부 요청의 usage 누락·합계에 없는 보조 모델 호출·message.id 없는 레코드) → 비용 unknown·관측 partial·토큰 null, 결과 수용은 불변. context_last_turn 은 마지막 본 모델 호출의 usage 가 검증될 때만 따로 남는다"
 
+# ================= U2 컨텍스트 최대값(context_peak)·압축 관측: 훅 캡처 → native usage 행 =================
+# 틀린 측정마다 다른 값이 나오게 짰다: 같은 id 의 앞 레코드 900001 · 보조 모델 항목 500100 · 보조 항목이 낀 요청 합계 600004 · 필드가 빠진 호출을 0 으로 읽으면 950000.
+# 바른 peak 은 보조 항목이 낀 요청의 본 모델 항목 30002, 마지막 호출(context_last_turn)은 그보다 작은 1002 다. 비용 관측은 partial 이지만 컨텍스트 필드는 그대로 남는다.
+role_ro VALIDATOR "validator-design-45-a" "design-validator-round-45" "$TMP/v45.json"; [ "$RC" = 42 ] || fail "U2: 요청 발행 실패(45)"
+sim_pre; sim_post agentpeak claude-opus-5-5; u2_prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
+{ jq -nc --arg p "$u2_prompt" '{type:"user", agentId:"agentpeak", sessionId:"sess-main", message:{role:"user", content:$p}}'
+  jq -nc '{type:"assistant", agentId:"agentpeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"p1", model:"claude-opus-5-5", stop_reason:null, usage:{input_tokens:1, cache_read_input_tokens:900000, cache_creation_input_tokens:0, output_tokens:1}, content:[{type:"text", text:"..."}]}}'
+  jq -nc '{type:"assistant", agentId:"agentpeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"p1", model:"claude-opus-5-5", stop_reason:"tool_use", usage:{input_tokens:1, cache_read_input_tokens:5000, cache_creation_input_tokens:0, output_tokens:20}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
+  jq -nc '{type:"assistant", agentId:"agentpeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"p2", model:"claude-opus-5-5", stop_reason:"tool_use", usage:{input_tokens:4, cache_read_input_tokens:600000, cache_creation_input_tokens:0, output_tokens:30, iterations:[{type:"message", input_tokens:2, output_tokens:10, cache_read_input_tokens:30000, cache_creation_input_tokens:0}, {type:"advisor_message", model:"claude-fable-5-2", input_tokens:500000, output_tokens:100, cache_read_input_tokens:100, cache_creation_input_tokens:0}, {type:"message", input_tokens:2, output_tokens:20, cache_read_input_tokens:20000, cache_creation_input_tokens:0}]}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
+  jq -nc '{type:"assistant", agentId:"agentpeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"p3", model:"claude-opus-5-5", stop_reason:"tool_use", usage:{input_tokens:950000, cache_creation_input_tokens:0, output_tokens:5}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
+  jq -nc '{type:"system", subtype:"compact_boundary", content:"Conversation compacted", compactMetadata:{trigger:"auto", preTokens:123456}}'
+  jq -nc --arg r "$PASS_JSON" '{type:"assistant", agentId:"agentpeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"p4", model:"claude-opus-5-5", stop_reason:"end_turn", usage:{input_tokens:2, cache_read_input_tokens:1000, cache_creation_input_tokens:0, output_tokens:40}, content:[{type:"text", text:$r}]}}'
+} > "$TMP/transcripts/agent-agentpeak.jsonl"
+sim_stop agentpeak feature-validator
+jq -e '.report_status=="OK" and .context_peak==30002 and .context_last_turn==1002 and .compaction_observed==true and .compaction_count==1 and .compaction_pre_tokens==123456' "$ND/results/$(req_get '.request_id').capture.json" >/dev/null \
+  || fail "U2: 훅이 context_peak(본 모델 호출 최대 30002)·압축 관측을 캡처하지 않음: $(cat "$ND/results/$(req_get '.request_id').capture.json" 2>/dev/null)"
+role_ro VALIDATOR "validator-design-45-b" "design-validator-round-45" "$TMP/v45.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U2: 수용 실패(45) (rc $RC)"; }
+u1_row design-validator-round-45 | jq -e '.usage_observation_status=="partial" and .context_peak==30002 and .context_last_turn==1002 and .context_compacted==true and .context_compactions==1
+    and .compaction_pre_tokens==123456 and .context_window==null and has("context_window_source") and .context_window_source==null and (has("unit_id")|not) and (has("worker_generation")|not)' >/dev/null \
+  || fail "U2: native 행의 컨텍스트 관측 필드가 캡처와 다르거나 창 크기 출처가 null 이 아니거나, 검증자 행에 워커 표식 키가 있음: $(u1_row design-validator-round-45)"
+# 유효한 본 모델 호출이 하나도 없는 전사(필드 누락·usage 없음) → peak 은 0 이 아니라 null, 압축 없음은 0 회·false
+role_ro VALIDATOR "validator-design-46-a" "design-validator-round-46" "$TMP/v46.json"; [ "$RC" = 42 ] || fail "U2: 요청 발행 실패(46)"
+sim_pre; sim_post agentnopeak claude-opus-5-5; u2_prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
+{ jq -nc --arg p "$u2_prompt" '{type:"user", agentId:"agentnopeak", sessionId:"sess-main", message:{role:"user", content:$p}}'
+  jq -nc '{type:"assistant", agentId:"agentnopeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"n1", model:"claude-opus-5-5", stop_reason:"tool_use", usage:{input_tokens:7, output_tokens:5}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
+  jq -nc --arg r "$PASS_JSON" '{type:"assistant", agentId:"agentnopeak", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"n2", model:"claude-opus-5-5", stop_reason:"end_turn", content:[{type:"text", text:$r}]}}'
+} > "$TMP/transcripts/agent-agentnopeak.jsonl"
+sim_stop agentnopeak feature-validator
+jq -e '.report_status=="OK" and .context_peak==null and .compaction_count==0 and .compaction_pre_tokens==null and .compaction_observed==false' "$ND/results/$(req_get '.request_id').capture.json" >/dev/null \
+  || fail "U2: 유효한 호출이 없는데 context_peak 이 null 이 아님: $(cat "$ND/results/$(req_get '.request_id').capture.json" 2>/dev/null)"
+role_ro VALIDATOR "validator-design-46-b" "design-validator-round-46" "$TMP/v46.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U2: 수용 실패(46) (rc $RC)"; }
+u1_row design-validator-round-46 | jq -e '.context_peak==null and .context_compacted==false and .context_compactions==0 and .compaction_pre_tokens==null and .context_window_source==null' >/dev/null \
+  || fail "U2: 유효한 호출이 없는 행의 context_peak 이 null 이 아님: $(u1_row design-validator-round-46)"
+pass "U2. context_peak = 요청별 마지막 레코드·본 모델 항목만·필드 누락 호출 제외의 최대값(마지막 호출과 따로), 압축 횟수·preTokens 캡처, native 행은 비용 관측과 무관하게 옮기고 context_window_source null, 검증자 행에 워커 표식 없음"
+
 # ================= R11 다른 모델로 fallback =================
 role_ro VALIDATOR "validator-design-03-a" "design-validator-round-03" "$TMP/v3.json"; [ "$RC" = 42 ] || fail "R11: 요청 발행 실패"
 id3="$(req_get '.request_id')"

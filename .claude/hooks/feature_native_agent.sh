@@ -308,7 +308,23 @@ case "$event" in
                         | if . == null or (.u|type) != "object" then null
                           elif ([.u.input_tokens, .u.cache_read_input_tokens, .u.cache_creation_input_tokens] | all(type=="number" and . >= 0)) | not then null
                           else {tokens:(.u.input_tokens + .u.cache_read_input_tokens + .u.cache_creation_input_tokens), source:.src} end),
-              compacted: (any(.[$p.key+1:][]; .type=="system" and .subtype=="compact_boundary")) }
+              # context_peak: 인계 이후 본 모델 호출 컨텍스트의 최대값 — 위 context(마지막 호출)와 따로 잰다. 요청(message.id)마다 마지막 레코드, id 없는 레코드는 하나씩.
+              #   iterations 가 비어 있지 않은 배열이면 type message 항목 하나하나가 본 모델 호출(보조 모델 항목 제외), 없거나 빈 배열이면 요청 usage 자체, 배열이 아니면 기여 없음.
+              #   세 입력 필드가 모두 0 이상의 숫자인 호출만 쓴다(누락을 0 으로 읽지 않는다). 호출·요청의 합은 쓰지 않는다. 쓸 수 있는 호출이 없으면 null.
+              context_peak: ((([$a[] | select((.message.id|type)=="string" and (.message.id|length) > 0)] | group_by(.message.id) | map(last))
+                              + [$a[] | select(((.message.id|type)=="string" and (.message.id|length) > 0) | not)])
+                             | [.[] | .message.usage | select(type=="object")
+                                | if .iterations == null or .iterations == [] then .
+                                  elif (.iterations|type) != "array" then empty
+                                  else (.iterations[] | select(type=="object" and .type=="message")) end
+                                | select([.input_tokens, .cache_read_input_tokens, .cache_creation_input_tokens] | all(type=="number" and . >= 0))
+                                | .input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens]
+                             | max),
+              compacted: (any(.[$p.key+1:][]; .type=="system" and .subtype=="compact_boundary")),
+              # 압축 관측: 인계 이후 compact_boundary 레코드 수와 그 compactMetadata.preTokens(0 이상 숫자) 의 최대값. 관측 기록일 뿐이다.
+              compaction_count: ([.[$p.key+1:][] | select(.type=="system" and .subtype=="compact_boundary")] | length),
+              compaction_pre_tokens: ([.[$p.key+1:][] | select(.type=="system" and .subtype=="compact_boundary") | .compactMetadata | objf("preTokens")
+                                       | select(type=="number" and . >= 0)] | max) }
         end' "$transcript" 2>/dev/null; }
     # SubagentStop 은 전사의 마지막 레코드(보고를 담은 SubagentHandback 호출·최종 메시지)가 디스크에 쓰이기 전에 발화할 수 있다
     # (Claude Code 2.1.330 실모델 POC: 보고 레코드 timestamp 와 훅 실행이 같은 초 — 캡처에는 앞의 두 요청만 있었다).
@@ -386,7 +402,7 @@ case "$event" in
         dispatch_sha256_observed:$obs, prompt_wrapper:$wrap, prompt_record_is_meta:.prompt_is_meta, models_observed:.models, requested_models_observed:.requested_models, efforts_observed:.efforts,
         report_status:$st, report_source:(.report.source // null), message_path:(if $msg=="" then null else $msg end),
         last_stop_reason:.last_stop_reason, closing_text_ignored:($closing|length), usage:.usage, context_last_turn:(.context.tokens // null), context_last_turn_source:(.context.source // null),
-        compaction_observed:.compacted, report_wait_tries:$tries, captured_from_state:$from, captured_at:$now}' > "$cap.$$.tmp" && mv "$cap.$$.tmp" "$cap" || exit 0
+        context_peak:.context_peak, compaction_observed:.compacted, compaction_count:.compaction_count, compaction_pre_tokens:.compaction_pre_tokens, report_wait_tries:$tries, captured_from_state:$from, captured_at:$now}' > "$cap.$$.tmp" && mv "$cap.$$.tmp" "$cap" || exit 0
     req_update "$req" '.state="RESULT_READY" | .result_ready_at=$now | .captured_from_state=$from' --arg now "$(now)" --arg from "$from_state" || true
     req_unlock
     trace CAPTURED "$req"

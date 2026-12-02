@@ -76,16 +76,23 @@ CODEX_APP_GUARD_REVIEWED_SHA256="${CODEX_APP_GUARD_REVIEWED_SHA256:-}"
 MAX_SPEC_ROUNDS=1        # 명세 합의 최대 라운드
 MAX_IMPL_ROUNDS=1        # 구현 리뷰-수정 라운드 (리뷰는 +1회 — 마지막 수정도 종결 검토). 1 = Reviewer 2 + Fixer 1, 첫 수정으로 안 풀리면 사용자에게
 MAX_TEST_RETRIES=1       # 최종 테스트 실패 시 워커 재수정 허용 횟수
-# Feature Worker 세션 교체 임계치(claude 라우팅 전용). 논리적 워커는 하나지만, unit 완료(targeted test PASS) 직후에
-# 마지막 워커 invocation 의 '마지막 턴 실제 컨텍스트'(usage.jsonl 의 context_last_turn; 없으면 input_per_turn 근사)가 이 값 이상이면
+# Feature Worker 세션 교체 임계치(claude CLI·codex·native Agent 워커 공통). 논리적 워커는 하나지만, unit 완료(targeted test PASS) 직후에
+# 관측한 컨텍스트가 이 값 이상이면 worker-handoff.json(스키마·계약 지문·git tree 검증)을 거쳐 다음 unit 부터 fresh 세션으로 교체한다(scripts/worker-session.sh).
+#   claude CLI·codex: 그 unit 에서 이 실행이 부른 마지막 워커 호출(units/<id>/last-usage-label) 한 행의 '마지막 턴 실제 컨텍스트'
+#     (usage.jsonl 의 context_last_turn; 없으면 input_per_turn 근사)로 판단한다.
+#   native Agent: 그 unit·세대·Agent 의 모든 워커 호출 행의 context_peak(호출 안 본 모델 호출 컨텍스트의 최대값; 없으면 context_last_turn) 중
+#     하나라도 이 값(창 크기가 관측되면 아래 비율) 이상이거나 아래 절대 상한 이상이면 교체한다. 관측값이 하나도 없으면 판단 보류(세션 유지).
 # (input_effective 는 invocation 안 모든 model turn 의 누적 입력이라 컨텍스트 창 크기가 아니다 — 2026-10-27 매 unit 교체 사고)
-# worker-handoff.json(스키마·계약 지문·git tree 검증)을 거쳐 다음 unit 부터 fresh CLI 세션으로 교체한다(scripts/worker-invoke.sh). claude·codex 모두.
-# 교체 시점은 unit 경계뿐이고, 판단은 그 unit 에서 이 실행이 부른 마지막 워커 호출(units/<id>/last-usage-label)의 행만 쓴다.
-# telemetry 가 없으면 임의 추정 없이 세션을 유지하며, 0 이면 교체하지 않는다. 기본 1,000,000 = 컨텍스트 창이 실제로 100만 토큰 수준일 때만.
+# 교체 시점은 unit 경계뿐이다. telemetry 가 없으면 임의 추정 없이 세션을 유지하며, 0 이면 교체 판단 전체를 하지 않는다. 기본 1,000,000 = 컨텍스트 창이 실제로 100만 토큰 수준일 때만.
 WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}"
-# 창 크기(usage.jsonl 의 context_window)까지 관측되면 고정 임계치 대신 이 비율로 판단한다: context_last_turn / context_window ≥ 비율 → 다음 unit 부터 교체.
-# 창 크기를 모르면 위 고정 임계치, 실측 자체가 없으면 input_per_turn 근사 + 고정 임계치(근사 사용은 로그에 남는다). 비활성은 위 값 0.
+# 창 크기(usage.jsonl 의 context_window)까지 관측되면 고정 임계치 대신 이 비율로 판단한다: 관측 컨텍스트 / context_window ≥ 비율 → 다음 unit 부터 교체.
+# 창 크기를 모르면 위 고정 임계치, (claude CLI·codex 에서) 실측 자체가 없으면 input_per_turn 근사 + 고정 임계치(근사 사용은 로그에 남는다). 비활성은 위 값 0.
+# native Agent 런타임은 창 크기를 노출하지 않으므로 native 워커는 실제로 위 고정 임계치와 아래 절대 상한으로 판단한다.
 WORKER_SESSION_ROTATE_CONTEXT_RATIO="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}"
+# native Agent 워커 전용 절대 컨텍스트 상한(토큰): unit·세대·Agent 의 어느 호출 행이든 context_peak 이 이 값 이상이면 위 두 조건과 별개로 다음 unit 부터 교체한다.
+# 0 = 이 상한만 끈다(위 고정 임계치·비율 판단은 그대로). 기본 800000 은 초기 안전값이며 창 크기·비용의 최적값이 아니다.
+# 이 줄이 없는 기존 config.sh 에서도 800000 이다. 0 이상의 정수가 아니면 워커 호출 전에 env_error 로 멈춘다. claude CLI·codex 워커에는 적용하지 않는다.
+WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}"
 
 # --- 산출물 디렉터리 (저장소 루트 기준 상대 경로) ---
 WORK_DIR=".agent-work"

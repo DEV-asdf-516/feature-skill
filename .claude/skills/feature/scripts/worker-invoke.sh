@@ -321,16 +321,19 @@ $(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(현
   fi
   # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — 워커가 도는 동안 approach.md·decisions.md·conventions 등이 바뀌었으면
   # 브리지가 NATIVE_STALE_REQUEST 로 불수용한다(옛 계약에 대한 결과). 다른 backend 는 이 값을 쓰지 않는다.
-  NATIVE_INPUT_FP=""
+  # native usage 행의 워커 표식(브리지 native_log_usage 가 읽는다): unit id(unit 밖 호출은 빈 값)와 저널 세대. 저널을 읽지 못하면 세대는 빈 값(표식 없는 행 — 호출은 실패시키지 않는다).
+  NATIVE_INPUT_FP=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""
   if [ "$(role_backend WORKER)" = claude_native ]; then
     NATIVE_INPUT_FP="$(worker_native_input_fingerprint "$unit_dir")" || env_error "워커 native 요청의 입력 지문 계산 실패"
+    NATIVE_USAGE_UNIT_ID="$unit_id"
+    NATIVE_USAGE_WORKER_GENERATION="$(jq -r '.generation // 1' "$WORK_DIR/worker-session.json" 2>/dev/null)" || NATIVE_USAGE_WORKER_GENERATION=""
   fi
   set +e
   # 워커 CLI 는 WORKER_MODEL 로 라우팅. 프롬프트에 conventions·core_rules 가 이미 있으므로 conventions 는 "".
   run_edit_role WORKER "$session" "$tag-$stamp" "$raw" "$prompt" "" "$WORKER_SCHEMA" "$result" --allowedTools "Bash"
   worker_rc=$?
   set -e
-  NATIVE_INPUT_FP=""
+  NATIVE_INPUT_FP=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""
   # [Added] CLI 의 실제 종료 코드와 claude result 판정 진단은 따로 보존한다 — result 가 유일하지 않으면 worker_rc 는 실패지만 cli_rc 는 CLI 값 그대로다
   local cli_rc="${RUN_EDIT_ROLE_CLI_RC:-$worker_rc}" result_diag="${RUN_EDIT_ROLE_RESULT_DIAG:-}"
   # 세션 교체 판단이 '이 unit 의 이 호출' usage 행만 보도록 label 을 남긴다(usage.jsonl 의 마지막 WORKER 행 = 이전 unit 일 수 있다)

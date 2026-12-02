@@ -131,6 +131,14 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 
 - `implementation-units.json` 은 implementation.md/approach.md 가 확정된 뒤 그 범위를 **기능 단위**(접수+담당자 지정 / 환불 요청+상태 조회 / …)로 자른 것이다. 레이어(Repository/Service/Controller)로 나누지 않는다. 같은 파일을 여러 unit 이 순차 수정해도 된다. impl 합의의 입력이라 바꾸면 impl PASS 가 무효가 된다. 워커 진입 시에는 `implementation-units.lock.json` 으로 확정된다(원본≠lock 이면 사람에게).
 - 러너는 배열 순서대로 직렬로만 돈다. Feature 전체를 **하나의 Worker 세션**(claude 라우팅: 최초 `--session-id`, 이후 `--resume`; 저널 `worker-session.json` 이 cli·모델·effort·규칙 지문·세션 ID 를 고정 — 불일치 시 자동 resume·자동 fresh 없이 중단)이 unit 턴으로 이어 간다 → unit 턴마다 targeted test(다음 unit 이 깨진 코드 위에 쌓이지 않게 하는 장치, 실패 시 같은 세션에 unit 범위 수정 → 재테스트) → `units/<id>/done.json`. unit 별 리뷰·수정자·설계는 없다. 컨벤션·설계 일치 판정은 모든 unit 뒤의 기존 전체 review 한 번이 맡는다. **완료 판정은 unit JSON 해시만 보지 않는다** — 러너는 unit 마다 `references` 가 가리키는 문서 절의 본문·그 unit 의 사용자 결정(`[worker-gap=<unit>#N]`)·unit JSON 을 최초 워커 호출 직전에 스냅샷하고(`units/<id>/contract/`), ① 완료 체크포인트를 건너뛰기 전 ② 과거 워커 결과로 테스트부터 재개하기 전 ③ `done.json` 확정 전 ④ review/verify/DONE 진입 전에 같은 지문을 대조한다. 계약이 바뀐 unit 만 stale 이 되어 워커가 `[UNIT TURN]`(kind=FIRST\|RESUME — 러너 상태로 결정)·`[CHANGED CONTRACT]`(실제 unified diff, `units/<id>/changed-contract.diff`)를 받아 기존 구현을 다시 대조하고 targeted test 를 통과해야 새 `done.json` 이 생긴다. 다른 unit 의 독립 절만 바뀌면 앞 unit 의 완료는 유지된다. 전역 입력만 바뀐 경우처럼 영향 unit 을 코드가 정할 수 없으면 추가 LLM 분석 없이 `UNIT_CONTRACT_IMPACT_REQUIRED` 로 멈춘다. unit scope 는 전체 범위의 부분집합이다. write-set 검사를 전체 범위·unit 범위 두 번 통과해야 한다(원복 없음). 병렬·DAG·우선순위·worker pool 은 넣지 않았다. 세션이 임계치(`WORKER_SESSION_ROTATE_INPUT_TOKENS`, 창 크기를 알면 `context_last_turn / context_window ≥ WORKER_SESSION_ROTATE_CONTEXT_RATIO`(기본 0.8), 모르면 고정 임계치 기본 1,000,000; 실측이 없으면 `input_per_turn` 근사를 쓰고 그 사실을 로그에 남긴다; claude·codex 모두)에 닿으면 unit 완료 직후에만 `worker-handoff.json`(스키마·계약 지문·git tree 검증)을 거쳐 fresh 세대로 교체한다 — 논리적 워커는 하나, 물리적 CLI 세션만 결정론적으로 바뀐다.
+
+워커 세션 교체 기준은 backend 마다 다르다(판단은 모두 unit 완료 직후, 모델 호출 0회).
+
+- claude CLI·codex 워커: 종전 그대로 — 그 unit 에서 이 실행이 부른 마지막 워커 호출 한 행의 `context_last_turn`(없으면 `input_per_turn` 근사)을 비율·고정 임계치와 비교한다.
+- native Agent 워커: 그 unit·현재 세대·현재 Agent 의 **모든** 워커 호출 행의 `context_peak`(호출 안 본 모델 호출 컨텍스트의 최대값, 없으면 `context_last_turn`)을 본다. 어느 행이든 비율(창 크기를 알 때 — native 런타임은 노출하지 않는다)·고정 임계치(`WORKER_SESSION_ROTATE_INPUT_TOKENS`)·native 절대 상한(`WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`) 중 하나를 충족하면 다음 unit 부터 새 Agent 로 교체한다. 앞선 호출(예: test-fix 전 워커 턴)이 초과했다가 마지막 호출에서 줄어도 증거가 남는다. 관측값이 하나도 없으면 판단을 보류하고 세션을 유지하며, 마지막 unit 뒤에는 교체하지 않는다.
+- `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`: native 워커 전용 절대 상한, 기본 800000(초기 안전값 — 창 크기·비용의 최적값이 아니다). 0 은 이 상한만 끈다(고정 임계치·비율은 그대로, 전체 비활성은 `WORKER_SESSION_ROTATE_INPUT_TOKENS=0`). `config.sh` 에 이 줄이 없어도 800000 이고, 0 이상의 정수가 아니면 워커 호출 전에 `env_error` 로 멈춘다.
+- 경계 재평가: unit 완료(done.json)와 경계 판단 사이에 러너가 중단되면, 다음 unit 을 시작할 때(그 unit 에서 세션이 아직 쓰이지 않았을 때) 직전 unit 의 증거로 같은 판단을 다시 한다.
+- native 교체는 `worker-session.json` 의 `rotations` 배열에 기록된다(세대·unit·Agent·충족 사유·임계치·관측값). claude CLI·codex 교체는 기록하지 않는다.
 - **워커 규칙 원문의 재전달 경계**: 같은 세션을 잇는 턴이라도 ① 러너 (재)실행 뒤 첫 워커 턴 ② 작업 단위가 바뀌는 턴(새 unit 의 첫 턴, unit → verify worker-fix / review-gap) ③ 직전 워커 호출의 이벤트 로그에서 컨텍스트 압축이 관측된 다음 턴에는 `core_rules.md` + 현재 worktree 의 `conventions.md` + `WORKER_SKILLS` 원문을 `[RULES RECHECK]` 블록으로 다시 싣는다(최초 턴의 블록을 모델 기억만으로 신뢰하지 않는다). 같은 unit 의 test-fix 반복 같은 그 밖의 턴은 짧은 필수 불변식 + 규칙 원문 경로만 받는다. handoff 뒤 fresh 세대는 종전대로 최초 턴 전문이다. 재전달은 프롬프트 본문일 뿐이다 — 세션·저널·handoff·계약 지문·Shell 게이트의 의미는 바뀌지 않고, 규칙이 바뀌었다는 이유로 fresh 세션을 만들지 않는다(규칙 변경은 기존 `WORKER_SESSION_MISMATCH`/`UNIT_CONTRACT_IMPACT_REQUIRED` 게이트가 그대로 멈춘다). 전달 범위는 `live.log` 의 `워커 규칙 전달 … full|short, N bytes` 줄로 확인한다.
 - 재실행은 첫 미완료 unit 부터(완료 체크포인트 + spec 지문 대조). 모든 unit 완료 후 **기존 전체 review 와 verify(TEST_CMD/LINT_CMD)를 그대로** 수행한다. unit gate 는 조기 품질 장치이고 최종 승인은 이 전체 review 가 한다.
 
@@ -495,6 +503,7 @@ printf '{"risk_level":"%s","checks":%s}\n' "$level" "$checks" > "$RISK_VERIFY_RE
 
 - `cost_summary`: `usage-summary.json` 과 같은 숫자 + 워커 수정 턴·리뷰어 재호출·수정자 비용, 전체 모델 호출 수, 실행 시간. 보고 비용(reported)과 추정 비용(estimated)을 섞지 않고, 관측하지 못한 호출은 0 이 아니라 `cost_unknown_invocations` 다. 기계적 검증이 막은 횟수는 적지만 "절감액"은 계산하지 않는다(`counterfactual_savings.usd: null`).
 - `verification_summary`: unit 단계와 feature 단계의 검증 결과를 나눠 적는다(미설정은 SKIPPED, 기록 없음은 미관측).
+- `worker_sessions`(보고서 버전 2): 워커 세션 세대·unit 별 지표 — `usage_summary` 의 `by_worker_generation`·`by_unit` 값을 그대로 옮긴다(다시 계산하지 않는다). `generations` 는 세대 오름차순으로 `generation`·`invocations`·`api_requests`(num_turns 합)·`api_requests_unobserved_invocations`·`cache_read`·`cache_write`·`output`·`estimated_cost_usd`·`cost_unknown_invocations`·`usage_unobserved_invocations`·`context_peak_max`·`context_compactions`·`compaction_pre_tokens_max`, `units` 는 unit 순서로 같은 지표(세대 제외), `rotations` 는 `worker-session.json` 의 교체 기록(없으면 `[]`). 세대·unit 표식은 native 워커 행만 가지므로 이 기능 이전 기록·다른 backend 의 워커 행은 여기에 없다.
 - `record_integrity`: 집계에 쓴 실행 기록(JSONL)에 읽을 수 없는 줄이 있으면 `complete:false` 와 파일별 줄 수를 적는다 — 그때의 집계는 읽힌 줄만 센 것이다(항목별 `corrupt_records`). 손상과 미관측은 구분된다. `usage.jsonl` 이 손상돼도 보고서는 만들어지고, 비용은 읽힌 줄만의 하한값으로 표시된다(`cost_summary.unreadable_usage_records`·`totals_are_lower_bound` — 읽지 못한 호출은 0 달러가 아니다).
 - `failure_analysis`: 관측된 실패 유형·횟수·근거 경로. `root_cause` 는 직접 증거가 없으면 `UNKNOWN` 이다.
 - `rule_candidates`: 같은 오류가 반복됐다는 근거가 기록에 있을 때만 만드는 개선 후보(`CODEBASE_CONSTRAINT`·`STATIC_CHECK`·`RUNTIME_TEST`·`LLM_REVIEW_REQUIRED`·`NEEDS_HUMAN_ANALYSIS`). 검사 진단 줄을 `[rule-id] 경로:줄: 내용` 형식으로 내면 같은 규칙의 반복을 식별한다. `auto_promote` 는 항상 `false` — DONE 뒤 코드·conventions·검사 규칙을 자동으로 고치지 않으며, 개선은 사용자가 골라 별도 작업으로 한다. Feature 간 반복 여부는 확인하지 않는다(`unverified`).
@@ -598,6 +607,8 @@ Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은
 - CLI 가 실패해도 파싱 가능한 usage 가 있으면 `exit_code`/`success` 와 함께 기록한다. 같은 `label` 이 재시도되면 행이 여러 개이며 `invocation_id` 로 구분한다.
 - 옛 행(`in`/`out`)은 rewrite 하지 않는다. `usage_summary` 는 두 형식을 함께 읽는다.
 - `usage_summary [usage.jsonl]` 은 전체와 `by_role`/`by_label`/`by_session` 그룹마다 `invocations`·`cost_usd`·`cache_read`·`num_turns`·`output`·`cache_read_per_turn`(cache_read 합 ÷ num_turns 합, num_turns 를 보고한 행만; 없으면 `null`)을 낸다. 어느 역할·호출·세션이 cache read 를 만드는지 보는 관측값이며 임계치·자동 세션 교체 같은 판단은 하지 않는다.
+- 같은 묶음 지표에 `cache_write`(null 은 0)·`num_turns_unobserved_invocations`(num_turns 가 null 인 행 수)·`context_peak_max`(숫자 `context_peak` 의 최대)·`context_compactions`(숫자 `context_compactions` 의 합)·`compaction_pre_tokens_max` 가 있다 — 뒤 셋은 해당 값이 하나도 없으면 0 이 아니라 `null` 이다. 묶음 `by_unit`(키 = `unit_id`, 없으면 `"none"`)·`by_worker_generation`(키 = `worker_generation` 의 문자열, 없으면 `"none"`)이 더 있다.
+- native Agent 행(`backend: claude_native`)의 컨텍스트 관측 필드: `context_peak`(그 호출 안 본 모델 호출 컨텍스트의 최대값 — `context_last_turn` 은 마지막 호출), `context_compacted`(자동 압축이 있었는가)·`context_compactions`(압축 횟수)·`compaction_pre_tokens`(압축 직전 토큰의 최대값), `context_window_source`(항상 `null` — native 런타임은 창 크기를 노출하지 않아 `context_window` 도 `null`). 비용 관측이 `partial` 이어도 이 값들은 따로 남는다. WORKER 행에만 `unit_id`(unit 밖 워커 호출은 `null`)·`worker_generation`(호출 시점 세션 세대)이 있다.
 
 **변경 전후 비용 측정.** `usage.jsonl` 은 러너가 부른 child invocation(디자이너·검증자·워커·리뷰어·수정자)의 telemetry 만 담는다. interactive 오케스트레이터 세션 자체의 turn·cache read 는 여기에 없다. 그래서 두 층을 따로 비교한다.
 
@@ -615,6 +626,19 @@ bash -c 'source .claude/skills/feature/scripts/lib/bootstrap.sh; usage_summary .
 jq -s '{cost_usd: (map(.cost_usd // 0) | add), input_uncached: (map(.input_uncached // 0) | add),
         cache_read: (map(.cache_read // 0) | add), cache_write: (map(.cache_write // 0) | add), output: (map(.output // 0) | add)}' .agent-work/usage.jsonl
 ```
+
+### native 워커 세션 교체 상한의 비용 비교 실험(절차)
+
+`WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS` 를 바꿔 가며 같은 피처를 돌려 비용·품질을 비교하는 절차다. 비교 스크립트는 없다 — 아래 위치의 값을 사람이 대조한다. 어느 값이 최적인지·얼마나 절감되는지는 이 절차의 결과로만 판단하고 미리 정하지 않는다.
+
+- 실험군: Baseline = 기존 정책, A = `200000`, B = `300000`, C = `400000`, D = `600000`, E = `800000`.
+  - Baseline(기존 정책)은 이 기능 이전의 스킬 코드(커밋 `16b8912`)로 실행한다 — unit 의 마지막 워커 호출 한 행의 `context_last_turn` 만 고정 임계치(1,000,000)와 비교하는 판정이다. 그 코드의 usage 행에는 `context_peak`·`unit_id`·`worker_generation` 이 없고 `post-run-report.json` 에 `worker_sessions` 절도 없으므로, Baseline 과는 `cost_summary`·`verification_summary`·리뷰 이슈만 비교한다.
+  - `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0` 은 Baseline 이 아니다. 이 코드에서 절대 상한만 끈 판정(unit·세대·Agent 의 모든 호출 행의 `context_peak` 를 고정 임계치와 비교)이라, 앞선 호출의 초과·압축 전 증가가 이미 반영된다. 이 차이까지 나눠 보려면 별도 군(예: A0 = `0`)으로 둔다.
+- 지정 방법: native 요청마다 러너가 다시 실행되므로, 환경 변수로 줄 때는 **매 실행 명령에** 붙인다(예: `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=300000 bash .claude/skills/feature/scripts/feature-run.sh`). 빠뜨린 실행은 기본값 800000 으로 판단한다. 실험군 동안 고정하려면 `config.sh` 의 같은 줄 값을 바꾼다.
+- 같은 조건: 실험군 사이에 워커·리뷰어·수정자 모델과 effort, 기준 코드(같은 커밋에서 시작하는 새 worktree), 같은 합의 문서(구현 계약)와 implementation units 를 그대로 둔다. 실험군마다 새 피처 실행으로 시작한다.
+- 비교 지표 위치: `post-run-report.json` 의 `cost_summary`(`by_role`·`fixer`·`reviewer`·`worker_fix_turns`), `worker_sessions`(세대별 호출·`context_peak_max`·압축 횟수·`rotations`), `verification_summary`(테스트 실패·수정 턴), `failure_analysis` 의 `REVIEW_ISSUE.by_category`(리뷰 이슈 category). 원자료는 `usage.jsonl`·`usage-summary.json` 이다.
+- 판정 기준: Worker 비용만 줄고 Reviewer·Fixer 비용(또는 리뷰 이슈·수정 턴)이 늘면 절감으로 보지 않는다. 피처 전체(모든 역할) 추정 비용과 검증 결과를 함께 놓고 판단한다. 추정 비용은 API 표준 요금 환산이며 실제 청구액이 아니다.
+- 유료 실행: 실험은 실제 모델을 부르므로 사용자가 승인한 뒤에만 실행한다.
 
 ## 테스트
 

@@ -65,11 +65,16 @@ worker_handoff_valid_file() { # handoff-path
     "$1" >/dev/null 2>&1
 }
 
-# unit 완료 직후에만 호출된다(run_unit). 판단값은 이 unit 에서 이 실행이 부른 마지막 워커 호출의 usage 행에서
+# unit 완료 직후(run_unit)와 경계 재평가(worker_rotation_boundary_recheck — 세 번째 인자 recheck)에서만 호출된다.
+# claude CLI·codex 워커: 판단값은 이 unit 에서 이 실행이 부른 마지막 워커 호출의 usage 행에서
 # context_last_turn(마지막 model 호출의 실제 입력 = 컨텍스트 창 점유량; claude stream-json / codex rollout / native Agent 전사의 마지막 본 모델 호출 — 비용 관측이 partial 이어도 따로 검증된 값) 을 먼저 쓴다 — 창 크기(context_window)를
 # 알면 비율(WORKER_SESSION_ROTATE_CONTEXT_RATIO), 모르면 고정 임계치. 실측이 없으면 input_per_turn(턴당 평균, 근사)과 고정 임계치를 비교하고 근사 사용을 로그에 남긴다. input_effective 는 invocation 안 모든 turn 의 누적 입력이라 컨텍스트 창 크기가 아니다
 # (그걸 쓰면 매 unit 교체된다 — 2026-10-27). 둘 다 없으면 임의 추정 없이 세션을 유지한다. claude 세션 파일·codex 원장 모두 세대 접미사로 은퇴. 마지막 unit 뒤에는 교체하지 않는다(이관할 다음 unit 이 없다).
-maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree
+# native Agent 워커(claude_native): unit·세대·Agent 의 모든 WORKER 호출 행(worker_native_rotation_evidence)의 관측값(context_peak, 없으면 context_last_turn)으로
+# 비율(창 크기가 있을 때)·고정 임계치·native 절대 상한(WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS) 중 하나라도 충족한 행이 있으면 교체한다. 관측값이 하나도 없으면 판단 보류(세션 유지).
+# 증거는 append-only usage.jsonl 에 남으므로 경계 판단을 다시 해도 같은 결과다. 교체는 저널 세대 갱신과 같은 쓰기로 rotations 에 기록한다.
+maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [recheck]
+  local mode="${3:-}" entry=null ev="" gen="" agent="" cap=""
   local journal="$WORK_DIR/worker-session.json" sid_file="$WORK_DIR/.session-$FEATURE_WORKER_SESSION"
   local handoff="$WORK_DIR/worker-handoff.json"
   local threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" observed next="" u old_gen new_gen fp
@@ -82,43 +87,85 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree
   [ "$(role_backend WORKER)" != claude_native ] || cli=claude_native
   [ -f "$journal" ] || return 0
   case "$cli" in claude) [ -f "$sid_file" ] || return 0;; codex) [ -f "$ledger" ] || return 0;; claude_native) [ -f "$nledger" ] || return 0;; *) return 0;; esac
-  # 이 unit 에서 이 프로세스가 실제로 부른 마지막 워커 호출의 행만 본다 — 재개(워커 미호출)나 label 부재면 이전 unit 값을 재사용하지 않고 유지
-  local label_file="$WORK_DIR/units/$1/last-usage-label" label=""
-  [ -f "$label_file" ] && label="$(cat "$label_file")"
-  if [ -z "$label" ]; then
-    log "세션 교체 판단 보류 — unit $1 에서 이 실행이 부른 워커 호출이 없음(재개 경로). 이전 unit 의 telemetry 는 재사용하지 않는다"
-    return 0
-  fi
-  # 판정 순서:
-  #   1) context_last_turn(실측) + context_window 둘 다 있음 → 비율 context_last_turn/context_window ≥ WORKER_SESSION_ROTATE_CONTEXT_RATIO
-  #   2) context_last_turn 만 있음(창 크기 관측 불가)      → 고정 임계치 WORKER_SESSION_ROTATE_INPUT_TOKENS 와 비교
-  #   3) 실측 없음                                        → input_per_turn(턴당 평균 근사) 과 고정 임계치 비교, 근사 사용을 로그에 남긴다
-  #   4) 아무것도 없음                                    → 임의 추정 없이 유지
   local row basis window ratio="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" hit=0
-  case "$ratio" in ''|*[!0-9.]*|.|*.*.*) env_error "WORKER_SESSION_ROTATE_CONTEXT_RATIO 가 소수가 아님: '$ratio'";; esac
-  row="$(jq -cs --arg l "$label" --arg c "$cli" '[ .[] | select(.role=="WORKER" and .cli==$c and .label==$l) ] | if length==0 then empty else last end' "$WORK_DIR/usage.jsonl" 2>/dev/null || true)"
-  observed="$(printf '%s' "$row" | jq -r '.context_last_turn // empty' 2>/dev/null || true)"
-  window="$(printf '%s' "$row" | jq -r 'if (.context_window // 0) > 0 then .context_window else empty end' 2>/dev/null || true)"
-  if [ -n "$observed" ] && [ -n "$window" ]; then
-    basis="context_last_turn/context_window(실측) ${observed}/${window}tok = $(awk -v a="$observed" -v b="$window" 'BEGIN{printf "%.3f", a/b}') ≥ 비율 $ratio"
-    [ "$(awk -v a="$observed" -v b="$window" -v r="$ratio" 'BEGIN{print (a/b >= r) ? 1 : 0}')" = 1 ] && hit=1
-  elif [ -n "$observed" ]; then
-    basis="context_last_turn(실측, 창 크기 관측 불가 → 고정 임계치) ${observed}tok ≥ 임계치 ${threshold}tok"
-    [ "$observed" -ge "$threshold" ] && hit=1
-  else
-    observed="$(printf '%s' "$row" | jq -r '.input_per_turn // empty' 2>/dev/null || true)"
-    if [ -z "$observed" ]; then
-      log "[WARN] 세션 교체 판단 보류 — usage telemetry 에 호출 $label 의 WORKER context_last_turn/input_per_turn 이 없어 측정 불가(임의 추정 없이 세션 유지)"
+  if [ "$cli" = claude_native ]; then
+    # 판단 시점에도 설정 형식을 확인한다 — native 요청 재실행 pass 는 호출 전 게이트(ensure_feature_worker_session)를 거치지 않고, 환경 변수는 실행마다 달라질 수 있다
+    cap="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}"
+    case "$cap" in ''|*[!0-9]*) env_error "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: '$cap'";; esac
+    case "$ratio" in ''|*[!0-9.]*|.|*.*.*) env_error "WORKER_SESSION_ROTATE_CONTEXT_RATIO 가 소수가 아님: '$ratio'";; esac
+    gen="$(jq -r '.generation // 1' "$journal")"; agent="$(jq -r '.agent_id // ""' "$nledger")"
+    if [ -n "$agent" ]; then
+      ev="$(worker_native_rotation_evidence "$1" "$gen" "$agent")" || env_error "세션 교체 판단: usage.jsonl 의 native 워커 증거 요약 실패"
+    else
+      ev='{"rows":0,"observed":0,"hit":false}'
+    fi
+    if [ "$(printf '%s' "$ev" | jq -r '.observed')" = 0 ]; then
+      [ "$mode" = recheck ] || log "[WARN] 세션 교체 판단 보류 — unit $1 generation $gen 의 native 워커 호출 $(printf '%s' "$ev" | jq -r '.rows')건에서 유효한 컨텍스트 관측이 없다(임의 추정 없이 세션 유지)"
       return 0
     fi
-    log "세션 교체 판단에 근사값 사용 — 호출 $label 의 실측 context_last_turn 관측 불가, input_per_turn(턴당 평균) ${observed}tok 으로 고정 임계치 ${threshold}tok 와 비교"
-    basis="input_per_turn(턴당 평균 근사 — context_last_turn 관측 불가) ${observed}tok ≥ 임계치 ${threshold}tok"
-    [ "$observed" -ge "$threshold" ] && hit=1
+    [ "$(printf '%s' "$ev" | jq -r '.hit')" = true ] || return 0
+    basis="$(printf '%s' "$ev" | jq -r --arg u "$1" --arg g "$gen" --arg r "$ratio" --arg t "$threshold" --arg c "$cap" '
+      "context_peak(실측 최대, unit " + $u + " generation " + $g + " 호출 " + (.rows | tostring) + "건) " + (.trigger.tokens | tostring) + "tok ≥ "
+      + (.trigger as $tr | [$tr.reasons[] | if . == "ratio" then "비율 " + $r + "(창 " + ($tr.context_window | tostring) + "tok)"
+                                             elif . == "fixed_threshold" then "고정 임계치 " + $t + "tok(창 크기 관측 불가)"
+                                             else "native 절대 상한 " + $c + "tok" end] | join(" · "))')"
+    hit=1
+  else
+    # 이 unit 에서 이 프로세스가 실제로 부른 마지막 워커 호출의 행만 본다 — 재개(워커 미호출)나 label 부재면 이전 unit 값을 재사용하지 않고 유지
+    local label_file="$WORK_DIR/units/$1/last-usage-label" label=""
+    [ -f "$label_file" ] && label="$(cat "$label_file")"
+    if [ -z "$label" ]; then
+      log "세션 교체 판단 보류 — unit $1 에서 이 실행이 부른 워커 호출이 없음(재개 경로). 이전 unit 의 telemetry 는 재사용하지 않는다"
+      return 0
+    fi
+    # 판정 순서:
+    #   1) context_last_turn(실측) + context_window 둘 다 있음 → 비율 context_last_turn/context_window ≥ WORKER_SESSION_ROTATE_CONTEXT_RATIO
+    #   2) context_last_turn 만 있음(창 크기 관측 불가)      → 고정 임계치 WORKER_SESSION_ROTATE_INPUT_TOKENS 와 비교
+    #   3) 실측 없음                                        → input_per_turn(턴당 평균 근사) 과 고정 임계치 비교, 근사 사용을 로그에 남긴다
+    #   4) 아무것도 없음                                    → 임의 추정 없이 유지
+    local row basis window ratio="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" hit=0
+    case "$ratio" in ''|*[!0-9.]*|.|*.*.*) env_error "WORKER_SESSION_ROTATE_CONTEXT_RATIO 가 소수가 아님: '$ratio'";; esac
+    row="$(jq -cs --arg l "$label" --arg c "$cli" '[ .[] | select(.role=="WORKER" and .cli==$c and .label==$l) ] | if length==0 then empty else last end' "$WORK_DIR/usage.jsonl" 2>/dev/null || true)"
+    observed="$(printf '%s' "$row" | jq -r '.context_last_turn // empty' 2>/dev/null || true)"
+    window="$(printf '%s' "$row" | jq -r 'if (.context_window // 0) > 0 then .context_window else empty end' 2>/dev/null || true)"
+    if [ -n "$observed" ] && [ -n "$window" ]; then
+      basis="context_last_turn/context_window(실측) ${observed}/${window}tok = $(awk -v a="$observed" -v b="$window" 'BEGIN{printf "%.3f", a/b}') ≥ 비율 $ratio"
+      [ "$(awk -v a="$observed" -v b="$window" -v r="$ratio" 'BEGIN{print (a/b >= r) ? 1 : 0}')" = 1 ] && hit=1
+    elif [ -n "$observed" ]; then
+      basis="context_last_turn(실측, 창 크기 관측 불가 → 고정 임계치) ${observed}tok ≥ 임계치 ${threshold}tok"
+      [ "$observed" -ge "$threshold" ] && hit=1
+    else
+      observed="$(printf '%s' "$row" | jq -r '.input_per_turn // empty' 2>/dev/null || true)"
+      if [ -z "$observed" ]; then
+        log "[WARN] 세션 교체 판단 보류 — usage telemetry 에 호출 $label 의 WORKER context_last_turn/input_per_turn 이 없어 측정 불가(임의 추정 없이 세션 유지)"
+        return 0
+      fi
+      log "세션 교체 판단에 근사값 사용 — 호출 $label 의 실측 context_last_turn 관측 불가, input_per_turn(턴당 평균) ${observed}tok 으로 고정 임계치 ${threshold}tok 와 비교"
+      basis="input_per_turn(턴당 평균 근사 — context_last_turn 관측 불가) ${observed}tok ≥ 임계치 ${threshold}tok"
+      [ "$observed" -ge "$threshold" ] && hit=1
+    fi
   fi
   [ "$hit" -eq 1 ] || return 0
   for u in $(unit_ids); do unit_done_valid "$u" || { next="$u"; break; }; done
-  [ -n "$next" ] || return 0
+  if [ -z "$next" ]; then
+    if [ "$cli" = claude_native ] && [ "$mode" != recheck ]; then
+      log "세션 교체 조건 충족($basis) — 다음 unit 이 없어 교체하지 않는다(마지막 unit $1)"
+    fi
+    return 0
+  fi
+  [ "$mode" != recheck ] || log "세션 교체 경계 재평가: unit $next 시작 전 직전 unit $1 의 증거로 교체한다(source tree $2)"
   old_gen="$(jq -r '.generation // 1' "$journal")"; new_gen=$((old_gen + 1))
+  if [ "$cli" = claude_native ]; then
+    # 교체 기록(저널 rotations 항목) — 아래 저널 세대 갱신과 같은 쓰기로 붙는다. claude CLI·codex 는 entry 가 null 이라 저널 결과가 기존과 같다
+    entry="$(printf '%s' "$ev" | jq -c --argjson from "$old_gen" --argjson to "$new_gen" --arg last "$1" --arg next "$next" --arg a "$agent" \
+      --argjson t "$threshold" --arg r "$ratio" --argjson c "$cap" --arg now "$(date '+%FT%T%z')" '
+      {from_generation:$from, to_generation:$to, last_completed_unit:$last, next_unit:$next, agent_id:$a, reasons:.trigger.reasons,
+       thresholds:{rotate_input_tokens:$t, context_ratio:($r | tonumber), native_max_context_tokens:$c},
+       observed:{context_peak:.peak.tokens, context_peak_label:.peak.label, context_last_turn:.last.context_last_turn,
+                 context_window:.trigger.context_window, context_window_source:.trigger.context_window_source,
+                 compactions:.compactions, compaction_pre_tokens:.compaction_pre_tokens},
+       recorded_at:$now}')" || env_error "세션 교체 기록(rotations) 구성 실패"
+  fi
   fp="$(jq -r '.contract_fingerprint' "$journal")"
   git cat-file -e "$2^{tree}" 2>/dev/null || env_error "세션 교체: 완료 tree 가 유효하지 않음: $2"
   jq -n --argjson gen "$new_gen" --arg last "$1" --arg next "$next" --arg tree "$2" --arg fp "$fp" --arg ctx "$IMPL_CONTEXT_FILE" \
@@ -131,9 +178,64 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree
     codex)  mv "$ledger" "$ledger.gen$old_gen" || env_error "codex 세션 원장 보존 실패";;
     claude_native) mv "$nledger" "$nledger.gen$old_gen" || env_error "native Agent 세션 원장 보존 실패";;   # 다음 호출은 원장이 없어 NEW Agent 요청을 낸다(handoff 검증 뒤)
   esac
-  jq --argjson gen "$new_gen" '.generation=$gen | .session_id=null | .session_bound=false' "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal" \
+  jq --argjson gen "$new_gen" --argjson entry "$entry" \
+    '.generation=$gen | .session_id=null | .session_bound=false | if $entry == null then . else .rotations = ((.rotations // []) + [$entry]) end' \
+    "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal" \
     || env_error "worker-session.json 세대 갱신 실패"
   log "Feature Worker 세션 교체 예약: $basis — generation $new_gen, unit $next 부터 fresh $cli 세션(계약 문서·context 색인 재주입)"
+}
+
+# native 워커 교체 증거 요약(모델·파일 쓰기 없음): usage.jsonl 의 행 중 role WORKER·backend claude_native·unit_id·worker_generation·agent_id 가 모두 일치하는 것(E).
+# 줄 단위로 읽어 JSON 객체인 줄만 쓴다 — 읽을 수 없는 줄 하나 때문에 증거 전체를 버리지 않는다. 파일이 없으면 행 0.
+# 행의 관측값 O = context_peak(숫자), 없으면 context_last_turn(숫자). 충족 사유: 창 크기(context_window > 0)가 있으면 O/창 ≥ 비율 → ratio, 없으면 O ≥ 고정 임계치 → fixed_threshold,
+# 그리고 절대 상한 > 0 이고 O ≥ 상한 → native_absolute_cap. 임계치·비율·상한은 호출자(maybe_rotate_feature_worker_session)가 검증한 설정 값이다.
+worker_native_rotation_evidence() { # unit-id generation agent-id  → stdout JSON 한 줄
+  local f="$WORK_DIR/usage.jsonl"
+  if [ -f "$f" ]; then jq -R 'fromjson? | objects' "$f"; fi \
+    | jq -cs --arg u "$1" --argjson g "$2" --arg a "$3" --arg t "${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" \
+        --arg r "${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" --arg c "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}" '
+      [.[] | select(.role=="WORKER" and .backend=="claude_native" and .unit_id==$u and .worker_generation==$g and .agent_id==$a)] as $e
+      | [$e[] | {label, w:.context_window, ws:.context_window_source,
+                 o:(if (.context_peak|type)=="number" then .context_peak elif (.context_last_turn|type)=="number" then .context_last_turn else null end)}
+             | select(.o != null)
+             | . + {reasons:((if (.w|type)=="number" and .w > 0 then (if .o / .w >= ($r|tonumber) then ["ratio"] else [] end)
+                             elif .o >= ($t|tonumber) then ["fixed_threshold"] else [] end)
+                            + (if ($c|tonumber) > 0 and .o >= ($c|tonumber) then ["native_absolute_cap"] else [] end))}] as $obs
+      | ([$obs[] | select(.reasons|length > 0)]) as $hits
+      | {rows:($e|length), observed:($obs|length), hit:(($hits|length) > 0),
+         trigger:(if ($hits|length) == 0 then null else ($hits | max_by(.o)
+                  | {tokens:.o, label, reasons, context_window:(if (.w|type)=="number" and .w > 0 then .w else null end), context_window_source:.ws}) end),
+         peak:(if ($obs|length) == 0 then null else ($obs | max_by(.o) | {tokens:.o, label}) end),
+         last:(if ($e|length) == 0 then null else ($e | last | {context_last_turn, label}) end),
+         compactions:([$e[].context_compactions | numbers] | if length == 0 then null else add end),
+         compaction_pre_tokens:([$e[].compaction_pre_tokens | numbers] | max)}'
+}
+
+# 경계 재평가(모델 0회): native 워커의 unit N 시작 때(요청 재실행 pass 가 아닐 때, units/N/before.tree 확정 뒤·세션 전제 확정 전) 직전 unit P 의 경계 판단이
+# 빠졌을 수 있으면(done.json 뒤 저널 갱신·경계 판단 전에 중단) P 에 대해 같은 판단을 다시 한다. P 는 unit 순서의 바로 앞 unit 이다(저널 기록으로 정하지 않는다).
+# 조건: 저널 결속·native 원장 있음, P 의 완료 체크포인트 유효, 이 세션이 N 에서 아직 쓰이지 않음(N 의 증거 행 0). 하나라도 아니면 아무것도 하지 않는다.
+# source tree 는 저널의 완료 기록이 P 면 그 tree, 아니면 N 의 시작 tree — 재평가 시점의 작업 트리를 새로 재지 않는다. 저널의 완료 기록은 고치지 않는다.
+worker_rotation_boundary_recheck() { # unit-id
+  local n="$1" journal="$WORK_DIR/worker-session.json" nledger prev="" u gen agent ev src
+  [ "$(role_backend WORKER)" = claude_native ] || return 0
+  [ -f "$journal" ] && [ "$(jq -r '.session_bound // false' "$journal")" = true ] || return 0
+  nledger="$(native_session_ledger "$FEATURE_WORKER_SESSION")"
+  [ -f "$nledger" ] || return 0
+  for u in $(unit_ids); do
+    [ "$u" != "$n" ] || break
+    prev="$u"
+  done
+  [ -n "$prev" ] || return 0
+  unit_done_valid "$prev" || return 0
+  gen="$(jq -r '.generation // 1' "$journal")"; agent="$(jq -r '.agent_id // ""' "$nledger")"
+  ev="$(worker_native_rotation_evidence "$n" "$gen" "$agent")" || return 0
+  [ "$(printf '%s' "$ev" | jq -r '.rows')" = 0 ] || return 0
+  if [ "$(jq -r '.last_completed_unit_id // ""' "$journal")" = "$prev" ]; then
+    src="$(jq -r '.last_completed_tree' "$journal")"
+  else
+    src="$(cat "$WORK_DIR/units/$n/before.tree")"
+  fi
+  maybe_rotate_feature_worker_session "$prev" "$src" recheck
 }
 
 # 워커 호출 전 세션 전제 확정(모델 호출 0회). 호출자 계약: stop_need_user / env_error / log 가 정의돼 있다.
@@ -169,6 +271,13 @@ ensure_feature_worker_session() {
   local cli model effort fp legacy jsid backend
   cli="$(role_cli WORKER)" || env_error "WORKER CLI 라우팅 실패"
   backend="$(role_backend WORKER)" || env_error "WORKER backend 라우팅 실패"
+  # native 워커의 절대 컨텍스트 상한 형식 검증 — 워커 요청을 새로 내는 모든 경로가 거치는 호출 전 게이트라 첫 호출(저널 생성) 전에도 모델 0회로 멈춘다.
+  # WORKER_SESSION_ROTATE_INPUT_TOKENS 값(0 = 교체 비활성 포함)과 무관하다. 다른 backend 에서는 읽지 않는다.
+  if [ "$backend" = claude_native ]; then
+    case "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}" in
+      ''|*[!0-9]*) env_error "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: '${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}'";;
+    esac
+  fi
   model="$(role_model WORKER)"; effort="$(role_effort WORKER)"
   fp="$(worker_contract_fingerprint)" || env_error "워커 세션 계약 지문 계산 실패 — 워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패"
   if [ ! -f "$journal" ]; then

@@ -708,6 +708,10 @@ native_log_usage() { # role model label inv rc status
   #   context_last_turn 은 이 판정과 따로 간다: 훅이 마지막 본 모델 호출의 usage 만으로 검증해 잰 값(capture.context_last_turn_source 가 있다)은
   #   비용 관측이 partial 이어도 그대로 남긴다 — 워커 세션 교체 판단의 실측값이라, 비용을 모른다고 같이 버리면 교체가 멈춘다. 출처는 context_source 에 적는다.
   #   출처 표식이 없는 캡처(옛 훅 — 누락 필드를 0 으로 읽어 계산했다)의 값은 판정이 transcript 일 때만 쓴다.
+  #   context_peak·압축 관측(context_compacted·context_compactions·compaction_pre_tokens)도 판정과 무관하게 캡처 값을 옮긴다(타입이 맞지 않거나 없는 옛 캡처는 null).
+  #   context_window·context_window_source 는 null — native 런타임은 창 크기를 노출하지 않는다.
+  #   WORKER 행만: run_worker 가 run_edit_role 직전에 정하고 직후에 지우는 NATIVE_USAGE_UNIT_ID(unit 밖 호출은 빈 값 → null)·NATIVE_USAGE_WORKER_GENERATION(저널 세대)을
+  #   unit_id·worker_generation 으로 적는다. 세대가 비었으면(저널을 읽지 못함) 두 키를 넣지 않는다. 다른 역할의 행에는 두 키가 없다.
   chk="$(claude_native_usage_check "$usage")" || chk='{"status":"unavailable","error":"USAGE_CHECK_FAILED","detail":"usage 판정 실패"}'
   # native subagent 는 비용을 보고하지 않는다 — 전사에서 읽은 토큰을 가격표(scripts/lib/telemetry.sh 의 claude_model_pricing)로 환산한다. 가격표에 없는 모델·환산할 수 없는 usage 는 unknown(0 달러 아님).
   if rates="$(claude_model_pricing "$2")"; then
@@ -717,7 +721,8 @@ native_log_usage() { # role model label inv rc status
     est="$(printf '%s' "$chk" | jq -c '{estimated_cost_usd:null, assumptions:.detail}')"
   fi
   jq -nc --slurpfile c "$cap" --argjson est "$est" --argjson chk "$chk" --argjson basis "$basis" --arg label "$3" --arg role "$1" --arg model "$2" --arg inv "$4" --argjson rc "$5" --arg st "$6" \
-    --argjson v "${USAGE_SCHEMA_VERSION:-1}" --arg now "$(date '+%FT%T%z')" --arg req "$(native_request_field '.request_id')" '
+    --argjson v "${USAGE_SCHEMA_VERSION:-1}" --arg now "$(date '+%FT%T%z')" --arg req "$(native_request_field '.request_id')" \
+    --arg unit "${NATIVE_USAGE_UNIT_ID:-}" --arg gen "${NATIVE_USAGE_WORKER_GENERATION:-}" '
     $c[0] as $c | (if $chk.status == "transcript" then ($c.usage // {}) else {} end) as $u
     | (if ($c.context_last_turn | type) != "number" then {tokens:null, source:null}
        elif ($c.context_last_turn_source | type) == "string" then {tokens:$c.context_last_turn, source:$c.context_last_turn_source}
@@ -730,11 +735,16 @@ native_log_usage() { # role model label inv rc status
         input_uncached: ($u.input_tokens // null), cache_read: ($u.cache_read_input_tokens // null), cache_write: ($u.cache_creation_input_tokens // null),
         output: ($u.output_tokens // null), reasoning_output: null,
         input_effective: (if $u.input_tokens == null then null else ($u.input_tokens + $u.cache_read_input_tokens + $u.cache_creation_input_tokens) end),
-        input_per_turn: null, context_last_turn: $ctx.tokens, context_source: $ctx.source, context_window: null, tokens_total: null,
+        input_per_turn: null, context_last_turn: $ctx.tokens, context_source: $ctx.source, context_window: null, context_window_source: null, tokens_total: null,
+        context_peak: (if ($c.context_peak | type) == "number" then $c.context_peak else null end),
+        context_compacted: (if ($c.compaction_observed | type) == "boolean" then $c.compaction_observed else null end),
+        context_compactions: (if ($c.compaction_count | type) == "number" then $c.compaction_count else null end),
+        compaction_pre_tokens: (if ($c.compaction_pre_tokens | type) == "number" then $c.compaction_pre_tokens else null end),
         num_turns: ($u.api_requests // null), duration_ms: null, duration_api_ms: null,
         exit_code: $rc, success: ($rc == 0), usage_observation_status: $chk.status,
         usage_error: ([(if $st == "" then empty else $st end), ($chk.error // empty)] | if length == 0 then null else join("+") end),
-        raw_log: $c.agent_transcript_path, source: "claude-native-transcript", recorded_at: $now }' >> "$WORK_DIR/usage.jsonl"
+        raw_log: $c.agent_transcript_path, source: "claude-native-transcript", recorded_at: $now }
+      + (if $role == "WORKER" and $gen != "" then {unit_id: (if $unit == "" then null else $unit end), worker_generation: ($gen | tonumber)} else {} end)' >> "$WORK_DIR/usage.jsonl"
 }
 native_consume() {
   local dir id; dir="$(native_dir)"; id="$(native_request_field '.request_id')"
