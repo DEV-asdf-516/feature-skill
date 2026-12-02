@@ -130,23 +130,35 @@ native_definition_render() { # ROLE model effort → stdout
 # 사용자가 만든 같은 이름의 파일(관리 표식 없음)은 덮어쓰지 않고 중단한다. 다시 쓴 정의가 실제로 적용됐는지는 여기서 주장하지 않는다 —
 # 수용 단계가 전사에서 관측한 모델·effort 를 요청과 대조한다(다르면 불수용).
 NATIVE_DEF_PATH=""; NATIVE_DEF_SHA=""; NATIVE_DEF_WRITTEN=""   # NATIVE_DEF_WRITTEN: 이번 실행이 정의 파일을 새로 만들었으면 created, 고쳐 썼으면 updated
+NATIVE_DEF_WANT=""; NATIVE_DEF_CURRENT=0; NATIVE_DEF_EXPECTED_SHA=""
+# 읽기 전용(파일 쓰기 없음): 정의 경로(NATIVE_DEF_PATH)·지금 모델·effort 로 렌더링한 내용(NATIVE_DEF_WANT)·설치된 파일이 그것과 같은지(NATIVE_DEF_CURRENT 1/0)와,
+# native_definition_ensure 가 끝난 뒤 그 파일이 가질 sha256(NATIVE_DEF_EXPECTED_SHA — 같으면 지금 파일의 해시, 아니면 다시 쓸 내용의 해시).
+# native_definition_ensure 와 Feature Worker 원장 게이트(worker_native_ledger_gate)가 같은 판정을 쓴다.
+native_definition_expected() { # ROLE model effort
+  local name; name="$(native_agent_name "$1")" || return 1
+  NATIVE_DEF_PATH="$(native_agents_dir)/$name.md"
+  NATIVE_DEF_WANT="$(native_definition_render "$1" "$2" "$3")" || return 1
+  if [ -f "$NATIVE_DEF_PATH" ] && [ "$(cat "$NATIVE_DEF_PATH")" = "$NATIVE_DEF_WANT" ]; then
+    NATIVE_DEF_CURRENT=1; NATIVE_DEF_EXPECTED_SHA="$(native_sha256_file "$NATIVE_DEF_PATH")" || return 1
+  else
+    NATIVE_DEF_CURRENT=0; NATIVE_DEF_EXPECTED_SHA="$(printf '%s\n' "$NATIVE_DEF_WANT" | sha256_stdin)" || return 1
+  fi
+}
 native_definition_ensure() { # ROLE model effort
-  local name dir want cur; name="$(native_agent_name "$1")" || return 1
-  dir="$(native_agents_dir)"; NATIVE_DEF_PATH="$dir/$name.md"; NATIVE_DEF_WRITTEN=""
-  want="$(native_definition_render "$1" "$2" "$3")" || return 1
-  if [ -f "$NATIVE_DEF_PATH" ]; then
-    cur="$(cat "$NATIVE_DEF_PATH")"
-    if [ "$cur" != "$want" ]; then
+  NATIVE_DEF_WRITTEN=""
+  native_definition_expected "$1" "$2" "$3" || return 1
+  if [ "$NATIVE_DEF_CURRENT" != 1 ]; then
+    if [ -f "$NATIVE_DEF_PATH" ]; then
       grep -Fq "$NATIVE_MANAGED_MARKER" "$NATIVE_DEF_PATH" \
         || { echo "[FAIL] NATIVE_AGENT_DEFINITION_CONFLICT: $NATIVE_DEF_PATH 는 이 스킬이 관리하는 파일이 아니다(관리 표식 없음) — 덮어쓰지 않는다. 그 파일을 다른 이름으로 옮기거나 지운 뒤 재실행" >&2; return 1; }
-      printf '%s\n' "$want" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
+      printf '%s\n' "$NATIVE_DEF_WANT" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
       NATIVE_DEF_WRITTEN=updated
       echo "[native] agent 정의 갱신: $NATIVE_DEF_PATH (model $2, effort $3) — 실제 적용 여부는 결과 수용 때 관측값으로 대조한다" >&2
+    else
+      mkdir -p "$(native_agents_dir)" && printf '%s\n' "$NATIVE_DEF_WANT" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
+      NATIVE_DEF_WRITTEN=created
+      echo "[native] agent 정의 생성: $NATIVE_DEF_PATH (model $2, effort $3)" >&2
     fi
-  else
-    mkdir -p "$dir" && printf '%s\n' "$want" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
-    NATIVE_DEF_WRITTEN=created
-    echo "[native] agent 정의 생성: $NATIVE_DEF_PATH (model $2, effort $3)" >&2
   fi
   NATIVE_DEF_SHA="$(native_sha256_file "$NATIVE_DEF_PATH")"
 }
@@ -308,18 +320,29 @@ native_session_begin() { # ROLE key model effort def_sha
     return 1
   fi
   [ -f "$ledger" ] || return 0
+  native_session_ledger_check "$role" "$key" "$3" "$4" "$5" || return 1
+  NATIVE_SESSION_MODE=RESUME
+  NATIVE_SESSION_AGENT_ID="$(jq -r '.agent_id' "$ledger")"
+}
+# native 세션 원장 검사(읽기 전용 — 파일 쓰기·전역 변경 없음). 원장이 있을 때만 부른다. 요청 발행(native_session_begin)과
+# Feature Worker 세션 게이트(worker_native_ledger_gate — 세션 전제 확인·세션 교체로 원장을 은퇴시키기 전)가 이 함수 하나를 쓴다.
+# 형식·key/role/backend·agent id·부모 세션 기록 → model/effort/계약 버전/project_root/agent 정의 해시 → 부모 세션(CLAUDE_CODE_SESSION_ID 가 있을 때) 순서로 보고,
+# 어긋나면 사유를 stderr 에 쓰고 1. 조건식·|| 안에서 불려도 실패가 통과로 새지 않게 단계마다 상태를 직접 본다.
+native_session_ledger_check() { # ROLE key model effort def_sha
+  local role="$1" key="$2" ledger parent
+  ledger="$(native_session_ledger "$key")"
   jq -e --argjson v "$NATIVE_SESSION_LEDGER_VERSION" --arg key "$key" --arg role "$role" \
     '.version==$v and .key==$key and .role==$role and .backend=="claude_native" and (.agent_id|type=="string" and length>0) and (.parent_session_id|type=="string" and length>0)' "$ledger" >/dev/null 2>&1 \
     || { echo "[FAIL] native 세션 원장이 깨졌거나 key/role 이 다름: $ledger — 자동 새 Agent 전환 없이 중단" >&2; return 1; }
   jq -e --arg model "$3" --arg effort "$4" --arg cv "$(role_contract_version "$role")" --arg root "$PROJECT_ROOT" --arg def "$5" \
     '.model==$model and .effort==$effort and ((.contract_version // "")|tostring)==$cv and .project_root==$root and .agent_definition_sha256==$def' "$ledger" >/dev/null 2>&1 \
     || { echo "[FAIL] SESSION_LEDGER_MISMATCH: $key native 원장(model/effort/contract/project_root/agent 정의)이 현재 설정과 다름 — 설정을 되돌리거나 새 attempt/단계로 시작한다(자동 재개·자동 fresh 없음)" >&2; return 1; }
-  if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$(jq -r '.parent_session_id' "$ledger")" != "$CLAUDE_CODE_SESSION_ID" ]; then
-    echo "[STOP] NATIVE_PARENT_SESSION_LOST: key '$key' 의 Agent($(jq -r '.agent_id' "$ledger"))는 메인 세션 $(jq -r '.parent_session_id' "$ledger") 에 결속돼 있는데 지금 메인 세션은 $CLAUDE_CODE_SESSION_ID 다 — 다른 세션에서는 그 Agent 를 재개할 수 없다. 묵시적 fresh Agent 를 만들지 않는다. 원래 세션을 재개(claude --resume)해 재실행하거나, 사용자가 재시작 방식(--new 등)을 명시하라" >&2
+  [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || return 0
+  parent="$(jq -r '.parent_session_id' "$ledger")" || { echo "[FAIL] native 세션 원장의 부모 세션을 읽지 못함: $ledger" >&2; return 1; }
+  if [ "$parent" != "$CLAUDE_CODE_SESSION_ID" ]; then
+    echo "[STOP] NATIVE_PARENT_SESSION_LOST: key '$key' 의 Agent($(jq -r '.agent_id' "$ledger"))는 메인 세션 $parent 에 결속돼 있는데 지금 메인 세션은 $CLAUDE_CODE_SESSION_ID 다 — 다른 세션에서는 그 Agent 를 재개할 수 없다. 묵시적 fresh Agent 를 만들지 않는다. 원래 세션을 재개(claude --resume)해 재실행하거나, 사용자가 재시작 방식(--new 등)을 명시하라" >&2
     return 1
   fi
-  NATIVE_SESSION_MODE=RESUME
-  NATIVE_SESSION_AGENT_ID="$(jq -r '.agent_id' "$ledger")"
 }
 native_session_stage() { # ROLE key model effort def_sha agent_id parent_session
   local ledger; ledger="$(native_session_ledger "$2")"

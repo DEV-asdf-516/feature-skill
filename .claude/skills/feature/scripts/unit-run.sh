@@ -160,8 +160,11 @@ run_unit() { # unit-id
   local np_tag=""
   ! native_worker_pending "$id" || np_tag="$(native_worker_pending_tag)"
   # 세션 전제는 워커 호출 여부와 무관하게 unit 진입 시 확정한다(이전 체계 산출물의 묵시적 마이그레이션도 여기서 막힌다)
-  # 그 앞에서 native 워커의 경계 재평가: 직전 unit 완료 뒤 경계 판단 전에 중단됐으면 그 판단을 여기서 다시 한다(교체할 때만 로그).
+  # 그 뒤에 native 워커의 경계 재평가: 직전 unit 완료 뒤 경계 판단 전에 중단됐으면 그 판단을 여기서 다시 한다(교체할 때만 로그).
+  # 순서: 기존 세션 전제(계약 지문·저널↔원장·부모 세션 결속)를 먼저 검증 → 재평가(원장 은퇴·세대 갱신) → 같은 게이트를 다시 거친다(교체했으면 새 세대의 handoff 검증,
+  # 아니면 같은 검사의 반복 — 모델 0회). 재평가는 일반 문장으로 부른다: 조건식 안에서 부르면 그 호출 트리 전체에서 set -e 가 꺼진다.
   if [ -z "$np_tag" ]; then
+    ensure_feature_worker_session
     worker_rotation_boundary_recheck "$id"
     ensure_feature_worker_session
   fi
@@ -289,14 +292,18 @@ run_unit() { # unit-id
     || stop_need_user UNIT_CONTRACT_STALE "unit $id: targeted test 는 통과했지만 워커 턴이 받은 계약과 현재 유효 계약이 다르다(워커 실행·테스트 도중 문서 절·사용자 결정·unit JSON 이 바뀜${UC_WHY:+ — $UC_WHY}) — done.json 을 확정하지 않았다. 재실행하면 변경 계약(units/$id/changed-contract.diff)을 받은 워커 턴부터 다시 돈다. 자동 원복 없음"
   # 완료 시점 계약이 다음 세대의 기준이 된다(옛 기준은 contract/history 로). done.json 은 그 지문을 든다 — spec_hash 만으로는 문서 변경을 못 잡는다.
   unit_contract_write_baseline "$id" unit-done "$UC_DIR" || env_error "unit $id: 완료 시점 계약 스냅샷 기록 실패"
-  jq -n --arg id "$id" --arg h "$(unit_spec_hash "$id")" --argjson v "$UNIT_DONE_VERSION" --arg now "$(date '+%FT%T%z')" \
+  # 완료 tree 는 done.json 직전에 재고 같은 completed_at 으로 done-tree.json 에 묶는다 — done.json 만 남고 중단돼도 경계 재평가가 완료 시점 tree 를 쓴다(재실행 때 잰 tree 를 믿지 않는다)
+  local done_tree done_at
+  done_tree="$(snapshot_worktree_tree)" || env_error "unit $id: 완료 tree 스냅샷 실패"
+  done_at="$(date '+%FT%T%z')"
+  worker_unit_done_tree_write "$id" "$done_tree" "$done_at" || env_error "unit $id: 완료 tree 증거(done-tree.json) 기록 실패"
+  jq -n --arg id "$id" --arg h "$(unit_spec_hash "$id")" --argjson v "$UNIT_DONE_VERSION" --arg now "$done_at" \
     --arg fp "$(jq -r '.fingerprint' "$(unit_contract_dir "$id")/contract.json")" --arg l "$UC_LOCAL" --arg g "$UC_GLOBAL" \
     '{version:$v, unit_id:$id, spec_hash:$h, unit_contract_fingerprint:$fp, contract_local_fingerprint:$l, contract_global_fingerprint:$g,
       worker_status:"DONE", targeted_test_status:"PASS", completed_at:$now}' \
     > "$unit_dir/done.json.tmp" && mv "$unit_dir/done.json.tmp" "$unit_dir/done.json" || env_error "unit $id: done.json 기록 실패"
   impl_context_write || env_error "unit $id: implementation-context.json 갱신 실패"
   # 세션 저널의 진행 체크포인트 갱신 — 상태 문자열이 아니라 done.json·실제 tree 와 함께 대조되는 보조 기록이다
-  local done_tree; done_tree="$(snapshot_worktree_tree)" || env_error "unit $id: 완료 tree 스냅샷 실패"
   worker_session_note_unit_done "$id" "$done_tree" || env_error "unit $id: worker-session.json 갱신 실패"
   # 세션 교체 판단은 unit 경계에서만 — 관측 토큰이 임계치 이상이면 worker-handoff.json 을 쓰고 다음 unit 부터 fresh 세대
   maybe_rotate_feature_worker_session "$id" "$done_tree"

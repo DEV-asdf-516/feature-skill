@@ -50,6 +50,22 @@ worker_session_note_unit_done() { # unit-id tree
   jq --arg id "$1" --arg tree "$2" '.last_completed_unit_id=$id | .last_completed_tree=$tree' \
     "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal"
 }
+# unit 완료 tree 증거(units/<id>/done-tree.json): run_unit 이 done.json 직전에 done.json 과 같은 completed_at 으로 쓴다 — done.json 형식은 그대로 두고
+# 완료 시점 tree 를 그 완료 체크포인트에 묶는다. 경계 재평가(worker_rotation_boundary_recheck)가 교체의 source tree 로 쓴다.
+worker_unit_done_tree_write() { # unit-id tree completed-at
+  local f="$WORK_DIR/units/$1/done-tree.json"
+  jq -n --arg id "$1" --arg tree "$2" --arg at "$3" '{version:1, unit_id:$id, completed_at:$at, tree:$tree}' > "$f.tmp" && mv "$f.tmp" "$f"
+}
+# 그 unit 의 현재 done.json 에 묶인 완료 tree(stdout). 증거가 없거나 형식이 다르거나 done.json 의 completed_at 과 다르거나(다른 시도의 증거) tree 가 저장소에 없으면 실패한다.
+worker_unit_done_tree() { # unit-id
+  local d="$WORK_DIR/units/$1" at t
+  [ -f "$d/done-tree.json" ] && [ -f "$d/done.json" ] || return 1
+  at="$(jq -r '.completed_at // ""' "$d/done.json" 2>/dev/null)" && [ -n "$at" ] || return 1
+  t="$(jq -r --arg id "$1" --arg at "$at" \
+    'select(.version==1 and .unit_id==$id and .completed_at==$at and (.tree|type=="string" and test("^[0-9a-f]{40,64}$"))) | .tree' "$d/done-tree.json" 2>/dev/null)" || return 1
+  [ -n "$t" ] && git cat-file -e "$t^{tree}" 2>/dev/null || return 1
+  printf '%s' "$t"
+}
 
 # ---------- 세션 교체(회전): 논리적 워커는 하나, 물리적 CLI 세션만 unit 경계에서 교체 ----------
 # worker-handoff.json (schemas/worker-handoff.schema.json): 세션 이관 '제어' 정보만 담는다 — 구현 사실은 implementation-context.json 이다.
@@ -153,6 +169,14 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     fi
     return 0
   fi
+  if [ "$mode" = recheck ] && [ -z "$2" ]; then
+    # 경계 재평가인데 직전 unit 의 완료 시점 tree 가 없다 — 재실행 시점에 잰 tree 를 이관 기준으로 삼으면 중단 뒤의 외부 변경까지 인정된다
+    log "[WARN] 세션 교체 경계 재평가: 직전 unit $1 의 교체 조건은 충족($basis)했지만 완료 시점 tree 증거(units/$1/done-tree.json 또는 저널의 완료 기록)가 없다 — 자동 교체하지 않고 세션을 유지한다"
+    return 0
+  fi
+  # native: 원장을 은퇴시키기 전에(첫 쓰기 전) 요청 발행과 같은 원장 검사를 한다 — 정상 완료 경계는 대개 native 요청 재실행 pass 라
+  # unit 시작의 세션 전제 확인을 거치지 않았고, 경계 재평가도 같은 게이트를 지난다. 불일치는 원장·저널 세대·handoff 를 바꾸지 않고 WORKER_SESSION_MISMATCH.
+  [ "$cli" != claude_native ] || worker_native_ledger_gate "세션 교체(unit $1 완료 → unit $next)"
   [ "$mode" != recheck ] || log "세션 교체 경계 재평가: unit $next 시작 전 직전 unit $1 의 증거로 교체한다(source tree $2)"
   old_gen="$(jq -r '.generation // 1' "$journal")"; new_gen=$((old_gen + 1))
   if [ "$cli" = claude_native ]; then
@@ -185,6 +209,19 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   log "Feature Worker 세션 교체 예약: $basis — generation $new_gen, unit $next 부터 fresh $cli 세션(계약 문서·context 색인 재주입)"
 }
 
+# native 워커 원장 게이트(모델 0회·읽기 전용): 요청 발행(native_session_begin)과 같은 원장 검사(native_session_ledger_check)를 Feature Worker 세션 전제 확인과
+# 세션 교체(원장 은퇴) 직전에 돌린다. agent 정의 해시는 파일을 쓰지 않고 native_definition_ensure 와 같은 판정(native_definition_expected)으로 구한다.
+# 불일치는 WORKER_SESSION_MISMATCH 다 — 원장·저널·handoff 를 바꾸기 전에 멈추고 새 Agent 요청을 내지 않는다. 원장이 있을 때만 부른다.
+worker_native_ledger_gate() { # 맥락 문구
+  local model effort msg
+  model="$(role_model WORKER)" || env_error "WORKER 모델 라우팅 실패"
+  effort="$(role_effort WORKER)" || env_error "WORKER effort 라우팅 실패"
+  native_definition_expected WORKER "$model" "$effort" || env_error "$1: native 워커 agent 정의 해시 계산 실패"
+  if ! msg="$(native_session_ledger_check WORKER "$FEATURE_WORKER_SESSION" "$model" "$effort" "$NATIVE_DEF_EXPECTED_SHA" 2>&1)"; then
+    stop_need_user WORKER_SESSION_MISMATCH "$1: Feature Worker native Agent 원장($(native_session_ledger "$FEATURE_WORKER_SESSION"))이 현재 세션 전제와 다르다 — ${msg} — 원장·저널·handoff 를 바꾸지 않았고 묵시적 fresh Agent 를 만들지 않는다. 원래 설정·메인 세션으로 되돌려 재실행하거나, 사용자가 재시작 방식(--new 등)을 명시하라"
+  fi
+}
+
 # native 워커 교체 증거 요약(모델·파일 쓰기 없음): usage.jsonl 의 행 중 role WORKER·backend claude_native·unit_id·worker_generation·agent_id 가 모두 일치하는 것(E).
 # 줄 단위로 읽어 JSON 객체인 줄만 쓴다 — 읽을 수 없는 줄 하나 때문에 증거 전체를 버리지 않는다. 파일이 없으면 행 0.
 # 행의 관측값 O = context_peak(숫자), 없으면 context_last_turn(숫자). 충족 사유: 창 크기(context_window > 0)가 있으면 O/창 ≥ 비율 → ratio, 없으면 O ≥ 고정 임계치 → fixed_threshold,
@@ -211,10 +248,14 @@ worker_native_rotation_evidence() { # unit-id generation agent-id  → stdout JS
          compaction_pre_tokens:([$e[].compaction_pre_tokens | numbers] | max)}'
 }
 
-# 경계 재평가(모델 0회): native 워커의 unit N 시작 때(요청 재실행 pass 가 아닐 때, units/N/before.tree 확정 뒤·세션 전제 확정 전) 직전 unit P 의 경계 판단이
-# 빠졌을 수 있으면(done.json 뒤 저널 갱신·경계 판단 전에 중단) P 에 대해 같은 판단을 다시 한다. P 는 unit 순서의 바로 앞 unit 이다(저널 기록으로 정하지 않는다).
+# 경계 재평가(모델 0회): native 워커의 unit N 시작 때(요청 재실행 pass 가 아닐 때) 직전 unit P 의 경계 판단이 빠졌을 수 있으면
+# (done.json 뒤 저널 갱신·경계 판단 전에 중단) P 에 대해 같은 판단을 다시 한다. P 는 unit 순서의 바로 앞 unit 이다(저널 기록으로 정하지 않는다).
+# 호출자 계약(run_unit): 먼저 ensure_feature_worker_session 이 기존 세션 전제(계약 지문·저널↔원장 불변식·부모 세션 결속)를 통과한 뒤에만 부른다 — 검증 전에 원장·저널을 바꾸지 않는다.
+# 호출자는 이 함수를 조건식이 아닌 일반 문장으로 부르고(조건식 안이면 set -e 가 호출 트리 전체에서 꺼진다), 뒤이어 ensure_feature_worker_session 을 다시 불러
+# 교체했으면 새 세대의 handoff(스키마·계약 지문·현재 tree)를 검증한다. 교체 여부와 무관하게 항상 0 이다(중단은 env_error·stop_need_user).
 # 조건: 저널 결속·native 원장 있음, P 의 완료 체크포인트 유효, 이 세션이 N 에서 아직 쓰이지 않음(N 의 증거 행 0). 하나라도 아니면 아무것도 하지 않는다.
-# source tree 는 저널의 완료 기록이 P 면 그 tree, 아니면 N 의 시작 tree — 재평가 시점의 작업 트리를 새로 재지 않는다. 저널의 완료 기록은 고치지 않는다.
+# source tree 는 P 의 완료 시점에 기록된 것만 쓴다: P 의 done.json 에 묶인 완료 tree 증거(units/P/done-tree.json), 없으면 저널의 완료 기록이 P 일 때 그 tree(증거 파일 이전의 체크포인트).
+# 둘 다 없으면 교체하지 않는다(세션 유지). 재평가 시점의 작업 트리나 units/N/before.tree(재실행 때 처음 잴 수 있다)는 쓰지 않는다. 저널의 완료 기록은 고치지 않는다.
 worker_rotation_boundary_recheck() { # unit-id
   local n="$1" journal="$WORK_DIR/worker-session.json" nledger prev="" u gen agent ev src
   [ "$(role_backend WORKER)" = claude_native ] || return 0
@@ -230,10 +271,9 @@ worker_rotation_boundary_recheck() { # unit-id
   gen="$(jq -r '.generation // 1' "$journal")"; agent="$(jq -r '.agent_id // ""' "$nledger")"
   ev="$(worker_native_rotation_evidence "$n" "$gen" "$agent")" || return 0
   [ "$(printf '%s' "$ev" | jq -r '.rows')" = 0 ] || return 0
-  if [ "$(jq -r '.last_completed_unit_id // ""' "$journal")" = "$prev" ]; then
-    src="$(jq -r '.last_completed_tree' "$journal")"
-  else
-    src="$(cat "$WORK_DIR/units/$n/before.tree")"
+  src="$(worker_unit_done_tree "$prev")" || src=""
+  if [ -z "$src" ] && [ "$(jq -r '.last_completed_unit_id // ""' "$journal")" = "$prev" ]; then
+    src="$(jq -r '.last_completed_tree // ""' "$journal")"
   fi
   maybe_rotate_feature_worker_session "$prev" "$src" recheck
 }
@@ -321,10 +361,9 @@ ensure_feature_worker_session() {
     elif [ "$nbound" != true ] && [ -f "$nledger" ]; then
       stop_need_user WORKER_SESSION_MISMATCH "native Agent 세션 원장($nledger)은 확정돼 있는데 worker-session.json 은 미결속(session_bound=false)이다 — 불일치 위에서 자동 재개도 자동 fresh 도 하지 않는다. 원장과 저널을 확인한 뒤 사용자가 정리하고 재실행(--new 포함)"
     elif [ "$nbound" = true ]; then
-      # 그 Agent 는 그것을 만든 메인 Claude Code 세션에서만 재개할 수 있다. 세션이 바뀌었으면(/clear·새 대화) 조용히 새 Agent 로 잇지 않는다.
-      if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$(jq -r '.parent_session_id // ""' "$nledger")" != "$CLAUDE_CODE_SESSION_ID" ]; then
-        stop_need_user WORKER_SESSION_MISMATCH "Feature Worker Agent($(jq -r '.agent_id' "$nledger"))는 메인 세션 $(jq -r '.parent_session_id' "$nledger") 에 결속돼 있는데 지금 메인 세션은 $CLAUDE_CODE_SESSION_ID 다 — 다른 세션에서는 그 Agent 를 재개할 수 없다. 묵시적 fresh Agent 를 만들지 않는다. 원래 세션을 재개해 재실행하거나, 사용자가 재시작 방식(--new 등)을 명시하라"
-      fi
+      # 원장 전체(형식·key/role·모델·effort·계약·project_root·agent 정의·부모 세션)를 요청 발행과 같은 검사로 확인한다. 그 Agent 는 그것을 만든 메인 세션에서만
+      # 재개할 수 있으므로 세션이 바뀌었으면(/clear·새 대화) 조용히 새 Agent 로 잇지 않는다 — 경계 재평가가 원장을 은퇴시키기 전에 여기서 멈춘다.
+      worker_native_ledger_gate "Feature Worker 세션 전제 확인"
     else
       worker_handoff_gate_for_fresh "$journal" "$fp"
     fi

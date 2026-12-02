@@ -16,7 +16,7 @@
 #   G. R27 : backend 필드 없는(= claude -p 로 시작한) 저널 → WORKER_SESSION_MISMATCH, 묵시적 마이그레이션 없음.
 #   H. 워커 실행 중 계약 문서(approach.md·decisions.md·design.md) 변경 → NATIVE_STALE_REQUEST(입력 지문 대조 — 재실행 pass 는 프롬프트를 다시 조립하지 않는다).
 #   I. 워커 요청 대기 중 WORKER_MODEL 을 codex 모델로 변경 → NATIVE_PENDING_BACKEND_CHANGED, CLI 0회, 설정 원복 시 같은 요청 수용.
-#   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 800000)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치/뒤처짐)·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
+#   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 800000)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치·반복 시 중복 교체 없음/완료 직후 중단/외부 tree 변경/완료 tree 증거 없음/저널 대체/부모 세션 변경/계약 변경/원장 상세 불일치)·정상 완료 경계의 원장 불일치·다른 메인 세션의 재실행 pass·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
 #   M. 구현 후 DOC_GAP 범위 확장 → 검증자·디자이너 0회로 같은 Agent RESUME, 확장된 파일을 만든 결과 수용 → DONE.
 # check-fix·review-gap 호출 지점의 native 재실행 pass 는 tests/smoke-native-pipeline.sh 가 실행한다.
 # =============================================================
@@ -86,7 +86,9 @@ printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 c
 : > .agent-work/decisions.md
 printf '{"version":1,"files":["src/u01.txt","src/u02.txt","src/u03.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
 for u in 01 02 03; do
-  printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" > "$TMP/bin/test-$u"
+  # tamper-$u.sh: 테스트 픽스처 — 그 unit 의 targeted test 가 한 번 실행하고 지우는 스크립트(수용과 완료 사이의 상태 변조를 흉내 낸다)
+  printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" \
+    "[ ! -f \"$MOCK_STATE/tamper-$u.sh\" ] || { bash \"$MOCK_STATE/tamper-$u.sh\"; rm -f \"$MOCK_STATE/tamper-$u.sh\"; }" > "$TMP/bin/test-$u"
   chmod +x "$TMP/bin/test-$u"
 done
 cat > .agent-work/implementation-units.json <<EOF
@@ -449,29 +451,143 @@ n_row 01-intake | jq -e '.input_effective >= 1500 and .context_peak == 1000' >/d
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
 pass "N-누적. 요청별 컨텍스트는 T 미만·누적만 T 이상 → 유지"
 
-# (경계 재평가 — 저널 일치) unit 01 을 상한 꺼짐으로 마쳐(850000 < T, 유지) unit 02 요청이 나온 뒤, 그 요청을 치우고 상한 기본값으로 재실행 → unit 02 시작 전에 unit 01 의 증거로 교체
-export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
-SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "N-재평가/유지"
-unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
-discard; n_tree="$(jq -r '.last_completed_tree' .agent-work/worker-session.json)"
+# 경계 재평가 사례의 공통 준비: unit 01 을 상한 꺼짐으로 마쳐(850000 < T, 유지) unit 02 요청이 나온 뒤 그 요청을 치운다. 상한은 기본값(800000)으로 돌아오므로 다음 실행에서 재평가가 교체 조건을 충족한다.
+# n_tree = unit 01 의 완료 tree(저널 기록), N_LEDGER = 현재 native 원장
+N_LEDGER=.agent-work/.session-feature-worker.native.json
+n_recheck_setup() { # 사례
+  export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+  SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "$1/유지"
+  unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+  discard; n_tree="$(jq -r '.last_completed_tree' .agent-work/worker-session.json)"; n="$(req_count)"
+}
+n_interrupted_after_done() { # 테스트 픽스처: unit 01 의 done.json 뒤·저널 갱신 전에 중단됐고 unit 02 는 시작하지 않은 상태(저널 완료 기록 없음, units/02-drop 없음)
+  jq '.last_completed_unit_id = null | .last_completed_tree = null' .agent-work/worker-session.json > "$TMP/ws.json" && cp "$TMP/ws.json" .agent-work/worker-session.json
+  rm -rf .agent-work/units/02-drop
+}
+n_snapshot() { cp "$N_LEDGER" "$TMP/ledger.snap" && cp .agent-work/worker-session.json "$TMP/journal.snap"; }
+n_untouched() { # 사례 — 원장·저널이 스냅샷과 같고 은퇴 원장·handoff·새 요청이 없다
+  cmp -s "$N_LEDGER" "$TMP/ledger.snap" && cmp -s .agent-work/worker-session.json "$TMP/journal.snap" \
+    && [ ! -e "$N_LEDGER.gen1" ] && [ ! -e .agent-work/worker-handoff.json ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
+    || fail "$1: 원장·저널이 바뀌었거나 은퇴 원장·handoff·새 요청이 생김 (요청 $(req_count)개)"
+}
+
+# (경계 재평가 — 저널 일치) 그대로 재실행 → unit 02 시작 전에 unit 01 의 증거로 교체. 이어서 그 NEW 요청을 치우고 두 번 더 실행해도 다시 교체하지 않는다
+n_recheck_setup "N-재평가"
 run; expect_req 02-drop worker NEW "N-재평가"
 n_rotated "N-재평가"
 grep -qF '세션 교체 경계 재평가: unit 02-drop 시작 전 직전 unit 01-intake 의 증거로 교체한다' "$TMP/run.log" || fail "N-재평가: 재평가 로그가 없음"
 jq -e --arg t "$n_tree" '.last_completed_unit == "01-intake" and .next_unit == "02-drop" and .source_tree == $t' .agent-work/worker-handoff.json >/dev/null \
   || fail "N-재평가: handoff 가 직전 unit·저널의 완료 tree 를 가리키지 않음: $(cat .agent-work/worker-handoff.json)"
-pass "N-재평가. 경계 판단이 빠진 경계(설정 변경 뒤 재실행) → 다음 unit 시작 전 재평가로 교체, source tree = 저널의 완료 tree"
+for n_i in 1 2; do
+  discard; run; expect_req 02-drop worker NEW "N-재평가/반복 $n_i"
+done
+jq -e '.generation == 2 and (.rotations | length == 1)' .agent-work/worker-session.json >/dev/null && [ ! -e "$N_LEDGER.gen2" ] \
+  || fail "N-재평가: 재평가 반복에서 중복 교체됨: $(jq -c '{generation, rotations:(.rotations|length)}' .agent-work/worker-session.json)"
+pass "N-재평가. 경계 판단이 빠진 경계(설정 변경 뒤 재실행) → 다음 unit 시작 전 재평가로 교체(source tree = 완료 tree), 재실행 반복에도 세대 2·rotations 1건"
 
-# (경계 재평가 — 저널 뒤처짐) 저널 갱신 전에 중단된 상태(테스트 픽스처: 저널의 완료 기록을 null 로) → source tree = units/02-drop/before.tree
-export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
-SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "N-재평가2/유지"
-unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
-discard
-jq '.last_completed_unit_id = null | .last_completed_tree = null' .agent-work/worker-session.json > "$TMP/ws.json" && cp "$TMP/ws.json" .agent-work/worker-session.json
+# (경계 재평가 — 완료 직후 중단, 정상 재개) done.json 뒤·저널 갱신 전 중단 → source tree = unit 01 의 완료 tree 증거(done-tree.json, done.json 과 같은 completed_at)
+n_recheck_setup "N-재평가2"
+jq -e --arg t "$n_tree" --arg at "$(jq -r '.completed_at' .agent-work/units/01-intake/done.json)" '.version == 1 and .unit_id == "01-intake" and .tree == $t and .completed_at == $at' \
+  .agent-work/units/01-intake/done-tree.json >/dev/null || fail "N-재평가2: unit 01 의 완료 tree 증거가 done.json·저널과 묶이지 않음: $(cat .agent-work/units/01-intake/done-tree.json 2>/dev/null)"
+n_interrupted_after_done
 run; expect_req 02-drop worker NEW "N-재평가2"
 n_rotated "N-재평가2"
-jq -e --arg t "$(cat .agent-work/units/02-drop/before.tree)" '.last_completed_unit == "01-intake" and .source_tree == $t' .agent-work/worker-handoff.json >/dev/null \
-  || fail "N-재평가2: handoff source_tree 가 unit 02 의 시작 tree 가 아님: $(cat .agent-work/worker-handoff.json)"
-pass "N-재평가2. 저널 갱신 전 중단 → 재평가의 source tree 는 다음 unit 의 시작 tree"
+jq -e --arg t "$n_tree" '.last_completed_unit == "01-intake" and .source_tree == $t' .agent-work/worker-handoff.json >/dev/null \
+  || fail "N-재평가2: handoff source_tree 가 unit 01 의 완료 tree 가 아님: $(cat .agent-work/worker-handoff.json)"
+pass "N-재평가2. 완료 직후 중단(저널 갱신 전) → 재평가가 완료 tree 증거로 교체, 새 세대 handoff 검증 통과"
+
+# (경계 재평가 — 완료 직후 중단 + 외부 tree 변경) 재실행 시점의 tree 를 이관 기준으로 삼지 않는다 → 새 세대 handoff 검증에서 WORKER_SESSION_MISMATCH, 새 Agent 요청 없음
+n_recheck_setup "N-재평가-외부"
+n_interrupted_after_done
+echo "external edit" >> src/u02.txt
+run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
+  || fail "N-재평가-외부: 중단 뒤 바뀐 tree 위에서 fresh Agent 요청이 나감 (rc $RC, $(reason), 요청 $(req_count)개)"
+jq -e --arg t "$n_tree" '.source_tree == $t' .agent-work/worker-handoff.json >/dev/null \
+  || fail "N-재평가-외부: handoff source_tree 가 완료 tree 가 아님(재실행 시점 tree 를 인정함): $(cat .agent-work/worker-handoff.json)"
+pass "N-재평가-외부. 완료 직후 중단 + 외부 변경 → source tree 는 완료 tree, 새 세대 검증에서 WORKER_SESSION_MISMATCH(새 요청 없음)"
+
+# (경계 재평가 — 신뢰할 완료 tree 없음) 완료 tree 증거가 없는 체크포인트(이전 형식) + 저널 뒤처짐 → 교체하지 않고 같은 Agent RESUME
+n_recheck_setup "N-재평가-증거없음"
+n_interrupted_after_done
+rm -f .agent-work/units/01-intake/done-tree.json
+n_snapshot
+run; n_kept "N-재평가-증거없음"
+cmp -s "$N_LEDGER" "$TMP/ledger.snap" && [ ! -e "$N_LEDGER.gen1" ] && [ "$(jq -r '.generation' .agent-work/worker-session.json)" = 1 ] \
+  || fail "N-재평가-증거없음: 완료 tree 증거 없이 원장이 은퇴하거나 세대가 바뀜"
+grep -qF '완료 시점 tree 증거(units/01-intake/done-tree.json 또는 저널의 완료 기록)가 없다 — 자동 교체하지 않고 세션을 유지한다' "$TMP/run.log" || fail "N-재평가-증거없음: 교체 보류 로그가 없음"
+pass "N-재평가-증거없음. 완료 tree 증거·저널 완료 기록 둘 다 없음 → 자동 교체 없이 같은 Agent RESUME"
+
+# (경계 재평가 — 이전 형식 체크포인트 + 저널 일치) 완료 tree 증거가 없어도 저널이 unit 01 의 완료를 기록했으면 그 tree 로 교체
+n_recheck_setup "N-재평가-저널"
+rm -f .agent-work/units/01-intake/done-tree.json
+run; expect_req 02-drop worker NEW "N-재평가-저널"
+n_rotated "N-재평가-저널"
+jq -e --arg t "$n_tree" '.source_tree == $t' .agent-work/worker-handoff.json >/dev/null || fail "N-재평가-저널: handoff source_tree 가 저널의 완료 tree 가 아님"
+pass "N-재평가-저널. 완료 tree 증거 없음 + 저널 완료 기록 → 저널 tree 로 교체"
+
+# (경계 재평가 — 부모 세션 변경) 교체 조건을 충족해도 기존 원장의 부모 세션 검사를 먼저 한다 → WORKER_SESSION_MISMATCH, 원장·저널 불변
+n_recheck_setup "N-재평가-세션"
+n_snapshot
+RC=0; CLAUDE_CODE_SESSION_ID=sess-other bash "$RUN" > "$TMP/run.log" 2>&1 || RC=$?
+[ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] || fail "N-재평가-세션: 다른 메인 세션에서 멈추지 않음 (rc $RC, $(reason))"
+n_untouched "N-재평가-세션"
+pass "N-재평가-세션. 부모 세션 변경 + 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음"
+
+# (경계 재평가 — 세션 계약 변경) 워커 프롬프트가 바뀐 채 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변
+n_recheck_setup "N-재평가-계약"
+n_snapshot
+N_PROMPT="$TMP/repo/.claude/skills/feature/prompts/worker-unit.md"; cp "$N_PROMPT" "$TMP/worker-unit.md.orig"
+printf '\n(changed worker contract)\n' >> "$N_PROMPT"
+run; cp "$TMP/worker-unit.md.orig" "$N_PROMPT"
+[ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && grep -qF '워커 규칙·프롬프트 계약 지문' "$TMP/run.log" \
+  || fail "N-재평가-계약: 계약 변경으로 멈추지 않음 (rc $RC, $(reason))"
+n_untouched "N-재평가-계약"
+pass "N-재평가-계약. 세션 계약 변경 + 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음"
+
+# (경계 재평가 — 원장 상세 불일치) 부모 세션은 같고 원장의 project_root·agent 정의 해시·형식 버전 중 하나가 현재 전제와 다름 + 교체 조건 충족
+# → 요청 발행과 같은 원장 검사로 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음
+for n_f in '.project_root = "/elsewhere"' '.agent_definition_sha256 = "0000"' '.version = 99'; do
+  n_recheck_setup "N-재평가-원장($n_f)"
+  jq "$n_f" "$N_LEDGER" > "$TMP/ledger.t" && cp "$TMP/ledger.t" "$N_LEDGER"
+  n_snapshot
+  run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] || fail "N-재평가-원장($n_f): 원장 불일치로 멈추지 않음 (rc $RC, $(reason))"
+  n_untouched "N-재평가-원장($n_f)"
+done
+grep -qF 'native 세션 원장이 깨졌거나 key/role 이 다름' "$TMP/run.log" || fail "N-재평가-원장: 형식 불일치 사유가 요청 발행과 같은 검사의 문구가 아님"
+pass "N-재평가-원장. 원장 project_root·agent 정의 해시·형식 버전 불일치 + 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음"
+
+# (정상 완료 경계 — 원장 상세 불일치) unit 02 를 같은 Agent 로 850000 까지 쓰고, 그 결과를 받는 재실행 pass 의 targeted test 가 원장 project_root 를 바꾼다
+# (테스트 픽스처 — 수용과 완료 사이의 원장 변조. 자연 흐름에서는 수용 검사가 막는다) → 완료 경계의 교체가 원장을 은퇴시키기 전에 WORKER_SESSION_MISMATCH.
+# 원장(변조된 그대로)·저널 세대·handoff 불변, unit 03 요청 없음. 저널의 완료 기록(last_completed_*)은 교체 판단 전에 쓰이므로 비교에서 뺀다.
+reset_tree
+run; expect_req 01-intake worker NEW "N-완료-원장/01"
+SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N-완료-원장: unit01 dispatch 실패"
+run; expect_req 02-drop worker RESUME "N-완료-원장/02"
+SIM_USAGE_1="$N_BIG" SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-완료-원장: unit02 dispatch 실패"
+printf '%s\n' "jq '.project_root = \"/tampered\"' \"$TMP/repo/$N_LEDGER\" > \"$TMP/ledger.t2\" && cp \"$TMP/ledger.t2\" \"$TMP/repo/$N_LEDGER\"" > "$MOCK_STATE/tamper-02.sh"
+jq -S 'del(.last_completed_unit_id, .last_completed_tree)' .agent-work/worker-session.json > "$TMP/journal.snap"; n="$(req_count)"
+run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && grep -qF 'SESSION_LEDGER_MISMATCH' "$TMP/run.log" \
+  || fail "N-완료-원장: 완료 경계에서 원장 불일치로 멈추지 않음 (rc $RC, $(reason))"
+[ -f .agent-work/units/02-drop/done.json ] && [ "$(jq -r '.project_root' "$N_LEDGER")" = /tampered ] && [ ! -e "$N_LEDGER.gen1" ] && [ ! -e .agent-work/worker-handoff.json ] \
+  && [ "$(jq -S 'del(.last_completed_unit_id, .last_completed_tree)' .agent-work/worker-session.json)" = "$(cat "$TMP/journal.snap")" ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
+  || fail "N-완료-원장: 원장 은퇴·저널 세대 갱신·handoff·새 요청 중 하나가 생김 (요청 $(req_count)개)"
+pass "N-완료-원장. 정상 완료 경계의 교체 직전 원장 불일치(픽스처) → WORKER_SESSION_MISMATCH, 원장·저널 세대·handoff 불변, 새 요청 없음"
+
+# (native 재실행 pass — 다른 메인 세션) unit 02 결과(850000)가 준비된 뒤 다른 메인 세션에서 재실행 → 수용 단계가 NATIVE_OWNER_SESSION_MISMATCH 로 불수용.
+# 완료·교체까지 가지 않는다(부모 세션 검사 우회 없음): 원장·저널 불변, unit 02 완료 체크포인트·handoff·새 요청 없음
+reset_tree
+run; expect_req 01-intake worker NEW "N-재실행-세션/01"
+SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N-재실행-세션: unit01 dispatch 실패"
+run; expect_req 02-drop worker RESUME "N-재실행-세션/02"
+SIM_USAGE_1="$N_BIG" SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-재실행-세션: unit02 dispatch 실패"
+n_snapshot; n="$(req_count)"
+RC=0; CLAUDE_CODE_SESSION_ID=sess-other bash "$RUN" > "$TMP/run.log" 2>&1 || RC=$?
+[ "$RC" = 2 ] && [ "$(reason)" = NATIVE_RESULT_REJECTED ] && grep -qF 'NATIVE_OWNER_SESSION_MISMATCH' "$TMP/run.log" \
+  || fail "N-재실행-세션: 다른 메인 세션의 재실행 pass 가 불수용되지 않음 (rc $RC, $(reason))"
+cmp -s "$N_LEDGER" "$TMP/ledger.snap" && cmp -s .agent-work/worker-session.json "$TMP/journal.snap" && [ ! -e "$N_LEDGER.gen1" ] && [ ! -e .agent-work/worker-handoff.json ] \
+  && [ ! -e .agent-work/units/02-drop/done.json ] && [ "$(req_count)" = "$n" ] \
+  || fail "N-재실행-세션: 불수용인데 원장·저널이 바뀌었거나 완료·교체·새 요청이 생김"
+pass "N-재실행-세션. 다른 메인 세션의 native 재실행 pass → 수용 전 NATIVE_OWNER_SESSION_MISMATCH, 완료·교체 없음(원장·저널 불변, 새 요청 없음)"
 
 # (마지막 unit) unit 01·02 는 낮게, unit 03 은 850000 → unit 03 뒤에는 교체하지 않고 로그만, verify worker-fix 는 같은 Agent RESUME
 reset_tree; touch "$MOCK_STATE/fail-full"

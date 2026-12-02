@@ -529,7 +529,15 @@ role_ro VALIDATOR "validator-design-01-x" "design-validator-round-01" "$TMP/v5.j
 # R17: 부모 세션이 바뀜(/clear·세션 교체) → 묵시적 fresh 금지
 RC=0; ( set -e; source "$LOADER"; CLAUDE_CODE_SESSION_ID=sess-new run_readonly_json_role REVIEWER reviewer-a01 "impl-review-a01-round-03" "$SCHEMA" "$TMP/r4.json" p "" ) > "$TMP/last.log" 2>&1 || RC=$?
 [ "$RC" = 1 ] && grep -q NATIVE_PARENT_SESSION_LOST "$TMP/last.log" && [ ! -e "$ND/pending.json" ] || { cat "$TMP/last.log"; fail "R17: 부모 세션 소실인데 요청이 발행됨 (rc $RC)"; }
-pass "R19·R17. 검증자 매회 fresh / 리뷰어 attempt 단위 재개(SendMessage, 같은 agent id) / 부모 세션 소실 시 묵시적 fresh 금지"
+# R17b: 같은 메인 세션이어도 원장의 형식·project_root·agent 정의 해시가 현재 전제와 다르면 재개 요청을 내지 않는다(요청 발행의 공통 원장 검사)
+R17_LEDGER=.agent-work/.session-reviewer-a01.native.json; cp "$R17_LEDGER" "$TMP/r17.ledger"
+for r17 in '.version = 99|깨졌거나 key/role' '.project_root = "/elsewhere"|SESSION_LEDGER_MISMATCH' '.agent_definition_sha256 = "0000"|SESSION_LEDGER_MISMATCH'; do
+  jq "${r17%%|*}" "$TMP/r17.ledger" > "$R17_LEDGER"
+  RC=0; ( set -e; source "$LOADER"; run_readonly_json_role REVIEWER reviewer-a01 "impl-review-a01-round-03" "$SCHEMA" "$TMP/r4.json" p "" ) > "$TMP/last.log" 2>&1 || RC=$?
+  [ "$RC" = 1 ] && grep -qF "${r17#*|}" "$TMP/last.log" && [ ! -e "$ND/pending.json" ] || { cat "$TMP/last.log"; fail "R17b(${r17%%|*}): 원장이 현재 전제와 다른데 요청이 발행됨 (rc $RC)"; }
+done
+cp "$TMP/r17.ledger" "$R17_LEDGER"
+pass "R19·R17. 검증자 매회 fresh / 리뷰어 attempt 단위 재개(SendMessage, 같은 agent id) / 부모 세션 소실 시 묵시적 fresh 금지 / 원장 형식·project_root·정의 해시 불일치 시 재개 요청 없음"
 
 # ================= R27 이전 backend 세션의 묵시적 마이그레이션 금지 =================
 echo "11111111-2222-3333-4444-555555555555" > .agent-work/.session-reviewer-a09
