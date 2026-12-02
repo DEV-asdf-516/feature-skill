@@ -90,9 +90,10 @@ WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-100000
 # native Agent 런타임은 창 크기를 노출하지 않으므로 native 워커는 실제로 위 고정 임계치와 아래 절대 상한으로 판단한다.
 WORKER_SESSION_ROTATE_CONTEXT_RATIO="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}"
 # native Agent 워커 전용 절대 컨텍스트 상한(토큰): unit·세대·Agent 의 어느 호출 행이든 context_peak 이 이 값 이상이면 위 두 조건과 별개로 다음 unit 부터 교체한다.
-# 0 = 이 상한만 끈다(위 고정 임계치·비율 판단은 그대로). 기본 800000 은 초기 안전값이며 창 크기·비용의 최적값이 아니다.
-# 이 줄이 없는 기존 config.sh 에서도 800000 이다. 0 이상의 정수가 아니면 워커 호출 전에 env_error 로 멈춘다. claude CLI·codex 워커에는 적용하지 않는다.
-WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}"
+# 0 = 이 상한만 끈다(위 고정 임계치·비율 판단은 그대로). 기본 400000: 교체는 unit 경계에서만 일어나므로 다음 unit 이 자랄 여유(창 100만 기준 약 60만)를 남기고,
+# 모델 요청마다 다시 읽는 캐시 컨텍스트를 줄이는 값이다. 실측 최적값은 아니다 — README 의 비용 비교 실험으로 확인한다(2026-12-02 800000 → 400000).
+# 이 줄이 없는 기존 config.sh 에서도 400000 이다. 0 이상의 정수가 아니면 워커 호출 전에 env_error 로 멈춘다. claude CLI·codex 워커에는 적용하지 않는다.
+WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}"
 
 # --- 산출물 디렉터리 (저장소 루트 기준 상대 경로) ---
 WORK_DIR=".agent-work"

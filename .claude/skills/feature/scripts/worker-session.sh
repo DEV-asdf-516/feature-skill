@@ -106,7 +106,7 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   local row basis window ratio="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" hit=0
   if [ "$cli" = claude_native ]; then
     # 판단 시점에도 설정 형식을 확인한다 — native 요청 재실행 pass 는 호출 전 게이트(ensure_feature_worker_session)를 거치지 않고, 환경 변수는 실행마다 달라질 수 있다
-    cap="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}"
+    cap="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}"
     case "$cap" in ''|*[!0-9]*) env_error "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: '$cap'";; esac
     case "$ratio" in ''|*[!0-9.]*|.|*.*.*) env_error "WORKER_SESSION_ROTATE_CONTEXT_RATIO 가 소수가 아님: '$ratio'";; esac
     gen="$(jq -r '.generation // 1' "$journal")"; agent="$(jq -r '.agent_id // ""' "$nledger")"
@@ -230,7 +230,7 @@ worker_native_rotation_evidence() { # unit-id generation agent-id  → stdout JS
   local f="$WORK_DIR/usage.jsonl"
   if [ -f "$f" ]; then jq -R 'fromjson? | objects' "$f"; fi \
     | jq -cs --arg u "$1" --argjson g "$2" --arg a "$3" --arg t "${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" \
-        --arg r "${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" --arg c "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}" '
+        --arg r "${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" --arg c "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}" '
       [.[] | select(.role=="WORKER" and .backend=="claude_native" and .unit_id==$u and .worker_generation==$g and .agent_id==$a)] as $e
       | [$e[] | {label, w:.context_window, ws:.context_window_source,
                  o:(if (.context_peak|type)=="number" then .context_peak elif (.context_last_turn|type)=="number" then .context_last_turn else null end)}
@@ -314,8 +314,8 @@ ensure_feature_worker_session() {
   # native 워커의 절대 컨텍스트 상한 형식 검증 — 워커 요청을 새로 내는 모든 경로가 거치는 호출 전 게이트라 첫 호출(저널 생성) 전에도 모델 0회로 멈춘다.
   # WORKER_SESSION_ROTATE_INPUT_TOKENS 값(0 = 교체 비활성 포함)과 무관하다. 다른 backend 에서는 읽지 않는다.
   if [ "$backend" = claude_native ]; then
-    case "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}" in
-      ''|*[!0-9]*) env_error "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: '${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-800000}'";;
+    case "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}" in
+      ''|*[!0-9]*) env_error "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: '${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}'";;
     esac
   fi
   model="$(role_model WORKER)"; effort="$(role_effort WORKER)"
