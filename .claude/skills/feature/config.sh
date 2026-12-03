@@ -83,7 +83,10 @@ MAX_TEST_RETRIES=1       # 최종 테스트 실패 시 워커 재수정 허용 �
 #   native Agent: 그 unit·세대·Agent 의 모든 워커 호출 행의 context_peak(호출 안 본 모델 호출 컨텍스트의 최대값; 없으면 context_last_turn) 중
 #     하나라도 이 값(창 크기가 관측되면 아래 비율) 이상이거나 아래 절대 상한 이상이면 교체한다. 관측값이 하나도 없으면 판단 보류(세션 유지).
 # (input_effective 는 invocation 안 모든 model turn 의 누적 입력이라 컨텍스트 창 크기가 아니다 — 2026-10-27 매 unit 교체 사고)
-# 교체 시점은 unit 경계뿐이다. telemetry 가 없으면 임의 추정 없이 세션을 유지하며, 0 이면 교체 판단 전체를 하지 않는다. 기본 1,000,000 = 컨텍스트 창이 실제로 100만 토큰 수준일 때만.
+# 판단 시점은 unit 경계와, 모든 unit 완료 뒤 후속 워커 호출(verify-fix·check-fix·review-gap) 직전(그 지점의 기존 게이트가 결속한 tree 가 있을 때만 —
+#   그때는 unit 밖 호출 행·마지막 워커 호출까지 보고 그 지점부터 fresh 세션)뿐이다. telemetry 가 없으면 임의 추정 없이 세션을 유지하며,
+#   0 이면 교체 판단 전체(두 시점 모두)를 하지 않는다. 기본 1,000,000 = 컨텍스트 창이 실제로 100만 토큰 수준일 때만.
+# 아래 세 설정의 출처(환경 변수 env / 이 config.sh 의 줄 config / 기본값 default)와 읽은 config.sh 경로는 교체 로그와 rotations 의 thresholds_source 에 남는다.
 WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}"
 # 창 크기(usage.jsonl 의 context_window)까지 관측되면 고정 임계치 대신 이 비율로 판단한다: 관측 컨텍스트 / context_window ≥ 비율 → 다음 unit 부터 교체.
 # 창 크기를 모르면 위 고정 임계치, (claude CLI·codex 에서) 실측 자체가 없으면 input_per_turn 근사 + 고정 임계치(근사 사용은 로그에 남는다). 비활성은 위 값 0.

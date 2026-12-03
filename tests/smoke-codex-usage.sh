@@ -14,8 +14,8 @@
 #   E. usage 이벤트 없음/깨짐/usage:{}/정상+깨진 줄 혼재 → WARN + unknown 행 1개(과소 집계·0달러 없음), 피처 실행은 그대로 성공, 같은 invocation 재실행 없음
 #   F. invocation 별 usage 행 정확히 1개, stdout(events.jsonl)/stderr(stderr.log) 분리, -o 는 invocation 전용 임시 경로(provenance 유지)
 #   G. usage_summary: reported/estimated/combined/cost_unknown 분리
-#   H. gpt-6-astra 단문/장문(turn 별 272K 판정)·캐시 쓰기 별도율·가정 기록·음수 토큰·미등록 모델 unknown
-#   I. DONE 보고 줄·usage-summary.json 이 usage_summary 와 같은 숫자, by_cli/by_model
+#   H. gpt-6-astra 단문/장문 기준 초과 turn(turn 별 272K 판정 — 초과는 표준 단가 하한·미확정 turn 수)·캐시 쓰기 별도율·가정 기록·음수 토큰·미등록 모델 unknown
+#   I. DONE 보고 줄·usage-summary.json 이 usage_summary 와 같은 숫자, by_cli/by_model, 자식 호출 범위·메인 미관측, 섞인 backend 의 num_turns null·backend 별 합
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -111,7 +111,11 @@ rc="$(FAKE_USAGE_MODE=one run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "A: exit 0/DONE 기대, 실제 $rc/$(status)"; }
 [ "$(calls worker)" -eq 1 ] || fail "A: 워커 호출 1회가 아님"
 [ "$(row WORKER | wc -l | tr -d ' ')" = 1 ] || fail "F: 워커 invocation 1회에 usage 행이 1개가 아님: $(row WORKER)"
-[ "$(rowf WORKER '[.cli,.model,.schema_version,.source,.num_turns]|@csv')" = '"codex","gpt-5.6-luna",4,"codex-events",1' ] || fail "A: 워커 행 메타 불일치: $(row WORKER)"
+[ "$(rowf WORKER '[.cli,.model,.schema_version,.source,.num_turns]|@csv')" = '"codex","gpt-5.6-luna",5,"codex-events",1' ] || fail "A: 워커 행 메타 불일치: $(row WORKER)"
+# 모든 행의 공통 필드(backend·effort·prompt_bytes)와 워커 행의 전달 기록(delivery) — bytes 는 토큰 필드에 섞이지 않는다
+[ "$(rowf WORKER '[.backend, (.prompt_bytes > 0), (.prompt_bytes == .delivery.prompt_bytes), .delivery.call.reason, .delivery.call.attempt, .delivery.call.native_resume_pass, .delivery.rules.mode, .delivery.context.mode, .delivery.check_plan.mode]|@csv')" \
+  = '"codex_cli",true,true,"unit_implement",1,false,"full","full","none"' ] || fail "A: 워커 행의 공통 필드·delivery 가 다름: $(row WORKER)"
+[ "$(rowf REVIEWER '[.backend, (.prompt_bytes > 0), has("delivery")]|@csv')" = '"claude_cli",true,false' ] || fail "A: 리뷰어 행의 공통 필드가 다르거나 delivery 가 붙음: $(row REVIEWER)"
 [ "$(rowf WORKER '[.input_uncached,.cache_read,.cache_write,.input_effective,.output,.reasoning_output,.tokens_total]|@csv')" = '3000,6000,1000,10000,500,300,10500' ] || fail "A: 토큰 매핑 불일치: $(row WORKER)"
 [ "$(rowf WORKER '[.cost_usd,.cost_kind,((.estimated_cost_usd*100000000)|round),.pricing_basis,.exit_code,.success]|@csv')" = ',"estimated",157000,"openai-api-standard-2026-10-30",0,true' ] || fail "A: 비용 필드 불일치(luna 5.6: 3000*0.20 + 6000*0.02 + 1000*0.25(30분 캐시 쓰기) + 500*1.20 = 1570/1M): $(row WORKER)"
 [ "$(rowf WORKER '.pricing_assumptions | (index("cache_write_ttl=30m(assumed; TTL not observable in events)") != null) and (any(startswith("cache_write_rate=")) | not)')" = true ] || fail "A: luna 행의 가정 목록 불일치(TTL 30분 가정 있어야 하고 단가 미등록 가정은 없어야 함): $(row WORKER)"
@@ -124,7 +128,7 @@ jq -e 'select(.type=="turn.completed")' "$raw" >/dev/null && grep -q 'diag to st
 grep -q '^\.agent-work/units/01-intake/worker-result.json$' "$MOCK_STATE/o-args" || fail "F: 워커 -o 가 unit 결과 경로가 아님: $(cat "$MOCK_STATE/o-args")"
 ls .agent-work/reviews | grep -q 'invocation-.*\.tmp' && fail "F: invocation 임시 -o 파일이 남음"
 # claude 행(리뷰어)은 reported 비용 그대로, codex 전용 필드 null
-[ "$(rowf REVIEWER '[.cost_usd,.cost_kind,.estimated_cost_usd,.reasoning_output,.schema_version]|@csv')" = '0.25,"reported",,,4' ] || fail "A: claude 행 비용 provenance 불일치: $(row REVIEWER)"
+[ "$(rowf REVIEWER '[.cost_usd,.cost_kind,.estimated_cost_usd,.reasoning_output,.schema_version]|@csv')" = '0.25,"reported",,,5' ] || fail "A: claude 행 비용 provenance 불일치: $(row REVIEWER)"
 pass "A/F: 워커 invocation 당 usage 행 1개, input/cache/output/reasoning 매핑, luna 추정 비용 0.00157, reasoning 이중 가산 없음, events/stderr 분리, -o provenance 유지"
 
 # ===== 사례 G: usage_summary 비용 분리 (reviewer reported 0.25 + worker estimated 0.00152, 검증자(sol) 는 픽스처 단계 행) =====
@@ -195,8 +199,9 @@ pass "E: usage 이벤트 없음/깨짐/usage:{}/정상+깨진 줄 혼재 → WAR
 
 # ===== 사례 H: gpt-6-astra 단문/장문 구간, 캐시 쓰기 별도율, 가정 기록 (P0-4) — 러너 없이 recorder 직접 호출 =====
 #   단문 turn {input 10000, cached 6000, write 1000, output 500}: 3000*10 + 6000*1 + 1000*12.5 + 500*50 = 73500 /1M = 0.0735
-#   장문 turn {input 300000(>272K), cached 100000, write 50000, output 1000}: 150000*20 + 100000*2 + 50000*25 + 1000*75 = 4525000 /1M = 4.525
-#   같은 invocation 에 두 turn 이 섞이면 turn 별로 구간을 고른다(누적 입력으로 판정하지 않음): 0.0735 + 4.525 = 4.5985, long_context_turns 1
+#   장문 기준 초과 turn {input 300000(>272K), cached 100000, write 50000, output 1000}: 요청별 입력을 알 수 없어 장문 단가로 확정하지 않는다 —
+#     표준 단가 하한 150000*10 + 100000*1 + 50000*12.5 + 1000*50 = 2275000 /1M = 2.275, long_context_turns null, long_context_undetermined_turns 1
+#   같은 invocation 에 두 turn 이 섞이면 turn 별로 판정한다(누적 입력으로 판정하지 않음): 0.0735 + 2.275 = 2.3485, 미확정 turn 1
 reset_tree
 printf '{"type":"thread.started","thread_id":"t-h"}\n{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":6000,"cache_write_input_tokens":1000,"output_tokens":500,"reasoning_output_tokens":300}}\n' > "$TMP/side/astra-short.jsonl"
 printf '{"type":"thread.started","thread_id":"t-h"}\n{"type":"turn.completed","usage":{"input_tokens":300000,"cached_input_tokens":100000,"cache_write_input_tokens":50000,"output_tokens":1000,"reasoning_output_tokens":0}}\n' > "$TMP/side/astra-long.jsonl"
@@ -205,9 +210,12 @@ rec() { bash -c "source $LOADER; log_role_usage codex \"$1\" \"$2\" \"$3\" \"$4\
 rec VALIDATOR gpt-6-astra h-short "$TMP/side/astra-short.jsonl"; rec VALIDATOR gpt-6-astra h-long "$TMP/side/astra-long.jsonl"; rec REVIEWER gpt-6-astra h-mixed "$TMP/side/astra-mixed.jsonl"
 rowl() { jq -c --arg l "$1" 'select(.label==$l)' .agent-work/usage.jsonl; }
 [ "$(rowl h-short | jq -r '[.cost_kind,((.estimated_cost_usd*10000)|round),.long_context_turns,.pricing_basis]|@csv')" = '"estimated",735,0,"openai-api-standard-2026-10-30"' ] || fail "H(short): astra 단문 비용 불일치: $(rowl h-short)"
-[ "$(rowl h-long | jq -r '[.cost_kind,((.estimated_cost_usd*1000)|round),.long_context_turns]|@csv')" = '"estimated",4525,1' ] || fail "H(long): astra 장문 비용 불일치: $(rowl h-long)"
-[ "$(rowl h-mixed | jq -r '[((.estimated_cost_usd*10000)|round),.long_context_turns,.num_turns]|@csv')" = '45985,1,2' ] || fail "H(mixed): turn 별 구간 선택이 아님(누적 판정?): $(rowl h-mixed)"
-[ "$(rowl h-short | jq -r '.pricing_assumptions | (index("cache_write_ttl=30m(assumed; TTL not observable in events)") != null) and (any(startswith("long_context_tier=turn_proxy(per turn.completed input_tokens>272000")))')" = true ] || fail "H: 캐시 쓰기 TTL·장문 판정(turn_proxy) 가정이 기록되지 않음: $(rowl h-short)"
+[ "$(rowl h-short | jq -r '.long_context_undetermined_turns')" = 0 ] || fail "H(short): 기준 이하 turn 이 미확정으로 셈: $(rowl h-short)"
+[ "$(rowl h-long | jq -r '[.cost_kind,((.estimated_cost_usd*1000)|round),.long_context_turns,.long_context_undetermined_turns]|@csv')" = '"estimated",2275,,1' ] || fail "H(long): 기준 초과 turn 이 표준 단가 하한·미확정이 아님: $(rowl h-long)"
+[ "$(rowl h-long | jq -r '.pricing_assumptions | index("long_context_tier=undetermined(1 turn(s) input > 272000; per-request input not observable — standard tier used, estimate is a lower bound)") != null')" = true ] || fail "H(long): 하한 가정 문구가 없음: $(rowl h-long)"
+[ "$(rowl h-mixed | jq -r '[((.estimated_cost_usd*10000)|round),.long_context_turns,.long_context_undetermined_turns,.num_turns]|@csv')" = '23485,,1,2' ] || fail "H(mixed): turn 별 판정이 아님(누적 판정?): $(rowl h-mixed)"
+[ "$(rowl h-short | jq -r '.pricing_assumptions | (index("cache_write_ttl=30m(assumed; TTL not observable in events)") != null) and (index("long_context_tier=standard(every turn input <= 272000, so every request <= 272000)") != null)')" = true ] || fail "H: 캐시 쓰기 TTL·장문 판정(standard 확정) 가정이 기록되지 않음: $(rowl h-short)"
+[ "$(bash -c "source $LOADER; usage_summary" | jq -r '.long_context_undetermined_invocations')" = 2 ] || fail "H: 요약이 하한 추정 호출(h-long·h-mixed)을 세지 않음"
 [ "$(rowl h-short | jq -r '.pricing_assumptions | any(startswith("cache_write_rate="))')" = false ] || fail "H: astra 는 캐시 쓰기율이 등록돼 있는데 단가 가정이 붙음"
 # 음수 토큰 → 0 으로, 가격표 밖 모델은 unknown(0 달러 아님), usage 없음은 unknown 행(0 달러 아님 — 사례 E)
 printf '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":200,"cache_write_input_tokens":-5,"output_tokens":10}}\n' > "$TMP/side/neg.jsonl"
@@ -215,7 +223,7 @@ rec WORKER gpt-6-astra h-neg "$TMP/side/neg.jsonl"
 [ "$(rowl h-neg | jq -r '[.input_uncached,.cache_write,((.estimated_cost_usd*10000000)|round)]|@csv')" = '0,0,7000' ] || fail "H(neg): 음수 토큰 방지 실패: $(rowl h-neg)"
 rec WORKER gpt-9-future h-unknown "$TMP/side/astra-short.jsonl"
 [ "$(rowl h-unknown | jq -r '[.cost_kind,.estimated_cost_usd,.pricing_assumptions,.pricing_basis]|@csv')" = '"unknown",,,' ] || fail "H(unknown): 미등록 모델이 0 달러/추정으로 기록됨: $(rowl h-unknown)"
-pass "H: gpt-6-astra 단문 0.0735 / 장문(turn 입력 272K 초과) 4.525 / 혼합은 turn 별 구간, 캐시 쓰기 별도율·TTL 30분 가정 기록, 음수 토큰 0, 미등록 모델 unknown"
+pass "H: gpt-6-astra 단문 0.0735 확정 / 기준 초과 turn 은 표준 단가 하한 2.275·미확정 turn 수·하한 가정 / 혼합은 turn 별 판정, 캐시 쓰기 별도율·TTL 30분 가정 기록, 음수 토큰 0, 미등록 모델 unknown"
 
 # ===== 사례 I: 최종 보고(러너 DONE 로그·usage-summary.json)와 usage_summary 숫자 일치, by_cli/by_model 분리 =====
 reset_tree
@@ -226,8 +234,15 @@ summary="$(bash -c "source $LOADER; usage_summary")"
 line="$(grep '비용(usage_summary' "$TMP/run.log")" || fail "I: DONE 로그에 비용 보고 줄이 없음"
 case "$line" in *"Claude 보고 비용 \$0.25 (reported)"*"추정 비용(codex·claude native) \$0.0016 (API 표준 요금 기준 환산, estimated)"*"합계 추정 \$0.2516 (실제 청구액 아님)"*"추정 불가 0건(사용량 미관측 0건"*) ;; *) fail "I: 보고 줄의 숫자가 usage_summary 와 다름: $line";; esac
 case "$line" in *"claude=1건(reported \$0.25, estimated \$0"*"codex=1건(reported \$0, estimated \$0.0016"*) ;; *) fail "I: by_cli 분리 보고 없음: $line";; esac
+case "$line" in *"비용(usage_summary, 자식 호출 2건 — 메인 오케스트레이터 미관측)"*"중복 묶음 0행 / 실패 0건"*) ;; *) fail "I: 보고 줄에 자식 호출 범위·메인 미관측·중복·실패 건수가 없음: $line";; esac
+# 메인/자식 구분과 backend 별 num_turns: claude -p(num_turns 3, CLI 보고)와 codex exec(turn.completed 1)는 뜻이 달라 합치지 않는다
+[ "$(printf '%s' "$summary" | jq -r '[.scope, .main_orchestrator.status, .num_turns, .cache_read_per_turn, .duplicate_usage_rows, .failed_invocations]|@csv')" = '"child_invocations","unobserved",,,0,0' ] \
+  || fail "I: 범위·메인 미관측·섞인 backend 의 num_turns null 불일치: $summary"
+[ "$(printf '%s' "$summary" | jq -r '.num_turns_by_backend | [.claude_cli.num_turns, .claude_cli.invocations, .codex_exec.num_turns, .codex_exec.invocations, (.codex_exec.meaning == "turn.completed 이벤트 수")]|@csv')" = '3,1,1,1,true' ] \
+  || fail "I: num_turns_by_backend 불일치: $summary"
+[ "$(printf '%s' "$summary" | jq -r '[.by_role.WORKER.num_turns, (.by_role.WORKER.backends|join(","))]|@csv')" = '1,"codex_exec"' ] || fail "I: 한 backend 묶음의 num_turns 가 값이 아님: $summary"
 [ "$(printf '%s' "$summary" | jq -r '[.by_cli.codex.invocations,.by_cli.claude.invocations,.by_model["gpt-5.6-luna"].invocations,(.by_model["gpt-5.6-luna"].estimated_cost_usd*100000000|round),(.pricing_bases|join(","))]|@csv')" = '1,1,1,157000,"openai-api-standard-2026-10-30"' ] || fail "I: by_cli/by_model/pricing_bases 불일치: $summary"
-pass "I: DONE 보고(reported + estimated + combined 추정 + unknown 건수)가 usage_summary·usage-summary.json 과 같은 숫자, by_cli/by_model 분리"
+pass "I: DONE 보고(자식 호출 N건·메인 미관측, reported + estimated + combined 추정 + unknown·중복·실패 건수)가 usage_summary·usage-summary.json 과 같은 숫자, by_cli/by_model 분리, 섞인 backend num_turns null·backend 별 합"
 
 # ===== 사례 J (GOAL-6 P0-A): 등록 모델 전부 × short/long 요금표 전수 비교, 30m/12h 캐시 쓰기, 272,000/272,001 경계, 요청 전체 요율, 누적 비판정 =====
 price() { bash -c "source $LOADER; codex_model_pricing $1"; }
@@ -257,17 +272,17 @@ done
 # astra: uncached 10000-6000-1000-500 = 2500*10 + 6000*1 + 1000*12.5 + 500*25 + 500*50 = 25000+6000+12500+12500+25000 = 81000
 got="$(est '[{"i":10000,"c":6000,"w":1000,"w12":500,"o":500,"r":0}]' gpt-6-astra)"
 [ "$(printf '%s' "$got" | jq -r '[(.estimated_cost_usd*10000000|round),(.assumptions|any(startswith("cache_write_ttl=observed")))]|@csv')" = '810000,true' ] || fail "J: 30m/12h 분기 또는 캐시 쓰기 이중 과금: $got"
-# 경계: 272,000 은 short, 272,001 은 long — 요청(turn) 전체에 long 요율 (sol 5.6: 272000*4=1088000 vs 272001*8=2176008 /1M)
+# 경계: 272,000 은 표준 확정, 272,001 은 미확정 — 장문 요율로 확정하지 않고 표준 단가 하한 (sol 5.6: 272000*4=1088000, 272001*4=1088004 /1M)
 [ "$(est '[{"i":272000,"c":0,"w":0,"w12":0,"o":0,"r":0}]' gpt-5.6-sol | jq -r '[(.estimated_cost_usd*1000|round),.long_context_turns]|@csv')" = '1088,0' ] || fail "J: 272,000 이 short 가 아님"
-[ "$(est '[{"i":272001,"c":0,"w":0,"w12":0,"o":0,"r":0}]' gpt-5.6-sol | jq -r '[(.estimated_cost_usd*1000000|round),.long_context_turns]|@csv')" = '2176008,1' ] || fail "J: 272,001 이 요청 전체 long 요율이 아님"
+[ "$(est '[{"i":272001,"c":0,"w":0,"w12":0,"o":0,"r":0}]' gpt-5.6-sol | jq -r '[(.estimated_cost_usd*1000000|round),.long_context_turns,.long_context_undetermined_turns]|@csv')" = '1088004,,1' ] || fail "J: 272,001 이 표준 단가 하한·미확정이 아님"
 # 작은 turn 여럿의 합이 272K 를 넘어도 long 이 아니다(누적 판정 금지): 3×100,000 → 300000*4 = 1.2 (/1M)
 [ "$(est '[{"i":100000,"c":0,"w":0,"w12":0,"o":0,"r":0},{"i":100000,"c":0,"w":0,"w12":0,"o":0,"r":0},{"i":100000,"c":0,"w":0,"w12":0,"o":0,"r":0}]' gpt-5.6-sol | jq -r '[(.estimated_cost_usd*10|round),.long_context_turns]|@csv')" = '12,0' ] || fail "J: 누적 토큰으로 long 판정됨"
-[ "$(est "$fx" gpt-6-sol | jq -r '.assumptions | any(startswith("long_context_tier=turn_proxy"))')" = true ] || fail "J: turn_proxy 한계 가정이 없음"
+[ "$(est "$fx" gpt-6-sol | jq -r '.assumptions | any(startswith("long_context_tier=standard("))')" = true ] || fail "J: 기준 이하 turn 의 standard 확정 가정이 없음"
 # [리뷰 4] 12시간 캐시 쓰기만 있는 turn(w=0, w12>0) 에도 TTL 근거가 남는다(observed) — 금액: astra 2500*10+6000*1+200*25+500*50 = 25000+6000+5000+25000 = 61000 /1M
 got="$(est '[{"i":8700,"c":6000,"w":0,"w12":200,"o":500,"r":0}]' gpt-6-astra)"
 [ "$(printf '%s' "$got" | jq -r '[(.estimated_cost_usd*10000000|round),(.assumptions|any(startswith("cache_write_ttl=observed"))),(.assumptions|any(startswith("cache_write_ttl=30m")))]|@csv')" = '610000,true,false' ] || fail "J: 12h-only turn 의 TTL 근거가 빠짐: $got"
 [ "$(est '[{"i":1000,"c":0,"w":0,"w12":0,"o":10,"r":0}]' gpt-6-astra | jq -r '.assumptions|any(startswith("cache_write_ttl="))')" = false ] || fail "J: 캐시 쓰기 없는 turn 에 TTL 가정이 붙음"
-pass "J: 6종×short/long 요금표 전수 일치(null 없음, ×2/×1.5/×1.25/×2.5 규칙), fixture 6종 비용, 30m/12h 분기(12h-only TTL 근거 포함), 272,000/272,001 경계·요청 전체 요율, 누적 비판정"
+pass "J: 6종×short/long 요금표 전수 일치(null 없음, ×2/×1.5/×1.25/×2.5 규칙), fixture 6종 비용, 30m/12h 분기(12h-only TTL 근거 포함), 272,000 확정/272,001 미확정 하한, 누적 비판정"
 
 rm -rf "$TMP"
 echo "smoke-codex-usage: 전부 통과"

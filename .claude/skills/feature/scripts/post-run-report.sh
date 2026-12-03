@@ -9,7 +9,8 @@
 # 이 파일이 하는 일과 하지 않는 일:
 #   - 읽기만 한다: usage.jsonl(+ scripts/lib/telemetry.sh usage_summary 의 같은 숫자), run-state.json, fast-check/·units/<id>/unit-check/·risk-verify/ 의 history.jsonl,
 #     units/<id>/targeted-test.history.jsonl, reviews/verify.history.jsonl, reviews/impl-attempt-*/reviewer-round-*.json, cli-anomalies.jsonl,
-#     native-agent/origin-changes.jsonl(native 요청 중 원본 저장소 변경 경고 — native-agent-bridge.sh native_origin_check).
+#     native-agent/origin-changes.jsonl(native 요청 중 원본 저장소 변경 경고 — native-agent-bridge.sh native_origin_check),
+#     native-agent/requests/*.json(native 행의 수용 분류 — state·acceptance·rejection).
 #     그 파일들을 다시 쓰거나 지우지 않고, 프로덕션 코드·git index·계약 문서·승인 지문을 건드리지 않는다. 쓰는 파일은 보고서 하나뿐이다.
 #   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
 #     보고서를 치우고 다시 만들어도 같은 입력이면 같은 내용이 나온다(비용·이슈가 두 번 세어지지 않는다 — 매번 원본 기록에서 처음부터 집계한다).
@@ -25,7 +26,7 @@
 # =============================================================
 
 POST_RUN_REPORT="$WORK_DIR/post-run-report.json"
-POST_RUN_REPORT_VERSION=2
+POST_RUN_REPORT_VERSION=3
 
 _prr_jsonl() { # file... → JSON 객체로 읽히는 줄만 모은 배열. 읽지 못한 줄은 버리는 것이 아니라 _prr_corrupt 가 따로 센다(없는 파일 = 미관측)
   local f
@@ -72,8 +73,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
 
-  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes
-  local unit_hist=() test_hist=() d
+  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes native_requests
+  local unit_hist=() test_hist=() native_request_files=() d
   for d in "$WORK_DIR"/units/*/; do
     [ -d "$d" ] || continue
     unit_hist+=("${d}unit-check/history.jsonl"); test_hist+=("${d}targeted-test.history.jsonl")
@@ -89,6 +90,13 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   else
     usage_sum="$(usage_summary)" || return 1
   fi
+  # 보고서의 모든 행 기반 계산(cost(rows)·워커 수정 턴·리뷰어·model_invocations_total)은 usage_summary 와 같은 멱등 묶음(USAGE_JQ_DEFS usage_dedup)의 행을 쓴다.
+  # 위 임시 사본은 묶기 전 행이다 — usage_summary 가 duplicate_usage_rows 를 세려면 원 행이 필요하다.
+  usage_rows="$(jq -c "$USAGE_JQ_DEFS"' usage_dedup' <<< "$usage_rows")" || return 1
+  # native 요청 기록(수용 분류용) — 한 번에 읽는다. 디렉터리가 없거나 비어 있으면 빈 배열
+  for d in "$WORK_DIR"/native-agent/requests/*.json; do [ ! -f "$d" ] || native_request_files+=("$d"); done
+  native_requests='[]'
+  [ "${#native_request_files[@]}" -eq 0 ] || native_requests="$(jq -cs '[.[] | objects]' "${native_request_files[@]}")" || return 1
   unit_checks="$(_prr_jsonl ${unit_hist[@]+"${unit_hist[@]}"})" || return 1
   tests="$(_prr_jsonl ${test_hist[@]+"${test_hist[@]}"})" || return 1
   fast="$(_prr_jsonl "$WORK_DIR/fast-check/history.jsonl")" || return 1
@@ -108,12 +116,12 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   # worker_sessions 의 교체 기록: 저널(worker-session.json)의 rotations 를 그대로 옮긴다 — 저널이 없으면 빈 입력(/dev/null)을 읽어 [] 가 된다
   local journal="$WORK_DIR/worker-session.json"; [ -f "$journal" ] || journal=/dev/null
 
-  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg done_at "$done_at" \
+  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
     --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
-    --argjson risk_on "$(risk_verify_configured && echo true || echo false)" '
+    --argjson risk_on "$(risk_verify_configured && echo true || echo false)" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
     def cost(rows): {
       invocations: (rows | length),
@@ -124,7 +132,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
     };
     def pick_cost: {invocations, reported_cost_usd, estimated_cost_usd, combined_cost_usd_estimate, cost_unknown_invocations};
     # worker_sessions 의 세대·unit 지표 — usage_summary 묶음(metrics)의 값을 옮기기만 한다(다시 계산하지 않는다)
-    def pick_session: {invocations, api_requests: .num_turns, api_requests_unobserved_invocations: .num_turns_unobserved_invocations,
+    # api_requests 는 묶음의 행이 모두 claude_native 일 때만 num_turns(API 요청 수)다 — 다른 backend 의 num_turns 는 뜻이 달라 이 이름으로 옮기지 않는다
+    def pick_session: {invocations, api_requests: (if .backends == ["claude_native"] then .num_turns else null end), api_requests_unobserved_invocations: .num_turns_unobserved_invocations,
                        cache_read, cache_write, output, estimated_cost_usd, cost_unknown_invocations, usage_unobserved_invocations,
                        context_peak_max, context_compactions, compaction_pre_tokens_max};
     def tally(rows): {runs: (rows | length), pass: (rows | map(select(.status=="PASS")) | length), violation: (rows | map(select(.status=="VIOLATION")) | length),
@@ -132,6 +141,17 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
     def secs(rows): (rows | map(.duration_sec // 0) | add // 0);
     def bad(src): ($corrupt | map(select(.source==src) | .corrupt_lines) | add // 0);
     ($state[0]) as $st
+    # native 수용 분류: 묶은 native 행마다 요청 기록(request_id)으로 — 요청 없음 → request_missing / REJECTED → rejected / acceptance 있음 → accepted /
+    # VALIDATOR(수용 단계 없음) → no_accept_path / 그 밖 → consumed_not_accepted(게이트 중단·수용 전 중단)
+    | ($native_requests | map({key: (.request_id // ""), value: .}) | from_entries) as $req_by_id
+    | [$usage[] | select(usage_backend_key == "claude_native") | $req_by_id[.request_id // ""] as $r
+        | if $r == null then {class: "request_missing"}
+          elif $r.state == "REJECTED" then {class: "rejected", code: ($r.rejection.code // null)}
+          elif $r.acceptance != null then {class: "accepted"}
+          elif $r.role == "VALIDATOR" then {class: "no_accept_path"}
+          else {class: "consumed_not_accepted"} end] as $native_cls
+    | ($usage | map(.request_id // empty)) as $usage_request_ids
+    | ($native_requests | map(select(.state == "REJECTED" and ((.request_id // "") as $id | $usage_request_ids | index($id) | not)))) as $rejected_unbound
     | ($usage | map(select(.role=="WORKER"))) as $w
     | ($w | map(select((.label // "") | startswith("test-fix-")))) as $unit_fix
     | ($w | map(select((.label // "") | startswith("check-fix-")))) as $check_fix
@@ -157,6 +177,19 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
         },
         cost_summary: {
           source: "usage.jsonl — 러너가 띄운 child CLI invocation 만(대화형 오케스트레이터 자체 비용은 범위 밖). usage_summary 와 같은 집계",
+          scope: $sum.scope, main_orchestrator: $sum.main_orchestrator,
+          duplicate_usage_rows: $sum.duplicate_usage_rows, failed_invocations: $sum.failed_invocations,
+          pricing_assumptions: $sum.pricing_assumptions, num_turns_by_backend: $sum.num_turns_by_backend,
+          native_acceptance: {
+            accepted: ($native_cls | map(select(.class == "accepted")) | length),
+            consumed_not_accepted: ($native_cls | map(select(.class == "consumed_not_accepted")) | length),
+            no_accept_path: ($native_cls | map(select(.class == "no_accept_path")) | length),
+            rejected: ($native_cls | map(select(.class == "rejected")) | length),
+            rejected_codes: ($native_cls | map(select(.class == "rejected") | .code // empty) | unique),
+            request_missing: ($native_cls | map(select(.class == "request_missing")) | length),
+            rejected_unbound_requests: {requests: ($rejected_unbound | length), codes: ($rejected_unbound | map(.rejection.code // empty) | unique)},
+            note: "native 행(호출) 수의 분류다. rejected = 출처가 결속된 불수용 실행(사용량은 합계에 포함, 수용·성공 수에는 불포함) / rejected_unbound_requests = 사용량 출처 미결속 거부 요청(합계 미포함 — 건수만)"
+          },
           observed: (if ($usage | length) == 0 then null
                      else ($sum | {invocations, reported_cost_usd, estimated_cost_usd, combined_cost_usd_estimate, cost_unknown_invocations, usage_unobserved_invocations, pricing_bases}) end),
           # usage.jsonl 의 읽을 수 없는 줄 = 호출은 있었는데 비용·횟수를 읽지 못한 것. 그때 이 절의 모든 합계·횟수는 읽힌 줄만 센 하한값이다(빠진 줄을 0 달러로 더한 값이 아니다)
@@ -199,7 +232,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
                        | map({generation: (.key | tonumber)} + (.value | pick_session)),
           units: [$units[] as $id | ($sum.by_unit // {})[$id] | select(. != null) | {unit_id: $id} + pick_session],
           rotations: (($ws[0] // {}).rotations // []),
-          note: "native 워커 행만 세대·unit 표식(worker_generation·unit_id)을 갖는다 · 표식 없는 행(이 기능 이전 기록·다른 backend 의 워커·다른 역할)은 여기에 없다 · api_requests 는 num_turns 합이며 num_turns 가 null 인 행은 api_requests_unobserved_invocations 로 따로 센다"
+          note: "native 워커 행만 세대·unit 표식(worker_generation·unit_id)을 갖는다 · 표식 없는 행(이 기능 이전 기록·다른 backend 의 워커·다른 역할)은 여기에 없다 · api_requests 는 묶음의 행이 모두 claude_native 일 때만 num_turns 합(API 요청 수)이고 아니면 null 이며, num_turns 가 null 인 행은 api_requests_unobserved_invocations 로 따로 센다"
         },
         verification_summary: {
           unit: {

@@ -69,15 +69,23 @@ worker_unit_done_tree() { # unit-id
 
 # ---------- 세션 교체(회전): 논리적 워커는 하나, 물리적 CLI 세션만 unit 경계에서 교체 ----------
 # worker-handoff.json (schemas/worker-handoff.schema.json): 세션 이관 '제어' 정보만 담는다 — 구현 사실은 implementation-context.json 이다.
-# 교체는 unit 완료(targeted test PASS, done.json 확정) 직후에만 예약되고, 다음 세대의 첫 호출 전에
+# 교체는 unit 완료(targeted test PASS, done.json 확정) 직후 또는 모든 unit 완료 뒤 후속 워커 호출 직전에만 예약되고, 다음 세대의 첫 호출 전에
 # ensure_feature_worker_session 이 스키마·계약 지문·git tree 일치를 검증한 뒤에만 fresh 세션을 만든다.
+# version 1 = unit 경계(next_unit), version 2 = 후속 경계(next_site·source_evidence).
 worker_handoff_valid_file() { # handoff-path
   [ -f "$1" ] && jq -e '
-    type=="object" and ((keys - ["version","generation","last_completed_unit","next_unit","source_tree","contract_fingerprint","context_file"])|length)==0
-    and .version==1 and (.generation|type=="number" and .>=2)
-    and (.last_completed_unit|type=="string" and length>0) and (.next_unit|type=="string" and length>0)
+    type=="object" and (.generation|type=="number" and .>=2)
+    and (.last_completed_unit|type=="string" and length>0)
     and (.source_tree|type=="string" and test("^[0-9a-f]{40,64}$"))
-    and (.contract_fingerprint|type=="string" and length>0) and (.context_file|type=="string" and length>0)' \
+    and (.contract_fingerprint|type=="string" and length>0) and (.context_file|type=="string" and length>0)
+    and (if .version==1 then ((keys - ["version","generation","last_completed_unit","next_unit","source_tree","contract_fingerprint","context_file"])|length)==0
+           and (.next_unit|type=="string" and length>0)
+         elif .version==2 then ((keys - ["version","generation","last_completed_unit","next_site","source_tree","source_evidence","contract_fingerprint","context_file"])|length)==0
+           and (.next_site as $s | ["verify-fix","check-fix","review-gap"] | index($s)) != null
+           and (.source_evidence|type=="object" and ((keys - ["kind","ref"])|length)==0)
+           and (.source_evidence.kind as $k | ["approval","doc_gap","unit_done","fixer_round","check_fix","review_gap"] | index($k)) != null
+           and (.source_evidence.ref|type=="string" and length>0)
+         else false end)' \
     "$1" >/dev/null 2>&1
 }
 
@@ -89,8 +97,10 @@ worker_handoff_valid_file() { # handoff-path
 # native Agent 워커(claude_native): unit·세대·Agent 의 모든 WORKER 호출 행(worker_native_rotation_evidence)의 관측값(context_peak, 없으면 context_last_turn)으로
 # 비율(창 크기가 있을 때)·고정 임계치·native 절대 상한(WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS) 중 하나라도 충족한 행이 있으면 교체한다. 관측값이 하나도 없으면 판단 보류(세션 유지).
 # 증거는 append-only usage.jsonl 에 남으므로 경계 판단을 다시 해도 같은 결과다. 교체는 저널 세대 갱신과 같은 쓰기로 rotations 에 기록한다.
-maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [recheck]
-  local mode="${3:-}" entry=null ev="" gen="" agent="" cap=""
+# followup(세 번째 인자) = 모든 unit 완료 뒤 후속 워커 호출 직전(worker_rotation_followup_boundary): 넷째~여섯째 인자는 site·근거 kind·근거 ref 다.
+#   native 증거에 unit 밖(unit_id null) 행을 함께 넣고, claude CLI·codex 는 $WORK_DIR/last-worker-usage-label 의 행을 본다. 다음 unit 대신 site 로 handoff v2 를 쓴다.
+maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [recheck|followup] [site] [evidence-kind] [evidence-ref]
+  local mode="${3:-}" site="${4:-}" ev_kind="${5:-}" ev_ref="${6:-}" entry=null ev="" gen="" agent="" cap=""
   local journal="$WORK_DIR/worker-session.json" sid_file="$WORK_DIR/.session-$FEATURE_WORKER_SESSION"
   local handoff="$WORK_DIR/worker-handoff.json"
   local threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" observed next="" u old_gen new_gen fp
@@ -111,7 +121,7 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     case "$ratio" in ''|*[!0-9.]*|.|*.*.*) env_error "WORKER_SESSION_ROTATE_CONTEXT_RATIO 가 소수가 아님: '$ratio'";; esac
     gen="$(jq -r '.generation // 1' "$journal")"; agent="$(jq -r '.agent_id // ""' "$nledger")"
     if [ -n "$agent" ]; then
-      ev="$(worker_native_rotation_evidence "$1" "$gen" "$agent")" || env_error "세션 교체 판단: usage.jsonl 의 native 워커 증거 요약 실패"
+      ev="$(worker_native_rotation_evidence "$1" "$gen" "$agent" ${site:+include-unitless})" || env_error "세션 교체 판단: usage.jsonl 의 native 워커 증거 요약 실패"
     else
       ev='{"rows":0,"observed":0,"hit":false}'
     fi
@@ -121,14 +131,16 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     fi
     [ "$(printf '%s' "$ev" | jq -r '.hit')" = true ] || return 0
     basis="$(printf '%s' "$ev" | jq -r --arg u "$1" --arg g "$gen" --arg r "$ratio" --arg t "$threshold" --arg c "$cap" '
-      "context_peak(실측 최대, unit " + $u + " generation " + $g + " 호출 " + (.rows | tostring) + "건) " + (.trigger.tokens | tostring) + "tok ≥ "
+      "context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit " + $u + " generation " + $g + " 호출 " + (.rows | tostring) + "건) " + (.trigger.tokens | tostring) + "tok ≥ "
       + (.trigger as $tr | [$tr.reasons[] | if . == "ratio" then "비율 " + $r + "(창 " + ($tr.context_window | tostring) + "tok)"
-                                             elif . == "fixed_threshold" then "고정 임계치 " + $t + "tok(창 크기 관측 불가)"
+                                             elif . == "fixed_threshold" then "고정 임계치 " + $t + "tok(창 크기 관측 불가 — 비율 미적용)"
                                              else "native 절대 상한 " + $c + "tok" end] | join(" · "))')"
     hit=1
   else
     # 이 unit 에서 이 프로세스가 실제로 부른 마지막 워커 호출의 행만 본다 — 재개(워커 미호출)나 label 부재면 이전 unit 값을 재사용하지 않고 유지
+    # 후속 경계(followup)는 unit 밖 호출도 남는 마지막 워커 호출 label($WORK_DIR/last-worker-usage-label)을 본다
     local label_file="$WORK_DIR/units/$1/last-usage-label" label=""
+    [ "$mode" != followup ] || label_file="$WORK_DIR/last-worker-usage-label"
     [ -f "$label_file" ] && label="$(cat "$label_file")"
     if [ -z "$label" ]; then
       log "세션 교체 판단 보류 — unit $1 에서 이 실행이 부른 워커 호출이 없음(재개 경로). 이전 unit 의 telemetry 는 재사용하지 않는다"
@@ -162,7 +174,9 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     fi
   fi
   [ "$hit" -eq 1 ] || return 0
-  for u in $(unit_ids); do unit_done_valid "$u" || { next="$u"; break; }; done
+  if [ "$mode" = followup ]; then next="$site"
+  else for u in $(unit_ids); do unit_done_valid "$u" || { next="$u"; break; }; done
+  fi
   if [ -z "$next" ]; then
     if [ "$cli" = claude_native ] && [ "$mode" != recheck ]; then
       log "세션 교체 조건 충족($basis) — 다음 unit 이 없어 교체하지 않는다(마지막 unit $1)"
@@ -182,9 +196,12 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   if [ "$cli" = claude_native ]; then
     # 교체 기록(저널 rotations 항목) — 아래 저널 세대 갱신과 같은 쓰기로 붙는다. claude CLI·codex 는 entry 가 null 이라 저널 결과가 기존과 같다
     entry="$(printf '%s' "$ev" | jq -c --argjson from "$old_gen" --argjson to "$new_gen" --arg last "$1" --arg next "$next" --arg a "$agent" \
-      --argjson t "$threshold" --arg r "$ratio" --argjson c "$cap" --arg now "$(date '+%FT%T%z')" '
+      --argjson t "$threshold" --arg r "$ratio" --argjson c "$cap" --arg now "$(date '+%FT%T%z')" --arg mode "$mode" \
+      --argjson src "${ROTATE_SETTINGS_SOURCE_JSON:-null}" '
       {from_generation:$from, to_generation:$to, last_completed_unit:$last, next_unit:$next, agent_id:$a, reasons:.trigger.reasons,
-       thresholds:{rotate_input_tokens:$t, context_ratio:($r | tonumber), native_max_context_tokens:$c},
+       boundary:(if $mode == "followup" then "followup" else "unit" end)}
+      + (if $mode == "followup" then {next_site:$next} else {} end)
+      + {thresholds:{rotate_input_tokens:$t, context_ratio:($r | tonumber), native_max_context_tokens:$c}, thresholds_source:$src,
        observed:{context_peak:.peak.tokens, context_peak_label:.peak.label, context_last_turn:.last.context_last_turn,
                  context_window:.trigger.context_window, context_window_source:.trigger.context_window_source,
                  compactions:.compactions, compaction_pre_tokens:.compaction_pre_tokens},
@@ -192,9 +209,15 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   fi
   fp="$(jq -r '.contract_fingerprint' "$journal")"
   git cat-file -e "$2^{tree}" 2>/dev/null || env_error "세션 교체: 완료 tree 가 유효하지 않음: $2"
-  jq -n --argjson gen "$new_gen" --arg last "$1" --arg next "$next" --arg tree "$2" --arg fp "$fp" --arg ctx "$IMPL_CONTEXT_FILE" \
-    '{version:1, generation:$gen, last_completed_unit:$last, next_unit:$next, source_tree:$tree, contract_fingerprint:$fp, context_file:$ctx}' \
-    > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
+  if [ "$mode" = followup ]; then
+    jq -n --argjson gen "$new_gen" --arg last "$1" --arg site "$site" --arg tree "$2" --arg kind "$ev_kind" --arg ref "$ev_ref" --arg fp "$fp" --arg ctx "$IMPL_CONTEXT_FILE" \
+      '{version:2, generation:$gen, last_completed_unit:$last, next_site:$site, source_tree:$tree, source_evidence:{kind:$kind, ref:$ref}, contract_fingerprint:$fp, context_file:$ctx}' \
+      > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
+  else
+    jq -n --argjson gen "$new_gen" --arg last "$1" --arg next "$next" --arg tree "$2" --arg fp "$fp" --arg ctx "$IMPL_CONTEXT_FILE" \
+      '{version:1, generation:$gen, last_completed_unit:$last, next_unit:$next, source_tree:$tree, contract_fingerprint:$fp, context_file:$ctx}' \
+      > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
+  fi
   worker_handoff_valid_file "$handoff" || env_error "worker-handoff.json 이 스키마(schemas/worker-handoff.schema.json)와 다름"
   # 은퇴한 세션(claude 세션 파일 / codex 원장)은 지우지 않고 세대 접미사로 보존한다. 비워 두면 다음 호출이 fresh(--session-id / 새 exec)로 시작한다.
   case "$cli" in
@@ -206,7 +229,13 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     '.generation=$gen | .session_id=null | .session_bound=false | if $entry == null then . else .rotations = ((.rotations // []) + [$entry]) end' \
     "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal" \
     || env_error "worker-session.json 세대 갱신 실패"
-  log "Feature Worker 세션 교체 예약: $basis — generation $new_gen, unit $next 부터 fresh $cli 세션(계약 문서·context 색인 재주입)"
+  local from_where="unit $next 부터" settings_note=""
+  [ "$mode" != followup ] || from_where="$next 부터"
+  if [ -n "${ROTATE_SETTINGS_SOURCE_JSON:-}" ]; then
+    settings_note="$(printf '%s' "$ROTATE_SETTINGS_SOURCE_JSON" | jq -r '
+      " [설정 " + ([.settings | to_entries[] | select(.value.value != null) | "\(.key)=\(.value.value)(\(.value.source))"] | join(" ")) + ", config \(.config_file)]"' 2>/dev/null)" || settings_note=""
+  fi
+  log "Feature Worker 세션 교체 예약: $basis — generation $new_gen, $from_where fresh $cli 세션(계약 문서·context 색인 재주입)$settings_note"
 }
 
 # native 워커 원장 게이트(모델 0회·읽기 전용): 요청 발행(native_session_begin)과 같은 원장 검사(native_session_ledger_check)를 Feature Worker 세션 전제 확인과
@@ -226,12 +255,14 @@ worker_native_ledger_gate() { # 맥락 문구
 # 줄 단위로 읽어 JSON 객체인 줄만 쓴다 — 읽을 수 없는 줄 하나 때문에 증거 전체를 버리지 않는다. 파일이 없으면 행 0.
 # 행의 관측값 O = context_peak(숫자), 없으면 context_last_turn(숫자). 충족 사유: 창 크기(context_window > 0)가 있으면 O/창 ≥ 비율 → ratio, 없으면 O ≥ 고정 임계치 → fixed_threshold,
 # 그리고 절대 상한 > 0 이고 O ≥ 상한 → native_absolute_cap. 임계치·비율·상한은 호출자(maybe_rotate_feature_worker_session)가 검증한 설정 값이다.
-worker_native_rotation_evidence() { # unit-id generation agent-id  → stdout JSON 한 줄
+# 넷째 인자(include-unitless)가 있으면 unit_id 가 null 인 행(unit 밖 워커 호출)도 대상이다 — 후속 경계 판단용.
+worker_native_rotation_evidence() { # unit-id generation agent-id [include-unitless]  → stdout JSON 한 줄
   local f="$WORK_DIR/usage.jsonl"
   if [ -f "$f" ]; then jq -R 'fromjson? | objects' "$f"; fi \
     | jq -cs --arg u "$1" --argjson g "$2" --arg a "$3" --arg t "${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" \
-        --arg r "${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" --arg c "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}" '
-      [.[] | select(.role=="WORKER" and .backend=="claude_native" and .unit_id==$u and .worker_generation==$g and .agent_id==$a)] as $e
+        --arg r "${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}" --arg c "${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}" --arg nu "${4:-}" '
+      [.[] | select(.role=="WORKER" and .backend=="claude_native" and (.unit_id==$u or ($nu != "" and .unit_id==null))
+                    and .worker_generation==$g and .agent_id==$a and (.exit_code // 0) != 43)] as $e
       | [$e[] | {label, w:.context_window, ws:.context_window_source,
                  o:(if (.context_peak|type)=="number" then .context_peak elif (.context_last_turn|type)=="number" then .context_last_turn else null end)}
              | select(.o != null)
@@ -278,6 +309,73 @@ worker_rotation_boundary_recheck() { # unit-id
   maybe_rotate_feature_worker_session "$prev" "$src" recheck
 }
 
+# 후속 경계 판단(모델 0회): 모든 unit 완료 뒤 후속 워커 호출(verify-fix·check-fix·review-gap) 직전에 교체 임계치를 다시 본다.
+# 호출자 계약(feature-run.sh): ensure_feature_worker_session 통과 뒤 일반 문장으로 부른다(조건식 안이면 set -e 가 꺼진다). native 재실행 pass 분기에서는 부르지 않는다.
+# source tree 는 그 지점의 기존 게이트가 결속한 tree 만 쓴다 — 지금 잰 tree 는 결속 근거와 같을 때만 인정한다. 조건이 하나라도 아니면 사유를 남기고 세션을 유지한다.
+# 판단·은퇴·기록은 maybe_rotate_feature_worker_session(followup 모드)이 한다. 항상 0 이다(중단은 env_error·stop_need_user).
+worker_rotation_followup_boundary() { # site
+  local site="$1" journal="$WORK_DIR/worker-session.json" threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}"
+  local u last="" why="" backend record cur="" src="" kind="" ref="" d f
+  case "$threshold" in ''|*[!0-9]*) env_error "WORKER_SESSION_ROTATE_INPUT_TOKENS 가 정수가 아님: '$threshold'";; esac
+  [ "$threshold" -gt 0 ] || return 0
+  for u in $(unit_ids); do
+    unit_done_valid "$u" || { why="완료되지 않은 unit($u)"; break; }
+    last="$u"
+  done
+  if [ -z "$why" ]; then
+    backend="$(role_backend WORKER)" || env_error "WORKER backend 라우팅 실패"
+    case "$backend" in
+      claude_native) record="$(native_session_ledger "$FEATURE_WORKER_SESSION")";;
+      claude_cli) record="$WORK_DIR/.session-$FEATURE_WORKER_SESSION";;
+      *) record="$(codex_session_ledger "$FEATURE_WORKER_SESSION")";;
+    esac
+    if [ -z "$last" ] || [ ! -f "$journal" ] || [ "$(jq -r '.session_bound // false' "$journal")" != true ] || [ ! -f "$record" ]; then why="결속된 세션 없음"
+    elif native_pending_present; then why="진행 중 native 요청"
+    elif { [ -f "$WORKER_OUTCOME_GUARD" ] && jq -e '.active == true' "$WORKER_OUTCOME_GUARD" >/dev/null 2>&1; } \
+      || { [ -f "$BASELINE_GUARD" ] && jq -e '.active == true' "$BASELINE_GUARD" >/dev/null 2>&1; } \
+      || { [ -f "$WORK_DIR/units/$last/resolved-gap-repeated.json" ] && jq -e '.active == true' "$WORK_DIR/units/$last/resolved-gap-repeated.json" >/dev/null 2>&1; }; then
+      why="가드 활성"
+    elif [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_next_step)" = WAITING_USER ]; then why="사용자 대기 중"
+    fi
+  fi
+  if [ -z "$why" ]; then
+    cur="$(snapshot_worktree_tree)" || env_error "작업 트리 스냅샷 실패(후속 경계 교체 판단)"
+    case "$site" in
+      verify-fix)
+        if verify_approved_fingerprint >/dev/null 2>&1; then src="$cur"; kind=approval; ref="$WORK_DIR/approved.fingerprint"
+        else why="승인 지문 불일치"; fi;;
+      review-gap)
+        if jq -e 'has("worker_run")' "$DOC_GAP_RESUME" >/dev/null 2>&1; then why="이 gap 의 이전 워커 실행 기록 있음"
+        elif [ "$cur" = "$(doc_gap_field '.source_tree')" ]; then src="$cur"; kind=doc_gap; ref="$DOC_GAP_RESUME"
+        else why="doc-gap source tree 불일치"; fi;;
+      check-fix)
+        if [ "$(worker_unit_done_tree "$last" 2>/dev/null)" = "$cur" ]; then
+          src="$cur"; kind=unit_done; ref="$WORK_DIR/units/$last/done-tree.json"
+        fi
+        if [ -z "$src" ]; then
+          d="$(ls -d "$WORK_DIR"/reviews/impl-attempt-*/ 2>/dev/null | sort | tail -1)" || d=""   # 후보가 없으면 ls 실패(pipefail) — 빈 값
+          f="$([ -z "$d" ] || ls "$d"fixer-after-round-*.tree 2>/dev/null | sort | tail -1)" || f=""
+          if [ -n "$f" ] && [ "$(cat "$f")" = "$cur" ]; then src="$cur"; kind=fixer_round; ref="$f"; fi
+        fi
+        if [ -z "$src" ] && [ -f "$CHECK_FIX_PENDING" ] && jq -e '.active == false and .outcome == "DONE"' "$CHECK_FIX_PENDING" >/dev/null 2>&1; then
+          f="$WORK_DIR/$(jq -r '.tag' "$CHECK_FIX_PENDING")-after.tree"
+          if [ -f "$f" ] && [ "$(cat "$f")" = "$cur" ]; then src="$cur"; kind=check_fix; ref="$f"; fi
+        fi
+        if [ -z "$src" ] && [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_field '.worker_run.state // ""')" = DONE ] \
+          && [ "$(doc_gap_field '.worker_run.after_tree // ""')" = "$cur" ]; then
+          src="$cur"; kind=review_gap; ref="$DOC_GAP_RESUME"
+        fi
+        [ -n "$src" ] || why="결속된 tree 없음";;
+    esac
+  fi
+  if [ -n "$why" ]; then
+    log "후속 경계($site) 세션 교체 판단 보류 — $why"
+    return 0
+  fi
+  maybe_rotate_feature_worker_session "$last" "$src" followup "$site" "$kind" "$ref"
+  return 0
+}
+
 # 워커 호출 전 세션 전제 확정(모델 호출 0회). 호출자 계약: stop_need_user / env_error / log 가 정의돼 있다.
 #   저널 없음 + 이전 체계(unit 별 fresh 세션)의 흔적 또는 완료 unit 체크포인트 → 묵시적 마이그레이션 금지, 사용자에게.
 #     이어 돌리기로 결정했으면 $WORK_DIR/worker-session.migrate 파일을 만들고 재실행(마커는 1회 소비되고 새 세션 저널이 생긴다).
@@ -299,7 +397,7 @@ worker_handoff_gate_for_fresh() { # journal contract_fingerprint
       || stop_need_user WORKER_SESSION_MISMATCH "세션 이관 시점 tree($handoff_tree)와 현재 작업 트리($cur_tree)가 다르다 — 이관 전제 위에서만 fresh 세션을 만든다. 변경을 확인한 뒤 그 tree 로 명시적으로 되돌리고 재실행하거나, 의도한 변경이면 사용자가 재시작 방식을 명시하라. 자동 원복 없음"
     if [ "${_HANDOFF_VERIFIED_GEN:-}" != "$gen" ]; then   # run_unit·run_worker 가 각각 검증하므로 같은 세대는 한 번만 기록
       _HANDOFF_VERIFIED_GEN="$gen"
-      log "세션 이관 검증 통과 (generation $gen, next unit $(jq -r '.next_unit' "$WORK_DIR/worker-handoff.json")) — fresh 세션으로 계약 문서·context 색인을 다시 받는다"
+      log "세션 이관 검증 통과 (generation $gen, $(jq -r 'if .version == 2 then "next site \(.next_site)" else "next unit \(.next_unit)" end' "$WORK_DIR/worker-handoff.json")) — fresh 세션으로 계약 문서·context 색인을 다시 받는다"
     fi
   elif [ "$gen" -gt 1 ]; then
     # 교체된 세대인데 세대가 일치하는 이관 정보가 없다(handoff 삭제·변조) — 검증 없는 fresh 세션을 만들지 않는다

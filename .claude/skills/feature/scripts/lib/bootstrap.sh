@@ -32,8 +32,21 @@ case "$_feature_rt_rc" in
   *) echo "[FAIL] config.sh 를 읽을 수 없다: $FEATURE_SKILL_DIR/config.sh" >&2; exit 1 ;;
 esac
 unset _feature_rt_bad
+# 세션 교체 설정 세 개의 출처(env/config/default) — config.sh 를 읽기 전 환경에 있던 이름을 기억한다(교체 판단 로그·rotations 의 thresholds_source)
+_feature_rt_rot_names="WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_SESSION_ROTATE_CONTEXT_RATIO WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS"; _feature_rt_rot_env=" "
+for _feature_rt_name in $_feature_rt_rot_names; do [ -z "${!_feature_rt_name+x}" ] || _feature_rt_rot_env="$_feature_rt_rot_env$_feature_rt_name "; done
 source "$FEATURE_SKILL_DIR/config.sh"; _feature_rt_rc=$?
 [ "$_feature_rt_rc" -eq 0 ] || { echo "[FAIL] config.sh 를 읽는 중 실패(종료 코드 $_feature_rt_rc — 문법 오류, return N, 또는 마지막 명령의 실패): $FEATURE_SKILL_DIR/config.sh 를 고쳐라(마지막 명령은 0 으로 끝나야 한다. 예: '[ -f F ] && source F' 대신 'if [ -f F ]; then source F; fi')" >&2; exit 1; }
+# {config_file, settings:{<VAR>:{value: 문자열|null, source: env|config|default}}}. jq 가 실패하면 빈 값으로 두고 진행한다(교체 기능을 막지 않는다)
+ROTATE_SETTINGS_SOURCE_JSON="$(for _feature_rt_name in $_feature_rt_rot_names; do
+    _feature_rt_src=default
+    if [ "${_feature_rt_rot_env#* $_feature_rt_name }" != "$_feature_rt_rot_env" ]; then _feature_rt_src=env
+    elif grep -Eq "^[[:space:]]*(export[[:space:]]+)?$_feature_rt_name=" "$FEATURE_SKILL_DIR/config.sh"; then _feature_rt_src=config
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$_feature_rt_name" "$_feature_rt_src" "${!_feature_rt_name+set}" "${!_feature_rt_name-}"
+  done | jq -Rsc --arg f "$FEATURE_SKILL_DIR/config.sh" '{config_file:$f, settings:(split("\n") | map(select(length > 0) | split("\t")
+    | {key:.[0], value:{value:(if .[2] == "set" then .[3] else null end), source:.[1]}}) | from_entries)}' 2>/dev/null)" || ROTATE_SETTINGS_SOURCE_JSON=""
+unset _feature_rt_rot_names _feature_rt_rot_env _feature_rt_name _feature_rt_src
 # 설정 전용 config.sh 에는 설정 줄이 빠져 있을 수 있다. 로드 중에 읽히는 설정 — 아래 설정 가드가 검사하는 12개, 가드의 CORE_RULES_FILE,
 # 모듈 최상위가 읽는 WORK_DIR — 이 정의되지 않았으면 빈 값으로 정의해, set -u 진입점에서도 셸의 unbound variable 이 아니라 가드의 [FAIL] 로 끝나게 한다.
 # 셸 옵션은 바꾸지 않는다. 모두 정의돼 있으면 아무것도 하지 않는다(성공한 로드의 변수는 그대로다). 빠진 이름은 가드 뒤에서 한 번 더 확인한다.

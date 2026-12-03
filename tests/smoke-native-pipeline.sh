@@ -184,14 +184,18 @@ roles="$(jq -sr '[.[] | .role] | group_by(.) | map("\(.[0])=\(length)") | join("
 pass "P1. R01 종단 — 검증자×2·워커·check-fix·리뷰어 R1·수정자·리뷰어 R2 가 전부 native 로 DONE, 결과 없는 재실행은 같은 요청(리뷰어 attempt 유지), CLI 0회"
 
 # ---- P2·P3 공용: 리뷰어 Round 1 요청이 대기 중인 시점까지 다시 만든다(빠른 검사 없이) ----
-to_reviewer_r1() {
+reset_pipeline_state() {
   cd "$TMP/repo" || exit 1
   git checkout -q -- src
   rm -rf .agent-work/units .agent-work/implementation-context.json .agent-work/*.lock.json .agent-work/worker-baseline.tree .agent-work/worker-result.json .agent-work/review-impl.json \
     .agent-work/approved.fingerprint .agent-work/reviews/impl-attempt-* .agent-work/reviews/invalid-review.json .agent-work/.session-* .agent-work/worker-session.json .agent-work/usage.jsonl \
-    .agent-work/check-fix* .agent-work/fast-check .agent-work/doc-gap-resume.json .agent-work/notify-done.sent .agent-work/post-run-report.json .agent-work/state.json "$ND"
+    .agent-work/check-fix* .agent-work/fast-check .agent-work/doc-gap-resume.json .agent-work/notify-done.sent .agent-work/post-run-report.json .agent-work/state.json .agent-work/worker-handoff.json \
+    .agent-work/last-worker-usage-label "$ND"
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
   : > "$MOCK_LOG"; : > "$CLI_LOG"
+}
+to_reviewer_r1() {
+  reset_pipeline_state
   run; expect_req WORKER "01-core|worker" NEW "$1/워커"
   SIM_SIDE='echo "worker line" >> src/a.txt' sim_agent "$DONE_JSON" || fail "$1: 워커 dispatch 실패"; worker_agent="$SIM_LAST_AGENT"
   run; expect_req REVIEWER "|impl-review-a01-round-01" NEW "$1/리뷰어 R1"
@@ -282,6 +286,7 @@ run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P4/빈 decisions �
 pass "P4. 수정자 실행 중 계약 문서·리뷰 JSON 변경, decisions.md 기존 내용 변경·사용자 결정 추가·다른 라운드 기록 → NATIVE_STALE_REQUEST(자동 원복·재호출·세션 확정 없음), 정상 ACCEPT/REJECT/DEFER·메모 추가는 수용"
 
 # ================= P3. R22 리뷰어 DOC_GAP → 사용자 결정 → review-gap 워커 =================
+cp .agent-work/approach.md "$TMP/approach.before-p3"   # P3 이 approach.md 에 결정을 더하므로, P5·P6 이 합의 문서를 다시 검증받지 않고 시작하도록 보존
 to_reviewer_r1 P3
 sim_agent "$(issue DOC_GAP UNDECIDED_APPROACH "Map 과 선형 탐색 중 무엇인가" '["Map","선형 탐색"]')" || fail "P3: dispatch 실패"
 run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "P3: DOC_GAP 이 REVIEW_DOC_GAP 이 아님 (rc $RC, $(reason))"
@@ -302,5 +307,55 @@ run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P3: DONE 이 아님 (rc $R
 [ ! -s "$CLI_LOG" ] || fail "P3: claude/codex CLI 가 불림: $(cat "$CLI_LOG")"
 [ "$(jq -sr '[.[] | select(.role=="VALIDATOR" or .role=="DESIGNER")] | length' .agent-work/usage.jsonl)" = 0 ] || fail "P3: DOC_GAP 해결에 검증자·디자이너가 다시 불림"
 pass "P3. R22 — native 리뷰어 DOC_GAP → 사용자 결정 → review-gap 워커(같은 Agent 재개, unit 밖 호출 지점) → 새 리뷰 시도 APPROVE → DONE, 검증자·디자이너 0회"
+
+# ================= P5·P6. 후속 경계(check-fix·review-gap)의 세션 교체 =================
+# 교체 임계치(100)를 마지막 워커 호출의 컨텍스트(sim 전사: 2005)가 넘는다. unit 이 하나뿐이라 unit 경계에서는 교체가 없고, 결속된 source tree 를 가진 후속 호출 직전에만 교체한다.
+followup_rotation_assert() { # name site evidence-kind evidence-ref-suffix
+  local name="$1" site="$2" kind="$3" ref_suffix="$4" payload
+  jq -e --arg site "$site" --arg kind "$kind" --arg suffix "$ref_suffix" '.version == 2 and .generation == 2 and .last_completed_unit == "01-core" and .next_site == $site
+    and .source_evidence.kind == $kind and (.source_evidence.ref | endswith($suffix)) and (.source_tree | test("^[0-9a-f]{40,64}$")) and (has("next_unit") | not)' .agent-work/worker-handoff.json >/dev/null \
+    || fail "$name: handoff v2(next_site $site, 근거 $kind)가 아님: $(cat .agent-work/worker-handoff.json 2>/dev/null)"
+  [ "$(jq -r '.generation' .agent-work/worker-session.json)" = 2 ] || fail "$name: 저널 세대가 2 가 아님"
+  jq -e --arg site "$site" '.rotations | length == 1 and (.[0] | .boundary == "followup" and .next_site == $site and .last_completed_unit == "01-core")' .agent-work/worker-session.json >/dev/null \
+    || fail "$name: rotations 항목에 followup 경계·next_site($site)가 없음: $(jq -c '.rotations' .agent-work/worker-session.json)"
+  payload="$(req_get '.prompt_path')"
+  grep -qF '[IMPLEMENTATION CONTEXT]' "$payload" && grep -qF '"completed_units"' "$payload" || fail "$name: fresh 후속 호출 payload 에 문맥 블록 전문이 없음"
+  grep -q '워커 문맥 전달 \[.*\]: full — fresh 세션 최초 턴(후속 단계)' "$TMP/run.log" || fail "$name: 후속 호출의 문맥 전달 로그가 없음"
+  [ "$(req_get '.session_intent')" = NEW ] && [ "$(req_get '.resume_agent_id // empty')" = "" ] || fail "$name: fresh 워커 호출이 아님(session_intent $(req_get '.session_intent'))"
+}
+cat "$TMP/approach.before-p3" > .agent-work/approach.md; : > .agent-work/decisions.md
+reset_pipeline_state
+export WORKER_SESSION_ROTATE_INPUT_TOKENS=100
+run; expect_req WORKER "01-core|worker" NEW "P5/워커"
+SIM_SIDE='echo "BAD token by worker" >> src/a.txt' sim_agent "$DONE_JSON" || fail "P5: 워커 dispatch 실패"; p5_agent="$SIM_LAST_AGENT"
+run; expect_req WORKER "check-fix|check-fix-01" NEW "P5/check-fix"
+followup_rotation_assert "P5" check-fix unit_done "units/01-core/done-tree.json"
+SIM_SIDE="grep -v BAD src/a.txt > $TMP/a.clean; cat $TMP/a.clean > src/a.txt" sim_agent "$DONE_JSON" || fail "P5: check-fix dispatch 실패"
+[ "$SIM_LAST_TOOL" = Agent ] && [ "$SIM_LAST_AGENT" != "$p5_agent" ] || fail "P5: 새 세대 check-fix 가 새 Agent 가 아님"
+run; expect_req REVIEWER "|impl-review-a01-round-01" NEW "P5/리뷰어 R1"
+sim_agent "$APPROVE_JSON" || fail "P5: 리뷰어 dispatch 실패"
+run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P5: DONE 이 아님 (rc $RC, $(status) / $(reason))"
+unset WORKER_SESSION_ROTATE_INPUT_TOKENS
+pass "P5. check-fix 직전 교체 — 마지막 unit 의 done tree 결속 + 임계치 충족 → handoff v2(next_site check-fix)·rotations followup·fresh 워커 호출에 문맥 전문, 새 Agent 수용 뒤 DONE"
+
+cat "$TMP/approach.before-p3" > .agent-work/approach.md; : > .agent-work/decisions.md
+export WORKER_SESSION_ROTATE_INPUT_TOKENS=100
+to_reviewer_r1 P6
+p6_agent="$worker_agent"
+sim_agent "$(issue DOC_GAP UNDECIDED_APPROACH "Map 과 선형 탐색 중 무엇인가" '["Map","선형 탐색"]')" || fail "P6: dispatch 실패"
+run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "P6: DOC_GAP 이 REVIEW_DOC_GAP 이 아님 (rc $RC, $(reason))"
+tag="$(jq -r '.gaps[0].tag' .agent-work/doc-gap-resume.json)"
+printf -- '- [USER-QUESTION][scope=impl][%s] Map 과 선형 탐색 중 무엇인가 → Map\n' "$tag" >> .agent-work/decisions.md
+printf '\n## 결정 R-02 (REQUIRED)\nMap 을 쓴다.\n' >> .agent-work/approach.md
+run; expect_req WORKER "review-gap|review-gap" NEW "P6/review-gap 워커"
+followup_rotation_assert "P6" review-gap doc_gap "doc-gap-resume.json"
+grep -q 'REVIEW GAP CONTEXT\|사용자 결정' "$(req_get '.prompt_path')" || fail "P6: review-gap payload 에 사용자 결정 문맥이 없음"
+SIM_SIDE='echo "gap decision applied" >> src/a.txt' sim_agent "$DONE_JSON" || fail "P6: review-gap dispatch 실패"
+[ "$SIM_LAST_TOOL" = Agent ] && [ "$SIM_LAST_AGENT" != "$p6_agent" ] || fail "P6: 새 세대 review-gap 이 새 Agent 가 아님"
+run; expect_req REVIEWER "|impl-review-a02-round-01" NEW "P6/새 리뷰 시도"
+sim_agent "$APPROVE_JSON" || fail "P6: 리뷰어 dispatch 실패"
+run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P6: DONE 이 아님 (rc $RC, $(status) / $(reason))"
+unset WORKER_SESSION_ROTATE_INPUT_TOKENS
+pass "P6. review-gap 직전 교체 — 체크포인트 source tree 결속 + 임계치 충족 → handoff v2(next_site review-gap, 근거 doc_gap)·rotations followup·fresh 워커 호출에 문맥 전문, 새 Agent 수용 뒤 DONE"
 
 echo "[SMOKE OK] native pipeline"

@@ -68,7 +68,8 @@ EOS
 cat > "$TMP/bin/full-test" <<'EOS'
 #!/usr/bin/env bash
 echo full-test >> "$MOCK_LOG"
-[ ! -f "$MOCK_STATE/fail-full" ] || { rm -f "$MOCK_STATE/fail-full"; echo "full test failed"; exit 1; }
+# touch-on-fail: 실패하는 실행이 범위 안 파일을 고친다(TEST/LINT 가 작업 트리를 바꿔 승인 지문이 어긋난 상태를 흉내 낸다 — 한 번만)
+[ ! -f "$MOCK_STATE/fail-full" ] || { rm -f "$MOCK_STATE/fail-full"; [ ! -f "$MOCK_STATE/touch-on-fail" ] || { rm -f "$MOCK_STATE/touch-on-fail"; echo "touched by test" >> src/u03.txt; }; echo "full test failed"; exit 1; }
 EOS
 chmod +x "$TMP/bin/claude" "$TMP/bin/codex" "$TMP/bin/full-test"
 sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|; \
@@ -232,9 +233,15 @@ run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "A: verify worker-fix 수�
 jq -e '(.by_unit | .["01-intake"].invocations == 1 and .["02-drop"].invocations == 1 and .["03-reassign"].invocations == 1)
   and .by_worker_generation["1"].invocations == 4 and has("cache_write") and (.by_worker_generation["1"] | has("cache_write") and has("context_peak_max") and has("num_turns_unobserved_invocations"))' \
   .agent-work/usage-summary.json >/dev/null || fail "A: usage-summary.json 의 by_unit·by_worker_generation·cache_write 가 맞지 않음: $(jq -c '{by_unit, by_worker_generation}' .agent-work/usage-summary.json)"
-jq -e '.version == 2 and (.worker_sessions.generations | length == 1 and .[0].generation == 1 and .[0].invocations == 4)
+jq -e '.version == 3 and (.worker_sessions.generations | length == 1 and .[0].generation == 1 and .[0].invocations == 4)
   and ([.worker_sessions.units[].unit_id] == ["01-intake","02-drop","03-reassign"]) and .worker_sessions.rotations == []' .agent-work/post-run-report.json >/dev/null \
   || fail "A: post-run-report.json 의 버전·worker_sessions 가 맞지 않음: $(jq -c '{version, worker_sessions}' .agent-work/post-run-report.json)"
+# 세대 묶음은 native 워커 행뿐이라 api_requests 는 그 묶음의 num_turns 그대로다. 수용된 워커 호출 4건은 accepted 로 분류된다
+jq -e --slurpfile s .agent-work/usage-summary.json '.worker_sessions.generations[0].api_requests == $s[0].by_worker_generation["1"].num_turns
+  and $s[0].by_worker_generation["1"].backends == ["claude_native"] and .cost_summary.scope == "child_invocations" and .cost_summary.main_orchestrator.status == "unobserved"
+  and .cost_summary.duplicate_usage_rows == 0 and .cost_summary.num_turns_by_backend.claude_native.invocations == 4
+  and (.cost_summary.native_acceptance | .accepted == 4 and .consumed_not_accepted == 0 and .rejected == 0 and .request_missing == 0)' .agent-work/post-run-report.json >/dev/null \
+  || fail "A: 보고서의 api_requests·자식 호출 범위·native 수용 분류가 맞지 않음: $(jq -c '{g: .worker_sessions.generations, c: (.cost_summary | {scope, duplicate_usage_rows, num_turns_by_backend, native_acceptance})}' .agent-work/post-run-report.json)"
 pass "A. R16 — unit 01(NEW)→02→03(같은 Agent 재개) + verify worker-fix 가 exit 42 를 거쳐 DONE, 결과 없는 재실행은 같은 요청 재제시, 워커 CLI 0회"
 
 # ================= B. 범위 위반 =================
@@ -258,6 +265,7 @@ n="$(req_count)"
 run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_OUTCOME_UNCERTAIN ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
   || fail "C: 미복구 재실행이 새 요청을 만들거나 다른 사유로 끝남 (rc $RC, $(reason), 요청 $(req_count)개)"
 [ ! -e .agent-work/.session-feature-worker.native.json ] || fail "C: 수용되지 않은 턴의 세션이 확정됨"
+jq -se 'length == 1 and .[0].state == "CONSUMED" and (.[0] | has("acceptance") | not)' "$ND/requests"/*.json >/dev/null || fail "C(G0): 소비됐지만 수용되지 않은 요청에 수용 표식이 있음"
 pass "C. R15 — 유효 결과 없이 코드 변경 → WORKER_OUTCOME_UNCERTAIN, 가드 기록, 자동 재호출·원복·세션 확정 없음"
 
 # ================= D. test-fix 턴 =================
@@ -273,6 +281,84 @@ run; expect_req 02-drop worker RESUME "D/unit02"
 [ "$(grep -c '^test-01$' "$MOCK_LOG")" = 2 ] && [ -f .agent-work/units/01-intake/done.json ] && [ -f .agent-work/units/01-intake/test-fix-01-result.json ] \
   || fail "D: 수정 턴 수용 뒤 재검증(총 2회)·unit 완료가 아님"
 pass "D. test-fix — targeted test 실패 → test-fix-01 요청(같은 Agent 재개), 결과 없는 재실행은 테스트를 다시 돌리지 않음, 수용 뒤 재검증"
+
+# ================= G2. native 정상 수용 뒤 전달 사슬 — 같은 unit 은 규칙 short·문맥 same, 새 unit 은 문맥 delta, 압축 관측(불명 포함)은 full =================
+ctx_block() { sed -n '/^\[IMPLEMENTATION CONTEXT\]$/,/^\[\/IMPLEMENTATION CONTEXT\]$/p' "$1" | sed '1d;$d'; }   # payload 의 ${IMPL_CONTEXT} 자리
+G2_W01='{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[{"kind":"REUSE","subject":"Ticket.isAssignable","note":"worker-note"},{"kind":"ENTRY_POINT","subject":"Ticket.assign","note":"entry"}],"remove":[]}}'
+G2_F01='{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[{"kind":"REUSE","subject":"Ticket.isAssignable","note":"fix-note"},{"kind":"INVARIANT","subject":"Ticket.version","note":"inv"}],"remove":[{"kind":"ENTRY_POINT","subject":"Ticket.assign"}]}}'
+# G2-1(V1): unit 01 NEW → 수용 → targeted test 실패 → test-fix-01 은 규칙 short·문맥 same(문맥 JSON 없음), 요청 수는 사례 D 와 같다
+reset_tree; touch "$MOCK_STATE/fail-test-01"
+run; expect_req 01-intake worker NEW "G2-1"
+g2_base="$(ctx_block "$(req_get '.prompt_path')")"
+jq -e '.completed_units == [] and .facts == []' <<<"$g2_base" >/dev/null || fail "G2-1: unit 01 최초 턴의 문맥이 전문(빈 문맥)이 아님: $g2_base"
+SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$G2_W01" || fail "G2-1: dispatch 실패"
+run; expect_req 01-intake test-fix-01 RESUME "G2-1/test-fix"
+p="$(req_get '.prompt_path')"
+! grep -q '\[RULES RECHECK' "$p" && ctx_block "$p" | head -1 | grep -q '^\[문맥 생략 — 직전 턴과 같음\] snapshot [0-9a-f]\{12\}$' && ! ctx_block "$p" | grep -q '"completed_units"' \
+  || fail "G2-1: test-fix-01 payload 가 규칙 short·문맥 same 이 아님: $(ctx_block "$p")"
+grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: short — 같은 작업 단위의 후속 턴' "$TMP/run.log" && grep -q '워커 문맥 전달 (unit 01-intake) \[test-fix-01\]: same — ' "$TMP/run.log" \
+  || fail "G2-1: 규칙·문맥 전달 로그가 short·same 이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
+[ "$(req_count)" = 2 ] || fail "G2-1: 자식 요청 수가 사례 D 와 다름($(req_count))"
+# G2-2(V2·V7·V12): 수용 뒤 unit 02 는 규칙 full(작업 단위 변경) + 문맥 delta — updates(같은 키 교체·remove 포함)를 unit 01 직후 snapshot 에 적용한 결과 == canonical
+SIM_SIDE='echo "fix 01" >> src/u01.txt' sim_agent "$G2_F01" || fail "G2-2: test-fix dispatch 실패"
+run; expect_req 02-drop worker RESUME "G2-2"
+p="$(req_get '.prompt_path')"
+grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 작업 단위 변경' "$p" && ctx_block "$p" | head -1 | grep -q '^\[문맥 변화분\] base ' \
+  && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: delta — ' "$TMP/run.log" || fail "G2-2: unit 02 payload 가 규칙 full + 문맥 delta 가 아님: $(ctx_block "$p")"
+g2_applied="$(ctx_block "$p" | tail -1 | jq -Sc --argjson base "$g2_base" '
+  reduce .[] as $unit ($base.facts; reduce $unit.updates[] as $u (.;
+    reduce ($u.remove // [])[] as $r (.; map(select((.kind == $r.kind and .subject == $r.subject) | not)))
+    | reduce ($u.upsert // [])[] as $f (.; {kind:$f.kind, subject:$f.subject, note:$f.note, source_unit:$unit.unit_id} as $n
+        | if any(.[]; .kind == $f.kind and .subject == $f.subject) then map(if .kind == $f.kind and .subject == $f.subject then $n else . end) else . + [$n] end)))')"
+[ -n "$g2_applied" ] && [ "$g2_applied" = "$(jq -Sc '.facts' .agent-work/implementation-context.json)" ] && [ "$(jq -r '[.facts[].note] | join(",")' .agent-work/implementation-context.json)" = "fix-note,inv" ] \
+  || fail "G2-2: delta 를 base 에 적용한 결과가 canonical 과 다름: $g2_applied / $(jq -c '.facts' .agent-work/implementation-context.json)"
+[ "$(req_count)" = 3 ] || fail "G2-2: 자식 요청 수가 사례 D 와 다름($(req_count))"
+# G0(V10·V5 일부): 수용된 두 워커 행의 공통 필드와 전달 기록(delivery) — 요청 발행 때 잰 값을 재실행 pass 가 복원(native_resume_pass=true). 수용 표식은 수용된 요청에만
+# native 행의 prompt_bytes 는 요청 payload 파일(역할 프롬프트 + 인계 안내·결과 스키마)의 bytes 라 렌더링한 워커 프롬프트(delivery.prompt_bytes)보다 크다
+[ "$(jq -sc '[.[] | select(.role == "WORKER") | [.backend, (.prompt_bytes > 0), .delivery.call.stage, .delivery.call.reason, .delivery.call.attempt, .delivery.call.native_resume_pass,
+    .delivery.rules.mode, .delivery.context.mode, .delivery.reference.mode, (.delivery.context.bytes > 0), (.prompt_bytes > .delivery.prompt_bytes)]]' .agent-work/usage.jsonl)" \
+  = '[["claude_native",true,"worker","unit_implement",1,true,"full","full","full",true,true],["claude_native",true,"test-fix-01","unit_test_fix",1,true,"short","same","omitted",true,true]]' ] \
+  || fail "G0: 워커 행의 backend·prompt_bytes·delivery 가 다름: $(jq -sc '[.[] | select(.role == "WORKER") | {backend, prompt_bytes, delivery}]' .agent-work/usage.jsonl)"
+[ "$(jq -sc '[.[] | {label:(.label | sub("-[0-9]{8}-[0-9]{6}$"; "")), state, accepted:has("acceptance")}] | sort_by([.label, .state])' "$ND/requests"/*.json)" \
+  = '[{"label":"test-fix-01","state":"CONSUMED","accepted":true},{"label":"worker","state":"CONSUMED","accepted":true},{"label":"worker","state":"PREPARED","accepted":false}]' ] \
+  || fail "G0: 수용 표식이 수용된 요청에만 있지 않음: $(jq -sc '[.[] | {label, state, acceptance}]' "$ND/requests"/*.json)"
+pass "G2-1/2. native 정상 수용 뒤 같은 unit test-fix 는 규칙 short·문맥 same, 다음 unit 은 규칙 full + 문맥 delta(적용 결과 == canonical), 요청 수 불변"
+# G2-3·G2-4(V3·V4): 캡처의 compaction_observed 가 true 이거나 없으면 다음 턴(같은 unit test-fix·다음 unit)은 규칙·문맥 full.
+# 압축 레코드는 교체 임계치 미만의 작은 요청이라 unit 경계 교체가 없다(다음 unit 도 같은 Agent RESUME — 압축 관측 자체는 교체 사유가 아니다).
+G2_COMPACT='{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"auto","preTokens":3000}}'
+for g2_next in test-fix next-unit; do
+  for g2_cap in true missing; do
+    g2="G2-$g2_next-$g2_cap"
+    reset_tree; [ "$g2_next" = next-unit ] || touch "$MOCK_STATE/fail-test-01"
+    run; expect_req 01-intake worker NEW "$g2"
+    if [ "$g2_cap" = true ]; then
+      SIM_MID="$G2_COMPACT" SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "$g2: dispatch 실패"
+      jq -e '.compaction_observed == true' "$ND/results/$(req_get '.request_id').capture.json" >/dev/null || fail "$g2: 픽스처 — 캡처의 compaction_observed 가 true 가 아님"
+    else
+      SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "$g2: dispatch 실패"
+      g2_capf="$ND/results/$(req_get '.request_id').capture.json"
+      jq 'del(.compaction_observed)' "$g2_capf" > "$g2_capf.tmp" && mv "$g2_capf.tmp" "$g2_capf" || fail "$g2: 픽스처 — 캡처 필드 삭제 실패"
+    fi
+    run
+    if [ "$g2_next" = test-fix ]; then
+      expect_req 01-intake test-fix-01 RESUME "$g2"
+      grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 직전 워커 호출에서 컨텍스트 압축 관측' "$(req_get '.prompt_path')" \
+        || fail "$g2: test-fix 에 규칙 원문(압축 관측)이 재전달되지 않음"
+      g2_log='워커 문맥 전달 (unit 01-intake) \[test-fix-01\]: full — 직전 워커 호출에서 컨텍스트 압축 관측'
+    else
+      expect_req 02-drop worker RESUME "$g2"
+      [ ! -e .agent-work/worker-handoff.json ] || fail "$g2: 픽스처 — 압축 사례에서 세션이 교체됨"
+      grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "$g2: 다음 unit 의 규칙 사유가 작업 단위 변경이 아님"
+      g2_log='워커 문맥 전달 (unit 02-drop) \[worker\]: full — 직전 워커 호출에서 컨텍스트 압축 관측'
+    fi
+    p="$(req_get '.prompt_path')"
+    ! grep -q '\[문맥 변화분\]\|\[문맥 생략' "$p" && ctx_block "$p" | grep -q '"completed_units"' || fail "$g2: 문맥이 전문이 아님: $(ctx_block "$p")"
+    grep -q "$g2_log" "$TMP/run.log" || fail "$g2: 문맥 전달 로그가 압축 관측 full 이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
+    [ "$g2_cap" = true ] && g2_val=true || g2_val=null
+    grep -q "컨텍스트 압축 관측 — 다음 워커 턴에 규칙 원문 재전달 (캡처의 compaction_observed=$g2_val)" "$TMP/run.log" || fail "$g2: 캡처 값을 밝힌 압축 관측 로그가 없음"
+  done
+done
+pass "G2-3/4. 캡처 compaction_observed true·누락 → 같은 unit test-fix 와 다음 unit 모두 규칙·문맥 full(delta·same 없음), 세션 교체 없음"
 
 # ================= E. R18 세대 교체 =================
 reset_tree
@@ -294,6 +380,50 @@ run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_coun
   || fail "E: 변조된 handoff 로 fresh Agent 요청이 나감 (rc $RC, $(reason), 요청 $(req_count)개)"
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS
 pass "E. R18 — 유효한 handoff 뒤에만 새 Agent(재실행 pass 는 source tree 대조에 안 걸림), 변조된 handoff → WORKER_SESSION_MISMATCH"
+
+# ================= G7. 모든 unit 완료 뒤 후속 워커 호출 직전의 세션 교체(결속된 경계에서만) =================
+# unit 03(마지막)의 호출 하나가 native 절대 상한(기본 400000)을 넘는다 — unit 경계에서는 다음 unit 이 없어 교체하지 않고, 첫 후속 경계(verify-fix)에서 판단한다.
+G7_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'
+g7_to_verify_fix() { # 마지막 unit 까지 수용시키고 verify-fix 지점까지 돌린다 — MOCK_STATE 표식은 호출자가 둔다
+  run; expect_req 01-intake worker NEW "$1/01"
+  SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "$1: unit01 dispatch 실패"; g7_agent="$SIM_LAST_AGENT"
+  run; expect_req 02-drop worker RESUME "$1/02"
+  SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "$1: unit02 dispatch 실패"
+  run; expect_req 03-reassign worker RESUME "$1/03"
+  SIM_USAGE_1="$G7_BIG" SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "$1: unit03 dispatch 실패"
+  run
+}
+# (교체) 승인 지문이 그 자리에서 다시 통과 → handoff v2·새 Agent(NEW)·fresh 후속 호출에 문맥 전문, 설정 출처 기록, 새 세대 검증 뒤 DONE
+reset_tree; touch "$MOCK_STATE/fail-full"
+g7_to_verify_fix "G7-교체"
+expect_req verify-fix worker NEW "G7-교체/verify-fix"
+jq -e '.version == 2 and .generation == 2 and .last_completed_unit == "03-reassign" and .next_site == "verify-fix"
+  and .source_evidence.kind == "approval" and (.source_evidence.ref | endswith("approved.fingerprint")) and (.source_tree | test("^[0-9a-f]{40,64}$"))
+  and (has("next_unit") | not)' .agent-work/worker-handoff.json >/dev/null || fail "G7-교체: handoff v2 가 아님: $(cat .agent-work/worker-handoff.json 2>/dev/null)"
+[ -f .agent-work/.session-feature-worker.native.json.gen1 ] && [ "$(jq -r '.generation' .agent-work/worker-session.json)" = 2 ] || fail "G7-교체: 원장 은퇴(.gen1)·저널 세대 2 가 아님"
+jq -e '.rotations | length == 1 and (.[0] | .boundary == "followup" and .next_site == "verify-fix" and .last_completed_unit == "03-reassign" and .reasons == ["native_absolute_cap"]
+  and (.thresholds_source.config_file | endswith("config.sh")) and .thresholds_source.settings.WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS.source == "config"
+  and .thresholds_source.settings.WORKER_SESSION_ROTATE_INPUT_TOKENS.value == "1000000")' .agent-work/worker-session.json >/dev/null \
+  || fail "G7-교체: rotations 항목에 followup 경계·next_site·설정 출처가 없음: $(jq -c '.rotations' .agent-work/worker-session.json)"
+grep -q '세션 교체 예약: context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 03-reassign generation 1 호출 [0-9]*건) 850000tok ≥ native 절대 상한 400000tok — generation 2, verify-fix 부터 fresh claude_native 세션.*\[설정 .*WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=400000(config).*, config .*config.sh\]' "$TMP/run.log" \
+  || fail "G7-교체: 후속 경계 교체 로그(근거·지점·설정 출처)가 다름: $(grep '세션 교체' "$TMP/run.log")"
+g7_payload="$(req_get '.prompt_path')"
+grep -qF '[IMPLEMENTATION CONTEXT]' "$g7_payload" && grep -qF '"completed_units"' "$g7_payload" && grep -qF '판단 우선순위는 design.md / implementation.md / approach.md > 현재 코드 > 이 블록' "$g7_payload" \
+  || fail "G7-교체: fresh 후속 호출 payload 에 문맥 블록 전문이 없음"
+grep -qF '워커 문맥 전달 [worker]: full — fresh 세션 최초 턴(후속 단계)' "$TMP/run.log" || fail "G7-교체: 후속 호출의 문맥 전달 로그가 없음"
+[ -s .agent-work/last-worker-usage-label ] || fail "G7-교체: 마지막 워커 호출 label 이 남지 않음"
+SIM_SIDE='echo "fix after verify" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "G7-교체: verify-fix dispatch 실패"
+[ "$SIM_LAST_TOOL" = Agent ] && [ "$SIM_LAST_AGENT" != "$g7_agent" ] || fail "G7-교체: 새 세대가 새 Agent 가 아님"
+run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "G7-교체: 새 세대 verify-fix 수용 뒤 DONE 이 아님 (rc $RC, $(status) / $(reason))"
+pass "G7-교체. 마지막 unit 의 초과 → unit 경계에선 유지, verify-fix 직전 승인 지문 재통과로 교체(handoff v2·rotations followup·설정 출처), 새 Agent 의 후속 호출에 문맥 전문, DONE"
+# (보류) TEST 가 작업 트리를 바꿔 승인 지문이 어긋남 → 결속 근거 없음: 보류 로그와 같은 Agent RESUME, handoff 없음
+reset_tree; touch "$MOCK_STATE/fail-full" "$MOCK_STATE/touch-on-fail"
+g7_to_verify_fix "G7-보류"
+expect_req verify-fix worker RESUME "G7-보류/verify-fix"
+[ "$(req_get '.resume_agent_id')" = "$g7_agent" ] && [ ! -e .agent-work/worker-handoff.json ] || fail "G7-보류: 승인 지문이 어긋났는데 교체됨"
+grep -qF '후속 경계(verify-fix) 세션 교체 판단 보류 — 승인 지문 불일치' "$TMP/run.log" || fail "G7-보류: 보류 사유 로그가 없음"
+! grep -qF '[IMPLEMENTATION CONTEXT]' "$(req_get '.prompt_path')" || fail "G7-보류: 세션을 잇는 후속 호출에 문맥 블록이 실림"
+pass "G7-보류. 승인 지문 불일치(결속된 tree 없음) → 보류 로그, 같은 Agent RESUME(문맥 블록 없음)"
 
 # ================= E2. 세션 교체 판단의 컨텍스트 측정은 비용 관측 판정과 분리된다 =================
 # 비용을 추정할 수 없는 호출(usage 관측 partial)이어도, 마지막 본 모델 호출의 입력이 검증되면 그 값으로 교체를 판단한다.
@@ -320,7 +450,7 @@ e2_unit01 97612 "$E2_ADVISOR"; expect_req 02-drop worker NEW "E2-2(교체)"
 jq -e '.generation==2 and .last_completed_unit=="01-intake" and .next_unit=="02-drop"' .agent-work/worker-handoff.json >/dev/null && [ -f .agent-work/.session-feature-worker.native.json.gen1 ] \
   || fail "E2-2: 임계치 이상인데 handoff·세대 교체가 없음"
 # native 워커의 교체 근거는 unit·세대·Agent 의 모든 호출 행의 context_peak 이다(design 7절 — 수치·교체 여부는 그대로, 근거 문구만 native 판정으로 바뀐다)
-grep -qF '세션 교체 예약: context_peak(실측 최대, unit 01-intake generation 1 호출 1건) 97612tok ≥ 고정 임계치 97612tok(창 크기 관측 불가)' "$TMP/run.log" \
+grep -qF '세션 교체 예약: context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 01-intake generation 1 호출 1건) 97612tok ≥ 고정 임계치 97612tok(창 크기 관측 불가 — 비율 미적용)' "$TMP/run.log" \
   || fail "E2-2: 교체 근거가 본 모델 호출의 실측 최대(97612)·고정 임계치 문구가 아님"
 # (3) 앞선 요청의 usage 가 불완전(필수 필드 누락), 마지막 요청은 정상 → 비용 unknown, 컨텍스트는 판단 가능(2005 ≥ 2005 → 교체 / 2005 < 2006 → 유지)
 E2_BROKEN_FIRST='{"input_tokens":10,"output_tokens":50}'
@@ -410,7 +540,7 @@ n_rotated "N-상한"
 jq -e '.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"] and .[0].thresholds.native_max_context_tokens == 400000
   and .[0].thresholds.rotate_input_tokens == 1000000 and .[0].observed.context_peak == 500000 and .[0].observed.context_window == null and .[0].observed.context_window_source == null' \
   .agent-work/worker-session.json >/dev/null || fail "N-상한: rotations 기록이 절대 상한(기본 400000) 교체가 아님: $(jq -c '.rotations' .agent-work/worker-session.json)"
-grep -qF 'context_peak(실측 최대, unit 01-intake generation 1 호출 1건) 500000tok ≥ native 절대 상한 400000tok' "$TMP/run.log" || fail "N-상한: 교체 근거 문구가 다름"
+grep -qF 'context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 01-intake generation 1 호출 1건) 500000tok ≥ native 절대 상한 400000tok' "$TMP/run.log" || fail "N-상한: 교체 근거 문구가 다름"
 cp "$TMP/cfg.orig" "$CFG"
 pass "N-상한. 설정 줄이 없는 config.sh 에서도 절대 상한 400000 → context_peak 500000 으로 교체, rotations.reasons [native_absolute_cap]"
 
@@ -594,7 +724,7 @@ cmp -s "$N_LEDGER" "$TMP/ledger.snap" && cmp -s .agent-work/worker-session.json 
   || fail "N-재실행-세션: 불수용인데 원장·저널이 바뀌었거나 완료·교체·새 요청이 생김"
 pass "N-재실행-세션. 다른 메인 세션의 native 재실행 pass → 수용 전 NATIVE_OWNER_SESSION_MISMATCH, 완료·교체 없음(원장·저널 불변, 새 요청 없음)"
 
-# (마지막 unit) unit 01·02 는 낮게, unit 03 은 850000 → unit 03 뒤에는 교체하지 않고 로그만, verify worker-fix 는 같은 Agent RESUME
+# (마지막 unit) unit 01·02 는 낮게, unit 03 은 850000 → unit 03 뒤에는 교체하지 않고 로그만, 첫 후속 경계(verify-fix)에서 교체 — verify worker-fix 는 NEW(v2 handoff)
 reset_tree; touch "$MOCK_STATE/fail-full"
 run; expect_req 01-intake worker NEW "N-마지막/01"
 SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N-마지막: unit01 dispatch 실패"; n_agent="$SIM_LAST_AGENT"
@@ -602,10 +732,11 @@ run; expect_req 02-drop worker RESUME "N-마지막/02"
 SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-마지막: unit02 dispatch 실패"
 run; expect_req 03-reassign worker RESUME "N-마지막/03"
 SIM_USAGE_1="$N_BIG" SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "N-마지막: unit03 dispatch 실패"
-run; expect_req verify-fix worker RESUME "N-마지막/verify-fix"
-[ "$(req_get '.resume_agent_id')" = "$n_agent" ] && [ ! -e .agent-work/worker-handoff.json ] || fail "N-마지막: 마지막 unit 뒤에 교체됨"
+run; expect_req verify-fix worker NEW "N-마지막/verify-fix"
+jq -e '.version == 2 and .generation == 2 and .last_completed_unit == "03-reassign" and .next_site == "verify-fix"' .agent-work/worker-handoff.json >/dev/null 2>&1 \
+  || fail "N-마지막: 첫 후속 경계에서 v2 handoff 로 교체되지 않음: $(cat .agent-work/worker-handoff.json 2>/dev/null)"
 grep -qF '다음 unit 이 없어 교체하지 않는다(마지막 unit 03-reassign)' "$TMP/run.log" || fail "N-마지막: 마지막 unit 로그가 없음"
-pass "N-마지막. 마지막 unit 의 초과 → 교체 없이 로그, verify worker-fix 는 같은 Agent RESUME"
+pass "N-마지막. 마지막 unit 의 초과 → unit 경계에선 로그만, verify worker-fix 직전 후속 경계에서 교체(NEW, v2 handoff)"
 
 # (handoff 변조) 절대 상한 교체 뒤 unit 02 요청을 치우고 handoff 를 깨뜨린다 → 검증 없는 fresh Agent 금지
 SIM_USAGE_1="$N_BIG" n_unit01; run; expect_req 02-drop worker NEW "N-변조"
@@ -643,7 +774,7 @@ SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-보
 run; expect_req 03-reassign worker RESUME "N-보고서/03"
 SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "N-보고서: unit03 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "N-보고서: DONE 이 아님 (rc $RC, $(status) / $(reason))"
-jq -e '.version == 2 and ([.worker_sessions.generations[] | [.generation, .invocations]] == [[1,1],[2,2]]) and .worker_sessions.generations[0].context_peak_max == 850000
+jq -e '.version == 3 and ([.worker_sessions.generations[] | [.generation, .invocations]] == [[1,1],[2,2]]) and .worker_sessions.generations[0].context_peak_max == 850000
   and (.worker_sessions.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"])' .agent-work/post-run-report.json >/dev/null \
   || fail "N-보고서: worker_sessions 의 세대별 지표·교체 기록이 맞지 않음: $(jq -c '.worker_sessions' .agent-work/post-run-report.json)"
 pass "N-보고서. 교체가 있는 DONE → post-run-report worker_sessions 에 세대 1·2(호출 1·2건), 세대 1 peak 850000, rotations 1건"
@@ -845,6 +976,10 @@ run; expect_req 02-drop worker RESUME "M/확장 뒤 unit02"
 [ "$(req_get '.resume_agent_id')" = "$agentm" ] || fail "M: 확장 뒤 unit02 가 같은 Agent 재개가 아님"
 jq -e '.scope_extension.state == "APPLIED" and .next_step == "WORKER_PENDING"' .agent-work/doc-gap-resume.json >/dev/null || fail "M: 확장 적용·수리 기록이 아님: $(jq -c '{next_step, scope_extension:.scope_extension.state}' .agent-work/doc-gap-resume.json)"
 grep -q 'src/u02-extra.txt' "$(req_get '.prompt_path')" || fail "M: RESUME payload 에 확장된 파일이 없음"
+# G2-3(V3): UNDECIDED 수용 → 사용자 답 → 재실행의 재개 턴은 사슬이 없어 규칙·문맥 full(러너 (재)실행 뒤 첫 워커 턴)
+grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 러너 (재)실행 뒤 첫 워커 턴' "$(req_get '.prompt_path')" && ctx_block "$(req_get '.prompt_path')" | grep -q '"completed_units"' \
+  && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 러너 (재)실행 뒤 첫 워커 턴' "$TMP/run.log" \
+  || fail "G2-3/M: UNDECIDED 답 뒤 재개 턴이 규칙·문맥 full 이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
 ! grep -q '^codex validator\|^codex other' "$CLI_LOG" || fail "M: 확장 뒤 검증자·디자이너가 호출됨: $(cat "$CLI_LOG")"
 SIM_SIDE='echo "worker 02" >> src/u02.txt; echo "extra" > src/u02-extra.txt' sim_agent "$DONE_JSON" || fail "M: 확장 뒤 unit02 dispatch 실패"
 run; expect_req 03-reassign worker RESUME "M/unit03"

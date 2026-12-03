@@ -11,6 +11,8 @@ check_fix_pending_close() { # outcome
     && mv "$CHECK_FIX_PENDING.tmp" "$CHECK_FIX_PENDING" || env_error "check-fix.pending.json 갱신 실패"
 }
 check_fix_session_accept() { # tag — run_worker 의 '결과 수용'(세션 확정 + 저널 동기화)을 재개 판정에서 마저 한다. 세 호출 모두 이미 끝났으면 아무것도 바꾸지 않는다
+  # native: 다른 실행에서 소비된 이 호출 지점의 요청을 slot 으로 찾아 수용 표식 대상으로 둔다(못 찾으면 표식 없이 수용만)
+  if [ "$(role_backend WORKER)" = claude_native ] && [ -z "${NATIVE_LAST_REQUEST_ID:-}" ]; then NATIVE_LAST_REQUEST_ID="$(native_consumed_request_id "WORKER|check-fix|$1")"; fi
   role_session_accept WORKER "$FEATURE_WORKER_SESSION" "$1 (재개 확정)" \
     || env_error "워커 세션 수용(role_session_accept) 실패 — 빠른 검사 수정 턴($1)의 세션을 확정하지 못했다. 자동 fresh 전환 없음"
   worker_session_sync_id || env_error "worker-session.json 세션 ID 동기화 실패"

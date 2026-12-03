@@ -32,7 +32,7 @@
 #     turn 단위로 가격 구간(단문/장문)을 고른다. pricing_assumptions(판단 불가 과금 조건을 명시한 가정 목록)·long_context_turns 추가.
 #     v3 까지는 cache_write 토큰을 일반 입력 단가로 계산했다(캐시 쓰기 별도율 없음) — 옛 행은 rewrite 하지 않는다.
 # =============================================================
-USAGE_SCHEMA_VERSION=4
+USAGE_SCHEMA_VERSION=5
 
 # codex 모델 가격표 — 한 곳에만 둔다(파서 안에 숫자를 흩뿌리지 않는다). per 1M tokens USD, JSON:
 #   {input, cached(캐시 입력), cache_write_30m, cache_write_12h, output, long:{같은 키}|null, long_context_input_tokens}
@@ -137,32 +137,36 @@ codex_model_pricing() { # model → 가격 JSON / 가격표에 없으면 1
     *) return 1 ;;
   esac
 }
-# codex turn 목록 [{i,c,w,w12,o,r}] + 가격 JSON → {estimated_cost_usd, long_context_turns, assumptions[]} (jq 만 사용).
-#   turn 마다: uncached = max(0, i − c − w − w12) · 구간 = (long 이 있고 i > long_context_input_tokens 이면 long, 아니면 short — 272,000 은 short) ·
+# codex turn 목록 [{i,c,w,w12,o,r}] + 가격 JSON → {estimated_cost_usd, long_context_turns, long_context_undetermined_turns, assumptions[]} (jq 만 사용).
+#   turn 마다: uncached = max(0, i − c − w − w12) · 단가는 항상 표준(short) 구간 ·
 #   cache_write: w12(12시간 캐시 쓰기 토큰이 이벤트에 **관측**된 경우 — cache_write_12h_input_tokens)는 12시간 단가, 나머지 w 는 30분 단가.
 #   w 와 w12 는 서로 겹치지 않는 분류라고 가정한다(w12 가 w 의 부분집합으로 중복 보고되면 캐시 쓰기가 이중 계산된다 — 그 가정도 assumptions 에 남긴다).
 #   TTL 근거(observed/assumed)는 w 또는 w12 중 하나라도 0 보다 크면 기록한다(12시간만 있는 turn 도 포함).
 #   TTL 분류가 관측되지 않으면(w12 없음) 전부 30분으로 보고 assumptions 에 남긴다. 구간의 캐시 쓰기 단가가 없으면(미등록) 추측하지 않고 estimated=null(unknown).
-#   장문 기준은 API 요청 단위다. codex 이벤트는 요청 단위 입력을 주지 않으므로 turn.completed 입력을 proxy 로 쓰고 long_context_tier=turn_proxy 로 한계를 명시한다 —
-#   invocation 누적 토큰으로 판정하지 않는다(작은 turn 여럿의 합이 272K 를 넘어도 long 이 아니다).
+#   장문 기준은 API 요청 단위다. turn(app server 는 호출 delta) 입력이 기준 이하면 그 안의 모든 요청도 기준 이하라 표준 단가가 확정이다.
+#   기준을 넘는 turn 은 개별 요청이 넘었는지 알 수 없다 — 장문 단가로 확정하지 않고 표준 단가 값을 하한으로 내며 그 turn 수를 long_context_undetermined_turns 로,
+#   long_context_turns 는 null 로 둔다. invocation 누적 토큰으로 판정하지 않는다(작은 turn 여럿의 합이 272K 를 넘어도 미확정이 아니다).
 codex_estimate_cost() { # turns_json pricing_json → JSON
   jq -nc --argjson t "$1" --argjson p "$2" '
     def nz: if . == null or . < 0 then 0 else . end;
-    def tier($i): if ($p.long != null and $p.long_context_input_tokens != null and $i > $p.long_context_input_tokens) then $p.long else $p end;
-    [ $t[] | (.i|nz) as $i | (.c|nz) as $c | (.w|nz) as $w | (.w12|nz) as $w12 | (.o|nz) as $o | tier($i) as $r
-      | { long: ($r != $p),
-          rate_missing: (($w > 0 and $r.cache_write_30m == null) or ($w12 > 0 and $r.cache_write_12h == null)),
-          cost: ( (([$i - $c - $w - $w12, 0] | max) * $r.input + $c * $r.cached + $w * ($r.cache_write_30m // 0) + $w12 * ($r.cache_write_12h // 0) + $o * $r.output) / 1000000 ) } ] as $rows
+    ($p.long != null and $p.long_context_input_tokens != null) as $long_registered
+    | [ $t[] | (.i|nz) as $i | (.c|nz) as $c | (.w|nz) as $w | (.w12|nz) as $w12 | (.o|nz) as $o
+      | { undetermined: ($long_registered and $i > $p.long_context_input_tokens),
+          rate_missing: (($w > 0 and $p.cache_write_30m == null) or ($w12 > 0 and $p.cache_write_12h == null)),
+          cost: ( (([$i - $c - $w - $w12, 0] | max) * $p.input + $c * $p.cached + $w * ($p.cache_write_30m // 0) + $w12 * ($p.cache_write_12h // 0) + $o * $p.output) / 1000000 ) } ] as $rows
     | ($rows | any(.rate_missing)) as $missing
+    | ($rows | map(select(.undetermined)) | length) as $undetermined
     | { estimated_cost_usd: (if $missing then null else ($rows | map(.cost) | add // 0) end),
-        long_context_turns: ($rows | map(select(.long)) | length),
+        long_context_turns: (if $undetermined > 0 then null else 0 end),
+        long_context_undetermined_turns: $undetermined,
         assumptions: (if $missing then ["cache_write_rate=unregistered(estimate withheld — no guessed price)"] else
           ["service_tier=standard(assumed; Flex/Batch/Fast tier and regional surcharge not observable)"]
           + (if (($t | map(.w|nz) | add // 0) > 0) or (($t | map(.w12|nz) | add // 0) > 0) then
                (if ($t | map(.w12|nz) | add // 0) > 0 then ["cache_write_ttl=observed(30m/12h split from events; cache_write_12h_input_tokens assumed disjoint from cache_write_input_tokens)"]
                 else ["cache_write_ttl=30m(assumed; TTL not observable in events)"] end) else [] end)
-          + (if $p.long != null then ["long_context_tier=turn_proxy(per turn.completed input_tokens>\($p.long_context_input_tokens); request-level input not observable, a turn may aggregate several requests)"]
-             else ["long_context_tier=not_registered(short tier applied to every turn)"] end) end) }'
+          + (if ($long_registered | not) then ["long_context_tier=not_registered(short tier applied to every turn)"]
+             elif $undetermined > 0 then ["long_context_tier=undetermined(\($undetermined) turn(s) input > \($p.long_context_input_tokens); per-request input not observable — standard tier used, estimate is a lower bound)"]
+             else ["long_context_tier=standard(every turn input <= \($p.long_context_input_tokens), so every request <= \($p.long_context_input_tokens))"] end) end) }'
 }
 
 new_invocation_id() { # 호출 직전 생성. 같은 label 재시도를 구분한다
@@ -247,8 +251,8 @@ log_claude_usage_unavailable() { # label role model stream_file exit_code invoca
   if [ -f "$stream" ]; then ctx="$(claude_stream_context_last_turn "$stream")"; [ -n "$ctx" ] || ctx='null'; fi
   [ "$ctx" = null ] || status=partial
   jq -nc --arg label "$label" --arg role "$role" --arg model "$model" --arg inv "$inv" --argjson ctx "$ctx" --arg status "$status" --arg err "$diag" \
-    --arg raw "$stream" --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" '
-    { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "claude", model: $model, session: null,
+    --arg raw "$stream" --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" '
+    ($extra // {}) + { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "claude", model: $model, session: null,
       cost_usd: null, cost_kind: "unknown", estimated_cost_usd: null, pricing_basis: null, pricing_assumptions: null, long_context_turns: null,
       input_uncached: null, cache_read: null, cache_write: null, output: null, reasoning_output: null, input_effective: null, input_per_turn: null,
       context_last_turn: $ctx, context_window: null, tokens_total: null, num_turns: null, duration_ms: null, duration_api_ms: null,
@@ -266,8 +270,8 @@ log_claude_usage() { # label role model result_file [exit_code] [invocation_id]
   fi
   if [ -f "$result_file.stream.jsonl" ]; then ctx="$(claude_stream_context_last_turn "$result_file.stream.jsonl")"; [ -n "$ctx" ] || ctx='null'; fi
   jq -c --arg label "$label" --arg role "$role" --arg model "$model" --arg inv "$inv" --argjson ctx "$ctx" \
-    --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" '
-    {
+    --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" '
+    ($extra // {}) + {
       schema_version: $v,
       invocation_id: $inv,
       label: $label, role: $role, cli: "claude", model: $model,
@@ -302,9 +306,9 @@ log_claude_usage() { # label role model result_file [exit_code] [invocation_id]
 #   status: partial(유효한 turn 이 일부 있음) | unavailable(없음). err: USAGE_EVENTS_MISSING | USAGE_EVENTS_CORRUPT | USAGE_FIELDS_INCOMPLETE
 codex_usage_unknown_row() { # label role model events rc inv err status
   jq -nc --arg label "$1" --arg role "$2" --arg model "$3" --arg raw "$4" --argjson rc "$5" --arg inv "$6" --arg err "$7" --arg status "$8" \
-    --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" '
-    { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "codex", model: $model, session: null,
-      cost_usd: null, cost_kind: "unknown", estimated_cost_usd: null, pricing_basis: null, pricing_assumptions: null, long_context_turns: null,
+    --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" '
+    ($extra // {}) + { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "codex", model: $model, session: null,
+      cost_usd: null, cost_kind: "unknown", estimated_cost_usd: null, pricing_basis: null, pricing_assumptions: null, long_context_turns: null, long_context_undetermined_turns: null,
       input_uncached: null, cache_read: null, cache_write: null, output: null, reasoning_output: null, input_effective: null, input_per_turn: null,
       context_last_turn: null, context_window: null, tokens_total: null, num_turns: null, duration_ms: null, duration_api_ms: null,
       exit_code: $rc, success: ($rc == 0), usage_observation_status: $status, usage_error: $err, raw_log: $raw,
@@ -358,9 +362,9 @@ log_codex_usage() { # label role model events_jsonl [exit_code] [invocation_id]
   local ctx; ctx="$(codex_rollout_context_last_turn "$events")"; [ -n "$ctx" ] || ctx='{"context_last_turn":null,"context_window":null}'
   jq -nc --arg label "$label" --arg role "$role" --arg model "$model" --arg inv "$inv" --argjson a "$agg" --argjson est "$est" --argjson basis "$basis" \
     --argjson ctx "$ctx" \
-    --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" '
+    --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" '
     ([$a.input_total - $a.cache_read - $a.cache_write, 0] | max) as $uncached
-    | {
+    | ($extra // {}) + {
       schema_version: $v,
       invocation_id: $inv,
       label: $label, role: $role, cli: "codex", model: $model,
@@ -368,7 +372,7 @@ log_codex_usage() { # label role model events_jsonl [exit_code] [invocation_id]
       cost_usd: null,
       cost_kind: (if $est.estimated_cost_usd == null then "unknown" else "estimated" end),
       estimated_cost_usd: $est.estimated_cost_usd, pricing_basis: (if $est.estimated_cost_usd == null then null else $basis end),
-      pricing_assumptions: $est.assumptions, long_context_turns: $est.long_context_turns,
+      pricing_assumptions: $est.assumptions, long_context_turns: $est.long_context_turns, long_context_undetermined_turns: $est.long_context_undetermined_turns,
       input_uncached: $uncached, cache_read: $a.cache_read, cache_write: $a.cache_write, output: $a.output,
       reasoning_output: $a.reasoning,
       input_effective: ($uncached + $a.cache_read + $a.cache_write),
@@ -382,6 +386,27 @@ log_codex_usage() { # label role model events_jsonl [exit_code] [invocation_id]
       recorded_at: $now
     }' >> "$WORK_DIR/usage.jsonl"
 }
+
+# usage 행 공통 필드(backend·effort·prompt_bytes, WORKER 면 delivery) — router 가 호출 직전에 만들어 지역 변수 USAGE_ROW_EXTRA_JSON 으로 둔다.
+# 여섯 기록 함수(claude CLI·codex exec·app server·native)는 그 값을 행 앞에 합친다(같은 키는 행 값이 이긴다). bytes 는 토큰이 아니다. 실패하면 {} (호출을 막지 않는다).
+usage_row_extra_json() { # ROLE effort prompt conventions
+  local bytes=null
+  if [ -n "$3" ] || [ -n "$4" ]; then bytes="$(printf '%s%s' "$3" "$4" | LC_ALL=C wc -c | tr -d ' ')"; fi
+  jq -nc --arg b "$(role_backend "$1" 2>/dev/null)" --arg e "$2" --argjson pb "$bytes" --arg role "$1" --arg d "${USAGE_DELIVERY_JSON:-}" '
+    {backend:(if $b == "" then null else $b end), effort:(if $e == "" then null else $e end), prompt_bytes:$pb}
+    + (if $role == "WORKER" and $d != "" then {delivery:($d | fromjson)} else {} end)' 2>/dev/null || printf '{}'
+}
+# usage 행 jq 정의 한 벌 — 쓰기 측 중복 검사(native)·usage_summary·사후 보고서가 같이 쓴다(따로 다시 정의하지 않는다). 끝은 ';' 라 뒤에 프로그램을 바로 붙인다.
+#   usage_obs_rank    : usage_observation_status 가 없거나 complete·transcript 2, partial 1, 그 밖 0
+#   usage_dedup       : 행 배열 → invocation_id 가 같은 행을 묶어 관측 등급이 가장 높은 행(같으면 나중 행) 하나만, 원래 순서. invocation_id 없는 행은 각각 따로
+#   usage_backend_key : .backend(codex_cli 는 codex_exec), backend 가 없으면 cli 로(codex → codex_exec, claude → claude_cli), 그 밖 unknown
+USAGE_JQ_DEFS='def usage_obs_rank: (.usage_observation_status // "complete") as $s | if $s == "complete" or $s == "transcript" then 2 elif $s == "partial" then 1 else 0 end;
+def usage_dedup: to_entries | group_by(.value.invocation_id // "__row_\(.key)") | map(max_by([(.value | usage_obs_rank), .key])) | sort_by(.key) | map(.value);
+def usage_backend_key: if .backend == "claude_native" or .backend == "codex_app_server" or .backend == "claude_cli" then .backend
+  elif .backend == "codex_cli" then "codex_exec"
+  elif .backend == null and .cli == "codex" then "codex_exec"
+  elif .backend == null and .cli == "claude" then "claude_cli"
+  else "unknown" end;'
 
 # 공통 진입점 — 모든 역할 invocation 이 여기를 지나 기록 누락을 막는다.
 log_role_usage() { # cli role model label raw_or_log_path [exit_code] [invocation_id]
@@ -403,12 +428,18 @@ log_role_usage() { # cli role model label raw_or_log_path [exit_code] [invocatio
 # by_role / by_label / by_session: 어느 역할·호출·Claude 세션이 cache read 를 만드는지 보는 그룹 합계(같은 지표 세트).
 # cache_read_per_turn = cache_read 합 / num_turns 합(num_turns 를 보고한 행만) — turn 당 다시 읽히는 문맥 크기의 근사치.
 # num_turns 가 하나도 없으면 null. 임계치·자동 판단은 두지 않는다(관측값만 제공).
+# 모든 지표는 usage_dedup 으로 묶은 행으로 낸다(duplicate_usage_rows = 묶여 빠진 행 수). num_turns 의 뜻은 backend 마다 달라
+# 묶음(전체·그룹)의 행이 한 backend 일 때만 num_turns·cache_read_per_turn 을 내고 섞이면 null 이다 — backend 별 합은 num_turns_by_backend.
+# scope 는 러너가 띄운 자식 호출뿐이고 메인 오케스트레이터 사용량은 관측하지 않는다(main_orchestrator.status = unobserved).
 usage_summary() {
   local f="${1:-$WORK_DIR/usage.jsonl}"
   [ -s "$f" ] || { echo '{}'; return 0; }
-  jq -s '
-    def metrics: {
+  jq -s "$USAGE_JQ_DEFS"'
+    length as $raw_rows
+    | usage_dedup
+    | def metrics: (map(usage_backend_key) | unique) as $backends | {
       invocations: length,
+      backends: $backends,
       cost_usd: (map(.cost_usd // 0) | add),
       reported_cost_usd: (map(.cost_usd // 0) | add),
       estimated_cost_usd: (map(.estimated_cost_usd // 0) | add),
@@ -417,12 +448,12 @@ usage_summary() {
       usage_unobserved_invocations: (map(select((.usage_observation_status // "complete") as $s | $s != "complete" and $s != "transcript")) | length),
       pricing_bases: (map(.pricing_basis // empty) | unique),
       cache_read: (map(.cache_read // 0) | add),
-      num_turns: (map(.num_turns // 0) | add),
+      num_turns: (if ($backends | length) == 1 then (map(.num_turns // 0) | add) else null end),
       output: (map(.output // .out // 0) | add),
       reasoning_output: (map(.reasoning_output // 0) | add),
       cache_read_per_turn: (
         (map(select(.num_turns != null))) as $t
-        | if ($t | map(.num_turns) | add // 0) > 0
+        | if ($backends | length) == 1 and ($t | map(.num_turns) | add // 0) > 0
           then (($t | map(.cache_read // 0) | add) / ($t | map(.num_turns) | add))
           else null end),
       # 워커 세션 관측(native 워커 행만 값이 있다): 숫자가 아닌 값은 빼고, 해당 값이 하나도 없으면 null(0 으로 적지 않는다). cache_write 는 cache_read 와 같이 null 을 0 으로 본다
@@ -433,7 +464,20 @@ usage_summary() {
       compaction_pre_tokens_max: (map(.compaction_pre_tokens | numbers) | max)
     };
     def grouped(key): group_by(key) | map({key: (.[0] | key), value: metrics}) | from_entries;
-    metrics + {
+    {claude_cli: "claude -p 결과의 num_turns(CLI 보고)", codex_exec: "turn.completed 이벤트 수", codex_app_server: "호출당 1(turn/start 1회)",
+     claude_native: "API 요청 수(전사의 message.id)", unknown: "출처 불명"} as $turn_meaning
+    | metrics + {
+      scope: "child_invocations",
+      main_orchestrator: {status: "unobserved", reason: "대화형 메인 세션 전사는 다른 작업과 섞여 러너가 귀속할 수 없다 — 이 합계는 러너가 띄운 자식 호출만이다"},
+      duplicate_usage_rows: ($raw_rows - length),
+      failed_invocations: (map(select(.success == false)) | length),
+      pricing_assumptions: ([.[] | .pricing_assumptions | (arrays | .[]), strings] | unique),
+      long_context_undetermined_invocations: (map(select((.long_context_undetermined_turns // 0) > 0)) | length),
+      num_turns_by_backend: (group_by(usage_backend_key) | map((.[0] | usage_backend_key) as $k | {key: $k, value: {
+        meaning: $turn_meaning[$k],
+        num_turns: (map(.num_turns | numbers) | if length == 0 then null else add end),
+        invocations: length,
+        num_turns_unobserved_invocations: (map(select(.num_turns == null)) | length)}}) | from_entries),
       input_uncached: (map(.input_uncached // .in // 0) | add),
       cache_write: (map(.cache_write // 0) | add),
       tokens_total_codex: (map(select(.cli == "codex") | .tokens_total // 0) | add),
@@ -454,6 +498,7 @@ usage_cost_report_line() { # [usage.jsonl]
   [ "$s" != '{}' ] || return 0
   printf '%s' "$s" | jq -r '
     def money: if . == null then "n/a" else ("$" + (. * 10000 | round / 10000 | tostring)) end;
-    "비용(usage_summary, child invocation \(.invocations)건): Claude 보고 비용 \(.reported_cost_usd|money) (reported) / 추정 비용(codex·claude native) \(.estimated_cost_usd|money) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(.combined_cost_usd_estimate|money) (실제 청구액 아님) / 추정 불가 \(.cost_unknown_invocations)건(사용량 미관측 \(.usage_unobserved_invocations)건 — 0달러 아님)"
-    + " — by_cli: " + ([ .by_cli | to_entries[] | "\(.key)=\(.value.invocations)건(reported \(.value.reported_cost_usd|money), estimated \(.value.estimated_cost_usd|money), unknown \(.value.cost_unknown_invocations))" ] | join(", "))'
+    "비용(usage_summary, 자식 호출 \(.invocations)건 — 메인 오케스트레이터 미관측): Claude 보고 비용 \(.reported_cost_usd|money) (reported) / 추정 비용(codex·claude native) \(.estimated_cost_usd|money) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(.combined_cost_usd_estimate|money) (실제 청구액 아님) / 추정 불가 \(.cost_unknown_invocations)건(사용량 미관측 \(.usage_unobserved_invocations)건 — 0달러 아님)"
+    + " — by_cli: " + ([ .by_cli | to_entries[] | "\(.key)=\(.value.invocations)건(reported \(.value.reported_cost_usd|money), estimated \(.value.estimated_cost_usd|money), unknown \(.value.cost_unknown_invocations))" ] | join(", "))
+    + " — 중복 묶음 \(.duplicate_usage_rows)행 / 실패 \(.failed_invocations)건"'
 }

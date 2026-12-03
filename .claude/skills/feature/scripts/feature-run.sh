@@ -963,6 +963,9 @@ while :; do
             12) stop_need_user WORKER_OUTCOME_UNCERTAIN "review-gap 워커($(basename "$gap_review"))의 기존 결과를 이 gap 의 완료로 확정할 수 없다 — $gap_why. 같은 워커를 자동 재호출하지 않고 결과도 재사용하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 doc-gap-resume.json 을 치우고 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
             *) env_error "review-gap 워커 실행 기록 판정 실패 (verdict $gap_verdict)";;
           esac
+          # 후속 경계 세션 교체 판단: 세션 전제 확인 뒤, 이 gap 의 워커 실행 기록을 남기기 전(결속 근거 = 체크포인트의 source tree)
+          ensure_feature_worker_session
+          worker_rotation_followup_boundary review-gap
           # 호출 직전에 식별자와 호출 전 tree 를 체크포인트에 남긴다 — 이 뒤에 남는 결과 파일은 이 식별자의 것으로만 해석된다
           doc_gap_worker_run_start "$gap_identity" "$cur_tree" "$WORK_DIR/review-gap-result.json" || env_error "doc-gap-resume.json 갱신 실패(review-gap 워커 시작 기록)"
           write_state doc-gap RUNNING "" "review-gap worker ($(basename "$gap_review"))"
@@ -1026,6 +1029,9 @@ while :; do
           fc_tag="check-fix-$(printf '%02d' "$((FAST_CHECK_RETRIES + 1))")"
           write_state review RUNNING "" "$fc_tag ($((FAST_CHECK_RETRIES + 1))/$MAX_TEST_RETRIES)"
           log "빠른 검사 규칙 위반 → 워커 수정 $((FAST_CHECK_RETRIES + 1))/$MAX_TEST_RETRIES (진단 $fc_log) → 재검사"
+          # 후속 경계 세션 교체 판단: 이번 턴의 진행 기록·이전 기록 이동 전(결속 근거에 닫힌 이전 check-fix 기록이 들어간다)
+          ensure_feature_worker_session
+          worker_rotation_followup_boundary check-fix
           # 같은 tag 의 이전 시도(사용자 결정으로 끝난 UNDECIDED 턴 등)가 남긴 tree 기록을 이번 시도의 것으로 오인하지 않게 옮겨 둔다(삭제하지 않는다)
           fc_stamp="$(date '+%Y%m%d-%H%M%S')"
           for fc_old in "$WORK_DIR/$fc_tag-before.tree" "$WORK_DIR/$fc_tag-after.tree" "$WORK_DIR/$fc_tag-merge-base.json"; do
@@ -1090,7 +1096,9 @@ while :; do
             echo "실행한 검증: $(jq -c '.checks // []' "$CHECK_RECORD")"
             echo; echo "----- 검증 출력 원본 ($CHECK_LOG) -----"; cat "$CHECK_LOG"
           } > "$rv_diag.tmp" && mv "$rv_diag.tmp" "$rv_diag" || env_error "위험도별 검증 진단 묶음 기록 실패: $rv_diag"
-          TEST_LOG="$rv_diag" NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
+          ensure_feature_worker_session
+          worker_rotation_followup_boundary verify-fix
+          TEST_LOG="$rv_diag" WORKER_CALL_REASON=verify_fix_risk NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
           STAGE=review; continue;;   # 워커 수정 후 기존 승인은 무효 → 재리뷰 필수 → 승인되면 verify 가 검증부터 다시 한다
         30) stop_need_user RISK_VERIFY_ERROR "위험도별 추가 검증(${RISK_VERIFY_CMD:-})을 끝까지 실행하지 못했다 — $CHECK_KIND: $CHECK_DETAIL. 통과·생략·위반 어느 것으로도 처리하지 않았고 워커·리뷰어를 부르지 않았으며 TEST_CMD 도 실행하지 않았다(DONE 아님, 자동 코드 수정 없음). 로그: $CHECK_LOG, 기록: $CHECK_RECORD. 복구(kind 별): RESULT_INVALID = 명령이 exit 0 일 때 \$RISK_VERIFY_RESULT 에 {\"risk_level\":\"LOW|MEDIUM|HIGH|CRITICAL|UNKNOWN\", \"checks\":[{\"name\":…,\"status\":\"PASS|FAIL|SKIPPED\"}]} 를 쓰도록 프로젝트 어댑터를 고친다(결과가 없으면 위험도를 LOW 로 가정하지 않는다) / RESULT_INCONSISTENT = exit 0 인데 checks 에 FAIL 이 있다: 실패한 검증이 있으면 명령이 exit 1 + 진단을 내도록 어댑터를 고친다(코드 위반으로 처리하지 않았다 — 워커 수정 없음) / COMMAND_NOT_RUNNABLE = 도구 설치·경로·실행 권한 / TIMEOUT = RISK_VERIFY_TIMEOUT_SEC 조정 또는 검증 범위 축소 / UNEXPECTED_EXIT·NO_DIAGNOSTICS = 0(정상)·1(위반 + 진단 출력)·그 외(오류) 계약 / INVALID_CONFIG = RISK_VERIFY_TIMEOUT_SEC 를 양의 정수로 / WORKTREE_MODIFIED = 검증이 소스를 바꿨다: 기록의 modified_paths 를 확인해 되돌릴지 사용자가 정하고(자동 원복 없음 — 범위 안 변경이 남으면 승인 지문이 달라져 재리뷰를 지난다) 명령이 작업 트리 밖(임시 디렉터리)에서 산출물을 만들게 고친다 / INDEX_MODIFIED = 검증이 git index 를 바꿨다: index 를 검증 전 상태로 직접 되돌린다(자동 복구 없음) — 되돌리기 전의 재실행은 검증 명령·모델 호출 0회로 다시 멈춘다. 고친 뒤 같은 명령으로 재실행하면 검증부터 다시 돈다. RISK_VERIFY_CMD 를 비워 검증을 끄는 것은 사용자가 명시적으로 정할 때만";;
         40) stop_need_user RISK_VERIFY_NEEDS_USER "위험도별 추가 검증(${RISK_VERIFY_CMD:-})이 자동으로 통과시킬 수 없는 결과를 냈다 — $CHECK_KIND: $CHECK_DETAIL. 위험도를 LOW 로 가정하지 않았고 모델에게 판정·수정을 맡기지 않았으며 TEST_CMD 도 실행하지 않았다(DONE 아님). 판정 근거: $(jq -c '.reasons // []' "$CHECK_RECORD"), 실행한 검증: $(jq -c '.checks // []' "$CHECK_RECORD"), 로그: $CHECK_LOG, 기록: $CHECK_RECORD. 사용자에게 보고하고 결정을 받는다: RISK_UNKNOWN = 이 변경을 분류할 규칙을 프로젝트의 검증 명령에 추가한다 / HUMAN_REVIEW_REQUIRED = 프로젝트가 정한 확인 절차(검증 명령이 요구하는 승인 조건)를 사용자가 수행한다. 그 뒤 같은 명령으로 재실행하면 검증부터 다시 돈다. 사용자 지시 없이 RISK_VERIFY_CMD 를 비우거나 결과를 고쳐서 넘기지 않는다";;
@@ -1113,7 +1121,10 @@ while :; do
         [ "$TEST_RETRIES" -ge "$MAX_TEST_RETRIES" ] && stop_need_user TEST_RETRIES_EXHAUSTED "테스트 실패 $((TEST_RETRIES + 1))회 — $test_log"
         TEST_RETRIES=$((TEST_RETRIES + 1))
         write_state verify RUNNING "" "worker-fix $TEST_RETRIES/$MAX_TEST_RETRIES"
-        TEST_LOG="$test_log" NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
+        # 후속 경계 세션 교체 판단: TEST/LINT 가 작업 트리를 바꿀 수 있으므로 승인 지문을 이 자리에서 다시 확인한다(worker_rotation_followup_boundary)
+        ensure_feature_worker_session
+        worker_rotation_followup_boundary verify-fix
+        TEST_LOG="$test_log" WORKER_CALL_REASON=verify_fix_test NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
         STAGE=review; continue   # 워커 수정 후 기존 승인은 무효 → 재리뷰 필수
       fi
       log "테스트·린트 통과"

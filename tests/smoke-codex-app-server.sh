@@ -491,7 +491,8 @@ ro_call u1 "$TMP/side/u1b.json" >/dev/null 2>&1 || fail "U1: 재개 호출 실�
 [ "$(grep -c . .agent-work/usage.jsonl)" -eq 2 ] || fail "U1: usage 행이 호출당 1개가 아님"
 jq -s -e 'all(.[]; .cli=="codex" and .backend=="codex_app_server" and .source=="codex-app-server" and .role=="REVIEWER" and .usage_observation_status=="complete"
   and .input_effective==1000 and .cache_read==200 and .input_uncached==800 and .output==50 and .reasoning_output==10 and .tokens_total==1050 and .num_turns==1
-  and .context_last_turn==400 and .context_window==400000 and .cost_kind=="estimated" and (.estimated_cost_usd|type)=="number" and .estimated_cost_usd>0 and .cost_usd==null and .exit_code==0)' .agent-work/usage.jsonl >/dev/null \
+  and .context_last_turn==400 and .context_window==400000 and .cost_kind=="estimated" and (.estimated_cost_usd|type)=="number" and .estimated_cost_usd>0 and .cost_usd==null and .exit_code==0
+  and .long_context_turns==0 and .long_context_undetermined_turns==0 and (.pricing_assumptions | any(startswith("long_context_tier=standard("))))' .agent-work/usage.jsonl >/dev/null \
   || fail "U1: 사용량 행 불일치(누적값을 그대로 썼거나 중복 합산): $(cat .agent-work/usage.jsonl)"
 [ "$(jq -s '.[0].estimated_cost_usd == .[1].estimated_cost_usd' .agent-work/usage.jsonl)" = true ] || fail "U1: 재개 호출의 비용이 누적값으로 계산됨"
 jq -s -e '(.[0].pricing_assumptions | any(test("baseline=new_thread"))) and (.[1].pricing_assumptions | any(test("baseline=previous_invocation_record")))' .agent-work/usage.jsonl >/dev/null || fail "U1: 기준(provenance) 기록 없음"
@@ -532,7 +533,9 @@ ro_call u2 "$TMP/side/u2b.json" >/dev/null 2>&1 || fail "U2: 요약용 재개 �
 printf '{"schema_version":4,"invocation_id":"legacy-1","label":"l","role":"VALIDATOR","cli":"codex","model":"gpt-6-astra","cost_usd":null,"estimated_cost_usd":0.5,"usage_observation_status":"complete","source":"codex-events","num_turns":1,"cache_read":0,"output":1}\n' >> .agent-work/usage.jsonl
 ( source "$LOADER"; usage_summary ) > "$TMP/u2-summary.json" || fail "U2: usage_summary 실패"
 jq -e '.invocations==3 and .by_source["codex-app-server"].invocations==2 and .by_source["codex-events"].invocations==1 and .by_cli.codex.invocations==3
-  and .estimated_cost_usd==0.5 and .cost_unknown_invocations==2 and .usage_unobserved_invocations==2' "$TMP/u2-summary.json" >/dev/null || fail "U2: 두 backend 합산 요약 불일치: $(jq -c '{invocations,estimated_cost_usd,cost_unknown_invocations,usage_unobserved_invocations,by_source:(.by_source|map_values(.invocations))}' "$TMP/u2-summary.json")"
+  and .estimated_cost_usd==0.5 and .cost_unknown_invocations==2 and .usage_unobserved_invocations==2
+  and .num_turns==null and .num_turns_by_backend.codex_app_server.num_turns==null and .num_turns_by_backend.codex_app_server.num_turns_unobserved_invocations==2
+  and .num_turns_by_backend.codex_exec.num_turns==1 and (.num_turns_by_backend.codex_app_server.meaning | test("turn/start"))' "$TMP/u2-summary.json" >/dev/null || fail "U2: 두 backend 합산 요약 불일치: $(jq -c '{invocations,estimated_cost_usd,cost_unknown_invocations,usage_unobserved_invocations,by_source:(.by_source|map_values(.invocations))}' "$TMP/u2-summary.json")"
 pass "U2: 이벤트 없음·필드 손상·기준 없음 → 토큰·비용 null(unknown), 컨텍스트는 마지막 관측 이벤트에서만(앞선 값 잔존 없음), usage_summary 가 exec 행과 App Server 행을 함께 집계"
 
 # ===== U3: 재개 직후 서버가 직전 turn 의 사용량 이벤트를 그 turn 의 id 로 다시 보낸다(실제 서버 관측) — 이번 호출의 사용량·컨텍스트에 섞이지 않는다 =====

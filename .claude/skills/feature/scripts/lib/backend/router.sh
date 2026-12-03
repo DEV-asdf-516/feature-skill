@@ -96,6 +96,7 @@ RUN_READONLY_INVOCATION_ID=""   # 마지막 run_readonly_json_role 의 invocatio
 run_readonly_json_role() { # ROLE session_name usage_label schema_file out_json prompt conventions
   local role="$1" session="$2" label="$3" schema="$4" out="$5" prompt="$6" conv="$7" model effort cli inv
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cli="$(role_cli "$role")" || return 1
+  local USAGE_ROW_EXTRA_JSON; USAGE_ROW_EXTRA_JSON="$(usage_row_extra_json "$role" "$effort" "$prompt" "$conv")"   # 이 호출 트리의 usage 기록 함수만 본다(동적 범위)
   # native Agent backend: 요청 발행(exit 42) 또는 캡처된 결과의 검증·물질화. 반환했다면 $out 은 이번 요청의 결과다(스키마·계약 검사는 호출자 그대로).
   if [ "$(role_backend "$role")" = claude_native ]; then
     native_role_call readonly "$role" "$session" "$label" "$prompt" "$conv" "$schema" "$out" "" || return 1
@@ -127,6 +128,7 @@ run_edit_role() { # ROLE session_name usage_label raw_out prompt conventions sch
   local model effort cli rc=0 inv
   RUN_EDIT_ROLE_CLI_RC=0; RUN_EDIT_ROLE_RESULT_DIAG=""; RUN_EDIT_ROLE_INVOCATION_ID=""
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cli="$(role_cli "$role")" || return 1
+  local USAGE_ROW_EXTRA_JSON; USAGE_ROW_EXTRA_JSON="$(usage_row_extra_json "$role" "$effort" "$prompt" "$conv")"   # 이 호출 트리의 usage 기록 함수만 본다(동적 범위)
   # native Agent backend: 도구 제한은 agent 정의(tools allowlist — Agent·ScheduleWakeup 없음)가 강제하므로 claude 전용 추가 인자("$@")는 쓰지 않는다.
   # 반환값은 CLI rc 와 같은 의미다(0 = 보고 수신, 1 = Agent 는 돌았지만 쓸 수 있는 보고 없음) — 호출자의 기존 게이트·가드가 그대로 판정한다.
   if [ "$(role_backend "$role")" = claude_native ]; then

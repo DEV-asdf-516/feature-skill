@@ -356,7 +356,21 @@ native_session_accept() { # ROLE key label
   local ledger; ledger="$(native_session_ledger "$2")"
   if [ -f "$ledger.new" ]; then mv "$ledger.new" "$ledger"; fi
   [ -f "$ledger" ] || { echo "[FAIL] $2: 확정할 native Agent 세션이 없음 — 이번 호출의 캡처에서 agent id 를 얻지 못했다" >&2; return 1; }
-  jq --arg label "$3" --arg now "$(date '+%FT%T%z')" '.last_accepted_label=$label | .last_accepted_at=$now' "$ledger" > "$ledger.tmp" && mv "$ledger.tmp" "$ledger"
+  jq --arg label "$3" --arg now "$(date '+%FT%T%z')" '.last_accepted_label=$label | .last_accepted_at=$now' "$ledger" > "$ledger.tmp" && mv "$ledger.tmp" "$ledger" || return 1
+  # 수용 표식: 이번에 수용한 호출의 요청(소비된 CONSUMED 요청)에 acceptance 를 남긴다 — 보고서가 accepted 와 consumed_not_accepted 를 가른다. 표식 실패는 수용을 막지 않는다.
+  local req="" marked
+  [ -z "${NATIVE_LAST_REQUEST_ID:-}" ] || req="$(native_dir)/requests/$NATIVE_LAST_REQUEST_ID.json"
+  if [ -n "$req" ] && [ -f "$req" ] && jq -e --arg r "$1" '.role == $r and .state == "CONSUMED" and (has("acceptance") | not)' "$req" >/dev/null 2>&1; then
+    marked="$(jq --arg l "$3" --arg now "$(date '+%FT%T%z')" '.acceptance = {label:$l, at:$now}' "$req")" && printf '%s\n' "$marked" | native_write_json "$req" \
+      || echo "[WARN] native 수용 표식 기록 실패: $req" >&2
+  fi
+  return 0
+}
+# 소비됐지만 아직 수용 표식이 없는 이 호출 지점(slot)의 요청 중 가장 나중에 소비된 것의 request_id(없으면 빈 출력) — pending 포인터는 소비 때 옮겨져 남지 않는다.
+native_consumed_request_id() { # SLOT
+  local d; d="$(native_dir)/requests"
+  ls "$d"/*.json >/dev/null 2>&1 || return 0
+  jq -sr --arg s "$1" '[.[] | select(.state == "CONSUMED" and .slot == $s and (has("acceptance") | not))] | sort_by(.consumed_at) | last | .request_id // empty' "$d"/*.json 2>/dev/null || true
 }
 
 # 원본 저장소(메인 세션의 cwd 일 수 있다)의 작업 상태 스냅샷 — {"head":…,"tree":…}: tracked+untracked(gitignore 제외) 내용의 tree, .claude/agents(이 브리지가 쓰는 정의) 제외.
@@ -569,6 +583,15 @@ native_stop_required() {
 }
 native_reject() { # code detail
   local f; f="$(native_request_file)"
+  # 출처가 결속된 실행(native_verify_binding 의 출처 검사 통과 뒤)의 거부: REJECTED 로 표시하기 전에 그 실행의 사용량 행(success=false, exit 43)을 남긴다.
+  # 표시 뒤에 쓰면 중단 시 행을 잃는다(REJECTED 재실행은 재검증 없이 멈춘다). 모델은 관측 모델이 하나면 그 값, 아니면 요청 모델 + 비용 unknown.
+  if [ "${NATIVE_SOURCE_BOUND:-0}" = 1 ] && [ -n "$f" ] && [ -f "$f" ] && [ "$(jq -r '.state' "$f")" = RESULT_READY ] && [ -f "$(native_capture_file)" ]; then
+    local rej_model rej_cost=normal
+    rej_model="$(jq -r 'if (.models_observed | type) == "array" and (.models_observed | length) == 1 then .models_observed[0] else empty end' "$(native_capture_file)" 2>/dev/null)"
+    [ -n "$rej_model" ] || { rej_model="$(jq -r '.model' "$f")"; rej_cost=unknown; }
+    native_log_usage "$(jq -r '.role' "$f")" "$rej_model" "$(jq -r '.label' "$f")" "$(jq -r '.request_id' "$f")" "$NATIVE_EXIT_REJECTED" "$1" "$rej_cost" \
+      || echo "[WARN] 거부된 native 실행의 usage 기록 실패" >&2
+  fi
   if [ -n "$f" ] && [ -f "$f" ]; then
     native_request_set '.state="REJECTED" | .rejection={code:$c, detail:$d, at:$now}' --arg c "$1" --arg d "$2" --arg now "$(date '+%FT%T%z')" || true
   fi
@@ -670,6 +693,7 @@ native_capture_file() { printf '%s' "$(native_dir)/results/$(native_request_fiel
 # 결속 검사: 하나라도 어긋나면 불수용(43). 보고 내용의 스키마·계약은 여기서 보지 않는다 — 호출자의 기존 게이트가 본다.
 native_verify_binding() { # mode ROLE session label prompt conv schema
   local mode="$1" role="$2" session="$3" label="$4" prompt="$5" conv="$6" schema="$7" req cap v
+  NATIVE_SOURCE_BOUND=0   # 출처 결속 검사를 모두 통과한 뒤에만 1 — native_reject 가 거부 실행의 사용량 행을 남길지 정한다
   req="$(native_request_file)"; cap="$(native_capture_file)"
   [ -f "$cap" ] || native_reject NATIVE_CAPTURE_MISSING "요청 state 는 RESULT_READY 인데 캡처 파일($cap)이 없다"
   jq -e '.version==1 and (.request_id|type=="string") and (.agent_id|type=="string" and length>0)' "$cap" >/dev/null 2>&1 \
@@ -691,6 +715,7 @@ native_verify_binding() { # mode ROLE session label prompt conv schema
   fi
   v="$(jq -r '.post_tool.agent_id // ""' "$req")"
   [ -z "$v" ] || [ "$v" = "$(jq -r '.agent_id' "$cap")" ] || native_reject NATIVE_SESSION_MISMATCH "PostToolUse 가 보고한 agent id($v)와 전사의 agent id($(jq -r '.agent_id' "$cap"))가 다르다"
+  NATIVE_SOURCE_BOUND=1
   # 실제 모델·effort: 전사에서 관측한 값이 요청과 정확히 같아야 한다. 관측하지 못했으면 정확성을 보장할 수 없으므로 수용하지 않는다.
   jq -e --arg m "$(jq -r '.model' "$req")" '(.models_observed|type=="array" and length==1) and .models_observed[0]==$m' "$cap" >/dev/null 2>&1 \
     || native_reject NATIVE_MODEL_MISMATCH "요청 모델 $(jq -r '.model' "$req") / 전사에서 관측한 모델 $(jq -c '.models_observed' "$cap") — fallback·전역 override·정의 미적용 가능성. 관측 불가도 불수용이다"
@@ -723,8 +748,8 @@ native_message_json() { # message-file out
     | (if ($t|test("^```(json)?\\s*\\n")) and ($t|test("\\n```$")) then ($t | sub("^```(json)?\\s*\\n"; "") | sub("\\n```$"; "")) else $t end)
     | fromjson | select(type=="object")' "$1" > "$2.tmp" 2>/dev/null && mv "$2.tmp" "$2"
 }
-native_log_usage() { # role model label inv rc status
-  local cap rates usage chk est='{"estimated_cost_usd":null,"assumptions":null}' basis=null
+native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown]
+  local cap rates usage chk est='{"estimated_cost_usd":null,"assumptions":null}' basis=null row pb=null pf
   cap="$(native_capture_file)"
   usage="$(jq -c '.usage // {}' "$cap")" || usage='{}'
   # 관측 판정(scripts/lib/telemetry.sh 의 claude_native_usage_check): 일부 요청의 usage 누락·필수 필드 누락·음수는 partial — 토큰·비용을 0 이나 부분 합으로 적지 않는다.
@@ -737,21 +762,25 @@ native_log_usage() { # role model label inv rc status
   #   unit_id·worker_generation 으로 적는다. 세대가 비었으면(저널을 읽지 못함) 두 키를 넣지 않는다. 다른 역할의 행에는 두 키가 없다.
   chk="$(claude_native_usage_check "$usage")" || chk='{"status":"unavailable","error":"USAGE_CHECK_FAILED","detail":"usage 판정 실패"}'
   # native subagent 는 비용을 보고하지 않는다 — 전사에서 읽은 토큰을 가격표(scripts/lib/telemetry.sh 의 claude_model_pricing)로 환산한다. 가격표에 없는 모델·환산할 수 없는 usage 는 unknown(0 달러 아님).
-  if rates="$(claude_model_pricing "$2")"; then
+  if [ "${7:-normal}" = unknown ]; then
+    est="$(jq -nc --arg m "$(jq -c '.models_observed' "$cap" 2>/dev/null)" '{estimated_cost_usd:null, assumptions:["observed_model=ambiguous(\($m)) — cost withheld"]}')"
+  elif rates="$(claude_model_pricing "$2")"; then
     est="$(claude_native_estimate_cost "$usage" "$rates")" || est='{"estimated_cost_usd":null,"assumptions":null}'
     basis="\"$CLAUDE_PRICING_BASIS\""
   elif [ "$(printf '%s' "$chk" | jq -r '.status')" != transcript ]; then
     est="$(printf '%s' "$chk" | jq -c '{estimated_cost_usd:null, assumptions:.detail}')"
   fi
-  jq -nc --slurpfile c "$cap" --argjson est "$est" --argjson chk "$chk" --argjson basis "$basis" --arg label "$3" --arg role "$1" --arg model "$2" --arg inv "$4" --argjson rc "$5" --arg st "$6" \
+  # prompt_bytes: 재실행 pass 는 프롬프트를 다시 조립하지 않으므로 요청 payload 파일의 bytes 를 직접 쓴다
+  pf="$(native_request_field '.prompt_path')"; [ -z "$pf" ] || [ ! -f "$pf" ] || pb="$(LC_ALL=C wc -c < "$pf" | tr -d ' ')"
+  row="$(jq -nc --slurpfile c "$cap" --argjson est "$est" --argjson chk "$chk" --argjson basis "$basis" --arg label "$3" --arg role "$1" --arg model "$2" --arg inv "$4" --argjson rc "$5" --arg st "$6" \
     --argjson v "${USAGE_SCHEMA_VERSION:-1}" --arg now "$(date '+%FT%T%z')" --arg req "$(native_request_field '.request_id')" \
-    --arg unit "${NATIVE_USAGE_UNIT_ID:-}" --arg gen "${NATIVE_USAGE_WORKER_GENERATION:-}" '
+    --arg unit "${NATIVE_USAGE_UNIT_ID:-}" --arg gen "${NATIVE_USAGE_WORKER_GENERATION:-}" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" --argjson pb "$pb" '
     $c[0] as $c | (if $chk.status == "transcript" then ($c.usage // {}) else {} end) as $u
     | (if ($c.context_last_turn | type) != "number" then {tokens:null, source:null}
        elif ($c.context_last_turn_source | type) == "string" then {tokens:$c.context_last_turn, source:$c.context_last_turn_source}
        elif $chk.status == "transcript" then {tokens:$c.context_last_turn, source:"last_request_usage"}
        else {tokens:null, source:null} end) as $ctx
-    | { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "claude_native", backend: "claude_native", model: $model,
+    | ($extra // {}) + { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "claude_native", backend: "claude_native", model: $model,
         effort: ($c.efforts_observed[0] // null), session: $c.agent_id, request_id: $req, agent_id: $c.agent_id, parent_session_id: $c.session_id,
         cost_usd: null, cost_kind: (if $est.estimated_cost_usd == null then "unknown" else "estimated" end), estimated_cost_usd: $est.estimated_cost_usd,
         pricing_basis: (if $est.estimated_cost_usd == null then null else $basis end), pricing_assumptions: $est.assumptions, long_context_turns: null,
@@ -766,8 +795,15 @@ native_log_usage() { # role model label inv rc status
         num_turns: ($u.api_requests // null), duration_ms: null, duration_api_ms: null,
         exit_code: $rc, success: ($rc == 0), usage_observation_status: $chk.status,
         usage_error: ([(if $st == "" then empty else $st end), ($chk.error // empty)] | if length == 0 then null else join("+") end),
-        raw_log: $c.agent_transcript_path, source: "claude-native-transcript", recorded_at: $now }
-      + (if $role == "WORKER" and $gen != "" then {unit_id: (if $unit == "" then null else $unit end), worker_generation: ($gen | tonumber)} else {} end)' >> "$WORK_DIR/usage.jsonl"
+        raw_log: $c.agent_transcript_path, source: "claude-native-transcript", prompt_bytes: $pb, recorded_at: $now }
+      + (if $role == "WORKER" and $gen != "" then {unit_id: (if $unit == "" then null else $unit end), worker_generation: ($gen | tonumber)} else {} end)')" || return 1
+  # 쓰기 측 중복 방지: 같은 invocation_id·같은 success 이고 관측 등급이 같거나 높은 행이 이미 있으면 다시 쓰지 않는다(소비 기록 전 중단 뒤 재실행 등).
+  # success 가 다른 행(거부 행 ↔ 정상 행)은 막지 않는다. 읽지 못하는 줄은 무시한다.
+  if [ -f "$WORK_DIR/usage.jsonl" ] && jq -R 'fromjson? | objects' "$WORK_DIR/usage.jsonl" 2>/dev/null \
+      | jq -se --argjson n "$row" "${USAGE_JQ_DEFS:-}"' ($n | usage_obs_rank) as $r | any(.[]; .invocation_id == $n.invocation_id and .success == $n.success and usage_obs_rank >= $r)' >/dev/null 2>&1; then
+    return 0
+  fi
+  printf '%s\n' "$row" >> "$WORK_DIR/usage.jsonl"
 }
 native_consume() {
   local dir id; dir="$(native_dir)"; id="$(native_request_field '.request_id')"

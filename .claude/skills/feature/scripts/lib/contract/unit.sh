@@ -483,3 +483,32 @@ impl_context_write() { # [stop-id]
   jq -n --argjson v "$IMPL_CONTEXT_VERSION" --argjson u "$done_ids" --argjson f "$facts" '{version:$v, completed_units:$u, facts:$f}' \
     > "$IMPL_CONTEXT_FILE.tmp" && mv "$IMPL_CONTEXT_FILE.tmp" "$IMPL_CONTEXT_FILE"
 }
+# 문맥 변화분(delta): base(워커 세션이 이미 받은 문맥 텍스트)에서 현재 $IMPL_CONTEXT_FILE(target)로 가는 새 완료 unit 들의 context-updates 를,
+# 같은 fold 로 base 에 다시 적용해 target 의 facts 와 완전히 같을 때만 낸다 → {base_sha, target_sha, added_units, updates:[{unit_id, updates}]} 한 줄.
+# 실패하면 사유 한 줄을 stderr 에 쓰고 1 — 호출자는 전문(full)을 싣는다. sha 는 양쪽 모두 명령 치환으로 읽은 텍스트(끝 줄바꿈 제거)에 대해 잰다.
+impl_context_delta() { # base-context-json-text
+  local base target added id upd facts updates='[]'
+  base="$(printf '%s' "$1" | jq -c '.' 2>/dev/null)" && target="$(jq -c '.' "$IMPL_CONTEXT_FILE" 2>/dev/null)" && [ -n "$base" ] && [ -n "$target" ] \
+    || { echo "문맥 JSON 을 읽을 수 없다" >&2; return 1; }
+  jq -en --argjson b "$base" --argjson t "$target" '$b.version == $t.version' >/dev/null \
+    || { echo "base·target 의 version 이 다르다" >&2; return 1; }
+  added="$(jq -nc --argjson b "$base" --argjson t "$target" '($b.completed_units | length) as $n
+    | if ($t.completed_units[0:$n]) == $b.completed_units then $t.completed_units[$n:] else null end' 2>/dev/null)"
+  [ -n "$added" ] && [ "$added" != null ] || { echo "base 의 completed_units 가 target 의 앞부분이 아니다" >&2; return 1; }
+  [ "$(jq 'length' <<<"$added")" -gt 0 ] || { echo "새로 완료된 unit 이 없다" >&2; return 1; }
+  facts="$(jq -c '.facts' <<<"$base")"
+  for id in $(jq -r '.[]' <<<"$added"); do
+    upd="$WORK_DIR/units/$id/context-updates.json"
+    if [ -f "$upd" ]; then
+      facts="$(jq -c '.updates' "$upd" | fold_context_updates "$facts" /dev/stdin "$id" 2>/dev/null)" && [ -n "$facts" ] \
+        || { echo "unit $id: context-updates.json 을 base 에 적용하지 못했다" >&2; return 1; }
+      updates="$(jq -c --arg id "$id" --slurpfile u "$upd" '. + [{unit_id:$id, updates:$u[0].updates}]' <<<"$updates")" || return 1
+    else
+      updates="$(jq -c --arg id "$id" '. + [{unit_id:$id, updates:[]}]' <<<"$updates")" || return 1
+    fi
+  done
+  [ "$(jq -Sc '.' <<<"$facts")" = "$(jq -Sc '.facts' <<<"$target")" ] \
+    || { echo "base 에 새 완료 unit($(jq -r 'join(",")' <<<"$added"))의 updates 를 적용한 facts 가 target 의 facts 와 다르다" >&2; return 1; }
+  jq -nc --arg bs "$(printf '%s' "$1" | sha256_stdin)" --arg ts "$(printf '%s' "$(cat "$IMPL_CONTEXT_FILE")" | sha256_stdin)" --argjson a "$added" --argjson u "$updates" \
+    '{base_sha:$bs, target_sha:$ts, added_units:$a, updates:$u}'
+}

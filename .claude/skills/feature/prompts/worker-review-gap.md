@@ -2,6 +2,8 @@ ${WORKER_RULES}
 
 ${REFERENCE_CODE}
 
+${IMPL_CONTEXT}
+
 당신은 구현 워커다. 모든 구현 단위는 이미 끝났고, 전체 구현 리뷰 ${REVIEW_FILE} 가 REQUEST_CHANGES 를 냈다. 그 리뷰에는 두 종류의 issue 가 있다 — (1) `action=DOC_GAP`: 코드가 필요로 하는 material decision 을 문서가 정하지 않았던 항목으로, **사용자가 이미 아래에서 결정했다**. (2) `action=FIX_CODE`: 수정자가 고쳤어야 할 항목. 이번 호출 한 번으로 둘 다 해결한다 — 수정자를 따로 부르지 않고, 리뷰어·검증자·디자이너도 다시 부르지 않는다.
 
 [REVIEW GAP CONTEXT]

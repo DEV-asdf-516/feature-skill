@@ -734,6 +734,77 @@ RC=0; ( set -e; source "$LOADER"; NATIVE_INPUT_FP=fp-2 run_readonly_json_role VA
 reset_native
 pass "R28. 요청 발행 뒤 스킬·프롬프트·입력 지문이 바뀌면 낡은 결과 거부"
 
+# ================= U3 거부된 native 실행의 사용량 행 · 쓰기 측 중복 방지 =================
+# 출처 결속(캡처·프롬프트 해시·세션·agent) 통과 뒤 결과 수용 검사에서 거부되면 REJECTED 표시 전에 행 1개(success=false, exit 43, usage_error 에 거부 코드)를 남긴다.
+u3_rows() { [ -f .agent-work/usage.jsonl ] && jq -s --arg i "$1" '[.[] | select(.invocation_id == $i)] | length' .agent-work/usage.jsonl || echo 0; }
+# 사후 보고서의 native 수용 분류(cost_summary.native_acceptance)를 지금의 요청·usage 기록으로 만든다 — DONE 상태만 흉내 내고 보고서·상태 파일은 바로 치운다
+u3_acceptance() {
+  printf '{"status":"DONE","updated_at":"2026-01-01T00:00:00+0000"}\n' > .agent-work/run-state.json
+  ( source "$LOADER"; source "$TMP/repo/.claude/skills/feature/scripts/fast-check.sh"; source "$TMP/repo/.claude/skills/feature/scripts/post-run-report.sh"; post_run_report_write ) > "$TMP/u3-report.log" 2>&1 \
+    || { cat "$TMP/u3-report.log"; fail "U3: 사후 보고서 생성 실패"; }
+  jq -c '.cost_summary.native_acceptance | del(.note)' .agent-work/post-run-report.json
+  rm -f .agent-work/run-state.json .agent-work/post-run-report.json
+}
+# (1) 입력 지문 변경 → NATIVE_STALE_REQUEST: 행 1개(관측 모델 하나 → 그 모델의 가격표 추정), 재실행(REJECTED 재보고)은 행을 더 쓰지 않음
+reset_native
+RC=0; ( set -e; source "$LOADER"; NATIVE_INPUT_FP=fp-1 run_readonly_json_role VALIDATOR k "design-validator-round-01" "$SCHEMA" "$TMP/u3.json" "smoke prompt" "" ) > "$TMP/last.log" 2>&1 || RC=$?
+[ "$RC" = 42 ] || fail "U3: 요청 발행 실패 (rc $RC)"; u3_id="$(req_get '.request_id')"
+SIM_HANDBACK=1 sim_agent "$PASS_JSON" || fail "U3: dispatch 실패"
+for u3_n in 1 2; do
+  RC=0; ( set -e; source "$LOADER"; NATIVE_INPUT_FP=fp-2 run_readonly_json_role VALIDATOR k "design-validator-round-01" "$SCHEMA" "$TMP/u3.json" "smoke prompt" "" ) > "$TMP/last.log" 2>&1 || RC=$?
+  [ "$RC" = 43 ] && grep -q NATIVE_STALE_REQUEST "$TMP/last.log" || { cat "$TMP/last.log"; fail "U3: 입력 지문 변경이 불수용되지 않음 (시도 $u3_n, rc $RC)"; }
+done
+[ "$(u3_rows "$u3_id")" = 1 ] && [ "$(wc -l < .agent-work/usage.jsonl | tr -d ' ')" = 1 ] || fail "U3: 거부 실행의 행이 1개가 아님(재보고가 행을 더 씀): $(cat .agent-work/usage.jsonl 2>/dev/null)"
+jq -e --arg i "$u3_id" '.invocation_id == $i and .exit_code == 43 and .success == false and (.usage_error | test("NATIVE_STALE_REQUEST")) and .model == "claude-opus-5-5"
+  and .backend == "claude_native" and .role == "VALIDATOR" and .schema_version == 5 and (.prompt_bytes | type) == "number"' .agent-work/usage.jsonl >/dev/null \
+  || fail "U3: 입력 지문 거부 행의 필드가 다름: $(cat .agent-work/usage.jsonl)"
+[ "$(jq -r '.state' "$ND/requests/$u3_id.json")" = REJECTED ] || fail "U3: 요청이 REJECTED 가 아님"
+# (2) 관측 모델 둘 → NATIVE_MODEL_MISMATCH: 행 1개, 모델은 요청 모델·비용 unknown(관측 모델 단가로 추측하지 않음)
+reset_native
+role_ro VALIDATOR "validator-design-05-a" "design-validator-round-05" "$TMP/u3.json"; [ "$RC" = 42 ] || fail "U3: 요청 발행 실패"
+u3_id="$(req_get '.request_id')"
+SIM_HANDBACK=1 sim_agent "$PASS_JSON" || fail "U3: dispatch 실패"
+u3_cap="$ND/results/$u3_id.capture.json"
+jq '.models_observed = ["claude-opus-5-5","claude-sonnet-5-5"]' "$u3_cap" > "$u3_cap.tmp" && mv "$u3_cap.tmp" "$u3_cap" || fail "U3: 픽스처 — 관측 모델 둘 만들기 실패"
+role_ro VALIDATOR "validator-design-05-b" "design-validator-round-05" "$TMP/u3.json"
+[ "$RC" = 43 ] && grep -q NATIVE_MODEL_MISMATCH "$TMP/last.log" || { cat "$TMP/last.log"; fail "U3: 관측 모델 둘이 불수용되지 않음 (rc $RC)"; }
+[ "$(u3_rows "$u3_id")" = 1 ] && jq -e '.exit_code == 43 and .success == false and .model == "claude-opus-5-5" and .estimated_cost_usd == null and .cost_kind == "unknown"
+  and (.usage_error | test("NATIVE_MODEL_MISMATCH")) and (.pricing_assumptions | tostring | test("observed_model=ambiguous"))' .agent-work/usage.jsonl >/dev/null \
+  || fail "U3: 관측 모델 둘의 거부 행이 요청 모델·비용 unknown 이 아님: $(cat .agent-work/usage.jsonl 2>/dev/null)"
+# 출처가 결속된 거부 실행은 사용량이 합계에 들어가고 보고서에서 rejected(거부 코드 목록)로 분류된다 — 수용·출처 미결속으로 세지 않는다
+u3_cls="$(u3_acceptance)"
+[ "$u3_cls" = '{"accepted":0,"consumed_not_accepted":0,"no_accept_path":0,"rejected":1,"rejected_codes":["NATIVE_MODEL_MISMATCH"],"request_missing":0,"rejected_unbound_requests":{"requests":0,"codes":[]}}' ] \
+  || fail "U3: 출처 결속 거부 행이 rejected 로 분류되지 않음: $u3_cls"
+# (3) 출처 결속 실패(프롬프트 해시) → 행 없음
+reset_native
+role_ro VALIDATOR "validator-design-06-a" "design-validator-round-06" "$TMP/u3.json"; [ "$RC" = 42 ] || fail "U3: 요청 발행 실패"
+SIM_TAMPER=1 SIM_HANDBACK=1 sim_agent "$PASS_JSON" || fail "U3: dispatch 실패"
+role_ro VALIDATOR "validator-design-06-b" "design-validator-round-06" "$TMP/u3.json"
+[ "$RC" = 43 ] && grep -q NATIVE_PROMPT_HASH_MISMATCH "$TMP/last.log" && [ ! -s .agent-work/usage.jsonl ] || fail "U3: 출처 결속 실패인데 usage 행이 남음 (rc $RC): $(cat .agent-work/usage.jsonl 2>/dev/null)"
+# 출처 결속 실패 요청은 합계에 없고 건수·코드만 rejected_unbound_requests 로 드러난다
+u3_cls="$(u3_acceptance)"
+[ "$u3_cls" = '{"accepted":0,"consumed_not_accepted":0,"no_accept_path":0,"rejected":0,"rejected_codes":[],"request_missing":0,"rejected_unbound_requests":{"requests":1,"codes":["NATIVE_PROMPT_HASH_MISMATCH"]}}' ] \
+  || fail "U3: 출처 결속 실패 요청이 rejected_unbound_requests 로 드러나지 않음: $u3_cls"
+# (4) usage append 뒤 소비 기록 전 중단(요청·pending 을 소비 전 상태로 되돌려 흉내) → 재실행은 같은 invocation_id 행을 다시 쓰지 않음
+reset_native
+role_ro VALIDATOR "validator-design-07-a" "design-validator-round-07" "$TMP/u3.json"; [ "$RC" = 42 ] || fail "U3: 요청 발행 실패"
+u3_id="$(req_get '.request_id')"
+SIM_HANDBACK=1 sim_agent "$PASS_JSON" || fail "U3: dispatch 실패"
+cp "$ND/pending.json" "$TMP/u3.pending"; cp "$ND/requests/$u3_id.json" "$TMP/u3.request"
+role_ro VALIDATOR "validator-design-07-b" "design-validator-round-07" "$TMP/u3.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U3: 정상 결과가 수용되지 않음 (rc $RC)"; }
+cp "$TMP/u3.pending" "$ND/pending.json"; cp "$TMP/u3.request" "$ND/requests/$u3_id.json"
+role_ro VALIDATOR "validator-design-07-b" "design-validator-round-07" "$TMP/u3.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U3: 소비 전 중단 뒤 재실행이 수용되지 않음 (rc $RC)"; }
+[ "$(u3_rows "$u3_id")" = 1 ] || fail "U3: 소비 전 중단 뒤 재실행이 같은 invocation_id 행을 다시 씀: $(cat .agent-work/usage.jsonl)"
+# 쓰기 측 검사를 지나 같은 invocation_id 행이 더 남아도(관측이 덜 완전한 사본) 집계는 한 번만 센다
+jq -c 'select(.invocation_id == "'"$u3_id"'") | .usage_observation_status = "partial"' .agent-work/usage.jsonl > "$TMP/u3.dup" && cat "$TMP/u3.dup" >> .agent-work/usage.jsonl
+[ "$( ( source "$LOADER"; usage_summary ) | jq -r '[.invocations, .duplicate_usage_rows, .usage_unobserved_invocations, .num_turns_by_backend.claude_native.invocations] | @csv')" = '1,1,0,1' ] \
+  || fail "U3: 같은 invocation_id 행이 한 번만 집계되지 않음: $( ( source "$LOADER"; usage_summary ) )"
+# 이 요청은 검증자(수용 단계 없음)의 소비된 요청이다
+u3_cls="$(u3_acceptance)"
+[ "$(printf '%s' "$u3_cls" | jq -r '[.no_accept_path, .accepted, .rejected] | @csv')" = '1,0,0' ] || fail "U3: 검증자 행이 no_accept_path 로 분류되지 않음: $u3_cls"
+reset_native
+pass "U3. 출처 결속 뒤 거부(입력 지문·관측 모델 둘)는 REJECTED 표시 전 행 1개(exit 43·success false, 모델 둘이면 요청 모델·비용 unknown), 재보고는 행 없음, 출처 결속 실패는 행 없음, 소비 전 중단 뒤 재실행은 같은 행을 다시 쓰지 않음, 같은 invocation_id 는 한 번만 집계, 보고서 분류 rejected·rejected_unbound_requests·no_accept_path"
+
 # ================= R23 피처 worktree 와 원본 저장소가 다름 — 원본 변경은 경고·기록만 한다(불수용 아님) =================
 # 2026-11-30 사용자 결정: CLI 호출 시절처럼 다른 피처의 finalize·사용자 편집·커밋으로 정상 결과를 버리지 않는다(종전 NATIVE_WORKTREE_CONFUSION 불수용을 대체).
 # 원본 변경은 [WARN] NATIVE_ORIGIN_CHANGED + native-agent/origin-changes.jsonl 로 드러내고, 원본은 되돌리지 않는다.

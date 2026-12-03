@@ -759,7 +759,7 @@ NTFY_TOPIC=smoke-topic NTFY_CURL_BIN="$TMP/bin/curl-mock" bash "$RUN" > "$TMP/ru
 [ "$(calls ntfy)" -eq 1 ] || fail "D12: 완료 알림이 1회가 아님: $(calls ntfy)"
 REPORT=.agent-work/post-run-report.json
 [ -f "$REPORT" ] || fail "D1: DONE 뒤 보고서가 없음"
-jq -e --arg fp "$(cat .agent-work/approved.fingerprint)" '.version==2 and .status=="DONE" and .source_fingerprint==$fp and (.generated_at|type)=="string"
+jq -e --arg fp "$(cat .agent-work/approved.fingerprint)" '.version==3 and .status=="DONE" and .source_fingerprint==$fp and (.generated_at|type)=="string"
   and (.cost_summary|type)=="object" and (.verification_summary|type)=="object" and (.failure_analysis|type)=="array" and (.rule_candidates|type)=="array"' "$REPORT" >/dev/null \
   || fail "D1: 보고서 구조 불일치: $(jq -c 'keys' "$REPORT")"
 grep -q '사후 분석 보고서: .agent-work/post-run-report.json' "$TMP/run.log" || fail "D1: 로그에 보고서 경로가 없음"
@@ -769,6 +769,12 @@ jq -e --slurpfile s .agent-work/usage-summary.json '.cost_summary.observed as $o
     and $o.combined_cost_usd_estimate==$u.combined_cost_usd_estimate and $o.cost_unknown_invocations==$u.cost_unknown_invocations
     and .cost_summary.by_role.WORKER.reported_cost_usd==$u.by_role.WORKER.reported_cost_usd and .cost_summary.by_role.REVIEWER.estimated_cost_usd==$u.by_role.REVIEWER.estimated_cost_usd' "$REPORT" >/dev/null \
   || fail "D2: 보고서 비용이 usage-summary.json 과 다름: $(jq -c '.cost_summary.observed' "$REPORT") vs $(jq -c '{invocations, reported_cost_usd, estimated_cost_usd}' .agent-work/usage-summary.json)"
+# 자식 호출 범위·메인 미관측·중복 묶음·실패·가격 가정·backend 별 num_turns 는 usage_summary 값을 그대로 옮긴다(native 행이 없으면 수용 분류는 모두 0)
+jq -e --slurpfile s .agent-work/usage-summary.json '.cost_summary as $c | $s[0] as $u
+  | $c.scope == "child_invocations" and $c.main_orchestrator.status == "unobserved" and $c.duplicate_usage_rows == $u.duplicate_usage_rows
+    and $c.failed_invocations == $u.failed_invocations and $c.pricing_assumptions == $u.pricing_assumptions and $c.num_turns_by_backend == $u.num_turns_by_backend
+    and ($c.num_turns_by_backend | length) > 0 and ($c.native_acceptance | .accepted == 0 and .rejected == 0 and .rejected_unbound_requests.requests == 0)' "$REPORT" >/dev/null \
+  || fail "D2: 보고서의 범위·중복·실패·backend 별 num_turns 가 usage-summary.json 과 다름: $(jq -c '.cost_summary | {scope, duplicate_usage_rows, failed_invocations, num_turns_by_backend, native_acceptance}' "$REPORT")"
 jq -e '.cost_summary.observed.reported_cost_usd > 0 and .cost_summary.observed.estimated_cost_usd > 0 and .cost_summary.by_role.REVIEWER.reported_cost_usd == 0
   and .cost_summary.by_role.WORKER.estimated_cost_usd == 0 and (.cost_summary.cost_note | test("추정"))' "$REPORT" >/dev/null || fail "D3: 보고 비용과 추정 비용이 구분되지 않음: $(jq -c '.cost_summary.by_role' "$REPORT")"
 jq -e '.cost_summary.worker_fix_turns.unit_fix.invocations==2 and .cost_summary.worker_fix_turns.verify_fix.invocations==1 and .cost_summary.worker_fix_turns.total.invocations==3

@@ -505,11 +505,11 @@ codex_app_log_usage() { # record node_rc
   fi
   jq -nc --arg label "$label" --arg role "$role" --arg model "$model" --arg inv "$inv" --argjson u "$u" --argjson est "$est" --argjson basis "$basis" \
     --arg tid "$(codex_app_record_field "$rec" '.thread_id // ""')" --arg raw "$(codex_app_record_field "$rec" '.events_log')" \
-    --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" '
+    --argjson rc "$rc" --argjson v "$USAGE_SCHEMA_VERSION" --arg now "$(date '+%FT%T%z')" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" '
     ($u.status == "complete") as $ok
     | (if $ok then $u.delta else null end) as $d
     | (if $ok then ([$d.inputTokens - $d.cachedInputTokens - $d.cacheWriteInputTokens, 0] | max) else null end) as $uncached
-    | { schema_version:$v, invocation_id:$inv, label:$label, role:$role, cli:"codex", backend:"codex_app_server", model:$model,
+    | ($extra // {}) + { schema_version:$v, invocation_id:$inv, label:$label, role:$role, cli:"codex", backend:"codex_app_server", model:$model,
         session:(if $tid=="" then null else $tid end),
         cost_usd:null, cost_kind:(if $ok and $est.estimated_cost_usd != null then "estimated" else "unknown" end),
         estimated_cost_usd:(if $ok then $est.estimated_cost_usd else null end),
@@ -517,6 +517,7 @@ codex_app_log_usage() { # record node_rc
         pricing_assumptions:(if $ok and $est.assumptions != null
           then ($est.assumptions + ["usage=thread_total_delta(thread/tokenUsage/updated total; baseline=\($u.baseline_provenance))"]) else null end),
         long_context_turns:(if $ok then $est.long_context_turns else null end),
+        long_context_undetermined_turns:(if $ok then $est.long_context_undetermined_turns else null end),
         input_uncached:$uncached, cache_read:(if $ok then $d.cachedInputTokens else null end), cache_write:(if $ok then $d.cacheWriteInputTokens else null end),
         output:(if $ok then $d.outputTokens else null end), reasoning_output:(if $ok then $d.reasoningOutputTokens else null end),
         input_effective:(if $ok then $d.inputTokens else null end), input_per_turn:null,

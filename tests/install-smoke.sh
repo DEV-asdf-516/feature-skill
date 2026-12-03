@@ -1307,6 +1307,8 @@ cp "$VFIX_TARGET/.agent-work/worker-baseline.tree" "$VFIX_SIDE/baseline.keep"
 cp "$VFIX_TARGET/.agent-work/feature-scope.json" "$VFIX_TARGET/.agent-work/feature-scope.lock.json"
 printf 'worker change\n' >> "$VFIX_TARGET/src/w.txt"
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[]}\n' > "$VFIX_TARGET/.agent-work/worker-result.json"
+# 워커 단계가 끝난 상태(모든 unit 완료)의 구현 문맥 — fresh 세션의 verify worker-fix 는 이 파일 전문을 받는다
+printf '{"version":1,"completed_units":[],"facts":[]}\n' > "$VFIX_TARGET/.agent-work/implementation-context.json"
 printf '{"stage":"review","test_retries":0,"stale_count":0,"history":[]}\n' > "$VFIX_TARGET/.agent-work/run-state.json"
 # 1차: 리뷰 APPROVE → verify 테스트 실패 → worker-fix 가 기준선 변조 → SCOPE_BASELINE_CHANGED (stage verify)
 set +e
@@ -1455,9 +1457,15 @@ usage_summary_json="$(usage_run usage_summary)"
 [ "$(printf '%s' "$usage_summary_json" | jq -r '[((.reported_cost_usd*10000000)|round), ((.estimated_cost_usd*10000000)|round), ((.combined_cost_usd_estimate*10000000)|round), ((.cost_usd*10000000)|round), .reasoning_output]|@csv')" = "45914188,381580,46295768,45914188,600" ] \
   || fail "usage summary: reported/estimated/combined 비용 분리 불일치: $usage_summary_json"
 # 집계 보강: num_turns/output/cache_read_per_turn(전체·그룹), by_label·by_session 으로 어느 호출·세션이 cache read 를 만드는지 본다.
-# cache_read_per_turn 은 num_turns 를 보고한 행만으로 계산(A 1000/7, D 7/1, E 1000/7, G 2509959/12, F 6345/2, F2 6345/2 → 2524656/31). legacy 행은 num_turns 없음.
-[ "$(printf '%s' "$usage_summary_json" | jq -r '[.num_turns, .cache_read, (.cache_read_per_turn|floor)]|@csv')" = "31,2524691,81440" ] \
-  || fail "usage summary: num_turns/cache_read_per_turn 불일치: $usage_summary_json"
+# num_turns 의 뜻은 backend 마다 다르다(claude -p 보고 turn / codex turn.completed 수) — 전체 묶음은 claude_cli·codex_exec·unknown(cli 없는 legacy 행)이 섞여
+# num_turns·cache_read_per_turn 이 null 이고, backend 별 합은 num_turns_by_backend(claude A7+D1+E7+G12=27, B·C 미관측 / codex F2+F2' 2=4, F-none·F3×2·legacy-codex 미관측)
+[ "$(printf '%s' "$usage_summary_json" | jq -r '[.num_turns, .cache_read, .cache_read_per_turn, (.backends|join("+"))]|@csv')" = ',2524691,,"claude_cli+codex_exec+unknown"' ] \
+  || fail "usage summary: 섞인 backend 의 num_turns/cache_read_per_turn 이 null 이 아님: $usage_summary_json"
+[ "$(printf '%s' "$usage_summary_json" | jq -c '.num_turns_by_backend | map_values([.num_turns, .invocations, .num_turns_unobserved_invocations])')" = '{"claude_cli":[27,6,2],"codex_exec":[4,6,4],"unknown":[null,1,1]}' ] \
+  || fail "usage summary: num_turns_by_backend 불일치: $usage_summary_json"
+# 실패 = success false: C(결과 usage 판정 불가 행)·G(exit 1)
+[ "$(printf '%s' "$usage_summary_json" | jq -r '[.scope, .main_orchestrator.status, (.main_orchestrator.reason|length > 0), .duplicate_usage_rows, .failed_invocations]|@csv')" = '"child_invocations","unobserved",true,0,2' ] \
+  || fail "usage summary: 자식 호출 범위·메인 미관측·실패 건수(C·G) 불일치: $usage_summary_json"
 [ "$(printf '%s' "$usage_summary_json" | jq -r '.by_label["lbl-a"] | [.invocations,.cache_read,.num_turns,(.cache_read_per_turn|floor)]|@csv')" = "2,2000,14,142" ] \
   || fail "usage summary: by_label(lbl-a) 불일치: $usage_summary_json"
 [ "$(printf '%s' "$usage_summary_json" | jq -r '.by_session["session-a"] | [.invocations,.cache_read,.num_turns,.output]|@csv')" = "3,2007,15,1006" ] \
@@ -1466,7 +1474,13 @@ usage_summary_json="$(usage_run usage_summary)"
   || fail "usage summary: num_turns 없는 그룹(legacy codex/session null)의 cache_read_per_turn 이 null 이 아님: $usage_summary_json"
 [ "$(printf '%s' "$usage_summary_json" | jq -r '.by_role.REVIEWER | [.invocations,((.cost_usd*10000)|round),.cache_read,.num_turns]|@csv')" = "4,38914,2511966,27" ] \
   || fail "usage summary: by_role(REVIEWER) 불일치: $usage_summary_json"
-echo "[OK] 13. usage telemetry recorder (A~G: 필드 명확화·optional null·핵심 필드 없음 WARN·session 무누적·label 재시도·codex --json 이벤트 합산·가격표 추정·unknown 모델·effective 회귀) + usage_summary reported/estimated/combined·by_label/by_session/cache_read_per_turn"
+# 멱등 묶음: 같은 invocation_id 행은 관측이 가장 완전한 행 하나만 센다(같으면 나중 행) — F 의 partial 사본(나중)은 complete 원본에 밀리고, A 의 같은 사본은 하나로 묶인다
+cp "$USAGE_DIR/.agent-work/usage.jsonl" "$USAGE_DIR/usage-dup.jsonl"
+jq -c 'select(.label=="lbl-f") | .usage_observation_status="partial" | .estimated_cost_usd=9' "$USAGE_DIR/.agent-work/usage.jsonl" >> "$USAGE_DIR/usage-dup.jsonl"
+jq -c 'select(.label=="lbl-a")' "$USAGE_DIR/.agent-work/usage.jsonl" | head -1 >> "$USAGE_DIR/usage-dup.jsonl"
+[ "$(usage_run usage_summary "$USAGE_DIR/usage-dup.jsonl" | jq -r '[.invocations, .duplicate_usage_rows, ((.estimated_cost_usd*10000000)|round), ((.reported_cost_usd*10000000)|round), .usage_unobserved_invocations]|@csv')" = "13,2,381580,45914188,4" ] \
+  || fail "usage summary: 같은 invocation_id 중복 행이 한 번만 집계되지 않음: $(usage_run usage_summary "$USAGE_DIR/usage-dup.jsonl")"
+echo "[OK] 13. usage telemetry recorder (A~G: 필드 명확화·optional null·핵심 필드 없음 WARN·session 무누적·label 재시도·codex --json 이벤트 합산·가격표 추정·unknown 모델·effective 회귀) + usage_summary reported/estimated/combined·by_label/by_session/cache_read_per_turn·섞인 backend num_turns null·num_turns_by_backend·자식 호출 범위·멱등 묶음"
 
 # ---------- 14. 프롬프트 철학 가드 (LLM 호출 없음) ----------
 # 합의 문서는 production diff 를 사전에 고정하지 않고 material implementation contract 를 고정한다.

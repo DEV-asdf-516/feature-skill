@@ -71,7 +71,9 @@ mkdir -p "$MOCK_STATE"
 
 # 3 unit manifest: 01 → 02(공유 파일 순차 수정) → 03. targeted test 는 unit 별 스크립트(플래그 파일로 통과/실패 제어)
 for u in 01 02 03; do
-  printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" > "$TMP/bin/test-$u"
+  # tamper-$u.sh: 테스트 픽스처 — 그 unit 의 targeted test 가 한 번 실행하고 지우는 스크립트(사례 P-6: 앞 unit 완료 뒤의 상태 변조를 흉내 낸다)
+  printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" \
+    "[ ! -f \"$MOCK_STATE/tamper-$u.sh\" ] || { bash \"$MOCK_STATE/tamper-$u.sh\"; rm -f \"$MOCK_STATE/tamper-$u.sh\"; }" > "$TMP/bin/test-$u"
   chmod +x "$TMP/bin/test-$u"
 done
 write_units() { # → .agent-work/implementation-units.json (기본 3 unit)
@@ -259,11 +261,24 @@ pass "A/B/G/J: 01→02→03 직렬, 겹침 없음, unit 마다 worker→targeted
 # ===== 사례 X-A/D/E: rolling context — 01 의 fact 가 02 프롬프트에, 같은 키 upsert 는 replace, remove 는 03 에 전달되지 않음 (추가 호출 없음: 위 expected_seq 그대로) =====
 CTX=.agent-work/implementation-context.json
 grep -q '"facts": \[\]' "$MOCK_STATE/ctx-worker-01.txt" || fail "X-A: Unit 01 워커는 빈 context 를 받아야 함: $(cat "$MOCK_STATE/ctx-worker-01.txt")"
-grep -q '01-note' "$MOCK_STATE/ctx-worker-02.txt" && grep -q 'TicketService.assignInitialAgent' "$MOCK_STATE/ctx-worker-02.txt" || fail "X-A: Unit 02 프롬프트에 Unit 01 확정 fact 가 없음"
-grep -q '"source_unit": "01-intake"' "$MOCK_STATE/ctx-worker-02.txt" || fail "X-A: fact 에 source_unit 이 없음"
-grep -q '02-note' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '"vl"' "$MOCK_STATE/ctx-worker-03.txt" || fail "X-D: Unit 03 프롬프트에 Unit 02 의 fact 가 없음"
-grep -q '01-note' "$MOCK_STATE/ctx-worker-03.txt" && fail "X-D: 같은 (kind,subject) upsert 가 replace 되지 않고 옛 note 가 남음"
-grep -q 'assignInitialAgent' "$MOCK_STATE/ctx-worker-03.txt" && fail "X-E: remove 된 fact 가 Unit 03 에 전달됨"
+# 같은 러너 실행의 unit 02·03 은 문맥 변화분(delta)을 받는다 — 워커가 가진 문맥 = 직전 unit 프롬프트의 문맥(base)에 변화분 updates 를 순서대로 적용한 결과로 검사한다
+ctx_body() { sed '1d;$d' "$1"; }   # [IMPLEMENTATION CONTEXT] 블록 안쪽
+ctx_after_delta() { # base-facts-json delta-ctx-file → base 에 변화분 updates(remove → upsert, 같은 키 제자리 교체)를 적용한 facts. 변화분 블록이 아니면 빈 출력
+  ctx_body "$2" | head -1 | grep -q '^\[문맥 변화분\] ' || return 0
+  ctx_body "$2" | tail -1 | jq -Sc --argjson base "$1" '
+    reduce .[] as $unit ($base; reduce $unit.updates[] as $u (.;
+      reduce ($u.remove // [])[] as $r (.; map(select((.kind == $r.kind and .subject == $r.subject) | not)))
+      | reduce ($u.upsert // [])[] as $f (.; {kind:$f.kind, subject:$f.subject, note:$f.note, source_unit:$unit.unit_id} as $n
+          | if any(.[]; .kind == $f.kind and .subject == $f.subject) then map(if .kind == $f.kind and .subject == $f.subject then $n else . end) else . + [$n] end)))'
+}
+x02="$(ctx_after_delta "$(ctx_body "$MOCK_STATE/ctx-worker-01.txt" | jq -c '.facts')" "$MOCK_STATE/ctx-worker-02.txt")"
+[ -n "$x02" ] && jq -e 'any(.[]; .note == "01-note") and any(.[]; .subject == "TicketService.assignInitialAgent")' <<<"$x02" >/dev/null || fail "X-A: Unit 02 의 문맥(base + 변화분)에 Unit 01 확정 fact 가 없음: $(cat "$MOCK_STATE/ctx-worker-02.txt")"
+jq -e 'all(.[]; .source_unit == "01-intake")' <<<"$x02" >/dev/null || fail "X-A: 변화분 적용 결과의 fact 에 source_unit 이 없음: $x02"
+x03="$(ctx_after_delta "$x02" "$MOCK_STATE/ctx-worker-03.txt")"
+[ -n "$x03" ] && jq -e 'any(.[]; .note == "02-note") and any(.[]; .note == "vl")' <<<"$x03" >/dev/null || fail "X-D: Unit 03 의 문맥(base + 변화분)에 Unit 02 의 fact 가 없음: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
+jq -e 'any(.[]; .note == "01-note")' <<<"$x03" >/dev/null && fail "X-D: 같은 (kind,subject) upsert 가 replace 되지 않고 옛 note 가 남음: $x03"
+jq -e 'any(.[]; .subject == "TicketService.assignInitialAgent")' <<<"$x03" >/dev/null && fail "X-E: remove 된 fact 가 Unit 03 의 문맥에 남음: $x03"
+[ "$x03" = "$(jq -Sc '.facts' .agent-work/implementation-context.json)" ] || fail "X-D: Unit 03 의 문맥(base + 변화분)이 canonical 과 다름: $x03"
 jq -e '.version==1 and .completed_units==["01-intake","02-drop","03-reassign"] and (.facts|length)==2
   and ([.facts[]|select(.kind=="REUSE" and .subject=="TicketStatus.isAssignable")]|length)==1
   and (.facts[]|select(.kind=="REUSE")|.note=="02-note" and .source_unit=="02-drop")' "$CTX" >/dev/null \
@@ -384,8 +399,9 @@ grep -q 'UNIT-REVIEWER-CALLED\|^fixer ' "$MOCK_LOG" && fail "I: test fix 경로�
   || fail "I-S: test-fix/후속 unit 이 같은 세션 resume 이 아님: $(cat "$MOCK_LOG.sessions")"
 [ "$(awk '{print $4}' "$MOCK_LOG.sessions" | sort -u | grep -c .)" -eq 1 ] || fail "I-S: 세션 ID 가 하나가 아님: $(cat "$MOCK_LOG.sessions")"
 grep -q '01-note' "$MOCK_STATE/ctx-test-fix-01.txt" && fail "X-C: test-fix 프롬프트에 확정 전(pending) 01 fact 가 들어감"
-grep -q 'fixed-note' "$MOCK_STATE/ctx-worker-02.txt" || fail "X-C: fix 가 정정한 note 가 Unit 02 에 전달되지 않음"
-grep -q '01-note' "$MOCK_STATE/ctx-worker-02.txt" && fail "X-C: fix 이전 note 가 Unit 02 에 남음"
+xc02="$(ctx_after_delta "$(ctx_body "$MOCK_STATE/ctx-worker-01.txt" | jq -c '.facts')" "$MOCK_STATE/ctx-worker-02.txt")"
+[ -n "$xc02" ] && jq -e 'any(.[]; .note == "fixed-note")' <<<"$xc02" >/dev/null || fail "X-C: fix 가 정정한 note 가 Unit 02 의 문맥(base + 변화분)에 없음: $(cat "$MOCK_STATE/ctx-worker-02.txt")"
+jq -e 'any(.[]; .note == "01-note")' <<<"$xc02" >/dev/null && fail "X-C: fix 이전 note 가 Unit 02 의 문맥(base + 변화분)에 남음: $xc02"
 jq -e '(.updates|map(.source))==["worker","test-fix-01"]' .agent-work/units/01-intake/context-updates.json >/dev/null || fail "X-C: context-updates.json 이 worker → test-fix 순서를 보존하지 않음"
 # 재시도 소진: 두 번 연속 실패 (MAX_TEST_RETRIES=1)
 reset_tree; touch "$MOCK_STATE/fail-test-01"
@@ -738,5 +754,22 @@ rc="$(run_runner)"
 [ "$(rules_seq)" = "worker 03 recheck" ] && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" && [ "$(grep '^claude-worker' "$MOCK_LOG.sessions")" = "claude-worker 03-reassign --resume $sid_before" ] \
   || fail "P-5: 복구 뒤 같은 세션 재개·규칙 원문 재전달이 아님: $(rules_seq) / $(cat "$MOCK_LOG.sessions")"
 pass "P-5: 범위 밖 conventions 변경 → 기존 게이트($p5_reason, 워커 0회·세션 불변), 복구 뒤 같은 세션 재개 + 현재 규칙 원문 재전달"
+# P-6: 문맥 delta 검증 실패 — unit 02 진행 중(targeted test)에 완료된 unit 01 의 context-updates.json 이 바뀌면, 사슬 snapshot(02 호출 때 문맥)에
+# 02 의 updates 를 적용한 결과가 재구성된 implementation-context.json 과 달라진다 → unit 03 은 변화분이 아니라 문맥 전문을 받는다
+p_reset
+cat > "$MOCK_STATE/tamper-02.sh" <<'EOF'
+f=.agent-work/units/01-intake/context-updates.json
+jq '.updates += [{"source":"tamper","upsert":[{"kind":"INVARIANT","subject":"tampered-after-snapshot","note":"t"}],"remove":[]}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+EOF
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-6: exit 0 기대, 실제 $rc ($(reason))"; }
+[ ! -f "$MOCK_STATE/tamper-02.sh" ] && jq -e '[.facts[] | select(.subject=="tampered-after-snapshot")] | length == 1' .agent-work/implementation-context.json >/dev/null \
+  || fail "P-6: 픽스처 — unit 02 targeted test 의 변조가 canonical 문맥에 반영되지 않음"
+grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: delta' "$TMP/run.log" && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: full — delta 검증 실패: ' "$TMP/run.log" \
+  || fail "P-6: 변조 전 02 는 delta, 변조 뒤 03 은 full(delta 검증 실패)이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
+grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '"completed_units"' "$MOCK_STATE/ctx-worker-03.txt" && ! grep -q '문맥 변화분' "$MOCK_STATE/ctx-worker-03.txt" \
+  || fail "P-6: unit 03 프롬프트가 문맥 전문이 아님: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
+grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "P-6: 규칙 경계 로그가 기존(작업 단위 변경)과 다름"
+pass "P-6: 완료 unit 의 context-updates 가 사슬 snapshot 뒤 바뀜 → 다음 unit 은 delta 대신 문맥 전문(사유 delta 검증 실패), 규칙 경계는 그대로"
 
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"
