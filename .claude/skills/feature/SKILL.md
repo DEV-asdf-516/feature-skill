@@ -26,6 +26,7 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 | worker 단계(unit·워커 세션), 역할 경계, `decisions.md` 태그·scope, 범위·변경 소유권, 계약 버전, 비용 보고, `WORKER_SESSION_*` | `references/pipeline-contracts.md` |
 
 - 러너는 멈출 때 `[SKILL REFERENCE]` 줄로 지금 읽을 파일의 절대 경로를 알려 준다(문서를 쓰는 반환에는 같은 줄의 `[CONVENTIONS]` 뒤에 worktree `conventions.md` 경로가 붙는다 — 그 파일이 없으면 붙지 않는다). 러너를 백그라운드 로그로 돌렸거나 출력을 `head`/`grep` 으로 줄여 읽었으면 이 줄을 반드시 찾아 그 파일들을 읽는다.
+- 함정 모음: `references/pitfalls.md`
 - **파일이 없거나 읽히지 않으면 진행하지 않는다.** 이전 세션 기억이나 이 요약으로 대신하지 않고, 누락 경로를 사용자에게 보고해 `install.sh` 재실행을 요청한다(러너도 references 가 빠지면 exit 1 로 시작을 거부한다).
 - **압축·재개 뒤 복구.** 컨텍스트가 압축됐거나 세션을 재개했으면, 전에 읽었어도 현재 단계의 참조 문서를 디스크에서 다시 읽는다. 현재 단계를 모르면 같은 명령으로 러너를 재실행해 종료 상태로 확인한다(`run-state.json` 은 힌트). 설계·구현 문서를 쓰기 전에는 원본 저장소가 아니라 **피처 worktree 의** `conventions.md` 를(파일이 있는 경우) 다시 읽는다. 어느 worktree 인지 확신할 수 없으면 고르지 말고 러너 출력의 `피처 worktree:` 줄로 확인한다.
 

@@ -321,7 +321,7 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 
 `CLAUDE_BACKEND=native` 에서 캡처된 Agent 결과(또는 남아 있는 pending 요청)가 현재 요청과 결속되지 않았다. 러너는 결과를 수용하지 않았고 자동 재호출·자동 원복·자동 fresh 도 하지 않았다 — 그대로 재실행하면 모델 호출 0회로 같은 사유가 나온다.
 
-- detail 의 코드(`NATIVE_MODEL_MISMATCH`·`NATIVE_PROMPT_HASH_MISMATCH`·`NATIVE_STALE_REQUEST`·`NATIVE_READONLY_VIOLATION`·`NATIVE_WORKTREE_CONFUSION`·`NATIVE_PENDING_MISMATCH` 등)를 그대로 사용자에게 보고하고 멈춘다. 코드별 의미와 복구(`native-agent-bridge.sh discard <request_id>` — 사용자 승인 뒤, 작업 트리가 호출 전 상태일 때만)는 `references/native-agent.md` 가 기준이다.
+- detail 의 코드(`NATIVE_MODEL_MISMATCH`·`NATIVE_PROMPT_HASH_MISMATCH`·`NATIVE_STALE_REQUEST`·`NATIVE_READONLY_VIOLATION`·`NATIVE_PENDING_MISMATCH` 등)를 그대로 사용자에게 보고하고 멈춘다. 코드별 의미와 복구(`native-agent-bridge.sh discard <request_id>` — 사용자 승인 뒤, 작업 트리가 호출 전 상태일 때만)는 `references/native-agent.md` 가 기준이다.
 - `NATIVE_DISPATCH_DENIED` 는 결과가 아니라 **dispatch 자체가 실행 전에 거부된** 경우다(다른 PreToolUse 훅·권한 규칙·사용자 거절 — Agent 미실행, 요청 state 는 `DISPATCHING` 그대로). 거부 사유를 그대로 보고하고 멈춘다. 거부한 훅을 끄거나 모델·Agent 를 바꿔 다시 보내지 않는다. 사용자가 원인을 해소한 뒤에만 `native-agent-bridge.sh redispatch <request_id>` 로 같은 요청을 되돌리고, 아니면 `discard` 한다.
 - `Agent type '…' not found`(Agent 정의 미발견)로 돌아온 dispatch 는 `NATIVE_DISPATCH_DENIED` 가 아니다. 요청이 `DISPATCHING` 이면 러너는 거부 종류가 함께 있어도 실행 여부 불명(`UNKNOWN`)으로 보고 exit 42 로 대기한다 — 세션을 재시작한 뒤에도 다시 dispatch 하지 않고, `redispatch` 는 거절된다. 사용자와 실행 여부를 확인한 뒤 `discard` 로만 정리하고, 세션을 다시 시작한 다음 재실행한다. 요청이 `PREPARED` 그대로면 세션 재시작 뒤 그 dispatch 를 한 번 보낸다(`references/native-agent.md`). `CLAUDE_PID` 를 볼 수 있는 러너는 등록 증거가 없는 정의로 요청을 만들지 않는다(위 `NATIVE_AGENT_RESTART_REQUIRED`).
 - 결과를 직접 다시 쓰거나, 요청·캡처·세션 원장(`.agent-work/native-agent/`, `.session-*.native.json`)을 손으로 고쳐 진행시키지 않는다. exit 42 `NATIVE_AGENT_REQUIRED` 는 이 절이 아니라 `references/native-agent.md` 의 반복 절차를 따른다.
