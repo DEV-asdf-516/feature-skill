@@ -237,8 +237,14 @@ case "$event" in
               #   실행: Bash tool_use(비어 있지 않은 id)에 tool_use_id 로 결속된 tool_result. task id 는
               #         ① 그 user 레코드의 구조화 필드 toolUseResult.backgroundTaskId(비어 있지 않은 문자열 — 레코드에 tool_result 가 하나일 때만. 실제 전사에서 일반 Bash 결과 3081건에는
               #            이 키가 없고 백그라운드 결과에는 문자열로 있다), 없으면
-              #         ② 결과 첫머리 문구 — "Command running in background with ID: <id>"(run_in_background) / "Command was moved to the background (ID: <id>)"(180초 자동 이동,
-              #            관측 3건 모두 구조화 필드 없음) / "Command did not complete within its <N>s timeout and was moved to the background (ID: <id>)"(시간 초과 이동).
+              #         ② 결과 끝의 안내 줄 — "Command running in background with ID: <id>"(run_in_background) / "Command was moved to the background (ID: <id>)"(180초 자동 이동,
+              #            관측 26건 모두 구조화 필드 없음) / "Command did not complete within its <N>s timeout and was moved to the background (ID: <id>)"(시간 초과 이동)로 시작하고,
+              #            같은 줄에 "Output is being written to: …/tasks/<같은 id>.output" 이 있으며, 그 뒤에는 "Session cwd remains …" 한 줄과 공백만 올 수 있다.
+              #            자동 이동·시간 초과 이동 안내는 앞 명령이 이미 낸 stdout 뒤 줄에 붙는다(2026-12-02 실제 전사 "lint PASS⏎Command was moved …"). 실제 전사(2026-12-03, 209개)의
+              #            줄 첫머리 안내 854건 중 853건이 이 위치였고 나머지 1건은 전사를 출력한 명령의 stdout 에 인용된 것이었다 — 끝이 아닌 같은 모양의 줄은 후보가 아니고, 결과마다 후보는
+              #            끝의 하나뿐이다. 레코드에 tool_result 가 하나이고 toolUseResult.stdout 이 그 안내 줄을 담고 있으면 명령이 출력한 인용이라 버린다(구조화 ID 없는 실제 안내
+              #            54건은 toolUseResult 자체가 없었고, 구조화 ID 가 있는 실제 안내의 stdout 에는 안내가 없었다). 단 같은 날 Agent 전사(subagents/*.jsonl 287개)의 tool_result
+              #            레코드에는 toolUseResult 객체가 하나도 없었다 — 이 거름과 ①은 그 필드가 있을 때만 작동하고, Agent 전사에서는 끝 위치와 경로 ID 대조가 판정의 전부다.
               #         같은 (tool_use_id, task id) 는 한 번만 센다(가장 이른 결과).
               #   종결: type user · isMeta true · origin.kind "task-notification" · 문자열 content 인 레코드 안의 <task-notification> 블록 하나하나.
               #         블록마다 <task-id>·<tool-use-id> 가 각각 최대 1개(둘 다 없으면 무효), <status> 가 정확히 1개이고 종결 값(completed·failed·killed·stopped —
@@ -252,14 +258,16 @@ case "$event" in
                     | {key:.id, value:(.name // "")}] | from_entries) as $tool_names
                 | ([$after[] | .key as $i | .value | select(.type=="user" and (.message.content|type)=="array")
                     | ((.toolUseResult // null) | if type=="object" and (.backgroundTaskId|type)=="string" and (.backgroundTaskId|length) > 0 then .backgroundTaskId else null end) as $structured
+                    | ((.toolUseResult // null) | if type=="object" and (.stdout|type)=="string" then .stdout else null end) as $stdout
                     | ([.message.content[] | select(type=="object" and .type=="tool_result")] | length) as $nresults
                     | .message.content[]
                     | select(type=="object" and .type=="tool_result" and (.tool_use_id|type)=="string" and (.tool_use_id|length) > 0)
                     | select($tool_names[.tool_use_id] == "Bash")
                     | .tool_use_id as $tu
                     | (.content | if type=="string" then . elif type=="array" then ([.[]? | select(type=="object" and .type=="text") | .text // ""] | join("")) else "" end)
-                    | (capture("^Command (running in background with ID: |was moved to the background \\(ID: |did not complete within its [0-9]+s timeout and was moved to the background \\(ID: )(?<id>[A-Za-z0-9_-]+)")? // null) as $m
-                    | (if $structured != null and $nresults == 1 then $structured elif $m != null then $m.id else null end) as $task
+                    | (capture("(?:\\A|\\n)(?<line>Command (?:running in background with ID: |was moved to the background \\(ID: |did not complete within its [0-9]+s timeout and was moved to the background \\(ID: )(?<id>[A-Za-z0-9_-]+)[^\\n]*? Output is being written to: [^\\n]*/tasks/\\k<id>\\.output[^\\n]*)(?:\\nSession cwd remains [^\\n]*)?\\s*\\z")? // null) as $m
+                    | ($m != null and $nresults == 1 and $stdout != null and ($stdout | contains($m.line))) as $quoted
+                    | (if $structured != null and $nresults == 1 then $structured elif $m != null and ($quoted | not) then $m.id else null end) as $task
                     | select($task != null) | {tu:$tu, task:$task, at:$i}]
                    | group_by([.tu, .task]) | map(min_by(.at))) as $launched
                 | ([$after[] | .key as $i | .value

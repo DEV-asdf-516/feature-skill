@@ -8,7 +8,7 @@
 # 전사 레코드 모양(Bash tool_use/tool_result 의 'Command was moved to the background (ID: …)'·'Command running in background with ID: …',
 # type user·isMeta·origin.kind task-notification 레코드 안 <task-notification> 블록의 <task-id>/<tool-use-id>/<status>, SubagentHandback tool_use)은
 # Claude Code 2.1.332 실제 전사와 같다(2026-11-26). 종결 status 값(completed·failed·killed·stopped)은 실제 전사에서 관측한 값 전부다.
-# 1부(G1~G11·G13·G15): 실제 훅 엔트리포인트에 SubagentStop 입력을 넣는다. 2부(G8·G12·G14): 실제 run_readonly_json_role → native 브리지 → 훅 → 소비 경로.
+# 1부(G1~G11·G13·G15~G17): 실제 훅 엔트리포인트에 SubagentStop 입력을 넣는다. 2부(G8·G12·G14): 실제 run_readonly_json_role → native 브리지 → 훅 → 소비 경로.
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -64,6 +64,10 @@ rec_tool_use() { asst tool_use "$(jq -nc --arg tu "$1" --arg n "$2" '[{type:"too
 rec_tool_result() { jq -nc --arg tu "$1" --arg t "$2" '{type:"user", message:{role:"user", content:[{type:"tool_result", tool_use_id:$tu, content:$t}]}}' >> "$TR"; }
 rec_tool_result_s() { # tool-use-id text background-task-id — 실제 전사의 구조화 필드 toolUseResult.backgroundTaskId 를 함께 쓴다
   jq -nc --arg tu "$1" --arg t "$2" --arg b "$3" '{type:"user", toolUseResult:{stdout:"", stderr:"", interrupted:false, isImage:false, noOutputExpected:false, backgroundTaskId:$b},
+    message:{role:"user", content:[{type:"tool_result", tool_use_id:$tu, content:$t}]}}' >> "$TR"
+}
+rec_tool_result_o() { # tool-use-id text — 구조화 ID 없는 일반 Bash 결과: 실제 전사처럼 명령 출력이 toolUseResult.stdout 에도 그대로 있다
+  jq -nc --arg tu "$1" --arg t "$2" '{type:"user", toolUseResult:{stdout:$t, stderr:"", interrupted:false, isImage:false, noOutputExpected:false},
     message:{role:"user", content:[{type:"tool_result", tool_use_id:$tu, content:$t}]}}' >> "$TR"
 }
 timeout_text() { printf 'Command did not complete within its 120s timeout and was moved to the background (ID: %s). Output is being written to: /tmp/tasks/%s.output' "$1" "$1"; }
@@ -144,7 +148,7 @@ captured G3 final_message "$RESULT_JSON"
 new_case g3s; rec_prompt
 rec_tool_use tu_s1 Bash; rec_tool_result_s tu_s1 "$(bg_text bstruct01)" bstruct01                                    # 구조화 ID + 문구(일반적인 run_in_background)
 rec_tool_use tu_s2 Bash; rec_tool_result_s tu_s2 "smoke output line
-$(timeout_text btimeout2)" btimeout2                                                                                    # 출력 뒤에 붙은 시간 초과 문구 — 구조화 ID 로만 알 수 있다
+$(timeout_text btimeout2)" btimeout2                                                                                    # 출력 뒤에 붙은 시간 초과 문구 + 구조화 ID
 rec_tool_use tu_s3 Bash; rec_tool_result tu_s3 "$(timeout_text btimeout3)"                                             # 구조화 ID 없는 시간 초과 문구(첫머리)
 rec_end_turn "Waiting."
 subagent_stop
@@ -162,7 +166,7 @@ pass "G4. 백그라운드가 남아 있어도 SubagentHandback 은 기존대로 
 # ---------- G5 거짓 실행 증거 ----------
 new_case g5; rec_prompt
 rec_tool_use tu_r5 Read; rec_tool_result tu_r5 "$(bg_text bnotbash1)"                       # Bash 가 아닌 도구
-rec_tool_use tu_b5 Bash; rec_tool_result tu_b5 "log line: $(moved_text bnotfirst)"           # 첫머리가 아닌 문구
+rec_tool_use tu_b5 Bash; rec_tool_result tu_b5 "log line: $(moved_text bnotfirst)"           # 줄 중간의 문구
 rec_tool_result tu_unknown "$(moved_text bnotooluse)"                                         # 어떤 tool_use 에도 결속되지 않은 결과
 rec_end_turn "note: $(bg_text bintext01)"                                                     # 일반 assistant 텍스트
 jq -nc --arg t "$(moved_text bplainusr)" '{type:"user", message:{role:"user", content:$t}}' >> "$TR"   # 일반 user 텍스트
@@ -176,7 +180,7 @@ jq -nc '{type:"user", toolUseResult:{stdout:"", backgroundTaskId:"bambig001"}, m
 rec_end_turn "$RESULT_JSON"
 subagent_stop
 captured G5 final_message "$RESULT_JSON"
-pass "G5. Bash 외 도구(문구·구조화 ID)·결속 안 된 tool_use_id·일반 텍스트·첫머리가 아닌 문구·id 없는 레코드·결과 둘인 레코드의 구조화 ID 는 실행 증거가 아니다(종전 final_message 경로)"
+pass "G5. Bash 외 도구(문구·구조화 ID)·결속 안 된 tool_use_id·일반 텍스트·줄 중간의 문구·id 없는 레코드·결과 둘인 레코드의 구조화 ID 는 실행 증거가 아니다(종전 final_message 경로)"
 
 # ---------- G6 앞선 인계의 기록 — NEW / RESUME ----------
 new_case g6n NEW
@@ -328,6 +332,53 @@ rec_end_turn "Waiting for the smokes."
 FEATURE_NATIVE_REPORT_WAIT_TRIES=3 subagent_stop          # 한도 안에 아무것도 쓰이지 않으면 보류로 끝난다(무한 대기 없음)
 held G15-timeout STOP_BACKGROUND_PENDING '["blate0003"]'
 pass "G15. 보류 중에도 기존 제한된 재읽기로 늦게 쓰인 종결 알림·보고(Handback·end_turn)를 같은 SubagentStop 에서 받고, 한도를 넘기면 보류로 끝난다"
+
+# ---------- G16 앞 명령의 stdout 뒤 줄에 붙은 이동 안내(구조화 ID 없음 — 2026-12-02 실제 전사 모양) ----------
+new_case g16; rec_prompt
+cwd_tail=$'\nSession cwd remains /repo; directory changes made by the backgrounded command do not apply to subsequent commands.'
+rec_tool_use tu_p1 Bash; rec_tool_result tu_p1 "lint PASS
+$(moved_text bprefix01)$cwd_tail"                                                             # lint && test 연쇄의 180초 자동 이동
+rec_tool_use tu_p2 Bash; rec_tool_result tu_p2 "compiling
+$(timeout_text bprefix02)$cwd_tail"                                                           # 출력 뒤의 시간 초과 이동
+rec_end_turn "Native-worker 스모크 완료 알림을 기다립니다."
+subagent_stop
+held G16 STOP_BACKGROUND_PENDING '["bprefix01","bprefix02"]'
+rec_note bprefix01 tu_p1
+rec_note bprefix02 tu_p2
+rec_end_turn "$RESULT_JSON"
+subagent_stop
+captured G16 final_message "$RESULT_JSON"
+pass "G16. 앞 명령의 stdout 뒤 줄에 붙은 자동 이동·시간 초과 안내도 백그라운드 실행으로 보고 대기 문장을 캡처하지 않으며, 종결 알림 뒤의 보고만 캡처"
+
+# ---------- G17 일반 stdout 에 인용된 안내 모양 줄은 실행 증거가 아니다 / 인용 뒤 결과 끝의 실제 안내만 실행이다 ----------
+new_case g17a; rec_prompt
+rec_tool_use tu_q1 Bash; rec_tool_result tu_q1 "로그 분석 결과:
+Command was moved to the background (ID: fake01)"                                             # 줄 첫머리·결과 끝이지만 출력 경로가 없는 짧은 인용
+rec_tool_use tu_q2 Bash; rec_tool_result tu_q2 "== dump
+$(moved_text fake02)$cwd_tail
+====
+{\"type\":\"user\"}"                                                                            # 전사 덤프 속 완전한 안내 — 뒤에 출력이 더 있다
+rec_tool_use tu_q3 Bash; rec_tool_result tu_q3 "Command was moved to the background (ID: fake03) after running for 180s. Output is being written to: /tmp/tasks/other03.output."   # 출력 경로의 ID 가 다르다
+rec_tool_use tu_q4 Bash; rec_tool_result_o tu_q4 "tail of saved log
+$(moved_text fake04)"                                                                         # 결과 끝이지만 명령 stdout 에 든 완전한 안내
+rec_end_turn "$RESULT_JSON"
+subagent_stop
+captured G17a final_message "$RESULT_JSON"
+pass "G17a. 줄 첫머리에 인용된 짧은 안내·뒤에 출력이 더 있는 완전한 안내·출력 경로 ID 가 다른 안내·명령 stdout 에 든 안내는 실행 증거가 아니다(보류 없이 종전 final_message 경로)"
+
+new_case g17b; rec_prompt
+rec_tool_use tu_m1 Bash; rec_tool_result tu_m1 "로그 분석 결과:
+$(moved_text fake11)
+lint PASS
+$(moved_text breal01)$cwd_tail"                                                               # 인용된 완전한 안내 뒤 실제 자동 이동 안내(구조화 ID 없음)
+rec_end_turn "Waiting."
+subagent_stop
+held G17b STOP_BACKGROUND_PENDING '["breal01"]'
+rec_note breal01 tu_m1
+rec_end_turn "$RESULT_JSON"
+subagent_stop
+captured G17b final_message "$RESULT_JSON"
+pass "G17b. 한 결과에 안내 모양 줄이 여럿이면 첫 줄이 아니라 결과 끝의 실제 안내 하나만 실행으로 보고, 그 종결 알림 뒤의 보고를 캡처"
 
 # ---------- G13 백그라운드가 없던 요청의 기존 경로 ----------
 new_case g13a; rec_prompt
