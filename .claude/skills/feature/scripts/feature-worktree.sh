@@ -295,7 +295,7 @@ feature_worktree_validate_finalize() {
   status="$(jq -r '.status // empty' "$wt/$WORK_DIR/run-state.json")"
   [ "$status" = DONE ] || { echo "[FAIL] run-state 가 DONE 이 아님(status ${status:-없음}, stage $(jq -r '.stage' "$wt/$WORK_DIR/run-state.json")) — finalize 는 DONE 이후에만" >&2; return 1; }
   (cd "$wt" && verify_approved_fingerprint >/dev/null) \
-    || { echo "[FAIL] 승인 지문이 유효하지 않음 — DONE 이후 worktree 가 바뀌었다. 같은 --feature 로 러너를 재실행해 재리뷰·verify 를 거친 뒤 finalize" >&2; return 1; }
+    || { echo "[FAIL] 승인 지문이 유효하지 않음 — DONE 이후 worktree 가 바뀌었다. 사용자 승인 뒤 feature-run.sh --feature $(jq -r .feature "$FEATURE_META") --reapprove 로 재리뷰·verify(유료 리뷰어 호출)를 거친 뒤 finalize" >&2; return 1; }
   FINALIZE_BASE_TREE="$(jq -r 'if (.bootstrap_tree // "") != "" then .bootstrap_tree elif .mode == "new" and (.snapshot_tree // "") != "" then .snapshot_tree else "" end' "$FEATURE_META")"
   [ -n "$FINALIZE_BASE_TREE" ] \
     || { echo "[FAIL] feature.json(version $(jq -r .version "$FEATURE_META"), mode $(jq -r .mode "$FEATURE_META"))에 finalize 기준선(bootstrap_tree)이 없다 — 이 worktree 가 처음 가진 tree 를 추측하지 않는다. 결과는 사람이 직접 옮긴다(worktree·브랜치 유지)" >&2; return 1; }
@@ -459,7 +459,7 @@ feature_worktree_finalize() { # id [branch-override] [path-override]
     feature_finalize_record CONFLICT || return 1
     echo "[FINALIZE_CONFLICT] B/O/F 3-way merge 충돌 — 자동 해결하지 않는다. 원본·index·worktree·브랜치·archive 모두 그대로. 충돌 경로:" >&2
     printf '%s\n' "$FINALIZE_CONFLICT_FILES" | sed 's/^/  /' >&2
-    echo "  기록: $FINALIZE_RECORD (conflict_files). 사용자가 원본 또는 worktree 에서 충돌을 해소한 뒤(worktree 를 바꿨으면 러너 재실행으로 재승인) 같은 명령으로 재시도" >&2
+    echo "  기록: $FINALIZE_RECORD (conflict_files). 사용자가 원본 또는 worktree 에서 충돌을 해소한 뒤(worktree 를 바꿨으면 feature-run.sh --feature $(jq -r .feature "$FEATURE_META") --reapprove 로 재승인) 같은 명령으로 재시도" >&2
     return 2
   fi
   if [ "$FINALIZE_MERGE_TREE" = "$FINALIZE_SOURCE_TREE" ]; then

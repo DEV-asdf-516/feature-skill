@@ -5,10 +5,15 @@
 # 사용법 (저장소 루트에서):
 #   feature-run.sh [--feature <id>] [--new [--archive-as <이름>]] [--branch <이름>] [--worktree <디렉터리>] [--new-review-attempt]
 #   feature-run.sh --feature <id> --finalize
+#   feature-run.sh --feature <id> --reapprove
 #   feature-run.sh [--feature <id>] --contract-impact
 #     --feature : 피처 전용 worktree 를 id 로 결정론적으로 확정(권장, scripts/feature-worktree.sh)
 #     --finalize: DONE 된 피처 worktree 의 결과(B→F delta)를 원본 working tree 에 커밋 없이 3-way 반영하고 worktree·브랜치를 정리.
 #                 사용자 승인 뒤에만 실행한다. 파이프라인 stage 가 아니며 DONE 의 의미를 바꾸지 않는다.
+#     --reapprove: DONE 뒤 worktree 범위 안 코드가 바뀌어 승인 지문이 무효인 피처를 기존 리뷰(새 attempt Round 1)·verify 로 재승인한다(유료 리뷰어 호출 —
+#                 사용자 승인 뒤에만). 모델 0회 사전 판정(반영된 finalize 기록·승인 지문·합의/구현 입력)을 지나면 .agent-work/reapprovals.jsonl 에 기록하고
+#                 review RUNNING 으로 전이한다. 기존 worktree 만 쓴다(없으면 만들지 않고 거부). --new / --finalize / --contract-impact / --new-review-attempt 와 함께 쓸 수 없다.
+#                 run-state 가 DONE 이 아니면 경고만 하고 일반 재개 규칙대로 진행한다.
 #     --worktree: 피처 전용 git worktree 에서 실행(권장). 없으면 --branch 로 생성. 다른 세션의 미커밋 변경과 물리적으로 분리.
 #     --new     : 이전 피처 산출물을 archive/ 로 mv 하고 처음부터 시작
 #     --branch  : 워커 진입 전 해당 브랜치가 없으면 생성·체크아웃
@@ -87,6 +92,9 @@
 #                 WORKER_SESSION_MISMATCH(세션 전제 불일치 — 자동 resume·자동 fresh 금지) | WORKER_SESSION_MISSING(이전 fresh-워커 실행의 묵시적 마이그레이션 금지))
 #   3 NEED_DOCS   오케스트레이터가 문서를 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | SCOPE_MISSING)
 #   1 ENV_ERROR   환경·CLI 오류
+#   --reapprove : 사전 판정 거부·worktree 없음·인자 조합 거부는 exit 1(run-state·체크포인트·작업 트리·재승인 기록 불변 — status 는 DONE 그대로),
+#                 승인 지문이 이미 유효하면 exit 0(모델 호출 0회, run-state 불변). 재승인 기록 저장·review RUNNING 전이 실패도 exit 1(status DONE 그대로).
+#                 통과하면 위 상태 전이대로 review 부터 진행한다.
 #
 # 자동 복구 금지: 여기서 허용하는 자동 루프는 성공 조건이 기계적으로 명확한
 # 두 가지뿐이다 — (리뷰 이슈 → 수정자 → 재리뷰), (테스트 실패 → 워커 1회 수정 →
@@ -180,7 +188,7 @@ conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 �
 }
 
 # ---------- 인자 ----------
-NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0
+NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -191,10 +199,18 @@ while [ $# -gt 0 ]; do
     --finalize) FINALIZE=1;;
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
+    --reapprove) REAPPROVE=1;;
     *) echo "[FAIL] 알 수 없는 인자: $1" >&2; exit 1;;
   esac
   shift
 done
+
+# ---------- --reapprove: 인자 조합 검사 (worktree·로그·run-state 어느 것도 만들거나 바꾸기 전) ----------
+if [ "$REAPPROVE" = 1 ]; then
+  [ -n "$FEATURE_ID" ] || { echo "[FAIL] --reapprove 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
+  [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
+    || { echo "[FAIL] --reapprove 는 --new / --finalize / --contract-impact / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
+fi
 
 # ---------- --feature <id> --finalize: DONE 된 피처 worktree 결과를 원본에 커밋 없이 반영하고 정리 (사용자 승인 뒤에만) ----------
 # 파이프라인 stage 가 아니다 — 부트스트랩·러너 락·live.log 어느 것도 거치지 않고, 기존 worktree 를 찾아(없으면 만들지 않음) 검증·archive·
@@ -235,6 +251,16 @@ fi
 FEATURE_WORKTREE_MODE=""; FEATURE_SNAPSHOT_TREE=""
 if [ -n "$FEATURE_ID" ]; then
   source "$SKILL_DIR/scripts/feature-worktree.sh"
+  # 재승인은 기존 worktree 만 쓴다 — finalize 로 정리됐거나 시작하지 않은 피처에 부트스트랩이 새 worktree·브랜치를 만들지 않게 먼저 찾는다
+  if [ "$REAPPROVE" = 1 ]; then
+    if feature_worktree_locate_existing "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then locate_rc=0; else locate_rc=$?; fi
+    case "$locate_rc" in
+      0) ;;
+      2) echo "[FAIL] 재승인 거부 — 피처 worktree 가 없다($FEATURE_WORKTREE_PATH). finalize 로 정리됐거나 시작하지 않은 피처다 — 새 worktree 를 만들지 않는다" >&2
+         skill_reference_hint DONE REAPPROVE_REJECTED; exit 1;;
+      *) exit 1;;
+    esac
+  fi
   # 미리 보기는 위에서 feature_worktree_locate_readonly 로 기존 worktree 를 찾았다 — 부트스트랩(생성·게이트 복사·feature.json 기록)을 거치지 않는다
   [ "$CONTRACT_IMPACT" = 1 ] \
     || feature_worktree_bootstrap "$FEATURE_ID" "$BRANCH" "$WORKTREE" || { echo "[FAIL] 피처 worktree 부트스트랩 실패 (--feature $FEATURE_ID)" >&2; exit 1; }
@@ -334,6 +360,7 @@ export FEATURE_LIVE_TEE=1
 # ---------- 상태 기록 (임시 파일 + mv 원자 교체) ----------
 # state 는 재개 '힌트'다. 각 stage 진입 시 필요한 산출물 존재·지문을 별도로 확인한다.
 write_state() { # stage status reason detail
+  [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || return 0
   local now; now="$(date '+%F %T')"
   local history='[]'
   [ -f "$STATE" ] && history="$(jq -c '.history // []' "$STATE")"
@@ -348,6 +375,7 @@ log() { echo "[$(date '+%F %T')] [feature-run] $*"; }
 # [Added: GOAL-6] 종료 공통 비용 보고 — DONE 뿐 아니라 NEED_USER/NEED_DOCS/ENV_ERROR 로 멈출 때도 usage_summary 의 같은 숫자로 보고하고 usage-summary.json 을 갱신한다.
 # usage.jsonl 을 다시 집계할 뿐이라 이중 카운트가 없다. usage.jsonl 이 없으면(실제 invocation 전 실패) 빈 상태로 표시한다. 모델 호출 없음, 종료 코드·상태 불변.
 report_usage_on_exit() {
+  [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || return 0
   if [ -s "$WORK_DIR/usage.jsonl" ]; then
     # 집계 실패(usage.jsonl 에 JSON 으로 읽을 수 없는 줄 등)는 조용히 넘기지 않는다 — 비용이 없는 것이 아니라 관측하지 못한 것이다
     usage_summary > "$WORK_DIR/usage-summary.json.tmp" 2>/dev/null && mv "$WORK_DIR/usage-summary.json.tmp" "$WORK_DIR/usage-summary.json" \
@@ -422,6 +450,11 @@ on_unexpected_exit() { # rc
 # 미리 보기는 어느 종료 경로(preflight 의 env_error·예기치 않은 종료 포함)에서도 run-state·usage-summary 를 쓰지 않는다 —
 # 조회가 DONE 을 ENV_ERROR 로 덮으면 다음 일반 재실행이 DONE 조기 종료를 지나쳐 다시 돈다. 사유는 로그·종료 코드로만 남는다.
 if [ "$CONTRACT_IMPACT" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; fi
+# DONE 피처의 재실행(옵션 없음·--reapprove)은 run-state·usage-summary 를 쓰지 않는다. DONE 분기 앞의 기존 중단점(결정 태그 검사·환경 오류)도
+# stop_need_user·env_error·EXIT trap 으로 상태를 쓰는데, DONE 이 NEED_USER·ENV_ERROR 로 바뀌면 다음 옵션 없는 재실행이 유료 단계로 이어진다.
+# --new 는 산출물을 옮기고 상태를 새로 시작하므로 제외한다. 해제는 reapprove_start 의 review RUNNING 전이만 한다.
+STATE_WRITES_FROZEN=0
+if [ "$NEW" = 0 ] && jq -e '.status=="DONE"' "$STATE" >/dev/null 2>&1; then STATE_WRITES_FROZEN=1; fi
 trap 'rc=$?; case $rc in 0|2|3|42) ;; *) on_unexpected_exit "$rc";; esac; release_runner_lock' EXIT
 [ -z "$FEATURE_ID" ] || log "피처 worktree: $ROOT (feature $FEATURE_ID, branch $BRANCH, $FEATURE_WORKTREE_MODE${FEATURE_SNAPSHOT_TREE:+, snapshot tree $FEATURE_SNAPSHOT_TREE}) — 문서·산출물은 $ROOT/$WORK_DIR"
 
@@ -575,6 +608,118 @@ if [ -x "$ROOT/feature-live" ] && claim_live_launch_lock; then
   fi
 fi
 
+# ---------- DONE 이후 승인 지문 확인과 재승인 (--reapprove) — 모델·검사 명령 0회 ----------
+# 옵션 없는 DONE 재실행의 경고. verify_approved_fingerprint 는 성공 시 stdout 에 한 줄을 써서 지문이 유효한 재실행의 출력을 바꾸므로 직접 비교한다.
+done_approval_fingerprint_warn() {
+  local current
+  if [ ! -f "$WORK_DIR/approved.fingerprint" ] || ! current="$(compute_approval_fingerprint 2>/dev/null)"; then
+    log "[WARN] 승인 지문을 확인할 수 없다(approved.fingerprint 없음 또는 현재 지문 계산 실패) — --finalize 전에 범위 manifest·승인 기록을 확인"
+    return 0
+  fi
+  [ "$(cat "$WORK_DIR/approved.fingerprint")" != "$current" ] || return 0
+  if [ -n "$FEATURE_ID" ]; then
+    log "[WARN] 승인 지문이 현재 worktree 와 달라 --finalize 가 거부된다 — 재리뷰·verify(유료 리뷰어 호출)는 사용자 승인 뒤 feature-run.sh --feature $FEATURE_ID --reapprove 로 한다"
+  else
+    log "[WARN] 승인 지문이 현재 worktree 와 달라 --finalize 가 거부된다 — 재승인은 --feature 모드에서만 할 수 있다"
+  fi
+}
+# 거부는 run-state·usage-summary 를 바꾸지 않는다 — review RUNNING 전이 전까지는 STATE_WRITES_FROZEN 이 켜져 있어 EXIT trap 의 on_unexpected_exit 도 쓰지 못한다.
+reapprove_reject() { # 사유 다음-행동
+  echo "[FAIL] 재승인 거부 — $1. $2" >&2
+  skill_reference_hint DONE REAPPROVE_REJECTED
+  exit 1
+}
+reapprove_not_done_warn() { # status
+  log "[WARN] --reapprove: run-state 가 DONE 이 아니다(status $1) — 효과 없음, 일반 재개 규칙대로 진행"
+}
+# 사전 판정(finalize 기록 → 승인 지문 → 범위 밖 경고 → 지문 유효 종료 → 합의·구현 입력) → 재승인 기록 → review RUNNING 전이.
+# 거부·지문 유효면 여기서 끝난다. 돌아오면 호출자가 stage 힌트를 review 로 바꾼다.
+reapprove_start() {
+  local src_root created rec rec_status prev_fp cur_fp cur_tree approved_tree="" approved_review="" baseline="" out_of_scope="" path failed="" scratch
+  local changed="" patch_rel="" patch stamp dup ps pathspecs=()
+  src_root="$(jq -r '.source_root // empty' "$WORK_DIR/feature.json")"
+  created="$(jq -r '.created_at // empty' "$WORK_DIR/feature.json")"
+  for rec in "$(feature_finalize_archive_dir "$src_root" "$FEATURE_ID")"/*/finalize.json; do
+    [ -f "$rec" ] || continue
+    [ -n "$created" ] && [ "$(jq -r '.bootstrap_created_at // empty' "$rec")" = "$created" ] || continue
+    rec_status="$(jq -r '.status // empty' "$rec")"
+    case "$rec_status" in
+      APPLIED|APPLIED_CLEANUP_INCOMPLETE|FINALIZED)
+        reapprove_reject "이 worktree 의 결과가 이미 원본에 반영됐다(finalize 기록 $rec, status $rec_status)" "반영된 피처는 재승인하지 않는다 — 원본에서 변경을 확인한다";;
+    esac
+  done
+  [ -f "$WORK_DIR/approved.fingerprint" ] \
+    || reapprove_reject "이전 승인 지문이 없다($WORK_DIR/approved.fingerprint)" "재승인은 승인된 DONE 피처에만 쓴다 — 승인 기록을 확인한다"
+  prev_fp="$(cat "$WORK_DIR/approved.fingerprint")"
+  cur_fp="$(compute_approval_fingerprint)" \
+    || reapprove_reject "현재 승인 지문 계산 실패" "범위 manifest(feature-scope.json·feature-scope.lock.json)를 확인한다"
+  cur_tree="$(snapshot_worktree_tree)" || reapprove_reject "작업 트리 스냅샷 실패" "git 상태를 확인한 뒤 다시 실행한다"
+  if jq -e '.next_step=="APPROVE"' "$WORK_DIR/review-impl.json" >/dev/null 2>&1; then
+    approved_tree="$(jq -r '.tree // empty' "$WORK_DIR/review-impl.json")"
+    approved_review="$(jq -r '.review // empty' "$WORK_DIR/review-impl.json")"
+    git cat-file -e "$approved_tree^{tree}" 2>/dev/null || approved_tree=""
+  fi
+  if [ -n "$approved_tree" ]; then
+    [ ! -f "$WORK_DIR/worker-baseline.tree" ] || baseline="$(cat "$WORK_DIR/worker-baseline.tree")"
+    out_of_scope="$(feature_scope_violations "$approved_tree" "$cur_tree" "$baseline")"
+    while IFS= read -r path; do
+      [ -z "$path" ] || log "[WARN] 범위 밖 변경 — $path (리뷰·승인 지문 대상이 아니며 finalize 때 원본에 함께 반영된다)"
+    done <<< "$out_of_scope"
+  else
+    log "[WARN] 승인 당시 tree 를 알 수 없어 범위 밖 변경 목록을 만들지 못했다(review-impl.json 의 APPROVE tree 없음)"
+  fi
+  if [ "$prev_fp" = "$cur_fp" ]; then
+    echo "[reapprove] 승인 지문 유효 — 재승인할 범위 안 변경이 없다(모델 호출 0회)"
+    skill_reference_hint DONE ""
+    exit 0
+  fi
+  # 판정 함수 가운데 all_units_done(.unit-contract 재렌더링)·두 가드(통과 시 비활성화)는 파일을 쓴다 — 거부 전에는 아무것도 쓰이지 않게 사본 위에서만 판정한다.
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/feature-reapprove-XXXXXX")" || env_error "재승인 판정용 임시 디렉터리 생성 실패"
+  failed="$(
+    [ ! -f "$BASELINE_GUARD" ] || cp "$BASELINE_GUARD" "$scratch/baseline.guard.json"
+    [ ! -f "$WORKER_OUTCOME_GUARD" ] || cp "$WORKER_OUTCOME_GUARD" "$scratch/worker-outcome.guard.json"
+    BASELINE_GUARD="$scratch/baseline.guard.json"; WORKER_OUTCOME_GUARD="$scratch/worker-outcome.guard.json"
+    unit_contract_current() { # unit.sh 의 같은 이름 함수와 같은 계산 — 렌더링 위치만 임시 디렉터리
+      UC_DIR="$scratch/unit-contract/$1"; UC_LOCAL=""; UC_GLOBAL=""
+      unit_contract_render "$1" "$UC_DIR" || return 1
+      UC_LOCAL="$(sha256_stdin < "$UC_DIR/contract.txt")"; UC_GLOBAL="$(sha256_stdin < "$UC_DIR/global.txt")"
+    }
+    consensus_stage_accepted design || printf ' %s' "consensus_stage_accepted(design)"
+    ! doc_gap_pending || printf ' %s' doc_gap_pending
+    impl_docs_accepted || printf ' %s' impl_docs_accepted
+    jq -e '.status=="DONE"' "$WORKER_RESULT" >/dev/null 2>&1 || printf ' %s' "worker-result.status==DONE"
+    [ ! -f "$UNITS_MANIFEST_LOCK" ] || all_units_done || printf ' %s' all_units_done
+    require_baseline_guard_resolved || printf ' %s' require_baseline_guard_resolved
+    require_worker_outcome_guard_resolved || printf ' %s' require_worker_outcome_guard_resolved
+  )"
+  rm -rf "$scratch"
+  [ -z "$failed" ] || reapprove_reject "합의·구현 입력이 DONE 당시와 다르다(거짓인 판정:$failed)" \
+    "재승인은 범위 안 코드 변경만 다룬다 — 합의 문서·unit 계약을 DONE 당시로 되돌리거나 사용자가 처리 방법을 정한다"
+  # 기록 → run-state 전이 순서: 전이 뒤 기록 없이 중단되면 재개된 실행이 재승인의 증거를 남기지 못한다.
+  # 기록·전이가 끝날 때까지 동결을 유지한다 — 그 사이 실패가 DONE 을 ENV_ERROR 로 덮으면 다음 옵션 없는 재실행이 design 부터 다시 돈다.
+  if [ -n "$approved_tree" ]; then
+    while IFS= read -r ps; do pathspecs+=(":(literal)$ps"); done < <(feature_scope_pathspecs)
+    changed="$(git diff --no-renames --name-only "$approved_tree" "$cur_tree" -- "${pathspecs[@]}")" || env_error "재승인 기록: 범위 안 변경 목록 계산 실패"
+    stamp="$(date '+%Y%m%d-%H%M%S')"; dup=1
+    patch="$WORK_DIR/reviews/reapprove-$stamp.patch"
+    while [ -e "$patch" ]; do dup=$((dup + 1)); patch="$WORK_DIR/reviews/reapprove-$stamp-$dup.patch"; done
+    git diff --binary "$approved_tree" "$cur_tree" -- "${pathspecs[@]}" > "$patch" || env_error "재승인 기록: patch 저장 실패 ($patch)"
+    patch_rel="${patch#"$WORK_DIR"/}"
+  fi
+  jq -nc --arg started "$(date '+%FT%T%z')" --arg prev "$prev_fp" --arg cur "$cur_fp" --arg review "$approved_review" \
+    --arg approved_tree "$approved_tree" --arg cur_tree "$cur_tree" --arg changed "$changed" --arg oos "$out_of_scope" --arg patch "$patch_rel" \
+    'def lines: split("\n") | map(select(length > 0));
+     {version:1, started_at:$started, previous_fingerprint:$prev, current_fingerprint:$cur,
+      approved_review:(if $review=="" then null else $review end), approved_tree:(if $approved_tree=="" then null else $approved_tree end),
+      current_tree:$cur_tree, changed_in_scope:($changed | lines), out_of_scope_changes:($oos | lines),
+      since_approval_patch:(if $patch=="" then null else $patch end)}' >> "$WORK_DIR/reapprovals.jsonl" \
+    || env_error "재승인 기록 저장 실패: $WORK_DIR/reapprovals.jsonl"
+  STATE_WRITES_FROZEN=0
+  write_state review RUNNING "" "reapprove: DONE 이후 범위 안 변경 재승인(사용자 명령 --reapprove) — 이전 승인 지문 ${prev_fp:0:12}" \
+    || { STATE_WRITES_FROZEN=1; env_error "재승인 상태 전이(review RUNNING) 실패: $STATE"; }
+  log "재승인 시작 — 기록 $WORK_DIR/reapprovals.jsonl${patch_rel:+, 승인 이후 범위 안 patch $WORK_DIR/$patch_rel} → review(새 attempt Round 1)부터"
+}
+
 # ---------- 재개 지점 결정: state 힌트 + 산출물 교차 확인 ----------
 TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0; STAGE=design
 if [ -f "$STATE" ]; then
@@ -584,9 +729,20 @@ if [ -f "$STATE" ]; then
   hinted="$(jq -r '.stage' "$STATE")"
   hinted_status="$(jq -r '.status' "$STATE")"
   # 이미 DONE: 워커·리뷰어·테스트·검사 명령을 다시 부르지 않는다. 사후 분석 보고서가 없을 때만(이 기능 이전의 DONE, 생성 실패) 기존 기록에서 다시 만든다(모델 호출 0회).
-  [ "$hinted_status" = DONE ] && { log "이미 DONE 상태. --new 로 새 피처를 시작하라."; post_run_report_ensure; skill_reference_hint DONE ""; exit 0; }
+  # 승인 지문이 현재 worktree 와 다르면 경고만 한다(run-state·종료 코드 불변). --reapprove 는 사전 판정·기록 뒤 stage 힌트를 review 로 바꾼다 —
+  # done 힌트를 따르면 done stage 가 리뷰 없이 DONE 을 다시 기록한다.
+  if [ "$hinted_status" = DONE ]; then
+    if [ "$REAPPROVE" = 0 ]; then
+      log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; post_run_report_ensure; skill_reference_hint DONE ""; exit 0
+    fi
+    reapprove_start; hinted=review
+  elif [ "$REAPPROVE" = 1 ]; then
+    reapprove_not_done_warn "$hinted_status"
+  fi
   # doc-gap 힌트인데 체크포인트가 더 이상 pending 이 아니면(RESOLVED 직후 죽음) worker 부터 — 완료 unit 은 건너뛰고 review 로 간다
   case "$hinted" in preflight|"") STAGE=design;; doc-gap) STAGE=worker;; *) STAGE="$hinted";; esac
+elif [ "$REAPPROVE" = 1 ]; then
+  reapprove_not_done_warn 없음
 fi
 # 활성 기준선 가드는 stage 와 관계없이 파이프라인 전체를 막는다 — 특히 verify 단계의 worker-fix 가 기준선을 바꿔 멈춘 뒤
 # verify 로 재진입하는 경로: exact files 범위에서는 범위 밖 변경·기준선 변경이 승인 지문에 안 잡혀 리뷰 루프·run_worker 를 거치지 않고

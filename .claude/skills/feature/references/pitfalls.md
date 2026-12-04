@@ -31,6 +31,8 @@
 - DONE 알림 변수 `NTFY_*` 는 비대화형 zsh 가 읽는 `~/.zshenv` 에 둔다. 알림이 안 오면 러너 로그의 "완료 알림 미설정" 줄과 `zsh -c` 로 변수 유무만 보고 값은 쓰지 않는다.
 - 오케스트레이터가 반드시 읽어야 하는 안내는 stdout 본문이 아니라 `[SKILL REFERENCE]` 한 줄의 경로와 Read 지시로 준다. 본문 전달은 보장되지 않는다.
 - 컨벤션이 워커에 안 닿았다는 보고를 받으면 워커 주입을 의심하기 전에 오케스트레이터 세션의 도구 호출 기록부터 본다.
+- 커밋이 하나도 없는 저장소는 러너가 HEAD 없음으로 worktree 생성을 거부한다(exit 1). 사용자에게 빈 초기 커밋 여부를 묻고, 커밋 가드 플래그는 사용자 허락 뒤에 만든다.
+- `~/.claude/settings.json` 에 `advisorModel` 이 있으면 agent 정의의 `tools:` 허용 목록과 상관없이 native Agent 도 advisor 를 부른다. 그래서 정의 템플릿에 `disallowedTools: advisor` 를 둔다. 자식 전사에 `advisor_message` 가 보이면 이 금지가 빠진 것이다.
 
 ## 3. 스킬 문서 크기
 
@@ -58,6 +60,8 @@
 - 테스트 결정에 "기존 기대값은 이 목록일 때만 바꾼다"를 둘 때는 REQUIRED 결정(문구·동작·적용 backend)이 깨는 기존 단언까지 목록에 미리 넣는다. 빠지면 워커가 맞게 구현하고도 `UNDECIDED` 로 멈춘다.
 - 워커 gap 답을 approach.md 에 동기화할 때는 그 unit 만 참조하는 절에 적는다. 완료 unit 도 참조하는 공용 절(테스트 절 등)을 고치면 그 unit 들이 다시 돈다. 고친 뒤 `--contract-impact` 요약의 재실행 unit 을 확인한다.
 - request.md 는 디자이너 요청의 입력 지문이다. 디자이너가 끝난 뒤 고치면 그 결과는 수용되지 않으므로 사용자 승인 뒤 discard 하고 재실행한다(상위 입력이 바뀌어 검증자 Round 1 부터 다시 돈다).
+- 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
+- 워커 gap 답을 기다리는 동안 사용자가 worktree 파일을 지우면(워커가 못 지우는 부산물 정리 포함) `DOC_GAP_SOURCE_CHANGED` 다. 변경을 유지하려면 사용자 승인 뒤 `doc-gap-resume.json` 을 archive 로 옮겨야 하고 impl 재합의가 한 번 돈다. 삭제가 답인 gap 은 질문할 때 이 비용을 함께 알린다.
 
 ## 5. 러너 사본과 셀프 호스팅
 
@@ -87,6 +91,8 @@
 - 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid` 가 없다.
 - 결과는 `summary.txt`·`*.status`·프로세스 목록 같은 1차 자료로만 판정한다.
 - 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f` 는 자기 셸 래퍼의 명령줄과 겹쳐 끝나지 않는다.
+- 러너를 백그라운드로 돌리면 종료 알림만 기다리지 말고, `live.log`·targeted test 로그·리뷰 로그가 정해 둔 시간 넘게 안 바뀌면 끝나는 감시 스크립트를 함께 띄운다. 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다(`specs/codex-app-server-approval-hang/ISSUE.md`).
+- 멈춤이 확인되면 프로세스 트리로 걸린 자식을 찾고, 러너와 그 자식 전체를 TERM 한 뒤 같은 명령으로 재실행한다. 걸린 테스트 프로세스만 죽이면 테스트 실패로 처리돼 유료 수정 턴이 불린다.
 
 ## 8. 산출물 전달
 
@@ -112,10 +118,15 @@
 - verify 가 대량 실패하면 먼저 테스트 결과 파일의 root cause 를 본다. 환경 원인이면 러너와 그 자식 프로세스만 TERM 하고 같은 명령으로 재실행한다(재개는 자동).
 - 복구용 diff 는 `reviews/impl-attempt-NN/fix-diff-round-NN.patch` 이고 `git apply -R` 로 역적용한다. 워커가 남긴 범위 밖 변경은 되돌리지 말고 보고한다.
 - codex 검증 turn 이 `max_output_tokens` 로 `TURN_FAILED` 가 나면 final_answer 의 공백 퇴화를 의심한다. `codex-app-server.sh status` 와 jsonl 앞부분을 읽고, 깨지기 전에 쓴 이슈가 실제 문서 실수면 직접 확인해 고친 뒤 AskUserQuestion 허락을 받아 한 번만 재실행한다.
+- `LINT_CMD` 가 저장소 전체를 검사하면 `.claude/`·`.codex/` 의 스킬 파일이 실패한다. 문서 작성 전에 worktree 에서 `LINT_CMD` 를 돌려 실패 파일을 보고, 린터 ignore 설정 변경을 첫 unit 범위에 넣는다.
+- 테스트가 프레임워크의 자동 파일 생성(예: 스키마 변경을 마이그레이션 파일로 저장하는 기능)을 일으키는지 구현 문서 단계에서 확인해 테스트 하네스 인자로 끈다. 늦게 발견하면 워커가 못 지우는 부산물이 범위 안에 남아 gap 과 `DOC_GAP_SOURCE_CHANGED` 로 번진다.
+- 승인 시안이 있는 UI 는 approach 에 요소 사이 간격을 빠짐없이 적는다. 상태에 따라 나타나는 요소(실패 문구 등)와 그 아래 줄의 관계가 비어 있으면, 리뷰어는 세로 띠만 보고 "겹침"으로 판정하고 수정자는 시안 배치를 바꿔 승인까지 간다. 리뷰 중 이런 수정이 나오면 DONE 뒤 실제 화면을 찍어 시안과 비교해 사용자에게 묻는다.
+- 결과 파일을 만드는 스크립트 unit 의 `targeted_test` 는 파일이 비어 있지 않은지만 보지 말고 알려진 값 하나 이상(예: 시나리오별 호출 수가 0 이 아님)을 단언한다. 존재만 보면 수정자가 실행하지 않고 고친 집계 결함이 최종 검증까지 통과한다.
 
 ## 10. finalize 와 동시 피처
 
-- 러너는 DONE 뒤 재실행을 거부하고 worktree 를 고치면 승인 지문이 stale 이라 finalize 도 거부한다. 실측은 DONE 전에 하고, DONE 뒤 사소한 수정도 승인 상태 그대로 `--finalize` 한 뒤 원본 작업 트리에서 고친다. 커밋 때 `feature_finalized_source_current` 가 stale 로 나오는 이유를 함께 알린다.
+- DONE 뒤 worktree 를 고치면 승인 지문이 stale 이라 finalize 가 거부된다. 사용자 승인 뒤 `--reapprove` 로 재승인한다(유료). 실측은 DONE 전에 하고, DONE 뒤 사소한 수정도 승인 상태 그대로 `--finalize` 한 뒤 원본 작업 트리에서 고친다. 커밋 때 `feature_finalized_source_current` 가 stale 로 나오는 이유를 함께 알린다.
+- 설계가 DONE 뒤 finalize 전 실측을 정했으면 worktree 를 건드리지 않고 사본에서 잰다. 기준선은 `git archive <bootstrap tree>`, 수정 후는 worktree 를 `.git`·의존성 폴더·`.agent-work` 를 빼고 rsync 한다. 측정 전후 worktree 의 `git status --porcelain` 과 `git diff` 해시가 같은지 보고, 결과는 `.agent-work/notes.md` 에 적는다.
 - 같은 저장소에 다른 피처 worktree 가 진행 중이면 finalize 질문에 반영 순서와 feature-scope.json 범위 겹침을 함께 묻는다.
 - finalize 충돌은 먼저 `git merge-tree --write-tree --name-only --merge-base=B O F` 로 충돌 파일을 본다. 순수 포맷 충돌이면 도구로 재현해 `cmp` 로 확인한 뒤 충돌 파일만 B 로 바꾸고 `--finalize` 를 실행한다.
 - 다른 세션의 실제 UI 변경과 충돌하면 원본의 최신을 살리고 피처 로직만 얹는다. 합친 최종본을 scratchpad 에서 `git merge-file` 로 먼저 만들어 원본을 B 로 둔 시간을 줄이고, 타입 검사·테스트가 못 잡는 입력 경로 겹침(모달이 막아야 할 키·휠·포인터)은 코드로 읽어 확인한다.

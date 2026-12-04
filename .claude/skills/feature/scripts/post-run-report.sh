@@ -4,15 +4,16 @@
 # 파일 경로: .claude/skills/feature/scripts/post-run-report.sh   (source 전용 — feature-run.sh 가 로더·fast-check.sh 뒤에 읽는다)
 #
 # 산출물: $WORK_DIR/post-run-report.json 하나 —
-#   {version, status:"DONE", source_fingerprint, generated_at, cost_summary, verification_summary, failure_analysis[], rule_candidates[]}
+#   {version, status:"DONE", source_fingerprint, source_reapprovals, generated_at, reapprovals[], cost_summary, verification_summary, failure_analysis[], rule_candidates[]}
 #
 # 이 파일이 하는 일과 하지 않는 일:
 #   - 읽기만 한다: usage.jsonl(+ scripts/lib/telemetry.sh usage_summary 의 같은 숫자), run-state.json, fast-check/·units/<id>/unit-check/·risk-verify/ 의 history.jsonl,
 #     units/<id>/targeted-test.history.jsonl, reviews/verify.history.jsonl, reviews/impl-attempt-*/reviewer-round-*.json, cli-anomalies.jsonl,
 #     native-agent/origin-changes.jsonl(native 요청 중 원본 저장소 변경 경고 — native-agent-bridge.sh native_origin_check),
-#     native-agent/requests/*.json(native 행의 수용 분류 — state·acceptance·rejection).
+#     native-agent/requests/*.json(native 행의 수용 분류 — state·acceptance·rejection),
+#     reapprovals.jsonl(DONE 이후 --reapprove 재승인 기록 — 행을 가공하지 않고 reapprovals 에 그대로 싣는다).
 #     그 파일들을 다시 쓰거나 지우지 않고, 프로덕션 코드·git index·계약 문서·승인 지문을 건드리지 않는다. 쓰는 파일은 보고서 하나뿐이다.
-#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
+#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
 #     보고서를 치우고 다시 만들어도 같은 입력이면 같은 내용이 나온다(비용·이슈가 두 번 세어지지 않는다 — 매번 원본 기록에서 처음부터 집계한다).
 #   - 실패해도 DONE 을 바꾸지 않는다: 호출자(post_run_report_ensure)가 경고와 진단 파일만 남긴다.
 #   - 손상된 기록을 조용히 빼고 완전한 기록처럼 집계하지 않는다: JSON 객체로 읽을 수 없는 줄은 파일별로 세어 record_integrity 에 남기고(complete:false),
@@ -64,16 +65,19 @@ _prr_rule_signatures() { # source history.jsonl... → [{source, unit_id, seq, l
 }
 
 post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약 출력, 이미 있으면 무출력), 실패하면 1(사유는 stderr)
-  local state="$WORK_DIR/run-state.json" fp="" done_at
+  local state="$WORK_DIR/run-state.json" fp="" rs=ABSENT done_at
   jq -e '.status=="DONE"' "$state" >/dev/null 2>&1 || { echo "run-state.json 이 DONE 이 아니다 — 사후 분석은 DONE 뒤에만 만든다" >&2; return 1; }
   [ ! -f "$WORK_DIR/approved.fingerprint" ] || fp="$(cat "$WORK_DIR/approved.fingerprint")" || return 1
-  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" \
-       '.version==$v and .status=="DONE" and (.source_fingerprint // "")==$fp' "$POST_RUN_REPORT" >/dev/null 2>&1; then
+  # 재승인 기록의 지문도 재사용 조건이다 — 재승인 중 수정자가 코드를 첫 승인 상태로 되돌리면 승인 지문이 옛 값과 같아져 재승인 비용·기록이 빠진 보고서가 재사용된다.
+  # 필드가 없는 옛 보고서는 ABSENT 로 읽어, 재승인 기록이 없는 피처에서는 그대로 유효하다.
+  [ ! -f "$WORK_DIR/reapprovals.jsonl" ] || rs="$(sha256_stdin < "$WORK_DIR/reapprovals.jsonl")" || return 1
+  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" \
+       '.version==$v and .status=="DONE" and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs' "$POST_RUN_REPORT" >/dev/null 2>&1; then
     return 0
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
 
-  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes native_requests
+  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes native_requests reapprovals
   local unit_hist=() test_hist=() native_request_files=() d
   for d in "$WORK_DIR"/units/*/; do
     [ -d "$d" ] || continue
@@ -102,11 +106,13 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   fast="$(_prr_jsonl "$WORK_DIR/fast-check/history.jsonl")" || return 1
   risk="$(_prr_jsonl "$WORK_DIR/risk-verify/history.jsonl")" || return 1
   origin_changes="$(_prr_jsonl "$WORK_DIR/native-agent/origin-changes.jsonl")" || return 1
+  reapprovals="$(_prr_jsonl "$WORK_DIR/reapprovals.jsonl")" || return 1
   verify="$(_prr_jsonl "$WORK_DIR/reviews/verify.history.jsonl")" || return 1
   reviews="$(_prr_reviews)" || return 1
   corrupt="$( { _prr_corrupt usage "$WORK_DIR/usage.jsonl"; _prr_corrupt unit_check ${unit_hist[@]+"${unit_hist[@]}"}; _prr_corrupt targeted_test ${test_hist[@]+"${test_hist[@]}"}
                 _prr_corrupt fast_check "$WORK_DIR/fast-check/history.jsonl"; _prr_corrupt risk_verify "$WORK_DIR/risk-verify/history.jsonl"
-                _prr_corrupt final_verify "$WORK_DIR/reviews/verify.history.jsonl"; _prr_corrupt native_origin "$WORK_DIR/native-agent/origin-changes.jsonl"; } | jq -cs 'add // []')" || return 1
+                _prr_corrupt final_verify "$WORK_DIR/reviews/verify.history.jsonl"; _prr_corrupt native_origin "$WORK_DIR/native-agent/origin-changes.jsonl"
+                _prr_corrupt reapprovals "$WORK_DIR/reapprovals.jsonl"; } | jq -cs 'add // []')" || return 1
   units='[]'; [ ! -f "$WORK_DIR/implementation-units.lock.json" ] || units="$(jq -c '[.units[].id]' "$WORK_DIR/implementation-units.lock.json")" || return 1
   # verify 단계의 worker-fix(최종 테스트·위험도 검증 실패 수정)는 unit 워커 턴과 label 접두(worker-)가 같다 — 원문 로그가 reviews/ 에 있는 것으로 구분한다
   verify_labels="$( { for d in "$WORK_DIR"/reviews/worker-*.log; do [ -f "$d" ] || continue; basename "$d" .log; done; } | jq -R . | jq -cs '.')" || return 1
@@ -116,10 +122,10 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   # worker_sessions 의 교체 기록: 저널(worker-session.json)의 rotations 를 그대로 옮긴다 — 저널이 없으면 빈 입력(/dev/null)을 읽어 [] 가 된다
   local journal="$WORK_DIR/worker-session.json"; [ -f "$journal" ] || journal=/dev/null
 
-  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
+  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
-    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --slurpfile state "$state" --slurpfile ws "$journal" \
+    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
     --argjson risk_on "$(risk_verify_configured && echo true || echo false)" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
@@ -168,6 +174,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
     | {
         version: $v, status: "DONE",
         source_fingerprint: (if $fp == "" then null else $fp end),
+        source_reapprovals: $rs,
         generated_at: (if $done_at == "" then null else $done_at end),
         generated_at_note: "DONE 기록 시각(run-state.json) — 같은 입력으로 다시 만들어도 같은 값이다",
         record_integrity: {
@@ -175,6 +182,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
           note: (if ($corrupt | length) == 0 then "집계에 쓴 실행 기록(JSONL)의 모든 줄을 읽었다. 기록 자체가 없는 항목은 손상이 아니라 미관측이다(각 항목의 observed·runs 참고)"
                  else "읽을 수 없는 기록 줄이 있다 — 아래 집계는 읽힌 줄만 센 것이고 완전한 기록이 아니다(해당 항목의 corrupt_records > 0). 누락된 실행이 통과·실패 어느 쪽인지 추정하지 않는다" end)
         },
+        reapprovals: $reapprovals,
         cost_summary: {
           source: "usage.jsonl — 러너가 띄운 child CLI invocation 만(대화형 오케스트레이터 자체 비용은 범위 밖). usage_summary 와 같은 집계",
           scope: $sum.scope, main_orchestrator: $sum.main_orchestrator,

@@ -121,6 +121,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 | 1 | `ENV_ERROR` | CLI·환경 오류(결과 JSON 자체가 없는 CLI 실패 포함 — codex resume 이면 marker 가 남아 다음 실행도 모델 0회로 멈춘다) |
 
 `DONE` 뒤 별도 명령 `--feature <id> --finalize`(사용자 승인 뒤에만, 아래 "사용")의 종료 코드는 0 `FINALIZED`(또는 already finalized) / 2 `FINALIZE_CONFLICT`·`APPLIED_CLEANUP_INCOMPLETE`(사용자 확인) / 1 거부·오류(원본·worktree 불변) 다.
+`DONE` 뒤 worktree 를 고친 피처의 재승인 명령 `--feature <id> --reapprove`(사용자 승인 뒤에만, 유료 리뷰어 호출)는 사전 판정 거부·worktree 없음·인자 조합 위반이면 1(run-state DONE 불변), 승인 지문이 이미 유효하면 0(모델 호출 0회)이고, 판정을 통과하면 review 부터 위 표의 종료 코드로 끝난다. 절차는 `references/done-finalize.md` 의 "DONE 이후 재승인".
 
 재실행은 항상 같은 명령. 러너는 `run-state.json`(임시 파일 + `mv` 원자 교체)의 stage 힌트를 실제 산출물과 교차 확인해 재개 지점을 고른다. 대조하는 산출물은 합의 PASS 파일(또는 합의 에스컬레이션의 유효한 사용자 수리 `user-escalation-resume-<target>.json`), `worker-result.json` + `units/<id>/done.json`, `approved.fingerprint` 다.
 러너는 스크립트다. 자동 루프는 (리뷰 이슈 → 수정 → 재리뷰)와 (테스트 실패 → 워커 1회 수정 → 재리뷰 → 재테스트) 둘뿐이다. 구현 단위 안의 (targeted test 실패 → unit 범위 수정 → 재테스트)와 리뷰 전 프로젝트 빠른 검사의 (규칙 위반 → 워커 수정 → 재검사 → 리뷰)는 두 번째와 같은 형태·같은 한도다(빠른 검사의 실행 오류는 자동 수정으로 보내지 않는다). Unit 정적 검사 위반은 unit 수정 턴에, 위험도별 추가 검증 위반은 최종 테스트의 워커 수정에 실려 가므로 새 루프가 아니다. 그 밖의 막힘은 즉시 사람에게 반환한다. 여기에 더 똑똑한 복구는 일부러 넣지 않았다.
@@ -241,6 +242,7 @@ tests/
 ├── smoke-runtime-loader.sh      # 런타임 로더 계약 — 설정 전용 config 로드·부작용 없음·구 설정(런타임 함수 정의·런타임 소유 대입) source 전 거부·오탐 없음(사용자 함수·여러 줄 문자열)·config/모듈 읽기 실패 거부·모듈 누락 거부·가드 유지·단독 진입 (LLM 호출 없음)
 ├── smoke-foreign-change.sh      # 범위 밖 변경 원복 금지·범위 가드 회귀 (mock claude)
 ├── smoke-feature-worktree.sh    # 피처 전용 worktree 부트스트랩·finalize 회귀 — dirty snapshot·격리·재실행 재사용·거부 조건·3-way 반영·충돌·archive·정리
+├── smoke-reapprove.sh           # DONE 이후 재승인(--reapprove) 회귀 — 지문 유효·범위 안/밖 변경·finalize 기록·REQUEST_CHANGES·거부 시 run-state 불변·보고서 reapprovals (mock)
 ├── smoke-implementation-units.sh # 구현 단위 직렬 실행 회귀 — 순서·겹침 없음·중단/재개·lock·unit scope·unit 사이 리뷰어 0회·targeted test·rolling context (mock)
 ├── smoke-worker-regression.sh  # worker-regression 하네스 회귀 — 가짜 워커로 DONE=exit 0 / DOC_GAP=exit 2 + 체크포인트가 production 이 인정하는 impl PASS 위에 생김 · provenance 가드 불변 · usage summary v3 (LLM 호출 없음)
 ├── smoke-fast-check.sh          # 프로젝트 빠른 검사 연결 회귀 — fixture 프로젝트의 정상·위반·실행 오류 명령: 미설정 생략·리뷰어 0회·수정→재검사→리뷰→TEST→LINT·한도·타임아웃·읽기 전용 위반·worktree 실행·승인 오용 방지 (mock)
@@ -382,6 +384,7 @@ Claude Code 세션(오케스트레이터 — 이 세션의 모델은 `config.sh`
 ```bash
 bash .claude/skills/feature/scripts/feature-run.sh --feature 018               # → ../<repo>-feature-018, branch feature/018
 bash .claude/skills/feature/scripts/feature-run.sh --feature 018 --finalize    # DONE 뒤, 사용자 승인 뒤에만. 원본 working tree 에서 실행
+bash .claude/skills/feature/scripts/feature-run.sh --feature 018 --reapprove   # DONE 뒤 worktree 를 고쳐 finalize 가 승인 지문으로 거부될 때만. 사용자 승인 뒤에만(유료 리뷰어 호출) — 재리뷰·verify 뒤 다시 DONE
 bash .claude/skills/feature/scripts/feature-run.sh --feature 018 --contract-impact   # 미리 보기(모델 0회·run-state/체크포인트 불변·부트스트랩/게이트 복사 없음 — 파생물 .unit-contract/·live.log 만 쓴다): 지금 문서 상태로 재실행하면 다시 도는 합의·unit 과 고치면 안 되는 참조 절. DONE 이면 '잠재적 영향'으로 구분해 보고
 ```
 
@@ -652,6 +655,7 @@ bash tests/install-smoke.sh          # 설치·러너·훅 연결. LLM 호출 �
 bash tests/smoke-runtime-loader.sh   # 런타임 로더: 설정 전용 config 로드·구 설정/모듈 누락 source 전 거부·가드 유지·단독 진입. LLM 호출 없음
 bash tests/smoke-foreign-change.sh   # 범위 밖 변경 원복 금지·범위 가드. LLM 호출 없음
 bash tests/smoke-feature-worktree.sh # 피처 전용 worktree 부트스트랩·격리·재실행 + finalize(3-way 반영·충돌·archive·정리·재실행). LLM 호출 없음
+bash tests/smoke-reapprove.sh        # DONE 이후 재승인: 지문 유효 시 0회·범위 안 변경 재리뷰 1회·범위 밖 경고·반영된 finalize 기록 거부·거부 시 run-state 불변·보고서 reapprovals. LLM 호출 없음
 bash tests/smoke-implementation-units.sh # 구현 단위 직렬 실행·targeted test·재개·unit 사이 리뷰어 0회. LLM 호출 없음
 bash tests/smoke-consensus-fingerprint.sh # 사용자 결정 scope 별 PASS 지문·stage 회귀·DECISION_SCOPE_REQUIRED. LLM 호출 없음
 bash tests/smoke-user-escalation-resume.sh # 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS) 사용자 결정 뒤 검증자·디자이너 0회로 다음 단계, 미답·잘못된 답·stale provenance 차단, DOC_GAP 체인. LLM 호출 없음
@@ -709,7 +713,7 @@ bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = �
 - **이전 피처 문맥이 섞임**: `.agent-work/.session-*` 가 남아 있는 것. 새 피처 시작 시 Phase 0의 archive 절차를 따른다.
 - **오케스트레이터에 conventions 가 안 보임**: 훅은 세션당 첫 프롬프트에만 넣는다(마커 `$TMPDIR/claude-conventions-injected/<session_id>`). 새 세션을 열거나 마커를 지우면 다시 주입된다. `FEATURE_ROLE_CHILD=1` 환경에서는 의도적으로 넣지 않는다.
 - **`NEED_DOCS` 출력에 conventions 본문이 없음**: 의도된 동작. 러너는 `DESIGN_MISSING`·`IMPL_DOCS_MISSING` 로 돌아올 때 본문을 출력하지 않고 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤에 문서가 놓이는 worktree 의 `conventions.md` 경로만 붙인다. 오케스트레이터는 문서 작성 직전에 그 파일을 Read 로 직접 읽고 대조한다(같은 본문을 두 번 받지 않는다). worktree 에 `conventions.md` 가 없으면 경로도 붙지 않는다.
-- **`[FINALIZE_CONFLICT]`**: 피처(B→F)와 원본(B→O)이 같은 부분을 바꿨다. 아무것도 반영되지 않았고 worktree·브랜치·index 도 그대로다. `finalize.json.conflict_files` 의 파일을 원본이나 worktree 에서 정리한 뒤(worktree 를 고쳤으면 러너 재실행으로 재승인) 같은 명령을 다시 낸다.
+- **`[FINALIZE_CONFLICT]`**: 피처(B→F)와 원본(B→O)이 같은 부분을 바꿨다. 아무것도 반영되지 않았고 worktree·브랜치·index 도 그대로다. `finalize.json.conflict_files` 의 파일을 원본이나 worktree 에서 정리한 뒤(worktree 를 고쳤으면 `feature-run.sh --feature <id> --reapprove` 로 재승인) 같은 명령을 다시 낸다.
 - **`[FAIL] feature.json ... 에 finalize 기준선(bootstrap_tree)이 없다`**: 생성 시점 tree 를 알 수 없는 경우다. version 1 metadata 의 `new-from-branch` worktree 가 여기에 해당한다. 기준선을 추측하지 않으므로 결과를 사람이 직접 옮긴다(worktree·브랜치 유지).
 - **`APPLIED_CLEANUP_INCOMPLETE`**: 원본 반영은 끝났고 되돌리지 않는다. `finalize.json.cleanup.error` 의 원인(브랜치가 다른 worktree 에 체크아웃, ref lock 등)을 해소하고 같은 명령을 다시 내면 정리만 재시도한다.
 
