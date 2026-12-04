@@ -146,7 +146,7 @@ strip() { grep -v "$1" "$2" > "$MOCK_STATE/strip.tmp"; cat "$MOCK_STATE/strip.tm
 uid="$(printf '%s' "$prompt" | grep -o '"id":"[0-9][0-9]-[a-z]*"' | head -1 | cut -d'"' -f4)"
 n="${uid%%-*}"
 ufile=src/a.txt; [ "$n" != 02 ] || ufile=src/b.txt
-if printf '%s' "$prompt" | grep -q 'unit-verify-[0-9]*\.diag\.log\|units/[^ ]*/targeted-test-[0-9]*\.log'; then
+if printf '%s' "$prompt" | grep -q 'unit-verify-[0-9]*\.diag\.log\|units/[^ ]*/targeted-test-[0-9]*\(\.diag\)\{0,1\}\.log'; then
   echo "unit-fix:$n" >> "$MOCK_LOG"; save "unit-fix-$n"
   strip 'BAD' "$ufile"
   emit "$done_json"; exit 0
@@ -324,6 +324,50 @@ rc="$(run_runner)"
 [ "$(jq -r '.status' .agent-work/units/01-a/unit-check/last.json)" = PASS ] && grep -q 'ERROR: FAIL' .agent-work/units/01-a/unit-check/check-0001.log && [ ! -e .agent-work/units/01-a/unit-check/check-0001.log.digest.json ] \
   || fail "P5: exit 0 의 판정이 PASS 가 아니거나 통과한 검사에 요약이 생김"
 pass "P5: 큰 로그 — 원본 ${P5_RAW} bytes 보존, 요약 ${P5_DG} bytes(≤ 8192)·오류 줄 포함·생략 표시, 수정 턴 진단 묶음 ${P5_BUNDLE} bytes, 판정은 종료 코드 그대로"
+
+# ===== P8: 실패 위치 판정(check_digest_failure_located)·출력 절(check_digest_section) — 헬퍼 직접 호출(모델·러너 0회) =====
+# 결과 "<판정 rc> <절 rc>": 0 0 = 실패 위치 줄이 실린 요약 절 / 1 2 = 원본 절. 절 출력은 <log>.section 에 남는다
+dg_case() { # log-file
+  ( cd "$TMP/repo" && source "$LOADER" && source .claude/skills/feature/scripts/fast-check.sh
+    printf '{"status":"FAIL","kind":"targeted-test","exit_code":1,"timed_out":false}\n' > "$1.rec"
+    check_digest_write "$1" "$1.rec" targeted-test || exit 9
+    r1=0; check_digest_failure_located "$CHECK_DIGEST" || r1=$?
+    r2=0; check_digest_section "$1" "$CHECK_DIGEST" > "$1.section" || r2=$?
+    echo "$r1 $r2" ) 2> "$TMP/dg.err"
+}
+mkdir -p "$TMP/p8"
+printf 'running case a\n[FAIL] 사례명 — 기대와 다름\n' > "$TMP/p8/shell.log"
+printf 'ok tests/a.sh\nFAIL tests/x.sh\n' > "$TMP/p8/shell2.log"
+printf ' PASS  src/b.test.ts\n  ● 묶음 › 사례\n\n    expect(received).toBe(expected)\n      at src/a.ts:12:3\n' > "$TMP/p8/jest.log"
+printf 'collected 3 items\nFAILED tests/test_a.py::test_b - AssertionError\n' > "$TMP/p8/pytest.log"
+printf '> Task :test\n\nATest > works FAILED\n    org.opentest4j.AssertionFailedError at A.java:12\n' > "$TMP/p8/jvm.log"
+for f in shell shell2 jest pytest jvm; do
+  r="$(dg_case "$TMP/p8/$f.log")" || { cat "$TMP/dg.err"; fail "P8: $f 요약 생성 실패"; }
+  [ "$r" = "0 0" ] && grep -qF -- "----- 출력 요약 ($TMP/p8/$f.log.digest.json — 원본 $TMP/p8/$f.log) -----" "$TMP/p8/$f.log.section" \
+    || fail "P8: $f 출력의 실패 위치가 요약에 실리지 않음(판정·절 $r): $(jq -c '.entries' "$TMP/p8/$f.log.digest.json")"
+done
+printf 'all good\n3 passed in 0.1s\n' > "$TMP/p8/none.log"
+i=1; : > "$TMP/p8/warn.log"; while [ "$i" -le 500 ]; do printf 'warning: deprecated api usage in module number %s of the build\n' "$i" >> "$TMP/p8/warn.log"; i=$((i + 1)); done
+printf 'error: real failure at the very end\n' >> "$TMP/p8/warn.log"
+for f in none warn; do
+  r="$(dg_case "$TMP/p8/$f.log")" || { cat "$TMP/dg.err"; fail "P8: $f 요약 생성 실패"; }
+  [ "$r" = "1 2" ] && grep -qF -- "----- 출력 원본 ($TMP/p8/$f.log) -----" "$TMP/p8/$f.log.section" && [ "$(sed 1d "$TMP/p8/$f.log.section")" = "$(cat "$TMP/p8/$f.log")" ] \
+    || fail "P8: 실패 위치 줄이 없는 요약($f)에 원본이 실리지 않음(판정·절 $r)"
+done
+jq -e '.matched_count > 0 and (.entries | all(test("warning")))' "$TMP/p8/warn.log.digest.json" >/dev/null || fail "P8: 픽스처 — 경고 줄이 예산을 먼저 채우지 않음"
+# 크기 축소로 entries 가 빈 요약(matched_count 는 양수)도 원본
+jq '.entries = [] | .included_count = 0 | .truncated = true' "$TMP/p8/shell.log.digest.json" > "$TMP/p8/empty.digest.json"
+r="$( ( cd "$TMP/repo" && source "$LOADER" && source .claude/skills/feature/scripts/fast-check.sh; r1=0; check_digest_failure_located "$TMP/p8/empty.digest.json" || r1=$?; r2=0; check_digest_section "$TMP/p8/shell.log" "$TMP/p8/empty.digest.json" > /dev/null || r2=$?; echo "$r1 $r2" ) 2>/dev/null)"
+[ "$r" = "1 2" ] || fail "P8: entries 가 빈 요약이 원본 절이 아님($r)"
+# 실패 줄이 실렸고 후보 일부가 빠진 요약(truncated) → 요약 절과 원본 읽기 안내
+cp "$TMP/noisy.log" "$TMP/p8/noisy.log"
+r="$(dg_case "$TMP/p8/noisy.log")" || { cat "$TMP/dg.err"; fail "P8: noisy 요약 생성 실패"; }
+[ "$r" = "0 0" ] && jq -e '.truncated == true' "$TMP/p8/noisy.log.digest.json" >/dev/null && grep -qF 'truncated 가 true 이거나 unmatched_count 가 0 이 아니거나' "$TMP/p8/noisy.log.section" \
+  || fail "P8: 잘린 요약(실패 줄 있음)이 요약 절·원본 읽기 안내가 아님($r)"
+# 요약 생성 실패(실행 기록 없음) → check_digest_write 1, 빈 요약 경로의 절은 원본(2)
+r="$( ( cd "$TMP/repo" && source "$LOADER" && source .claude/skills/feature/scripts/fast-check.sh; r0=0; check_digest_write "$TMP/p8/pytest.log" "$TMP/p8/no-such.rec" targeted-test || r0=$?; r2=0; check_digest_section "$TMP/p8/pytest.log" "" > "$TMP/p8/fallback.section" || r2=$?; echo "$r0 $r2" ) 2>/dev/null)"
+[ "$r" = "1 2" ] && grep -qF -- "----- 출력 원본 ($TMP/p8/pytest.log) -----" "$TMP/p8/fallback.section" || fail "P8: 요약 생성 실패 뒤 원본 절이 아님($r)"
+pass "P8: 셸·jest·pytest·JVM 실패 출력은 요약에 실패 위치가 실려 요약 절 / 후보 없음·경고가 예산을 채운 로그·entries 가 빈 요약·요약 생성 실패는 원본 절 / 잘린 요약은 요약 절 + 원본 읽기 안내"
 
 # ===== P6: 후속 턴·다른 unit 첫 턴·세션 연속성·설정 변경 감지 =====
 reset_tree; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; flag worker-bad-01

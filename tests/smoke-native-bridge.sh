@@ -208,6 +208,11 @@ grep -q "FEATURE-NATIVE-DISPATCH $(req_file)" "$TMP/last.log" || fail "R05: disp
   || fail "R05: agent 정의가 full model ID·effort 로 생성되지 않음"
 head -1 "$(req_get '.prompt_path')" | grep -q "^FEATURE-NATIVE-REQUEST $(req_file)$" || fail "R05: payload 첫 줄이 요청 경로가 아님"
 grep -q 'smoke prompt for design-validator-round-01' "$(req_get '.prompt_path')" && grep -q '"blocking_issues"' "$(req_get '.prompt_path')" || fail "R05: payload 에 역할 프롬프트·스키마 원문이 없음"
+# R05-C: [OUTPUT CONTRACT] 는 스키마 파일과 같은 JSON 값을 compact 한 줄로 싣는다(안내 문장 다음 줄). schema_sha256 은 스키마 파일 원문의 해시 그대로다
+r05_block="$(sed -n '/^\[OUTPUT CONTRACT\]$/,/^\[\/OUTPUT CONTRACT\]$/p' "$(req_get '.prompt_path')" | sed '1,2d;$d')"
+[ "$(printf '%s\n' "$r05_block" | grep -c .)" = 1 ] && ! printf '%s\n' "$r05_block" | grep -q '^[[:space:]]' \
+  && [ "$(printf '%s' "$r05_block" | jq -S .)" = "$(jq -S . "$SCHEMA")" ] || fail "R05-C: 출력 계약 블록이 스키마와 같은 값의 compact 한 줄이 아님: $(printf '%s' "$r05_block" | head -c 300)"
+[ "$(req_get '.schema_sha256')" = "$(bash -c 'source "$1"; sha256_stdin < "$2"' _ "$LOADER" "$SCHEMA")" ] || fail "R05-C: schema_sha256 이 스키마 파일 원문 해시가 아님"
 role_ro VALIDATOR "validator-design-01-bbb" "design-validator-round-01" "$TMP/v1.json"
 [ "$RC" = 42 ] && [ "$(req_get '.request_id')" = "$id1" ] && [ "$(req_count)" = 1 ] || fail "R05: 재실행이 같은 pending 을 재제시하지 않음 (rc $RC, 요청 $(req_count)개)"
 pass "R05. 결과 없는 재실행 → 같은 pending 재제시, 새 요청·새 Agent 없음"

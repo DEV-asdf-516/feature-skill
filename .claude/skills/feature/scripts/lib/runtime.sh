@@ -46,7 +46,8 @@ VALIDATOR_CONTRACT_VERSION=23
 # 검사기만 고친 경우에는 대신 아래 REVIEW_CHECKER_VERSION 을 올린다 — 올리지 않으면 옛 검사기가 통과시킨 APPROVE 가 재검증 없이 재사용된다.
 # 17: 컨벤션 검사 기준에 '기존 계산·판단 결과의 재사용'(Memoization 류)을 추가 — 판정은 실제 데이터 흐름(생산자 → 반환값 → 소비자)이며 문서가 재계산을 지시했어도 통과시키지 않는다.
 #     규칙과 구현 문서가 충돌할 때의 DOC_GAP 은 디자이너 재합의가 아니라 사용자 에스컬레이션이라고 설명을 바로잡음. 일반적인 중복 local 연산은 대상이 아니다. 스키마·검사기는 그대로.
-REVIEWER_CONTRACT_VERSION=17
+# 18: 리뷰어 입력 변경 — [REFERENCE CODE] 가 합친 블록·지문 형식이 되고, 같은 attempt 세션의 Round 2 이상은 이미 전달한 같은 지문의 블록을 생략 안내로 대신한다.
+REVIEWER_CONTRACT_VERSION=18
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을
@@ -97,10 +98,25 @@ JQ_PATH_DEFS='
   def code_ref_path: strip_line_ranges | sub("^(\\./)+"; "");
 '
 
-# 페르소나 템플릿(prompts/*.md) 렌더링. 지정한 변수만 치환해 본문의 다른 $ 문자를 보존한다.
+# 페르소나 템플릿(prompts/*.md) 렌더링. envsubst 와 같은 규칙이다: 목록에 든 변수의 ${NAME}·$NAME 만 한 번에 치환하고(넣은 값은 다시 훑지 않는다) 본문의 다른 $ 문자를 보존한다.
 # 사용: VAR1=... VAR2=... render_prompt <템플릿 파일> '${VAR1} ${VAR2}'
+# 외부 명령을 exec 하지 않는다 — 앞에 붙인 대입은 exec 환경에 실려 운영체제의 인자·환경 크기 한도(E2BIG)에 걸린다(envsubst 를 쓰지 않는 이유).
 render_prompt() {
-  envsubst "$2" < "$1"
+  local tpl out="" name names=" " spec="$2"
+  while [[ "$spec" =~ \$\{?([A-Za-z_][A-Za-z0-9_]*) ]]; do
+    names="$names${BASH_REMATCH[1]} "; spec="${spec#*"${BASH_REMATCH[0]}"}"
+  done
+  tpl="$(< "$1")" || return 1
+  while [[ "$tpl" == *'$'* ]]; do
+    out="$out${tpl%%\$*}"; tpl="${tpl#*\$}"
+    if [[ "$tpl" =~ ^\{([A-Za-z_][A-Za-z0-9_]*)\} && "$names" == *" ${BASH_REMATCH[1]} "* ]] \
+      || [[ "$tpl" =~ ^([A-Za-z_][A-Za-z0-9_]*) && "$names" == *" ${BASH_REMATCH[1]} "* ]]; then
+      name="${BASH_REMATCH[1]}"; out="$out${!name-}"; tpl="${tpl:${#BASH_REMATCH[0]}}"
+    else
+      out="$out\$"
+    fi
+  done
+  printf '%s' "$out$tpl"
 }
 
 # 검증자 판정 전략 프로필. VALIDATOR_PROFILE 이 비어 있으면 VALIDATOR_MODEL 로 기본값을 고른다.
@@ -178,24 +194,151 @@ load_worker_skills() {
 # approach.md 가 백틱으로 인용한 참조 구현 `path:L40-L68` 의 해당 줄 범위만 워커 프롬프트에 붙인다.
 # "가서 읽어라"는 codex 비대화형 실행에서 자주 무시되므로 러너가 결정론적으로 눈앞에 둔다.
 # 심볼 탐색은 언어 종속이라 하지 않는다 — 줄 범위가 없는 인용은 붙이지 않는다(검증자가 범위를 요구한다).
-# 참조당 REF_MAX_LINES 줄, 총 REF_MAX_REFS 개까지.
+# 인용 문법: 백틱 구간 `<경로>:L<a>-L<b>` — 경로는 백틱·줄바꿈이 아닌 모든 문자(한글·공백 포함), 구간 안의 :L<숫자> 는 정확히 한 번.
+# 후보: unit id 가 있으면 그 unit 의 references 가 가리키는 approach.md 절 본문(#없는 approach.md 면 전체), 관계 불명·unit 밖 호출·리뷰어는 approach.md 전체.
+# 인용마다 REF_MAX_LINES 줄로 자르고 같은 경로의 겹치거나 맞닿은 범위를 한 블록으로 합친다. 본문은 앞의 REF_MAX_REFS 블록만 싣고 나머지는 목록으로 적는다.
+# 잘림·상한 초과·없는 파일·기준선(worker-baseline.tree) 대비 차이는 표시하고, 자르기 전 원문 전체는 $WORK_DIR/reference-code/<sha12>.txt 에 보관한다.
 REF_MAX_REFS="${REF_MAX_REFS:-8}"
 REF_MAX_LINES="${REF_MAX_LINES:-100}"
-load_reference_code() {
-  local approach="$WORK_DIR/approach.md" count=0 ref path from to
-  [ -f "$approach" ] || return 0
-  grep -oE '`[A-Za-z0-9_./-]+:L[0-9]+-L[0-9]+`' "$approach" | tr -d '`' | sort -u \
-    | while IFS= read -r ref; do
-        path="${ref%%:L*}"; from="${ref##*:L}"; from="${from%%-L*}"; to="${ref##*-L}"
-        [ -f "$path" ] || continue
-        [ "$count" -ge "$REF_MAX_REFS" ] && { printf '\n[REFERENCE CODE 생략: 참조 %d개 초과]\n' "$REF_MAX_REFS"; break; }
-        [ "$count" -eq 0 ] && printf '[REFERENCE CODE — approach.md 가 인용한 기존 코드. REQUIRED 동작·구조·재사용 계약 확인용]\n'
-        count=$((count + 1))
-        if [ $((to - from + 1)) -gt "$REF_MAX_LINES" ]; then to=$((from + REF_MAX_LINES - 1)); fi
-        printf '\n--- %s:L%d-L%d ---\n' "$path" "$from" "$to"
-        sed -n "${from},${to}p" "$path"
-      done
-  return 0
+reference_mark_of() { # baseline-tree path from to body → baseline-differs | not-in-baseline | 빈 값(같음·기준선 없음)
+  [ -n "$1" ] || return 0
+  git cat-file -e "$1:$2" 2>/dev/null || { printf not-in-baseline; return 0; }
+  [ "$(git cat-file -p "$1:$2" | sed -n "$3,$4p")" = "$5" ] || printf baseline-differs
+}
+# 인용 경로의 실제 위치(디렉터리는 cd -P 로 물리 경로, 마지막 성분의 심볼릭 링크도 끝까지 푼 경로)가 작업 트리 루트(현재 디렉터리의 물리 경로) 안이면
+# 루트 기준 상대 실제 경로를 출력한다. 밖이거나 풀지 못하면 1 — 그 인용은 본문·보관 파일·보관 지문에 넣지 않는다.
+# 호출자는 이 출력 경로로만 파일을 읽는다(검사한 경로와 읽는 경로가 같아야 링크 뒤 ".." 같은 우회가 생기지 않는다).
+reference_path_inside() { # path → 루트 기준 실제 경로
+  local root p d b l n=0
+  root="$(pwd -P)" || return 1
+  case "$1" in /*) p="$1";; *) p="$root/$1";; esac
+  while :; do
+    d="$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P)" || return 1
+    b="$(basename -- "$p")"
+    case "$b" in .|..|/) return 1;; esac
+    p="$d/$b"
+    [ -L "$p" ] || break
+    n=$((n + 1)); [ "$n" -le 40 ] || return 1
+    l="$(readlink -- "$p")" || return 1
+    case "$l" in /*) p="$l";; *) p="$d/$l";; esac
+  done
+  [ -f "$p" ] || return 1
+  case "$p" in "$root"/*) printf '%s' "${p#"$root"/}";; *) return 1;; esac
+}
+reference_blocks_json() { # [unit-id] → 블록 JSON(stdout). 부수효과: 보관 파일 하나
+  local unit_id="${1:-}" approach="$WORK_DIR/approach.md" scope=approach text refs ref section baseline cites
+  local items="" archive_text="" archive="" sha n=0 a b cite path c reason body mark label cut_total=0 block_total=0
+  local specs spec from to key blocks="" phrase cites_line trunc_lines body_bytes
+  if [ ! -f "$approach" ]; then
+    jq -nc --arg u "$unit_id" '{version:1, scope:"approach", unit_id:(if $u == "" then null else $u end), archive:null,
+      candidates:0, truncated:0, missing:[], blocks:[], overflow:[], dedup_bytes:0}'
+    return 0
+  fi
+  text="$(cat "$approach")" || return 1
+  if [ -n "$unit_id" ]; then
+    refs="$(unit_json "$unit_id" | jq -r '.references[]?')" || return 1
+    if ! printf '%s\n' "$refs" | grep -qx 'approach\.md' && printf '%s\n' "$refs" | grep -q '^approach\.md#'; then
+      scope=unit; section=""
+      while IFS= read -r ref; do
+        section="$section$(unit_contract_section "$approach" "${ref#approach.md#}")"$'\n' || { scope=approach; break; }
+      done < <(printf '%s\n' "$refs" | grep '^approach\.md#')
+      [ "$scope" = approach ] || text="$section"
+    fi
+  fi
+  baseline="$(read_worker_baseline_tree)" || return 1
+  cites="$(printf '%s' "$text" | jq -Rsr '
+    [scan("`([^`\n]+)`") | .[0] | select(test("^.+:L[0-9]+-L[0-9]+$") and ([scan(":L[0-9]")] | length) == 1)]
+    | reduce .[] as $c ([]; if any(.[]; . == $c) then . else . + [$c] end)
+    | .[] | capture(":L(?<a>[0-9]+)-L(?<b>[0-9]+)$") as $m | "\($m.a | tonumber)\t\($m.b | tonumber)\t\(.)"')" || return 1
+  while IFS=$'\t' read -r a b cite; do
+    [ -n "$cite" ] || continue
+    n=$((n + 1)); path="${cite%:L*}"; reason=""
+    if [ "$a" -lt 1 ] || [ "$a" -gt "$b" ]; then reason="범위 오류"
+    elif [ ! -f "$path" ]; then reason="파일 없음"
+    elif ! path="$(reference_path_inside "$path")"; then
+      items="$items$(jq -nc --arg cite "$cite" '{cite:$cite, missing:"작업 트리 밖"}')"$'\n'
+      continue
+    fi
+    if [ -n "$reason" ]; then
+      archive_text="$archive_text=== $cite — $reason ==="$'\n'
+      items="$items$(jq -nc --arg cite "$cite" --arg r "$reason" '{cite:$cite, missing:$r}')"$'\n'
+      continue
+    fi
+    c="$b"; [ $((b - a + 1)) -le "$REF_MAX_LINES" ] || c=$((a + REF_MAX_LINES - 1))
+    body="$(sed -n "${a},${b}p" "./$path")" || return 1
+    mark="$(reference_mark_of "$baseline" "$path" "$a" "$b" "$body")"
+    case "$mark" in baseline-differs) label="기준선과 다름";; not-in-baseline) label="기준선에 없음";; *) label="$([ -n "$baseline" ] && echo "기준선과 같음" || echo "기준선 비교 없음")";; esac
+    archive_text="$archive_text=== $cite ($label) ==="$'\n'"$body"$'\n'
+    cut_total=$((cut_total + $(sed -n "${a},${c}p" "./$path" | LC_ALL=C wc -c)))
+    items="$items$(jq -nc --arg cite "$cite" --arg path "$path" --argjson a "$a" --argjson b "$b" --argjson c "$c" --argjson n "$n" \
+      '{cite:$cite, path:$path, a:$a, b:$b, c:$c, n:$n}')"$'\n'
+  done <<< "$cites"
+  if [ "$n" -gt 0 ]; then
+    sha="$(printf '%s' "$archive_text" | sha256_stdin)"
+    archive="$WORK_DIR/reference-code/${sha:0:12}.txt"
+    if [ ! -f "$archive" ] || [ "$(sha256_stdin < "$archive")" != "$sha" ]; then
+      mkdir -p "$WORK_DIR/reference-code" && printf '%s' "$archive_text" > "$archive.tmp.$$" && mv "$archive.tmp.$$" "$archive" || return 1
+    fi
+  fi
+  # 병합(같은 경로, 시작 줄 순, 다음 시작 ≤ 현재 끝+1) → 블록 순서는 덮는 인용 중 가장 먼저 나온 인용의 순서
+  specs="$(printf '%s' "$items" | jq -sc '
+    [.[] | select(has("missing") | not)] | group_by(.path)
+    | map(sort_by(.a) | reduce .[] as $i ([];
+        if length > 0 and $i.a <= .[-1].to + 1 then .[-1].to = ([.[-1].to, $i.c] | max) | .[-1].cites += [$i]
+        else . + [{path:$i.path, from:$i.a, to:$i.c, cites:[$i]}] end))
+    | (add // []) | map(.cites |= sort_by(.n) | .key = "\(.path):L\(.from)-L\(.to)") | sort_by(.cites[0].n)')" || return 1
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    path="$(jq -r '.path' <<< "$spec")"; from="$(jq -r '.from' <<< "$spec")"; to="$(jq -r '.to' <<< "$spec")"; key="$(jq -r '.key' <<< "$spec")"
+    body="$(sed -n "${from},${to}p" "./$path")" || return 1
+    body_bytes="$(sed -n "${from},${to}p" "./$path" | LC_ALL=C wc -c | tr -d ' ')"
+    block_total=$((block_total + body_bytes))
+    [ "$(jq -r '.overflow // false' <<< "$spec")" = false ] || continue
+    sha="$(printf '%s' "$body" | sha256_stdin)"
+    mark="$(reference_mark_of "$baseline" "$path" "$from" "$to" "$body")"
+    case "$mark" in
+      baseline-differs) phrase=" · 기준선과 다름(이 피처가 바꾼 파일 — 인용 범위가 가리키던 코드와 다를 수 있다)";;
+      not-in-baseline) phrase=" · 기준선에 없음";;
+      *) phrase="";;
+    esac
+    cites_line="$(jq -r '[.cites[].cite] | join(", ")' <<< "$spec")"
+    trunc_lines="$(jq -r '.cites[] | select(.c < .b) | "[잘림: 인용 L\(.a)-L\(.b) 중 L\(.a)-L\(.c) 만 실음 — 전체는 원문 보관 파일에]"' <<< "$spec")"
+    text="--- $key [인용: $cites_line]$phrase (sha ${sha:0:12}) ---
+$body${trunc_lines:+
+$trunc_lines}"
+    blocks="$blocks$(printf '%s' "$text" | jq -Rsc --argjson s "$spec" --arg sha "$sha" --arg mark "$mark" --argjson bytes "$body_bytes" \
+      '{key:$s.key, path:$s.path, from:$s.from, to:$s.to, cites:[$s.cites[].cite], sha:$sha, mark:$mark, text:., bytes:$bytes}')"$'\n'
+  done < <(jq -c --argjson max "$REF_MAX_REFS" 'to_entries[] | .value + (if .key >= $max then {overflow:true} else {} end)' <<< "$specs")
+  # 본문이 든 JSON 은 명령행 인자가 아니라 stdin 으로 넘긴다(인자 크기 한도)
+  { printf '%s' "$items" | jq -sc . && printf '%s\n' "$specs" && printf '%s' "$blocks" | jq -sc .; } \
+  | jq -sc --arg scope "$scope" --arg u "$unit_id" --arg archive "$archive" --argjson max "$REF_MAX_REFS" --argjson dedup "$((cut_total - block_total))" '
+    . as [$items, $specs, $blocks]
+    | {version:1, scope:$scope, unit_id:(if $u == "" then null else $u end), archive:(if $archive == "" then null else $archive end),
+     candidates:($items | length), truncated:([$items[] | select(has("missing") | not) | select(.c < .b)] | length),
+     missing:[$items[] | select(has("missing")) | {cite, reason:.missing}],
+     blocks:$blocks, overflow:[$specs[$max:][] | {key, cites:[.cites[].cite]}], dedup_bytes:$dedup}'
+}
+# ${REFERENCE_CODE} 자리의 텍스트. omit-json([{key,sha}])에 key·sha 가 모두 같은 블록은 본문 대신 안내 목록에만 적는다. 후보가 없으면 빈 문자열.
+reference_code_render() { # blocks-json [omit-json]
+  jq -r --argjson omit "${2:-[]}" '
+    def omitted: . as $b | any($omit[]; .key == $b.key and .sha == $b.sha);
+    if (.blocks | length) == 0 and (.missing | length) == 0 and (.overflow | length) == 0 then empty else
+      . as $r
+      | ["[REFERENCE CODE — approach.md 가 인용한 기존 코드. REQUIRED 동작·구조·재사용 계약 확인용]",
+         "(후보 인용 \(.candidates)개 → 블록 \(.blocks | length)개 · 잘림 \(.truncated) · 상한 초과 \(.overflow | length) · 없음 \(.missing | length). 원문 전체: \(.archive))"]
+      + ([.blocks[] | select(omitted)] | if length > 0 then
+           ["[이미 이 세션에 전달한 블록 — 내용 지문이 같아 다시 싣지 않는다. 기억나지 않거나 불확실하면 원문 전체 파일(\($r.archive))에서 읽는다]"]
+           + map("- \(.key) (sha \(.sha[0:12]))") else [] end)
+      + [.blocks[] | select(omitted | not) | "\n" + .text]
+      + (if (.overflow | length) > 0 then ["\n[상한 초과 — 본문을 싣지 않았다. 원문 전체 파일에 있다: \([.overflow[].key] | join(", "))]"] else [] end)
+      + (if (.missing | length) > 0 then [""] + [.missing[] | "[참조 없음: \(.cite) — \(.reason)]"] else [] end)
+      | join("\n")
+    end' <<< "$1"
+}
+load_reference_code() { # [unit-id]
+  local blocks
+  blocks="$(reference_blocks_json "${1:-}")" || return 1
+  reference_code_render "$blocks"
 }
 
 # 작업 트리(WORK_DIR 제외, gitignore 적용)를 git tree 객체로 기록해 SHA 를 출력한다.

@@ -4,7 +4,9 @@
 
 ### 구현 문서 작성 (`IMPL_DOCS_MISSING` 반환 시)
 
-합의된 `design.md` 기반으로 네 파일을 쓴다. 설계 합의를 재해석·번복하지 않는다. 쓰기 직전에 피처 worktree 의 `conventions.md` 를(파일이 존재하는 경우 — 선택 파일이며, 없으면 `[CONVENTIONS]` 경로가 붙지 않고 이 읽기·대조 없이 진행한다) Read 도구로 처음부터 끝까지 직접 읽고(경로: 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤 — 출력 끝의 `[PROJECT CONVENTIONS]` 블록은 같은 내용의 사본이지만 출력을 `head`/`grep`/백그라운드 로그로 받으면 보이지 않는다) 대조해 적용 규칙을 REQUIRED 로 반영한다(Phase 0 3번과 같은 절차). `REQUIRED` 로 정하는 구조·호출 흐름·이름과 참조 구현으로 인용하는 기존 코드를 규칙별로 대조한다 — 인용하려는 기존 코드가 규칙과 다르면 그 부분을 선례로 삼지 않고 규칙을 따르는 형태를 적는다(Phase 0 4번 B). material decision 마다 Phase 0 4번의 확인(요구 출처 · 컨벤션 대조 · 실제 코드 경로 · 근거 경로)을 거친 뒤에 적는다 — design 에 없는 제품 동작을 구현 문서에서 새로 추가하지 않는다.
+합의된 `design.md` 기반으로 네 파일을 쓴다. 설계 합의를 재해석·번복하지 않는다. 쓰기 직전에 Phase 0 3번(피처 worktree `conventions.md` 직접 Read·대조 — 경로는 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤)과 4번(material decision 마다 요구 출처 · 컨벤션 대조 · 실제 코드 경로 · 근거 경로)을 그 원문대로 거친다 — 이 반환에서 러너가 phase0-design.md 를 함께 가리키므로 여기에 다시 적지 않는다. 구현 문서에서 그 대조 대상은 `REQUIRED` 로 정하는 구조·호출 흐름·이름과 참조 구현으로 인용하는 기존 코드다. design 에 없는 제품 동작을 구현 문서에서 새로 추가하지 않는다.
+
+설계 단계에서 연 근거는 다시 탐색하지 않는다: design.md 를 쓸 때 열어 둔 근거 인용(`path:L<a>-L<b>`)은 그 뒤 그 경로가 바뀌지 않았으면(`git status`·`git diff -- <경로>` 로 확인한다 — 설계와 구현 문서 사이에는 워커가 돌지 않는다) 같은 사실을 다시 탐색하지 않고 그 범위만 다시 열어 대조한다. 바뀌었거나 범위가 불명확하면 다시 탐색한다. 이것은 오케스트레이터의 탐색 재사용일 뿐이다 — 검증자의 독립 대조를 대신하지 않고, 별도 증거 장부를 만들지 않는다.
 
 1. `.agent-work/implementation.md` — **무엇을** 구현하는가(도메인 지식)를 **material implementation contract** 수준으로 확정한다. 계획서가 아니지만 코드 blueprint 도 아니다 — 워커가 제품·아키텍처·책임 경계·재사용 관계·비용 특성을 새로 선택하지 않을 만큼만 구체화한다.
    구현 대상마다 필요한 것만 확정한다: 변경·생성 대상 / material public·package symbol 과 signature / 입력·출력 계약 / 책임 경계(누가 판단·조립하는가) / 외부 상태 변경 / 중요한 호출 관계 / 중요한 상태 변경 순서 / 테스트할 observable behavior / 테스트 계약.
@@ -56,7 +58,7 @@
      — 와 같은 클래스 안의 단순 private helper 는 이 근거의 대상이 아니다. 워커는 REUSE/EXTEND 로 정해진 symbol 옆에 병렬 구현을 만들지 못하고(리뷰어 `CONTRACT_VIOLATION`), 명시적 NEW 가 없는 새 standalone 구조물은 `DOC_GAP` 으로 돌려보낸다.
    - **금지 문구.** 금지는 기본적으로 쓰지 않는다. 특정 대안이 요구 불변식이나 선택한 접근법을 깨뜨릴 때만 적고, 그때는 금지 이유와 지켜야 할 불변식 또는 허용 대안을 함께 적는다. 수단 이름만 단독으로 금지하지 않는다(잘못된 형태: "정규식 한 줄 치환 금지". 바람직한 형태: "토큰별 반복 치환은 순회를 n 번 하므로 쓰지 않는다 — 한 번의 왼쪽→오른쪽 스캔을 유지한다").
    - **탐색 범위와 근거.** 기본 범위는 변경 파일 · 같은 모듈 · 직접 의존 코드 · 동일 책임의 인접 symbol · 기존 reference 가 가리키는 코드이며, 무제한 repo-wide 탐색이 아니다. 그 범위에서 기존 utility, 책임 배치, 재사용 경로, 상태 처리 invariant, 같은 유형의 호출부, 그리고 변경 대상 symbol 의 직접 호출부·피호출부(Phase 0 4번 C)를 확인해 두 문서에 반영한다. 저장소는 **오케스트레이터가 material contract 를 작성하기 위한 근거**다.
-   - **reference code.** 따라야 할 precedent 는 반드시 백틱 **줄 범위**로 인용한다(`src/foo/Bar.kt:L40-L68`). 러너가 그 범위만 워커 프롬프트에 `[REFERENCE CODE]`로 직접 붙인다(참조당 100줄·8개 캡). 심볼명이나 범위 없는 경로는 붙지 않으며 검증자가 blocking 으로 돌려보낸다.
+   - **reference code.** 따라야 할 precedent 는 반드시 백틱 **줄 범위**로 인용한다(`src/foo/Bar.kt:L40-L68`). 러너가 그 범위만 워커 프롬프트에 `[REFERENCE CODE]`로 직접 붙인다 — unit 호출은 그 unit 의 references 가 가리키는 approach.md 절 안의 인용만 붙고(관계 불명이면 approach.md 전체), 겹치는 범위는 한 블록으로 합쳐지며, 참조당 100줄·블록 8개를 넘는 부분과 없는 파일은 표시되고 원문 전체는 `.agent-work/reference-code/` 보관 파일에 있다. 심볼명이나 범위 없는 경로는 붙지 않으며 검증자가 blocking 으로 돌려보낸다.
      reference 가 고정하는 것은 책임 배치·재사용 symbol·material control-flow·상태 처리 invariant·project-specific API idiom 중 의미 있는 부분이다. incidental expression(local 이름·helper 개수·줄 구조·같은 의미의 overload·private extraction 여부)은 자동으로 contract 가 되지 않는다
      — 정확히 복제해야 하는 이유가 user decision·project convention·material contract 에 있으면 approach 가 그 이유를 명시한다.
    - **제어 흐름 절(선택)** — 외부 동작이나 상태 변경 결과가 갈리는 함수에 "허용된 결정점을 열거하고 그 외 동작 분기를 금지"하는 계약을 쓴다. 모든 함수에 쓰지 않는다. 절이 있는 함수는 REQUIRED 계약이고, 절이 없는 함수라도 호출 순서·branch 조건·aggregation 위치는 위 REQUIRED 규칙대로 결정에 적혀 있어야 한다(워커는 문서에 없는 외부 동작·상태 결과를 새로 정하지 못하고, 리뷰어는 그런 추가를 `UNDECLARED_BEHAVIOR` issue 로 잡는다).
@@ -95,3 +97,4 @@
      가리키는 heading 이 없거나 둘 이상이면 러너가 워커·검증자를 부르기 전에 멈춘다. unit 이 의존하는 설계 절이 있으면 `design.md#<절>` 도 references 에 적는다 — 적지 않은 unit 은 design.md 전체가 전역 입력으로 취급돼 design.md 가 바뀔 때마다 사용자의 영향 확정(`UNIT_CONTRACT_IMPACT_REQUIRED`)이 필요해진다.
      `requirements` 의 자유 문장은 영향 판정에 쓰이지 않는다.
    - **references 의 정밀도.** unit 은 material decision 을 새로 정하는 곳이 아니다. 각 unit 의 `references` 는 그 unit 이 구현해야 하는 implementation.md/approach.md 의 **정확한 영역**(절 anchor)을 가리켜, unit 워커가 긴 문서 전체에서 자기 구현법을 추론하지 않게 한다. unit 을 더 잘게 쪼개는 것으로 문서 부족을 해결하지 않는다 — 문서 공백은 문서에서 메운다.
+   - **unit 별 내용은 그 unit 만 참조하는 절에 둔다.** unit 마다 다른 내용(특히 테스트 사례와 기존 기대값 변경 허용 목록)을 여러 unit 이 함께 참조하는 절에 모으지 않는다 — 그런 절은 본문이 한 글자만 바뀌어도(워커 진입 뒤 gap 답 동기화 포함) 그 절을 참조한 unit 전부를 재실행 대상으로 만든다. 공용 절에는 모든 unit 이 지켜야 하고 바뀔 일이 드문 불변식만 둔다.

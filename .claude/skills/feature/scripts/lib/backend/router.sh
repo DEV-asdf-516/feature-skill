@@ -116,6 +116,40 @@ run_readonly_json_role() { # ROLE session_name usage_label schema_file out_json 
   esac
 }
 
+# 읽기 전용 역할 호출 하나(결과 JSON $out, 세션 key)의 컨텍스트 압축 관측: true / false / unknown. 세션 수용(role_session_accept) 뒤에 부른다.
+# false 는 그 backend 의 기록이 압축 없음을 증명할 때만 낸다:
+#   native     — 캡처($out.raw)의 boolean compaction_observed.
+#   App Server — preflight 가 서버의 thread/compacted 알림 지원을 확인했고(capabilities.compaction_notify), 이 key 의 호출 기록이 수용(ACCEPTED)된
+#                재조정 아닌 호출이며 그 기록의 로그·thread 가 이 결과·확정 원장과 같고, 로그의 모든 줄이 JSON 이고, 그 thread·turn 의 turn/completed 가 있을 때.
+#                그 thread 의 압축 알림(thread/compacted 또는 contextCompaction item)이 보이면 true.
+#   claude CLI json·codex exec — 압축 이벤트가 보이면 true, 아니면 unknown(압축 없음을 증명하지 못한다).
+readonly_role_compaction_state() { # ROLE out_json key
+  local out="$2" key="${3:-}" state rec log thr turn
+  case "$(role_backend "$1")" in
+    claude_native)
+      state="$(jq -r 'if (.compaction_observed | type) == "boolean" then (.compaction_observed | tostring) else "unknown" end' "$out.raw" 2>/dev/null)" || state=unknown
+      printf '%s' "${state:-unknown}" ;;
+    codex_app_server)
+      log="$out.appserver.jsonl"; rec="$WORK_DIR/.session-$key.codex-turn.json"
+      [ -n "$key" ] && [ -s "$log" ] && [ -f "$rec" ] || { printf unknown; return 0; }
+      thr="$(jq -r 'select(.state == "ACCEPTED" and (.recovered // false) != true) | .thread_id // empty' "$rec" 2>/dev/null)"
+      turn="$(jq -r '.turn_id // empty' "$rec" 2>/dev/null)"
+      [ -n "$thr" ] && [ -n "$turn" ] && [ "$(jq -r '.events_log // ""' "$rec" 2>/dev/null)" = "$log" ] \
+        && [ "$(jq -r '.thread_id // ""' "$WORK_DIR/.session-$key.codex.json" 2>/dev/null)" = "$thr" ] || { printf unknown; return 0; }
+      state="$(jq -Rrn --arg thr "$thr" --arg turn "$turn" --argjson notify "$(jq -c '.capabilities.compaction_notify == true' "$WORK_DIR/.codex-app-server-preflight.json" 2>/dev/null || echo false)" '
+        [inputs | (fromjson? // "BAD")] as $ev
+        | def mine: (.params.threadId // .params.thread_id // "") == $thr;
+          if any($ev[]; type == "object" and mine and (.method == "thread/compacted" or .params.item.type? == "contextCompaction")) then "true"
+          elif ($notify | not) or any($ev[]; type != "object" or ((.feature_skill_note | type) == "string" and (.feature_skill_note | test("dropped")))) then "unknown"
+          elif any($ev[]; .method == "turn/completed" and mine and .params.turn.id? == $turn) then "false"
+          else "unknown" end' "$log" 2>/dev/null)" || state=unknown
+      printf '%s' "${state:-unknown}" ;;
+    *)
+      if grep -Eqs '"subtype"[[:space:]]*:[[:space:]]*"compact_boundary"|"type"[[:space:]]*:[[:space:]]*"[A-Za-z_.]*compact[A-Za-z_.]*"' "$out.raw" "$out.events.jsonl"; then printf true
+      else printf unknown; fi ;;
+  esac
+}
+
 # 편집 역할(디자이너·수정자·워커). 원문 출력을 $raw(claude) 또는 $raw.events.jsonl + $raw.stderr.log(codex) 에 남기고 CLI 종료 코드를 그대로 돌려준다(호출자가 set +e 로 받는다).
 #   schema_file/out_json 이 비어 있지 않으면 스키마 강제 JSON 을 out_json 에 남긴다(워커). claude 는 structured_output 을 추출한다.
 #   conventions 는 run_readonly_json_role 과 같다. 나머지 인자는 claude 에만 붙는 추가 플래그(예: --allowedTools Bash).

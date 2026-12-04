@@ -195,7 +195,16 @@ impl_doc_citation_violations() {
     done < <(awk '
       /^[ \t]*(```|~~~)/ { infence = !infence; next }
       infence { next }
-      { line = $0
+      { line = $0; rest = ""
+        # 백틱 인용(구간 안 :L<숫자> 정확히 한 번, <경로>:L<a>[-L<b>] 로 끝남)은 경로 전체(한글·공백 포함)로 먼저 읽고 줄에서 지운다
+        while (match(line, /`[^`]+`/)) {
+          span = substr(line, RSTART + 1, RLENGTH - 2); probe = span
+          rest = rest substr(line, 1, RSTART - 1)
+          if (gsub(/:L[0-9]/, "", probe) == 1 && span ~ /^.+:L[0-9]+(-L[0-9]+)?$/) { sub(/-L[0-9]+$/, "", span); print NR "\t" span }
+          else rest = rest substr(line, RSTART, RLENGTH)
+          line = substr(line, RSTART + RLENGTH)
+        }
+        line = rest line
         while (match(line, "[A-Za-z0-9_@+./-]+:L[0-9]+")) { print NR "\t" substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH) } }' "$doc")
   done
   return 0

@@ -221,11 +221,18 @@ sabotage_checker() { # fix_ref 대조가 항상 실패하는 '버그 있는 검�
   perl -0pi -e 's/(review_fix_ref_violation\(\) \{[^\n]*\n)/$1  echo "simulated checker bug"; return 1\n/' "$REVIEW_LIB"
   grep -q 'simulated checker bug' "$REVIEW_LIB" || fail "R6: 검사기 변조 픽스처 실패"
 }
+printf '\n- 참조 `src/u01.txt:L7-L9`\n' >> .agent-work/approach.md   # 참조 전달 기록(reference-delivered.json) 확인용 — R6 끝에서 되돌린다
+REF_REC=.agent-work/reviews/impl-attempt-01/reference-delivered.json
 reset_case; sabotage_checker
 review_of "$ISSUE" > "$MOCK_STATE/review-1.json"; review_of "$(reg R-02 'src/u01.txt:L8-L8')" > "$MOCK_STATE/review-2.json"
 rc="$(FAKE_EDIT_CMD="$FIX_LINE8" run_loop)"
 [ "$rc" -eq 4 ] && inv '.errors[0].observed' | grep -q 'simulated checker bug' || { tail -20 "$TMP/loop.log"; fail "R6: 전제(버그 있는 검사기가 유효한 출력을 거부) 실패 (rc $rc)"; }
 [ -f "$MARKER" ] || fail "R6: 전제 — 미수용 marker 없음"
+# 거부된 Round 2 호출의 블록(수정자가 L8 을 바꿔 sha 가 다름)은 calls 에만 있고 세션 기록에는 합쳐지지 않는다
+jq -e '(.calls["impl-review-a01-round-01"][0].sha) as $s1 | (.calls["impl-review-a01-round-02"][0].sha) as $s2
+  | $s1 != null and $s2 != null and $s1 != $s2
+    and (.sessions["reviewer-a01"] | .call == "impl-review-a01-round-01" and (.session_id | startswith("codex:")) and .compaction == "unknown" and .blocks == [])' "$REF_REC" >/dev/null \
+  || fail "R6: 거부된 출력의 블록이 세션 기록에 합쳐졌거나 호출 기록이 없음: $(cat "$REF_REC")"
 cp "$TMP/side/config.good.sh" "$CFG"; restore_rt_mods   # 검사기 버그 수정(리뷰어에게 주는 지시·계약 버전은 그대로)
 : > "$MOCK_LOG"; rc="$(FAKE_EDIT_CMD="$FIX_LINE8" run_loop)"
 [ "$(codex_calls)" -eq 0 ] || fail "R6: 로컬 재검증이 리뷰어를 다시 부름: $(cat "$MOCK_LOG")"
@@ -233,6 +240,9 @@ cp "$TMP/side/config.good.sh" "$CFG"; restore_rt_mods   # 검사기 버그 수�
 jq -e '.active==false and .status=="REVALIDATED"' .agent-work/reviews/invalid-review.json >/dev/null || fail "R6: 무효 기록이 REVALIDATED 로 닫히지 않음"
 [ ! -f "$MARKER" ] && jq -e '.last_accepted_label=="impl-review-a01-round-02"' "$LEDGER" >/dev/null || fail "R6: 재검증 수용 시 세션 수용·marker 해제가 되지 않음"
 grep -q '리뷰어 호출 생략' "$TMP/loop.log" || fail "R6: 저장된 출력 재사용 로그가 없음"
+# codex exec 이벤트는 압축이 없었다는 근거가 되지 못해(unknown) 블록 목록은 비어 있다 — 다음 라운드는 전문을 싣는다
+jq -e '.sessions["reviewer-a01"] | .call == "impl-review-a01-round-02" and .compaction == "unknown" and .blocks == []' "$REF_REC" >/dev/null \
+  || fail "R6: 재사용 수용 뒤 원래 호출(round-02)의 블록이 세션 기록에 합쳐지지 않음: $(cat "$REF_REC")"
 pass "R6: 검사기 수정 뒤 같은 입력·같은 계약이면 저장된 출력을 리뷰어 0회로 재검증·수용"
 
 # 입력이 달라졌으면 저장된 출력을 재사용하지 않는다 — 리뷰어 0회로 멈추고, 새 리뷰는 명시적 새 attempt 로만
@@ -256,6 +266,7 @@ jq -e '.active==false and .status=="SUPERSEDED"' .agent-work/reviews/invalid-rev
 : > "$MOCK_LOG"; rc="$(run_loop --new-attempt)"
 [ "$rc" -eq 0 ] && [ "$(codex_calls)" -eq 0 ] && grep -q '무시' "$TMP/loop.log" || fail "R6: 무효 기록 없는 --new-attempt 가 리뷰어를 부르거나 승인 재사용을 깸 (rc $rc, $(codex_calls)회)"
 pass "R6: 입력이 달라졌으면 리뷰어 0회로 멈추고, --new-attempt 만 새 attempt·새 세션으로 리뷰(이전 marker·원본 보존)"
+printf '# approach\n' > .agent-work/approach.md
 
 # ===== R6b: 재검증 수용 도중 세션 확정이 실패해도 무효 기록을 먼저 닫지 않는다 — 재실행은 리뷰어 0회 =====
 reset_case; sabotage_checker

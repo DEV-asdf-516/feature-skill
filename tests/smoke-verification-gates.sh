@@ -203,10 +203,10 @@ uid="$(printf '%s' "$prompt" | grep -o '"id":"[0-9][0-9]-[a-z]*"' | head -1 | cu
 n="${uid%%-*}"
 ufile=src/a.txt; other=src/b.txt; [ "$n" != 02 ] || { ufile=src/b.txt; other=src/a.txt; }
 strip() { grep -v "$1" "$2" > "$MOCK_STATE/strip.tmp"; cat "$MOCK_STATE/strip.tmp" > "$2"; }
-if printf '%s' "$prompt" | grep -q 'unit-verify-[0-9]*\.diag\.log\|units/[^ ]*/targeted-test-[0-9]*\.log'; then
+if printf '%s' "$prompt" | grep -q 'unit-verify-[0-9]*\.diag\.log\|units/[^ ]*/targeted-test-[0-9]*\(\.diag\)\{0,1\}\.log'; then
   kind=test; ! printf '%s' "$prompt" | grep -q 'unit-verify-[0-9]*\.diag\.log' || kind=diag
   echo "unit-fix:$n:$kind" >> "$MOCK_LOG"
-  printf '%s' "$prompt" | grep -o '[^ ]*unit-verify-[0-9]*\.diag\.log' | head -1 > "$MOCK_STATE/unitfix-log-path"
+  printf '%s' "$prompt" | grep -o '[^ ]*\(unit-verify\|targeted-test\)-[0-9]*\.diag\.log' | head -1 > "$MOCK_STATE/unitfix-log-path"
   [ -f "$MOCK_STATE/unitfix-noop" ] || strip 'BAD' "$ufile"
   [ ! -f "$MOCK_STATE/unitfix-outside" ] || echo "unit fix leaked into the other unit" >> "$other"
   [ ! -f "$MOCK_STATE/unitfix-adds-bad" ] || echo "BAD token by unit fix" >> "$ufile"
@@ -217,8 +217,9 @@ if printf '%s' "$prompt" | grep -q 'risk-verify/check-[0-9]*\.diag\.log'; then
   [ -f "$MOCK_STATE/riskfix-noop" ] || strip 'RISKY' src/a.txt
   emit "$done_json"; exit 0
 fi
-if printf '%s' "$prompt" | grep -q 'reviews/verify-[0-9-]*\.log'; then
+if printf '%s' "$prompt" | grep -q 'reviews/verify-[0-9-]*\(\.diag\)\{0,1\}\.log'; then
   echo "verify-fix" >> "$MOCK_LOG"; echo "verify fix by worker" >> src/a.txt
+  printf '%s' "$prompt" | grep -o '[^ ]*reviews/verify-[0-9-]*\(\.diag\)\{0,1\}\.log' | head -1 > "$MOCK_STATE/verifyfix-log-path"
   [ ! -f "$MOCK_STATE/verifyfix-adds-bad" ] || echo "BAD token by verify fix" >> src/a.txt
   emit "$done_json"; exit 0
 fi
@@ -366,6 +367,9 @@ rc="$(run_runner)"
 [ "$(calls unit-fix)" -eq 1 ] || fail "U4: 두 검증이 함께 실패했는데 수정 턴이 1회가 아님: $(calls unit-fix)"
 diag="$(cat "$MOCK_STATE/unitfix-log-path")"
 grep -q 'no-bad-token' "$diag" && grep -q 'targeted test(.*) = FAIL' "$diag" && grep -q 'unit 01 test failed' "$diag" || fail "U4: 진단 묶음에 두 실패가 함께 들어 있지 않음"
+# ② 절은 targeted test 요약(실패 위치 줄이 실렸다)과 원본 경로
+grep -qF -- '----- ② targeted test -----' "$diag" && grep -qF -- "----- 출력 요약 (.agent-work/units/01-a/targeted-test-01.log.digest.json — 원본 .agent-work/units/01-a/targeted-test-01.log) -----" "$diag" \
+  || fail "U4: 진단 묶음의 ② 절이 targeted test 요약 절이 아님: $(sed -n '/② targeted test -----/,$p' "$diag" | head -3)"
 [ "$(llm)" -eq "$LLM_UNIT_VIOLATION" ] || fail "U4: 두 검증 실패의 LLM 호출 수($(llm))가 검사 위반 하나일 때($LLM_UNIT_VIOLATION)보다 많음"
 LLM_UNIT_BOTH="$(llm)"
 pass "U4: 정적 검사 위반 + targeted test 실패 — 진단을 묶어 수정 턴 1회(중복 워커 호출 없음)"
@@ -434,6 +438,11 @@ reset_tree; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; flag fail-test-01; fla
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_CHECK_RETRIES_EXHAUSTED ] || fail "U8: UNIT_CHECK_RETRIES_EXHAUSTED 기대(exit $rc, $(reason))"
 [ "$(seq_all)" = "worker:01|ucheck:01|test-01|unit-fix:01:test|ucheck:01|test-01" ] || fail "U8: 호출 순서 불일치: $(seq_all)"
+# targeted test 만 실패한 수정 턴의 TEST_LOG = 요약 묶음(targeted-test-NN.diag.log) — 요약 절과 원본 경로
+u8_diag="$(cat "$MOCK_STATE/unitfix-log-path")"
+[ "$u8_diag" = .agent-work/units/01-a/targeted-test-01.diag.log ] && grep -q '^\[TARGETED TEST DIAGNOSTICS\]' "$u8_diag" \
+  && grep -qF '출력 원본: .agent-work/units/01-a/targeted-test-01.log' "$u8_diag" && grep -qF -- '----- 출력 요약 (.agent-work/units/01-a/targeted-test-01.log.digest.json' "$u8_diag" \
+  && grep -qF 'unit 01 test failed' "$u8_diag" || fail "U8: targeted test 수정 턴의 TEST_LOG 가 요약 묶음이 아님: $u8_diag"
 [ "$(jq -sr '[.[].status] | join(",")' .agent-work/units/01-a/unit-check/history.jsonl)" = "PASS,VIOLATION" ] || fail "U8: 수정 뒤 재검사가 앞선 PASS 를 재사용함"
 [ ! -f .agent-work/units/01-a/done.json ] || fail "U8: 위반이 남았는데 done.json 이 확정됨"
 rc="$(run_runner)"
@@ -653,7 +662,10 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "R5: DONE 기대(exit $rc, $(status)/$(reason))"
 [ "$(seq_all)" = "worker:01|test-01|worker:02|test-02|reviewer|risk|risk-fix|reviewer|risk|risk-extra|full-test|full-lint" ] || fail "R5: 수정 → 재승인 → 재검증 순서가 아님: $(seq_all)"
 [ "$(calls fixer)" -eq 0 ] || fail "R5: 새 수정 경로(수정자)가 쓰임"
-grep -q '^\[authz-bypass\]' .agent-work/risk-verify/check-0001.diag.log || fail "R5: 수정 턴 진단 묶음에 검증 출력 원본이 없음"
+# 이 fixture 의 검증 출력에는 실패 위치 줄(error·fail·fatal 또는 파일:줄)이 없어 요약 대신 원본 절이 실린다 — 원본 경로는 늘 함께
+grep -qF '검증 출력 원본: .agent-work/risk-verify/check-0001.log' .agent-work/risk-verify/check-0001.diag.log && [ -f .agent-work/risk-verify/check-0001.log.digest.json ] \
+  && grep -qF -- '----- 출력 원본 (.agent-work/risk-verify/check-0001.log) -----' .agent-work/risk-verify/check-0001.diag.log \
+  && grep -q '^\[authz-bypass\]' .agent-work/risk-verify/check-0001.diag.log || fail "R5: 수정 턴 진단 묶음에 원본 경로·출력 절(실패 위치 없는 요약 → 원본)이 없음"
 [ "$(jq -sr '[.[].status] | join(",")' .agent-work/risk-verify/history.jsonl)" = "VIOLATION,PASS" ] || fail "R5: 검증 기록이 VIOLATION → PASS 가 아님"
 [ "$(cat .agent-work/approved.fingerprint)" = "$(cat .agent-work/reviews/impl-attempt-02/approved.fingerprint)" ] || fail "R5: 최종 승인 지문이 수정 뒤 재승인(attempt 02)의 것이 아님"
 grep -q 'RISKY' src/a.txt && fail "R5: DONE 인데 위반 코드가 남아 있음"
@@ -747,6 +759,11 @@ VH=.agent-work/reviews/verify.history.jsonl
   || fail "R11: 로그 이름이 기대와 다름: $(jq -sc '[.[].log]' "$VH")"
 grep -q 'full test failed' "$(jq -sr '.[0].log' "$VH")" || fail "R11: 실패한 첫 실행의 로그가 두 번째 실행에 덮어써짐"
 grep -q 'full test failed' "$(jq -sr '.[1].log' "$VH")" && fail "R11: 두 번째 실행의 로그에 첫 실행의 출력이 섞임"
+# 최종 테스트 실패의 worker-fix TEST_LOG = 요약 묶음(verify-….diag.log), 기록의 log 는 원본 그대로
+r11_diag="$(cat "$MOCK_STATE/verifyfix-log-path")"
+[ "$r11_diag" = .agent-work/reviews/verify-20260101-000000.diag.log ] && grep -q '^\[VERIFY DIAGNOSTICS\]' "$r11_diag" \
+  && grep -qF '출력 원본: .agent-work/reviews/verify-20260101-000000.log' "$r11_diag" && grep -qF -- '----- 출력 요약 (' "$r11_diag" && grep -qF 'full test failed' "$r11_diag" \
+  || fail "R11: 최종 테스트 실패 수정 턴의 TEST_LOG 가 요약 묶음이 아님: $r11_diag"
 pass "R11: 같은 초의 verify 재실행 — 로그 경로가 실행마다 고유(-2 …), 기록이 가리키는 앞선 실패 로그 보존"
 
 # ===================== DONE 뒤 사후 분석 =====================

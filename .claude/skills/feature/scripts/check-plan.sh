@@ -44,13 +44,13 @@ _check_plan_path_rows() { # tree source  (stdin: 한 줄에 경로 하나) → J
     jq -nc --arg p "$p" --arg s "$src" --arg o "$obj" '{path: $p, source: $s, present: ($o != ""), object: (if $o == "" then null else $o end)}'
   done | jq -sc '.'
 }
-# check_plan_prepare <out-file> [unit-id unit-dir] — 계획을 만들고 CHECK_PLAN_STATUS(disabled|enabled)·CHECK_PLAN_FP·CHECK_PLAN_CHANGED(직전 계획과 지문이 다름)를 채운다.
+# check_plan_prepare <out-file> [unit-id unit-dir [with-risk]] — with-risk(수정자 계획)면 위험도별 검증만 설정돼 있어도 만든다. 계획을 만들고 CHECK_PLAN_STATUS(disabled|enabled)·CHECK_PLAN_FP·CHECK_PLAN_CHANGED(직전 계획과 지문이 다름)를 채운다.
 #   반환 1 = 만들 수 없다(CHECK_PLAN_ERROR — 호출자는 워커를 부르지 않는다). 검사 명령·모델 호출 0회.
 check_plan_prepare() {
   local out="$1" id="${2:-}" unit_dir="${3:-}" tree guide guide_sha="" unit_rows fast_rows declared="" tok p prev="" ttest="" conv_rel fp base
   CHECK_PLAN_STATUS=disabled; CHECK_PLAN_FP=""; CHECK_PLAN_CHANGED=0; CHECK_PLAN_ERROR=""
   check_guide_validate || return 1
-  check_plan_enabled || return 0
+  check_plan_enabled || { [ "${4:-}" = with-risk ] && risk_verify_configured; } || return 0
   guide="$(check_guide_path)"
   tree="$(snapshot_worktree_tree)" || { CHECK_PLAN_ERROR="작업 트리 스냅샷 실패(검사 계획)"; return 1; }
   [ -z "$guide" ] || guide_sha="$(sha256_stdin < "$(git rev-parse --show-toplevel)/$guide")" || { CHECK_PLAN_ERROR="CHECK_GUIDE_FILE 지문 계산 실패"; return 1; }

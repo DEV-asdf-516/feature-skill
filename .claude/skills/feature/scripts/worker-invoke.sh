@@ -144,7 +144,7 @@ worker_journal_generation() { jq -r '.generation // 1' "$WORK_DIR/worker-session
 
 run_worker() { # prompt-file [unit-dir]
   local prompt_file="$1" unit_dir="${2:-}" tag="${RUN_TAG:-worker}"
-  local prompt worker_rules reference_code result out_dir tree_prefix unit_json="" unit_id="" unit_scope=""
+  local prompt worker_rules reference_code ref_blocks="" result out_dir tree_prefix unit_json="" unit_id="" unit_scope=""
   # 세션은 산출물 경로와 달리 분기하지 않는다 — Feature 전체가 하나의 Worker 세션이다(상단 저널 참고)
   local session="$FEATURE_WORKER_SESSION"
   if [ -n "$unit_dir" ]; then
@@ -184,7 +184,7 @@ run_worker() { # prompt-file [unit-dir]
   # 세션 전제(저널) 확정·검증 — 불일치는 모델 호출 0회로 멈춘다
   ensure_feature_worker_session
   # 턴 구분: 이 key 의 '수용된' 세션이 있으면(claude 평문 파일 또는 codex 원장 — session_exists) 후속 턴(resume)이다 —
-  # 공통 규칙·참조 코드는 최초 턴에 이미 세션에 있으므로 전체를 중복 주입하지 않고 짧은 재명시만 넣는다.
+  # 공통 규칙은 최초 턴에 이미 세션에 있으므로 전체를 중복 주입하지 않고 짧은 재명시만 넣는다(참조 블록은 아래 확인 집합으로 따로 정한다).
   # 실제 강제는 러너의 shell 게이트(write-set·index·manifest)가 하므로 재명시가 잊혀도 통과하지 않는다.
   # unit 템플릿 본문(턴별 필수 계약)은 매 턴 그대로 간다.
   local resumed_turn=0
@@ -234,12 +234,30 @@ $rules_full
 (이 피처가 conventions.md 를 변경했다. 최초 턴의 [PROJECT CONVENTIONS] 블록이 아니라 아래 현재 내용이 이 턴의 계약이다.)
 $(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(현재 conventions.md 없음)'; fi)"
     fi
-    reference_code="[REFERENCE CODE 생략 — 이 세션 최초 턴에 전달됨. 앞선 구현으로 인용 줄 범위가 바뀌었을 수 있으니 approach.md 가 인용한 참조가 필요하면 현재 파일에서 다시 읽는다.]"
   else
     # 환경 변수 대입 안의 command substitution 실패는 뒤의 render_prompt 가 성공하면 묻힌다 — 먼저 별도 변수로 받아 실패를 확정한다
     worker_rules="$(load_worker_rules)" || env_error "워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패 — 워커를 실행하지 않음"
-    reference_code="$(load_reference_code)" || env_error "REFERENCE CODE 로드 실패"
   fi
+  # ---------- 참조 블록 전달: 이 세션에 이미 전달된 것이 확인된 블록(key·sha 같음)만 생략한다 ----------
+  # 확인 집합(_WORKER_REFERENCE_KNOWN, [{key,sha}], 미설정 = 모름)은 규칙·문맥 사슬과 같은 프로세스 메모리다(새 상태 파일 없음).
+  # fresh 최초 턴·러너 재실행 뒤 첫 턴·사슬 단절(세대 변경·압축 관측)·사슬 없음이면 후보 전체를 싣는다.
+  local ref_omit='[]' ref_known='[]' ref_reason ref_known_after
+  ref_blocks="$(reference_blocks_json "$unit_id")" || env_error "REFERENCE CODE 로드 실패"
+  if [ "$resumed_turn" -eq 1 ] && [ "$rules_boundary" != first ] && [ -z "$chain_break" ] && [ -n "${_WORKER_REFERENCE_KNOWN+x}" ]; then ref_known="$_WORKER_REFERENCE_KNOWN"; fi
+  if [ "$(jq -r '.candidates' <<< "$ref_blocks")" = 0 ]; then ref_reason="후보 없음"
+  elif [ "$resumed_turn" -eq 0 ]; then ref_reason="fresh 세션 최초 턴"
+  elif [ "$rules_boundary" = first ]; then ref_reason="확인 집합 없음 — $rules_recheck"
+  elif [ -n "$chain_break" ]; then ref_reason="사슬 단절 — $chain_break_reason"
+  elif [ -z "${_WORKER_REFERENCE_KNOWN+x}" ]; then ref_reason="확인 집합 없음 — 이 프로세스의 사슬 없음"
+  else
+    ref_omit="$(jq -c --argjson k "$ref_known" '[.blocks[] | {key, sha} | select(. as $b | any($k[]; .key == $b.key and .sha == $b.sha))]' <<< "$ref_blocks")" \
+      || env_error "참조 블록 생략 집합 계산 실패"
+    ref_reason="확인 집합 대비 생략 $(jq 'length' <<< "$ref_omit")개"
+  fi
+  reference_code="$(reference_code_render "$ref_blocks" "$ref_omit")" || env_error "REFERENCE CODE 로드 실패"
+  ref_known_after="$(jq -c --argjson k "$ref_known" 'reduce (.blocks[] | {key, sha}) as $b ($k;
+      if any(.[]; .key == $b.key) then map(if .key == $b.key then $b else . end) else . + [$b] end)' <<< "$ref_blocks")" \
+    || env_error "참조 블록 확인 집합 계산 실패"
   # 전달 범위를 로그에 남긴다(비용 점검·회귀 근거): full = 규칙 원문 전체, short = 필수 불변식 재명시(+ conventions drift 블록)
   local rules_mode="short — 같은 작업 단위의 후속 턴"
   if [ "$resumed_turn" -eq 0 ]; then rules_mode="full — fresh 세션 최초 턴"; elif [ -n "$rules_recheck" ]; then rules_mode="full — $rules_recheck"; fi
@@ -276,6 +294,15 @@ $(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(현
 아래 updates 를 unit 순서대로 base 에 적용한 결과(각 update 안에서 remove → upsert, 같은 kind·subject 는 제자리 교체)가 원본 \($f) 이다. base 를 기억하지 못하거나 불확실하면 원본을 다시 읽는다.
 \(.updates | tojson)"')" || env_error "문맥 변화분 블록 구성 실패";;
     esac
+    if [ "$context_mode" = same ] || [ "$context_mode" = delta ]; then
+      local candidate_bytes full_bytes
+      candidate_bytes="$(printf '%s' "$impl_context" | LC_ALL=C wc -c | tr -d ' ')"
+      full_bytes="$(printf '%s' "$context_text" | LC_ALL=C wc -c | tr -d ' ')"
+      if [ "$candidate_bytes" -ge "$full_bytes" ]; then
+        context_reason="$context_reason — 후보($context_mode $candidate_bytes bytes)가 전문($full_bytes bytes)보다 작지 않아 전문"
+        context_mode=full; impl_context="$context_text"; context_base_sha=""
+      fi
+    fi
     log "워커 문맥 전달 (unit $unit_id) [$tag]: $context_mode — $context_reason, $(printf '%s' "$impl_context" | wc -c | tr -d ' ') bytes"
   elif [ "$resumed_turn" -eq 0 ]; then
     # unit 밖 후속 호출(worker-fix·worker-check-fix·worker-review-gap)이 fresh 세션이면(후속 경계 교체 뒤 등) 문맥 블록 전문을 싣는다. 세션을 잇는 호출은 빈 문자열이다
@@ -345,12 +372,16 @@ $context_text
     render_prompt "$SKILL_DIR/prompts/$prompt_file" '${WORKER_RULES} ${REFERENCE_CODE} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_JSON} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN}')" \
     || env_error "워커 프롬프트 렌더링 실패"
   # 전달 기록(delivery): 이 호출의 식별·재호출 사유와 블록별 전달 모드·bytes — usage 행에만 남고 프롬프트 원문은 복사하지 않는다(bytes 는 토큰이 아니다).
+  # 참조 블록은 본문을 뺀 메타데이터만 인자로 넘긴다(인자 크기 한도).
+  local ref_meta
+  ref_meta="$(jq -c 'del(.blocks[].text)' <<< "$ref_blocks")" || env_error "참조 블록 메타데이터 계산 실패"
   delivery="$(jq -nc --arg stage "$tag" --arg site "$(if [ -n "$unit_dir" ]; then printf unit; else printf '%s' "${NATIVE_WORKER_SITE:-feature}"; fi)" \
     --arg unit "$unit_id" --arg gen "$journal_gen" --arg cr "${WORKER_CALL_REASON:-}" --arg tr "${TEST_RETRIES:-}" \
     --arg rmode "${rules_mode%% —*}" --arg rreason "$rules_mode" --argjson rb "$(printf '%s' "$worker_rules" | LC_ALL=C wc -c | tr -d ' ')" \
     --arg cm "$context_mode" --arg crs "$context_reason" --argjson cb "$(printf '%s' "$impl_context" | LC_ALL=C wc -c | tr -d ' ')" \
     --arg cs "$context_sha" --arg cbs "$context_base_sha" \
-    --arg refm "$(if [ "$resumed_turn" -eq 1 ]; then printf omitted; else printf full; fi)" --argjson refb "$(printf '%s' "$reference_code" | LC_ALL=C wc -c | tr -d ' ')" \
+    --argjson refb "$(printf '%s' "$reference_code" | LC_ALL=C wc -c | tr -d ' ')" --arg refj "$ref_meta" \
+    --arg refr "$ref_reason" --argjson refo "$ref_omit" --argjson refk "$ref_known_after" \
     --arg cpm "$(if [ -n "$check_plan" ]; then printf '%s' "$check_plan_mode"; else printf none; fi)" --argjson cpb "$(printf '%s' "$check_plan" | LC_ALL=C wc -c | tr -d ' ')" \
     --argjson pb "$(printf '%s' "$prompt" | LC_ALL=C wc -c | tr -d ' ')" '
     def nn: if . == "" then null else . end;
@@ -366,11 +397,18 @@ $context_text
              native_resume_pass:false},
        rules:{mode:$rmode, reason:$rreason, bytes:$rb},
        context:{mode:$cm, reason:($crs | nn), bytes:$cb, snapshot_sha:($cs | nn), base_sha:(if $cm == "delta" then ($cbs | nn) else null end)},
-       reference:{mode:$refm, bytes:$refb},
+       reference:({mode:(($refj | fromjson) as $r | ($r.blocks | length) as $n
+                         | if $n == 0 then "none" elif ($refo | length) == 0 then "full" elif ($refo | length) == $n then "omitted" else "partial" end),
+                   bytes:$refb, reason:$refr, omitted:($refo | length),
+                   omitted_bytes:(($refj | fromjson) as $r | [$r.blocks[] | select(. as $b | any($refo[]; .key == $b.key and .sha == $b.sha)) | .bytes] | add // 0),
+                   known_after:$refk} + (if $refj == "" then {candidates:null, blocks:null, truncated:null, overflow:null, missing:null, dedup_bytes:null, archive:null, block_keys:null}
+         else ($refj | fromjson) as $r | {candidates:$r.candidates, blocks:($r.blocks | length), truncated:$r.truncated, overflow:($r.overflow | length),
+           missing:($r.missing | length), dedup_bytes:$r.dedup_bytes, archive:$r.archive, block_keys:[$r.blocks[] | {key, sha}]} end)),
        check_plan:{mode:$cpm, bytes:$cpb},
        prompt_bytes:$pb}')" || env_error "워커 전달 기록(delivery) 구성 실패"
   # 문맥 사슬 갱신: 이 호출이 Agent 에게 남기는 문맥 — unit 호출과 문맥 블록을 실은 unit 밖 fresh 호출은 지금 파일 내용(그 밖엔 그대로)
   if [ -n "$unit_dir" ] || [ "$resumed_turn" -eq 0 ]; then _WORKER_CONTEXT_SNAPSHOT="$context_text"; fi
+  _WORKER_REFERENCE_KNOWN="$ref_known_after"
   stamp="$(date '+%Y%m%d-%H%M%S')"; raw="$out_dir/$tag-$stamp.log"
   mkdir -p "$out_dir"
   rm -f "$result"
@@ -565,6 +603,8 @@ $context_text
     if [ -n "$unit_dir" ] || [ "$(printf '%s' "$delivery" | jq -r '.context.mode // ""' 2>/dev/null)" = full ]; then
       _WORKER_CONTEXT_SNAPSHOT="$(cat "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 읽기 실패"
     fi
+    # 참조 확인 집합: 요청 발행 때 기록한 호출 뒤 확인 집합(delivery.reference.known_after). 없으면(옛 요청) 모름
+    _WORKER_REFERENCE_KNOWN="$(printf '%s' "$delivery" | jq -ce '.reference.known_after | arrays' 2>/dev/null)" || unset _WORKER_REFERENCE_KNOWN
   fi
   jq -r '.undecided[]? | "  [UNDECIDED] \(.location) [paths: \(.paths | join(", "))]: \(.decision_needed)"' "$result"
   if [ "$status" = UNDECIDED ]; then

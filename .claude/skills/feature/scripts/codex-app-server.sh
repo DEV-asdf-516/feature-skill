@@ -114,7 +114,7 @@ codex_app_watchdog_spec() {
 # 결과는 codex 버전 문자열에 묶어 $WORK_DIR 에 캐시한다(같은 버전이면 스키마를 다시 만들지 않는다).
 CODEX_APP_PREFLIGHT_DONE=""
 codex_app_preflight() {
-  local node codex_version cache tmp methods notes missing="" m f opt="" has_reconcile=true has_usage=true has_policy=true has_hooks=true
+  local node codex_version cache tmp methods notes missing="" m f opt="" has_reconcile=true has_usage=true has_policy=true has_hooks=true has_compaction=false
   [ -z "$CODEX_APP_PREFLIGHT_DONE" ] || return "$CODEX_APP_PREFLIGHT_DONE"
   CODEX_APP_PREFLIGHT_DONE=1
   node="$(codex_app_node_bin)"
@@ -157,16 +157,17 @@ codex_app_preflight() {
   printf '%s\n' "$notes" | grep -qxF "thread/tokenUsage/updated" || has_usage=false
   for m in config/read experimentalFeature/list; do printf '%s\n' "$methods" | grep -qxF "$m" || has_policy=false; done
   printf '%s\n' "$methods" | grep -qxF "hooks/list" || has_hooks=false
+  printf '%s\n' "$notes" | grep -qxF "thread/compacted" && has_compaction=true   # 압축 알림을 낼 수 있는 서버일 때만 리뷰어 참조 생략의 "압축 없음"을 인정한다
   for m in $CODEX_APP_OPT_OUT_CANDIDATES; do ! printf '%s\n' "$notes" | grep -qxF "$m" || opt="$opt $m"; done
   rm -rf "$tmp"
   if [ -n "$missing" ]; then
     echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_PROTOCOL_UNSUPPORTED — 설치된 codex($codex_version)의 app-server 프로토콜에 이 런타임이 요구하는 항목이 없다:$missing. 스키마 없는 실행이나 codex exec 로 대체하지 않는다 — codex 를 업그레이드하라." >&2
     return 1
   fi
-  jq -n --argjson rv "$CODEX_APP_RECORD_VERSION" --argjson pv "$CODEX_APP_PREFLIGHT_VERSION" --argjson policy "$has_policy" --argjson hooks "$has_hooks" --arg b "$CODEX_BIN" --arg v "$codex_version" --arg nv "$("$node" --version 2>/dev/null)" --arg opt "$opt" \
+  jq -n --argjson rv "$CODEX_APP_RECORD_VERSION" --argjson pv "$CODEX_APP_PREFLIGHT_VERSION" --argjson policy "$has_policy" --argjson hooks "$has_hooks" --argjson compaction "$has_compaction" --arg b "$CODEX_BIN" --arg v "$codex_version" --arg nv "$("$node" --version 2>/dev/null)" --arg opt "$opt" \
     --argjson rec "$has_reconcile" --argjson usage "$has_usage" --arg now "$(date '+%FT%T%z')" \
     '{record_version:$rv, preflight_version:$pv, ok:true, codex_bin:$b, codex_version:$v, node_version:$nv, opt_out_notifications:($opt | split(" ") | map(select(length>0))),
-      capabilities:{reconcile:$rec, token_usage:$usage, agents_policy_verify:$policy, hooks_list:$hooks}, agents_policy:null, checked_at:$now}' > "$cache.tmp" && mv "$cache.tmp" "$cache" || return 1
+      capabilities:{reconcile:$rec, token_usage:$usage, agents_policy_verify:$policy, hooks_list:$hooks, compaction_notify:$compaction}, agents_policy:null, checked_at:$now}' > "$cache.tmp" && mv "$cache.tmp" "$cache" || return 1
   [ "$has_usage" = true ] || echo "[WARN] 설치된 codex($codex_version)는 thread/tokenUsage/updated 알림이 없다 — 사용량은 unknown 으로 기록된다(0 이 아니다)." >&2
   CODEX_APP_PREFLIGHT_DONE=0
 }

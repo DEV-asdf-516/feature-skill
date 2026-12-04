@@ -173,6 +173,7 @@ case "$role" in
     exit 0;;
   fixer)
     echo "fixer" >> "$MOCK_LOG"
+    printf '%s' "$prompt" > "$MOCK_STATE/fixer-prompt.txt"
     echo "fixed by fixer" >> src/a.txt
     [ ! -f "$MOCK_STATE/fixer-violation" ] || echo "BAD token by fixer" >> src/a.txt
     echo "- [fix round 1] R-01 ACCEPT: src/a.txt:L1" >> .agent-work/decisions.md
@@ -201,7 +202,7 @@ if printf '%s' "$prompt" | grep -q 'fast-check/check-[0-9]*\.log'; then
   fi
   emit "$done_json"; exit 0
 fi
-if printf '%s' "$prompt" | grep -q 'reviews/verify-[0-9-]*\.log'; then
+if printf '%s' "$prompt" | grep -q 'reviews/verify-[0-9-]*\(\.diag\)\{0,1\}\.log'; then
   echo "verify-fix" >> "$MOCK_LOG"
   echo "verify fix by worker" >> src/a.txt
   [ ! -f "$MOCK_STATE/verifyfix-violation" ] || echo "BAD token by verify fix" >> src/a.txt
@@ -326,13 +327,22 @@ rc="$(run_runner)"
 [ "$(calls reviewer)" -eq 1 ] || fail "E1: 수정자 뒤 검사 실패인데 다음 리뷰어가 호출됨"
 jq -e '.next_step=="REVIEWER_PENDING" and .round==2' .agent-work/review-impl.json >/dev/null || fail "E1: 리뷰 체크포인트가 다음 라운드 리뷰 대기가 아님: $(cat .agent-work/review-impl.json)"
 [ ! -f .agent-work/approved.fingerprint ] || fail "E1: 승인 지문이 생김"
+# 검사가 설정돼 있으면 수정자 프롬프트에 수정 뒤 검사 계획(attempt 디렉터리의 check-plan.fixer.json)이 실린다
+grep -qF '[CHECK PLAN — ' "$MOCK_STATE/fixer-prompt.txt" && grep -qF '.agent-work/reviews/impl-attempt-01/check-plan.fixer.json' "$MOCK_STATE/fixer-prompt.txt" \
+  && [ -f .agent-work/reviews/impl-attempt-01/check-plan.fixer.json ] || fail "E1: 수정자 프롬프트에 검사 계획 블록·계획 파일 경로가 없음"
 reset_tree; flag review-rc; flag fixer-violation
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "E2: DONE 기대(exit $rc, $(status)/$(reason))"
 [ "$(seq_all)" = "worker|unit-test|check|reviewer|fixer|check|check-fix|check|reviewer|full-test|full-lint" ] || fail "E2: 호출 순서 불일치: $(seq_all)"
 jq -e '.next_step=="APPROVE" and .attempt==2 and .round==1' .agent-work/review-impl.json >/dev/null || fail "E2: 수정 뒤 리뷰가 새 attempt Round 1 이 아님: $(cat .agent-work/review-impl.json)"
 grep -q 'fixed by fixer' src/a.txt && ! grep -q 'BAD' src/a.txt || fail "E2: 최종 코드가 수정자 변경 + 위반 제거 상태가 아님"
-pass "E: 수정자 뒤 검사 — 실패면 다음 리뷰어 0회, 워커 수정 → 재검사 통과 → 새 attempt Round 1 리뷰(수정 전 리뷰 재사용 없음) → DONE"
+# 검사 미설정이면 수정자 프롬프트에 검사 계획이 없다(종전 입력)
+reset_tree; set_check ""; flag review-rc
+rc="$(run_runner)"
+[ "$(calls fixer)" -eq 1 ] && ! grep -qF '[CHECK PLAN' "$MOCK_STATE/fixer-prompt.txt" && [ ! -e .agent-work/reviews/impl-attempt-01/check-plan.fixer.json ] \
+  || fail "E3: 검사 미설정인데 수정자 프롬프트에 검사 계획이 실림(exit $rc, $(seq_all))"
+set_check "tools/check.sh"
+pass "E: 수정자 뒤 검사 — 실패면 다음 리뷰어 0회, 워커 수정 → 재검사 통과 → 새 attempt Round 1 리뷰(수정 전 리뷰 재사용 없음) → DONE / 수정자 프롬프트의 검사 계획은 검사 설정 시에만"
 
 # ===== 사례 F: 실행 오류 — 통과·생략·위반으로 숨기지 않고, 자동 수정 루프로 보내지 않는다 =====
 expect_error() { # 사례 kind

@@ -12,6 +12,7 @@
 #       → 리뷰어 Round 1(REQUEST_CHANGES) → native 수정자 요청(exit 42) → 수정자 → 리뷰어 Round 2(같은 thread 재개, APPROVE) → verify → DONE.
 #       검증자가 PASS 하므로 디자이너 차례는 없다(native 디자이너는 tests/smoke-native-bridge.sh 가 본다).
 #       native 요청이 대기 중인 재실행은 Codex turn 을 다시 보내지 않는다. codex exec · claude CLI 는 0회.
+#       approach.md 는 블록 하나가 1MiB 를 넘는 참조를 인용한다 — 블록 JSON·프롬프트 렌더링·delivery 계측이 인자·환경 크기 한도에 걸리지 않고 끝까지 간다.
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -58,6 +59,8 @@ printf '.agent-work/\n.claude/\n.codex/\n' > .gitignore
 mkdir -p .codex/hooks && cp "$PROJECT_SRC/.codex/hooks/worker_guard.sh" .codex/hooks/worker_guard.sh   # 실제 가드를 쓴다 — 게이트가 선언이 아니라 본문의 지문을 배포본과 대조한다
 printf '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"bash .codex/hooks/worker_guard.sh"}]}]}}\n' > .codex/hooks.json
 mkdir -p src tools && printf 'line 1\nline 2\n' > src/a.txt && printf 'b 1\n' > src/b.txt
+# 인자·환경 크기 한도 확인용: 블록 하나가 1MiB 를 넘는 참조(100줄 × 약 11KB). 워커·리뷰어 프롬프트에 그대로 실린다
+awk 'BEGIN { s = sprintf("%11000s", ""); gsub(/ /, "z", s); for (n = 1; n <= 100; n++) print "ref-" n " ${WORK_DIR} " s }' > src/big-ref.txt
 cat > tools/unit-check.sh <<EOS
 #!/usr/bin/env bash
 echo unit-check >> "$MOCK_LOG"
@@ -68,6 +71,7 @@ git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baselin
 mkdir -p .agent-work/reviews
 for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
 printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n' >> .agent-work/implementation.md
+printf '\n- 참조 `src/a.txt:L1-L2`\n- 큰 참조 `src/big-ref.txt:L1-L100`\n' >> .agent-work/approach.md   # 리뷰어 Round 2 참조 생략(App Server 압축 관측 false) 확인용
 : > .agent-work/decisions.md
 printf '{"version":1,"files":["src/a.txt","src/b.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
 cat > .agent-work/implementation-units.json <<EOF
@@ -154,6 +158,9 @@ jq -e '.backend=="codex_app_server" and .cli=="codex" and .session_bound==true' 
 jq -e '.backend=="app_server" and .role=="WORKER" and .sandbox=="workspace-write" and .thread_id=="thr-3"' .agent-work/.session-feature-worker.codex.json >/dev/null || fail "E1: 워커 원장 불일치"
 [ "$(jq -r .state .agent-work/.session-feature-worker.codex-turn.json)" = ACCEPTED ] || fail "E1: 워커 호출 기록이 ACCEPTED 가 아님"
 # 결과 없는 재실행: native 요청을 재제시할 뿐 Codex turn 을 다시 보내지 않는다
+# 리뷰어 R1 수용 기록: 실제 thread ID 와 App Server 로그의 압축 관측(압축 알림 없음 + turn/completed → false)에 결속
+jq -e '.sessions["reviewer-a01"] | .session_id == "codex:thr-4" and .compaction == "false" and .call == "impl-review-a01-round-01" and (.blocks | map(.key)) == ["src/a.txt:L1-L2", "src/big-ref.txt:L1-L100"]' \
+  .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null || fail "E1: 리뷰어 참조 전달 기록이 thread·압축 관측에 결속되지 않음: $(jq -c '.sessions' .agent-work/reviews/impl-attempt-01/reference-delivered.json)"
 id="$(req_get '.request_id')"
 run
 [ "$RC" = 42 ] && [ "$(req_get '.request_id')" = "$id" ] && [ "$(turns)" -eq 5 ] || fail "E1: native 요청 대기 중 재실행이 Codex turn 을 다시 보냈거나 다른 요청을 냄 (rc $RC, turn $(turns))"
@@ -162,6 +169,14 @@ SIM_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT:
 run
 [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "E1: DONE 이 아님 (rc $RC, $(status) / $(reason))"
 [ "$(turns)" -eq 6 ] && [ "$(grep -c '^rpc thread/start ' "$FAKE_LOG")" -eq 4 ] || fail "E1: 리뷰어 Round 2 가 turn 1회·새 thread 0개가 아님"
+# 1MiB 넘는 참조 블록: 워커·리뷰어 Round 1 프롬프트가 각각 1MiB 를 넘었고(App Server 는 프롬프트를 파일로 넘긴다) 어느 단계도 인자 한도로 실패하지 않았다
+! grep -rq 'Argument list too long' "$TMP/run.log" .agent-work/*.log 2>/dev/null || fail "E1: 실행 로그에 Argument list too long"
+big_prompts="$(find .agent-work -name '*.invocation-*.prompt.txt' -size +1024k | sort)"
+printf '%s\n' "$big_prompts" | grep -q 'reviews/impl-attempt-01/' && printf '%s\n' "$big_prompts" | grep -vq 'reviews/' \
+  || fail "E1: 워커·리뷰어 프롬프트가 1MiB 를 넘지 않음(큰 참조 블록이 실리지 않음): $(find .agent-work -name '*.invocation-*.prompt.txt' -exec wc -c {} + | sort -n | tail -6)"
+r2p="$(grep -l 'impl-review-a01-round-02' .agent-work/reviews/impl-attempt-01/*.invocation-*.prompt.txt 2>/dev/null | head -1)"
+[ -z "$r2p" ] && r2p="$(ls -t .agent-work/reviews/impl-attempt-01/*.invocation-*.prompt.txt | head -1)"
+! grep -q '^--- src/a.txt:L1-L2 ' "$r2p" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$r2p" && grep -q '^- src/big-ref.txt:L1-L100 (sha [0-9a-f]\{12\})$' "$r2p" || fail "E1: App Server 리뷰어 Round 2 가 압축 없이 이어진 세션에 같은 블록을 다시 실음: $r2p"
 grep -q '^rpc thread/resume thread=thr-4 .*sandbox=read-only' "$FAKE_LOG" && grep '^rpc turn/start ' "$FAKE_LOG" | tail -1 | grep -q 'thread=thr-4 ' || fail "E1: 리뷰어 Round 2 가 Round 1 의 thread 를 재개하지 않음: $(grep '^rpc thread/resume' "$FAKE_LOG")"
 jq -e '.backend=="app_server" and .thread_id=="thr-4" and .last_accepted_label=="impl-review-a01-round-02"' .agent-work/.session-reviewer-a01.codex.json >/dev/null || fail "E1: 리뷰어 원장 불일치"
 [ -f .agent-work/.session-fixer-a01.native.json ] || fail "E1: 수정자 native 세션이 확정되지 않음"

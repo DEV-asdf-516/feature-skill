@@ -630,13 +630,16 @@ native_pending_guard() { # ROLE label
 
 # 역할 payload(= conventions + 역할 프롬프트 + 출력 계약). PREPARE 와 재실행 pass 의 대조가 같은 함수를 쓴다.
 native_role_payload() { # prompt conv schema
-  local p="$1"
+  local p="$1" schema_json
   [ -z "$2" ] || p="$2"$'\n\n'"$1"
-  [ -z "$3" ] || p="$p
+  if [ -n "$3" ]; then
+    schema_json="$(jq -c . "$3")" || return 1
+    p="$p
 [OUTPUT CONTRACT]
 마지막 응답은 아래 JSON Schema 를 만족하는 JSON 객체 하나뿐이어야 한다 — 앞뒤 설명·머리말·코드 펜스 없이 객체만. Shell 이 이 스키마와 기존 계약 검사로 그대로 검증하며, 어긋난 출력은 고쳐 쓰지 않고 거부한다.
-$(cat "$3")
+$schema_json
 [/OUTPUT CONTRACT]"
+  fi
   printf '%s' "$p"
 }
 
@@ -730,7 +733,9 @@ native_verify_binding() { # mode ROLE session label prompt conv schema
   [ "${NATIVE_INPUT_FP:-}" = "$(jq -r '.input_fingerprint' "$req")" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 이 호출의 입력 지문(문서·작업 트리)이 바뀌었다 — 낡은 입력에 대한 결과다${NATIVE_INPUT_FP_DETAIL:+ ($NATIVE_INPUT_FP_DETAIL)}"
   if [ -n "$prompt" ]; then
-    local role_payload; role_payload="$(native_role_payload "$prompt" "$conv" "$schema")"
+    local role_payload
+    role_payload="$(native_role_payload "$prompt" "$conv" "$schema")" \
+      || native_reject NATIVE_STALE_REQUEST "출력 계약 스키마를 읽을 수 없음: $schema — 지금 역할 프롬프트를 렌더링하지 못해 요청과 대조하지 않는다"
     [ "$(printf '%s' "$role_payload" | sha256_stdin)" = "$(jq -r '.prompt_sha256' "$req")" ] \
       || native_reject NATIVE_STALE_REQUEST "지금 렌더링한 역할 프롬프트가 요청에 실린 것과 다르다 — 요청 발행 뒤 프롬프트 입력(템플릿·문서 경로·라운드 문맥)이 바뀌었다"
   fi

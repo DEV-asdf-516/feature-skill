@@ -4,6 +4,44 @@
 
 구현: `scripts/native-agent-bridge.sh`(요청·검증·수용), `.claude/hooks/feature_native_agent.sh`(dispatch 검증·프롬프트 주입·실행 확인·원문 캡처), `agents/feature-<역할>.md`(정의 템플릿).
 
+## 정상 왕복 — exit 42 `NATIVE_AGENT_REQUIRED`
+
+### 반복 절차 (exit 42 를 받을 때마다)
+
+1. 러너 출력의 `[NATIVE_AGENT_REQUIRED]` 블록(같은 내용이 worktree 의 `.agent-work/native-agent/pending.json` → `request_path` 파일에 있다)을 읽는다.
+2. 요청 `state` 에 따라 **한 가지만** 한다.
+   - `PREPARED` + `session_intent: NEW` → `Agent` 도구를 **정확히 한 번** 호출한다. `subagent_type` = 요청의 `agent_definition`, `prompt` = 요청의 `dispatch_line` **한 줄 그대로**.
+   - `PREPARED` + `session_intent: RESUME` → `SendMessage` 도구를 **정확히 한 번** 호출한다. `to` = 요청의 `resume_agent_id`, `message` = `dispatch_line` 한 줄 그대로. 새 `Agent` 로 대신 열지 않는다.
+   - `DISPATCHING` → dispatch 를 시도했지만 실행이 확인되지 않았다(아래 "dispatch 상태"). **다시 호출하지 않는다** — 훅이 같은 요청의 두 번째 호출을 거부한다. 방금 호출이 background 로 시작됐으면 완료 알림을 기다린다. 도구 호출이 오류로 돌아왔으면 같은 명령을 재실행해 러너의 판정을 받는다.
+   - `DISPATCHED` → 실행이 확인됐다. 다시 호출하지 않고 그 Agent 의 완료 알림을 기다린다.
+   - `RESULT_READY` → 아무것도 호출하지 않는다.
+3. Agent 가 끝났다는 알림(또는 foreground 완료)을 받은 뒤 **같은 `feature-run.sh` 명령을 재실행**한다. Agent 호출이 "background 로 시작됨"으로 돌아오면 그것은 완료가 아니다 — 알림을 기다린다. 알림이 "is waiting on its own background work"(Agent 가 자기 백그라운드 명령을 기다리며 멈췄다 — 결과가 중간일 수 있다)이면 그것도 완료가 아니다 — 같은 Agent 가 이어서 처리하도록 같은 task-id 의 다음 알림을 기다린다. 그 사이 같은 명령을 재실행하는 것은 상태 확인일 뿐 새 모델 호출이 아니다 — 훅이 캡처를 보류해 두었으므로 요청은 `DISPATCHING`/`DISPATCHED` 그대로 exit 42 로 돌아오고, 그때 `Agent`/`SendMessage` 를 다시 보내지 않는다. 실제 완료 보고를 캡처한 `RESULT_READY` 만 러너가 기존 절차로 소비한다. 도구 호출 자체가 **오류·거부**로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않고 바로 같은 명령을 재실행한다 — 러너가 그 호출의 거부 여부를 판정한다(아래 "dispatch 상태").
+4. 다시 exit 42 면 1번부터 반복한다(다음 역할의 요청이다). 그 밖의 종료 코드는 SKILL.md 의 표대로 처리한다.
+
+### dispatch 상태 — `DISPATCHING` 은 실행의 증거가 아니다
+
+`PREPARED → DISPATCHING → DISPATCHED → RESULT_READY → CONSUMED`. 전이는 훅과 러너만 쓴다.
+
+| 전이 | 누가 | 조건 |
+|---|---|---|
+| `PREPARED → DISPATCHING` | PreToolUse | 요청 검증·프롬프트 주입 통과. 시도(`dispatch_attempt`: `tool_use_id`·메인 세션·도구·전사 경로)만 기록한다. PreToolUse 훅들은 병렬로 돌고 하나라도 거부하면 도구가 실행되지 않으므로, 이 훅의 allow 로는 실행됐다고 보지 않는다 |
+| `DISPATCHING → DISPATCHED` | PostToolUse | 같은 `tool_use_id`·메인 세션·도구의 **실행 성공** 응답. `Agent` 는 `status: async_launched` + `agentId`, `SendMessage` 는 `success: true` + `resumedAgentId` 가 요청의 `resume_agent_id` 와 같을 때(`success` 만으로는 재개의 증거가 아니다). 그 밖의 응답은 형태만 기록하고 상태는 그대로다 |
+| `DISPATCHING`·`DISPATCHED` → `RESULT_READY` | SubagentStop | 전사 결속 통과(요청을 dispatch 한 메인 세션, 요청의 Agent 종류, 전사의 agent id, 재개면 `resume_agent_id`, PostToolUse 가 결속한 agent id). SubagentStop 은 PostToolUse 보다 먼저 올 수 있다. SubagentStop 은 Agent 의 턴 종료일 뿐 작업 완료의 증거가 아니다 — 보고가 `SubagentHandback` 이 아닌데 그 Agent 가 인계 뒤 띄운 백그라운드 Bash 명령(`run_in_background`·오래 걸린 명령의 자동 이동)의 종결 알림이 전사에 아직 없으면(`STOP_BACKGROUND_PENDING`), 또는 모두 종결됐지만 마지막 종결 알림 뒤의 새 보고가 아직 기록되지 않았으면(`STOP_BACKGROUND_REPORT_PENDING`) 중간 종료다. 전이하지 않고 결과 파일도 쓰지 않으며 `hook-trace.jsonl` 에 그 사유와 task id 만 남긴다(같은 Agent 가 다시 멈출 때 캡처한다) |
+
+- 다른 호출의 이벤트(`tool_use_id`·세션·agent id 불일치)는 요청 상태를 바꾸지 못하고 `hook-trace.jsonl` 에 흔적만 남는다. 늦은·중복 PostToolUse 는 `RESULT_READY` 를 덮어쓰지 않는다.
+- `DISPATCHING` 에서 PostToolUse 가 오지 않으면 **실행 여부 불명**이다. 러너는 재실행 때 메인 전사에서 그 `tool_use_id` 의 도구 결과를 읽어 판정한다.
+  - **거부 확인** — 도구 결과가 오류이고 실행 전 거부 종류(다른 PreToolUse 훅·권한 규칙의 거부, 사용자 거절, auto mode 차단)다 → exit 2 `NATIVE_RESULT_REJECTED` / `NATIVE_DISPATCH_DENIED`. 요청 state 는 `DISPATCHING` 그대로이고 Agent 는 실행되지 않았다.
+  - **그 밖(불명·실행됨)** → exit 42 로 대기한다. 러너도 훅도 같은 요청을 스스로 다시 보내지 않는다.
+
+### 하지 않는 것
+
+- `dispatch_line` 을 고치거나, 설명을 덧붙이거나, 프롬프트 본문을 직접 옮겨 적지 않는다. 본문은 PreToolUse 훅이 요청의 `prompt_path` 에서 그대로 넣는다(훅이 한 줄이 아닌 dispatch 를 거부한다).
+- `Agent` 호출에 `model`·`isolation` 인자를 주지 않는다. 모델은 agent 정의의 full model ID 가 정한다(별칭 인자는 정의보다 우선하므로 훅이 거부한다).
+- Agent 의 보고를 요약·재작성해 파일로 쓰거나 러너에 넘기지 않는다. Shell 은 훅이 전사에서 캡처한 원문만 읽는다. Agent 가 "완료"라고 해도 PASS/APPROVE/DONE 은 러너의 게이트가 정한다.
+- 실패한 요청을 직접 대신 수행하지 않는다. 다른 Agent 종류·다른 모델·`claude -p` 로 대체하지 않는다.
+- `.agent-work/native-agent/` 아래 파일과 `.session-*.native.json` 을 손으로 고치거나 지우지 않는다.
+- feature 전용 Agent(`feature-designer|validator|worker|reviewer|fixer`)를 요청 없이 직접 부르지 않는다(훅이 거부한다).
+
 ## agent 정의 사전 준비 — exit 2 `NEED_USER` `NATIVE_AGENT_RESTART_REQUIRED`
 
 Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는다. 세션 도중에 만들거나 고친 정의는 그 세션이 등록했다는 보장이 없다. 세션 시작 때 `.claude/agents/` 가 없던 프로젝트에서 러너가 정의를 처음 쓴 직후 dispatch 했더니 `Agent type 'feature-…' not found` 로 돌아온 사례가 있다. 그 호출은 PreToolUse 훅이 이미 `DISPATCHING` 으로 기록한 뒤라 실행 여부 불명으로 남고 `discard` 로만 정리된다. 디렉터리가 이미 있던 세션에서 새 정의를 감지하는지는 검증하지 않았다. 그래서 정의는 역할을 처음 부르는 순간이 아니라 미리 만든다.
@@ -20,34 +58,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 - 다른 Agent 종류·`claude -p`·`CLAUDE_BACKEND` 변경으로 대체하지 않는다.
 - 이 중단에서는 모델 호출이 0회이고 dispatch 할 요청도 없다. `PREPARED` 요청이 남은 경우에는 재시작한 세션에서 그 요청의 dispatch 를 한 번 보낸다.
 
-## 반복 절차 (exit 42 를 받을 때마다)
-
-1. 러너 출력의 `[NATIVE_AGENT_REQUIRED]` 블록(같은 내용이 worktree 의 `.agent-work/native-agent/pending.json` → `request_path` 파일에 있다)을 읽는다.
-2. 요청 `state` 에 따라 **한 가지만** 한다.
-   - `PREPARED` + `session_intent: NEW` → `Agent` 도구를 **정확히 한 번** 호출한다. `subagent_type` = 요청의 `agent_definition`, `prompt` = 요청의 `dispatch_line` **한 줄 그대로**.
-   - `PREPARED` + `session_intent: RESUME` → `SendMessage` 도구를 **정확히 한 번** 호출한다. `to` = 요청의 `resume_agent_id`, `message` = `dispatch_line` 한 줄 그대로. 새 `Agent` 로 대신 열지 않는다.
-   - `DISPATCHING` → dispatch 를 시도했지만 실행이 확인되지 않았다(아래 "dispatch 상태"). **다시 호출하지 않는다** — 훅이 같은 요청의 두 번째 호출을 거부한다. 방금 호출이 background 로 시작됐으면 완료 알림을 기다린다. 도구 호출이 오류로 돌아왔으면 같은 명령을 재실행해 러너의 판정을 받는다.
-   - `DISPATCHED` → 실행이 확인됐다. 다시 호출하지 않고 그 Agent 의 완료 알림을 기다린다.
-   - `RESULT_READY` → 아무것도 호출하지 않는다.
-3. Agent 가 끝났다는 알림(또는 foreground 완료)을 받은 뒤 **같은 `feature-run.sh` 명령을 재실행**한다. Agent 호출이 "background 로 시작됨"으로 돌아오면 그것은 완료가 아니다 — 알림을 기다린다. 알림이 "is waiting on its own background work"(Agent 가 자기 백그라운드 명령을 기다리며 멈췄다 — 결과가 중간일 수 있다)이면 그것도 완료가 아니다 — 같은 Agent 가 이어서 처리하도록 같은 task-id 의 다음 알림을 기다린다. 그 사이 같은 명령을 재실행하는 것은 상태 확인일 뿐 새 모델 호출이 아니다 — 훅이 캡처를 보류해 두었으므로 요청은 `DISPATCHING`/`DISPATCHED` 그대로 exit 42 로 돌아오고, 그때 `Agent`/`SendMessage` 를 다시 보내지 않는다. 실제 완료 보고를 캡처한 `RESULT_READY` 만 러너가 기존 절차로 소비한다. 도구 호출 자체가 **오류·거부**로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않고 바로 같은 명령을 재실행한다 — 러너가 그 호출의 거부 여부를 판정한다(아래 "dispatch 상태").
-4. 다시 exit 42 면 1번부터 반복한다(다음 역할의 요청이다). 그 밖의 종료 코드는 SKILL.md 의 표대로 처리한다.
-
-## dispatch 상태 — `DISPATCHING` 은 실행의 증거가 아니다
-
-`PREPARED → DISPATCHING → DISPATCHED → RESULT_READY → CONSUMED`. 전이는 훅과 러너만 쓴다.
-
-| 전이 | 누가 | 조건 |
-|---|---|---|
-| `PREPARED → DISPATCHING` | PreToolUse | 요청 검증·프롬프트 주입 통과. 시도(`dispatch_attempt`: `tool_use_id`·메인 세션·도구·전사 경로)만 기록한다. PreToolUse 훅들은 병렬로 돌고 하나라도 거부하면 도구가 실행되지 않으므로, 이 훅의 allow 로는 실행됐다고 보지 않는다 |
-| `DISPATCHING → DISPATCHED` | PostToolUse | 같은 `tool_use_id`·메인 세션·도구의 **실행 성공** 응답. `Agent` 는 `status: async_launched` + `agentId`, `SendMessage` 는 `success: true` + `resumedAgentId` 가 요청의 `resume_agent_id` 와 같을 때(`success` 만으로는 재개의 증거가 아니다). 그 밖의 응답은 형태만 기록하고 상태는 그대로다 |
-| `DISPATCHING`·`DISPATCHED` → `RESULT_READY` | SubagentStop | 전사 결속 통과(요청을 dispatch 한 메인 세션, 요청의 Agent 종류, 전사의 agent id, 재개면 `resume_agent_id`, PostToolUse 가 결속한 agent id). SubagentStop 은 PostToolUse 보다 먼저 올 수 있다. SubagentStop 은 Agent 의 턴 종료일 뿐 작업 완료의 증거가 아니다 — 보고가 `SubagentHandback` 이 아닌데 그 Agent 가 인계 뒤 띄운 백그라운드 Bash 명령(`run_in_background`·오래 걸린 명령의 자동 이동)의 종결 알림이 전사에 아직 없으면(`STOP_BACKGROUND_PENDING`), 또는 모두 종결됐지만 마지막 종결 알림 뒤의 새 보고가 아직 기록되지 않았으면(`STOP_BACKGROUND_REPORT_PENDING`) 중간 종료다. 전이하지 않고 결과 파일도 쓰지 않으며 `hook-trace.jsonl` 에 그 사유와 task id 만 남긴다(같은 Agent 가 다시 멈출 때 캡처한다) |
-
-- 다른 호출의 이벤트(`tool_use_id`·세션·agent id 불일치)는 요청 상태를 바꾸지 못하고 `hook-trace.jsonl` 에 흔적만 남는다. 늦은·중복 PostToolUse 는 `RESULT_READY` 를 덮어쓰지 않는다.
-- `DISPATCHING` 에서 PostToolUse 가 오지 않으면 **실행 여부 불명**이다. 러너는 재실행 때 메인 전사에서 그 `tool_use_id` 의 도구 결과를 읽어 판정한다.
-  - **거부 확인** — 도구 결과가 오류이고 실행 전 거부 종류(다른 PreToolUse 훅·권한 규칙의 거부, 사용자 거절, auto mode 차단)다 → exit 2 `NATIVE_RESULT_REJECTED` / `NATIVE_DISPATCH_DENIED`. 요청 state 는 `DISPATCHING` 그대로이고 Agent 는 실행되지 않았다.
-  - **그 밖(불명·실행됨)** → exit 42 로 대기한다. 러너도 훅도 같은 요청을 스스로 다시 보내지 않는다.
-
-### `NATIVE_DISPATCH_DENIED` — 다른 훅이 dispatch 를 거부했다
+## `NATIVE_DISPATCH_DENIED` — 다른 훅이 dispatch 를 거부했다
 
 1. detail 의 거부 사유(거부한 훅의 문구 그대로)를 **사용자에게 보고하고 멈춘다.** 같은 원인이면 다시 보내도 같은 거부가 난다 — 반복하지 않는다.
 2. 거부한 훅을 끄거나 우회하지 않는다. 다른 Agent 종류·다른 모델·`claude -p` 로 대체하지 않는다. `config.sh` 의 모델을 스스로 바꾸지 않는다.
@@ -56,15 +67,6 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
    - 거부 원인이 해소됐다(사용자가 훅·설정을 고쳤다) → `bash <skill_dir>/scripts/native-agent-bridge.sh redispatch <request_id>`. 거부가 메인 전사에서 확인되고 작업 트리·원본 저장소가 요청 발행 시점 그대로일 때만, 그 시도를 `dispatch_history` 로 옮기고 **같은 요청**을 `PREPARED` 로 되돌린다(같은 id·payload·`session_intent` — 새 Agent 로 바뀌지 않는다). 그 뒤 같은 dispatch 한 줄을 한 번 보낸다.
    - 요청을 버린다(예: 사용자가 그 역할의 모델을 바꾸기로 했다) → `discard <request_id>` 뒤 설정을 바꾸고 재실행한다.
 4. 거부가 확인되지 않은 요청에는 `redispatch` 가 거부된다(실행됐을 수 있다). 거부 증거는 그 dispatch 의 `tool_use_id` 에 결속된 것만 쓴다 — 전사 레코드 하나에 도구 결과가 여럿이면 그 레코드의 거부 정보(`toolDenialKind`·`permissionDecision`)가 다른 도구 호출의 것일 수 있으므로 거부로 보지 않는다(`UNKNOWN`). 남은 수단은 사용자 결정 뒤의 `discard` 뿐이다.
-
-## 하지 않는 것
-
-- `dispatch_line` 을 고치거나, 설명을 덧붙이거나, 프롬프트 본문을 직접 옮겨 적지 않는다. 본문은 PreToolUse 훅이 요청의 `prompt_path` 에서 그대로 넣는다(훅이 한 줄이 아닌 dispatch 를 거부한다).
-- `Agent` 호출에 `model`·`isolation` 인자를 주지 않는다. 모델은 agent 정의의 full model ID 가 정한다(별칭 인자는 정의보다 우선하므로 훅이 거부한다).
-- Agent 의 보고를 요약·재작성해 파일로 쓰거나 러너에 넘기지 않는다. Shell 은 훅이 전사에서 캡처한 원문만 읽는다. Agent 가 "완료"라고 해도 PASS/APPROVE/DONE 은 러너의 게이트가 정한다.
-- 실패한 요청을 직접 대신 수행하지 않는다. 다른 Agent 종류·다른 모델·`claude -p` 로 대체하지 않는다.
-- `.agent-work/native-agent/` 아래 파일과 `.session-*.native.json` 을 손으로 고치거나 지우지 않는다.
-- feature 전용 Agent(`feature-designer|validator|worker|reviewer|fixer`)를 요청 없이 직접 부르지 않는다(훅이 거부한다).
 
 ## exit 2 `NATIVE_RESULT_REJECTED`
 

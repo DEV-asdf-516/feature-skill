@@ -787,6 +787,9 @@ ref_hint_ok() { # output-file status-pattern reference-name
 }
 ref_hint_ok "$LOG_TARGET/.need-docs-design.out" 'NEED_DOCS(DESIGN_MISSING)' phase0-design.md \
   || fail "로딩 경로: DESIGN_MISSING 반환에 references/phase0-design.md 안내가 없음: $(grep 'SKILL REFERENCE' "$LOG_TARGET/.need-docs-design.out")"
+# 표식이 없는 상태(NEED_DOCS)는 줄 범위 없이 파일 전체를 가리킨다
+grep '^\[SKILL REFERENCE\] NEED_DOCS(DESIGN_MISSING)' "$LOG_TARGET/.need-docs-design.out" | grep -q 'phase0-design\.md:L' \
+  && fail "로딩 경로: DESIGN_MISSING 안내의 phase0-design.md 에 줄 범위가 붙음"
 [ "$(cat "$LOG_TARGET/.agent-work/archive/live-regression/live.log")" = '이전 피처 로그' ] \
   || fail "live.log 아카이브: 이전 로그 내용이 보존되지 않음"
 [ -f "$LOG_TARGET/.agent-work/archive/live-regression/previous.txt" ] \
@@ -876,6 +879,9 @@ set -e
 [ "$worker_rc" = 2 ] || fail "워커 스트리밍: USER_DECISION 종료 코드가 2가 아님 ($worker_rc)"
 ref_hint_ok "$SCRATCH/need-user.out" 'NEED_USER(UNDECIDED)' exit-states-resume.md \
   || fail "로딩 경로: NEED_USER(UNDECIDED) 반환에 references/exit-states-resume.md 안내가 없음: $(grep 'SKILL REFERENCE' "$SCRATCH/need-user.out")"
+# 절이 정해지는 반환은 그 절의 줄 범위를 함께 준다(파일 전체 대신 그 절)
+grep '^\[SKILL REFERENCE\] NEED_USER(UNDECIDED)' "$SCRATCH/need-user.out" | grep -qE 'exit-states-resume\.md:L[0-9]+-L[0-9]+ \(### `UNDECIDED`' \
+  || fail "로딩 경로: NEED_USER(UNDECIDED) 안내에 UNDECIDED 절 줄 범위가 없음: $(grep 'SKILL REFERENCE' "$SCRATCH/need-user.out")"
 [ -f "$LOG_TARGET/.agent-work/worker-baseline.tree" ] || fail "워커 기준선: 러너가 worker-baseline.tree 를 기록하지 않음"
 (cd "$LOG_TARGET" && git cat-file -e "$(cat .agent-work/worker-baseline.tree)") || fail "워커 기준선: tree 객체가 저장소에 없음"
 worker_raw="$(ls "$LOG_TARGET"/.agent-work/units/01-all/worker-*.log.stderr.log | tail -1)"   # unit 워커 원문은 units/<id>/ 에 남는다
@@ -1556,9 +1562,20 @@ long_lines="$(LC_ALL=C awk -v max="$MAX_DOC_LINE_BYTES" 'length($0) > max { prin
 [ -z "$long_lines" ] || fail "참조 문서에 ${MAX_DOC_LINE_BYTES}바이트를 넘는 줄이 있음(Read 에서 잘릴 수 있다 — 문장 경계에서 줄을 나눈다): $long_lines"
 # (g) 모든 종료 reason 이 exit-states-resume.md 의 절 제목에 있어야 한다(SKILL.md 가 "제목에 그 reason 이 든 절 전체"를 읽게 한다 — 통합 절도 제목에 reason 이름이 든다).
 #     러너가 stop_need_* 로 내는 reason 전부 + 합의 루프 status 에서 오는 동적 reason(ASK_USER/DEADLOCK/MAX_ROUNDS) + ENV_ERROR. 새 reason 을 절 없이 추가하면 여기서 실패한다.
+heading_count() { # file marker — 펜스 밖 ##·### 제목 중 marker 를 담은 줄 수
+  awk -v m="$2" '/^[ \t]*(```|~~~)/ { f = !f; next } !f && /^###? / && index($0, m) { n++ } END { print n + 0 }' "$1"
+}
 for r in $runner_reasons ASK_USER DEADLOCK MAX_ROUNDS ENV_ERROR; do
   grep -q "^### .*\`$r\`" "$REFS/exit-states-resume.md" || fail "참조 문서 계약: exit-states-resume.md 에 '$r' 절 제목이 없음"
+  [ "$(heading_count "$REFS/exit-states-resume.md" "\`$r\`")" = 1 ] || fail "참조 문서 계약: exit-states-resume.md 에서 '$r' 를 담은 ##·### 제목이 정확히 하나가 아님(러너가 절 범위를 못 정한다)"
 done
+# exit 42 정상 왕복 절은 native-agent.md 에서 유일하고, 부모·Agent 결속·정확한 dispatch·중복 실행 금지·결과 소비·재실행 조건을 한 덩어리로 담는다(복구 절차는 밖)
+[ "$(heading_count "$REFS/native-agent.md" '`NATIVE_AGENT_REQUIRED`')" = 1 ] || fail "참조 문서 계약: native-agent.md 에서 \`NATIVE_AGENT_REQUIRED\` 를 담은 ##·### 제목이 정확히 하나가 아님"
+round_trip="$(awk '/^[ \t]*(```|~~~)/ { f = !f } !f && /^## / { on = index($0, "`NATIVE_AGENT_REQUIRED`") > 0 } on' "$REFS/native-agent.md")"
+for phrase in '정확히 한 번' 'dispatch_line' '다시 호출하지 않는다' '같은 `feature-run.sh` 명령을 재실행' '`model`·`isolation` 인자를 주지 않는다' '요약·재작성'; do
+  printf '%s\n' "$round_trip" | grep -Fq -- "$phrase" || fail "참조 문서 계약: native-agent.md 정상 왕복 절에 '$phrase' 가 없음"
+done
+printf '%s\n' "$round_trip" | grep -q '^#.*`NATIVE_DISPATCH_DENIED`' && fail "참조 문서 계약: native-agent.md 정상 왕복 절 안에 NATIVE_DISPATCH_DENIED 복구 절이 있음"
 # 통합 절과 WORKER_SESSION_* 의 추가 읽기 경로는 진입 문서가 명시한다
 grep -Fq '`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`' "$ENTRY" || fail "SKILL.md: 통합 절(reason 둘이 한 절) 안내가 없음"
 grep -q 'WORKER_SESSION_\*.*references/pipeline-contracts.md' "$ENTRY" || fail "SKILL.md: WORKER_SESSION_* 의 pipeline-contracts.md 읽기 경로가 없음"

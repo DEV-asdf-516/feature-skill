@@ -101,7 +101,7 @@ unit_verify_diag_write() { # out check_log test_cmd test_log test_rc
     echo
     if [ -n "$digest" ]; then echo "----- ① Unit 정적 검사 출력 요약 ($digest — 원본 $2) -----"; cat "$digest"
     else echo "----- ① Unit 정적 검사 출력 원본 ($2) -----"; cat "$2"; fi
-    if [ "$5" -ne 0 ]; then echo; echo "----- ② targeted test 출력 원본 ($4) -----"; cat "$4"; fi
+    if [ "$5" -ne 0 ]; then echo; echo "----- ② targeted test -----"; check_digest_section "$4" "$([ ! -s "$(check_digest_path "$4")" ] || check_digest_path "$4")" || :; fi
   } > "$1.tmp" && mv "$1.tmp" "$1"
 }
 # 이 unit 의 검증 회차 번호(targeted-test-NN.log · unit-verify-NN.diag.log)의 지금까지 최댓값. 재개한 실행이 01 부터 다시 세면 앞선 실행의 로그를 덮어쓰고,
@@ -236,7 +236,7 @@ run_unit() { # unit-id
     RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
     pending+=("$unit_dir/worker-result.json")
   fi
-  local check_rc check_violation check_log="" fix_log test_t0
+  local check_rc check_violation check_log="" fix_log test_t0 test_digest
   test_n="$(unit_verify_last_n "$unit_dir")"   # 앞선 실행의 로그를 덮어쓰지 않는다 — 이번 실행의 회차는 그 다음 번호부터
   while :; do
     test_n=$((test_n + 1)); test_log="$unit_dir/targeted-test-$(printf '%02d' "$test_n").log"
@@ -263,6 +263,13 @@ run_unit() { # unit-id
       || env_error "unit $id: targeted test 실행 기록 저장 실패"
     [ "$test_rc" -ne 0 ] || [ "$check_violation" -eq 1 ] || break
     [ "$test_rc" -eq 0 ] || { log "unit $id: targeted test 실패 (exit $test_rc) — $test_log"; tail -30 "$test_log"; }
+    # 실패 출력 요약(scripts/fast-check.sh check_digest_write — 판정 아님): 실행 기록을 요약기 입력으로 준다. 실패는 경고뿐이고 원본 경로로 진행한다
+    test_digest=""
+    if [ "$test_rc" -ne 0 ]; then
+      jq -nc --argjson rc "$test_rc" '{status:"FAIL", kind:"targeted-test", exit_code:$rc, timed_out:false}' > "$test_log.record.json" \
+        && check_digest_write "$test_log" "$test_log.record.json" targeted-test && test_digest="$CHECK_DIGEST" \
+        || log "[WARN] unit $id: targeted test 출력 요약을 만들지 못했다 — 원본 로그로 진행: $test_log"
+    fi
     if [ "$test_retries" -ge "$MAX_TEST_RETRIES" ]; then
       [ "$test_rc" -eq 0 ] \
         || stop_need_user UNIT_TEST_RETRIES_EXHAUSTED "unit $id: targeted test 실패 $((test_retries + 1))회 — $test_log. 자동 복구 없음$([ "$check_violation" -eq 0 ] || printf ' (같은 회차의 Unit 정적 검사도 규칙 위반: %s)' "$check_log")"
@@ -276,6 +283,16 @@ run_unit() { # unit-id
       fix_log="$unit_dir/unit-verify-$(printf '%02d' "$test_n").diag.log"
       unit_verify_diag_write "$fix_log" "$check_log" "$test_cmd" "$test_log" "$test_rc" || env_error "unit $id: 검증 진단 묶음 기록 실패: $fix_log"
       log "unit $id: Unit 정적 검사 위반$([ "$test_rc" -eq 0 ] || printf ' + targeted test 실패') → 수정 턴 1회 ($test_retries/$MAX_TEST_RETRIES, 진단 $fix_log)"
+    elif [ -n "$test_digest" ] && check_digest_failure_located "$test_digest"; then
+      # 테스트만 실패: 요약에 실패 위치 줄이 있으면 요약 + 원본 경로를 묶음으로, 아니면 종전대로 원본 로그
+      fix_log="$unit_dir/targeted-test-$(printf '%02d' "$test_n").diag.log"
+      { echo "[TARGETED TEST DIAGNOSTICS] 러너가 만든 진단 묶음이다. 이 unit 의 targeted test 가 실패했다 — 이번 수정 턴 한 번으로 해결한다."
+        echo "targeted test($test_cmd) = FAIL (exit $test_rc) — 출력 원본: $test_log"
+        ! check_plan_enabled || echo "검사 계획(어떤 검사가 언제 도는지·선언된 규칙 경로): $unit_dir/check-plan.json — 필요할 때만 본다."
+        echo
+        check_digest_section "$test_log" "$test_digest" || :
+      } > "$fix_log.tmp" && mv "$fix_log.tmp" "$fix_log" || env_error "unit $id: targeted test 진단 묶음 기록 실패: $fix_log"
+      log "unit $id: targeted test 실패 → 수정 턴 1회 ($test_retries/$MAX_TEST_RETRIES, 진단 $fix_log)"
     fi
     # 수정은 unit 범위 안에서만(같은 fresh 세션 규칙, 같은 사후 검사) — 리뷰어를 부르지 않고 바로 재검증한다
     TEST_LOG="$fix_log" RUN_TAG="test-fix-$(printf '%02d' "$test_retries")" run_worker worker-unit-fix.md "$unit_dir"

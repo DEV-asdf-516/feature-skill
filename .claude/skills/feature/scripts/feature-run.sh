@@ -137,12 +137,37 @@ codex_app_server_configured() { # 어느 역할이든 Codex App Server backend �
   for r in DESIGNER VALIDATOR WORKER REVIEWER FIXER; do [ "$(role_backend "$r" 2>/dev/null)" != codex_app_server ] || return 0; done
   return 1
 }
-skill_reference_hint() { # status reason — 한 줄 출력(없으면 무출력)
-  local names name paths=""
+skill_reference_section() { # file marker — "<from>\t<to>\t<제목 줄>"(펜스 밖 ##·### 제목 중 marker 를 담은 것이 정확히 하나일 때만, 아니면 반환 1)
+  awk -v m="$2" '
+    /^[ \t]*(```|~~~)/ { fence = !fence; next }
+    fence || !/^#+[ \t]/ { next }
+    { level = match($0, /[^#]/) - 1 }
+    from && !to && level <= flevel { to = NR - 1 }
+    (level == 2 || level == 3) && index($0, m) { n++; from = NR; flevel = level; head = $0 }
+    END { if (n != 1) exit 1; printf "%d\t%d\t%s\n", from, (to ? to : NR), head }
+  ' "$1"
+}
+skill_reference_hint() { # status reason [native-range-ok] — 한 줄 출력(없으면 무출력)
+  local names name marker range from to head item items="" ranged=""
   names="$(skill_reference_for "$1" "${2:-}")"
   [ -n "$names" ] || return 0
-  for name in $names; do paths="$paths${paths:+ , }$SKILL_DIR/references/$name"; done
-  echo "[SKILL REFERENCE] $1${2:+($2)} — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): $paths$(conventions_read_hint "$1")"
+  for name in $names; do
+    case "$1:$name" in
+      NEED_USER:exit-states-resume.md|NEED_USER:native-agent.md) marker="\`${2:-}\`";;
+      ENV_ERROR:exit-states-resume.md) marker='`ENV_ERROR`';;
+      NEED_USER:pipeline-contracts.md) marker='(worker stage)';;
+      NATIVE_AGENT_REQUIRED:native-agent.md) if [ "${3:-0}" = 1 ]; then marker='`NATIVE_AGENT_REQUIRED`'; else marker=""; fi;;
+      *) marker="";;
+    esac
+    item="$SKILL_DIR/references/$name"
+    if [ -n "$marker" ] && range="$(skill_reference_section "$item" "$marker")"; then
+      IFS=$'\t' read -r from to head <<< "$range"
+      item="$item:L$from-L$to ($head; Read offset=$from limit=$((to - from + 1)))"
+      ranged=" — 줄 범위가 있는 항목은 그 절 전체를 읽고, 절이 가리키는 다른 절·파일도 읽는다"
+    fi
+    items="$items${items:+ , }$item"
+  done
+  echo "[SKILL REFERENCE] $1${2:+($2)} — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): $items$ranged$(conventions_read_hint "$1")"
 }
 # 문서를 쓰거나 고칠 수 있는 반환(NEED_DOCS 전부, NEED_USER 의 문서 동기화)에는 worktree conventions.md 의 경로를 같은 줄에 싣는다.
 # 러너는 conventions.md 본문을 출력하지 않는다 — 오케스트레이터는 러너를 백그라운드 로그로 돌리거나 출력을 head/grep 으로 줄여 읽고
@@ -352,13 +377,17 @@ stop_need_docs() {
 # exit 42 NATIVE_AGENT_REQUIRED: 실패도 사용자 질문도 아니다 — 메인 Claude Code 가 pending 요청을 dispatch(또는 완료 대기)한 뒤 같은 명령을 재실행한다.
 # 하위 루프(consensus/impl-review)가 42 로 끝났을 때와 이 프로세스 안의 호출(run_worker)이 요청을 발행했을 때 모두 여기로 온다 — ENV_ERROR·성공으로 바꾸지 않는다.
 stop_native_required() {
-  local req state
+  local req state range_ok=0
   req="$(native_request_file)"; state="$(native_request_field '.state')"
+  case "$state" in
+    DISPATCHED|RESULT_READY) range_ok=1;;
+    PREPARED) case "$(native_request_field '.agent_definition_written')" in ""|null) range_ok=1;; esac;;
+  esac
   log "NATIVE_AGENT_REQUIRED (request $(native_request_field '.request_id'), $(native_request_field '.role'), state ${state:-?}): $req"
   write_state "$STAGE" NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "native Agent 요청 $req — 메인 Claude Code 가 pending.json 의 dispatch 한 줄로 Agent/SendMessage 를 한 번 호출하고(DISPATCHING·DISPATCHED 면 다시 보내지 않고 완료 대기) 같은 명령을 재실행"
   [ -n "${NATIVE_DISPATCH_PRINTED:-}" ] || native_print_dispatch
   report_usage_on_exit
-  skill_reference_hint NATIVE_AGENT_REQUIRED ""
+  skill_reference_hint NATIVE_AGENT_REQUIRED "" "$range_ok"
   exit 42
 }
 # 브리지가 이 프로세스 안에서 요청을 발행·거부했을 때 부르는 콜백(하위 루프에는 정의되지 않는다 — 그쪽은 종료 코드로 올라온다).
@@ -1094,7 +1123,10 @@ while :; do
             echo "[RISK VERIFY DIAGNOSTICS] 러너가 만든 진단 묶음이다. 리뷰 승인 뒤 프로젝트의 위험도별 추가 검증(${RISK_VERIFY_CMD:-})이 위반을 보고했다(risk_level $rv_level, 전체 테스트는 아직 실행 전)."
             echo "수정 규칙: 진단이 가리키는 문제만 코드에서 고친다. 검증을 통과시키거나 피하려고 검증 명령·검증 스크립트·규칙/설정 파일을 고치거나 검증을 건너뛰게 만들지 않는다. 다만 합의 문서(implementation.md · approach.md)가 명시적으로 요구하고 feature-scope.json 범위 안에 있는 규칙·설정 파일 변경은 정상 구현이다(그대로 구현한다). 합의 문서의 계약과 검증 규칙이 충돌하면 임의로 정하지 말고 UNDECIDED 로 보고한다. 수정이 제품 정책·설계 결정을 요구하면 임의로 정하지 말고 UNDECIDED 로 보고한다."
             echo "실행한 검증: $(jq -c '.checks // []' "$CHECK_RECORD")"
-            echo; echo "----- 검증 출력 원본 ($CHECK_LOG) -----"; cat "$CHECK_LOG"
+            echo "검증 출력 원본: $CHECK_LOG"
+            ! check_plan_enabled || echo "검사 계획(어떤 검사가 언제 도는지·선언된 규칙 경로): $WORK_DIR/check-plan.json — 필요할 때만 본다."
+            echo
+            check_digest_section "$CHECK_LOG" "$([ ! -f "$(check_digest_path "$CHECK_LOG")" ] || check_digest_path "$CHECK_LOG")" || :
           } > "$rv_diag.tmp" && mv "$rv_diag.tmp" "$rv_diag" || env_error "위험도별 검증 진단 묶음 기록 실패: $rv_diag"
           ensure_feature_worker_session
           worker_rotation_followup_boundary verify-fix
@@ -1124,7 +1156,21 @@ while :; do
         # 후속 경계 세션 교체 판단: TEST/LINT 가 작업 트리를 바꿀 수 있으므로 승인 지문을 이 자리에서 다시 확인한다(worker_rotation_followup_boundary)
         ensure_feature_worker_session
         worker_rotation_followup_boundary verify-fix
-        TEST_LOG="$test_log" WORKER_CALL_REASON=verify_fix_test NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
+        # 실패 출력 요약(판정 아님): 요약에 실패 위치 줄이 있으면 요약 + 원본 경로 묶음, 아니면 종전대로 원본. verify.history.jsonl 의 log 는 원본 그대로
+        verify_fix_log="$test_log"; CHECK_DIGEST=""
+        jq -nc --argjson rc "$rc" '{status:"FAIL", kind:"final-test", exit_code:$rc, timed_out:false}' > "$test_log.record.json" \
+          && check_digest_write "$test_log" "$test_log.record.json" final-test \
+          || log "[WARN] 최종 테스트·린트 출력 요약을 만들지 못했다 — 원본 로그로 진행: $test_log"
+        if [ -n "$CHECK_DIGEST" ] && check_digest_failure_located "$CHECK_DIGEST"; then
+          verify_fix_log="${test_log%.log}.diag.log"
+          { echo "[VERIFY DIAGNOSTICS] 러너가 만든 진단 묶음이다. 리뷰 승인 뒤 전체 테스트·린트가 실패했다(TEST_CMD 다음 LINT_CMD 순서, 같은 로그)."
+            echo "실행: TEST_CMD=$TEST_CMD / LINT_CMD=$LINT_CMD = FAIL (exit $rc) — 출력 원본: $test_log"
+            ! check_plan_enabled || echo "검사 계획(어떤 검사가 언제 도는지·선언된 규칙 경로): $WORK_DIR/check-plan.json — 필요할 때만 본다."
+            echo
+            check_digest_section "$test_log" "$CHECK_DIGEST" || :
+          } > "$verify_fix_log.tmp" && mv "$verify_fix_log.tmp" "$verify_fix_log" || env_error "최종 검증 진단 묶음 기록 실패: $verify_fix_log"
+        fi
+        TEST_LOG="$verify_fix_log" WORKER_CALL_REASON=verify_fix_test NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
         STAGE=review; continue   # 워커 수정 후 기존 승인은 무효 → 재리뷰 필수
       fi
       log "테스트·린트 통과"

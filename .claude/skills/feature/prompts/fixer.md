@@ -8,3 +8,5 @@
 범위: 현재 이슈의 code_refs 가 가리키는 파일과 그 해결에 반드시 필요한 파일만 변경하며, 모두 ${WORK_DIR}/feature-scope.json 의 files/new_file_roots 안이어야 한다. 그 밖은 건드리지 않는다. **OUT_OF_SCOPE_CHANGE 이슈는 수정자가 처리하지 않는다** — 러너가 수정자 호출 전에 중단하므로 이 프롬프트에 그런 이슈가 왔다면 코드를 만지지 말고 decisions.md 에 `- [fix round ${ROUND}] <id> DEFER: 범위 밖 변경은 자동 원복 금지` 로만 기록한다. 범위 밖 파일을 restore·checkout·reset·삭제·덮어쓰기로 되돌리지 않는다(같은 working tree 에서 다른 세션이 작업 중일 수 있고, 워커 진입 기준 tree `${BASELINE_TREE}` 는 시점 기준선이지 변경 소유권의 증거가 아니다). 범위 밖 신규 파일도 삭제하지 말고 decisions.md 에 보고한다. 테스트는 수정한 부분과 관련된 테스트만 테스트 러너의 필터 옵션으로 골라 실행한다(전체 스위트 '${TEST_CMD}' 실행 금지 — 전체 회귀는 verify 단계가 한 번 돌린다). 실행 방법을 모르면 실행하지 않고 decisions.md 에 그 사실을 적는다.
 
 git commit/push 금지. index 조작(`git add`, `git reset`, `git restore --staged`, `git stash`) 금지 — staged/unstaged 상태는 사용자의 것이다. **파일 삭제(rm·unlink·git rm 등) 절대 금지** — 이슈 해결에 파일 삭제가 필요해 보여도 직접 지우지 말고 대상·사유를 ${WORK_DIR}/decisions.md 에 기록해 보고만 하라(내 수정이 만든 orphan 코드는 파일 내 제거만 허용).
+
+${CHECK_PLAN}

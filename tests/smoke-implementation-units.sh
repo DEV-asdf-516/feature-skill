@@ -161,7 +161,7 @@ esac
 
 # ---- 워커 / test-fix (CLI 무관하게 같은 동작) ----
 unit="$(printf '%s' "$prompt" | grep -oE '"id": *"[0-9]+-[a-z0-9-]+"' | head -1 | sed -E 's/.*"([0-9]+-[a-z0-9-]+)"/\1/')"
-kind=worker; printf '%s' "$prompt" | grep -qE 'targeted-test-[0-9]+\.log' && kind=test-fix   # 수정 프롬프트에만 실패 로그 경로(${TEST_LOG})가 있다
+kind=worker; printf '%s' "$prompt" | grep -qE 'targeted-test-[0-9]+(\.diag)?\.log' && kind=test-fix   # 수정 프롬프트에만 실패 로그 경로(${TEST_LOG})가 있다
 # 동시 실행 감지: 이미 다른 워커가 실행 중이면 즉시 실패
 mkdir "$MOCK_STATE/worker.lock" 2>/dev/null || { echo "CONCURRENT WORKER" >> "$MOCK_LOG"; exit 9; }
 release() { rmdir "$MOCK_STATE/worker.lock"; }
@@ -261,10 +261,14 @@ pass "A/B/G/J: 01→02→03 직렬, 겹침 없음, unit 마다 worker→targeted
 # ===== 사례 X-A/D/E: rolling context — 01 의 fact 가 02 프롬프트에, 같은 키 upsert 는 replace, remove 는 03 에 전달되지 않음 (추가 호출 없음: 위 expected_seq 그대로) =====
 CTX=.agent-work/implementation-context.json
 grep -q '"facts": \[\]' "$MOCK_STATE/ctx-worker-01.txt" || fail "X-A: Unit 01 워커는 빈 context 를 받아야 함: $(cat "$MOCK_STATE/ctx-worker-01.txt")"
-# 같은 러너 실행의 unit 02·03 은 문맥 변화분(delta)을 받는다 — 워커가 가진 문맥 = 직전 unit 프롬프트의 문맥(base)에 변화분 updates 를 순서대로 적용한 결과로 검사한다
+# 같은 러너 실행의 unit 02·03 은 문맥 변화분(delta)이 전문보다 작을 때만 delta 를, 아니면 전문을 받는다(이 fixture 의 작은 문맥은 전문) —
+# 워커가 가진 문맥 = 전문이면 그 facts, delta 면 직전 unit 프롬프트의 문맥(base)에 변화분 updates 를 순서대로 적용한 결과로 검사한다
 ctx_body() { sed '1d;$d' "$1"; }   # [IMPLEMENTATION CONTEXT] 블록 안쪽
-ctx_after_delta() { # base-facts-json delta-ctx-file → base 에 변화분 updates(remove → upsert, 같은 키 제자리 교체)를 적용한 facts. 변화분 블록이 아니면 빈 출력
-  ctx_body "$2" | head -1 | grep -q '^\[문맥 변화분\] ' || return 0
+ctx_after_delta() { # base-facts-json ctx-file → 전문 블록이면 그 facts, 변화분 블록이면 base 에 updates(remove → upsert, 같은 키 제자리 교체)를 적용한 facts. 둘 다 아니면 빈 출력
+  if ! ctx_body "$2" | head -1 | grep -q '^\[문맥 변화분\] '; then
+    ctx_body "$2" | jq -Sc 'select(has("completed_units")) | .facts' 2>/dev/null
+    return 0
+  fi
   ctx_body "$2" | tail -1 | jq -Sc --argjson base "$1" '
     reduce .[] as $unit ($base; reduce $unit.updates[] as $u (.;
       reduce ($u.remove // [])[] as $r (.; map(select((.kind == $r.kind and .subject == $r.subject) | not)))
@@ -702,7 +706,7 @@ done
   || fail "P-1: 규칙 재전달이 세션을 바꿈(기대: 세션 1개, resume 3회): $(cat "$MOCK_LOG.sessions")"
 [ "$(grep -c '워커 규칙 전달' "$TMP/run.log")" -eq 4 ] && grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: short' "$TMP/run.log" \
   && grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "P-1: 전달 범위 로그 불일치: $(grep '워커 규칙 전달' "$TMP/run.log")"
-short_bytes="$(sed -n 's/.*\[test-fix-01\]: short.*, \([0-9]*\) bytes$/\1/p' "$TMP/run.log")"; full_bytes="$(sed -n 's/.*(unit 02-drop) \[worker\]: full.*, \([0-9]*\) bytes$/\1/p' "$TMP/run.log")"
+short_bytes="$(sed -n 's/.*\[test-fix-01\]: short.*, \([0-9]*\) bytes$/\1/p' "$TMP/run.log")"; full_bytes="$(sed -n 's/.*워커 규칙 전달 (unit 02-drop) \[worker\]: full.*, \([0-9]*\) bytes$/\1/p' "$TMP/run.log")"
 [ -n "$short_bytes" ] && [ -n "$full_bytes" ] && [ "$short_bytes" -lt "$full_bytes" ] || fail "P-1: short($short_bytes) 가 full($full_bytes) 보다 작지 않음"
 pass "P-1: 최초 unit 전문 / 같은 unit test-fix 는 짧은 불변식+원문 경로(${short_bytes}B) / 후속 unit 첫 턴 전문 재전달(${full_bytes}B) / 세션 1개 유지"
 # P-2: 러너 재실행(03 재개) — 같은 세션 resume 이지만 이 실행의 첫 워커 턴이라 원문 재전달
@@ -765,8 +769,10 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-6: exit 0 기대, 실제 $rc ($(reason))"; }
 [ ! -f "$MOCK_STATE/tamper-02.sh" ] && jq -e '[.facts[] | select(.subject=="tampered-after-snapshot")] | length == 1' .agent-work/implementation-context.json >/dev/null \
   || fail "P-6: 픽스처 — unit 02 targeted test 의 변조가 canonical 문맥에 반영되지 않음"
-grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: delta' "$TMP/run.log" && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: full — delta 검증 실패: ' "$TMP/run.log" \
-  || fail "P-6: 변조 전 02 는 delta, 변조 뒤 03 은 full(delta 검증 실패)이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
+# 02 는 delta 후보를 만들었지만 이 fixture 의 작은 문맥에서는 전문이 더 작아 전문을 보낸다(사슬 snapshot 은 그대로 선다)
+grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 새 작업 단위 — 문맥 사슬 snapshot 대비 변화분 — 후보(delta [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
+  && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: full — delta 검증 실패: ' "$TMP/run.log" \
+  || fail "P-6: 변조 전 02 는 delta 후보(크기로 전문), 변조 뒤 03 은 full(delta 검증 실패)이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
 grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '"completed_units"' "$MOCK_STATE/ctx-worker-03.txt" && ! grep -q '문맥 변화분' "$MOCK_STATE/ctx-worker-03.txt" \
   || fail "P-6: unit 03 프롬프트가 문맥 전문이 아님: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
 grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "P-6: 규칙 경계 로그가 기존(작업 단위 변경)과 다름"

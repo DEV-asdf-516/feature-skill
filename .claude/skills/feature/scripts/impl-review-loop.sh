@@ -498,7 +498,22 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
     prev_context="이번은 Round $round(종결 검토)다. 입력: 직전 리뷰 JSON = $prev_review, 수정자의 ACCEPT/REJECT 기록 = $WORK_DIR/decisions.md 의 [fix round $((round - 1))] 줄, 직전 리뷰 이후 수정자가 바꾼 diff = $fix_diff(무엇이 바뀌었는지 읽는 용도), 그 수정으로 실제 바뀐 소스 파일 목록 = $fix_files, 현재 전체 diff = $diff_file. 이번 라운드에서 허용되는 issue 는 세 종류뿐이며 origin 으로 표시한다: UNRESOLVED_PREVIOUS(직전 이슈가 미해결 — id 와 previous_issue_id 에 직전 리뷰의 같은 id, fix_ref 는 빈 문자열) / FIX_REGRESSION(수정이 새로 만든 직접 회귀 — previous_issue_id 는 빈 문자열, fix_ref 필수) / NEWLY_EXPOSED_BY_FIX(직전 라운드에는 볼 수 없었던 문제가 수정으로 처음 드러남 — previous_issue_id 는 빈 문자열, fix_ref 필수). $REVIEW_FIX_REF_RULE. fix_ref 의 경로는 $fix_files 의 한 줄과 정확히 같아야 하며, $fix_diff 자체나 그 안의 행 번호를 가리키면 러너가 출력을 거부한다. 직전 라운드 당시 이미 볼 수 있었던 별개의 문제는 제기하지 마라. 해결된 이슈는 제외한다. REJECT 된 이슈는 새로운 근거 위치가 없으면 재제기하지 마라."
   fi
 
-  reviewer_prompt="$(REFERENCE_CODE="$(load_reference_code)" DIFF_FILE="$diff_file" STATUS_FILE="$status_file" WORK_DIR="$WORK_DIR" \
+  # 참조 블록: 같은 attempt 의 수용된 세션에 이미 실은 블록(key·sha 같음)은 생략한다. 기록은 세션 수용 뒤에만 그 세션 key 에 합쳐진다(거부된 출력의 블록은 남지 않는다)
+  # 생략은 기록의 실제 세션 ID 가 지금 확정된 세션과 같고, 기록의 호출이 원장의 마지막 수용 호출과 같고, 그 기록 이후 압축이 없었다고 확인된(compaction false) 블록만 — 압축·불명·다른 대화면 전문을 싣는다.
+  # 판정은 수용 시점에 남긴 기록과 확정된 세션 원장만 읽는다(이번 라운드의 원문 로그를 보지 않는다) — native 재실행 pass 가 요청 발행 때와 같은 프롬프트를 렌더링해야 한다.
+  ref_record="$ATTEMPT_DIR/reference-delivered.json"
+  ref_blocks="$(reference_blocks_json)" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
+  ref_keys="$(jq -c '[.blocks[] | {key, sha}]' <<< "$ref_blocks")" || { echo "[FAIL] 참조 블록 지문 계산 실패" >&2; exit 1; }
+  ref_omit='[]'; ref_base=""
+  if [ -f "$ref_record" ] && ref_sid="$(session_identity "reviewer-a$attempt_tag")" && ref_accepted="$(session_last_accepted_label "reviewer-a$attempt_tag")"; then
+    ref_base="$(jq -r --arg k "reviewer-a$attempt_tag" --arg sid "$ref_sid" --arg acc "$ref_accepted" '
+        (.sessions[$k] // null) | if type == "object" and .session_id == $sid and .call == $acc and .compaction == "false" then .call else empty end' "$ref_record")" \
+      || { echo "[FAIL] 참조 전달 기록 읽기 실패: $ref_record" >&2; exit 1; }
+    [ -z "$ref_base" ] || ref_omit="$(jq -c --arg k "reviewer-a$attempt_tag" '.sessions[$k].blocks // []' "$ref_record")" \
+      || { echo "[FAIL] 참조 전달 기록 읽기 실패: $ref_record" >&2; exit 1; }
+  fi
+  reviewer_reference="$(reference_code_render "$ref_blocks" "$ref_omit")" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
+  reviewer_prompt="$(REFERENCE_CODE="$reviewer_reference" DIFF_FILE="$diff_file" STATUS_FILE="$status_file" WORK_DIR="$WORK_DIR" \
        WORKER_RESULT="$WORK_DIR/worker-result.json" PREV_CONTEXT="$prev_context" REVIEWER_CONTRACT_VERSION="$REVIEWER_CONTRACT_VERSION" CONVENTIONS_FILE="$CONVENTIONS_REF" \
       render_prompt "$SKILL_DIR/prompts/reviewer.md" '${REFERENCE_CODE} ${DIFF_FILE} ${STATUS_FILE} ${WORK_DIR} ${WORKER_RESULT} ${PREV_CONTEXT} ${REVIEWER_CONTRACT_VERSION} ${CONVENTIONS_FILE}')"
   # 리뷰어 CLI 는 REVIEWER_MODEL 로 라우팅. 결과 JSON 은 $review, 원문은 $review.raw(claude) / $review.events.jsonl + $review.stderr.log(codex).
@@ -507,6 +522,12 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   else
     # native Agent: 1차는 요청 발행 후 exit 42, 재실행 pass 는 캡처된 결과를 물질화해 돌아온다. 요청 발행 뒤 리뷰 입력(승인 지문·계약 문서)이 바뀌었으면 브리지가 불수용한다.
     NATIVE_INPUT_FP="$review_fingerprint|$(printf '%s' "$review_docs" | sha256_stdin)"
+    { if [ -f "$ref_record" ]; then cat "$ref_record"; else printf '{}'; fi; } \
+      | jq --arg l "impl-review-a$attempt_tag-round-$tag" --argjson b "$ref_keys" --argjson o "$ref_omit" --arg base "$ref_base" '
+          .version = 2 | .sessions = (.sessions // {})
+          | .calls[$l] = [$b[] | select(. as $x | any($o[]; .key == $x.key and .sha == $x.sha) | not)]
+          | .bases[$l] = (if $base == "" then null else $base end)' > "$ref_record.tmp" \
+      && mv "$ref_record.tmp" "$ref_record" || { echo "[FAIL] 참조 전달 기록 실패: $ref_record" >&2; exit 1; }
     run_readonly_json_role REVIEWER "reviewer-a$attempt_tag" "impl-review-a$attempt_tag-round-$tag" "$SCHEMA_FILE" "$review" "$reviewer_prompt" "$PROJECT_CONVENTIONS" \
       || exit 1
     NATIVE_INPUT_FP=""
@@ -539,6 +560,23 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   # 재사용되고(claude --resume / codex exec resume), 거부된 응답의 대화는 다음 실행이 잇지 않는다. attempt 가 바뀌면 key 가 바뀌어 fresh 다.
   role_session_accept REVIEWER "reviewer-a$attempt_tag" "impl-review-a$attempt_tag-round-$tag" \
     || { echo "[FAIL] 리뷰어 세션 확정 실패" >&2; exit 1; }
+  # 수용된 호출(저장된 출력 재사용 수용 포함)이 실은 블록을 그 세션 key 에 합친다 — key 가 같으면 이번 sha.
+  # 기록에는 확정된 세션의 실제 ID 와 이번 호출의 압축 관측을 함께 남긴다. 압축·불명이거나 ID 를 읽지 못하면 블록 목록을 비워 다음 라운드가 전문을 싣게 하고,
+  # 직전 기록이 다른 대화의 것이면 이어 붙이지 않는다.
+  if [ -f "$ref_record" ] && jq -e --arg l "impl-review-a$attempt_tag-round-$tag" '.calls | has($l)' "$ref_record" >/dev/null 2>&1; then
+    ref_sid="$(session_identity "reviewer-a$attempt_tag")" || ref_sid=""
+    ref_compaction="$(readonly_role_compaction_state REVIEWER "$review" "reviewer-a$attempt_tag")"
+    jq --arg k "reviewer-a$attempt_tag" --arg l "impl-review-a$attempt_tag-round-$tag" --arg sid "$ref_sid" --arg comp "$ref_compaction" '
+        .version = 2
+        | (.sessions[$k] // null) as $prev
+        | (if ($prev | type) == "object" and $prev.session_id == $sid and $prev.compaction == "false" and (.bases[$l] // null) == $prev.call then ($prev.blocks // []) else [] end) as $kept
+        | .sessions[$k] = {session_id:(if $sid == "" then null else $sid end), compaction:$comp, call:$l,
+            blocks:(if $sid == "" or $comp != "false" then []
+                    else reduce .calls[$l][] as $c ($kept; if any(.[]; .key == $c.key) then map(if .key == $c.key then $c else . end) else . + [$c] end) end)}' \
+      "$ref_record" > "$ref_record.tmp" \
+      && mv "$ref_record.tmp" "$ref_record" || { echo "[FAIL] 참조 전달 기록 실패: $ref_record" >&2; exit 1; }
+    echo "참조 전달 기록: 세션 ${ref_sid:-불명} · 압축 $ref_compaction$([ "$ref_compaction" = false ] && [ -n "$ref_sid" ] || printf ' — 다음 라운드는 참조 전문을 싣는다')"
+  fi
 
   # 승인은 verdict 와 issues 가 일치할 때만 인정 (조건부 스키마는 validate_review_output 이 강제) — 저장된 출력을 재사용한 경우에도
   # 아래 승인 지문 재확인을 그대로 거친다(재개 판정이 입력 지문에 승인 지문을 포함해 대조했다)
@@ -610,8 +648,18 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   touch "$WORK_DIR/decisions.md"
   fix_result="$ATTEMPT_DIR/fixer-round-$tag.raw"
   # 소유권 기준선은 시작 시 읽은 BASELINE_TREE 를 쓴다(호출 후 파일을 다시 읽지 않는다). 파일 자체가 바뀌었는지도 본다.
-  fixer_prompt="$(REVIEW_FILE="$prev_review" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" ROUND="$round" BASELINE_TREE="$BASELINE_TREE" CONVENTIONS_FILE="$CONVENTIONS_REF" \
-      render_prompt "$SKILL_DIR/prompts/fixer.md" '${REVIEW_FILE} ${WORK_DIR} ${TEST_CMD} ${ROUND} ${BASELINE_TREE} ${CONVENTIONS_FILE}')"
+  # 수정 뒤 검사 계획(scripts/check-plan.sh — 워커의 check-plan.json 과 따로 attempt 디렉터리에 쓴다). native 재실행 pass 는 요청 발행 때의 블록을 그대로 쓴다(프롬프트 해시 동일)
+  fixer_check_plan=""
+  if native_resume_active FIXER "impl-fix-a$attempt_tag-round-$tag"; then
+    fixer_check_plan="$(native_pre_get fixer_check_plan 2>/dev/null)" || fixer_check_plan=""
+  elif check_plan_enabled || risk_verify_configured; then
+    check_plan_prepare "$ATTEMPT_DIR/check-plan.fixer.json" "" "" with-risk || { echo "[FAIL] 수정자 검사 계획을 만들 수 없다 — $CHECK_PLAN_ERROR" >&2; exit 1; }
+    if [ "$CHECK_PLAN_STATUS" = enabled ]; then
+      fixer_check_plan="$(check_plan_prompt_block "$ATTEMPT_DIR/check-plan.fixer.json" full)" || { echo "[FAIL] 수정자 검사 계획 블록 구성 실패" >&2; exit 1; }
+    fi
+  fi
+  fixer_prompt="$(REVIEW_FILE="$prev_review" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" ROUND="$round" BASELINE_TREE="$BASELINE_TREE" CONVENTIONS_FILE="$CONVENTIONS_REF" CHECK_PLAN="$fixer_check_plan" \
+      render_prompt "$SKILL_DIR/prompts/fixer.md" '${REVIEW_FILE} ${WORK_DIR} ${TEST_CMD} ${ROUND} ${BASELINE_TREE} ${CONVENTIONS_FILE} ${CHECK_PLAN}')"
   # 호출 전 지문(작업 트리 범위 + decisions.md). rc≠0 이어도 허용 범위 안 변경이 있으면 같은 수정자를 다시 부르지 않는다.
   # 호출 전 상태. native Agent 재실행 pass 에서는 Agent 가 이미 코드를 고친 뒤이므로 다시 재지 않고 요청 발행 때 저장한 값을 쓴다 — 아래 index·manifest·기준선·지문 게이트의 기준이 그대로다.
   if native_resume_active FIXER "impl-fix-a$attempt_tag-round-$tag"; then
@@ -630,7 +678,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
     native_pre_begin FIXER && native_pre_put decisions_lines_before "$decisions_lines_before" && native_pre_put index_before "$index_before" \
       && native_pre_put scope_hash_before "$scope_hash_before" && native_pre_put baseline_file_before "$baseline_file_before" \
       && native_pre_put fix_fp_before "$fix_fp_before" && native_pre_put decisions_bytes_before "$decisions_bytes_before" \
-      && native_pre_put decisions_sha_before "$decisions_sha_before" || { echo "[FAIL] 수정자 호출 전 상태 기록 실패" >&2; exit 1; }
+      && native_pre_put decisions_sha_before "$decisions_sha_before" && native_pre_put fixer_check_plan "$fixer_check_plan" || { echo "[FAIL] 수정자 호출 전 상태 기록 실패" >&2; exit 1; }
   fi
   # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — Agent 가 도는 동안 계약 문서·리뷰 JSON 이 바뀌었거나
   # decisions.md 의 기존 내용이 바뀌었거나 수정자 권한 밖 기록이 붙었으면 브리지가 NATIVE_STALE_REQUEST 로 불수용한다. 다른 backend 는 이 값을 쓰지 않는다.

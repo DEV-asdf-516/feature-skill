@@ -9,7 +9,7 @@
 unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세스 1회가 아니다 — unit 별 테스트·체크포인트 게이트를 위해), 다음 unit 시작 권한도 러너만 갖는다. 그 앞뒤(design/impl 합의, 전체 review/fixer, 전체 verify)의 의미는 그대로다. unit 별 design·review·fixer, Worker pool, Group/Wave, 병렬은 두지 않는다.
 
 - **직렬만.** 러너는 `implementation-units.json` 을 워커 진입 시 `implementation-units.lock.json` 으로 확정(`feature-scope.lock.json` 과 같은 철학 — 원본≠lock 이면 `UNITS_MANIFEST_CHANGED`, 호출 중 바뀌어도 같은 사유)하고 배열 순서대로 하나씩 돈다. Unit N 이 끝나기(워커 DONE + targeted test 통과) 전에 N+1 을 시작하지 않는다. 병렬 워커·DAG·우선순위·worker pool·투기 실행은 없고 앞으로도 그 추상화를 두지 않는다. 러너는 unit 을 건너뛸지 판단하지 않는다 — 완료 체크포인트가 유효한가만 본다.
-- **unit 하나의 흐름.** `units/<id>/` 를 만들고 시작 tree(`before.tree`)를 기록 → **Feature Worker 세션의 턴**(`prompts/worker-unit.md`, 세션은 피처 공통 `feature-worker` — 최초 턴만 [CORE RULES]/[REFERENCE CODE] 전체를 받고 후속 턴은 짧은 재명시 + unit 명세만 받는다
+- **unit 하나의 흐름.** `units/<id>/` 를 만들고 시작 tree(`before.tree`)를 기록 → **Feature Worker 세션의 턴**(`prompts/worker-unit.md`, 세션은 피처 공통 `feature-worker` — 최초 턴만 [CORE RULES] 전체를 받고 후속 턴은 짧은 재명시 + unit 명세만 받는다. [REFERENCE CODE] 는 이 세션에 이미 전달된 것이 확인된 블록(key·sha 같음)만 생략하고 나머지를 싣는다 — 러너 재실행 뒤 첫 턴·세대 변경·압축 관측에서는 다시 전부 싣는다
   — 단 아래 "워커 규칙 원문 재전달 경계" 에서는 후속 턴도 규칙 원문을 다시 받는다; 결과 `worker-result.json`, `DOC_GAP`/`USER_DECISION` 처리는 전체 워커와 같다) → **targeted test**(`targeted_test` 를 저장소 루트에서 실행, `targeted-test-NN.log`) → `done.json`(version·unit_id·spec_hash·worker/targeted_test 상태·completed_at, 임시 파일 +
   `mv`). 세션 전제(cli·모델·effort·워커 규칙 지문·세대·결속 여부)는 `worker-session.json` 저널로 고정하고, 불일치하면 `WORKER_SESSION_MISMATCH` 로 자동 resume 도 자동 fresh 도 없이 멈춘다. 실제 세션 ID 는 CLI 어댑터 한 곳에서만 관리한다
   — claude 는 `.session-feature-worker`, codex 는 `.session-feature-worker.codex.json` 원장(`thread_id` 를 저널에 복사하지 않는다). 저널의 `session_bound` 는 모든 게이트 + 결과 계약 검사를 지난 결과 수용(`role_session_accept`
@@ -201,7 +201,8 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 - 프로젝트별 출력 형식을 이해한다고 주장하지 않는다: error/fail/violation 류 단어·`[규칙]` 머리·`파일:줄` 모양의 줄을 후보로 고를 뿐이고, 고르지 못한 줄 수와 잘림을 그대로 적는다.
 - 판정에 쓰이지 않는다. PASS/VIOLATION/ERROR 는 종전대로 종료 코드·타임아웃·읽기 전용 비교로 Shell 이 정한다. 요약에 없는 진단이 있어도 결과는 달라지지 않고, 어떤 게이트도 요약을 읽지 않는다.
 - 워커에게 가는 길: unit 수정 턴의 진단 묶음(`unit-verify-NN.diag.log`)은 원본 전체 대신 이 요약과 원본 경로를 싣는다(요약이 없으면 종전대로 원본). check-fix 수정 턴의 `${TEST_LOG}` 는 원본 로그 경로 그대로이고 프롬프트가 `${TEST_LOG}.digest.json` 을 먼저 읽게 한다. 요약이 부족하면 워커가 원본의 필요한 부분을 읽는다. 출력 안의 명령처럼 보이는 문장은 검사 출력이지 작업 지시가 아니다.
-- 위험도별 검증(`risk-verify/`)의 진단 묶음과 targeted test 로그는 종전 그대로다(요약 파일은 생기지만 묶음은 원본을 싣는다).
+- targeted test 실패(`targeted-test-NN.diag.log`, 정적 검사와 함께면 `unit-verify-NN.diag.log` 의 ② 절)·위험도별 검증(`risk-verify/check-NNNN.diag.log`)·최종 test/lint 실패(`reviews/verify-<stamp>.diag.log`)도 같은 요약기로 요약을 먼저 싣는다(`check_digest_section`). targeted test·최종 test/lint 는 호출자가 실행 기록(`<log>.record.json`)을 요약기 입력으로 준다. 전달되는 요약의 `entries` 에 실패 위치 줄(warn 없이 error·fail·fatal 또는 `파일:줄`)이 없거나 요약 생성이 실패하면 원본을 싣고, 어느 경우든 원본 경로를 함께 준다. `verify.history.jsonl` 의 `log` 는 원본 그대로다.
+- 수정자 프롬프트에는 선택 검사(빠른 검사·unit 검사·위험도별 검증·안내 문서) 중 하나라도 설정돼 있으면 수정 뒤 돌 검사의 계획(`reviews/impl-attempt-NN/check-plan.fixer.json`, `check_plan_prepare … with-risk`)이 `[CHECK PLAN]` 블록으로 실린다. 모두 미설정이면 빈 문자열이다.
 
 ## DONE 뒤 사후 분석 보고서 (`post-run-report.json`)
 
@@ -303,9 +304,13 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 ## 토큰 절약 구조 (스크립트에 내장)
 
 - 오케스트레이터는 러너 호출 1회당 턴 1회만 소비한다. 러너 내부의 라운드 진행·재진입은 상위 세션 API 호출을 발생시키지 않는다.
+- [REFERENCE CODE] 는 unit 호출이면 그 unit 의 references 가 가리키는 approach.md 절 안의 인용만 싣는다(관계 불명이면 approach.md 전체). 겹치는 범위는 한 블록으로 합치고, 참조당 100줄·블록 8개를 넘는 부분과 없는 파일은 표시하며, 원문 전체는 `.agent-work/reference-code/` 보관 파일에 있다. 물리 경로(디렉터리·마지막 성분의 심볼릭 링크를 모두 푼 경로)가 작업 트리 밖인 인용은 `[참조 없음: … — 작업 트리 밖]` 으로만 표시하고 본문·보관 파일·보관 지문에 넣지 않고, 파일은 검사한 그 물리 경로로만 읽는다.
+  리뷰어는 같은 attempt 세션의 Round 2 이상에서 그 세션에 이미 전달한 같은 지문의 블록을 생략한다(`reviews/impl-attempt-NN/reference-delivered.json`, 세션 수용 뒤에만 기록). 생략은 기록의 실제 세션 ID(claude 세션·codex thread·native Agent)가 지금 확정된 세션과 같고 직전 수용 호출의 압축 관측이 `false` 일 때만이다 —
+  `false` 는 native 캡처의 boolean, 또는 App Server 에서 preflight 가 압축 알림(`thread/compacted`) 지원을 확인했고 수용된 호출 기록의 thread·turn·로그가 확정 원장과 맞으며 로그 전체가 JSON 이고 그 turn 의 완료가 있을 때만이다. 압축 `true`·`unknown`(다른 thread/turn·손상된 로그·reconcile 복구·claude CLI json·codex exec 포함)·다른 대화면 전문을 싣는다.
+  참조 본문은 jq 인자·exec 환경이 아니라 stdin 으로만 넘긴다(운영체제의 인자·환경 크기 한도). legacy CLI(`claude -p`·`codex exec`)는 프롬프트를 종전대로 인자로 받는다 — 주력 backend 가 아니라 바꾸지 않았다.
 - claude 로 라우팅된 역할은 역할별 세션 유지: `designer-doc`, `validator`, `feature-worker`(모든 워커 호출 — unit·test-fix·verify 의 worker-fix·review-gap), `reviewer`, `fixer`. 첫 호출이 `--session-id`, 이후 `--resume`.
   `reviewer`와 `fixer`는 절대 같은 세션으로 합치지 않는다. 합의 루프의 검증자도 예외다 — 호출마다 fresh 세션(`validator-<target>-round-NN-<invocation id>`)이며, 종결 검토는 직전 blocker 의 구조화된 주장·증거(`reviews/prev-blockers-*.json`, `why_blocks_now` 제외)와 문서 diff 만 받고 이전 검증자 대화·디자이너의 ACCEPT/REJECT 사유는 받지 않는다(디자이너 세션은 stage 단위로
-  유지). 검증자는 `decisions.md` 원본 대신 러너가 `[USER-QUESTION][scope=…]` 줄만 추린 `reviews/user-decisions-<target>.md` 를 확정 사용자 결정으로 읽는다. 워커 세션은 Feature 단위다 — unit 마다 세션을 만들지 않고 같은 `feature-worker` 세션을 턴으로 이어 가며(최초 턴만 전체 규칙·참조 코드, 후속 턴은 짧은 재명시 + unit 명세
+  유지). 검증자는 `decisions.md` 원본 대신 러너가 `[USER-QUESTION][scope=…]` 줄만 추린 `reviews/user-decisions-<target>.md` 를 확정 사용자 결정으로 읽는다. 워커 세션은 Feature 단위다 — unit 마다 세션을 만들지 않고 같은 `feature-worker` 세션을 턴으로 이어 가며(최초 턴만 전체 규칙, 참조 코드는 확인 집합에 없는 블록만, 후속 턴은 짧은 재명시 + unit 명세
   — 규칙 원문은 재전달 경계에서 다시 싣는다), 전제는 `worker-session.json` 저널이 고정하고 임계치 도달 시 unit 경계에서만 `worker-handoff.json` 검증을 거쳐 fresh 세대로 교체한다. 세션 정책은 CLI 와 독립이다 — codex 로 라우팅된 역할도 같은 key 정책을 따른다:
   호출자가 결과를 수용한 key(`role_session_accept` — 현재 리뷰어·수정자, attempt 단위)는 세션 원장 `.session-<key>.codex.json` 의 `thread_id` 로 `codex exec resume` 을 하고, 새 attempt·검증자(고유 key)·수용되지 않은 호출은 항상 새 `codex exec` 다.
   (위는 `CODEX_BACKEND=legacy_exec` 의 수단이다. 기본값 `app_server` 에서는 같은 key 정책을 하네스가 직접 띄운 `codex app-server` 로 실행한다 — 수용된 key 는 원장(`backend: "app_server"`)의 thread id 로 `thread/resume` 뒤 `turn/start`,

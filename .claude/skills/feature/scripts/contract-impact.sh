@@ -109,6 +109,7 @@ contract_impact_changed_blocks() { # unit-id
 }
 contract_impact_report() {
   local t note invalid="" id ud st blocks later seen u rerun="" confirm="" progressed="" first_rerun="" has_design done_state=0 missing_gates=""
+  local checkpoint="$WORK_DIR/review-impl.json" approval reasons="" cur_docs doc_names re_review
   [ -f "$STATE" ] && jq -e '.status=="DONE"' "$STATE" >/dev/null 2>&1 && done_state=1
   if [ "$done_state" -eq 1 ]; then
     echo "[CONTRACT IMPACT] 읽기 전용 미리 보기 — 모델·검사 명령 0회, run-state·체크포인트 불변. 이 피처는 이미 DONE 이다($ROOT/$WORK_DIR)"
@@ -130,6 +131,25 @@ contract_impact_report() {
     fi
     echo "  $t: $note"
   done
+  echo "■ 리뷰 승인"
+  if [ ! -f "$checkpoint" ] || ! jq -e '.next_step=="APPROVE"' "$checkpoint" >/dev/null 2>&1; then
+    approval=none; echo "  승인 없음 — 저장된 구현 리뷰 승인이 없다"
+  elif impl_approval_current; then
+    approval=valid; echo "  유효 — 코드·계약 문서·계약 버전이 승인 당시와 같다(리뷰어 재호출 없음)"
+  else
+    approval=invalid
+    jq -e --argjson v "$REVIEWER_CONTRACT_VERSION" --argjson cv "$REVIEW_CHECKPOINT_VERSION" --argjson kv "$REVIEW_CHECKER_VERSION" \
+      '.version==$cv and .contract_version==$v and .checker_version==$kv' "$checkpoint" >/dev/null 2>&1 || reasons="계약·검사기 버전 다름"
+    [ "$(jq -r '.worktree_fingerprint // ""' "$checkpoint")" = "$(compute_approval_fingerprint 2>/dev/null)" ] || reasons="$reasons${reasons:+ ; }코드(승인 지문) 변경"
+    if ! review_approval_docs_current "$checkpoint"; then
+      cur_docs="$(review_contract_docs_json approval)" || cur_docs='{}'
+      doc_names="$(jq -r --argjson b "$cur_docs" '(.contract_docs_sha256 // {}) as $a | [($a + $b) | keys[] | select($a[.] != $b[.])] | join(", ")' "$checkpoint")"
+      reasons="$reasons${reasons:+ ; }계약 문서 변경: $doc_names"
+    fi
+    echo "  무효 — ${reasons:-승인 기록 불일치} → 재실행하면 리뷰어가 새 attempt 로 다시 돈다(유료 호출)"
+  fi
+  echo "  최종 테스트·린트는 성공 캐시가 없다 — 리뷰 승인 뒤 매번 다시 돈다"
+  echo "  측정 결과·관찰·진행 메모는 합의 문서가 아닌 별도 파일(예: $WORK_DIR/notes.md — 어떤 지문에도 들어가지 않는다)에 적는다"
   if [ ! -f "$UNITS_MANIFEST_LOCK" ] && ! units_manifest_present; then
     echo "■ 구현 단위: 없음 — 워커 진입 전이다. 문서 수정은 unit 재실행을 일으키지 않는다"; return 0
   fi
@@ -194,9 +214,11 @@ contract_impact_report() {
     done
     echo "  전역 입력(request.md·conventions.md·unit 태그 없는 [USER-QUESTION] 줄 — [units=<id>] 로 묶인 줄은 그 unit 의 계약): 바뀌면 완료 unit 마다 사용자의 영향 확정이 필요하다"
   fi
-  echo "  측정 결과·관찰·진행 메모는 합의 문서가 아닌 별도 파일(예: $WORK_DIR/notes.md — 어떤 지문에도 들어가지 않는다)에 적는다"
-  echo "■ 요약: 검증자 재합의 ${invalid:-없음 }/ 워커 재실행 unit ${rerun:-없음 }/ 사용자 영향 확정 필요 unit ${confirm:-없음}"
-  if [ "$done_state" -eq 1 ] && [ -n "$invalid$rerun$confirm" ]; then
+  if [ "$approval" = none ]; then re_review="승인 전"
+  elif [ "$approval" = invalid ] || [ -n "$rerun" ]; then re_review="있음"
+  else re_review="없음"; fi
+  echo "■ 요약: 검증자 재합의 ${invalid:-없음 }/ 워커 재실행 unit ${rerun:-없음 }/ 사용자 영향 확정 필요 unit ${confirm:-없음} / 리뷰 재호출 $re_review"
+  if [ "$done_state" -eq 1 ] && { [ -n "$invalid$rerun$confirm" ] || [ "$approval" = invalid ]; }; then
     echo "  [DONE] 위 항목은 잠재적 영향이다 — run-state 가 DONE 이라 일반 재실행은 이 가운데 아무것도 다시 돌리지 않는다(모델 0회). 즉 지금의 문서 변경은 재실행으로 구현에 반영되지 않고, 완료된 구현은 변경 전 문서를 기준으로 한다. 의도한 변경이 아니면 문서를 원문으로 되돌린 뒤 이 명령으로 다시 확인한다. 변경을 구현에 반영해야 하면 러너가 DONE 을 스스로 풀지 않으므로 위 범위를 사용자에게 알리고 결정을 받는다"
   elif [ "$done_state" -eq 1 ]; then
     echo "  [DONE] 문서는 완료 당시 계약 그대로다 — 일반 재실행도 모델 0회로 즉시 끝난다"

@@ -50,6 +50,26 @@ claude_session_commit() {
 session_exists() { # key
   [ -f "$WORK_DIR/.session-$1" ] || [ -f "$WORK_DIR/.session-$1.codex.json" ] || [ -f "$WORK_DIR/.session-$1.native.json" ]
 }
+# 이 key 의 '확정된' 세션이 가리키는 실제 대화 ID(backend 접두어 포함: claude:<uuid> / codex:<thread id> / native:<agent id>). 없거나 읽지 못하면 빈 출력·1.
+# 같은 key 에 다른 대화가 결속되면 값이 바뀐다 — key 이름이 아니라 실제 대화에 결속해야 하는 기록(참조 블록 전달 기록)이 쓴다.
+session_identity() { # key
+  local f="$WORK_DIR/.session-$1" id=""
+  if [ -f "$f" ]; then id="$(cat "$f")" && [ -n "$id" ] && id="claude:$id"
+  elif [ -f "$f.codex.json" ]; then id="$(jq -r '.thread_id // empty' "$f.codex.json")" && [ -n "$id" ] && id="codex:$id"
+  elif [ -f "$f.native.json" ]; then id="$(jq -r '.agent_id // empty' "$f.native.json")" && [ -n "$id" ] && id="native:$id"
+  fi
+  [ -n "$id" ] || return 1
+  printf '%s' "$id"
+}
+
+session_last_accepted_label() { # key
+  local f="$WORK_DIR/.session-$1" label=""
+  if [ -f "$f.codex.json" ]; then label="$(jq -r '.last_accepted_label // empty' "$f.codex.json")"
+  elif [ -f "$f.native.json" ]; then label="$(jq -r '.last_accepted_label // empty' "$f.native.json")"
+  fi
+  [ -n "$label" ] || return 1
+  printf '%s' "$label"
+}
 
 # 역할이 결속되는 계약 버전 — 원장의 세션이 '어느 계약 아래의 대화'인지 기록·대조한다. 계약이 바뀌면 이전 세션은 무효다.
 role_contract_version() { # ROLE → 버전 문자열(계약 없는 역할은 빈 값)

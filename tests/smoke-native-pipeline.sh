@@ -14,6 +14,7 @@
 #   P3. R22 — native 리뷰어 DOC_GAP → NEED_USER(REVIEW_DOC_GAP) → 사용자 답 + approach.md 반영 → review-gap 워커(unit 밖 호출 지점, 같은 워커 Agent 재개)
 #       → 새 리뷰 시도 → APPROVE → DONE. 검증자·디자이너 재호출 없음.
 #   P4. 수정자 실행 중 계약 문서·리뷰 JSON 변경, decisions.md 의 기존 내용 변경·수정자 권한 밖 기록 추가 → NATIVE_STALE_REQUEST. 정상 ACCEPT/REJECT 추가는 수용.
+#   P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false) 과 기록의 Agent 불일치 → Round 2 참조 전문 / 전문 / 생략 / 전문, 전달 기록은 실제 Agent ID·압축 상태에 결속, 재실행 pass 수용.
 # R21(codex resume thread id·marker)은 이 변경이 건드리지 않는 codex 경로다 — tests/smoke-codex-resume.sh 가 그대로 본다.
 # =============================================================
 set -u
@@ -62,6 +63,7 @@ git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baselin
 mkdir -p .agent-work/reviews
 for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
 printf '\n## 01\nunit 01 contract\n' >> .agent-work/implementation.md
+printf '\n- 참조 `src/a.txt:L1-L2`\n' >> .agent-work/approach.md   # 리뷰어 라운드 참조 생략(P1)
 : > .agent-work/decisions.md
 printf '{"version":1,"files":["src/a.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
 cat > .agent-work/implementation-units.json <<EOF
@@ -88,7 +90,7 @@ req_count() { ls "$ND/requests"/*.json 2>/dev/null | wc -l | tr -d ' '; }
 # SIM_DENY(거부 사유): 이 스킬의 훅은 통과시켰지만 다른 PreToolUse 훅이 같은 호출을 거부했다 — 메인 전사에 거부 결과만 남고 Agent 는 실행되지 않는다.
 SIM_OUT=""; SIM_LAST_AGENT=""; SIM_LAST_TOOL=""; SIM_SEQ=0; SIM_TU=""
 MAIN_TR="$TMP/transcripts/main-sess-main.jsonl"; mkdir -p "$TMP/transcripts"; : > "$MAIN_TR"
-sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY
+sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY SIM_COMPACT(전사에 컨텍스트 압축 기록)
   local req report="$1" prompt aid tr model effort intent tool
   req="$(req_file)"; intent="$(jq -r '.session_intent' "$req")"
   SIM_SEQ=$((SIM_SEQ + 1)); SIM_TU="toolu_sim_$SIM_SEQ"
@@ -128,6 +130,7 @@ sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY
     else
       jq -nc --arg p "$prompt" --arg a "$aid" '{type:"user", agentId:$a, sessionId:"sess-main", message:{role:"user", content:$p}}'
     fi
+    [ -z "${SIM_COMPACT:-}" ] || jq -nc --arg a "$aid" '{type:"system", subtype:"compact_boundary", agentId:$a, sessionId:"sess-main", compactMetadata:{trigger:"auto", preTokens:150000}}'
     jq -nc --arg a "$aid" --arg m "$model" --arg e "$effort" --arg r "$report" --arg n "$RANDOM" \
       '{type:"assistant", agentId:$a, sessionId:"sess-main", requestedModel:$m, effort:$e, message:{id:("m-" + $a + "-" + $n), model:$m, stop_reason:"tool_use", usage:{input_tokens:5, cache_read_input_tokens:2000, cache_creation_input_tokens:0, output_tokens:70}, content:[{type:"tool_use", name:"SubagentHandback", input:{message:$r}}]}}'
   } >> "$tr"
@@ -167,12 +170,19 @@ jq -e '.active==false' .agent-work/check-fix.pending.json >/dev/null 2>&1 && [ -
   || fail "P1: check-fix 턴이 확정되지 않음(진행 기록·결과·한도)"
 idle_rerun "P1/리뷰어 R1"
 [ "$(ls -d .agent-work/reviews/impl-attempt-* | wc -l | tr -d ' ')" = 1 ] || fail "P1: 리뷰어 Round 1 재실행이 attempt 를 올림: $(ls -d .agent-work/reviews/impl-attempt-*)"
+grep -q '^--- src/a.txt:L1-L2 \[인용: src/a.txt:L1-L2\]' "$(req_get '.prompt_path')" && ! grep -qF '[이미 이 세션에 전달한 블록' "$(req_get '.prompt_path')" \
+  || fail "P1: 리뷰어 Round 1 payload 에 참조 블록 본문이 없음"
 sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "P1: 리뷰어 R1 dispatch 실패"; reviewer_agent="$SIM_LAST_AGENT"
 run; expect_req FIXER "|impl-fix-a01-round-01" NEW "P1/수정자"
 idle_rerun "P1/수정자"
 SIM_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "P1: 수정자 dispatch 실패"
 run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P1/리뷰어 R2"
 [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "P1: 리뷰어 Round 2 가 같은 Agent 재개가 아님"
+# Round 2(같은 attempt 세션 RESUME): Round 1 이 실은 같은 지문의 블록은 생략 안내만 — 기록은 Round 1 세션 수용 뒤에 세션 key 로 합쳐졌다
+! grep -q '^--- src/a.txt:L1-L2 ' "$(req_get '.prompt_path')" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$(req_get '.prompt_path')" \
+  || fail "P1: 리뷰어 Round 2 payload 가 같은 블록을 생략 안내로 대신하지 않음"
+jq -e --arg sid "native:$reviewer_agent" '.sessions["reviewer-a01"] | .session_id == $sid and .compaction == "false" and (.blocks | map(.key)) == ["src/a.txt:L1-L2"]' .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null \
+  || fail "P1: reference-delivered.json 의 세션 기록에 Round 1 블록이 없음: $(cat .agent-work/reviews/impl-attempt-01/reference-delivered.json)"
 grep -q '수정자 호출 중 작업 트리 변경 흔적 감지' "$TMP/run.log" && fail "P1: 수정자의 native 재실행 pass 가 '호출 중 죽음'으로 오판됨"
 sim_agent "$APPROVE_JSON" || fail "P1: 리뷰어 R2 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P1: DONE 이 아님 (rc $RC, $(status) / $(reason))"
@@ -211,6 +221,39 @@ n="$(req_count)"
 run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_OUTPUT_INVALID ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
   || fail "P2: 재실행이 리뷰어를 다시 부르거나 다른 사유로 끝남 (rc $RC, $(reason), 요청 $n→$(req_count)개)"
 pass "P2. R20 — native 리뷰어의 계약 위반 출력 → REVIEW_OUTPUT_INVALID, 재실행은 새 요청 0개로 같은 진단"
+
+# ================= P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false)에 따른 Round 2 참조 전달 =================
+# 판정은 Round 1 수용 때 남긴 기록과 확정된 세션 원장으로만 한다 — Round 2 는 재실행 pass 에서 요청 발행 때와 같은 프롬프트로 수용돼야 한다(NATIVE_STALE_REQUEST 없음).
+for mode in true missing false other-session stale-call; do
+  to_reviewer_r1 "P7/$mode"
+  SIM_COMPACT="$([ "$mode" != true ] || echo 1)" sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "P7/$mode: 리뷰어 R1 dispatch 실패"; reviewer_agent="$SIM_LAST_AGENT"
+  cap=".agent-work/native-agent/results/$(req_get '.request_id').capture.json"
+  jq -e --argjson c "$([ "$mode" = true ] && echo true || echo false)" '.compaction_observed == $c' "$cap" >/dev/null || fail "P7/$mode: 캡처의 compaction_observed 전제가 다름: $(jq -c '.compaction_observed' "$cap")"
+  if [ "$mode" = missing ]; then jq 'del(.compaction_observed)' "$cap" > "$cap.tmp" && mv "$cap.tmp" "$cap"; fi
+  run; expect_req FIXER "|impl-fix-a01-round-01" NEW "P7/$mode/수정자"
+  want="$mode"; [ "$mode" != missing ] || want=unknown; case "$mode" in other-session|stale-call) want=false;; esac
+  jq -e --arg sid "native:$reviewer_agent" --arg c "$want" '.sessions["reviewer-a01"] | .session_id == $sid and .compaction == $c
+      and (.blocks | map(.key)) == (if $c == "false" then ["src/a.txt:L1-L2"] else [] end)' .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null \
+    || fail "P7/$mode: 참조 전달 기록이 다름(기대 Agent $reviewer_agent, 압축 $want): $(jq -c '.sessions' .agent-work/reviews/impl-attempt-01/reference-delivered.json)"
+  # other-session: 기록이 다른 대화(같은 key 에 결속된 이전 Agent)의 것이면 압축이 없었어도 생략하지 않는다
+  if [ "$mode" = other-session ]; then rec=.agent-work/reviews/impl-attempt-01/reference-delivered.json; jq '.sessions["reviewer-a01"].session_id = "native:agent-previous"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"; fi
+  # stale-call: 원장은 이후 호출을 수용했는데 기록 갱신 전에 멈춘 경우 — 기록의 호출이 원장의 마지막 수용 호출과 다르면 생략하지 않는다
+  if [ "$mode" = stale-call ]; then rec=.agent-work/reviews/impl-attempt-01/reference-delivered.json; jq '.sessions["reviewer-a01"].call = "impl-review-a01-round-00"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"; fi
+  SIM_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "P7/$mode: 수정자 dispatch 실패"
+  run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P7/$mode/리뷰어 R2"
+  [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "P7/$mode: 리뷰어 Round 2 가 같은 Agent 재개가 아님"
+  pp="$(req_get '.prompt_path')"
+  if [ "$mode" = false ]; then
+    ! grep -q '^--- src/a.txt:L1-L2 ' "$pp" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$pp" || fail "P7/false: 압축 없음이 확인됐는데 Round 2 가 같은 블록을 다시 실음"
+  else
+    grep -q '^--- src/a.txt:L1-L2 \[인용: src/a.txt:L1-L2\]' "$pp" && ! grep -qF '[이미 이 세션에 전달한 블록' "$pp" || fail "P7/$mode: 압축·불명인데 Round 2 가 참조 전문을 싣지 않음"
+  fi
+  sim_agent "$APPROVE_JSON" || fail "P7/$mode: 리뷰어 R2 dispatch 실패"
+  run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P7/$mode: Round 2 가 재실행 pass 에서 수용되지 않음 (rc $RC, $(status) / $(reason))"
+  ! grep -q 'NATIVE_STALE_REQUEST' "$TMP/run.log" || fail "P7/$mode: 재실행 pass 가 다른 프롬프트를 렌더링함(NATIVE_STALE_REQUEST)"
+done
+pass "P7. 리뷰어 R1 압축 true·캡처에 없음·기록이 다른 Agent 의 것·기록의 호출이 마지막 수용 호출과 다름 → R2 참조 전문 / false → 생략 안내, 기록은 실제 Agent ID 와 압축 상태에 결속, R2 는 재실행 pass 에서 그대로 수용"
+
 
 # ================= P4. 수정자 실행 중 계약 입력·decisions.md 변경 =================
 # 수정자 프롬프트는 문서·리뷰 JSON 을 경로로만 가리킨다 — 재실행 pass 의 프롬프트 해시는 내용 변경을 못 본다. 요청에 저장한 불변 입력 지문으로 대조한다.
