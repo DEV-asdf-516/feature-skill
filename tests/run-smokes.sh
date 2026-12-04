@@ -37,10 +37,16 @@ export -f run_one
 
 tests="$(list "$@")"
 [ -n "$tests" ] || { echo "실행할 스모크가 없다(패턴: $*)" >&2; exit 1; }
+# 알파벳 순으로 넘기면 오래 걸리는 스모크가 늦게 시작해 혼자 꼬리를 늘린다 — 직전 실행 시간이 긴 것부터(기록 없는 새 스모크는 맨 앞) 넘긴다
+TIMINGS="$ROOT/.agent-work/smoke-timings.tsv"
+tests="$(printf '%s\n' "$tests" | awk -v f="$TIMINGS" 'BEGIN { while ((getline l < f) > 0) { split(l, a, "\t"); t[a[1]] = a[2] } }
+  { print (($0 in t) ? t[$0] : 999999) "\t" $0 }' | sort -t$'\t' -k1,1nr | cut -f2)"
 start="$(date +%s)"
 echo "스모크 $(printf '%s\n' "$tests" | wc -l | tr -d ' ')개, 동시 ${JOBS}개 — 로그: ${LOGS}"
 printf '%s\n' "$tests" | xargs -P "$JOBS" -I{} bash -c 'run_one "$1" "$2"' _ {} "$LOGS"
 
+mkdir -p "$(dirname "$TIMINGS")" && { [ ! -f "$TIMINGS" ] || cat "$TIMINGS"; awk '{ sub(/s$/, "", $3); print $2 "\t" $3 }' "$LOGS/summary.txt"; } \
+  | awk -F'\t' '{ t[$1] = $2 } END { for (k in t) print k "\t" t[k] }' > "$TIMINGS.tmp" && mv "$TIMINGS.tmp" "$TIMINGS"
 fails="$(grep -c '^FAIL ' "$LOGS/summary.txt" || true)"
 echo "----"
 echo "통과 $(grep -c '^PASS ' "$LOGS/summary.txt" || true) / 실패 $fails / $(( $(date +%s) - start ))s"

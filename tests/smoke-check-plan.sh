@@ -15,7 +15,7 @@
 #   P6. 같은 unit 의 후속(수정) 턴은 전문 대신 경로·변경 없음 한 줄을 받고(계획이 바뀌면 변경 표시 + 전문), 다른 unit 의 첫 턴은 그 unit 의 계획을 받는다. 워커 세션은 하나 그대로(세대 1).
 #       검사 설정이 바뀌면 다음 계획에 changed_since_previous 가 선다
 #   P7. check-fix 수정 턴: 프롬프트의 진단 경로는 종전 그대로(원본 로그)이고 요약 파일이 그 옆에 있다. 새 수정 턴·새 리뷰어 호출이 생기지 않는다
-#   native 요청의 재실행 pass(exit 42)와 계획·설정 변경은 tests/smoke-native-worker.sh 의 K 가 본다.
+#   native 요청의 재실행 pass(exit 42)와 계획·설정 변경은 tests/smoke-native-worker-guards.sh 의 K 가 본다.
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT
