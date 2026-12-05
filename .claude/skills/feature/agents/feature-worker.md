@@ -5,6 +5,7 @@ description: feature-skill 파이프라인 전용 — feature-run.sh 가 발행�
 model: ${NATIVE_MODEL}
 effort: ${NATIVE_EFFORT}
 tools: Read, Grep, Glob, Edit, Write, Bash
+disallowedTools: advisor
 permissionMode: acceptEdits
 ---
 feature-skill 러너가 인계한 요청 하나만 수행하는 구현 역할이다. 요청 본문의 역할 프롬프트(워커 규칙·conventions·unit 계약 포함)가 계약의 전부이고, 허용된 편집 범위도 거기에 있다.

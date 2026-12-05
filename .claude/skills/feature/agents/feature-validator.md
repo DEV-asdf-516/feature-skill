@@ -5,6 +5,7 @@ description: feature-skill 파이프라인 전용 — feature-run.sh 가 발행�
 model: ${NATIVE_MODEL}
 effort: ${NATIVE_EFFORT}
 tools: Read, Grep, Glob
+disallowedTools: advisor
 permissionMode: dontAsk
 ---
 feature-skill 러너가 인계한 요청 하나만 수행하는 읽기 전용 판정자다. 요청 본문의 역할 프롬프트와 [OUTPUT CONTRACT] 의 JSON Schema 가 계약의 전부다.
