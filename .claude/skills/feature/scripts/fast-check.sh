@@ -297,6 +297,109 @@ _risk_verify_post() { # result-json-path
   fi
 }
 
+# bounded_group_run <label> <timeout_sec> <grace_sec> <timeout_marker> <log> <cwd> <cmd...> — 한도 있는 실행의 공용 헬퍼(검사·targeted test·verify 가 함께 쓴다).
+# 명령을 자기 프로세스 그룹(pgid = 명령 pid)에서 띄우고, 감시자가 한도를 넘기면 표식을 남기고 그룹에 TERM → 유예 → KILL 한다.
+# (bash 의 job control 을 띄우는 한 줄 동안만 켠다. setsid 로 그룹을 벗어난 프로세스는 잡지 못한다.)
+# 유예는 grace_sec 와, 감싸는 실행기가 물려준 정리 예산 CLEANUP_GRACE_TICKS(0.1초 단위, 양의 정수가 아니면 무시) 중 짧은 쪽이다. 명령에는 그 절반(최소 1)을
+# CLEANUP_GRACE_TICKS 로 물려준다 — 실행기 종류와 관계없이 안쪽 실행기가 바깥보다 먼저 자기 그룹을 정리하게 하는 공통 계약이다(tests/run-smokes.sh 도 같다).
+# 결과: BOUNDED_EXIT_CODE(명령의 종료 코드) · BOUNDED_TIMED_OUT(0/1 — 표식 존재) · BOUNDED_GROUP_CLEANUP(cleared|left|not_applicable). 반환은 항상 0.
+# 이 셸이 TERM/INT/HUP 을 받으면 띄운 그룹과 감시자를 정리한 뒤 128+신호번호로 끝난다(러너의 EXIT trap 이 그대로 돈다). trap 은 그룹·감시자를 띄우기 전에 건다.
+# 처리기가 직접 판정한다 — 두 PID 를 등록해 무장(_BOUNDED_ARMED)한 뒤의 신호는 처리기가 그 자리에서 정리·종료하고(wait 중이어도 미뤄지지 않는다),
+# 무장 전의 신호는 신호번호만 기록했다가 두 PID 를 등록한 직후의 확인이 같은 절차로 정리한다. 무장은 trap 을 푸는 순간까지 유지하고,
+# 정리 대상은 따로 줄인다 — 감시자 PID 는 TERM 을 보낸 직후(회수 전) 비우고, 명령 그룹 PID 는 trap 을 풀 때까지 둔다.
+# 정리를 시작하면 이 셸이 끝날 때까지 추가 TERM/INT/HUP 은 빈 처리기로 삼킨다 — trap 을 풀면 bash 4 이상에서 두 번째 신호에 정리 도중 죽어 그룹·감시자가 남고,
+# 무시('')로 두면 EXIT trap 이 띄우는 자식까지 그 신호를 무시하게 된다.
+# 정상 종료(한도 안에서 리더가 끝남)에서는 그룹을 정리하지 않는다 — 명령이 배경에 남긴 자식은 BOUNDED_GROUP_CLEANUP=not_applicable 인 채로 남는다.
+_BOUNDED_PID=""; _BOUNDED_DOG=""; _BOUNDED_TICKS=0; _BOUNDED_SIG=""; _BOUNDED_ARMED=""
+_bounded_leader_running() { # pid — 끝났거나(좀비 포함) 없으면 1
+  local st; st="$(ps -o stat= -p "$1" 2>/dev/null)"
+  case "$st" in ''|Z*) return 1;; esac
+}
+_bounded_group_gone_wait() { # pgid [틱] — 사라질 때까지 최대 틱×0.1초(기본 50 = 5초). 남으면 1
+  local tries=0 max="${2:-50}"
+  while kill -0 -- "-$1" 2>/dev/null && [ "$tries" -lt "$max" ]; do sleep 0.1; tries=$((tries + 1)); done
+  ! kill -0 -- "-$1" 2>/dev/null
+}
+_bounded_signal_exit() { # 기록된 신호(_BOUNDED_SIG)에 맞춰 등록된 그룹·감시자를 정리하고 끝낸다
+  local sig="$_BOUNDED_SIG" pid="$_BOUNDED_PID" tries=0 ticks="$_BOUNDED_TICKS"
+  trap ':' TERM INT HUP
+  if [ -n "$pid" ]; then
+    kill -TERM -- "-$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null
+    while _bounded_leader_running "$pid" && [ "$tries" -lt "$ticks" ]; do sleep 0.1; tries=$((tries + 1)); done
+    if ! _bounded_leader_running "$pid"; then wait "$pid" 2>/dev/null; _bounded_group_gone_wait "$pid" $((ticks - tries)) || :; fi
+    kill -KILL -- "-$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    _bounded_group_gone_wait "$pid" || echo "[WARN] 신호로 끝나는 중 프로세스 그룹($pid)이 남아 있다 — 직접 확인하라" >&2
+  fi
+  [ -z "$_BOUNDED_DOG" ] || { kill -TERM "$_BOUNDED_DOG" 2>/dev/null; wait "$_BOUNDED_DOG" 2>/dev/null; }
+  exit $((128 + sig))
+}
+_bounded_on_signal() { # 신호번호 — 무장했으면 바로 정리·종료, 아니면 번호만 기록한다
+  _BOUNDED_SIG="$1"
+  [ -z "$_BOUNDED_ARMED" ] || _bounded_signal_exit
+}
+bounded_group_run() {
+  local label="$1" timeout="$2" grace="$3" marker="$4" log="$5" cwd="$6" cmd_pid dog_pid nap monitor_was_on=0 ticks child_ticks
+  shift 6
+  ticks=$((grace * 10))
+  case "${CLEANUP_GRACE_TICKS:-}" in
+    ''|*[!0-9]*) ;;
+    *) [ "$((10#$CLEANUP_GRACE_TICKS))" -eq 0 ] || [ "$((10#$CLEANUP_GRACE_TICKS))" -ge "$ticks" ] || ticks=$((10#$CLEANUP_GRACE_TICKS));;
+  esac
+  child_ticks=$((ticks / 2)); [ "$child_ticks" -ge 1 ] || child_ticks=1
+  BOUNDED_EXIT_CODE=0; BOUNDED_TIMED_OUT=0; BOUNDED_GROUP_CLEANUP=not_applicable
+  _BOUNDED_PID=""; _BOUNDED_DOG=""; _BOUNDED_SIG=""; _BOUNDED_ARMED=""; _BOUNDED_TICKS="$ticks"
+  trap '_bounded_on_signal 15' TERM; trap '_bounded_on_signal 2' INT; trap '_bounded_on_signal 1' HUP
+  case "$-" in *m*) monitor_was_on=1;; esac
+  set -m
+  ( cd "$cwd" && export CLEANUP_GRACE_TICKS="$child_ticks" && exec "$@" ) > "$log" 2>&1 < /dev/null &
+  cmd_pid=$!
+  [ "$monitor_was_on" = 1 ] || set +m
+  # 감시자: 한도가 지나면 표식 파일을 남기고 그룹 전체에 TERM, 유예 뒤 KILL. 표준 입출력을 끊어 러너의 tee 파이프를 붙잡지 않는다.
+  ( set +e
+    trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+    sleep "$timeout" & nap=$!; wait "$nap" || exit 0
+    : > "$marker"
+    kill -TERM -- "-$cmd_pid" 2>/dev/null; kill -TERM "$cmd_pid" 2>/dev/null
+    sleep "$((ticks / 10)).$((ticks % 10))" & nap=$!; wait "$nap" || exit 0
+    kill -KILL -- "-$cmd_pid" 2>/dev/null; kill -KILL "$cmd_pid" 2>/dev/null
+  ) > /dev/null 2>&1 < /dev/null &
+  dog_pid=$!
+  _BOUNDED_PID="$cmd_pid"; _BOUNDED_DOG="$dog_pid"; _BOUNDED_ARMED=1
+  [ -z "$_BOUNDED_SIG" ] || _bounded_signal_exit
+  wait "$cmd_pid" 2>/dev/null; BOUNDED_EXIT_CODE=$?
+  kill -TERM "$dog_pid" 2>/dev/null; _BOUNDED_DOG=""; wait "$dog_pid" 2>/dev/null
+  if [ -f "$marker" ]; then
+    BOUNDED_TIMED_OUT=1
+    # 명령 본체가 TERM 으로 끝나면 위에서 감시자를 멈췄으므로 감시자의 KILL 단계는 실행되지 않는다. 리더가 먼저 끝나도(셸 래퍼) 같은 그룹의 안쪽 실행기가
+    # 자기 그룹을 정리하도록 그룹 전체가 빠지기를 유예만큼 기다린 뒤, 남은 것(TERM 을 무시한 자식)을 KILL 하고 사라질 때까지(최대 5초) 기다린다 — 호출자의 사후 판정은 정리가 끝난 뒤여야 한다.
+    _bounded_group_gone_wait "$cmd_pid" "$ticks" || :
+    kill -KILL -- "-$cmd_pid" 2>/dev/null
+    if _bounded_group_gone_wait "$cmd_pid"; then
+      BOUNDED_GROUP_CLEANUP=cleared
+    else
+      BOUNDED_GROUP_CLEANUP=left
+      echo "[WARN] [$label] 타임아웃 뒤에도 검사 프로세스 그룹($cmd_pid)이 남아 있다 — 직접 확인하라" >&2
+    fi
+  fi
+  trap - TERM INT HUP
+  _BOUNDED_ARMED=""; _BOUNDED_PID=""
+  return 0
+}
+
+# test_outcome_classify — 직전 bounded_group_run 결과(BOUNDED_*)를 한 회차의 결과 하나로 정한다(targeted test·최종 verify 공용, 로그 문자열은 보지 않는다).
+# TEST_OUTCOME: PASS|FAIL|TIMEOUT|INCONCLUSIVE · TEST_OUTCOME_CAUSE: watchdog|exit_124|exit_125|signal|빈 값
+test_outcome_classify() {
+  TEST_OUTCOME_CAUSE=""
+  if [ "$BOUNDED_TIMED_OUT" = 1 ] || [ "$BOUNDED_GROUP_CLEANUP" = left ]; then TEST_OUTCOME=TIMEOUT; TEST_OUTCOME_CAUSE=watchdog
+  elif [ "$BOUNDED_EXIT_CODE" -eq 124 ]; then TEST_OUTCOME=TIMEOUT; TEST_OUTCOME_CAUSE=exit_124
+  elif [ "$BOUNDED_EXIT_CODE" -eq 125 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE=exit_125
+  elif [ "$BOUNDED_EXIT_CODE" -ge 129 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE=signal
+  elif [ "$BOUNDED_EXIT_CODE" -eq 0 ]; then TEST_OUTCOME=PASS
+  else TEST_OUTCOME=FAIL
+  fi
+}
+
 # project_check_run <label> — 공용 실행 엔진. 위 프로필(PC_*)을 읽는다. 반환: 0 PASS · 10 SKIPPED · 20 VIOLATION · 30 ERROR · 40 NEEDS_USER · 1 엔진 자체의 실패
 project_check_run() {
   local label="$1" cmd="$PC_CMD" timeout="$PC_TIMEOUT" name="$PC_NAME" check_dir="$PC_DIR" record history
@@ -361,38 +464,12 @@ project_check_run() {
   esac
   if [ -z "$status" ]; then
     echo "[$(date '+%F %T')] [$name] #$tag 실행($label): $cmd  (cwd: $root, 제한 ${timeout}s, 변경 파일 $(wc -l < "$list" | tr -d ' ')개)"
-    local cmd_pid dog_pid nap monitor_was_on=0 tries=0
     # 명령에 넘길 환경 변수: <접두>_ROOT · <접두>_CHANGED_FILES (+ 결과 JSON 경로 · 프로필의 추가 변수). bash 3.2 의 빈 배열 + set -u 를 피해 조립한다.
     local check_env=("${PC_VAR}_ROOT=$root" "${PC_VAR}_CHANGED_FILES=$list") extra_env
     [ "$PC_RESULT_ENV" != 1 ] || check_env+=("${PC_VAR}_RESULT=$result_file")
     for extra_env in ${PC_ENV[@]+"${PC_ENV[@]}"}; do check_env+=("$extra_env"); done
-    # 명령을 자기 프로세스 그룹(pgid = cmd_pid)에서 띄운다 — 타임아웃 때 명령이 띄운 자식·손자까지 그룹 단위로 정리하기 위해서다.
-    # (bash 의 job control 을 이 한 줄 동안만 켠다. setsid 로 그룹을 벗어난 프로세스는 잡지 못한다.)
-    case "$-" in *m*) monitor_was_on=1;; esac
-    set -m
-    ( cd "$root" && exec env "${check_env[@]}" bash -c "$cmd" ) > "$log" 2>&1 < /dev/null &
-    cmd_pid=$!
-    [ "$monitor_was_on" = 1 ] || set +m
-    # 감시자: 제한 시간이 지나면 표식 파일을 남기고 그룹 전체에 TERM, 2초 뒤 KILL. 표준 입출력을 끊어 러너의 tee 파이프를 붙잡지 않는다.
-    ( set +e
-      trap 'kill "$nap" 2>/dev/null; exit 0' TERM
-      sleep "$timeout" & nap=$!; wait "$nap" || exit 0
-      : > "$timeout_marker"
-      kill -TERM -- "-$cmd_pid" 2>/dev/null; kill -TERM "$cmd_pid" 2>/dev/null
-      sleep 2 & nap=$!; wait "$nap" || exit 0
-      kill -KILL -- "-$cmd_pid" 2>/dev/null; kill -KILL "$cmd_pid" 2>/dev/null
-    ) > /dev/null 2>&1 < /dev/null &
-    dog_pid=$!
-    wait "$cmd_pid" 2>/dev/null; rc=$?
-    kill -TERM "$dog_pid" 2>/dev/null; wait "$dog_pid" 2>/dev/null
-    if [ -f "$timeout_marker" ]; then
-      timed_out=1
-      # 명령 본체가 TERM 으로 끝나면 위에서 감시자를 멈췄으므로 감시자의 KILL 단계는 실행되지 않는다. TERM 을 무시한 자식이 남아 있을 수 있으니
-      # 여기서 그룹 전체를 KILL 하고 사라질 때까지(최대 5초) 기다린다 — 아래 사후 스냅샷은 정리가 끝난 뒤의 작업 트리여야 한다.
-      kill -KILL -- "-$cmd_pid" 2>/dev/null
-      while kill -0 -- "-$cmd_pid" 2>/dev/null && [ "$tries" -lt 50 ]; do sleep 0.1; tries=$((tries + 1)); done
-      ! kill -0 -- "-$cmd_pid" 2>/dev/null || echo "[WARN] [$name] 타임아웃 뒤에도 검사 프로세스 그룹($cmd_pid)이 남아 있다 — 직접 확인하라" >&2
-    fi
+    bounded_group_run "$name" "$timeout" 2 "$timeout_marker" "$log" "$root" env "${check_env[@]}" bash -c "$cmd"
+    rc="$BOUNDED_EXIT_CODE"; timed_out="$BOUNDED_TIMED_OUT"
   fi
   duration=$((SECONDS - t0)); finished="$(date '+%FT%T%z')"
   CHECK_EXIT_CODE="$rc"

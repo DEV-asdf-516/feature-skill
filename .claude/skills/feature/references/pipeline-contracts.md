@@ -219,6 +219,43 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 
 회귀: `tests/smoke-verification-gates.sh`(LLM 호출 없음 — fixture 프로젝트의 unit 검사·위험도 검증 명령): 미설정 시 종전 흐름 / PASS·위반·실행 오류·읽기 전용 위반 / 검사 위반 + 테스트 실패의 수정 턴 1회 / unit scope 게이트 / PASS 재사용 금지 / 앞 unit 체크포인트 유지 / 설정 변경 뒤 완료 unit 재검증 / 위험도 LOW·HIGH·UNKNOWN·needs_human·결과 없음 / 위반 → worker-fix → 재승인 → 재검증 / 보고서 생성·usage 집계 일치·미관측 ≠ 0·근거 있는 후보만·재생성 동일·실패해도 DONE·DONE 재실행 시 호출 0회 / 검사 PASS 뒤 코드·검사 스크립트 변경 시 완료 unit 재검증(worker-fix·수정자·겹치는 뒤 unit·수동 수정) / 읽기 전용 위반 뒤 다른 파일 수정·index 미복구 재실행 차단 / `checks` FAIL + exit 0·형식 오류 결과 / 재개 시 targeted test 로그 보존 / 손상된 JSONL 기록의 구분 / 다른 unit 의 scope 안 정책 파일(선언·명령 토큰이면 재검사, 없는 경로 선언은 ENV_ERROR) / 수정자 뒤 재검증이 다음 리뷰어 앞 / 같은 초의 verify 로그 경로 고유 / 손상된 usage.jsonl 에서도 보고서 생성(하한값 표시).
 
+## 테스트 실행 한도
+
+unit 의 targeted test 와 최종 verify(TEST_CMD 다음 그 성공 뒤 LINT_CMD)는 한도 안에서만 돈다. 멈춘 테스트가 러너를 끝없이 붙잡지 않게 하고, 코드 위반이 아닌 종료를 수정 턴으로 보내지 않기 위해서다.
+
+**설정** — `config.sh` 사용자 설정 영역. 환경 변수가 있으면 그 값이 우선한다. 양의 정수(초)가 아니면 모델 호출 0회로 `ENV_ERROR` 로 멈춘다. 계약 지문에 들어가지 않으므로 진행 중인 피처에서 바꿔도 재합의가 없다.
+
+```bash
+TARGETED_TEST_TIMEOUT_SEC=1800   # unit targeted test 실행 1회당 한도
+VERIFY_TIMEOUT_SEC=3600          # 최종 verify 한도(TEST_CMD + LINT_CMD 합산)
+```
+
+**실행과 프로세스 그룹 정리** — 러너는 명령을 자기 프로세스 그룹에서 띄운다(`scripts/fast-check.sh` 의 `bounded_group_run`). 한도를 넘기면 감시자가 그룹에 TERM → 유예 10초(아래 정리 예산이 더 짧으면 그 값) → KILL 을 보내고, 그룹이 남았는지 확인해 기록한다(`group_cleanup`: `cleared`/`left`/`not_applicable`). 그룹 리더(테스트 명령을 감싼 셸 등)가 TERM 에 먼저 끝나도 유예 동안 그룹 전체가 빠지기를 기다린 뒤 KILL 한다 — 같은 그룹의 중첩 실행기(`run-smokes.sh`)가 자기 스모크 그룹을 정리할 시간이다. 러너가 신호로 끝날 때도 같다. `setsid` 로 그룹을 벗어난 프로세스는 잡지 못하고, `group_cleanup` 은 이 그룹만 본다(중첩 실행기가 만든 다른 그룹은 그 실행기의 정리 몫이다).
+
+**정리 예산 상속(`CLEANUP_GRACE_TICKS`)** — 프로세스 그룹을 만드는 두 실행기(`bounded_group_run`, `tests/run-smokes.sh`)의 공통 계약이다. 값은 0.1초 단위의 양의 정수로, 감싸는 실행기가 "TERM 뒤 이만큼은 기다려 준다"고 물려준 예산이다.
+- 실행기는 자기 유예를 이 예산 이하로 쓴다 — `bounded_group_run` 은 `grace_sec` 와 예산 중 짧은 쪽(양의 정수가 아니면 예산 무시), `run-smokes.sh` 는 예산 그대로(없으면 50 = 5초, 양의 정수가 아니면 exit 125).
+- 띄우는 명령·스모크에는 자기 유예의 절반(최소 1)을 `CLEANUP_GRACE_TICKS` 로 물려준다. 그래서 실행기 종류와 관계없이 안쪽이 바깥보다 먼저 자기 그룹 정리를 마친다(예: run-smokes 5초 → 스모크 안의 러너 2.5초 → 그 테스트 명령 안의 run-smokes 1.2초). 예산이 1틱(0.1초)까지 줄면 안쪽에도 같은 1틱을 물려주므로 그 아래로는 순서를 보장하지 않는다 — run-smokes 기본 5초에서 시작하면 6단째 실행기(1틱)와 그 안쪽 사이부터다.
+
+**정리 보장 범위** — 두 실행기가 그룹을 정리하는 시점이 다르다.
+- 한도 초과·실행기가 신호로 끝날 때: 둘 다 그룹 전체에 TERM → 유예 → KILL 을 보내고 소멸을 확인한다. 정리 중에 오는 추가 TERM/INT/HUP 은 정리를 끊지 않는다(`bounded_group_run` 은 빈 처리기로 삼키고, `run-smokes.sh` 는 처리기를 풀지 않는다).
+- 정상 종료(한도 안에서 리더가 끝남): `run-smokes.sh` 는 스모크 그룹에 남은 자식까지 KILL 한다. `bounded_group_run` 은 그룹을 정리하지 않는다 — 명령이 배경에 남긴 자식은 그대로 남고 `group_cleanup` 은 `not_applicable` 이다. 검사·targeted test·verify 명령은 자기가 띄운 배경 프로세스를 직접 거둬야 한다.
+
+**결과 분류와 종료 코드 계약** — 테스트 명령(`targeted_test`·`TEST_CMD`·`LINT_CMD`)의 종료 코드를 아래처럼 읽는다. 로그 문자열은 보지 않는다.
+- 감시자가 한도 초과로 그룹을 끝냈거나 그룹이 남음 → `TIMEOUT`(원인 `watchdog`). exit 124 = 하위 실행기의 시간 초과 → `TIMEOUT`(원인 `exit_124`).
+- exit 125 = 하위 실행기가 결과를 확정하지 못함 → `INCONCLUSIVE`(원인 `exit_125`). exit 129 이상 = 신호 종료·크래시 → `INCONCLUSIVE`(원인 `signal`).
+- exit 0 → `PASS`. 그 밖의 0 아닌 코드 → `FAIL`(기존 수정 루프 그대로).
+- `TIMEOUT`·`INCONCLUSIVE` 는 수정 턴 없이(워커·수정자·리뷰어 호출 0회, `test_retries` 차감 없음) `NEED_USER` 로 멈춘다 — targeted test 는 `UNIT_TEST_TIMEOUT`/`UNIT_TEST_INCONCLUSIVE`, verify 는 `VERIFY_TIMEOUT`/`VERIFY_INCONCLUSIVE`(복구는 `references/exit-states-resume.md`). 기록(`units/<id>/targeted-test.history.jsonl`·`reviews/verify.history.jsonl`)에 `status`·`timeout_sec`·`cause`·`group_cleanup` 이 남고, `post-run-report.json` 은 `timeouts`·`inconclusive` 를 따로 센다.
+- 프로젝트의 테스트 래퍼가 자체 한도를 둔다면 시간 초과에 124, 결과 불명에 125 를 내야 이 분류가 맞는다.
+
+**스모크 실행기** (`tests/run-smokes.sh`, 이 저장소의 TEST_CMD 가 부른다) — 스모크마다 `SMOKE_TIMEOUT_SEC`(초, 기본 1200) 한도로 자기 프로세스 그룹에서 돌리고, 넘으면 그룹째 끝내 결과 줄 4번째 필드에 `TIMEOUT(<한도>s)` 를 적는다. 스모크 자신의 종료 코드도 위 계약으로 읽어 exit 124 는 `TIMEOUT(exit 124)`, exit 125·129 이상(신호 종료)은 `INCONCLUSIVE(exit <코드>)` 로 적는다(일반 실패 1 로 바꾸지 않는다 — 상위 러너가 수정 턴을 부르지 않게). 종료 코드는 TIMEOUT 이 있으면 124 → 결과 줄 누락(MISSING)·INCONCLUSIVE·설정 오류 125 → 실패 1 → 전부 통과 0 순이고, 신호로 끝나면 128+신호번호다. 끝날 때(정상·신호 모두) 자기가 띄운 그룹과 감시자를 정리한다. 한도 초과·신호로 끝낼 때는 그룹에 TERM 을 보내고 그룹이 빠지기를 유예(위 정리 예산 — 없으면 5초)만큼 기다린 뒤 KILL 하며, 리더가 먼저 끝나도 같다.
+
+**러너 무진행 감시** (`scripts/runner-watch.sh`) — 오케스트레이터가 백그라운드 러너와 함께 띄우는 별도 프로세스다(러너가 멈춰도 동작한다). 사용: `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec N] [--also <경로>]... [--interval N]`(기본 1200초·30초, 잘못된 인자는 exit 2).
+- 러너 PID 는 `.agent-work/.runner.lock/pid` 에서 읽는다. 진행 시각은 `.agent-work` 아래 파일(`archive/` 제외)과 `--also` 경로 중 가장 최근 수정 시각이다.
+- 정체가 `--stall-sec` 이상이면 `[RUNNER-WATCH] STALL feature=… stage=… pid=… idle=…s last=… file=…` 한 줄과 러너·자손의 `pid ppid %cpu etime command` 줄을 정체 한 번에 한 번 낸다. 진행 시각이 바뀌면 `[RUNNER-WATCH] RESUMED …` 를 내고 다시 감시한다. 러너 PID 가 없거나 끝나면(exit 42 등 정상 종료 포함) `[RUNNER-WATCH] END …` 를 내고 exit 0.
+- 감시자는 신호를 보내지 않고, `.agent-work` 에 쓰지 않고, 모델을 부르지 않는다. STALL 은 실패 확정이 아니다 — 중단은 사용자가 정하고, 정하면 러너와 그 자손 전체를 TERM 한 뒤 같은 명령으로 재실행한다(`references/pitfalls.md` §7).
+
+회귀: `tests/smoke-test-timeouts.sh`(targeted test·verify 의 TIMEOUT·INCONCLUSIVE·기록), `tests/smoke-run-smokes.sh`(스모크 실행기 한도·정리·종료 코드), `tests/smoke-runner-watch.sh`(STALL 1회·RESUMED·END·신호 없음·`.agent-work` 불변) — 모두 LLM 호출 없음.
+
 ## 강제 규칙 (어길 수 없음)
 
 - **검증자는 게이트지 설계자가 아니다.** REVISE_DOC은 여섯 가지 입장 조건(요구·결정·계약 위반 / 근거: 문서 대조 DIRECT_MISMATCH 또는 실행 경로 REACHABLE_FAILURE / 명시 계약과 다른 결과·권한·비밀·영속 데이터·구현 불가 영향 / 이번 변경이 만들거나 활성화 / 지금 결정 없이는 진행 불가 / 정확한 근거 위치)을 모두 만족할 때만, ASK_USER는 별도 네 조건(어디에도 미결정 / 동작·데이터·보안·범위가 갈림 / 기존 계약·패턴이 확정 못 함 /

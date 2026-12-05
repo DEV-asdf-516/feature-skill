@@ -107,6 +107,8 @@ TEST_CMD="CHANGE_ME"
 LINT_CMD="CHANGE_ME"
 # 복잡도·중복·dead code 같은 정적 분석은 LINT_CMD 안에 프로젝트 도구로 구성한다(eslint/sonar, radon, detekt, clippy, knip, jscpd…).
 # 스킬은 언어 독립이므로 자체 코드 검사를 갖지 않는다. 커버리지 % 임계치도 두지 않는다 — 숫자 채우기용 테스트를 유발한다.
+TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"   # unit targeted test 실행 1회당 한도(초, 양의 정수). 넘으면 테스트 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(UNIT_TEST_TIMEOUT)로 멈춘다
+VERIFY_TIMEOUT_SEC="${VERIFY_TIMEOUT_SEC:-3600}"   # 최종 verify(TEST_CMD + 그 성공 뒤 LINT_CMD 합산) 한도(초, 양의 정수). 넘으면 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(VERIFY_TIMEOUT)로 멈춘다
 
 # --- 프로젝트 빠른 검사 (선택) ---
 # LLM 구현 리뷰어를 부르기 직전마다(첫 리뷰 전·수정자 뒤·재개·승인 재사용 전) 피처 worktree 루트에서 실행하는 결정론적 컨벤션 검사 명령.

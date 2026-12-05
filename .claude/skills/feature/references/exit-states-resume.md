@@ -94,6 +94,17 @@ gap 과 무관한 절은 이 경로에서 고치지 않는다. 재실행은 검�
 
 로그(`reviews/verify-*.log`)와 상황을 정리해 사용자 보고 후 멈춘다
 
+### `VERIFY_TIMEOUT` / `VERIFY_INCONCLUSIVE` — exit 2 `NEED_USER`
+
+리뷰 승인 뒤 최종 verify(TEST_CMD 다음 그 성공 뒤 LINT_CMD)가 코드 위반이 아닌 이유로 끝났다. 러너는 두 명령을 한 프로세스 그룹에서 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, 두 명령 합산) 한도로 돌린다. LINT_CMD 단계에서 일어났어도 같은 reason 이다.
+- `VERIFY_TIMEOUT` — 한도를 넘겨 감시자가 그룹을 끝냈거나(원인 `watchdog`), 명령이 exit 124 로 끝났다(하위 실행기의 시간 초과 — 원인 `exit_124`).
+- `VERIFY_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
+
+워커·리뷰어를 부르지 않았고 수정 한도(`test_retries`)도 차감하지 않았다. review 로 돌아가지 않았고 DONE 도 아니다.
+보고할 것: detail 의 로그 경로(`reviews/verify-*.log`)·한도·원인·종료 코드·그룹 정리 여부. 실행 기록은 `reviews/verify.history.jsonl` 의 `status`(`TIMEOUT`/`INCONCLUSIVE`)·`timeout_sec`·`cause`·`group_cleanup` 이다.
+복구: 멈춘 원인(무한 대기·외부 의존·느린 테스트)을 확인한 뒤 같은 러너 명령으로 재실행한다. 승인 지문이 유효하면 모델 재호출 없이 verify 부터 다시 돈다(검사가 작업 트리를 바꿨으면 기존 게이트대로 재리뷰). 테스트가 정상적으로 오래 걸리는 것이면 `VERIFY_TIMEOUT_SEC` 를 늘린다(진행 중인 피처에서 바꿔도 재합의 없음).
+`group_cleanup` 이 `left` 면 테스트 프로세스 그룹이 정리 뒤에도 남아 있다 — 사용자가 직접 확인한다. 결과를 PASS 로 바꾸거나 승인·완료 기록을 고쳐 넘기지 않는다.
+
 ### `FAST_CHECK_RETRIES_EXHAUSTED` — exit 2 `NEED_USER`
 
 프로젝트 빠른 검사(`config.sh` 의 `FAST_CHECK_CMD`, 계약은 `references/pipeline-contracts.md` 의 "프로젝트 빠른 검사")가 규칙 위반(exit 1)을 보고했고, 워커 자동 수정 한도(`MAX_TEST_RETRIES`, 피처 누적 — 끝난 수정 턴만 센다) 뒤에도 위반이 남았다.
@@ -207,6 +218,17 @@ unit 워커가 전체 범위 안이지만 현재 unit 의 scope 밖 경로를 �
 ### `UNIT_TEST_RETRIES_EXHAUSTED` — exit 2 `NEED_USER`
 
 unit 의 `targeted_test` 가 `MAX_TEST_RETRIES` 회 수정 뒤에도 실패. `units/<id>/targeted-test-NN.log` 를 정리해 사용자 보고(Unit 정적 검사가 설정돼 있고 같은 회차에 위반도 남았으면 detail 에 그 진단 로그가 함께 적힌다 — 한도는 둘이 공유한다)
+
+### `UNIT_TEST_TIMEOUT` / `UNIT_TEST_INCONCLUSIVE` — exit 2 `NEED_USER`
+
+unit 의 `targeted_test` 회차가 코드 위반이 아닌 이유로 끝났다. 러너는 테스트를 자기 프로세스 그룹에서 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800) 한도로 돌린다.
+- `UNIT_TEST_TIMEOUT` — 한도를 넘겨 감시자가 그룹을 끝냈거나(원인 `watchdog`), 테스트 명령이 exit 124 로 끝났다(하위 실행기의 시간 초과 — 원인 `exit_124`).
+- `UNIT_TEST_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
+
+같은 회차에 Unit 정적 검사 위반이 있어도 이쪽이 우선한다. 워커·수정자를 부르지 않았고 수정 한도(`test_retries`)도 차감하지 않았다. done.json 은 쓰지 않았다.
+보고할 것: detail 의 로그 경로(`units/<id>/targeted-test-NN.log`)·한도·원인·종료 코드·그룹 정리 여부. 실행 기록은 `units/<id>/targeted-test.history.jsonl` 의 `status`(`TIMEOUT`/`INCONCLUSIVE`)·`timeout_sec`·`cause`·`group_cleanup` 이다.
+복구: 멈춘 원인(무한 대기·외부 의존·느린 테스트)을 확인한 뒤 같은 러너 명령으로 재실행한다. 유효한 워커 결과가 현재 tree 와 일치하면 워커 재호출 없이 targeted test 부터 다시 돈다. 테스트가 정상적으로 오래 걸리는 것이면 `TARGETED_TEST_TIMEOUT_SEC` 를 늘린다(진행 중인 피처에서 바꿔도 재합의 없음).
+`group_cleanup` 이 `left` 면 테스트 프로세스 그룹이 정리 뒤에도 남아 있다 — 사용자가 직접 확인한다. 결과를 PASS 로 바꾸거나 기록을 고쳐 넘기지 않는다.
 
 ### `DESIGNER_SCOPE_VIOLATION` — exit 2 `NEED_USER`
 

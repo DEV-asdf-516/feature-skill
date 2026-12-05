@@ -463,6 +463,10 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 위험도 판정 + 그 위험도의
 
 명령 계약은 프로젝트 빠른 검사와 같다(worktree 루트 실행, exit 0 정상 / 1 위반 + 진단 출력 / 그 외·타임아웃 실행 오류, 읽기 전용, 성공 캐시 없음). 검사 도구와 규칙은 프로젝트가 소유한다 — 스킬에는 언어·프레임워크 규칙이 없다.
 
+**테스트 실행 한도** — unit targeted test 는 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800), 최종 verify 는 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, TEST_CMD+LINT_CMD 합산) 안에서 자기 프로세스 그룹으로 돈다(환경 변수 우선, 양의 정수가 아니면 `ENV_ERROR`, 계약 지문 비포함). 한도를 넘기면 러너가 그룹을 끝내고 `TIMEOUT` 으로 본다. 테스트 명령의 종료 코드 계약: 124 = 하위 실행기의 시간 초과 → `UNIT_TEST_TIMEOUT`/`VERIFY_TIMEOUT`, 125 = 실행기가 결과를 확정하지 못함·129 이상 = 신호 종료 → `UNIT_TEST_INCONCLUSIVE`/`VERIFY_INCONCLUSIVE` — 모두 수정 턴 없이 `NEED_USER` 로 멈추고, 0 은 통과, 그 밖의 코드는 기존 수정 루프다. 이 저장소의 스모크 실행기 `tests/run-smokes.sh` 는 스모크마다 `SMOKE_TIMEOUT_SEC`(기본 1200) 한도를 두고 TIMEOUT(한도 초과·스모크 exit 124) 124 → 누락·결과 불명(스모크 exit 125·신호 종료)·설정 오류 125 → 실패 1 → 통과 0 으로 끝난다. 상세는 `references/pipeline-contracts.md` 의 "테스트 실행 한도".
+
+**무진행 감시** — 러너를 백그라운드로 띄울 때 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec 1200] [--also <경로>]` 를 함께 띄우면 `.agent-work` 가 한도 넘게 안 바뀔 때 `[RUNNER-WATCH] STALL`(러너·자손 CPU·경과 시간 포함)을 한 번 알리고, 신호는 보내지 않는다(STALL 은 실패 확정이 아니다 — 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM 하고 같은 명령으로 재실행).
+
 **Unit 정적 검사** — unit 워커 턴 뒤 그 unit 이 바꾼 파일(`UNIT_CHECK_CHANGED_FILES`)을 대상으로 한 번 돈다. 위반은 targeted test 실패와 **같은 수정 턴 1회**로 함께 고친다(한도 `MAX_TEST_RETRIES` 공유 — 둘 다 실패해도 워커를 두 번 부르지 않는다). 실행 오류·읽기 전용 위반은 워커 없이 `UNIT_CHECK_ERROR`.
 
 ```bash

@@ -236,7 +236,7 @@ run_unit() { # unit-id
     RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
     pending+=("$unit_dir/worker-result.json")
   fi
-  local check_rc check_violation check_log="" fix_log test_t0 test_digest
+  local check_rc check_violation check_log="" fix_log test_t0 test_digest test_limit test_stop_detail
   test_n="$(unit_verify_last_n "$unit_dir")"   # 앞선 실행의 로그를 덮어쓰지 않는다 — 이번 실행의 회차는 그 다음 번호부터
   while :; do
     test_n=$((test_n + 1)); test_log="$unit_dir/targeted-test-$(printf '%02d' "$test_n").log"
@@ -253,14 +253,25 @@ run_unit() { # unit-id
     esac
     # ② targeted test
     write_state worker RUNNING "" "unit $id: targeted test #$test_n"
-    log "unit $id: targeted test: $test_cmd"
+    test_limit="${TARGETED_TEST_TIMEOUT_SEC:-1800}"
+    log "unit $id: targeted test: $test_cmd (제한 ${test_limit}s)"
     test_t0=$SECONDS
-    set +e; bash -c "$test_cmd" > "$test_log" 2>&1; test_rc=$?; set -e
+    # 자기 프로세스 그룹에서 한도 안에 실행한다(scripts/fast-check.sh bounded_group_run — 유예 10초: 안쪽 실행기가 자기 그룹을 정리할 시간보다 길다)
+    set +e; bounded_group_run "unit $id targeted test" "$test_limit" 10 "$test_log.timeout" "$test_log" "$PWD" bash -c "$test_cmd"; set -e
+    test_outcome_classify; test_rc="$BOUNDED_EXIT_CODE"
     cp "$test_log" "$unit_dir/targeted-test.log"
     # 실행 기록(append-only 증거 — 재개 판정에 쓰지 않는다): DONE 뒤 분석(post-run-report)이 실패·재시도 횟수를 로그 추측 없이 센다
     jq -nc --arg id "$id" --argjson n "$test_n" --argjson rc "$test_rc" --arg log "$test_log" --argjson d "$((SECONDS - test_t0))" --arg now "$(date '+%FT%T%z')" \
-      '{unit_id:$id, n:$n, status:(if $rc==0 then "PASS" else "FAIL" end), exit_code:$rc, log:$log, duration_sec:$d, at:$now}' >> "$unit_dir/targeted-test.history.jsonl" \
+      --arg st "$TEST_OUTCOME" --argjson lim "$test_limit" --arg cause "$TEST_OUTCOME_CAUSE" --arg gc "$BOUNDED_GROUP_CLEANUP" \
+      '{unit_id:$id, n:$n, status:$st, exit_code:$rc, log:$log, duration_sec:$d, at:$now, timeout_sec:$lim, cause:(if $cause=="" then null else $cause end), group_cleanup:$gc}' >> "$unit_dir/targeted-test.history.jsonl" \
       || env_error "unit $id: targeted test 실행 기록 저장 실패"
+    # 시간 초과·불명 종료는 코드 위반이 아니다 — 같은 회차의 정적 검사 위반이 있어도 수정 턴으로 보내지 않고 사용자에게 돌려준다(수정 한도 차감 없음)
+    test_stop_detail="unit $id: targeted test #$test_n — 로그 $test_log, 한도 ${test_limit}s, 원인 $TEST_OUTCOME_CAUSE, exit $test_rc, 그룹 정리 $BOUNDED_GROUP_CLEANUP. 워커·수정자 호출 없음, 수정 한도 차감 없음(test_retries=$test_retries). 멈춘 원인을 확인한 뒤 같은 명령으로 재실행하면 유효한 워커 결과가 현재 tree 와 일치할 때 워커 재호출 없이 targeted test 부터 다시 돈다(한도는 TARGETED_TEST_TIMEOUT_SEC)"
+    [ "$BOUNDED_GROUP_CLEANUP" != left ] || test_stop_detail="$test_stop_detail. 테스트 프로세스 그룹이 정리 뒤에도 남아 있다 — 직접 확인하라"
+    case "$TEST_OUTCOME" in
+      TIMEOUT) stop_need_user UNIT_TEST_TIMEOUT "$test_stop_detail";;
+      INCONCLUSIVE) stop_need_user UNIT_TEST_INCONCLUSIVE "$test_stop_detail";;
+    esac
     [ "$test_rc" -ne 0 ] || [ "$check_violation" -eq 1 ] || break
     [ "$test_rc" -eq 0 ] || { log "unit $id: targeted test 실패 (exit $test_rc) — $test_log"; tail -30 "$test_log"; }
     # 실패 출력 요약(scripts/fast-check.sh check_digest_write — 판정 아님): 실행 기록을 요약기 입력으로 준다. 실패는 경고뿐이고 원본 경로로 진행한다

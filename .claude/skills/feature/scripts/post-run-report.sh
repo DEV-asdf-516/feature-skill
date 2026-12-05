@@ -252,6 +252,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
             targeted_test: (if ($tests | length) == 0 then {observed: false, corrupt_records: bad("targeted_test"),
                                   note: (if bad("targeted_test") > 0 then "실행 기록이 있으나 읽을 수 있는 줄이 없다 — 0 회가 아니라 손상" else "실행 기록 없음(이 기록이 생기기 전의 실행) — 0 회가 아니라 미관측" end)}
                             else {observed: true, corrupt_records: bad("targeted_test"), runs: ($tests | length), failures: ($test_fail | length),
+                                  timeouts: ($tests | map(select(.status=="TIMEOUT")) | length), inconclusive: ($tests | map(select(.status=="INCONCLUSIVE")) | length),
                                   by_unit: [$units[] as $id | ($tests | map(select(.unit_id==$id))) as $r | select(($r | length) > 0)
                                     | {unit_id: $id, runs: ($r | length), failures: ($r | map(select(.status=="FAIL")) | length)}]} end),
             fix_turns: ($unit_fix | length)
@@ -266,7 +267,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
               note: "실행 기록이 없으면 위험도는 판정되지 않은 것이다(LOW 가 아니다)"}),
             final_verify: (if ($verify | length) == 0 then {observed: false, corrupt_records: bad("final_verify"), fix_budget_used: ($st.test_retries // 0),
                                  note: (if bad("final_verify") > 0 then "실행 기록이 있으나 읽을 수 있는 줄이 없다 — 0 회가 아니라 손상" else "실행 기록 없음 — 0 회가 아니라 미관측" end)}
-                           else {observed: true, corrupt_records: bad("final_verify"), runs: ($verify | length), failures: ($verify_fail | length), fix_budget_used: ($st.test_retries // 0)} end)
+                           else {observed: true, corrupt_records: bad("final_verify"), runs: ($verify | length), failures: ($verify_fail | length),
+                                 timeouts: ($verify | map(select(.status=="TIMEOUT")) | length), inconclusive: ($verify | map(select(.status=="INCONCLUSIVE")) | length), fix_budget_used: ($st.test_retries // 0)} end)
           }
         },
         failure_analysis: ([

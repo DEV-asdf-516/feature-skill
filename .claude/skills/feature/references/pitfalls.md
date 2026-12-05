@@ -91,8 +91,8 @@
 - 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid` 가 없다.
 - 결과는 `summary.txt`·`*.status`·프로세스 목록 같은 1차 자료로만 판정한다.
 - 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f` 는 자기 셸 래퍼의 명령줄과 겹쳐 끝나지 않는다.
-- 러너를 백그라운드로 돌리면 종료 알림만 기다리지 말고, `live.log`·targeted test 로그·리뷰 로그가 정해 둔 시간 넘게 안 바뀌면 끝나는 감시 스크립트를 함께 띄운다. 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다(`specs/codex-app-server-approval-hang/ISSUE.md`).
-- 멈춤이 확인되면 프로세스 트리로 걸린 자식을 찾고, 러너와 그 자식 전체를 TERM 한 뒤 같은 명령으로 재실행한다. 걸린 테스트 프로세스만 죽이면 테스트 실패로 처리돼 유료 수정 턴이 불린다.
+- 러너를 백그라운드로 돌리면 종료 알림만 기다리지 말고, 러너가 뜬 뒤 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec N] [--also <경로>]` 를 Monitor/백그라운드로 함께 띄운다. `.agent-work`(archive 제외)와 `--also` 경로가 `--stall-sec`(기본 1200) 넘게 안 바뀌면 `[RUNNER-WATCH] STALL` 한 줄과 러너·자손의 CPU·경과 시간을 낸다. 진행이 다시 보이면 `RESUMED`, 러너가 끝나면(exit 42 포함) `END` 를 내고 끝난다. 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다(`specs/codex-app-server-approval-hang/ISSUE.md`).
+- STALL 은 실패 확정이 아니다(긴 테스트일 수 있다). 감시자는 신호를 보내지 않으므로, STALL 출력의 프로세스 줄로 걸린 자식을 확인해 사용자에게 보고하고, 사용자가 중단을 정하면 러너와 그 자손 전체를 TERM 한 뒤 같은 명령으로 재실행한다. 걸린 테스트 프로세스만 죽이지 않는다 — 러너가 INCONCLUSIVE 로 멈춘다(수정 턴은 없지만 결과가 불명).
 
 ## 8. 산출물 전달
 

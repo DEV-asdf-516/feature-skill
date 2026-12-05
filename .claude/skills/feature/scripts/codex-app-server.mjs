@@ -33,6 +33,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import readline from 'node:readline';
 
 const RUNTIME_VERSION = '1';
 const HOOK_GATE_VERSION = '3';                // Shell(codex-app-server.sh CODEX_APP_HOOK_GATE_VERSION)이 이 줄을 대조한다 — 게이트 없는 런타임과 섞인 설치를 호출 전에 가린다
@@ -203,8 +204,9 @@ class AppServer {
 }
 
 // approvalPolicy=never 에서 서버가 승인·입력을 요청하면 수락하지 않는다. 메서드별 거절 응답 형식은 생성 스키마의 Response 정의를 따른다.
-function denyServerRequest(server, msg) {
-  const deny = {
+// 거절 본문과 기록 항목만 정한다(전송은 호출부) — run() 은 항목을 저널에 먼저 쓰고 나서 응답한다.
+function serverRequestDenial(msg) {
+  const body = {
     'item/commandExecution/requestApproval': { result: { decision: 'decline' } },
     'item/fileChange/requestApproval': { result: { decision: 'decline' } },
     'item/permissions/requestApproval': { result: { permissions: {}, scope: 'turn' } },
@@ -214,8 +216,12 @@ function denyServerRequest(server, msg) {
     applyPatchApproval: { result: { decision: 'denied' } },
     execCommandApproval: { result: { decision: 'denied' } },
   }[msg.method] || { error: { code: -32601, message: 'feature-skill runtime does not handle this server request' } };
-  server.respond(msg.id, deny);
-  return { method: msg.method, at: nowIso(), answered: deny.result ? 'denied' : 'error' };
+  return { body, entry: { method: msg.method, at: nowIso(), answered: body.result ? 'denied' : 'error' } };
+}
+function denyServerRequest(server, msg) {
+  const { body, entry } = serverRequestDenial(msg);
+  server.respond(msg.id, body);
+  return entry;
 }
 
 const USAGE_REQUIRED = ['inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens', 'totalTokens'];
@@ -408,13 +414,15 @@ async function run(recFile) {
   // 최종 메시지 공백 폭주 감시: 같은 agentMessage item 안에서 공백 문자만 wsLimit 자 이상 이어지면 turn 을 중단한다(기록에 사양이 없거나 active 가 아니면 끈다)
   const wsLimit = rec.watchdog?.active === true && Number.isInteger(rec.watchdog.whitespace_run_chars) ? rec.watchdog.whitespace_run_chars : 0;
   const wsGraceMs = Number.isInteger(rec.watchdog?.grace_ms) ? rec.watchdog.grace_ms : 30000;
-  let sent = false, server = null, finished = false, openedThread = null;   // openedThread: 이 호출이 열었거나 되살린 thread — 끝에 보관한다
+  const denyGraceMs = Number.isInteger(rec.timeouts?.deny_grace_ms) && rec.timeouts.deny_grace_ms > 0 ? rec.timeouts.deny_grace_ms : 30000;
+  let sent = false, server = null, finished = false, openedThread = null, denyTimer = null;   // openedThread: 이 호출이 열었거나 되살린 thread — 끝에 보관한다
   const notes = []; const note = (s) => { if (notes.length < MAX_NOTES) notes.push(clip(s, 300)); };
   const serverRequests = [];
+  const turnInterrupts = [];   // 이 호출의 turn 에 interrupt 를 요청한 이유들 — 실제 RPC 는 turn 당 한 번(sent)
   const finish = async (state, code, detail, exit, patch = {}) => {
-    if (finished) return exit; finished = true;
+    if (finished) return exit; finished = true; clearTimeout(denyTimer);   // 승인 거절 유예 타이머는 어느 종료 경로로 와도 여기서 해제한다
     let owned = true;
-    try { j.transition(state, { outcome: { code, detail: clip(detail, 600) }, notes, server_requests: serverRequests, events: server ? server.stats : null, ...patch }); }
+    try { j.transition(state, { outcome: { code, detail: clip(detail, 600) }, notes, server_requests: serverRequests, turn_interrupts: turnInterrupts, events: server ? server.stats : null, ...patch }); }
     catch (e) { owned = false; diag(`기록을 쓰지 못했다(${e.code || e.message}) — 결과를 넘기지 않는다`); }
     if (!owned) { if (server) await server.shutdown(graceMs); return sent ? EXIT.UNKNOWN : EXIT.NOT_SENT; }
     // 이 호출이 연 thread 를 보관한다(표시 정리 — 위에서 확정한 상태·결과·종료 코드를 바꾸지 않는다). 실패는 WARN 과 기록만 남긴다.
@@ -431,8 +439,8 @@ async function run(recFile) {
     return exit;
   };
   const failEarly = (code, detail) => finish('FAILED_BEFORE_SEND', code, detail, EXIT.NOT_SENT);
-  const onSignal = (sig) => { if (finished) return; const s = sent ? 'UNKNOWN' : 'FAILED_BEFORE_SEND'; finished = true;
-    try { j.transition(s, { outcome: { code: 'CODEX_APP_SERVER_RUNNER_SIGNAL', detail: sig }, notes, server_requests: serverRequests }); } catch { /* 기록 실패는 다음 실행의 불명 판정이 덮는다 */ }
+  const onSignal = (sig) => { if (finished) return; const s = sent ? 'UNKNOWN' : 'FAILED_BEFORE_SEND'; finished = true; clearTimeout(denyTimer);
+    try { j.transition(s, { outcome: { code: 'CODEX_APP_SERVER_RUNNER_SIGNAL', detail: sig }, notes, server_requests: serverRequests, turn_interrupts: turnInterrupts }); } catch { /* 기록 실패는 다음 실행의 불명 판정이 덮는다 */ }
     if (server) server.kill(); process.exit(sent ? EXIT.UNKNOWN : EXIT.NOT_SENT); };
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => onSignal(sig));
   process.on('exit', () => { if (server) server.kill(); });
@@ -465,20 +473,46 @@ async function run(recFile) {
     // ---- 이벤트 수집기 ----
     const turns = new Map(); let threadId = null, turnId = null, corrupt = false, otherThreadsBeforeSend = [], foreign = 0;
     // 하위 Agent 활동의 사후 탐지(워커 전용). 예방은 verifyAgentsPolicy 가 한다 — 이것은 그 확인을 지나고도 관측된 경우에 결과를 쓰지 않기 위한 장치다.
+    // 모든 감시기(하위 Agent·공백 폭주·turn 한도·승인 거절)의 interrupt 는 이 함수를 거친다 — 이유는 모두 남기고, 이 호출의 turn 에는 한 번만 보낸다.
+    // RPC 성공은 종료 증거가 아니므로 실패도 메모만 남긴다.
+    let turnInterruptSent = false;
+    const interruptTurn = (reason, waitMs = rpcMs) => {
+      const send = !turnInterruptSent; turnInterruptSent = true;
+      turnInterrupts.push({ reason, at: nowIso(), sent: send });
+      if (send) server.request('turn/interrupt', { threadId, turnId }, waitMs).catch((e) => note(`turn/interrupt(${reason}) 실패: ${e.message}`));
+    };
     const subagent = []; let subagentInterrupted = false;
     const subagentSeen = (what) => {
       if (!rec.disable_agents) return;
       if (subagent.length < 8) subagent.push({ what: clip(what, 200), at: nowIso() });
-      if (sent && threadId && turnId && !subagentInterrupted) { subagentInterrupted = true; server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {}); }
+      if (sent && threadId && turnId && !subagentInterrupted) { subagentInterrupted = true; interruptTurn('subagent'); }
       wake();
     };
     let wake = () => {}; const waiter = () => new Promise((res) => { wake = res; });
     const accFor = (tid) => { let a = turns.get(tid); if (!a) { if (turns.size >= MAX_TRACKED_TURNS) return null; a = newTurnAcc(); turns.set(tid, a); } return a; };
+    // 승인 거절 중단: 전송 뒤 거절이 있고 이 호출의 thread/turn 이 확정됐는데 그 turn 의 종결이 아직 관측되지 않았으면 한 번만 interrupt 하고 유예를 건다.
+    // 서버 요청의 thread/turn ID 는 대상에 쓰지 않는다. 거절 처리기와 turn ID 확정 직후 두 자리에서 부른다 — 어느 쪽이 먼저 와도 한 번이다.
+    let requestDenial = null, denyTimedOut = false;
+    const interruptForDenial = () => {
+      if (finished || requestDenial || !threadId || !turnId || turns.get(turnId)?.completed || !serverRequests.some((r) => r.after_send)) return;
+      requestDenial = { thread_id: threadId, turn_id: turnId, interrupt_at: nowIso(), grace_ms: denyGraceMs };
+      try { j.patch({ request_denial: requestDenial }); }
+      catch (e) { note(`request_denial 기록 실패: ${e.code || e.message}`); }
+      interruptTurn('request_denied');
+      denyTimer = setTimeout(() => { denyTimedOut = true; wake(); }, denyGraceMs);
+    };
     server.onParseError = () => { corrupt = true; wake(); };
     server.onExit = () => wake();
+    // 거절 항목을 저널에 먼저 쓰고 응답한다 — 이 뒤 어느 경로로 끝나도(강제 종료 포함) 거절 증거가 남는다. 기록 실패는 메모만 남기고 응답은 보낸다.
     server.onServerRequest = (msg) => {
-      serverRequests.push(denyServerRequest(server, msg));
-      if (sent && threadId && turnId) { server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {}); }
+      const { body, entry } = serverRequestDenial(msg);
+      serverRequests.push({ ...entry, after_send: sent, turn_id: turnId });
+      if (!finished) {
+        try { j.patch({ server_requests: serverRequests }); }
+        catch (e) { note(`server_requests 기록 실패: ${e.code || e.message}`); }
+      }
+      server.respond(msg.id, body);
+      interruptForDenial();
       wake();
     };
     server.onNotification = (msg) => {
@@ -651,41 +685,49 @@ async function run(recFile) {
     const unknown = (code, detail, patch) => finish('UNKNOWN', code, detail, EXIT.UNKNOWN, patch);
     for (;;) {
       if (startErr) {
-        clearTimeout(turnTimer);
+        clearTimeout(turnTimer); clearTimeout(denyTimer);
         if (startErr.kind === 'RPC_ERROR') return await finish('TURN_FAILED', 'CODEX_APP_SERVER_TURN_START_ERROR', startErr.message, EXIT.TURN_FAILED);
         return await unknown(startErr.kind === 'RPC_TIMEOUT' ? 'CODEX_APP_SERVER_RPC_TIMEOUT' : 'CODEX_APP_SERVER_EXITED', `turn/start 응답 미확인: ${startErr.message}`);
       }
       if (startRes && turnId === null) {
         const id = startRes?.turn?.id;
-        if (typeof id !== 'string' || id.length === 0) { clearTimeout(turnTimer); return await unknown('CODEX_APP_SERVER_TURN_ID_MISSING', 'turn/start 응답에 turn.id 가 없다'); }
+        if (typeof id !== 'string' || id.length === 0) { clearTimeout(turnTimer); clearTimeout(denyTimer); return await unknown('CODEX_APP_SERVER_TURN_ID_MISSING', 'turn/start 응답에 turn.id 가 없다'); }
         turnId = id;
         for (const k of [...turns.keys()]) if (k !== turnId) { turns.delete(k); foreign += 1; }
         // 확정 전에 기록한 공백 폭주 감지 요약을 이 호출 turn 의 것으로 바로잡는다(다른 turn 의 감지였으면 지운다 — 감지가 없던 기록에는 필드를 만들지 않는다).
         // turn 별 기록(output_degenerate_turns)은 관측 증거라 그대로 둔다.
         const ownDegenerate = turns.get(turnId)?.degenerate ?? null;
-        j.transition('RUNNING', { turn_id: turnId, ...(ownDegenerate || j.rec.output_degenerate ? { output_degenerate: ownDegenerate } : {}) });
-        if (subagent.length && !subagentInterrupted) { subagentInterrupted = true; server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {}); }
+        // turn ID 확정 전에 받은 전송 뒤 거절을 이 turn 에 결속해 같은 전이 기록에 넣는다
+        for (const r of serverRequests) if (r.after_send && r.turn_id === null) r.turn_id = turnId;
+        j.transition('RUNNING', { turn_id: turnId, server_requests: serverRequests, ...(ownDegenerate || j.rec.output_degenerate ? { output_degenerate: ownDegenerate } : {}) });
+        if (subagent.length && !subagentInterrupted) { subagentInterrupted = true; interruptTurn('subagent'); }
         const st = startRes.turn.status;
         if ((st === 'failed' || st === 'interrupted') && !turns.get(turnId)?.completed) accFor(turnId).completed = startRes.turn;
+        interruptForDenial();
       }
       const acc = turnId ? turns.get(turnId) : null;
       if (acc?.completed) break;
       // 공백 폭주: turn id 가 확정된 뒤 한 번만 중단을 보낸다. 유예 안에 turn 이 끝나면 아래 판정으로, 아니면 불명으로 멈춘다(서버 종료로 생성도 끊는다)
       if (acc?.degenerate && !degenInterrupted) {
         degenInterrupted = true;
-        server.request('turn/interrupt', { threadId, turnId }, rpcMs).catch(() => {});
+        interruptTurn('output_degenerate');
         degenTimer = setTimeout(() => { degenTimedOut = true; wake(); }, wsGraceMs);
       }
-      if (degenTimedOut) { clearTimeout(turnTimer); return await unknown('CODEX_APP_SERVER_OUTPUT_DEGENERATE', `최종 메시지가 공백만 ${acc.degenerate.whitespace_run_chars}자 이어져(한도 ${wsLimit}) turn/interrupt 를 보냈지만 ${wsGraceMs}ms 안에 turn/completed 가 없다`, { output_degenerate: acc.degenerate }); }
-      if (timedOut) { clearTimeout(degenTimer); if (turnId) server.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); return await unknown('CODEX_APP_SERVER_TURN_TIMEOUT', `${turnMs}ms 안에 turn/completed 없음`); }
+      if (degenTimedOut) { clearTimeout(turnTimer); clearTimeout(denyTimer); return await unknown('CODEX_APP_SERVER_OUTPUT_DEGENERATE', `최종 메시지가 공백만 ${acc.degenerate.whitespace_run_chars}자 이어져(한도 ${wsLimit}) turn/interrupt 를 보냈지만 ${wsGraceMs}ms 안에 turn/completed 가 없다`, { output_degenerate: acc.degenerate }); }
+      if (denyTimedOut) {
+        clearTimeout(turnTimer); clearTimeout(degenTimer);
+        return await unknown('CODEX_APP_SERVER_REQUEST_DENIED_TIMEOUT', `서버 요청 ${serverRequests.map((r) => r.method).join(',')} 을 거절하고 thread ${threadId} turn ${turnId} 에 turn/interrupt 를 보냈지만 승인 거절 유예 ${denyGraceMs}ms 안에 turn 이 끝나지 않았다`,
+          { request_denial: { ...requestDenial, timed_out: true, timed_out_at: nowIso() } });
+      }
+      if (timedOut) { clearTimeout(degenTimer); clearTimeout(denyTimer); if (turnId) interruptTurn('turn_timeout', 3000); return await unknown('CODEX_APP_SERVER_TURN_TIMEOUT', `${turnMs}ms 안에 turn/completed 없음`); }
       if (server.exited) {
         if (!exitSeen) { exitSeen = true; await startP; continue; }   // 종료 직전에 도착한 응답·완료 이벤트를 한 번 더 반영한 뒤에 판정한다
-        clearTimeout(turnTimer); clearTimeout(degenTimer);
+        clearTimeout(turnTimer); clearTimeout(degenTimer); clearTimeout(denyTimer);
         return await unknown('CODEX_APP_SERVER_EXITED', `turn 완료 전 서버 종료(exit ${server.exited.exit_code}, signal ${server.exited.signal})`, { usage: summarizeUsage(turnId ? turns.get(turnId)?.usage : null, j.rec, true) });
       }
       await waiter();
     }
-    clearTimeout(turnTimer); clearTimeout(degenTimer);
+    clearTimeout(turnTimer); clearTimeout(degenTimer); clearTimeout(denyTimer);
 
     // ---- 판정: 이 호출의 turn 에 결속된 관측만 쓴다 ----
     const acc = turns.get(turnId); const turn = acc.completed; const status = turn?.status;
@@ -730,6 +772,28 @@ async function run(recFile) {
   } catch (e) {
     return await finish(sent ? 'UNKNOWN' : 'FAILED_BEFORE_SEND', 'CODEX_APP_SERVER_INTERNAL_ERROR', e?.stack || String(e), sent ? EXIT.UNKNOWN : EXIT.NOT_SENT);
   }
+}
+
+// 이벤트 로그에 서버 요청 줄(JSON 객체 · method 문자열 · id 있음 — AppServer 의 실시간 분류와 같은 기준)이 있는가. 줄 단위로 읽고 처음 찾으면 멈춘다(로그가 클 수 있다).
+// 요청 줄을 찾으면 true. 못 찾았는데 파일을 열 수 없거나, 읽은 줄이 없거나, 읽을 수 없는 줄(JSON 객체가 아님)이 그 실행의 런타임이 센 parse_errors(allowance)보다 많으면
+// null — 로그가 그 실행이 받은 것을 온전히 담지 않아 확인하지 못한 것이지 '요청 없음'이 아니다. 런타임은 받은 줄을 거절 처리 전에 기록하므로, 센 만큼의 읽을 수 없는 줄은
+// 처리되지 않은(거절될 수 없었던) 입력이다.
+async function eventsLogHasServerRequest(file, allowance) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return null; }
+  const input = fs.createReadStream(null, { fd });
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+  let lines = 0, unreadable = 0;
+  try {
+    for await (const line of rl) {
+      if (line.trim() === '') continue;
+      lines += 1;
+      let msg; try { msg = JSON.parse(line); } catch { msg = undefined; }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) { unreadable += 1; continue; }
+      if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) return true;
+    }
+    return lines === 0 || unreadable > allowance ? null : false;
+  } catch { return null; } finally { rl.close(); input.destroy(); }
 }
 
 // 조회 전용 복구. 같은 thread id · turn id(또는 clientUserMessageId 로 결속된 turn) · prompt · 완료 결과의 증거가 모두 있을 때만 기록을 RESULT_READY 로 올린다.
@@ -782,6 +846,25 @@ async function reconcile(recFile) {
     const summary = rec.output_degenerate;
     const degen = (Object.prototype.hasOwnProperty.call(byTurn, target.id) && byTurn[target.id]) || (summary && (!summary.turn_id || summary.turn_id === target.id) ? summary : null);
     if (degen) return await done(say('OUTPUT_DEGENERATE', `이 호출의 turn(${target.id})은 최종 메시지가 공백만 ${degen.whitespace_run_chars}자 이어져(한도 ${degen.limit}) 중단됐다 — 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`, { evidence }));
+    // 이 호출이 서버 요청을 거절했으면 완료로 기록돼 있어도 결과로 복구하지 않는다(실행 경로가 REJECTED 로 끝내는 것과 같은 뜻). 기록은 그대로 둔다.
+    // 저널의 거절 흔적은 각각 따로 본다 — server_requests 중 turn_id 가 없거나(필드 부재·null) 찾은 turn 인 항목, request_denial, turn_interrupts 의 request_denied, 거절 종료 코드.
+    // server_requests 항목이 없을 때만(옛 런타임·기록 실패) 이 호출의 이벤트 로그에서 서버 요청 줄을 찾는다. 로그의 줄에는 전송 전·후와 turn 결속 정보가 없으므로 거부 쪽으로 읽고,
+    // 로그를 열 수 없거나 손상됐으면 거절하지 않았다는 증거가 없으므로 복구하지 않는다.
+    const journalRequests = Array.isArray(rec.server_requests) ? rec.server_requests : [];
+    const denialFields = [];
+    if (journalRequests.some((r) => r?.turn_id == null || r.turn_id === target.id)) denialFields.push('server_requests');
+    if (rec.request_denial && typeof rec.request_denial === 'object') denialFields.push('request_denial');
+    if (Array.isArray(rec.turn_interrupts) && rec.turn_interrupts.some((r) => r?.reason === 'request_denied')) denialFields.push('turn_interrupts');
+    if (['CODEX_APP_SERVER_REQUEST_DENIED', 'CODEX_APP_SERVER_REQUEST_DENIED_TIMEOUT'].includes(rec.outcome?.code)) denialFields.push('outcome');
+    let denialSource = denialFields.length ? 'journal' : null;
+    if (!denialSource && !journalRequests.length) {
+      const found = await eventsLogHasServerRequest(rec.events_log, Number.isInteger(rec.events?.parse_errors) ? rec.events.parse_errors : 0);
+      if (found === null) return await done(say('INSUFFICIENT_EVIDENCE', '호출 기록에 거절 흔적이 없고 이 호출의 이벤트 로그를 열 수 없거나 손상됐다(빈 로그 · 실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄) — 서버 요청을 거절하지 않았다는 증거가 없어 결과로 복구하지 않는다(기록 그대로)',
+        { evidence: { ...evidence, events_log_checked: false } }));
+      if (found) denialSource = 'events_log';
+    }
+    if (denialSource) return await done(say('REQUEST_DENIED', `이 호출은 서버 요청을 거절했다(근거: ${denialSource === 'journal' ? `호출 기록의 ${denialFields.join('·')}` : '이 호출의 이벤트 로그'}) — turn(${target.id})이 완료로 기록돼 있어도 결과로 복구하지 않는다(기록 그대로)`,
+      { evidence: { ...evidence, denial_source: denialSource, ...(denialSource === 'journal' ? { denial_fields: denialFields } : {}) } }));
     const acc = newTurnAcc();
     for (const it of items) if (it?.type === 'agentMessage' && typeof it.text === 'string') { const m = { id: it.id, text: it.text, phase: it.phase ?? null }; acc.messages += 1; acc.lastAny = m; if (m.phase === 'final_answer') acc.lastFinal = m; }
     const fin = pickFinal(acc);

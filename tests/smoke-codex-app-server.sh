@@ -1299,6 +1299,172 @@ verdict="$(cli reconcile w15b 2>"$TMP/w15br.err")" || { cat "$TMP/w15br.err"; fa
 [ "$(execs)" -eq 0 ] || fail "W: codex exec 가 호출됨"
 pass "W1~W15b: 공백 폭주(여러 delta 누적) 감지 → interrupt 1회·결과 없음(TURN_FAILED), 중단 불응은 유예 뒤 UNKNOWN·재실행 모델 0회, 감지 뒤 완료는 결과 거부, 한도 미만은 정상, 한도 0 은 종전 동작, 값 오류는 전송 전 실패, delta 미지원은 WARN·감시 꺼짐, 설정 한도가 실제 기준(W8), 불명 뒤 reconcile 은 완료 출력을 복구하지 않음(W9), 감지는 즉시 기록돼 시간 초과·서버 종료로 끝나도 reconcile 이 복구하지 않음(W10·W11 — turn id 확정 전 감지 포함), 다른 turn 의 폭주는 이 호출과 무관(W12), 조각 안쪽·조각 경계의 연속 공백도 잰다(W13·W14), turn id 확정 전 여러 turn 의 감지는 turn 별로 남아 서로 덮어쓰지 않고, 요약이 다른 turn 을 가리켜도 reconcile 은 turn 별 기록으로 판정한다(W15·W15b)"
 
+# ===== R: 승인 거절과 turn ID 확정의 경쟁 조건 — 어느 시점의 거절이든 이 호출의 turn 에 interrupt 1회, 거절은 즉시 저널에, 중단되지 않으면 유예 뒤 UNKNOWN =====
+APPROVAL_RACE_REPEAT="${APPROVAL_RACE_REPEAT:-3}"
+declines() { grep -c '^approval-response {"decision":"decline"}' "$FAKE_LOG" || true; }
+r_denied() { # 사례 key — 승인 거절로 중단된 호출의 공통 단언(REJECTED, 결과 없음, 이 호출 turn 에 interrupt 1회, 거절 기록이 turn 에 결속)
+  local c="$1" k="$2"
+  [ "$(state_of "$k")" = REJECTED ] && [ "$(code_of "$k")" = CODEX_APP_SERVER_REQUEST_DENIED ] || { cat "$TMP/$k.log"; fail "$c: 상태/코드 불일치: $(state_of "$k") $(code_of "$k")"; }
+  [ ! -f "$TMP/side/$k.json" ] || fail "$c: 결과 파일이 생김"
+  [ "$(interrupts)" -eq 1 ] && grep -q '^rpc turn/interrupt thread=thr-1 turn=turn-1$' "$FAKE_LOG" || fail "$c: turn/interrupt $(interrupts)회 또는 대상 불일치: $(grep '^rpc turn/interrupt' "$FAKE_LOG")"
+  [ "$(declines)" -ge 1 ] && ! grep -q '^approval-response {"decision":"accept' "$FAKE_LOG" || fail "$c: decline 응답이 없거나 수락함"
+  jq -e '(.server_requests | length) >= 1 and all(.server_requests[]; .after_send == true and .turn_id == "turn-1")
+         and (.turn_interrupts | map(select(.sent)) | map(.reason)) == ["request_denied"]
+         and .request_denial.thread_id == "thr-1" and .request_denial.turn_id == "turn-1" and .request_denial.grace_ms == 30000 and (.request_denial.interrupt_at | type) == "string"
+         and .timeouts.deny_grace_ms == 30000' "$(rec "$k")" >/dev/null \
+    || fail "$c: 기록 불일치: $(jq -c '{server_requests, turn_interrupts, request_denial, timeouts}' "$(rec "$k")")"
+  [ "$(execs)" -eq 0 ] || fail "$c: codex exec 가 호출됨"
+}
+# R1~R3: 응답 전 승인 / 응답과 한 번의 write / 확정 뒤 승인(기존 approval) — 경쟁 사례는 반복한다
+for sc in approval_early approval_same_write approval; do
+  i=0
+  while [ "$i" -lt "$APPROVAL_RACE_REPEAT" ]; do
+    reset_case
+    CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO="$sc" ro_call r1 "$TMP/side/r1.json" > "$TMP/r1.log" 2>&1 && fail "R($sc): 승인 요청이 있었는데 성공"
+    r_denied "R($sc #$i)" r1
+    i=$((i + 1))
+  done
+done
+# R4: 승인 요청 2개 → interrupt 1회, 거절 항목 2개
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO=approval_twice ro_call r4 "$TMP/side/r4.json" > "$TMP/r4.log" 2>&1 && fail "R4: 승인 요청이 있었는데 성공"
+r_denied R4 r4
+[ "$(declines)" -eq 2 ] && jq -e '(.server_requests | length) == 2' "$(rec r4)" >/dev/null || fail "R4: 거절 응답 $(declines)개 / 기록 $(jq '.server_requests | length' "$(rec r4)")개 — 각각 2여야 한다"
+# R5: 요청 파라미터의 thread/turn ID 가 달라도 대상은 이 호출의 turn
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO=approval_foreign_ids ro_call r5 "$TMP/side/r5.json" > "$TMP/r5.log" 2>&1 && fail "R5: 승인 요청이 있었는데 성공"
+r_denied R5 r5
+! grep -q '^rpc turn/interrupt .*turn-x' "$FAKE_LOG" || fail "R5: 요청 파라미터의 turn ID 로 interrupt 했다"
+# R6: 승인 요청 직후 turn 이 스스로 완료 → interrupt 0, REJECTED, 결과 없음
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO=approval_self_complete ro_call r6 "$TMP/side/r6.json" > "$TMP/r6.log" 2>&1 && fail "R6: 승인 요청이 있었는데 성공"
+[ "$(state_of r6)" = REJECTED ] && [ "$(code_of r6)" = CODEX_APP_SERVER_REQUEST_DENIED ] && [ ! -f "$TMP/side/r6.json" ] && [ "$(interrupts)" -eq 0 ] \
+  && jq -e '.request_denial == null and .turn_interrupts == [] and (.server_requests | length) == 1' "$(rec r6)" >/dev/null \
+  || { cat "$TMP/r6.log"; fail "R6: 완료된 turn 에 interrupt 했거나 판정 불일치: $(state_of r6) $(code_of r6) interrupts=$(interrupts) $(jq -c '{request_denial, turn_interrupts}' "$(rec r6)")"; }
+# R7: interrupt 무시 / 오류 / 무응답 + 일반 turn 한도 0 → 승인 거절 유예 뒤 UNKNOWN, thread 보관 안 함, 재실행은 새 turn 0
+for sc in approval_ignore_interrupt approval_interrupt_error approval_interrupt_hang; do
+  reset_case
+  CODEX_APP_SERVER_TURN_TIMEOUT_SEC=0 CODEX_APP_SERVER_DENY_GRACE_SEC=1 FAKE_SCENARIO="$sc" ro_call r7 "$TMP/side/r7.json" > "$TMP/r7.log" 2>&1 && fail "R7($sc): 끝나지 않은 turn 이 성공"
+  [ "$(state_of r7)" = UNKNOWN ] && [ "$(code_of r7)" = CODEX_APP_SERVER_REQUEST_DENIED_TIMEOUT ] && [ "$(interrupts)" -eq 1 ] && ! grep -q '^rpc thread/archive' "$FAKE_LOG" && [ ! -f "$TMP/side/r7.json" ] \
+    || { cat "$TMP/r7.log"; fail "R7($sc): 상태/코드/중단/보관 불일치: $(state_of r7) $(code_of r7) interrupts=$(interrupts)"; }
+  jq -e '.request_denial.timed_out == true and (.request_denial.timed_out_at | type) == "string" and .request_denial.grace_ms == 1000
+         and .request_denial.thread_id == "thr-1" and .request_denial.turn_id == "turn-1" and (.outcome.detail | contains("1000ms"))' "$(rec r7)" >/dev/null \
+    || fail "R7($sc): 유예 초과 기록 불일치: $(jq -c '{request_denial, outcome}' "$(rec r7)")"
+  : > "$FAKE_LOG"
+  FAKE_SCENARIO=approval ro_call r7 "$TMP/side/r7.json" > "$TMP/r7b.log" 2>&1 && fail "R7($sc): 불명 기록 위 재실행이 성공"
+  [ "$(turns)" -eq 0 ] || fail "R7($sc): 불명 기록 위 재실행이 새 turn 을 보냈다"
+done
+# R8: 유예 0 은 무제한이 아니다 → 모델 0회 실패
+reset_case
+CODEX_APP_SERVER_DENY_GRACE_SEC=0 ro_call r8 "$TMP/side/r8.json" > "$TMP/r8.log" 2>&1 && fail "R8: 유예 0 으로 실행됨"
+expect_fail R8 "$TMP/r8.log" "CODEX_APP_SERVER_DENY_GRACE_SEC='0'"
+[ "$(turns)" -eq 0 ] && [ "$(spawns)" -eq 0 ] || fail "R8: 설정 오류인데 서버를 띄웠다"
+# R9: 일반 turn 한도가 먼저 끝남 → TURN_TIMEOUT, interrupt 는 여전히 1회(한도의 interrupt 는 이유만 남는다)
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=1 CODEX_APP_SERVER_DENY_GRACE_SEC=5 FAKE_SCENARIO=approval_ignore_interrupt ro_call r9 "$TMP/side/r9.json" > "$TMP/r9.log" 2>&1 && fail "R9: 끝나지 않은 turn 이 성공"
+[ "$(state_of r9)" = UNKNOWN ] && [ "$(code_of r9)" = CODEX_APP_SERVER_TURN_TIMEOUT ] && [ "$(interrupts)" -eq 1 ] \
+  && jq -e '(.turn_interrupts | map([.reason, .sent])) == [["request_denied", true], ["turn_timeout", false]] and (.request_denial.timed_out // false) == false' "$(rec r9)" >/dev/null \
+  || { cat "$TMP/r9.log"; fail "R9: 상태/코드/interrupt 불일치: $(state_of r9) $(code_of r9) interrupts=$(interrupts) $(jq -c .turn_interrupts "$(rec r9)")"; }
+# R10: 공백 폭주 + 승인 → 두 감시기가 겹쳐도 interrupt 1회, 판정은 기존 공백 폭주 판정
+reset_case
+CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO=ws_flood,approval ro_call r10 "$TMP/side/r10.json" > "$TMP/r10.log" 2>&1 && fail "R10: 폭주·승인 turn 이 성공"
+[ "$(state_of r10)" = TURN_FAILED ] && [ "$(code_of r10)" = CODEX_APP_SERVER_OUTPUT_DEGENERATE ] && [ "$(interrupts)" -eq 1 ] && [ ! -f "$TMP/side/r10.json" ] \
+  && jq -e '(.turn_interrupts | map(.reason) | sort) == ["output_degenerate", "request_denied"] and (.turn_interrupts | map(select(.sent)) | length) == 1' "$(rec r10)" >/dev/null \
+  || { cat "$TMP/r10.log"; fail "R10: 상태/코드/interrupt 불일치: $(state_of r10) $(code_of r10) interrupts=$(interrupts) $(jq -c .turn_interrupts "$(rec r10)")"; }
+# R11: 런타임 강제 종료 — 거절은 응답 전에 저널에 남는다(turn ID 확정 전 / 확정 뒤)
+r_kill() { # key 시나리오 기다릴-로그-패턴
+  local k="$1" sc="$2" want="$3" bg pid srv n=0
+  reset_case
+  CODEX_APP_SERVER_TURN_TIMEOUT_SEC=20 FAKE_SCENARIO="$sc" ro_call "$k" "$TMP/side/$k.json" > "$TMP/$k.log" 2>&1 &
+  bg=$!
+  until grep -q "$want" "$FAKE_LOG" || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+  grep -q "$want" "$FAKE_LOG" || fail "R11($sc): '$want' 가 가짜 서버 로그에 찍히지 않음"
+  pid="$(jq -r '.runtime_pid' "$(rec "$k")")"; srv="$(pgrep -P "$pid" | head -1)"
+  kill -9 "$pid" || fail "R11($sc): 런타임($pid)을 죽이지 못함"
+  wait "$bg"
+  n=0; while [ -n "$srv" ] && kill -0 "$srv" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+}
+r_kill r11a approval_hold_response '^approval-response'
+jq -e '(.server_requests | length) == 1 and .server_requests[0].after_send == true and .server_requests[0].turn_id == null
+       and .server_requests[0].method == "item/commandExecution/requestApproval" and .request_denial == null' "$(rec r11a)" >/dev/null \
+  || fail "R11a: turn ID 확정 전 거절이 저널에 없음: $(jq -c '{state, server_requests, request_denial}' "$(rec r11a)")"
+r_kill r11b approval_ignore_interrupt '^rpc turn/interrupt '
+grep -q '^approval-response' "$FAKE_LOG" || fail "R11b: 거절 응답이 없음"
+jq -e '(.server_requests | length) == 1 and .server_requests[0].after_send == true and .server_requests[0].turn_id == "turn-1"
+       and .request_denial.turn_id == "turn-1" and .request_denial.thread_id == "thr-1"' "$(rec r11b)" >/dev/null \
+  || fail "R11b: turn ID 확정 뒤 거절·중단 기록이 저널에 없음: $(jq -c '{state, server_requests, request_denial}' "$(rec r11b)")"
+# R12: 승인 없는 정상 호출 — server_requests 빈 배열, request_denial 없음
+reset_case
+ro_call r12 "$TMP/side/r12.json" > "$TMP/r12.log" 2>&1 || { cat "$TMP/r12.log"; fail "R12: 정상 호출 실패"; }
+jq -e '.server_requests == [] and .request_denial == null and .turn_interrupts == []' "$(rec r12)" >/dev/null || fail "R12: 승인 없는 호출의 기록 불일치: $(jq -c '{server_requests, request_denial, turn_interrupts}' "$(rec r12)")"
+[ "$(execs)" -eq 0 ] || fail "R: codex exec 가 호출됨"
+pass "R1~R12: 응답 전·한 번의 write·확정 뒤 승인 모두 이 호출 turn 에 interrupt 1회·REJECTED(반복 ${APPROVAL_RACE_REPEAT}회), 승인 2개도 1회, 요청 ID 무시, 스스로 완료면 interrupt 0, 중단 불응은 유예 뒤 REQUEST_DENIED_TIMEOUT·재실행 새 turn 0, 유예 0 은 전송 전 실패, 일반 한도·공백 폭주와 겹쳐도 interrupt 1회, 강제 종료 뒤에도 거절이 저널에 남음, 승인 없는 호출은 빈 기록"
+
+# ===== RC: reconcile 은 거절 증거(저널의 server_requests·request_denial·turn_interrupts·거절 종료 코드, 저널에 거절 항목이 없으면 이 호출의 이벤트 로그 — 열 수 없거나 비었거나 읽을 수 없는 줄이 실행 중 센 parse_errors 보다 많으면 증거 부족)가 있는 호출의 완료 turn 을 결과로 복구하지 않는다 =====
+rc_verdict() { # 사례 key → reconcile 출력(기록 바이트 불변·결과 없음·새 turn 0 확인)
+  local c="$1" k="$2" v
+  cp "$(rec "$k")" "$TMP/$k-record.json"
+  v="$(cli reconcile "$k" 2>"$TMP/${k}r.err")" || { cat "$TMP/${k}r.err"; fail "$c: reconcile 실행 실패"; }
+  cmp -s "$(rec "$k")" "$TMP/$k-record.json" && [ ! -f "$TMP/side/$k.json" ] && [ "$(turns)" -eq 1 ] || fail "$c: reconcile 이 기록을 바꿨거나 결과·새 turn 이 생김: $v"
+  printf '%s' "$v"
+}
+# RC1: 강제 종료 기록(turn ID 확정 전 / 확정 뒤) + thread 기록에는 그 turn 이 completed → REQUEST_DENIED(저널)
+for sc in approval_hold_response approval_ignore_interrupt; do
+  want='^approval-response'; [ "$sc" = approval_hold_response ] || want='^rpc turn/interrupt '
+  r_kill rc1 "$sc,approval_record_completed" "$want"
+  verdict="$(rc_verdict "RC1($sc)" rc1)"
+  [ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.denial_source')" = journal ] \
+    && [ "$(printf '%s' "$verdict" | jq -r '.evidence.turn_status')" = completed ] || fail "RC1($sc): 거절한 호출의 완료 turn 을 복구 대상으로 봤다: $verdict"
+done
+# RC2: 유예 초과 UNKNOWN 기록을 옛 런타임 형식(server_requests·request_denial·turn_interrupts 없음, 거절 종료 코드 아님)으로 바꾼 기록 — 이벤트 로그의 서버 요청 줄로 REQUEST_DENIED
+reset_case
+CODEX_APP_SERVER_DENY_GRACE_SEC=1 FAKE_SCENARIO=approval_ignore_interrupt,approval_record_completed ro_call rc2 "$TMP/side/rc2.json" > "$TMP/rc2.log" 2>&1 && fail "RC2: 끝나지 않은 turn 이 성공"
+[ "$(state_of rc2)" = UNKNOWN ] && [ "$(code_of rc2)" = CODEX_APP_SERVER_REQUEST_DENIED_TIMEOUT ] || { cat "$TMP/rc2.log"; fail "RC2: 상태/코드 불일치: $(state_of rc2) $(code_of rc2)"; }
+cp "$(rec rc2)" "$TMP/rc2-full.json"
+jq 'del(.server_requests, .request_denial, .turn_interrupts) | .outcome.code = "CODEX_APP_SERVER_TURN_TIMEOUT"' "$TMP/rc2-full.json" > "$TMP/rc2-old.json" && cp "$TMP/rc2-old.json" "$(rec rc2)" || fail "RC2: 옛 기록 만들기 실패"
+verdict="$(rc_verdict RC2 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.denial_source')" = events_log ] \
+  || fail "RC2: 저널 항목이 없는 기록에서 이벤트 로그의 서버 요청을 보지 않았다: $verdict"
+grep -v '"method":"item/commandExecution/requestApproval"' "$(evlog rc2)" > "$TMP/rc3-events.jsonl"
+grep -q . "$TMP/rc3-events.jsonl" && ! grep -q 'requestApproval' "$TMP/rc3-events.jsonl" || fail "RC3: 이벤트 로그 사본 만들기 실패"
+# RC3: server_requests 만 빠지고 거절 중단 기록(request_denial·turn_interrupts)과 거절 종료 코드가 남은 기록 — 로그에 서버 요청 줄이 없어도 REQUEST_DENIED(저널)
+jq --arg ev "$TMP/rc3-events.jsonl" 'del(.server_requests) | .events_log = $ev' "$TMP/rc2-full.json" > "$TMP/rc3.json" && cp "$TMP/rc3.json" "$(rec rc2)" || fail "RC3: 기록 사본 만들기 실패"
+verdict="$(rc_verdict RC3 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] \
+  && printf '%s' "$verdict" | jq -e '.evidence.denial_source == "journal" and .evidence.denial_fields == ["request_denial", "turn_interrupts", "outcome"]' >/dev/null \
+  || fail "RC3: 거절 중단 기록·거절 종료 코드가 남은 호출을 복구 대상으로 봤다: $verdict"
+# RC4: 옛 형식 기록의 이벤트 로그를 열 수 없으면 거절이 없었다고 보지 않는다 — INSUFFICIENT_EVIDENCE(기록·결과 불변)
+jq --arg ev "$TMP/rc4-missing.jsonl" '.events_log = $ev' "$TMP/rc2-old.json" > "$TMP/rc4.json" && cp "$TMP/rc4.json" "$(rec rc2)" || fail "RC4: 기록 사본 만들기 실패"
+verdict="$(rc_verdict RC4 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = INSUFFICIENT_EVIDENCE ] && printf '%s' "$verdict" | jq -e '.evidence.events_log_checked == false' >/dev/null \
+  || fail "RC4: 이벤트 로그를 읽지 못한 기록을 거절 없음으로 봤다: $verdict"
+# RC5: 옛 형식 기록의 이벤트 로그가 손상됐으면(빈 파일 · 실행 중 센 parse_errors(여기선 0)보다 많은 읽을 수 없는 줄 — 끝이 잘린 승인 요청 줄, 줄바꿈까지 있는 잘린 줄, JSON 객체가 아닌 줄)
+#      거절이 없었다고 보지 않는다 — INSUFFICIENT_EVIDENCE(기록·결과 불변). 센 만큼의 읽을 수 없는 줄(서버가 끊은 마지막 줄)은 위 C3 이 복구하는 경로다
+: > "$TMP/rc5-empty.jsonl"
+{ cat "$TMP/rc3-events.jsonl"; printf '%s' '{"jsonrpc":"2.0","id":7,"method":"item/commandExecution/requestAppro'; } > "$TMP/rc5-trunc.jsonl"
+{ cat "$TMP/rc3-events.jsonl"; echo '{"jsonrpc":"2.0","id":7,"method":"item/commandExecution/requestAppro'; } > "$TMP/rc5-trunc-nl.jsonl"
+{ cat "$TMP/rc3-events.jsonl"; echo '[1]'; } > "$TMP/rc5-array.jsonl"
+for v in empty trunc trunc-nl array; do
+  jq --arg ev "$TMP/rc5-$v.jsonl" '.events_log = $ev | .events.parse_errors = 0' "$TMP/rc2-old.json" > "$TMP/rc5.json" && cp "$TMP/rc5.json" "$(rec rc2)" || fail "RC5($v): 기록 사본 만들기 실패"
+  verdict="$(rc_verdict "RC5($v)" rc2)"
+  [ "$(printf '%s' "$verdict" | jq -r '.verdict')" = INSUFFICIENT_EVIDENCE ] && printf '%s' "$verdict" | jq -e '.evidence.events_log_checked == false' >/dev/null \
+    || fail "RC5($v): 손상된 이벤트 로그를 거절 없음으로 봤다: $verdict"
+done
+# RC6: 손상된 줄이 있어도 정상 서버 요청 줄을 찾으면 그것이 우선 — REQUEST_DENIED(이벤트 로그)
+{ echo 'garbage{'; cat "$(jq -r '.events_log' "$TMP/rc2-full.json")"; } > "$TMP/rc6-events.jsonl"
+grep -q 'requestApproval' "$TMP/rc6-events.jsonl" || fail "RC6: 이벤트 로그 사본 만들기 실패"
+jq --arg ev "$TMP/rc6-events.jsonl" '.events_log = $ev' "$TMP/rc2-old.json" > "$TMP/rc6.json" && cp "$TMP/rc6.json" "$(rec rc2)" || fail "RC6: 기록 사본 만들기 실패"
+verdict="$(rc_verdict RC6 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.denial_source')" = events_log ] \
+  || fail "RC6: 손상된 줄과 함께 있는 서버 요청 줄을 거절 증거로 보지 않았다: $verdict"
+# RC7: 옛 형식 기록 + 서버 요청 줄이 없는 온전한 이벤트 로그 = 거절 증거 없음 — 기존 정상 복구(RECOVERED)
+jq --arg ev "$TMP/rc3-events.jsonl" '.events_log = $ev' "$TMP/rc2-old.json" > "$TMP/rc7.json" && cp "$TMP/rc7.json" "$(rec rc2)" || fail "RC7: 기록 사본 만들기 실패"
+verdict="$(cli reconcile rc2 2>"$TMP/rc7r.err")" || { cat "$TMP/rc7r.err"; fail "RC7: reconcile 실행 실패"; }
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = RECOVERED ] && [ "$(state_of rc2)" = RESULT_READY ] && [ "$(turns)" -eq 1 ] \
+  || fail "RC7: 거절 증거가 없는 기록의 정상 복구 경로가 바뀌었다: $verdict $(state_of rc2)"
+[ "$(execs)" -eq 0 ] || fail "RC: codex exec 가 호출됨"
+pass "RC1~RC7: 거절 기록(turn ID 확정 전·후 강제 종료)이 있는 호출의 완료 turn 은 reconcile 이 REQUEST_DENIED(기록·결과 불변, 새 turn 0), server_requests 가 빠져도 request_denial·turn_interrupts·거절 종료 코드로 같은 판정, 저널에 거절 흔적이 없으면 이벤트 로그의 서버 요청 줄로 같은 판정(손상된 줄이 섞여도 요청 줄 우선), 로그를 못 읽거나 손상(빈 파일·실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄)이면 INSUFFICIENT_EVIDENCE, 온전한 로그에 요청이 없을 때만 종전 복구 — W9~W11 의 OUTPUT_DEGENERATE 판정은 위 W 절 그대로"
+
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====
 rm -rf "$TMP"
 echo "[SMOKE DONE] Codex App Server backend 스모크 통과"

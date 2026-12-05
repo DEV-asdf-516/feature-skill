@@ -59,7 +59,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 
 
 - **worktree 기준.** 러너가 `--feature <id>` 로 전용 worktree(`<저장소 옆>/<repo>-feature-<id>`, branch `feature/<id>`)를 정한다. request.md·design.md·implementation.md·approach.md·feature-scope.json·implementation-units.json·decisions.md 와 `.agent-work/` 는 전부 **그 worktree 안에서만** 다룬다(경로: 로그의 `피처 worktree:` 줄). 원본 저장소의 같은 이름 파일은 기준이 아니다.
 - 흐름: `preflight → design 합의 → impl 합의 → worker(unit 직렬) → review → verify → done`. 재실행은 항상 같은 명령이고 재개 지점은 러너가 고른다.
-- 러너를 다른 명령·heredoc 과 한 줄로 묶지 않는다. `feature-live` 를 직접 실행하지 않는다. 진행은 worktree 의 `.agent-work/live.log`·`run-state.json` 으로 보고, 둘 다와 CPU 시간이 멈췄을 때만 해당 PID 를 TERM 으로 정리한 뒤 같은 명령으로 재실행한다.
+- 러너를 다른 명령·heredoc 과 한 줄로 묶지 않고, `feature-live` 를 직접 실행하지 않는다. 백그라운드 러너엔 `runner-watch.sh <worktree>` 를 함께 띄운다(STALL 은 실패 확정 아님). 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM, 같은 명령으로 재실행.
 
 ## 종료 상태별 다음 행동 (요약 — 행동 전 위 표의 파일을 읽는다)
 

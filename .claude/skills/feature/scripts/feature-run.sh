@@ -80,14 +80,16 @@
 #                 DOC_GAP_SCOPE_EXTENSION_INVALID(unit 워커 gap 의 범위 확장 요청이 허용 범위·형식 밖이거나 적용 도중 manifest·결정이 바뀜) |
 #                 DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE(범위에 더하려는 파일에 이 피처가 만들지 않은 변경 — 소유권 확인 전 미적용) |
 #                 DECISION_UNITS_INVALID(사용자 결정의 [units=…] 영향 범위 태그가 형식·대상 unit 밖) |
-#                 TEST_RETRIES_EXHAUSTED | APPROVAL_STALE_REPEATED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | REVIEW_OUTPUT_INVALID |
+#                 TEST_RETRIES_EXHAUSTED | VERIFY_TIMEOUT(최종 verify 가 한도 초과·exit 124 — 수정 턴 없음) |
+#                 VERIFY_INCONCLUSIVE(최종 verify 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | APPROVAL_STALE_REPEATED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | REVIEW_OUTPUT_INVALID |
 #                 FAST_CHECK_RETRIES_EXHAUSTED(빠른 검사 규칙 위반이 자동 수정 한도 뒤에도 남음) | FAST_CHECK_ERROR(빠른 검사 실행 오류 — 자동 수정 없음) |
 #                 UNIT_CHECK_RETRIES_EXHAUSTED(Unit 정적 검사 위반이 unit 수정 한도 뒤에도 남음) | UNIT_CHECK_ERROR(Unit 정적 검사 실행 오류·읽기 전용 위반) |
 #                 UNIT_CHECK_STALE_VIOLATION(완료된 unit 이 바뀐 검사 명령으로는 위반 — 워커 자동 재호출 없음) |
 #                 RISK_VERIFY_RETRIES_EXHAUSTED(위험도별 검증 위반이 수정 한도 뒤에도 남음) | RISK_VERIFY_ERROR(검증 실행 오류·결과 JSON 없음) |
 #                 RISK_VERIFY_NEEDS_USER(위험도 UNKNOWN 또는 프로젝트가 사람의 확인을 요구) |
 #                 SCOPE_MANIFEST_CHANGED | SCOPE_BASELINE_CHANGED | UNITS_MANIFEST_CHANGED | UNIT_SCOPE_VIOLATION |
-#                 UNIT_TEST_RETRIES_EXHAUSTED | UNIT_CHECKPOINT_CHAIN_STALE | UNIT_CONTRACT_IMPACT_REQUIRED | UNIT_CONTRACT_STALE | DECISION_SCOPE_REQUIRED | WORKER_OUTCOME_UNCERTAIN | DESIGNER_SCOPE_VIOLATION |
+#                 UNIT_TEST_RETRIES_EXHAUSTED | UNIT_TEST_TIMEOUT(targeted test 가 한도 초과·exit 124 — 수정 턴 없음) |
+#                 UNIT_TEST_INCONCLUSIVE(targeted test 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | UNIT_CHECKPOINT_CHAIN_STALE | UNIT_CONTRACT_IMPACT_REQUIRED | UNIT_CONTRACT_STALE | DECISION_SCOPE_REQUIRED | WORKER_OUTCOME_UNCERTAIN | DESIGNER_SCOPE_VIOLATION |
 #                 RESOLVED_GAP_REPEATED(이미 사용자가 결정한 unit 미결정을 워커가 같은 질문으로 재반환 — 자동 재시도 없음) |
 #                 WORKER_SESSION_MISMATCH(세션 전제 불일치 — 자동 resume·자동 fresh 금지) | WORKER_SESSION_MISSING(이전 fresh-워커 실행의 묵시적 마이그레이션 금지))
 #   3 NEED_DOCS   오케스트레이터가 문서를 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | SCOPE_MISSING)
@@ -506,6 +508,9 @@ done
 # Unit 정적 검사·위험도별 검증은 같은 파일의 엔진을 쓴다. scripts/ 만 옛 버전이면(헬퍼 없음) 설정된 검사를 조용히 건너뛰게 되므로 혼합 설치로 멈춘다.
 declare -F unit_check_run risk_verify_run unit_check_policy_missing_paths check_plan_prepare check_digest_path >/dev/null \
   || env_error "scripts/fast-check.sh 에 unit_check_run/risk_verify_run/unit_check_policy_missing_paths/check_plan_prepare/check_digest_path 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+# 테스트 실행 한도: 첫 모델 호출 전에 확인한다(0 으로 한도를 끄는 길은 없다). 계약·체크포인트·세션 지문에는 넣지 않는다.
+[[ "${TARGETED_TEST_TIMEOUT_SEC:-1800}" =~ ^[1-9][0-9]*$ ]] || env_error "TARGETED_TEST_TIMEOUT_SEC='${TARGETED_TEST_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
+[[ "${VERIFY_TIMEOUT_SEC:-3600}" =~ ^[1-9][0-9]*$ ]] || env_error "VERIFY_TIMEOUT_SEC='${VERIFY_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
 # DONE 뒤 사후 분석 보고서(선택 산출물): 없거나 실패해도 파이프라인 결과를 바꾸지 않으므로 누락은 경고로만 남긴다.
 post_run_report_ensure() { # 실패는 경고·진단으로만 — 종료 코드·run-state 를 바꾸지 않는다
   if ! declare -F post_run_report_write >/dev/null; then log "[WARN] 사후 분석 보고서 생략 — scripts/post-run-report.sh 없음(DONE 은 그대로)"; return 0; fi
@@ -1297,13 +1302,28 @@ while :; do
       verify_stamp="$(date '+%Y%m%d-%H%M%S')"; verify_dup=1
       test_log="$WORK_DIR/reviews/verify-$verify_stamp.log"
       while [ -e "$test_log" ]; do verify_dup=$((verify_dup + 1)); test_log="$WORK_DIR/reviews/verify-$verify_stamp-$verify_dup.log"; done
-      log "전체 테스트: $TEST_CMD"
+      verify_limit="${VERIFY_TIMEOUT_SEC:-3600}"
+      log "전체 테스트: $TEST_CMD (TEST_CMD+LINT_CMD 합산 제한 ${verify_limit}s)"
       verify_t0=$SECONDS
-      set +e; { bash -c "$TEST_CMD" && { log "린트: $LINT_CMD"; bash -c "$LINT_CMD"; }; } > "$test_log" 2>&1; rc=$?; set -e
+      # TEST_CMD 와 그 성공 뒤 LINT_CMD 를 한 번의 한도 실행(자기 프로세스 그룹)으로 감싼다 — 두 명령 문자열은 위치 인자로 넘겨 다시 인용하지 않는다.
+      # 감싸는 셸은 TERM 을 미뤄(trap :) 안쪽 명령이 정리를 마치고 끝날 때까지 그룹 리더로 남는다(유예 동안 기다린다).
+      set +e
+      bounded_group_run verify "$verify_limit" 10 "${test_log%.log}.timeout" "$test_log" "$PWD" \
+        bash -c 'trap : TERM; bash -c "$1" && { echo "[$(date "+%F %T")] [feature-run] 린트: $2"; bash -c "$2"; }' verify "$TEST_CMD" "$LINT_CMD"
+      set -e
+      test_outcome_classify; rc="$BOUNDED_EXIT_CODE"
       # 실행 기록(append-only 증거 — 재개 판정에 쓰지 않는다): DONE 뒤 분석이 최종 검증 실패·재시도 횟수를 센다
       jq -nc --argjson rc "$rc" --arg log "$test_log" --argjson d "$((SECONDS - verify_t0))" --arg now "$(date '+%FT%T%z')" \
-        '{status:(if $rc==0 then "PASS" else "FAIL" end), exit_code:$rc, log:$log, duration_sec:$d, at:$now}' >> "$WORK_DIR/reviews/verify.history.jsonl" \
+        --arg st "$TEST_OUTCOME" --argjson lim "$verify_limit" --arg cause "$TEST_OUTCOME_CAUSE" --arg gc "$BOUNDED_GROUP_CLEANUP" \
+        '{status:$st, exit_code:$rc, log:$log, duration_sec:$d, at:$now, timeout_sec:$lim, cause:(if $cause=="" then null else $cause end), group_cleanup:$gc}' >> "$WORK_DIR/reviews/verify.history.jsonl" \
         || env_error "최종 검증 실행 기록 저장 실패"
+      # 시간 초과·불명 종료는 코드 위반이 아니다 — 워커·리뷰어를 부르지 않고 수정 한도도 쓰지 않은 채 사용자에게 돌려준다(review 로 돌아가지 않는다)
+      verify_stop_detail="최종 verify — 로그 $test_log, 한도 ${verify_limit}s(TEST_CMD+LINT_CMD 합산), 원인 $TEST_OUTCOME_CAUSE, exit $rc, 그룹 정리 $BOUNDED_GROUP_CLEANUP. 워커·리뷰어 호출 없음, 수정 한도 차감 없음(test_retries=$TEST_RETRIES). 멈춘 원인을 확인한 뒤 같은 명령으로 재실행하면 승인 지문이 유효할 때 모델 재호출 없이 verify 부터 다시 돈다(한도는 VERIFY_TIMEOUT_SEC)"
+      [ "$BOUNDED_GROUP_CLEANUP" != left ] || verify_stop_detail="$verify_stop_detail. 테스트 프로세스 그룹이 정리 뒤에도 남아 있다 — 직접 확인하라"
+      case "$TEST_OUTCOME" in
+        TIMEOUT) stop_need_user VERIFY_TIMEOUT "$verify_stop_detail";;
+        INCONCLUSIVE) stop_need_user VERIFY_INCONCLUSIVE "$verify_stop_detail";;
+      esac
       if [ $rc -ne 0 ]; then
         log "테스트/린트 실패 (exit $rc) — $test_log"; tail -30 "$test_log"
         [ "$TEST_RETRIES" -ge "$MAX_TEST_RETRIES" ] && stop_need_user TEST_RETRIES_EXHAUSTED "테스트 실패 $((TEST_RETRIES + 1))회 — $test_log"

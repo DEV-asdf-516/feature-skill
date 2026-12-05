@@ -37,6 +37,17 @@
 //   ws_split           공백 덩어리(FAKE_WS_CHARS 자)를 두 delta 의 끝과 앞머리로 나눠 보낸 뒤 정상 완료한다(조각 경계에 걸친 연속 공백)
 //   ws_other_turn      같은 thread 의 다른 turn id(turn-other)로 공백만인 delta 를 FAKE_WS_CHARS 자 보낸다 — 이 호출의 turn 은 정상 완료(reorder 와 함께 쓴다)
 //   ws_other_turn_first  ws_other_turn 과 같은 delta 를 이 호출의 turn 의 delta 보다 먼저 보낸다(감지 순서를 뒤집는다)
+// 승인 요청(approvalPolicy=never 에서도 서버가 승인을 묻는 경우 흉내 — 아래 approval_* 는 모두 approval 을 포함한다):
+//   approval           turn/start 응답·turn/started 뒤 명령 실행 승인 요청을 보내고 turn 을 멈춘다 — turn/interrupt 를 받으면 interrupted 로, 수락 응답이면 completed 로 끝낸다
+//   approval_early     승인 요청을 turn/start 응답보다 먼저 보낸다(응답은 바로 뒤)
+//   approval_same_write  turn/start 응답 줄과 승인 요청 줄을 한 번의 stdout.write 로 쓴다
+//   approval_hold_response  승인 요청을 보낸 뒤 turn/start 응답을 보내지 않는다
+//   approval_twice     서로 다른 id 의 승인 요청 두 개를 보낸다
+//   approval_foreign_ids  승인 요청 파라미터의 threadId·turnId 를 thr-other / turn-x 로 보낸다
+//   approval_self_complete  승인 요청 직후 interrupt 를 기다리지 않고 turn 을 completed(최종 메시지 포함)로 끝낸다 — turn/start 응답부터 완료까지 한 번의 write 로 쓴다
+//   approval_ignore_interrupt / approval_interrupt_error / approval_interrupt_hang  turn/interrupt 에 정상 응답 / 오류 응답 / 무응답하고 turn 을 끝내지 않는다
+//   approval_record_completed  승인 요청을 보내는 시점에 thread 기록(threads.json)에 그 turn 을 completed(최종 메시지 포함)로 남긴다(reconcile 대상)
+//   ws_flood 와 함께 주면 공백 폭주 뒤 승인 요청도 보낸다(두 감시기의 interrupt 경합 — turn 은 한 번만 끝낸다)
 // =============================================================
 import fs from 'node:fs';
 import path from 'node:path';
@@ -89,7 +100,9 @@ for (let i = 0; i < argv.length; i += 1) if (argv[i] === '-c') { const [k, ...v]
 const stateFile = path.join(STATE, 'threads.json');
 const load = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return { seq: 0, turnSeq: 0, threads: {} }; } };
 const save = (s) => fs.writeFileSync(stateFile, JSON.stringify(s));
-const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+let batch = null;   // 배열이면 보낼 줄을 모았다가 flush() 가 한 번의 write 로 쓴다
+const send = (obj) => { const line = `${JSON.stringify(obj)}\n`; if (batch) batch.push(line); else process.stdout.write(line); };
+const flush = () => { const lines = batch; batch = null; if (lines?.length) process.stdout.write(lines.join('')); };
 let optOut = new Set();   // initialize 가 보낸 optOutNotificationMethods
 const notify = (method, params) => { if (!optOut.has(method)) send({ method, params, emittedAtMs: Date.now() }); };
 const ZERO = { inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };
@@ -143,6 +156,15 @@ function runTurn(id, p) {
   if (has('crash_before_turn_response')) { if (!has('crash_unrecorded')) record('completed'); process.exit(7); }
   const turn = (st, extra = {}) => ({ id: turnId, status: st, items: [], itemsView: 'notLoaded', ...extra });
   const respond = () => send({ id, result: { turn: turn('inProgress') } });
+  const approvalOn = [...scenario].some((x) => x === 'approval' || x.startsWith('approval_'));
+  const askApproval = () => {
+    if (has('approval_record_completed')) record('completed');
+    const ids = has('approval_foreign_ids') ? { threadId: 'thr-other', turnId: 'turn-x' } : { threadId: p.threadId, turnId };
+    for (const rid of has('approval_twice') ? [9001, 9002] : [9001]) {
+      send({ id: rid, method: 'item/commandExecution/requestApproval', params: { ...ids, itemId: `cmd-${rid}`, startedAtMs: 1, command: 'curl example.invalid' } });
+    }
+  };
+  let ended = false;   // 한 turn 은 한 번만 끝낸다(공백 폭주 중단과 승인 대기가 겹쳐도)
   const events = () => {
     notify('turn/started', { threadId: p.threadId, turn: turn('inProgress') });
     if (has('crash_after_turn_started')) { record('completed'); process.exit(7); }
@@ -194,6 +216,7 @@ function runTurn(id, p) {
     if (has('crash_before_completed')) { record('completed'); process.exit(7); }
     if (has('partial_line_exit')) { record('completed'); process.stdout.write('{"method":"turn/completed","params":{"threadId":"'); process.exit(0); }
     const finish = (st) => {
+      if (ended) return; ended = true;
       if (!has('delta_only') && (st === 'completed' || has('failed_with_message'))) {
         const ev = { threadId: p.threadId, turnId, completedAtMs: Date.now(), item: agentItem };
         notify('item/completed', ev); if (has('dup_items')) notify('item/completed', ev);
@@ -202,16 +225,25 @@ function runTurn(id, p) {
       if (has('hang_turn')) return;
       notify('turn/completed', { threadId: p.threadId, turn: turn(st, st === 'failed' ? { error: { message: 'fake model failure' } } : {}) });
     };
-    if (has('ws_flood') && !has('ws_flood_complete')) { pendingInterrupt = { turnId, finish }; return; }
-    if (has('approval')) {
+    const askedEarly = has('approval_early') || has('approval_same_write') || has('approval_hold_response');
+    if (has('ws_flood') && !has('ws_flood_complete')) {
+      pendingInterrupt = { turnId, finish };
+      if (approvalOn) { pendingApproval = { threadId: p.threadId, turnId, finish }; if (!askedEarly) askApproval(); }
+      return;
+    }
+    if (approvalOn) {
       pendingApproval = { threadId: p.threadId, turnId, finish };
-      send({ id: 9001, method: 'item/commandExecution/requestApproval', params: { threadId: p.threadId, turnId, itemId: 'cmd-1', startedAtMs: 1, command: 'curl example.invalid' } });
+      if (!askedEarly) askApproval();
+      if (has('approval_self_complete')) { pendingApproval = null; finish('completed'); }
       return;
     }
     finish(status);
   };
   for (; replayOnTurnStart > 0; replayOnTurnStart -= 1) replayLastUsage(p.threadId, load().threads[p.threadId]);
-  if (has('reorder')) { events(); respond(); } else { respond(); events(); }
+  if (has('approval_early') || has('approval_hold_response')) { askApproval(); if (!has('approval_hold_response')) respond(); events(); }
+  else if (has('approval_same_write')) { batch = []; respond(); askApproval(); flush(); events(); }
+  else if (has('approval_self_complete')) { batch = []; respond(); events(); flush(); }
+  else if (has('reorder')) { events(); respond(); } else { respond(); events(); }
 }
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -271,8 +303,10 @@ rl.on('line', (line) => {
     case 'turn/start': runTurn(msg.id, p); break;
     case 'turn/interrupt':
       log(`rpc turn/interrupt thread=${p.threadId} turn=${p.turnId}`);
+      if (has('approval_interrupt_hang')) break;
+      if (has('approval_interrupt_error')) { send({ id: msg.id, error: { code: -32000, message: 'fake turn/interrupt failure' } }); break; }
       send({ id: msg.id, result: {} });
-      if (pendingApproval && pendingApproval.turnId === p.turnId) { const a = pendingApproval; pendingApproval = null; a.finish('interrupted'); }
+      if (pendingApproval && pendingApproval.turnId === p.turnId && !has('approval_ignore_interrupt')) { const a = pendingApproval; pendingApproval = null; a.finish('interrupted'); }
       if (pendingInterrupt && pendingInterrupt.turnId === p.turnId && !has('ws_ignore_interrupt')) { const a = pendingInterrupt; pendingInterrupt = null; a.finish('interrupted'); }
       break;
     case 'config/read': {

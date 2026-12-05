@@ -84,7 +84,7 @@ codex_app_sha_file() { if [ -n "$1" ] && [ -f "$1" ]; then sha256_stdin < "$1"; 
 codex_app_timeout_ms() { # 변수이름 기본값(초) → ms (정수가 아니면 1)
   local v="${!1:-$2}"
   case "$v" in ''|*[!0-9]*) echo "[FAIL] ENV_ERROR: $1='$v' — 0 이상의 정수(초)여야 한다" >&2; return 1;; esac
-  printf '%s' "$((v * 1000))"
+  printf '%s' "$((10#$v * 1000))"
 }
 codex_app_nonneg_int() { # 변수이름 기본값 → 값 (0 이상의 정수가 아니면 1)
   local v="${!1:-$2}"
@@ -324,7 +324,7 @@ codex_app_result_reusable() { # record role model effort sandbox prompt_sha sche
 #           CODEX_APP_GATE_CODE(멈춘 사유 코드 — 호출자 진단용)
 codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
   local role="$1" kind="$2" key="$3" label="$4" schema="$5" base="$6" prompt="$7"
-  local model effort sandbox ledger rec st cv prompt_sha schema_sha inv baseline='null' opt disable_agents=false rpc_ms turn_ms watchdog wd_out pid prev_mode prev_kind required_hook='null'
+  local model effort sandbox ledger rec st cv prompt_sha schema_sha inv baseline='null' opt disable_agents=false rpc_ms turn_ms deny_ms watchdog wd_out pid prev_mode prev_kind required_hook='null'
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cv="$(role_contract_version "$role")"
   case "$kind" in readonly) sandbox="read-only";; edit) sandbox="workspace-write";; *) echo "[FAIL] codex_app_begin: kind '$kind'" >&2; return 1;; esac
   # 읽기 전용 역할: 호출 전 작업 트리·index 를 먼저 잰다 — sandbox(read-only)가 1차 강제이고, 호출 뒤 대조가 2차 확인이다(native Agent 의 NATIVE_READONLY_VIOLATION 과 같은 뜻).
@@ -454,6 +454,9 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
   opt="$(jq -c '.opt_out_notifications // []' "$(codex_app_preflight_cache)" 2>/dev/null)"; [ -n "$opt" ] || opt='[]'
   rpc_ms="$(codex_app_timeout_ms CODEX_APP_SERVER_RPC_TIMEOUT_SEC 120)" || return 1
   turn_ms="$(codex_app_timeout_ms CODEX_APP_SERVER_TURN_TIMEOUT_SEC 0)" || return 1
+  deny_ms="$(codex_app_timeout_ms CODEX_APP_SERVER_DENY_GRACE_SEC 30)" || return 1
+  # 0 은 무제한이 아니다 — 승인 거절 뒤 끝나지 않는 turn 을 유한 시간 안에 멈추는 유예다
+  [ "$deny_ms" -gt 0 ] || { echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_DENY_GRACE_SEC='${CODEX_APP_SERVER_DENY_GRACE_SEC:-}' — 1 이상의 정수(초)여야 한다" >&2; return 1; }
   wd_out="$(codex_app_watchdog_spec "$opt")" || return 1
   watchdog="$(printf '%s\n' "$wd_out" | sed -n 1p)"; opt="$(printf '%s\n' "$wd_out" | sed -n 2p)"
   mkdir -p "$(dirname "$base")" || return 1
@@ -463,13 +466,13 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
     --arg cv "$cv" --argjson da "$disable_agents" --arg schema "$schema" --arg ss "$schema_sha" --arg pf "$base.invocation-$inv.prompt.txt" --arg ps "$prompt_sha" \
     --argjson pb "$(printf '%s' "$prompt" | wc -c | tr -d ' ')" --arg rt "$base.invocation-$inv.result.tmp" --arg ev "$base.appserver.jsonl" --arg sl "$base.appserver.sent.jsonl" \
     --arg el "$base.stderr.log" --arg bin "$CODEX_BIN" --arg cver "$(jq -r '.codex_version // ""' "$(codex_app_preflight_cache)" 2>/dev/null)" --argjson opt "$opt" --argjson wd "$watchdog" \
-    --argjson rpc "$rpc_ms" --argjson turn "$turn_ms" --argjson base "$baseline" --argjson pid "$$" --arg pt "$pre_tree" --arg pi "$pre_index" --arg ov "$CODEX_APP_WORKER_POLICY_OVERRIDES" --argjson rh "$required_hook" --arg now "$(date -u '+%FT%TZ')" '
+    --argjson rpc "$rpc_ms" --argjson turn "$turn_ms" --argjson deny "$deny_ms" --argjson base "$baseline" --argjson pid "$$" --arg pt "$pre_tree" --arg pi "$pre_index" --arg ov "$CODEX_APP_WORKER_POLICY_OVERRIDES" --argjson rh "$required_hook" --arg now "$(date -u '+%FT%TZ')" '
     { version:$v, backend:"app_server", state:"PREPARED", invocation_id:$inv, key:$key, role:$role, role_kind:$kind, label:$label,
       mode:$mode, thread_id:(if $tid=="" then null else $tid end), turn_id:null, project_root:$root, model:$model, effort:$effort, sandbox:$sandbox,
       approval_policy:"never", contract_version:$cv, disable_agents:$da, required_hook:$rh,
       agents_policy_overrides:(if $da then ($ov | split(" ") | map(select(length>0))) else [] end), schema_file:(if $schema=="" then null else $schema end), schema_sha256:$ss,
       prompt_file:$pf, prompt_sha256:$ps, prompt_bytes:$pb, result_tmp:$rt, events_log:$ev, sent_log:$sl, stderr_log:$el,
-      codex_bin:$bin, codex_version:$cver, opt_out_notifications:$opt, timeouts:{rpc_ms:$rpc, turn_ms:$turn, shutdown_ms:5000}, watchdog:$wd,
+      codex_bin:$bin, codex_version:$cver, opt_out_notifications:$opt, timeouts:{rpc_ms:$rpc, turn_ms:$turn, shutdown_ms:5000, deny_grace_ms:$deny}, watchdog:$wd,
       usage_baseline:$base, runner_pid:$pid, pre_tree:(if $pt=="" then null else $pt end), pre_index:(if $pi=="" then null else $pi end),
       created_at:$now, updated_at:$now, history:[{state:"PREPARED", at:$now}] }' > "$rec.new-$inv" || return 1
   # 원자적 생성: 그 사이 다른 실행이 같은 key 의 기록을 만들었으면 덮어쓰지 않고 멈춘다.
