@@ -339,7 +339,7 @@ done
         k = ($2 == "base") ? 1 : 2
         calls[k]++; roles[$4]; rc[$4, k]++
         for (i = 6; i <= 13; i++) t[i, k] += $i
-        key = $4 " " $5; id = key SUBSEP ++occ[k, key]
+        key = $4 " " $5; id = key SUBSEP (++occ[k, key])
         pay[id, k] = $6; if (k == 2) { ord[++no] = id; nm_of[id] = key; seq_of[id] = $3 }
       }
       FILENAME ~ /exits\.tsv$/ && $1 == sc { k = ($2 == "base") ? 1 : 2; out[k] += $5; ref[k] += $6; runs[k]++ }
