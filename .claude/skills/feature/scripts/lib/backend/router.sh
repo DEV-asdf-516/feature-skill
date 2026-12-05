@@ -159,34 +159,45 @@ readonly_role_compaction_state() { # ROLE out_json key
 RUN_EDIT_ROLE_CLI_RC=0; RUN_EDIT_ROLE_RESULT_DIAG=""; RUN_EDIT_ROLE_INVOCATION_ID=""
 run_edit_role() { # ROLE session_name usage_label raw_out prompt conventions schema_file out_json [claude_extra_args...]
   local role="$1" session="$2" label="$3" raw="$4" prompt="$5" conv="$6" schema="$7" out="$8"; shift 8
-  local model effort cli rc=0 inv
+  local model effort cli rc=0 inv rr_before
   RUN_EDIT_ROLE_CLI_RC=0; RUN_EDIT_ROLE_RESULT_DIAG=""; RUN_EDIT_ROLE_INVOCATION_ID=""
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cli="$(role_cli "$role")" || return 1
   local USAGE_ROW_EXTRA_JSON; USAGE_ROW_EXTRA_JSON="$(usage_row_extra_json "$role" "$effort" "$prompt" "$conv")"   # 이 호출 트리의 usage 기록 함수만 본다(동적 범위)
   # native Agent backend: 도구 제한은 agent 정의(tools allowlist — Agent·ScheduleWakeup 없음)가 강제하므로 claude 전용 추가 인자("$@")는 쓰지 않는다.
   # 반환값은 CLI rc 와 같은 의미다(0 = 보고 수신, 1 = Agent 는 돌았지만 쓸 수 있는 보고 없음) — 호출자의 기존 게이트·가드가 그대로 판정한다.
+  # 편집 역할은 리뷰 결정 기록(scripts/lib/state/review-resolution.sh)을 쓸 수 없다 — 호출 전후 해시를 대조한다. native 재실행 pass 는 요청 발행 때의 값과 비교한다(값이 없는 옛 요청은 비교하지 않는다).
   if [ "$(role_backend "$role")" = claude_native ]; then
+    if native_resume_active "$role" "$label"; then rr_before="$(native_pre_get review_resolution_state 2>/dev/null)" || rr_before=""
+    else rr_before="$(review_resolution_state_hash)"; native_pre_put review_resolution_state "$rr_before"; fi
     native_role_call edit "$role" "$session" "$label" "$prompt" "$conv" "$schema" "$out" "$raw" || rc=$?
+    [ -z "$rr_before" ] || review_resolution_edit_check "$rr_before" "$role $label"
     RUN_EDIT_ROLE_INVOCATION_ID="$NATIVE_LAST_REQUEST_ID"; RUN_EDIT_ROLE_CLI_RC="$rc"
     [ "$rc" -eq 0 ] || RUN_EDIT_ROLE_RESULT_DIAG="NATIVE_REPORT_UNUSABLE"
     # 세션 확정 시점은 claude CLI 경로와 같다: 스키마 없는 편집 역할(디자이너·수정자)은 보고를 받은 호출(rc 0)에서 확정하고,
-    # 스키마 역할(워커)은 호출자의 role_session_accept 가 결과 검증 뒤에 확정한다.
-    if [ "$rc" -eq 0 ] && [ -z "$schema" ]; then native_session_accept "$role" "$session" "$label" || return 1; fi
+    # 스키마 역할(워커)은 호출자의 role_session_accept 가 결과 검증 뒤에 확정한다. 리뷰 결정 기록을 바꾼 호출의 세션은 확정하지 않는다.
+    if [ "$rc" -eq 0 ] && [ -z "$schema" ] && ! review_resolution_guard_active; then native_session_accept "$role" "$session" "$label" || return 1; fi
     return "$rc"
   fi
   native_pending_guard "$role" "$label"
+  rr_before="$(review_resolution_state_hash)"
   # Codex App Server backend: 런타임에 위임한다. 워커의 하위 Agent 금지(agents.enabled=false)는 그 호출의 자식 프로세스 인자로만 들어가 다른 역할에 새지 않는다.
   # 반환값: 0 완료 / 10 turn/start 전 실패(모델 0회) / 20 turn 실패 / 30 완료 여부 불명 / 1 호출 전 중단. claude 전용 추가 인자("$@")는 쓰지 않는다.
   # 30(불명)은 '끝났지만 종료 코드만 비정상'이 아니다 — 호출자는 범위 안 변경이 있어도 다음 검증자·리뷰어로 넘기지 않는다(codex_app_stop_if_uncertain).
   if [ "$(role_backend "$role")" = codex_app_server ]; then
-    codex_app_run_edit "$role" "$session" "$label" "$raw" "$prompt" "$conv" "$schema" "$out"; return $?
+    codex_app_run_edit "$role" "$session" "$label" "$raw" "$prompt" "$conv" "$schema" "$out"; rc=$?
+    review_resolution_edit_check "$rr_before" "$role $label"
+    return "$rc"
   fi
   inv="$(new_invocation_id)"; RUN_EDIT_ROLE_INVOCATION_ID="$inv"   # CLI 실행 전 preflight 실패(위 return 1)는 invocation 이 아니다
   case "$cli" in
     codex)  codex_cli_run_edit "$role" "$session" "$label" "$raw" "$prompt" "$conv" "$schema" "$out" "$model" "$effort" "$inv" ;;
     claude) claude_cli_run_edit "$role" "$session" "$label" "$raw" "$prompt" "$conv" "$schema" "$out" "$model" "$effort" "$inv" "$@" ;;
   esac
-  return $?   # 위임 함수를 || 조건 안에서 부르지 않는다 — 기준 인라인 코드처럼 호출자의 errexit 가 위임 함수 안에서도 그대로 적용된다
+  rc=$?   # 위임 함수를 || 조건 안에서 부르지 않는다 — 기준 인라인 코드처럼 호출자의 errexit 가 위임 함수 안에서도 그대로 적용된다
+  review_resolution_edit_check "$rr_before" "$role $label"
+  # claude 스키마 없는 편집 역할(디자이너·수정자)의 세션 확정 — 리뷰 결정 기록을 바꾼 호출의 세션은 확정하지 않는다
+  [ "$cli" != claude ] || [ "$rc" -ne 0 ] || [ -n "$schema" ] || review_resolution_guard_active || claude_session_commit "$session"
+  return "$rc"
 }
 # 편집 역할 실패 진단용 tail: codex 는 $raw.stderr.log, claude 는 $raw.
 role_raw_diag_tail() { # raw

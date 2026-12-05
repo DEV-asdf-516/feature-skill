@@ -200,7 +200,7 @@ reset_pipeline_state() {
   rm -rf .agent-work/units .agent-work/implementation-context.json .agent-work/*.lock.json .agent-work/worker-baseline.tree .agent-work/worker-result.json .agent-work/review-impl.json \
     .agent-work/approved.fingerprint .agent-work/reviews/impl-attempt-* .agent-work/reviews/invalid-review.json .agent-work/.session-* .agent-work/worker-session.json .agent-work/usage.jsonl \
     .agent-work/check-fix* .agent-work/fast-check .agent-work/doc-gap-resume.json .agent-work/notify-done.sent .agent-work/post-run-report.json .agent-work/state.json .agent-work/worker-handoff.json \
-    .agent-work/last-worker-usage-label "$ND"
+    .agent-work/last-worker-usage-label .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/review-resolution.guard.json .agent-work/reviews/review-escalations "$ND"
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
   : > "$MOCK_LOG"; : > "$CLI_LOG"
 }
@@ -400,5 +400,40 @@ sim_agent "$APPROVE_JSON" || fail "P6: 리뷰어 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P6: DONE 이 아님 (rc $RC, $(status) / $(reason))"
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS
 pass "P6. review-gap 직전 교체 — 체크포인트 source tree 결속 + 임계치 충족 → handoff v2(next_site review-gap, 근거 doc_gap)·rotations followup·fresh 워커 호출에 문맥 전문, 새 Agent 수용 뒤 DONE"
+
+# ================= P8. 리뷰 교착 → 사용자 리뷰 결정(FIX) → 새 attempt 수정자(native 42/43) =================
+# 결정은 수용 직후 새 attempt 에 연결되고(CONSUMED) 결과 없는 재실행은 같은 수정자 요청을 재제시한다(결정 재소비·새 요청 없음).
+# 수정자 Agent 가 리뷰 결정 원장을 건드리면 재실행 pass 가 요청 발행 때의 해시와 대조해 받지 않는다. 원장을 되돌리면 이어진다.
+cat "$TMP/approach.before-p3" > .agent-work/approach.md; : > .agent-work/decisions.md
+to_reviewer_r1 P8
+sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "P8: 리뷰어 R1 dispatch 실패"
+run; expect_req FIXER "|impl-fix-a01-round-01" NEW "P8/수정자 R1"
+SIM_SIDE='echo "fixer try" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "P8: 수정자 dispatch 실패"
+run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P8/리뷰어 R2"
+sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]" | jq -c '.issues[0].origin="UNRESOLVED_PREVIOUS" | .issues[0].previous_issue_id="R-01"')" || fail "P8: 리뷰어 R2 dispatch 실패"
+run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_ESCALATION ] || fail "P8: 교착이 REVIEW_ESCALATION 이 아님 (rc $RC, $(reason))"
+jq '.resolutions[0].action="FIX"' .agent-work/review-resolution.template.json > "$TMP/p8-answer.json"
+role_reqs() { cat "$ND"/requests/*.json 2>/dev/null | jq -r '.role' | grep -cE "^($1)$" || true; }
+vw_before="$(role_reqs 'VALIDATOR|WORKER|DESIGNER')"
+contract_before="$( (source .claude/skills/feature/scripts/lib/bootstrap.sh; consensus_pass_fingerprint design; consensus_pass_fingerprint impl; cat .agent-work/units/*/done.json) | shasum -a 256)"
+: > "$MOCK_LOG"
+RC=0; bash "$RUN" --review-resolution "$TMP/p8-answer.json" > "$TMP/run.log" 2>&1 || RC=$?
+expect_req FIXER "|impl-fix-a02-round-01" NEW "P8/결정 뒤 수정자"
+grep -qF 'review-resolution-fixer-input.json' "$(req_get '.prompt_path')" || fail "P8: 수정자 요청이 FIX 이슈만 담은 입력을 가리키지 않음"
+[ "$(jq -r .next_step .agent-work/review-escalation-resume.json)" = CONSUMED ] || fail "P8: 결정이 새 attempt 에 연결되지 않음"
+idle_rerun "P8/결과 없는 재실행"
+[ "$(wc -l < .agent-work/review-resolutions.jsonl | tr -d ' ')" = 1 ] || fail "P8: 재실행이 결정을 다시 소비함"
+SIM_SIDE='echo "fixer after decision" >> src/a.txt; echo "{\"forged\":true}" >> .agent-work/review-resolutions.jsonl' sim_agent "수정했다." || fail "P8: 결정 뒤 수정자 dispatch 실패"
+run; [ "$RC" != 0 ] && [ "$RC" != 42 ] && grep -q 'REVIEW_RESOLUTION_TAMPERED' "$TMP/run.log" || fail "P8: 수정자 Agent 의 원장 변조를 받음 (rc $RC)"
+run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_RESOLUTION_TAMPERED ] || fail "P8: 변조 뒤 재실행이 TAMPERED 로 멈추지 않음 (rc $RC, $(reason))"
+grep -v forged .agent-work/review-resolutions.jsonl > "$TMP/ledger.clean"; cat "$TMP/ledger.clean" > .agent-work/review-resolutions.jsonl
+run; expect_req REVIEWER "|impl-review-a02-round-02" NEW "P8/새 attempt 리뷰어"
+grep -qF '[사용자 리뷰 결정' "$(req_get '.prompt_path')" || fail "P8: 새 attempt 리뷰어 입력에 결정 출처 블록이 없음"
+sim_agent "$APPROVE_JSON" || fail "P8: 새 attempt 리뷰어 dispatch 실패"
+run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P8: DONE 이 아님 (rc $RC, $(status) / $(reason))"
+[ "$contract_before" = "$( (source .claude/skills/feature/scripts/lib/bootstrap.sh; consensus_pass_fingerprint design; consensus_pass_fingerprint impl; cat .agent-work/units/*/done.json) | shasum -a 256)" ] \
+  || fail "P8: 리뷰 결정이 합의 지문·unit 완료 기록을 바꿈"
+[ "$(role_reqs 'VALIDATOR|WORKER|DESIGNER')" = "$vw_before" ] && [ ! -s "$CLI_LOG" ] || fail "P8: 결정 뒤 검증자·디자이너·워커 요청 또는 CLI 호출이 생김"
+pass "P8. native 리뷰 교착 → --review-resolution FIX → 새 attempt 수정자(42, 결과 없는 재실행은 같은 요청), 수정자 Agent 의 원장 변조 불수용 → 복구 뒤 새 리뷰어 → DONE, 계약 불변"
 
 echo "[SMOKE OK] native pipeline"

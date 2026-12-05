@@ -88,8 +88,11 @@ review_contract_docs_json() { # [approval]
   printf '%s' "$docs"
 }
 # 승인 체크포인트가 든 계약 문서 지문 == 현재 계약 문서 지문인가. 필드가 없는 옛 체크포인트는 같다고 증명할 수 없으므로 false 다.
+# 사용자 리뷰 결정으로 이어진 attempt 면 그 결정의 식별 해시도 포함된다(scripts/lib/state/review-resolution.sh review_attempt_docs_json).
 review_approval_docs_current() { # checkpoint-file
-  local cur; cur="$(review_contract_docs_json approval)" || return 1
+  local cur attempt
+  attempt="$(jq -r '.attempt // 0' "$1" 2>/dev/null)" || return 1
+  cur="$(review_attempt_docs_json "$WORK_DIR/reviews/impl-attempt-$(printf '%02d' "$attempt")" approval)" || return 1
   [ "$(jq -Sc '.contract_docs_sha256 // null' "$1" 2>/dev/null)" = "$cur" ]
 }
 
@@ -162,6 +165,8 @@ review_fix_ref_violation() { # fix_ref prev-tree cur-tree changed-files-list
 impl_approval_current() {
   local checkpoint="$WORK_DIR/review-impl.json" fp review attempt round
   [ -f "$checkpoint" ] && [ -f "$WORK_DIR/approved.fingerprint" ] || return 1
+  # 아직 새 attempt 로 이어지지 않은 리뷰 결정이 있으면 그 결정을 본 승인이 없다
+  ! review_escalation_open || return 1
   jq -e --argjson v "$REVIEWER_CONTRACT_VERSION" --argjson cv "$REVIEW_CHECKPOINT_VERSION" --argjson kv "$REVIEW_CHECKER_VERSION" \
     '.version==$cv and .contract_version==$v and .checker_version==$kv and .next_step=="APPROVE"' "$checkpoint" >/dev/null 2>&1 || return 1
   fp="$(jq -r '.worktree_fingerprint // ""' "$checkpoint")"

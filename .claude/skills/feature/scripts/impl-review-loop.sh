@@ -3,9 +3,10 @@
 # 구현 리뷰 루프: 리뷰어(병합 게이트) ↔ 수정자(FIX_CODE 만) 수렴 강제
 # 파일 경로: .claude/skills/feature/scripts/impl-review-loop.sh
 # 사용법: impl-review-loop.sh [--new-attempt]  (메인 작성자 워커의 구현이 끝난 뒤에만 실행)
-#   --new-attempt (또는 FEATURE_REVIEW_NEW_ATTEMPT=1): REVIEW_OUTPUT_INVALID 로 멈춘 리뷰를 닫고 **명시적 새 리뷰 시도**(새 attempt Round 1, 새 세션 key)를 시작한다.
-#                 대기 중인 무효 출력이 없으면 아무 효과가 없다(유료 리뷰를 강제로 다시 돌리는 스위치가 아니다).
-# 종료 코드: 0=승인, 2=사용자 판단(DEADLOCK | MAX_ROUNDS_EXCEEDED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | SCOPE_MANIFEST_CHANGED | SCOPE_BASELINE_CHANGED),
+#   --new-attempt (또는 FEATURE_REVIEW_NEW_ATTEMPT=1): REVIEW_OUTPUT_INVALID 로 멈춘 리뷰 또는 열린 사용자 리뷰 결정 대기(review-escalation-resume.json)를 닫고
+#                 **명시적 새 리뷰 시도**(새 attempt Round 1, 새 세션 key)를 시작한다. 둘 다 없으면 아무 효과가 없다(유료 리뷰를 강제로 다시 돌리는 스위치가 아니다).
+# 종료 코드: 0=승인, 2=사용자 판단(DEADLOCK | MAX_ROUNDS_EXCEEDED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | SCOPE_MANIFEST_CHANGED | SCOPE_BASELINE_CHANGED |
+#              REVIEW_ESCALATION | REVIEW_RESOLUTION_STALE | REVIEW_CONTRACT_CHANGE_PENDING | REVIEW_RESOLUTION_TAMPERED — 아래 '사용자 리뷰 결정'),
 #            3=리뷰어 DOC_GAP(사용자 결정 — doc-gap-resume.json 기록, 러너가 NEED_USER/REVIEW_DOC_GAP),
 #            4=리뷰어 출력 계약 위반(REVIEW_OUTPUT_INVALID — reviews/invalid-review.json, 러너가 NEED_USER/REVIEW_OUTPUT_INVALID), 1=환경·CLI 오류,
 #            5=프로젝트 빠른 검사 규칙 위반(FAST_CHECK_VIOLATION — 리뷰어 호출 전 중단, 러너가 기존 워커 수정 1회 → 재검사, 한도 소진이면 NEED_USER/FAST_CHECK_RETRIES_EXHAUSTED),
@@ -25,6 +26,10 @@
 # 라운드에서 종결 검토. 리뷰는 MAX_IMPL_ROUNDS+1 회 — 마지막 수정도 재검증한다.
 # Round 1 은 입장 조건을 만족하는 issue 를 전부, Round 2+ 는 직전 이슈의 해결 여부와
 # 수정이 만든 직접 회귀만 다룬다(origin 과 fix_ref 를 러너가 대조).
+# 사용자 리뷰 결정(scripts/lib/state/review-resolution.sh): DEADLOCK/MAX_ROUNDS 는 체크포인트를 초기화하기 전에 review-escalation-resume.json(WAITING_USER)을 남긴다.
+#   대기 중에는 리뷰어·수정자를 부르지 않는다. 러너(--review-resolution)가 수용한 FIX/DISPUTE 결정은 새 attempt 에 연결된다 — 원본 리뷰가 그 attempt 의
+#   직전 리뷰(round 1 자리)이고, FIX 가 있으면 FIX 이슈만 담은 수정자 입력으로 수정자부터, DISPUTE 만이면 round 2 리뷰어부터. 새 attempt = 새 리뷰어 세션(독립 재판정).
+#   합의·unit 계약 입력은 바뀌지 않는다. 같은 blocker 가 다시 막히면 새 에스컬레이션 ID 로 다시 멈춘다(결정 한 번 = 새 attempt 한 번).
 # 재개: $WORK_DIR/review-impl.json 에 attempt/round/next_step(REVIEWER_PENDING|FIXER_PENDING|APPROVE)·
 #   리뷰 경로·tree·작업 트리 지문을 남긴다. 수정자 호출이 실패하면 재실행 시 리뷰어를 다시 부르지 않고
 #   같은 리뷰 JSON 으로 수정자만 재시도한다(같은 attempt 유지). APPROVE 도 지문과 함께 캐시한다.
@@ -152,6 +157,42 @@ fixer_stop_if_any_unaccepted
 # 거치지 않으므로 호출 전 게이트(CODEX_TURN_UNCERTAIN)가 걸리지 않는다. turn 이 아직 돌고 있을 수 있는 변경을 리뷰어에게 넘기지 않는다.
 codex_app_stop_if_uncertain 'fixer-a*' "재실행" || exit 1
 
+# ---------- 사용자 리뷰 결정 대기·수용 상태 (모델 호출 전) ----------
+# 체크포인트가 NONE 이어도 대기 중인 결정이 있으면 새 유료 attempt 를 열지 않는다 — 러너 밖에서 이 루프만 실행해도 같은 게이트다.
+review_stop() { # status
+  jq -n --arg s "$1" --arg id "$(review_escalation_field '.escalation_id' 2>/dev/null)" '{phase:"impl", status:$s, escalation_id:$id}' > "$WORK_DIR/state.json"
+  exit 2
+}
+require_review_resolution_guard_resolved || review_stop REVIEW_RESOLUTION_TAMPERED
+rr_step="$(review_escalation_step)"; rr_new_attempt_used=0
+if [ "$rr_step" = CORRUPT ]; then
+  echo "[STOP] REVIEW_ESCALATION_CORRUPT: $(review_escalation_corrupt_detail)" >&2
+  review_stop REVIEW_ESCALATION_CORRUPT
+fi
+if [ "$NEW_ATTEMPT" = 1 ] && review_escalation_open; then
+  echo "[$(date '+%F %T')] 명시적 새 리뷰 시도(--new-attempt) — 리뷰 결정 대기($(review_escalation_field '.escalation_id'), $rr_step)를 SUPERSEDED 로 닫고 새 attempt Round 1 부터 리뷰"
+  review_escalation_supersede "explicit new review attempt" || { echo "[FAIL] review-escalation-resume.json 갱신 실패" >&2; exit 1; }
+  rr_step=SUPERSEDED; rr_new_attempt_used=1
+fi
+case "$rr_step" in
+  WAITING_USER)
+    echo "[STOP] REVIEW_ESCALATION: 리뷰 결정 대기 중 — 리뷰어·수정자를 부르지 않는다. $(review_escalation_detail)" >&2
+    review_stop REVIEW_ESCALATION;;
+  CONTRACT_CHANGE_PENDING)
+    if [ -z "$(review_escalation_drift contract)" ]; then
+      echo "[STOP] REVIEW_CONTRACT_CHANGE_PENDING: 사용자가 CONTRACT_CHANGE 로 답했지만 계약 입력이 아직 그대로다 — 계약을 바꾼 뒤 재실행(기존 재합의 경로)" >&2
+      review_stop REVIEW_CONTRACT_CHANGE_PENDING
+    fi
+    review_escalation_supersede "contract changed after CONTRACT_CHANGE" || { echo "[FAIL] review-escalation-resume.json 갱신 실패" >&2; exit 1; }
+    rr_step=SUPERSEDED;;
+  RESOLVED)
+    rr_drift="$(review_escalation_drift)"
+    if [ -n "$rr_drift" ]; then
+      echo "[STOP] REVIEW_RESOLUTION_STALE: 수용한 리뷰 결정($(review_escalation_field '.escalation_id'))을 새 attempt 에 잇기 전에 전제가 바뀌었다: $(printf '%s' "$rr_drift" | paste -sd, -) — 다른 소스·계약에 적용하지 않는다. 되돌리거나 --new-attempt" >&2
+      review_stop REVIEW_RESOLUTION_STALE
+    fi;;
+esac
+
 # ---------- 프로젝트 빠른 검사 게이트 (선택 — FAST_CHECK_CMD 미설정이면 생략 로그만) ----------
 # 리뷰어 호출(또는 저장된 리뷰 출력·승인 재사용) 직전에 한 번 부른다. 통과·미설정이면 돌아오고, 규칙 위반은 exit 5, 실행 오류는 exit 6 으로 끝낸다.
 # 리뷰 체크포인트는 건드리지 않는다 — 이 중단은 리뷰 결과가 아니므로 리뷰 JSON 을 만들지 않고, 수정자(리뷰 JSON 이 입력 계약이다)도 부르지 않는다.
@@ -218,7 +259,7 @@ revalidated_pending=0
 
 
 attempt=""; round=1; next_step="REVIEWER_PENDING"
-prev_review=""; prev_tree=""; prev_fingerprint_issues=""
+prev_review=""; prev_tree=""; prev_fingerprint_issues=""; last_review_round=""
 invalid_resume=0; reuse_review=0
 if invalid_review_active; then
   if [ "$NEW_ATTEMPT" = 1 ]; then
@@ -231,10 +272,45 @@ if invalid_review_active; then
     attempt="$(invalid_review_field '.attempt')"; round="$(invalid_review_field '.round')"
     prev_review="$(invalid_review_field '.input.prev_review')"; prev_tree="$(invalid_review_field '.input.prev_tree')"
   fi
-elif [ "$NEW_ATTEMPT" = 1 ]; then
+elif [ "$NEW_ATTEMPT" = 1 ] && [ "$rr_new_attempt_used" = 0 ]; then
   echo "[WARN] --new-attempt 지정됐지만 대기 중인 REVIEW_OUTPUT_INVALID 기록이 없음 — 무시하고 일반 재개 규칙을 따른다"
 fi
-if [ "$invalid_resume" = 0 ] && [ -f "$RESUME_STATE" ]; then
+# 수용된 리뷰 결정 → 새 attempt 연결. 원본 리뷰를 직전 리뷰로(이름이 reviewer-round-NN 이 아니다 — 리뷰어가 이 attempt 에서 낸 출력이 아니므로 승인 근거가 되지 않는다),
+# FIX 이슈만 담은 수정자 입력을 따로 둔다. 연결 기록 → 체크포인트 → CONSUMED 순서라 중간에 멈춘 재실행은 같은 attempt 를 다시 잇는다(결정 재소비 없음).
+if [ "$rr_step" = RESOLVED ]; then
+  rr_id="$(review_escalation_field '.escalation_id')"
+  for rr_d in "$WORK_DIR"/reviews/impl-attempt-*; do
+    if [ "$(jq -r '.escalation_id // ""' "$rr_d/$REVIEW_RESOLUTION_LINK" 2>/dev/null)" = "$rr_id" ]; then attempt="$((10#${rr_d##*impl-attempt-}))"; fi
+  done
+  if [ -z "$attempt" ]; then
+    attempt=1
+    while [ -d "$WORK_DIR/reviews/impl-attempt-$(printf '%02d' "$attempt")" ]; do attempt=$((attempt + 1)); done
+  fi
+  rr_dir="$WORK_DIR/reviews/impl-attempt-$(printf '%02d' "$attempt")"
+  prev_review="$(review_escalation_field '.review')"; prev_tree="$(review_escalation_field '.tree')"
+  rr_fix_ids="$(jq -c '.resolution.fix_ids' "$REVIEW_ESCALATION")"
+  if [ ! -f "$rr_dir/$REVIEW_RESOLUTION_LINK" ]; then
+    mkdir -p "$rr_dir" || exit 1
+    rr_fixer=""
+    if [ "$(jq 'length' <<< "$rr_fix_ids")" -gt 0 ]; then
+      rr_fixer="$rr_dir/$REVIEW_RESOLUTION_FIXER_INPUT"
+      jq --argjson ids "$rr_fix_ids" --argjson e "$(review_resolution_ledger_entry "$rr_id")" '
+        .issues |= [.[] | .id as $i | select($ids | index([$i]) != null) | ($e.resolutions[] | select(.issue_id == $i)) as $r
+          | . + {user_resolution:{action:"FIX", note:$r.note, note_status:"비규범 참고 — required_outcome·REQUIRED·material 계약을 바꾸지 않는다"}}]' \
+        "$prev_review" > "$rr_fixer.tmp" && mv "$rr_fixer.tmp" "$rr_fixer" || { echo "[FAIL] 리뷰 결정의 수정자 입력 기록 실패" >&2; exit 1; }
+    fi
+    jq -n --slurpfile p "$REVIEW_ESCALATION" --arg fixer "$rr_fixer" --arg fixer_sha "$([ -z "$rr_fixer" ] || sha256_stdin < "$rr_fixer")" --arg now "$(date '+%FT%T%z')" \
+      '$p[0] as $p | {version:1, escalation_id:$p.escalation_id, resolution_sha256:$p.resolution.resolution_sha256, source_review:$p.review, source_review_sha256:$p.review_sha256,
+        source_tree:$p.tree, source_attempt:$p.attempt, source_round:$p.round, fix_ids:$p.resolution.fix_ids, dispute_ids:$p.resolution.dispute_ids,
+        fixer_review:$fixer, fixer_review_sha256:$fixer_sha, linked_at:$now}' > "$rr_dir/$REVIEW_RESOLUTION_LINK.tmp" \
+      && mv "$rr_dir/$REVIEW_RESOLUTION_LINK.tmp" "$rr_dir/$REVIEW_RESOLUTION_LINK" || { echo "[FAIL] 리뷰 결정 연결 기록 실패" >&2; exit 1; }
+  fi
+  if [ "$(jq 'length' <<< "$rr_fix_ids")" -gt 0 ]; then round=1; next_step=FIXER_PENDING; else round=2; next_step=REVIEWER_PENDING; fi
+  save_review_checkpoint "$attempt" "$round" "$next_step" "$prev_review" "$prev_tree" "$(compute_fixer_resume_fingerprint)"
+  review_escalation_set '.next_step="CONSUMED" | .consumed={attempt:$a, at:$now_}' --argjson a "$attempt" || { echo "[FAIL] review-escalation-resume.json 갱신 실패" >&2; exit 1; }
+  prev_fingerprint_issues=$(jq -Sc '[.issues[] | {id, category, code_refs, required_outcome}] | sort_by(.id)' "$prev_review")
+  echo "[$(date '+%F %T')] 사용자 리뷰 결정($rr_id: FIX $(jq -r 'join(",")' <<< "$rr_fix_ids"), DISPUTE $(review_escalation_field '.resolution.dispute_ids | join(",")')) → attempt $attempt round $round / $next_step (검증자·디자이너·워커 호출 없음)"
+elif [ "$invalid_resume" = 0 ] && [ -f "$RESUME_STATE" ]; then
   if ! jq -e --argjson cv "$REVIEW_CHECKPOINT_VERSION" '.version==$cv' "$RESUME_STATE" >/dev/null 2>&1; then
     # 포맷 버전이 다르면 지문의 의미가 다르다 — 비교하지 않고 새 attempt 부터 (건너뛰기 오판 방지)
     echo "[WARN] 리뷰 체크포인트 포맷 버전 불일치(현재 $REVIEW_CHECKPOINT_VERSION) — 새 attempt 로 Round 1 부터 리뷰"
@@ -342,16 +418,45 @@ if [ -z "$attempt" ] && [ "$NEW_ATTEMPT" != 1 ] && native_pending_present && [ "
 fi
 
 # Phase 4 재진입마다 attempt 디렉터리를 새로 잡아 이전 승인·리뷰 증거를 보존한다 (체크포인트 재개 시엔 기존 attempt 유지)
+rr_new_attempt_dir=0
 if [ -z "$attempt" ]; then
   attempt=1
   while [ -d "$WORK_DIR/reviews/impl-attempt-$(printf '%02d' "$attempt")" ]; do
     attempt=$((attempt + 1))
   done
+  rr_new_attempt_dir=1
 fi
 attempt_tag=$(printf '%02d' "$attempt")
 ATTEMPT_DIR="$WORK_DIR/reviews/impl-attempt-$attempt_tag"
 mkdir -p "$ATTEMPT_DIR"
 echo "리뷰 산출물: $ATTEMPT_DIR (attempt $attempt)"
+rr_linked=0; rr_carried=0
+if rr_why="$(review_resolution_link_identity "$ATTEMPT_DIR")"; then
+  rr_linked=1
+elif [ $? -eq 2 ]; then
+  echo "[STOP] REVIEW_RESOLUTION_TAMPERED: $rr_why — 리뷰어·수정자를 부르지 않는다(자동 복구 없음)" >&2
+  review_stop REVIEW_RESOLUTION_TAMPERED
+fi
+# 결정으로 이어진 attempt 가 코드 변경으로 끝나 새 attempt 가 열렸으면 그 결정을 참고 이력으로 잇는다(명시적 새 리뷰 시도는 잇지 않는다)
+if [ "$rr_linked" = 0 ]; then
+  if [ "$rr_new_attempt_dir" = 1 ] && [ "$NEW_ATTEMPT" != 1 ] && [ "$attempt" -gt 1 ]; then
+    rr_carry_rc=0; review_resolution_carry_into "$ATTEMPT_DIR" || rr_carry_rc=$?
+    case "$rr_carry_rc" in
+      0)
+        echo "[$(date '+%F %T')] 사용자 리뷰 결정 이력($(review_escalation_field '.escalation_id'))을 attempt $attempt 에 참고 이력으로 승계 — 리뷰어는 지금의 코드·계약으로 독립 판정한다"
+        [ -z "$REVIEW_RESOLUTION_CARRY_DRIFT" ] \
+          || echo "[WARN] 결정 이후 계약 입력이 바뀐 채 이력을 승계함($REVIEW_RESOLUTION_CARRY_DRIFT) — 리뷰어 입력에 근거를 현재 계약으로 다시 확인하라는 경고를 붙인다(자동 적용 없음)";;
+      1) ;;
+      *) echo "[FAIL] 결정 이력 승계 기록 저장 실패($ATTEMPT_DIR/$REVIEW_RESOLUTION_CARRY) — 이력 없이 리뷰어를 부르지 않는다. 재실행하면 이 빈 attempt 를 건너뛰고 다시 승계한다" >&2; exit 1;;
+    esac
+  fi
+  if rr_why="$(review_resolution_carry_identity "$ATTEMPT_DIR")"; then
+    rr_carried=1
+  elif [ $? -eq 2 ]; then
+    echo "[STOP] REVIEW_RESOLUTION_TAMPERED: $rr_why — 리뷰어·수정자를 부르지 않는다(자동 복구 없음)" >&2
+    review_stop REVIEW_RESOLUTION_TAMPERED
+  fi
+fi
 
 # 라운드별 작업 트리 스냅샷은 scripts/lib/runtime.sh 의 snapshot_worktree_tree (tree 객체). 라운드 간 tree 끼리 diff 하면
 # "수정자가 실제로 바꾼 것"이 정확히 나온다.
@@ -400,7 +505,7 @@ if [ "$invalid_resume" = 1 ]; then
     || stop_review_output_invalid "직전 리뷰 JSON 또는 tree 가 없어 리뷰 입력을 재구성할 수 없다 — 명시적 새 리뷰 시도가 필요하다"
   inv_cur_tree="$(snapshot_worktree_tree)" || { echo "[FAIL] 작업 트리 스냅샷(tree 객체) 생성 실패" >&2; exit 1; }
   inv_fp="$(compute_approval_fingerprint)" || exit 1
-  inv_input="$(review_input_json "$prev_review" "$prev_tree" "$inv_cur_tree" "$inv_fp")" || { echo "[FAIL] 리뷰 입력 지문 계산 실패" >&2; exit 1; }
+  inv_input="$(review_input_json "$prev_review" "$prev_tree" "$inv_cur_tree" "$inv_fp" "$round")" || { echo "[FAIL] 리뷰 입력 지문 계산 실패" >&2; exit 1; }
   if [ "$(printf '%s' "$inv_input" | jq -Sc . | sha256_stdin)" != "$(invalid_review_field '.input_fingerprint')" ]; then
     # 어느 입력이 달라졌는지 기록 당시 input 과 필드별로 대조해 알려 준다(계약 문서는 파일 단위). 기록에 없던 필드(옛 기록)도 '달라짐'이다 — 같다고 증명할 수 없다.
     inv_changed="$(jq -r --argjson cur "$inv_input" '
@@ -478,7 +583,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   # 지문을 diff/status 캡처보다 먼저 찍고 직후 재비교해, 캡처 도중 변경까지 배제한다
   review_fingerprint=$(compute_approval_fingerprint)
   # 이 리뷰가 기준으로 읽는 계약 문서의 지문 — 승인 체크포인트에 남기고, 승인 직전에 다시 대조한다(리뷰 도중 계약이 바뀐 승인을 남기지 않는다)
-  review_docs="$(review_contract_docs_json approval)" || { echo "[FAIL] 계약 문서 지문 계산 실패" >&2; exit 1; }
+  review_docs="$(review_attempt_docs_json "$ATTEMPT_DIR" approval)" || { echo "[FAIL] 계약 문서 지문 계산 실패" >&2; exit 1; }
   cur_tree=$(snapshot_worktree_tree) || { echo "[FAIL] 작업 트리 스냅샷(tree 객체) 생성 실패" >&2; exit 1; }
   scoped_diff "$REVIEW_BASE" "$cur_tree" > "$diff_file"
   scoped_diff --name-status "$REVIEW_BASE" "$cur_tree" > "$status_file"
@@ -495,8 +600,23 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
     fix_files="$ATTEMPT_DIR/fix-files-round-$tag.txt"
     scoped_diff "$prev_tree" "$cur_tree" > "$fix_diff"
     scoped_diff --no-renames --name-only "$prev_tree" "$cur_tree" > "$fix_files"
-    prev_context="이번은 Round $round(종결 검토)다. 입력: 직전 리뷰 JSON = $prev_review, 수정자의 ACCEPT/REJECT 기록 = $WORK_DIR/decisions.md 의 [fix round $((round - 1))] 줄, 직전 리뷰 이후 수정자가 바꾼 diff = $fix_diff(무엇이 바뀌었는지 읽는 용도), 그 수정으로 실제 바뀐 소스 파일 목록 = $fix_files, 현재 전체 diff = $diff_file. 이번 라운드에서 허용되는 issue 는 세 종류뿐이며 origin 으로 표시한다: UNRESOLVED_PREVIOUS(직전 이슈가 미해결 — id 와 previous_issue_id 에 직전 리뷰의 같은 id, fix_ref 는 빈 문자열) / FIX_REGRESSION(수정이 새로 만든 직접 회귀 — previous_issue_id 는 빈 문자열, fix_ref 필수) / NEWLY_EXPOSED_BY_FIX(직전 라운드에는 볼 수 없었던 문제가 수정으로 처음 드러남 — previous_issue_id 는 빈 문자열, fix_ref 필수). $REVIEW_FIX_REF_RULE. fix_ref 의 경로는 $fix_files 의 한 줄과 정확히 같아야 하며, $fix_diff 자체나 그 안의 행 번호를 가리키면 러너가 출력을 거부한다. 직전 라운드 당시 이미 볼 수 있었던 별개의 문제는 제기하지 마라. 해결된 이슈는 제외한다. REJECT 된 이슈는 새로운 근거 위치가 없으면 재제기하지 마라."
+    fixer_decisions="$ATTEMPT_DIR/fixer-decisions-round-$(printf '%02d' "$((round - 1))").md"
+    fixer_decisions_start="${fixer_decisions%.md}.start"
+    # 수정자 호출 뒤 판정 기록 저장 전에 멈춘 재개: 호출 전에 남긴 시작 줄부터 다시 떼어 낸다
+    # 판정 기록·시작점은 임시 파일 + mv 로만 생긴다 — 남은 .tmp 는 완성된 기록이 아니므로 보지 않는다. 시작점이 숫자가 아니면 복구하지 않는다(범위 불명)
+    if [ ! -f "$fixer_decisions" ] && [ -f "$fixer_decisions_start" ] && grep -qE '^[[:space:]]*[0-9]+[[:space:]]*$' "$fixer_decisions_start"; then
+      { tail -n +"$(( $(cat "$fixer_decisions_start") + 1 ))" "$WORK_DIR/decisions.md" > "$fixer_decisions.tmp" && mv "$fixer_decisions.tmp" "$fixer_decisions"; } \
+        || { echo "[FAIL] 수정자 판정 기록 복구 실패" >&2; exit 1; }
+      echo "[$(date '+%F %T')] 수정자 판정 기록을 시작점($fixer_decisions_start)부터 다시 떼어 냄 → $fixer_decisions"
+    fi
+    if [ -f "$fixer_decisions" ]; then fixer_decisions_ref="$fixer_decisions(이 attempt 의 Round $((round - 1)) 수정자가 decisions.md 에 남긴 줄 — decisions.md 의 다른 [fix round] 줄은 다른 attempt·라운드 기록이라 판정 근거가 아니다)"
+    elif [ "$rr_linked" = 1 ] && [ "$round" = 2 ] && [ "$(jq '.fix_ids | length' "$ATTEMPT_DIR/$REVIEW_RESOLUTION_LINK")" = 0 ]; then
+      fixer_decisions_ref="없음(이 attempt 에서 직전 라운드 수정자를 부르지 않았다 — decisions.md 의 [fix round] 줄은 다른 attempt 기록이라 판정 근거가 아니다)"
+    else fixer_decisions_ref="기록 범위 불명(직전 라운드 수정자는 호출됐지만 이 attempt 의 기록 위치가 남지 않았다 — decisions.md 의 [fix round $((round - 1))] 줄에는 다른 attempt 기록이 섞여 있을 수 있으니, 직전 리뷰의 이슈 id 와 수정자 diff 로 이번 수정 결과를 독립 판정한다)"; fi
+    prev_context="이번은 Round $round(종결 검토)다. 입력: 직전 리뷰 JSON = $prev_review, 수정자의 ACCEPT/REJECT 기록 = $fixer_decisions_ref, 직전 리뷰 이후 수정자가 바꾼 diff = $fix_diff(무엇이 바뀌었는지 읽는 용도), 그 수정으로 실제 바뀐 소스 파일 목록 = $fix_files, 현재 전체 diff = $diff_file. 이번 라운드에서 허용되는 issue 는 세 종류뿐이며 origin 으로 표시한다: UNRESOLVED_PREVIOUS(직전 이슈가 미해결 — id 와 previous_issue_id 에 직전 리뷰의 같은 id, fix_ref 는 빈 문자열) / FIX_REGRESSION(수정이 새로 만든 직접 회귀 — previous_issue_id 는 빈 문자열, fix_ref 필수) / NEWLY_EXPOSED_BY_FIX(직전 라운드에는 볼 수 없었던 문제가 수정으로 처음 드러남 — previous_issue_id 는 빈 문자열, fix_ref 필수). $REVIEW_FIX_REF_RULE. fix_ref 의 경로는 $fix_files 의 한 줄과 정확히 같아야 하며, $fix_diff 자체나 그 안의 행 번호를 가리키면 러너가 출력을 거부한다. 직전 라운드 당시 이미 볼 수 있었던 별개의 문제는 제기하지 마라. 해결된 이슈는 제외한다. REJECT 된 이슈는 새로운 근거 위치가 없으면 재제기하지 마라."
   fi
+  [ "$rr_linked" = 0 ] || prev_context="$prev_context $(review_resolution_context "$ATTEMPT_DIR" "$round")"
+  [ "$rr_carried" = 0 ] || prev_context="$prev_context $(review_resolution_carry_context "$ATTEMPT_DIR")"
 
   # 참조 블록: 같은 attempt 의 수용된 세션에 이미 실은 블록(key·sha 같음)은 생략한다. 기록은 세션 수용 뒤에만 그 세션 key 에 합쳐진다(거부된 출력의 블록은 남지 않는다)
   # 생략은 기록의 실제 세션 ID 가 지금 확정된 세션과 같고, 기록의 호출이 원장의 마지막 수용 호출과 같고, 그 기록 이후 압축이 없었다고 확인된(compaction false) 블록만 — 압축·불명·다른 대화면 전문을 싣는다.
@@ -541,7 +661,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       # 재개 판정이 방금 유효로 본 출력이 여기서 무효다 = 그 사이 입력이 바뀌었다. 기록은 active 그대로 두고 멈춘다(다음 실행이 입력 지문으로 다시 판정)
       stop_review_output_invalid "저장된 출력 재사용 도중 리뷰 입력이 바뀜"
     fi
-    review_input="$(review_input_json "$prev_review" "$prev_tree" "$cur_tree" "$review_fingerprint")" || { echo "[FAIL] 리뷰 입력 지문 계산 실패" >&2; exit 1; }
+    review_input="$(review_input_json "$prev_review" "$prev_tree" "$cur_tree" "$review_fingerprint" "$round")" || { echo "[FAIL] 리뷰 입력 지문 계산 실패" >&2; exit 1; }
     record_invalid_review "$review" "$round" "$review_errors" "$review_input" "impl-review-a$attempt_tag-round-$tag" "reviewer-a$attempt_tag" \
       || { echo "[FAIL] invalid-review.json 기록 실패" >&2; exit 1; }
     save_review_checkpoint "$attempt" "$round" REVIEW_OUTPUT_INVALID "$prev_review" "$prev_tree" ""
@@ -586,7 +706,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       echo "[FAIL] 리뷰 도중 작업 트리가 변경됨 — 리뷰되지 않은 변경은 승인할 수 없음. 재실행 필요." >&2
       exit 1
     fi
-    if [ "$(review_contract_docs_json approval)" != "$review_docs" ]; then
+    if [ "$(review_attempt_docs_json "$ATTEMPT_DIR" approval)" != "$review_docs" ]; then
       echo "[FAIL] 리뷰 도중 계약 문서(request/design/implementation/approach·사용자 결정·conventions.md)가 변경됨 — 다른 계약에 대한 리뷰는 승인할 수 없음. 재실행 필요." >&2
       exit 1
     fi
@@ -625,12 +745,14 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   ids=$(jq -r '[.issues[].id] | sort | join(",")' "$review")
   fingerprint_issues=$(jq -Sc '[.issues[] | {id, category, code_refs, required_outcome}] | sort_by(.id)' "$review")
   if [ "$fingerprint_issues" = "$prev_fingerprint_issues" ]; then
-    echo "[STOP] 동일 이슈($ids)가 내용 변화 없이 2라운드 연속 반복됨. 사용자 판단 필요." >&2
-    stop_with 2 DEADLOCK --arg issues "$ids" --arg review "$review"
+    review_escalation_record DEADLOCK "$review" "$attempt" "$round" "$cur_tree" || { echo "[FAIL] review-escalation-resume.json 기록 실패" >&2; exit 1; }
+    echo "[STOP] 동일 이슈($ids)가 내용 변화 없이 2라운드 연속 반복됨. 사용자 판단 필요. $(review_escalation_detail)" >&2
+    stop_with 2 DEADLOCK --arg issues "$ids" --arg review "$review" --arg escalation_id "$(review_escalation_field '.escalation_id')"
   fi
   prev_fingerprint_issues="$fingerprint_issues"
   prev_review="$review"
   prev_tree="$cur_tree"
+  last_review_round="$round"
 
   # 마지막 검증 라운드였다면 수정 없이 종료 (수정은 항상 재검증 대상이어야 함)
   [ "$round" -le "$MAX_IMPL_ROUNDS" ] || break
@@ -644,7 +766,10 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   if [ "$next_step" = "FIXER_PENDING" ]; then
   # ---------- 수정 단계: 수정자가 FIX_CODE 이슈만 반영 ----------
   # 리뷰와 다른 세션을 이어간다 — 실행 비용은 캐시로 줄이되 승인 독립성은 유지
-  echo "--- 수정자가 FIX_CODE 이슈($(basename "$prev_review"))를 수정합니다 ---"
+  # 사용자 리뷰 결정으로 이어진 attempt 의 첫 수정은 FIX 로 확정된 이슈만 담은 입력을 받는다(DISPUTE 이슈는 고치지 않는다)
+  fixer_review="$prev_review"
+  [ "$rr_linked" = 0 ] || [ "$round" != 1 ] || fixer_review="$(jq -r '.fixer_review' "$ATTEMPT_DIR/$REVIEW_RESOLUTION_LINK")"
+  echo "--- 수정자가 FIX_CODE 이슈($(basename "$fixer_review"))를 수정합니다 ---"
   touch "$WORK_DIR/decisions.md"
   fix_result="$ATTEMPT_DIR/fixer-round-$tag.raw"
   # 소유권 기준선은 시작 시 읽은 BASELINE_TREE 를 쓴다(호출 후 파일을 다시 읽지 않는다). 파일 자체가 바뀌었는지도 본다.
@@ -658,7 +783,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       fixer_check_plan="$(check_plan_prompt_block "$ATTEMPT_DIR/check-plan.fixer.json" full)" || { echo "[FAIL] 수정자 검사 계획 블록 구성 실패" >&2; exit 1; }
     fi
   fi
-  fixer_prompt="$(REVIEW_FILE="$prev_review" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" ROUND="$round" BASELINE_TREE="$BASELINE_TREE" CONVENTIONS_FILE="$CONVENTIONS_REF" CHECK_PLAN="$fixer_check_plan" \
+  fixer_prompt="$(REVIEW_FILE="$fixer_review" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" ROUND="$round" BASELINE_TREE="$BASELINE_TREE" CONVENTIONS_FILE="$CONVENTIONS_REF" CHECK_PLAN="$fixer_check_plan" \
       render_prompt "$SKILL_DIR/prompts/fixer.md" '${REVIEW_FILE} ${WORK_DIR} ${TEST_CMD} ${ROUND} ${BASELINE_TREE} ${CONVENTIONS_FILE} ${CHECK_PLAN}')"
   # 호출 전 지문(작업 트리 범위 + decisions.md). rc≠0 이어도 허용 범위 안 변경이 있으면 같은 수정자를 다시 부르지 않는다.
   # 호출 전 상태. native Agent 재실행 pass 에서는 Agent 가 이미 코드를 고친 뒤이므로 다시 재지 않고 요청 발행 때 저장한 값을 쓴다 — 아래 index·manifest·기준선·지문 게이트의 기준이 그대로다.
@@ -680,12 +805,15 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       && native_pre_put fix_fp_before "$fix_fp_before" && native_pre_put decisions_bytes_before "$decisions_bytes_before" \
       && native_pre_put decisions_sha_before "$decisions_sha_before" && native_pre_put fixer_check_plan "$fixer_check_plan" || { echo "[FAIL] 수정자 호출 전 상태 기록 실패" >&2; exit 1; }
   fi
+  # 호출 뒤 판정 기록 저장 전에 멈춰도 다음 리뷰어가 이 라운드 수정자 기록을 다시 떼어 낼 수 있게 시작 줄을 먼저 남긴다
+  { printf '%s\n' "$((decisions_lines_before + 0))" > "$ATTEMPT_DIR/fixer-decisions-round-$tag.start.tmp" \
+      && mv "$ATTEMPT_DIR/fixer-decisions-round-$tag.start.tmp" "$ATTEMPT_DIR/fixer-decisions-round-$tag.start"; } || { echo "[FAIL] 수정자 판정 기록 시작점 저장 실패" >&2; exit 1; }
   # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — Agent 가 도는 동안 계약 문서·리뷰 JSON 이 바뀌었거나
   # decisions.md 의 기존 내용이 바뀌었거나 수정자 권한 밖 기록이 붙었으면 브리지가 NATIVE_STALE_REQUEST 로 불수용한다. 다른 backend 는 이 값을 쓰지 않는다.
   NATIVE_INPUT_FP=""; NATIVE_INPUT_FP_DETAIL=""
   if [ "$(role_backend FIXER)" = claude_native ]; then
     NATIVE_INPUT_FP_DETAIL="$(fixer_decisions_violation "$decisions_bytes_before" "$decisions_sha_before" "$round")" || { echo "[FAIL] 수정자 decisions.md 기록 검사 실패" >&2; exit 1; }
-    NATIVE_INPUT_FP="$(fixer_native_input_fingerprint "$prev_review" "$decisions_bytes_before" "$decisions_sha_before" "$NATIVE_INPUT_FP_DETAIL")" \
+    NATIVE_INPUT_FP="$(fixer_native_input_fingerprint "$fixer_review" "$decisions_bytes_before" "$decisions_sha_before" "$NATIVE_INPUT_FP_DETAIL")" \
       || { echo "[FAIL] 수정자 native 요청의 입력 지문 계산 실패" >&2; exit 1; }
   fi
   set +e
@@ -748,6 +876,8 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       stop_with 2 SCOPE_VIOLATION --arg files "$(printf '%s' "$violations" | paste -sd, -)" --arg review "$prev_review" --arg step "fixer round $round"
     fi
   fi
+  # 리뷰 결정 기록 변조(run_edit_role 이 가드만 기록)는 위 게이트를 다 지난 뒤, 세션 수용·CLI 판정 전에 멈춘다
+  review_resolution_stop_if_tampered "수정자 attempt $attempt round $round"
   # ---------- CLI 판정 (위 index → manifest → 기준선 → write-set 게이트를 모두 지난 뒤에만) ----------
   # 세션 불수용(thread id 불일치)은 CLI 종료 코드 불일치보다 먼저 본다 — 범위 안 변경이 있어도 아래의 FORWARD_TO_REVIEWER·세션 수용으로 넘어가지 않는다.
   fixer_session_stop_if_unaccepted "fixer-a$attempt_tag" "attempt $attempt round $round"
@@ -767,8 +897,12 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   # index·manifest·기준선·write-set 게이트와 CLI 판정을 지나 이 수정 결과가 다음 리뷰로 넘어가는 시점 — 수정자 세션도 attempt 단위로 수용한다.
   role_session_accept FIXER "fixer-a$attempt_tag" "impl-fix-a$attempt_tag-round-$tag" \
     || { echo "[FAIL] 수정자 세션 확정 실패" >&2; exit 1; }
-  echo "--- 수정자 판정 (decisions.md 신규 기록) ---"
-  tail -n +"$((decisions_lines_before + 1))" "$WORK_DIR/decisions.md" | sed 's/^/  /'
+  # [fix round N] 줄에는 attempt 가 없다 — 다음 리뷰어에게는 이 attempt·라운드의 기록만 따로 넘긴다(이전 attempt 의 같은 id REJECT 와 섞이지 않게)
+  fixer_decisions="$ATTEMPT_DIR/fixer-decisions-round-$tag.md"
+  { tail -n +"$((decisions_lines_before + 1))" "$WORK_DIR/decisions.md" > "$fixer_decisions.tmp" && mv "$fixer_decisions.tmp" "$fixer_decisions"; } \
+    || { echo "[FAIL] 수정자 판정 기록 저장 실패" >&2; exit 1; }
+  echo "--- 수정자 판정 (decisions.md 신규 기록 → $fixer_decisions) ---"
+  sed 's/^/  /' "$fixer_decisions"
 
   # 수정자 성공(또는 변경 있음 + rc 불일치) → 다음 라운드 리뷰 대기 상태로 전환
   round=$((round + 1))
@@ -782,5 +916,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   fi # FIXER_PENDING
 done
 
-echo "[STOP] $MAX_IMPL_ROUNDS 라운드 내 승인 실패. 남은 이슈를 사용자에게 보고." >&2
-stop_with 2 MAX_ROUNDS_EXCEEDED --arg review "$prev_review"
+[ -n "$prev_review" ] || { echo "[FAIL] 라운드 한도에 닿았는데 마지막 리뷰가 없다(체크포인트 round $round)" >&2; exit 1; }
+review_escalation_record MAX_ROUNDS_EXCEEDED "$prev_review" "$attempt" "${last_review_round:-$((round - 1))}" "$prev_tree" || { echo "[FAIL] review-escalation-resume.json 기록 실패" >&2; exit 1; }
+echo "[STOP] $MAX_IMPL_ROUNDS 라운드 내 승인 실패. $(review_escalation_detail)" >&2
+stop_with 2 MAX_ROUNDS_EXCEEDED --arg review "$prev_review" --arg escalation_id "$(review_escalation_field '.escalation_id')"

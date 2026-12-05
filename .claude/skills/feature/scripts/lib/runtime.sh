@@ -81,7 +81,13 @@ REVIEW_CHECKPOINT_VERSION=4
 # 2: 모델 기준 backend 라우팅(role_backend — claude_native / claude_cli / codex_cli)과 native Agent 인계(scripts/native-agent-bridge.sh, exit 42/43).
 # 3: Codex 모델의 backend 분기(role_backend — codex_app_server 추가, CODEX_BACKEND)와 Codex App Server 런타임(scripts/codex-app-server.sh · .mjs) 위임,
 #    세션 원장의 backend 표식(.session-<key>.codex.json 의 backend — 없으면 legacy_exec)·SESSION_BACKEND_MISMATCH.
-FEATURE_RUNTIME_CONTRACT_VERSION=3
+# 4: 구현 리뷰 사용자 결정 모듈(state/review-resolution.sh — 대기 기록·결정 원장·attempt 연결), 승인 계약 문서 지문의 review-resolution 키(연결된 attempt 만),
+#    run_edit_role 의 리뷰 결정 기록 변조 가드, Round 2+ 리뷰어 입력의 수정자 판정 기록을 attempt·라운드별 파일(fixer-decisions-round-NN.md)로 전달.
+#    리뷰어·수정자 프롬프트 파일과 출력 스키마는 그대로라 REVIEWER_CONTRACT_VERSION 은 올리지 않는다. Round 2+ 의 PREV_CONTEXT 문구는 바뀌었지만
+#    승인 지문(review_contract_docs_json approval)과 리뷰 입력 지문(review_input_json)은 프롬프트 바이트를 넣지 않으므로 진행 중인 승인·무효 출력 기록을 깨지 않는다.
+#    코드 변경으로 새로 열린 attempt 에 결정 이력 승계(review-resolution-carry.json — 참고 이력, 합의·unit 지문 밖).
+#    리뷰 입력·승인 지문의 review-resolution·review-resolution-carry·fixer_decisions_sha256 키는 해당 기록이 있을 때만 붙는다 — 그 기록이 없던 지문의 바이트는 종전과 같다.
+FEATURE_RUNTIME_CONTRACT_VERSION=4
 
 # --- 저장소 상대 경로 공용 규칙 (jq 정의) ---
 # feature-scope / implementation-units 의 scope 경로, 워커 undecided[].paths, DOC_GAP 체크포인트의 paths 가 전부 이 정의를 쓴다(두 번째 경로 검사기를 만들지 않는다).

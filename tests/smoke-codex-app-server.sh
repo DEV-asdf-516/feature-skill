@@ -574,7 +574,7 @@ pass "U3: 재개 직후 직전 turn 의 사용량 재전송(0·1·2회, 재개 �
 
 # ===== L1: 리뷰 루프 통합 — 리뷰어(App Server) Round 1 → 수정자(claude) → Round 2 같은 thread 재개 → APPROVE =====
 reset_case
-rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
+rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/reviews/review-escalations .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
 git checkout -q -- src/u01.txt
 ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
 echo "worker edit" >> src/u01.txt
@@ -714,7 +714,7 @@ pass "C8: 불명(UNKNOWN) 편집 호출 — 원장 스테이징 없음·수용 �
 # ===== L2: 리뷰 루프 — Codex 수정자가 불명으로 끝나면 범위 안 변경이 있어도 리뷰어로 넘기지 않는다(재실행도 모델 0회). 조회로 완료가 확인된 뒤에만 리뷰어가 본다 =====
 review_fixture() {
   reset_case
-  rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
+  rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/reviews/review-escalations .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
   : > .agent-work/decisions.md
   git checkout -q -- src/u01.txt
   ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
@@ -755,6 +755,39 @@ jq -e '.recovery=="FORWARD_TO_REVIEWER"' .agent-work/cli-anomalies.jsonl >/dev/n
 sed -i.bak 's/^FIXER_CLI=.*/FIXER_CLI="claude"/; s/^FIXER_MODEL=.*/FIXER_MODEL="claude-sonnet-5-5"/' "$CFG" && rm -f "$CFG.bak"
 git checkout -q -- src/u01.txt
 pass "L3: Codex 수정자 TURN_FAILED + 범위 안 변경 → CLI_EXIT_STATUS_MISMATCH 로 리뷰어 전달·세션 수용(종전 경로 유지)"
+
+# ===== L4: 리뷰 결정 연계 — App Server 리뷰어 교착 → 사용자 FIX → App Server 수정자가 결정 원장을 변조하면 세션 미수용·리뷰어 0회,
+#            원장을 되돌리면 수정자 재호출 없이 이 attempt 의 수정자 기록을 시작점에서 다시 떼어 내고 새 thread 의 리뷰어가 APPROVE =====
+sed -i.bak 's/^FIXER_CLI=.*/FIXER_CLI="codex"/; s/^FIXER_MODEL=.*/FIXER_MODEL="gpt-6-sol"/' "$CFG" && rm -f "$CFG.bak"
+review_fixture
+rm -f .agent-work/review-resolution.guard.json .agent-work/review-resolution.template.json
+printf '%s' "$review_issue" | jq -c --argjson v "$REVIEW_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[. + {origin:"UNRESOLVED_PREVIOUS", previous_issue_id:"R-01"}]}' > "$FAKE_STATE/reply-3.txt"   # turn 3: 같은 이슈 → 교착
+bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
+[ "$rc" -eq 2 ] && [ "$(jq -r .status .agent-work/state.json)" = DEADLOCK ] && [ "$(jq -r .next_step .agent-work/review-escalation-resume.json)" = WAITING_USER ] && [ "$(turns)" -eq 3 ] \
+  || { tail -20 "$TMP/l4.log"; fail "L4: 리뷰어 교착 → 결정 대기 기대(rc=$rc, turn $(turns))"; }
+l4_spawns="$(spawns)"
+bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
+[ "$rc" -eq 2 ] && [ "$(jq -r .status .agent-work/state.json)" = REVIEW_ESCALATION ] && [ "$(turns)" -eq 3 ] && [ "$(spawns)" -eq "$l4_spawns" ] || fail "L4: 답 없는 재실행이 모델·App Server 를 불렀다(rc=$rc, turn $(turns), spawn $(spawns))"
+jq '.resolutions |= map(.action="FIX")' .agent-work/review-resolution.template.json > "$TMP/side/l4-answer.json"
+( source "$LOADER"; review_resolution_accept "$TMP/side/l4-answer.json" && [ "$REVIEW_RESOLUTION_OUTCOME" = FIX ] ) || fail "L4: FIX 결정 수용 실패"
+printf '%s\n' 'echo fixed-again >> src/u01.txt' 'echo "- [fix round 1] R-01 ACCEPT: src/u01.txt:L1" >> .agent-work/decisions.md' "echo '{\"forged\":true}' >> .agent-work/review-resolutions.jsonl" > "$FAKE_STATE/edit-4.sh"   # turn 4: 수정자(원장 변조)
+bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
+[ "$rc" -ne 0 ] && grep -q 'REVIEW_RESOLUTION_TAMPERED' "$TMP/l4.log" && [ "$(turns)" -eq 4 ] || { tail -20 "$TMP/l4.log"; fail "L4: 수정자의 원장 변조가 막히지 않음(rc=$rc, turn $(turns))"; }
+[ ! -f .agent-work/.session-fixer-a02.codex.json ] && [ "$(state_of fixer-a02)" != ACCEPTED ] || fail "L4: 원장을 변조한 수정자 호출의 세션이 수용됨"
+[ "$(jq -r .next_step .agent-work/review-impl.json)" = FIXER_PENDING ] && [ -f .agent-work/reviews/impl-attempt-02/fixer-decisions-round-01.start ] && [ ! -f .agent-work/reviews/impl-attempt-02/fixer-decisions-round-01.md ] \
+  || fail "L4: 변조 중단 뒤 체크포인트·수정자 기록 시작점 불일치"
+sed -i.bak '/forged/d' .agent-work/review-resolutions.jsonl && rm -f .agent-work/review-resolutions.jsonl.bak
+printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$FAKE_STATE/reply-5.txt"   # turn 5: 새 attempt 리뷰어
+bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(turns)" -eq 5 ] && jq -e '.next_step=="APPROVE" and .attempt==2 and .round==2' .agent-work/review-impl.json >/dev/null \
+  || { tail -20 "$TMP/l4.log"; fail "L4: 원장 복구 뒤 수정자 재호출 없이 리뷰어 Round 2 → APPROVE 기대(rc=$rc, turn $(turns))"; }
+[ "$(jq -r .thread_id .agent-work/.session-reviewer-a02.codex.json)" != "$(jq -r .thread_id .agent-work/.session-reviewer-a01.codex.json)" ] || fail "L4: 연결 attempt 리뷰어가 이전 attempt 의 thread 를 이었다"
+grep -q 'R-01 ACCEPT' .agent-work/reviews/impl-attempt-02/fixer-decisions-round-01.md && [ "$(jq -r .next_step .agent-work/review-escalation-resume.json)" = CONSUMED ] \
+  && [ "$(wc -l < .agent-work/review-resolutions.jsonl | tr -d ' ')" = 1 ] || fail "L4: 수정자 기록 재추출·결정 1회 소비 불일치"
+[ "$(execs)" -eq 0 ] || fail "L4: codex exec 가 호출됨"
+sed -i.bak 's/^FIXER_CLI=.*/FIXER_CLI="claude"/; s/^FIXER_MODEL=.*/FIXER_MODEL="claude-sonnet-5-5"/' "$CFG" && rm -f "$CFG.bak"
+git checkout -q -- src/u01.txt
+pass "L4: App Server 리뷰 결정 연계 — 교착 → 답 없는 재실행 0회 → FIX → 수정자 원장 변조는 세션 미수용·리뷰어 0회 → 복구 뒤 기록 재추출·새 thread 리뷰 APPROVE, 결정 1회 소비"
 
 # ===== D1: 합의 루프 — Codex 디자이너가 불명으로 끝나면 문서가 바뀌었어도 검증자로 넘기지 않는다(재실행도 모델 0회) =====
 reset_case

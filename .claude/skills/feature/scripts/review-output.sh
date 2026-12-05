@@ -131,16 +131,20 @@ validate_review_output() { # review round prev_review prev_tree cur_tree → err
 # 코드(tree)가 그대로여도 계약이 바뀌었으면 저장된 출력은 다른 계약에 대한 리뷰다. 파일별로 따로 들어 무엇이 달라졌는지 진단할 수 있게 한다.
 # 검사기 버전(REVIEW_CHECKER_VERSION)은 넣지 않는다 — 입력이 아니라 판정 도구이고, 넣으면 검사기를 고친 뒤의 로컬 재검증이 불가능해진다.
 # (문서 목록·해시 계산은 scripts/lib/contract/review.sh review_contract_docs_json — 승인 캐시의 계약 문서 지문과 같은 함수다.)
-review_input_json() { # prev_review prev_tree cur_tree approval_fingerprint
-  local prev_sha="" conv_sha="ABSENT" base_tree docs
-  docs="$(review_contract_docs_json)" || return 1
+# 직전 라운드 수정자 판정 기록(fixer-decisions-round-NN.md)은 있을 때만 키를 더한다 — 그 파일이 없던 기록의 지문 바이트는 종전과 같다.
+review_input_json() { # prev_review prev_tree cur_tree approval_fingerprint round
+  local prev_sha="" conv_sha="ABSENT" base_tree docs fixer_sha="" fixer_file=""
+  docs="$(review_attempt_docs_json "$ATTEMPT_DIR")" || return 1
   if [ -n "$1" ]; then prev_sha="$(sha256_stdin < "$1")" || return 1; fi
   if [ -n "$CONVENTIONS_REF" ]; then conv_sha="$(sha256_stdin < "$CONVENTIONS_REF")" || return 1; fi
+  if [ "${5:-1}" -gt 1 ]; then fixer_file="$ATTEMPT_DIR/fixer-decisions-round-$(printf '%02d' "$(( $5 - 1 ))").md"; fi
+  if [ -n "$fixer_file" ] && [ -f "$fixer_file" ]; then fixer_sha="$(sha256_stdin < "$fixer_file")" || return 1; fi
   base_tree="$(git rev-parse -q --verify "$REVIEW_BASE^{tree}")" || return 1
   jq -nc --arg prev_tree "$2" --arg cur_tree "$3" --arg base "$base_tree" --arg fp "$4" --arg scope "$(feature_scope_hash)" \
-    --arg prev_review "$1" --arg prev_sha "$prev_sha" --argjson cv "$REVIEWER_CONTRACT_VERSION" --arg conv "$conv_sha" --argjson docs "$docs" \
+    --arg prev_review "$1" --arg prev_sha "$prev_sha" --argjson cv "$REVIEWER_CONTRACT_VERSION" --arg conv "$conv_sha" --argjson docs "$docs" --arg fixer_sha "$fixer_sha" \
     '{prev_tree:$prev_tree, cur_tree:$cur_tree, review_base:$base, approval_fingerprint:$fp, scope_hash:$scope,
-      prev_review:$prev_review, prev_review_sha256:$prev_sha, reviewer_contract_version:$cv, conventions_sha256:$conv, contract_docs_sha256:$docs}'
+      prev_review:$prev_review, prev_review_sha256:$prev_sha, reviewer_contract_version:$cv, conventions_sha256:$conv, contract_docs_sha256:$docs}
+      + (if $fixer_sha == "" then {} else {fixer_decisions_sha256:$fixer_sha} end)'
 }
 record_invalid_review() { # review round errors-json input-json label session_key
   jq -n --argjson v "$INVALID_REVIEW_VERSION" --argjson attempt "$attempt" --argjson round "$2" --arg review "$1" --arg sha "$(sha256_stdin < "$1")" \

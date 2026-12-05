@@ -349,7 +349,7 @@ pass "W2: 원장 소실 → 중단 / 미생성·정상 결속 → 통과 (4분�
 
 # ===== L1: 리뷰 루프 — Round 1 새 exec → 수정자 → Round 2 같은 thread resume → APPROVE =====
 reset_case
-rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
+rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/reviews/review-escalations .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
 git checkout -q -- src/u01.txt
 ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
 echo "worker edit" >> src/u01.txt

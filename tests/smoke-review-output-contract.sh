@@ -106,7 +106,7 @@ FIX_LINE8='awk "NR==8{print \"line 8 fixed\";next}{print}" src/u01.txt > "$MOCK_
 FIX_DELETE8='awk "NR!=8" src/u01.txt > "$MOCK_STATE/u01.new" && cp "$MOCK_STATE/u01.new" src/u01.txt; echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md'
 reset_case() { # 테스트 환경 정리(파이프라인 동작 아님)
   : > "$MOCK_LOG"; rm -f "$MOCK_STATE"/codex.n "$MOCK_STATE"/review-*.json
-  rm -rf .agent-work/reviews/impl-attempt-* .agent-work/reviews/invalid-review.json .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/state.json
+  rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/reviews/review-escalations .agent-work/reviews/invalid-review.json .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/state.json
   rm -f .agent-work/.session-* .agent-work/usage.jsonl; : > .agent-work/decisions.md
   cp "$TMP/side/config.good.sh" "$CFG"; restore_rt_mods
   git checkout -q -- src/u01.txt

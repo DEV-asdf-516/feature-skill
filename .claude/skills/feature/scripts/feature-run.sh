@@ -7,6 +7,7 @@
 #   feature-run.sh --feature <id> --finalize
 #   feature-run.sh --feature <id> --reapprove
 #   feature-run.sh [--feature <id>] --contract-impact
+#   feature-run.sh [--feature <id>] --review-resolution <결정 JSON>
 #     --feature : 피처 전용 worktree 를 id 로 결정론적으로 확정(권장, scripts/feature-worktree.sh)
 #     --finalize: DONE 된 피처 worktree 의 결과(B→F delta)를 원본 working tree 에 커밋 없이 3-way 반영하고 worktree·브랜치를 정리.
 #                 사용자 승인 뒤에만 실행한다. 파이프라인 stage 가 아니며 DONE 의 의미를 바꾸지 않는다.
@@ -14,11 +15,15 @@
 #                 사용자 승인 뒤에만). 모델 0회 사전 판정(반영된 finalize 기록·승인 지문·합의/구현 입력)을 지나면 .agent-work/reapprovals.jsonl 에 기록하고
 #                 review RUNNING 으로 전이한다. 기존 worktree 만 쓴다(없으면 만들지 않고 거부). --new / --finalize / --contract-impact / --new-review-attempt 와 함께 쓸 수 없다.
 #                 run-state 가 DONE 이 아니면 경고만 하고 일반 재개 규칙대로 진행한다.
+#     --review-resolution : 구현 리뷰 DEADLOCK/MAX_ROUNDS(REVIEW_ESCALATION) 대기에 대한 사용자 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP)을 러너가 검증해 원장에 수용하고
+#                 이어서 진행한다(scripts/lib/state/review-resolution.sh). 검증 실패·STOP 은 모델 0회로 대기 상태 그대로 멈춘다. --new / --finalize / --contract-impact /
+#                 --reapprove / --new-review-attempt 와 함께 쓸 수 없다.
 #     --worktree: 피처 전용 git worktree 에서 실행(권장). 없으면 --branch 로 생성. 다른 세션의 미커밋 변경과 물리적으로 분리.
 #     --new     : 이전 피처 산출물을 archive/ 로 mv 하고 처음부터 시작
 #     --branch  : 워커 진입 전 해당 브랜치가 없으면 생성·체크아웃
-#     --new-review-attempt : REVIEW_OUTPUT_INVALID(리뷰어 출력 계약 위반)로 멈춘 리뷰 단계에 한정한 **명시적 새 리뷰 시도**. 무효 기록을 닫고 새 attempt Round 1(새 세션)로
-#                 리뷰한다. 피처 전체를 다시 시작하는 --new 가 아니며, 대기 중인 무효 출력이 없으면 아무 효과가 없다. 이 실행의 첫 리뷰 루프 호출에만 적용된다.
+#     --new-review-attempt : 리뷰 단계에 한정한 **명시적 새 리뷰 시도**. REVIEW_OUTPUT_INVALID(리뷰어 출력 계약 위반)의 무효 기록이나, 열린 구현 리뷰 결정 대기
+#                 (REVIEW_ESCALATION·RESOLVED·CONTRACT_CHANGE_PENDING — review-escalation-resume.json)를 닫고(SUPERSEDED, 보존) 새 attempt Round 1(새 세션)로 리뷰한다.
+#                 피처 전체를 다시 시작하는 --new 가 아니며, 둘 다 없으면 아무 효과가 없다. 이 실행의 첫 리뷰 루프 호출에만 적용된다.
 #     --contract-impact : 미리 보기(모델·검사 명령 0회, run-state·체크포인트·지문 불변 — 쓰는 것은 파생물 .unit-contract/·live.log·실행 중 러너 락뿐). 지금 문서 상태로 재실행하면 어느 합의가 무효가 되고 어느 unit 이
 #                 다시 실행되는지(바뀐 참조 절·뒤 unit 사슬 포함)와, 진행된 unit 이 참조해 고치면 안 되는 절의 목록을 출력하고 끝낸다. 파이프라인 stage 가 아니다.
 #                 워커 진입 뒤 합의 문서를 고치기 전(동결 절 확인)·고친 뒤 재실행 전(영향 확인)에 쓴다. 기존 worktree 를 찾아 검증만 한다 — 부트스트랩하지 않고
@@ -53,9 +58,11 @@
 #            UNIT_CONTRACT_IMPACT_REQUIRED — 사용자가 unit-contract-impact.json(version 2, 러너가 내준 target_fingerprint 포함)으로 영향 unit 을 확정한다(추가 LLM 분석 없음).
 #            모든 unit 완료 후 unit 결과를 worker-result.json 으로 합쳐 기존 전체 review 로.
 #   review : impl-review-loop.sh (리뷰어 게이트 → FIX_CODE 만 수정자 → 종결 검토)
-#            DOC_GAP → 사용자(REVIEW_DOC_GAP, doc-gap-resume.json), DEADLOCK/MAX_ROUNDS → 사용자
+#            DOC_GAP → 사용자(REVIEW_DOC_GAP, doc-gap-resume.json), DEADLOCK/MAX_ROUNDS → 사용자 리뷰 결정(REVIEW_ESCALATION, review-escalation-resume.json —
+#            합의 단계 에스컬레이션과 다른 상태다. 답은 decisions.md 가 아니라 --review-resolution 으로만: FIX·DISPUTE 는 합의·unit 계약 입력을 바꾸지 않고
+#            새 리뷰 attempt(FIX → 수정자부터, DISPUTE 만 → 리뷰어부터)로 잇는다. CONTRACT_CHANGE 는 계약을 바꾼 뒤 기존 재합의 경로)
 #            리뷰어 출력 계약 위반 → 사용자(REVIEW_OUTPUT_INVALID, reviews/invalid-review.json) — 일반 재실행은 리뷰어 0회로 같은 진단(검사기를 고쳤으면 저장된 출력을
-#            로컬 재검증), 새 리뷰는 --new-review-attempt 로만. CLI 결과 불확실(결과 JSON 없음 — ENV_ERROR, codex resume marker 유지)과 다른 상태다.
+#            로컬 재검증), 새 리뷰는 --new-review-attempt 로만(구현 리뷰 결정 대기도 같은 옵션으로 결정 없이 닫는다). CLI 결과 불확실(결과 JSON 없음 — ENV_ERROR, codex resume marker 유지)과 다른 상태다.
 #            프로젝트 빠른 검사(선택 — config.sh FAST_CHECK_CMD, scripts/fast-check.sh): 리뷰 루프가 리뷰어를 부르기 직전마다(첫 리뷰 전·수정자 뒤·재개·승인 재사용 전)
 #            한 번 실행한다. 미설정이면 생략 로그만 남고 종전 흐름이다. 규칙 위반(루프 exit 5) → 리뷰어 0회로 돌아오고 기존 워커 수정 1회
 #            (worker-check-fix.md, 한도 MAX_TEST_RETRIES — 피처 누적) → review 재진입(검사부터) → 통과한 코드만 리뷰. 한도 소진 → 사용자(FAST_CHECK_RETRIES_EXHAUSTED).
@@ -82,6 +89,9 @@
 #                 DECISION_UNITS_INVALID(사용자 결정의 [units=…] 영향 범위 태그가 형식·대상 unit 밖) |
 #                 TEST_RETRIES_EXHAUSTED | VERIFY_TIMEOUT(최종 verify 가 한도 초과·exit 124 — 수정 턴 없음) |
 #                 VERIFY_INCONCLUSIVE(최종 verify 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | APPROVAL_STALE_REPEATED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | REVIEW_OUTPUT_INVALID |
+#                 REVIEW_ESCALATION(구현 리뷰 DEADLOCK/MAX_ROUNDS — 사용자 리뷰 결정 대기) | REVIEW_RESOLUTION_INVALID(결정 입력 거부) |
+#                 REVIEW_RESOLUTION_STALE(수용한 결정의 전제가 바뀜) | REVIEW_CONTRACT_CHANGE_PENDING(CONTRACT_CHANGE 뒤 계약 그대로) |
+#                 REVIEW_RESOLUTION_TAMPERED(편집 역할이 리뷰 결정 기록을 바꿈) |
 #                 FAST_CHECK_RETRIES_EXHAUSTED(빠른 검사 규칙 위반이 자동 수정 한도 뒤에도 남음) | FAST_CHECK_ERROR(빠른 검사 실행 오류 — 자동 수정 없음) |
 #                 UNIT_CHECK_RETRIES_EXHAUSTED(Unit 정적 검사 위반이 unit 수정 한도 뒤에도 남음) | UNIT_CHECK_ERROR(Unit 정적 검사 실행 오류·읽기 전용 위반) |
 #                 UNIT_CHECK_STALE_VIOLATION(완료된 unit 이 바뀐 검사 명령으로는 위반 — 워커 자동 재호출 없음) |
@@ -190,7 +200,7 @@ conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 �
 }
 
 # ---------- 인자 ----------
-NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0
+NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -202,6 +212,10 @@ while [ $# -gt 0 ]; do
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
     --reapprove) REAPPROVE=1;;
+    --review-resolution)
+      # worktree 로 옮겨 가기 전의 현재 디렉터리 기준 경로를 절대 경로로 고정한다
+      [ -f "${2:-}" ] || { echo "[FAIL] --review-resolution 의 결정 파일이 없다: ${2:-}" >&2; exit 1; }
+      REVIEW_RESOLUTION_INPUT="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift;;
     *) echo "[FAIL] 알 수 없는 인자: $1" >&2; exit 1;;
   esac
   shift
@@ -212,6 +226,11 @@ if [ "$REAPPROVE" = 1 ]; then
   [ -n "$FEATURE_ID" ] || { echo "[FAIL] --reapprove 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
   [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
     || { echo "[FAIL] --reapprove 는 --new / --finalize / --contract-impact / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
+fi
+
+if [ -n "$REVIEW_RESOLUTION_INPUT" ]; then
+  [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$REAPPROVE" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
+    || { echo "[FAIL] --review-resolution 은 --new / --finalize / --contract-impact / --reapprove / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
 fi
 
 # ---------- --feature <id> --finalize: DONE 된 피처 worktree 결과를 원본에 커밋 없이 반영하고 정리 (사용자 승인 뒤에만) ----------
@@ -481,7 +500,7 @@ source "$SKILL_DIR/scripts/contract-impact.sh"
 STAGE=preflight
 # 런타임 계약 표식: 이 스크립트가 전제하는 런타임 본문(scripts/lib/) 세대. 같은 scripts/ 의 scripts/lib/runtime.sh 값과 대조해 서로 다른 버전의 scripts/ 가 섞인 설치를
 # 모델 호출 전에 멈춘다. scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION 과 함께 올린다.
-REQUIRED_RUNTIME_CONTRACT_VERSION=3
+REQUIRED_RUNTIME_CONTRACT_VERSION=4
 [ "${FEATURE_RUNTIME_CONTRACT_VERSION:-}" = "$REQUIRED_RUNTIME_CONTRACT_VERSION" ] \
   || env_error "런타임 계약 표식(scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION=${FEATURE_RUNTIME_CONTRACT_VERSION:-없음})이 이 스크립트가 요구하는 값($REQUIRED_RUNTIME_CONTRACT_VERSION)과 다르다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행한 뒤 재실행"
 require_role_bins DESIGNER VALIDATOR WORKER REVIEWER FIXER jq uuidgen envsubst git || env_error "역할별 CLI 확인 실패"
@@ -737,6 +756,7 @@ if [ -f "$STATE" ]; then
   # 승인 지문이 현재 worktree 와 다르면 경고만 한다(run-state·종료 코드 불변). --reapprove 는 사전 판정·기록 뒤 stage 힌트를 review 로 바꾼다 —
   # done 힌트를 따르면 done stage 가 리뷰 없이 DONE 을 다시 기록한다.
   if [ "$hinted_status" = DONE ]; then
+    [ -z "$REVIEW_RESOLUTION_INPUT" ] || { echo "[FAIL] --review-resolution: 이 피처는 이미 DONE 이다 — 대기 중인 리뷰 결정이 없다(아무것도 바꾸지 않았다)" >&2; exit 1; }
     if [ "$REAPPROVE" = 0 ]; then
       log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; post_run_report_ensure; skill_reference_hint DONE ""; exit 0
     fi
@@ -758,6 +778,35 @@ require_baseline_guard_resolved \
 # 되돌리기 전에는 stage 와 무관하게 모델·테스트 호출 0회로 다시 멈춘다 — 같은 편집을 정상 반영된 작업 위에 반복하지 않는다.
 require_worker_outcome_guard_resolved \
   || stop_need_user WORKER_OUTCOME_UNCERTAIN "직전 워커 호출($(jq -r '.label' "$WORKER_OUTCOME_GUARD"))이 작업 트리를 바꿨지만 유효한 결과 JSON 없이 exit $(jq -r '.raw_exit_code' "$WORKER_OUTCOME_GUARD") 로 끝났고, 작업 트리가 호출 전 tree($(jq -r '.expected' "$WORKER_OUTCOME_GUARD"))로 복구되지 않음 — 변경 내용을 확인한 뒤 ① 호출 전 tree 로 명시적으로 되돌리고 재실행(워커 재호출) 하거나 ② 변경을 유지하려면 사용자가 직접 정리. 자동 원복·자동 재호출 없음 (stage $STAGE 재개 전 전역 검사)"
+# ---------- 구현 리뷰 사용자 결정 (scripts/lib/state/review-resolution.sh) — 합의·unit 계약 판정보다 먼저, 모델 호출 0회 ----------
+# 리뷰 결정은 계약 결정이 아니다. 대기 중에 계약 입력이 바뀌었으면 아래의 합의·영향 확정 판정이 아니라 이 게이트가 먼저 이유와 선택지를 알린다.
+require_review_resolution_guard_resolved \
+  || stop_need_user REVIEW_RESOLUTION_TAMPERED "편집 역할($(jq -r '.actor' "$REVIEW_RESOLUTION_GUARD")) 호출 중 리뷰 결정 기록($REVIEW_ESCALATION · $REVIEW_RESOLUTIONS · reviews/impl-attempt-*/review-resolution-*.json)이 바뀌었다 — 편집 역할은 사용자 결정 기록을 쓸 수 없다. 그 파일들을 호출 전 상태로 되돌린 뒤 재실행(되돌리기 전에는 모델 0회로 같은 사유). 자동 복구 없음"
+[ "$(review_escalation_step)" != CORRUPT ] || stop_need_user REVIEW_ESCALATION_CORRUPT "$(review_escalation_corrupt_detail)"
+if [ -n "$REVIEW_RESOLUTION_INPUT" ]; then
+  review_resolution_accept "$REVIEW_RESOLUTION_INPUT" \
+    || stop_need_user REVIEW_RESOLUTION_INVALID "리뷰 결정 입력($REVIEW_RESOLUTION_INPUT)을 수용하지 않았다: $(printf '%s' "$REVIEW_RESOLUTION_ERRORS" | paste -sd';' -). 대기 기록·원장·체크포인트는 그대로다(모델 0회). 입력을 고쳐 다시 넘긴다.$( [ ! -f "$REVIEW_ESCALATION" ] || printf ' 현재 상태: %s' "$(review_escalation_step)")"
+  case "$REVIEW_RESOLUTION_OUTCOME" in
+    STOP) stop_need_user REVIEW_ESCALATION "사용자가 STOP(보류)으로 답했다 — 아무것도 기록하지 않았고 대기 상태 그대로다(모델 0회). $(review_escalation_detail)";;
+    DUPLICATE) log "리뷰 결정 입력은 이미 수용한 같은 답이다($(review_escalation_field '.escalation_id'), 상태 $(review_escalation_step)) — 다시 소비하지 않고 현재 상태에서 이어 간다";;
+    *) log "리뷰 결정 수용: $(review_escalation_field '.escalation_id') → $REVIEW_RESOLUTION_OUTCOME (원장 $REVIEW_RESOLUTIONS #$(review_escalation_field '.resolution.seq'))";;
+  esac
+fi
+if [ "$NEW_REVIEW_ATTEMPT" = 1 ] && review_escalation_open; then
+  log "명시적 새 리뷰 시도(--new-review-attempt) — 리뷰 결정 대기($(review_escalation_field '.escalation_id'), $(review_escalation_step))를 SUPERSEDED 로 닫고 새 attempt Round 1 부터 리뷰"
+  review_escalation_supersede "explicit new review attempt (--new-review-attempt)" || env_error "review-escalation-resume.json 갱신 실패"
+fi
+case "$(review_escalation_step)" in
+  WAITING_USER) stop_need_user REVIEW_ESCALATION "$(review_escalation_detail)";;
+  CONTRACT_CHANGE_PENDING)
+    [ -n "$(review_escalation_drift contract)" ] \
+      || stop_need_user REVIEW_CONTRACT_CHANGE_PENDING "사용자가 리뷰 에스컬레이션 $(review_escalation_field '.escalation_id') 에 CONTRACT_CHANGE 로 답했지만 계약 입력(request·design·implementation·approach·scope·units·[USER-QUESTION] 결정·conventions)이 그대로다 — 기존 계약 변경 절차(요구 변경은 request.md, 설계·구현 결정은 decisions.md [USER-QUESTION][scope=…] + 문서 반영)로 바꾼 뒤 재실행하면 기존 재합의·영향 확정 경로로 간다. 먼저 --contract-impact 로 영향 범위를 볼 수 있다. 결정 없이 새 리뷰를 원하면 --new-review-attempt. 모델 0회"
+    log "CONTRACT_CHANGE 뒤 계약 입력이 바뀌었다($(review_escalation_drift contract | paste -sd, -)) — 리뷰 결정 대기를 닫고 기존 재합의·영향 확정 경로로 간다"
+    review_escalation_supersede "contract changed after CONTRACT_CHANGE" || env_error "review-escalation-resume.json 갱신 실패";;
+  RESOLVED)
+    rr_drift="$(review_escalation_drift | paste -sd, -)"
+    [ -z "$rr_drift" ] || stop_need_user REVIEW_RESOLUTION_STALE "수용한 리뷰 결정($(review_escalation_field '.escalation_id'), $(review_escalation_field '.resolution.outcome'))을 새 리뷰 attempt 에 잇기 전에 전제가 바뀌었다: $rr_drift — 과거 리뷰 결정은 다른 소스·계약에 적용하지 않는다. 바뀐 것을 되돌리고 재실행하거나, 결정 없이 처음부터 새 리뷰를 원하면 --new-review-attempt(계약이 바뀌었으면 기존 재합의가 먼저다). 모델 0회";;
+esac
 # unit 계약의 영향 확정이 필요한데 확정 파일이 없으면 합의 단계(검증자)로 가기 전에 모델 0회로 멈춘다. 구현 후 gap 대기 중에는 그 경로의 provenance 규칙이 먼저다.
 doc_gap_pending || units_contract_preflight check
 # 산출물이 힌트보다 뒤처져 있으면 뒤로 물린다 (state 만 믿지 않는다)
@@ -1198,7 +1247,15 @@ while :; do
         2)
           # 리뷰 루프가 수정자까지 돌린 뒤 사용자에게 돌아온다(리뷰 체크포인트는 초기화됨) — tree 가 review-gap 워커의 after tree 와 달라진 것은 정상이므로 진행 사실을 남긴다
           [ "$(doc_gap_next_step)" != REVIEW_PENDING ] || doc_gap_mark_review_progressed || env_error "doc-gap-resume.json 갱신 실패"
-          stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "구현 리뷰 중단 — state.json.review 의 남은 이슈를 사용자에게 보고";;
+          case "$(jq -r '.status' "$WORK_DIR/state.json")" in
+            # 교착·한도는 합의 단계 에스컬레이션이 아니다 — 리뷰 루프가 남긴 review-escalation-resume.json 에 --review-resolution 으로 답한다
+            DEADLOCK|MAX_ROUNDS_EXCEEDED|REVIEW_ESCALATION) stop_need_user REVIEW_ESCALATION "$(review_escalation_detail)";;
+            REVIEW_RESOLUTION_STALE) stop_need_user REVIEW_RESOLUTION_STALE "수용한 리뷰 결정의 전제가 새 attempt 연결 전에 바뀌었다: $(review_escalation_drift | paste -sd, -) — 되돌리고 재실행하거나 --new-review-attempt. 모델 0회";;
+            REVIEW_CONTRACT_CHANGE_PENDING) stop_need_user REVIEW_CONTRACT_CHANGE_PENDING "CONTRACT_CHANGE 로 답했지만 계약 입력이 그대로다 — 기존 계약 변경 절차로 바꾼 뒤 재실행. 모델 0회";;
+            REVIEW_ESCALATION_CORRUPT) stop_need_user REVIEW_ESCALATION_CORRUPT "$(review_escalation_corrupt_detail)";;
+            REVIEW_RESOLUTION_TAMPERED) stop_need_user REVIEW_RESOLUTION_TAMPERED "리뷰 결정 기록(원장·대기 기록·attempt 연결)이 맞지 않는다 — $WORK_DIR/live.log 의 [STOP] 사유를 보고 호출 전 상태로 되돌린 뒤 재실행. 자동 복구 없음";;
+            *) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json")" "구현 리뷰 중단 — state.json.review 의 남은 이슈를 사용자에게 보고";;
+          esac;;
         3)
           # 리뷰어 DOC_GAP: 사용자 결정. 루프가 doc-gap-resume.json(WAITING_USER, 리뷰·source tree 포함)을 남겼다 — impl 재합의 없음.
           log "리뷰어 DOC_GAP — 사용자 결정 필요:"; doc_gap_report

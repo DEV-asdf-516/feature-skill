@@ -78,8 +78,7 @@ claude_cli_run_edit() { # ROLE session_name usage_label raw_out prompt conventio
   # [Modified: 리뷰 2] 세션 확정은 결과 검증 뒤에만 — 스키마 역할(워커)은 여기서 확정하지 않고 호출자의 role_session_accept 가
   # worker_result_valid 통과 뒤에 확정한다(codex 원장 .new 와 같은 2단계). 첫 턴의 결과가 무효면 .session-<key>.new 만 남고 다음 실행은
   # 그 대화를 잇지 않는다(실패 세션 격리). 이미 확정된 세션의 후속 턴이 무효로 끝난 경우는 되돌릴 수 없으므로 재개 프롬프트의
-  # 서열(문서 → 현재 코드 → 세션 기억)이 그 턴의 기억을 덮는다. 스키마 없는 편집 역할(디자이너·수정자)은 종전처럼 rc 0 에서 확정한다.
-  [ "$rc" -ne 0 ] || [ -n "$schema" ] || claude_session_commit "$session"
+  # 서열(문서 → 현재 코드 → 세션 기억)이 그 턴의 기억을 덮는다. 스키마 없는 편집 역할(디자이너·수정자)은 run_edit_role 이 리뷰 결정 변조 검사 뒤 rc 0 에서 확정한다.
   # [Modified] 스키마 역할: 유일한 result($raw)가 있으면 CLI rc 와 무관하게 structured_output 을 꺼낸다 — codex 의 -o 파일과 같은 의미다.
   # rc≠0 + 유일하고 유효한 결과를 수용할지는 호출자의 CLI_EXIT_STATUS_MISMATCH 판정이 정한다(세션 확정도 호출자의 accept). structured_output 이 없으면 out 을 남기지 않는다.
   if [ -n "$schema" ] && [ -f "$raw" ]; then

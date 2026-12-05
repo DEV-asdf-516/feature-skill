@@ -276,6 +276,13 @@ VERIFY_TIMEOUT_SEC=3600          # 최종 verify 한도(TEST_CMD + LINT_CMD 합�
   — `UNRESOLVED_PREVIOUS` 는 직전 리뷰의 같은 id(`previous_issue_id`=id, `fix_ref` 빈 값), `FIX_REGRESSION`/`NEWLY_EXPOSED_BY_FIX` 는 `previous_issue_id` 빈 값 + `fix_ref` 필수이며 `fix_ref` 는 **직전 수정으로 실제 바뀐 소스 파일 경로:L시작-L끝**(패치 파일 `fix-diff-round-N.patch` 의 경로·행 번호가 아니라 수정 후 소스의 행 번호, git tree 로
   계산한 변경 hunk 와 겹쳐야 한다 — 정의 문장은 `config.sh` 의 `REVIEW_FIX_REF_RULE` 하나를 프롬프트·스키마·검사가 같이 쓴다). 어긋난 출력은 `ENV_ERROR` 가 아니라 `REVIEW_OUTPUT_INVALID`(`references/exit-states-resume.md` 의 해당 절)로 멈추고, 재실행은 리뷰어를 다시 부르지 않는다.
   Round 1 은 전부, Round 2 부터는 직전 이슈 종결 검토와 수정이 만든 직접 회귀만. 같은 이슈가 내용 변화 없이 반복되면 `DEADLOCK`. 수정자는 `FIX_CODE` 의 required_outcome 만 구현하고 잘못된 이슈는 `decisions.md` 에 `[fix round N] <id> REJECT` 로 남긴다.
+  리뷰 `DEADLOCK`/`MAX_ROUNDS_EXCEEDED` 의 사용자 결정은 **계약 결정과 분리된 리뷰 결정**이다(`scripts/lib/state/review-resolution.sh`). 루프가 체크포인트를 초기화하기 전에 `review-escalation-resume.json`(WAITING_USER)을 남기고,
+  사용자가 고른 FIX/DISPUTE/CONTRACT_CHANGE/STOP 은 오케스트레이터가 `--review-resolution` 으로 러너에 넘긴다 — 러너가 스키마·ID·리뷰 해시·이슈 집합·발생 시점 전제를 검증한 뒤에만 `review-resolutions.jsonl`(append-only)에 수용한다.
+  FIX/DISPUTE 는 `decisions.md`·합의 문서·manifest 를 쓰지 않으므로 design/impl 합의 지문·검증자 입력(`reviews/user-decisions-<target>.md`)·unit 전역/local 계약에 들어가지 않는다.
+  수용된 결정은 새 attempt 로 이어진다: 원본 리뷰가 직전 리뷰, FIX 이슈만 담은 수정자 입력(`reviews/impl-attempt-NN/review-resolution-fixer-input.json`), 연결 기록(`review-resolution-link.json`), 리뷰어 입력의 결정 출처 블록.
+  그 attempt 의 리뷰 입력 지문·승인 계약 문서 지문·native 입력 지문은 결정 식별 해시를 함께 든다(연결 없는 attempt 는 종전과 같은 바이트). DISPUTE 는 강제 승인이 아니라 새 리뷰어 세션의 독립 재판정이다.
+  편집 역할(워커·수정자·디자이너)은 리뷰 결정 기록을 쓸 수 없다 — `run_edit_role` 이 호출 전후 해시를 대조해 바뀌었으면 결과를 받지 않고 `review-resolution.guard.json` 을 남긴다(되돌리기 전 재개 거부, `REVIEW_RESOLUTION_TAMPERED`).
+  CONTRACT_CHANGE 는 기존 계약 변경 절차(재합의·unit 영향 확정·stale 사슬)를 그대로 쓴다. 상세 절차: `references/exit-states-resume.md` 의 `REVIEW_ESCALATION` 절. 회귀: `tests/smoke-review-resolution.sh`(LLM 호출 없음).
   리뷰어 프롬프트·스키마·루프 검사 중 하나라도 바뀌면 `scripts/lib/runtime.sh`의 `REVIEWER_CONTRACT_VERSION`을 올리고 `tests/reviewer-cases.md` 감도 회귀를 돌린다 — 유료 실행이므로 사용자 승인 후 `touch .claude/ALLOW_REAL_LLM_REGRESSION`(1회용)이 있어야 스크립트가 돈다.
   오케스트레이터가 지시 없이 만들지 않는다.
 - **막히면 AI끼리 풀지 말고 사용자에게 묻는다.** 러너가 자동으로 도는 루프는 성공 조건이 기계적인 두 가지뿐 — (리뷰 이슈 → 수정자 → 재리뷰), (테스트 실패 → 워커 1회 수정 → 재리뷰 → 재테스트). unit 단계의 (targeted test 실패 → unit 범위 수정 → 재테스트)는 두 번째 형태와 같고 같은 한도를 쓴다. 교착·라운드 초과·`UNDECIDED`·재시도 소진은 전부 즉시 사용자 반환이며, 러너·오케스트레이터 어느 쪽도 "다른 에이전트에게 다시 물어보는" 자동 복구를 추가하지 않는다.

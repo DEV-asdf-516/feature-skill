@@ -335,7 +335,7 @@ rc="$(run_runner)"
   || { tail -20 "$TMP/run.log"; fail "R18f: DONE 의 실제 재실행이 미리 보기의 안내(모델 0회 즉시 종료)와 다름 (rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
 # (g) 미리 보기는 실패 경로에서도 run-state 를 쓰지 않는다 — preflight 오류가 DONE 을 ENV_ERROR 로 덮으면 다음 일반 재실행이 DONE 조기 종료를 지나친다
 restore_rv; cp "$TMP/state.done" .agent-work/run-state.json; sum_done="$(state_sum)"
-sed -i.bak "s/^FEATURE_RUNTIME_CONTRACT_VERSION=3$/FEATURE_RUNTIME_CONTRACT_VERSION=999/" "$RUNTIME_LIB" && rm -f "$RUNTIME_LIB.bak"
+sed -i.bak "s/^FEATURE_RUNTIME_CONTRACT_VERSION=[0-9]*$/FEATURE_RUNTIME_CONTRACT_VERSION=999/" "$RUNTIME_LIB" && rm -f "$RUNTIME_LIB.bak"
 rc="$(preview)"
 [ "$rc" -eq 1 ] && [ "$(state_sum)" = "$sum_done" ] && jq -e '.status=="DONE"' .agent-work/run-state.json >/dev/null && [ ! -e .agent-work/.runner.lock ] \
   || { cat "$TMP/impact.log"; fail "R18g: 실패한 미리 보기가 run-state·산출물을 바꿨거나 락을 남김(rc $rc, status $(jq -r .status .agent-work/run-state.json))"; }

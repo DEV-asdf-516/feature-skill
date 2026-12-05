@@ -109,7 +109,7 @@ contract_impact_changed_blocks() { # unit-id
 }
 contract_impact_report() {
   local t note invalid="" id ud st blocks later seen u rerun="" confirm="" progressed="" first_rerun="" has_design done_state=0 missing_gates=""
-  local checkpoint="$WORK_DIR/review-impl.json" approval reasons="" cur_docs doc_names re_review
+  local checkpoint="$WORK_DIR/review-impl.json" approval reasons="" cur_docs doc_names re_review rr_contract
   [ -f "$STATE" ] && jq -e '.status=="DONE"' "$STATE" >/dev/null 2>&1 && done_state=1
   if [ "$done_state" -eq 1 ]; then
     echo "[CONTRACT IMPACT] 읽기 전용 미리 보기 — 모델·검사 명령 0회, run-state·체크포인트 불변. 이 피처는 이미 DONE 이다($ROOT/$WORK_DIR)"
@@ -142,13 +142,22 @@ contract_impact_report() {
       '.version==$cv and .contract_version==$v and .checker_version==$kv' "$checkpoint" >/dev/null 2>&1 || reasons="계약·검사기 버전 다름"
     [ "$(jq -r '.worktree_fingerprint // ""' "$checkpoint")" = "$(compute_approval_fingerprint 2>/dev/null)" ] || reasons="$reasons${reasons:+ ; }코드(승인 지문) 변경"
     if ! review_approval_docs_current "$checkpoint"; then
-      cur_docs="$(review_contract_docs_json approval)" || cur_docs='{}'
+      cur_docs="$(review_attempt_docs_json "$WORK_DIR/reviews/impl-attempt-$(printf '%02d' "$(jq -r '.attempt // 0' "$checkpoint")")" approval)" || cur_docs='{}'
       doc_names="$(jq -r --argjson b "$cur_docs" '(.contract_docs_sha256 // {}) as $a | [($a + $b) | keys[] | select($a[.] != $b[.])] | join(", ")' "$checkpoint")"
       reasons="$reasons${reasons:+ ; }계약 문서 변경: $doc_names"
     fi
     echo "  무효 — ${reasons:-승인 기록 불일치} → 재실행하면 리뷰어가 새 attempt 로 다시 돈다(유료 호출)"
   fi
   echo "  최종 테스트·린트는 성공 캐시가 없다 — 리뷰 승인 뒤 매번 다시 돈다"
+  echo "■ 리뷰 결정(--review-resolution — 계약 입력이 아니다: 합의·unit 계약 지문에 들어가지 않아 검증자 재합의·영향 확정·unit 재실행을 부르지 않는다)"
+  if [ -f "$REVIEW_ESCALATION" ]; then
+    echo "  에스컬레이션 $(review_escalation_field '.escalation_id') ($(review_escalation_field '.reason'), attempt $(review_escalation_field '.attempt') round $(review_escalation_field '.round')): 상태 $(review_escalation_step)"
+    rr_contract="$(review_escalation_drift contract | paste -sd, -)"
+    [ -z "$rr_contract" ] || echo "    에스컬레이션 이후 바뀐 계약 입력: $rr_contract — 리뷰 결정이 아니라 계약 변경이다(위 합의·unit 판정이 그대로 적용된다)"
+  fi
+  if [ -s "$REVIEW_RESOLUTIONS" ]; then
+    jq -r '"  #\(.seq) \(.escalation_id): \(.outcome) — " + ([.resolutions[] | "\(.issue_id)=\(.action)"] | join(", "))' "$REVIEW_RESOLUTIONS"
+  elif [ ! -f "$REVIEW_ESCALATION" ]; then echo "  없음"; fi
   echo "  측정 결과·관찰·진행 메모는 합의 문서가 아닌 별도 파일(예: $WORK_DIR/notes.md — 어떤 지문에도 들어가지 않는다)에 적는다"
   if [ ! -f "$UNITS_MANIFEST_LOCK" ] && ! units_manifest_present; then
     echo "■ 구현 단위: 없음 — 워커 진입 전이다. 문서 수정은 unit 재실행을 일으키지 않는다"; return 0

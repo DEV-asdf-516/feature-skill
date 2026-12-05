@@ -42,6 +42,7 @@ implementation.md·approach.md 의 근거 인용(`<경로>:L<n>`)이 가리키�
 
 ### `DEADLOCK` / `MAX_ROUNDS` — exit 2 `NEED_USER`
 
+**합의 단계(설계·구현 문서 검증자) 전용이다.** 구현 리뷰의 교착·한도는 `REVIEW_ESCALATION` 이다 — 그때 이 절의 `[escalation=…]` 답 줄 절차를 쓰지 않는다.
 마지막 리뷰 JSON(`state.json.review`)의 쟁점만 사용자에게 보고하고 멈춘다(마지막 실제 리뷰와 blocker 는 `user-escalation-resume-<stage>.json` 에 보존된다). `ASK_USER` 와 같은 규칙이다: 마지막 리뷰의 모든 blocker 마다 `- [USER-QUESTION][scope=<stage>][escalation=<blocker id>] <쟁점> → <답>` 을 `decisions.md` 에 추가하고(design 단계면
 `scope=design`, impl 단계면 `scope=impl` — 러너 detail 에 blocker id 와 써야 할 형식이 그대로 있다), 수용한 요구는 그 단계 문서에 반영한 뒤 재실행. 사용자가 검증자 요구를 **기각**한 경우도 같은 형식의 답이며 문서 변경 없이 기록만 하면 된다. 재실행은 그 단계의 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(`USER_RESOLVED`
 — 검증자가 사용자 결정을 다시 심판하지 않는다. impl 의 `scope=impl` 결정은 design PASS 를 깨지 않는다). `consensus-*.json`·`user-escalation-resume-*.json` 지문 재계산·리뷰 JSON 수정 같은 수동 복구는 없다. **이 우회가 성립하지 않는 경우**(종전 규칙대로 Round 1 부터 재합의):
@@ -73,6 +74,51 @@ implementation.md·approach.md 의 근거 인용(`<경로>:L<n>`)이 가리키�
 **unit 이 `references` 로 가리키는 기존 approach.md 절을 고쳐 반영할 때는 그 절 본문에 gap tag `[review-issue=<issue id>]` 를 적는다**(새 절을 추가하는 반영은 해당 없음) — 러너는 tag 가 적힌 절 변경만 그 gap 의 해결로 인정하고, 표시 없는 절 변경은 `DOC_GAP_SCOPE_EXCEEDED` 로 멈춘다.
 gap 과 무관한 절은 이 경로에서 고치지 않는다. 재실행은 검증자·디자이너·impl 재합의 없이 **review-gap 워커 1회**(`prompts/worker-review-gap.md`: DOC_GAP 은 사용자 결정 그대로 구현 + 같은 리뷰의 FIX_CODE 를 함께 해결, 새 설계 선택 금지, 기존 `run_worker` 의 scope/index/baseline/manifest/write-set 게이트 그대로) → 새 attempt 의 리뷰로 간다.
 워커가 또 새 gap 을 내면 다시 `UNDECIDED` 로 돌아온다(자동 루프 없음)
+
+### `REVIEW_ESCALATION` — exit 2 `NEED_USER`
+
+구현 리뷰가 `DEADLOCK`(같은 이슈가 내용 변화 없이 2라운드 연속) 또는 `MAX_ROUNDS_EXCEEDED`(`MAX_IMPL_ROUNDS` 안에 승인 실패)로 멈췄다. **합의 단계의 `DEADLOCK`/`MAX_ROUNDS` 와 다른 상태다.**
+`[escalation=…]` 답 줄이나 다른 `[USER-QUESTION]` 줄을 `decisions.md` 에 쓰지 않는다 — 그 줄은 계약 결정이라 impl 합의 지문을 바꾸고 완료 unit 의 영향 확정·재합의를 부른다.
+러너는 `review-escalation-resume.json`(WAITING_USER — 마지막 리뷰 경로·내용 해시·이슈 사본, 에스컬레이션 ID, 발생 시점의 source·index·합의 입력·리뷰 계약 문서·완료 unit 기록 지문)과 입력 템플릿 `review-resolution.template.json` 을 남긴다.
+답 없이 재실행하면 모델 0회로 같은 사유로 멈춘다(새 리뷰 attempt 를 열지 않는다). detail 의 이슈마다(id·required_outcome·코드 위치) 사용자에게 처리를 묻는다. 선택지는 넷이다.
+
+- `FIX`: 지적을 받아들이고 **현재 계약대로** 고친다. 수정자가 그 이슈의 required_outcome 만 고치며, 세부 방식은 현행 계약·conventions 안에서 수정자가 정한다.
+- `DISPUTE`: 지적이 현재 계약·코드·diff 에 비추어 틀렸다는 이의다. `evidence`(근거가 되는 현재 계약·코드 위치와 이유)가 필수다. 강제 승인·이슈 삭제가 아니다 — 새 리뷰어 세션이 근거를 받아 독립 재판정하고, 여전히 계약 위반이면 승인하지 않는다.
+- `CONTRACT_CHANGE`: 요구·외부 동작·material 구현 계약·범위를 실제로 바꾼다. 리뷰 결정으로 처리하지 않고 기존 계약 변경 절차(요구는 `request.md` `## 요구 변경/추가`, 설계·구현 결정은 `decisions.md` `[USER-QUESTION][scope=…]` + 문서 반영)로 간다.
+- `STOP`: 보류. 아무것도 기록하지 않고 대기 상태 그대로다.
+
+계약에 반하는 수정·면제는 FIX·DISPUTE 로 얻을 수 없다 — 원하면 CONTRACT_CHANGE 다. 선택적 `note` 는 비규범 메모다(수정자 입력에 참고로만 붙고 REQUIRED 를 바꾸지 않는다).
+절차: 템플릿을 복사해 이슈마다 `action`(DISPUTE 면 `evidence` 도)만 채운다. `escalation_id`·`review_sha256`·`attempt`·`round`·`feature_id` 는 러너가 발급한 값 그대로 둔다. 그 파일을 `feature-run.sh --feature <id> --review-resolution <파일>` 로 넘긴다.
+
+```json
+{"version":1,"feature_id":"<그대로>","escalation_id":"<그대로>","attempt":1,"round":2,"review_sha256":"<그대로>",
+ "resolutions":[{"issue_id":"R-01","action":"FIX"},{"issue_id":"R-02","action":"DISPUTE","evidence":"approach.md:L12 — 이 순서를 요구하지 않는다"}]}
+```
+
+러너가 모델 호출 전에 검증한다: 필드·enum, feature·에스컬레이션 ID·attempt/round·리뷰 해시 일치, 이슈 집합이 정확히 같음(누락·중복·없는 id 거부), 원본 리뷰 불변.
+FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약 문서·완료 unit 기록이 그대로인지도 본다. 하나라도 어긋나면 `REVIEW_RESOLUTION_INVALID` 다.
+수용되면 `review-resolutions.jsonl`(append-only 원장)에 남고 이어서 진행한다. FIX 가 있으면 새 attempt 에서 **FIX 이슈만 담은 입력으로 수정자부터**, DISPUTE 만이면 새 attempt 의 리뷰어부터다(수정자 0회).
+새 attempt 는 새 리뷰어 세션이고, 원본 리뷰가 직전 리뷰이며, 리뷰어 입력에 결정 출처(FIX id·DISPUTE 근거·메모)가 붙는다. 검증자·디자이너·완료 unit 워커는 부르지 않고 합의·unit 계약 지문도 바뀌지 않는다.
+그 뒤는 기존 규칙 그대로다(수정자 뒤 Unit 정적 검사·빠른 검사 → 독립 리뷰 APPROVE → verify → DONE). 같은 blocker 가 또 막히면 **새 에스컬레이션 ID** 로 다시 멈춘다 — 결정 한 번이 새 attempt 한 번이고, 이전 답은 새 ID 에 쓸 수 없다.
+같은 답을 다시 넘기면 다시 소비하지 않고 현재 상태에서 이어 간다. CONTRACT_CHANGE 를 넘기면 계약을 실제로 바꿀 때까지 `REVIEW_CONTRACT_CHANGE_PENDING` 으로 모델 0회 대기한다.
+계약을 바꾸면 대기를 닫고(SUPERSEDED) 기존 재합의·영향 확정 경로로 간다 — 고치기 전에 `--contract-impact` 로 범위를 본다(리뷰 결정은 그 출력의 `■ 리뷰 결정` 에 계약 입력이 아닌 것으로 따로 나온다).
+결정 없이 처음부터 새 리뷰를 원하면 `--new-review-attempt` 다 — 대기를 SUPERSEDED 로 닫고 새 attempt Round 1 이다.
+대기 중에 계약 입력을 바꿨으면 detail 에 `[주의]` 로 바뀐 항목이 나온다. 의도한 변경이면 CONTRACT_CHANGE, 아니면 되돌린다(`decisions.md` 는 append-only 라 추가한 `[USER-QUESTION]` 줄은 CONTRACT_CHANGE 로만 처리한다).
+러너가 만든 `review-escalation-resume.json`·`review-resolutions.jsonl`·`reviews/impl-attempt-*/review-resolution-*.json` 을 손으로 고치지 않는다.
+이 기능 이전에 리뷰 답을 `[USER-QUESTION]` 줄로 적은 피처: 그 줄은 기존 의미 그대로 계약 결정이다. 계약이 바뀌지 않았다는 것을 기계적으로 증명할 수 없으므로 자동으로 무효화하거나 리뷰 결정으로 바꾸지 않고, 러너가 내는 재합의·영향 확정 절차를 따른다.
+대기 기록이 없는 과거 리뷰 중단 상태는 재실행이 종전대로 새 attempt Round 1 로 리뷰한다.
+
+결정으로 이어진 attempt 가 코드 변경(빠른 검사 위반 수정 턴·review-gap 워커·사람의 수정)으로 끝나 새 attempt 가 열리면, 러너는 그 결정을 새 attempt 에 참고 이력으로 승계한다(`reviews/impl-attempt-NN/review-resolution-carry.json`). 리뷰어는 FIX·DISPUTE 이력과 근거를 받되 지금의 코드·계약으로 독립 판정한다 — 이력은 판정 근거가 아니고 자동 적용되지 않는다. 이력은 계약 변경 여부와 무관하게 참고 자료로 승계한다 — 이력 보존과 결정의 유효성은 별개다. 결정 이후 계약 입력(합의 입력·사용자 결정·리뷰 계약 문서)이 바뀌었으면(DOC_GAP 답 등) 바뀐 항목을 승계 기록(`contract_changed`)에 남기고 `[WARN]` 으로 알리며, 리뷰어 입력에 "각 결정의 근거를 현재 계약으로 다시 검토하고 충돌하는 과거 결정은 적용하지 않는다" 경고를 붙인다. `--new-review-attempt` 는 승계하지 않는다. 승계 기록은 합의·unit 계약 지문에 들어가지 않고, 그 attempt 의 리뷰 입력·승인 지문에만 들어간다.
+
+### `REVIEW_RESOLUTION_INVALID` / `REVIEW_RESOLUTION_STALE` / `REVIEW_CONTRACT_CHANGE_PENDING` / `REVIEW_RESOLUTION_TAMPERED` / `REVIEW_ESCALATION_CORRUPT` — exit 2 `NEED_USER`
+
+전부 모델 호출 0회이고 대기 기록·원장·체크포인트를 바꾸지 않은 채 멈춘다.
+
+- `REVIEW_RESOLUTION_INVALID`: `--review-resolution` 입력을 받지 않았다. detail 의 진단(필드·ID·해시·이슈 집합·바뀐 전제)을 보고 템플릿에서 다시 만든다. 대기 중 바뀐 전제가 원인이면 되돌리거나(source), CONTRACT_CHANGE 로 답하거나(계약), `--new-review-attempt` 로 새 리뷰를 고른다.
+- `REVIEW_RESOLUTION_STALE`: 수용한 FIX/DISPUTE 결정을 새 attempt 에 잇기 전에(수용 직후 중단 등) 전제가 바뀌었다. 과거 결정은 다른 소스·계약에 자동 적용되지 않는다 — 바뀐 것을 되돌려 재실행하거나 `--new-review-attempt`.
+- `REVIEW_CONTRACT_CHANGE_PENDING`: CONTRACT_CHANGE 로 답했지만 계약 입력이 그대로다. 사용자와 확인한 변경을 기존 계약 변경 절차로 반영한 뒤 재실행한다.
+- `REVIEW_RESOLUTION_TAMPERED`: 편집 역할(수정자·워커·디자이너) 호출 중 리뷰 결정 기록이 바뀌었거나, attempt 연결 기록이 원장과 맞지 않는다. 그 호출의 결과(세션·결과 수용)는 받지 않았고 코드 변경은 원복하지 않고 보존했다. 리뷰 결정 기록을 호출 전 상태로 되돌리면(`review-resolution.guard.json` 이 기대 해시를 든다) 재실행이 이어지고, 보존된 변경은 기존 부분 실행 규칙대로 다음 리뷰어가 판정한다. 자동 복구 없음.
+- `REVIEW_ESCALATION_CORRUPT`: `review-escalation-resume.json` 이 있는데 읽을 수 없다(JSON 손상·버전 불일치·알 수 없는 `next_step`). 대기 없음으로 보면 결정 없이 새 유료 리뷰로 넘어가므로 `--new-review-attempt` 도 받지 않고 멈춘다. `reviews/review-escalations/` 의 이전 사본과 `review-resolutions.jsonl` 원장과 대조해 복구한 뒤 재실행한다. 자동 복구 없음.
 
 ### `DOC_GAP_SOURCE_CHANGED` — exit 2 `NEED_USER`
 
@@ -329,8 +375,9 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 — 이 초기화는 재검증 예약이 아니다: 사용자가 모든 blocker 를 결정하면 재검증 없이 다음 단계로 가고, 위 우회 조건이 깨졌을 때만 Round 1 부터 재검증한다. 구현 리뷰 루프도 같은 구조로 `review-impl.json` 에 attempt·round·다음 단계(`REVIEWER_PENDING` / `FIXER_PENDING` / `APPROVE`)와 작업 트리 지문을 기록한다
 — 리뷰어가 `REQUEST_CHANGES` 를 낸 뒤 수정자 호출이 실패하면 재실행은 같은 attempt 에서 기존 리뷰 JSON 으로 수정자만 다시 부르고, 수정자가 코드나 `decisions.md`를 일부 고친 뒤 죽었으면(작업 트리 + `decisions.md` 지문 불일치) 다음 리뷰 라운드로 간다.
 수정자가 완료된 뒤(`REVIEWER_PENDING`) 외부 변경이 들어왔으면 종결 검토에 섞이지 않도록 새 attempt 의 Round 1 로 간다. `APPROVE` 는 작업 트리만의 지문이 그대로이고 참조 리뷰가 실제 현재 계약의 APPROVE 이면 재사용하고, 바뀌었으면 새 attempt 를 시작한다.
-러너도 verify 로 바로 들어가기 전에 같은 조건(`impl_approval_current`: 체크포인트 APPROVE + 계약·포맷 버전 + 트리 지문 + `approved.fingerprint` 일치 + 실제 APPROVE 리뷰)을 확인하고, 아니면 review 부터 다시 간다. `DEADLOCK`/`MAX_ROUNDS`/`DOC_GAP` 종료 시 체크포인트는 초기화되어 다음 재진입은 새 attempt 의 Round 1 이다(리뷰어 DOC_GAP 은 `doc-gap-resume.json`
-에 리뷰 경로·attempt/round·source tree 를 따로 남긴다).
+러너도 verify 로 바로 들어가기 전에 같은 조건(`impl_approval_current`: 체크포인트 APPROVE + 계약·포맷 버전 + 트리 지문 + `approved.fingerprint` 일치 + 실제 APPROVE 리뷰)을 확인하고, 아니면 review 부터 다시 간다. `DEADLOCK`/`MAX_ROUNDS`/`DOC_GAP` 종료 시 체크포인트는 초기화된다(리뷰어 DOC_GAP 은 `doc-gap-resume.json` 에 리뷰 경로·attempt/round·source tree 를 따로 남긴다).
+구현 리뷰의 `DEADLOCK`/`MAX_ROUNDS` 는 초기화 전에 `review-escalation-resume.json` 을 남기고, 결정 수용 전에는 리뷰어·수정자를 부르지 않는다(`REVIEW_ESCALATION`) — 재진입은 수용된 결정이 연결한 새 attempt 이거나, `--new-review-attempt` 로 대기를 닫은 새 attempt Round 1 이다.
+수용된 FIX/DISPUTE 는 새 attempt 로 이어지고, 그 attempt 의 승인 체크포인트 계약 문서 지문은 결정 식별 해시(`review-resolution`)를 함께 든다 — 연결 없는 attempt 의 지문은 종전과 같다. 리뷰 결정은 문서를 바꾸지 않으므로 위 두 사용자 결정 경로와 달리 합의 지문과 무관하다.
 
 ### `NATIVE_AGENT_RESTART_REQUIRED` — agent 정의를 이 세션이 등록했다는 증거가 없다
 
