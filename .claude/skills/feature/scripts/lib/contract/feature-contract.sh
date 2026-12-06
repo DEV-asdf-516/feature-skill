@@ -233,13 +233,13 @@ contract_guard_snapshot() { # → "<정본 sha>|<원장 sha>" — 역할 호출 
 contract_fingerprint_stream() { # kind(fingerprint-input 의 --kind) → NUL 스트림 + 버전 묶음. conventions 스트림은 호출자가 붙인다
   if [ -f "$CONTRACT_FILE" ]; then
     contract_check_args
-    feature_contract fingerprint-input --kind "$1" "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE" || return 1
+    feature_contract fingerprint-input --kind "$1" --with-versions "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE" || return 1
   else
     printf 'feature-contract-v1:absent\0'
+    printf 'feature-contract-v1:versions\0'
+    feature_contract version | jq -c 'del(.toon)' | tr -d '\n' || return 1
+    printf '\0'
   fi
-  printf 'feature-contract-v1:versions\0'
-  feature_contract version | jq -c 'del(.toon)' | tr -d '\n' || return 1
-  printf '\0'
 }
 
 contract_validator_payload() { # design|impl out-file — [FEATURE CONTRACT]·[REQUEST SOURCES]·[USER DECISIONS] 세 블록(표지로 구분)
