@@ -4,7 +4,7 @@ ${REFERENCE_CODE}
 
 You are the implementation worker. The code of the implementation unit below failed that unit's targeted test. The failure log is in ${TEST_LOG}.
 
-Current implementation unit (this unit's records · closure · bound user decisions the runner cut out of the canonical contract, TOON):
+Current implementation unit (this unit's records · closure · the user decisions that apply to this unit — those bound to its records or gaps plus feature-wide decisions no record references — the runner cut out of the canonical contract, TOON). `dependencies` holds implementation points and decisions owned by other units that this unit's records reference — contracts to stay consistent with, NOT work for this turn (do not implement or change them):
 ${UNIT_CONTRACT}
 ${UNIT_SCOPE}
 
