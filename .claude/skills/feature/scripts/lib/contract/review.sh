@@ -50,37 +50,28 @@ compute_approval_fingerprint() {
   fi
 }
 
-# 수정자(FIXER_PENDING) 재개용 지문: 승인 지문 + decisions.md. 수정자는 코드를 고치지 않고 decisions.md 에
-# REJECT 만 기록하고 죽을 수 있으므로, 작업 트리 지문만으로는 부분 실행을 감지하지 못한다.
-# APPROVE 캐시는 계속 compute_approval_fingerprint 만 쓴다 — 이후 문서 기록이 승인을 무효화하면 안 된다.
+# 수정자(FIXER_PENDING) 재개용 지문: 승인 지문 + 계약 정본 sha + 원장 sha(design 4.10). 러너가 수정자 disposition 을 원장에 붙이면 이 값이 바뀐다.
+# APPROVE 캐시는 계속 compute_approval_fingerprint 만 쓴다 — 이후 판정 기록이 승인을 무효화하면 안 된다.
 compute_fixer_resume_fingerprint() {
   {
     compute_approval_fingerprint
-    if [ -f "$WORK_DIR/decisions.md" ]; then sha256_stdin < "$WORK_DIR/decisions.md"; else printf 'MISSING\n'; fi
+    printf '%s\n%s\n' "$(contract_file_sha "$CONTRACT_FILE")" "$(contract_file_sha "$DECISIONS_JOURNAL")"
   } | sha256_stdin
 }
 
-# ---------- 리뷰가 기준으로 읽는 계약 문서의 내용 지문 (리뷰 루프의 입력 지문과 승인 캐시가 같이 쓴다) ----------
-# prompts/reviewer.md 의 기준 문서: request · design · implementation · approach · decisions. 파일별 SHA256(없으면 ABSENT)의 객체를 낸다.
-#   (인자 없음)  decisions.md 전체 — 그 리뷰 호출의 정확한 입력(Round 2 는 수정자의 [fix round N] 줄까지 읽는다). 무효 출력의 로컬 재검증용.
-#   approval     decisions.md 는 사용자 결정([USER-QUESTION]) 줄만 — 승인 뒤에 쌓이는 판정 기록(ACCEPT/REJECT 이력)이 승인을 깨지 않게 하되,
-#                계약(문서 본문·사용자 결정)이 바뀌면 그 APPROVE 는 다른 계약에 대한 승인이다.
-#                worktree conventions.md 의 내용 해시(없으면 ABSENT)도 넣는다 — 리뷰어는 [PROJECT CONVENTIONS] 본문과 그 파일을 기준으로 컨벤션 위반을 판정하므로,
+# ---------- 리뷰가 기준으로 읽는 계약의 내용 지문 (리뷰 루프의 입력 지문과 승인 캐시가 같이 쓴다 — design 4.10) ----------
+# 리뷰어는 [FEATURE CONTRACT](전체 IMPL 계약 + 사용자 결정)를 기준으로 읽는다. 키별 SHA256(없으면 ABSENT)의 객체를 낸다.
+#   feature-contract         계약 정본 파일 sha
+#   decisions#USER_DECISION  원장의 USER_DECISION 레코드 canonical sha — 승인 뒤에 쌓이는 DISPOSITION(판정 이력)이 승인을 깨지 않는다
+#   approval 이면 conventions.md(계약 내용 해시, 없으면 ABSENT)도 넣는다 — 리뷰어는 [PROJECT CONVENTIONS] 본문과 그 파일을 기준으로 컨벤션 위반을 판정하므로,
 #                컨벤션이 바뀌거나 새로 생기거나 없어지면 과거 APPROVE 는 다른 기준에 대한 승인이다(무효 출력용 지문은 conventions_sha256 을 따로 든다 — 두 지문은 분리 유지).
-REVIEW_CONTRACT_DOCS="request.md design.md implementation.md approach.md decisions.md"
 review_contract_docs_json() { # [approval]
-  local mode="${1:-}" docs='{}' d h key
-  for d in $REVIEW_CONTRACT_DOCS; do
-    h=ABSENT; key="$d"
-    if [ "$d" = decisions.md ] && [ "$mode" = approval ]; then
-      key="decisions.md#USER-QUESTION"
-      if [ -f "$WORK_DIR/$d" ]; then h="$({ grep -E '^[[:space:]]*- \[USER-QUESTION\]' "$WORK_DIR/$d" || true; } | sha256_stdin)" || return 1; fi
-    elif [ -f "$WORK_DIR/$d" ]; then
-      h="$(sha256_stdin < "$WORK_DIR/$d")" || return 1
-    fi
-    docs="$(jq -Sc --arg d "$key" --arg h "$h" '. + {($d):$h}' <<< "$docs")" || return 1
-  done
-  if [ "$mode" = approval ]; then
+  local docs h=ABSENT d
+  # 원장이 없으면 사용자 결정은 빈 목록이다 — DISPOSITION 만 있는 원장과 같은 값(판정 이력이 승인을 깨지 않는다)
+  if [ -f "$DECISIONS_JOURNAL" ]; then d="$(feature_contract journal --view impl "$DECISIONS_JOURNAL" | sha256_stdin)" || return 1; else d="$(printf '[]\n' | sha256_stdin)"; fi
+  [ ! -f "$CONTRACT_FILE" ] || h="$(contract_file_sha "$CONTRACT_FILE")"
+  docs="$(jq -Sc -n --arg c "$h" --arg d "$d" '{"feature-contract":$c, "decisions#USER_DECISION":$d}')" || return 1
+  if [ "${1:-}" = approval ]; then
     h=ABSENT
     if conventions_contract_content >/dev/null; then h="$(conventions_contract_content | sha256_stdin)" || return 1; fi
     docs="$(jq -Sc --arg h "$h" '. + {"conventions.md":$h}' <<< "$docs")" || return 1
@@ -99,7 +90,7 @@ review_approval_docs_current() { # checkpoint-file
 # ---------- 구현 리뷰 fix_ref 계약 (프롬프트·스키마 설명·루프 검사가 같은 문장을 쓴다) ----------
 # 이 문장은 prompts/reviewer.md 와 schemas/impl-review.schema.json 의 fix_ref 설명에 글자 그대로 들어 있고(install-smoke 가 대조),
 # impl-review-loop.sh 가 Round 2+ 지시문과 진단의 expected 에 그대로 쓴다. 문장을 바꾸면 세 곳을 함께 바꾸고 REVIEWER_CONTRACT_VERSION 을 올린다.
-REVIEW_FIX_REF_RULE='fix_ref = 수정자의 직전 라운드 수정으로 실제 변경된 저장소 상대 소스 파일 경로:L시작-L끝 — fix-diff-round-N.patch 같은 패치 파일 경로가 아니고, 줄 번호는 패치 파일의 행 번호가 아니라 수정 후 소스 파일의 행 번호이며, 그 범위는 수정이 바꾼 hunk 와 겹쳐야 한다(변경이 삭제뿐이면 수정 후 파일에서 삭제 지점에 맞닿은 줄을 가리킨다)'
+REVIEW_FIX_REF_RULE='fix_ref = path:Lstart-Lend of a repository-relative source file that the fixer actually changed in the previous round of fixes — NOT a patch file path such as fix-diff-round-N.patch; line numbers are those of the source file after the fix, NOT patch-file line numbers, and the range MUST overlap a hunk the fix changed (if the change is deletion only, point at the line adjoining the deletion point in the post-fix file)'
 # fix_ref 파싱: "<path>\t<start>\t<end>" 출력. 반환 1 = 형식(^(.+):L([1-9][0-9]*)-L([1-9][0-9]*)$) 위반, 2 = start > end, 3 = 경로가 canonical 상대 경로가 아님
 # (feature-scope 와 같은 규칙: 절대 경로·선행 ./ ·후행 / ·빈/"."/".." 세그먼트 금지).
 review_fix_ref_parse() { # fix_ref
@@ -160,7 +151,7 @@ review_fix_ref_violation() { # fix_ref prev-tree cur-tree changed-files-list
 # 러너가 verify stage 로 바로 들어가기 전에 쓴다 — approved.fingerprint 파일 존재만으로 리뷰 루프의 검사를 우회하지 않게.
 # 그 APPROVE 를 통과시킨 검사기 버전(checker_version)도 현재와 같아야 한다 — 다르면(검사기만 고친 경우 포함) 여기서는 무효로 보고 review stage 로 보낸다.
 # 리뷰 루프가 저장된 승인 출력을 현재 검사기로 로컬 재검증(모델 0회)해 통과하면 체크포인트의 checker_version 을 갱신하고, 무효면 새 attempt 로 리뷰한다.
-# 승인 당시 리뷰어가 읽은 계약 문서(contract_docs_sha256 — request/design/implementation/approach 본문 + decisions.md 의 사용자 결정 줄 + conventions.md 내용)도 현재와 같아야 한다 —
+# 승인 당시 리뷰어가 읽은 계약(contract_docs_sha256 — 계약 정본 + 원장의 사용자 결정 + conventions.md 내용)도 현재와 같아야 한다 —
 # 코드(작업 트리 지문)가 그대로여도 계약이 바뀌었으면(재합의 포함) 그 APPROVE 는 다른 계약에 대한 승인이다. 다르면 무효 → 리뷰 루프가 새 attempt 로 리뷰한다.
 impl_approval_current() {
   local checkpoint="$WORK_DIR/review-impl.json" fp review attempt round

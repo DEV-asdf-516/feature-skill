@@ -13,11 +13,14 @@
 # 대조 기준: verdict 일치 + blocking_issues 개수 일치 + expected.issues 각각을 만족하는 이슈 존재.
 #   expected 이슈 필드는 정확 일치(action, origin …) 또는 `<field>_any_of` 배열로 허용 집합을 준다.
 # Round 2 사례(08b·23b·24b): 한 consensus-loop 프로세스 안에서 Round 1(가짜 codex 가 prev-review.json 을 그대로 출력)
-#   → 가짜 디자이너(revised-input/ 문서 적용 + decisions 기록) → Round 2(실제 검증자) 로 진행한다.
+#   → 가짜 디자이너(candidate 를 revised-input/contract.toon 으로 + disposition 파일을 decisions-round1.jsonl 로) → Round 2(실제 검증자) 로 진행한다.
+# 사례 입력은 input/{request.txt, contract.toon, decisions.jsonl} 이다 — contract.toon 을 초안으로 두고 러너의 수용 경로(contract_draft_accept)로 정본을 만든다.
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/validator-cases"
+VALIDATOR_FEATURE_ID="validator-case"   # 모든 사례 contract.toon 의 feature_id
+source "$SOURCE_ROOT/tests/contract-fixture.sh"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
 # 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
 source "$SOURCE_ROOT/tests/regression-pool.sh"
@@ -95,7 +98,7 @@ if [ -n "${1:-}" ] && [ -f "$CASES_DIR/$1/expected.json" ]; then
   requested_dependency="$(jq -r '.requires_case // empty' "$CASES_DIR/$1/expected.json")"
 fi
 
-# Round 2 사례용 가짜 실행기: Round 1 검증자 호출만 고정 리뷰로 대체하고, 디자이너는 revised-input/ 를 적용한다
+# Round 2 사례용 가짜 실행기: Round 1 검증자 호출만 고정 리뷰로 대체하고, 디자이너는 revised-input/contract.toon 을 candidate 에 쓴다
 write_fakes() { # target case_dir codex_bin
   local target="$1" case_dir="$2" real_codex; real_codex="$(command -v "$3")"
   cat > "$target/fake-codex" <<EOF
@@ -111,10 +114,12 @@ exec "$real_codex" "\$@"
 EOF
   cat > "$target/fake-claude" <<EOF
 #!/usr/bin/env bash
-# 디자이너 대체: revised-input/ 문서를 적용하고 decisions-round1.md 의 판정(ACCEPT 또는 REJECT)을 기록한다
+# 디자이너 대체: 러너가 만든 최신 candidate 를 revised-input/contract.toon 으로 바꾸고, disposition 파일에 decisions-round1.jsonl 의 판정(ACCEPT 또는 REJECT)을 쓴다
 set -euo pipefail
-cp "$case_dir/revised-input/"*.md "$target/.agent-work/"
-cat "$case_dir/decisions-round1.md" >> "$target/.agent-work/decisions.md"
+cand="\$(ls -t "$target/.agent-work/reviews/"designer-candidate-*-round-*.toon | head -1)"
+disp="\$(dirname "\$cand")/\$(basename "\$cand" .toon | sed 's/designer-candidate-/designer-dispositions-/').jsonl"
+cp "$case_dir/revised-input/contract.toon" "\$cand"
+cp "$case_dir/decisions-round1.jsonl" "\$disp"
 printf '{"session_id":"fake","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\n'
 EOF
   chmod +x "$target/fake-codex" "$target/fake-claude"
@@ -139,7 +144,9 @@ run_validator_case() { # case_dir
   cp "$SRC_CONFIG" "$cfg"   # 실제 모델 설정 그대로
   sed -i.bak 's/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$cfg"
   mkdir -p "$target/.agent-work"
-  cp "$case_dir/input/"*.md "$target/.agent-work/"
+  cp "$case_dir/input/request.txt" "$target/.agent-work/request.txt"
+  cp "$case_dir/input/contract.toon" "$target/.agent-work/contract-draft.toon"
+  cp "$case_dir/input/decisions.jsonl" "$target/.agent-work/decisions.jsonl"
   if [ "$round" = 2 ]; then
     write_fakes "$target" "$case_dir" "$CONFIGURED_CODEX_BIN"
     sed -i.bak "s/^MAX_SPEC_ROUNDS=.*/MAX_SPEC_ROUNDS=1/; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$target/fake-codex\"|; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$target/fake-claude\"|" "$cfg"
@@ -151,14 +158,18 @@ run_validator_case() { # case_dir
   if [ -d "$case_dir/db" ]; then cp -R "$case_dir/db" "$target/db"; fi
   # 사례에 conventions.md 가 있으면 임시 저장소 루트에 둔다 — 검증자 프롬프트의 [PROJECT CONVENTIONS] 블록으로 렌더링된다(없는 사례는 블록 없음)
   if [ -f "$case_dir/conventions.md" ]; then cp "$case_dir/conventions.md" "$target/conventions.md"; fi
-  touch "$target/.agent-work/decisions.md"
+  # 근거 줄 범위는 src/·db/·conventions.md 를 기준으로 검사되므로 그것들을 둔 뒤 수용한다. impl 사례는 design 합의를 전제로 IMPL 초안을 받는다.
+  if ! contract_fixture_accept "$target" "$VALIDATOR_FEATURE_ID" "$([ "$stage" = impl ] && echo 1 || echo 0)" > "$target.accept.log" 2>&1; then
+    regression_note invalid=1; echo "=== $name ==="; mark_fail "계약 초안 수용 실패 — $target.accept.log"; tail -5 "$target.accept.log" | sed 's/^/    /'
+    regression_result ERROR; return 0
+  fi
   (cd "$target" && git add -A && git -c user.email=t@t -c user.name=t commit -qm fixture)
 
   echo "=== $name ($stage, round $round) ==="
   set +e
   # 로그는 저장소 밖(target 의 형제 파일)에 쓴다 — 저장소 안에 두면 검증자 호출 중 미추적 파일이 자라서
   # 읽기 전용 역할의 호출 전후 작업 트리 대조(CODEX_APP_SERVER_READONLY_VIOLATION)에 걸린다.
-  (cd "$target" && bash .claude/skills/feature/scripts/consensus-loop.sh "$stage") > "$target.run.log" 2>&1
+  (cd "$target" && CONTRACT_FEATURE_ID="$VALIDATOR_FEATURE_ID" bash .claude/skills/feature/scripts/consensus-loop.sh "$stage") > "$target.run.log" 2>&1
   rc=$?
   set -e
   result="$target/.agent-work/reviews/validator-$stage-round-$(printf '%02d' "$round").json"
@@ -178,7 +189,7 @@ run_validator_case() { # case_dir
     echo "  [OK]"; touch "$target/passed"; status=PASS
   else
     mark_fail "$(diff_msg "$out")"; status=FAIL
-    if [ "$round" = 2 ]; then echo "    Round 2 인과 확인용 diff: $target/.agent-work/reviews/docs-diff-$stage-round-02.diff"; fi
+    if [ "$round" = 2 ]; then echo "    Round 2 인과 확인용 diff: $target/.agent-work/reviews/contract-diff-$stage-round-02.json"; fi
   fi
   regression_result "$status"
   # 자연어 본문은 자동 대조하지 않는다 — 처방 금지(불변식만 서술)는 사람이 본다. 정규식 게이트로 만들지 않는다.

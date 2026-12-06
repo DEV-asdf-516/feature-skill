@@ -47,7 +47,7 @@ _check_plan_path_rows() { # tree source  (stdin: 한 줄에 경로 하나) → J
 # check_plan_prepare <out-file> [unit-id unit-dir [with-risk]] — with-risk(수정자 계획)면 위험도별 검증만 설정돼 있어도 만든다. 계획을 만들고 CHECK_PLAN_STATUS(disabled|enabled)·CHECK_PLAN_FP·CHECK_PLAN_CHANGED(직전 계획과 지문이 다름)를 채운다.
 #   반환 1 = 만들 수 없다(CHECK_PLAN_ERROR — 호출자는 워커를 부르지 않는다). 검사 명령·모델 호출 0회.
 check_plan_prepare() {
-  local out="$1" id="${2:-}" unit_dir="${3:-}" tree guide guide_sha="" unit_rows fast_rows declared="" tok p prev="" ttest="" conv_rel fp base
+  local out="$1" id="${2:-}" unit_dir="${3:-}" tree guide guide_sha="" unit_rows fast_rows declared="" tok p prev="" ttest="null" conv_rel fp base
   CHECK_PLAN_STATUS=disabled; CHECK_PLAN_FP=""; CHECK_PLAN_CHANGED=0; CHECK_PLAN_ERROR=""
   check_guide_validate || return 1
   check_plan_enabled || { [ "${4:-}" = with-risk ] && risk_verify_configured; } || return 0
@@ -63,30 +63,30 @@ check_plan_prepare() {
   if fast_check_configured; then
     fast_rows="$(_check_plan_cmd_files "$(fast_check_cmd)" "$tree" | _check_plan_path_rows "$tree" command-token)" || { CHECK_PLAN_ERROR="검사 계획 경로 목록 구성 실패"; return 1; }
   else fast_rows='[]'; fi
-  [ -z "$unit_dir" ] || [ ! -f "$unit_dir/unit.json" ] || ttest="$(jq -r '.targeted_test // ""' "$unit_dir/unit.json")"
+  [ -z "$unit_dir" ] || [ ! -f "$unit_dir/unit.json" ] || ttest="$(jq -c '.targeted_test.argv // null' "$unit_dir/unit.json")" || { CHECK_PLAN_ERROR="unit.json 의 targeted_test.argv 읽기 실패"; return 1; }
   conv_rel="${CONVENTIONS_FILE#"$PROJECT_ROOT"/}"
   [ ! -f "$out" ] || prev="$(jq -r '.fingerprint // ""' "$out" 2>/dev/null || true)"
   base="$(jq -n --argjson v "$CHECK_PLAN_VERSION" --arg id "$id" --arg scope "${unit_dir:+$unit_dir/scope.json}" \
     --arg ucmd "${UNIT_CHECK_CMD:-}" --argjson uon "$(unit_check_configured && echo true || echo false)" --arg uto "${UNIT_CHECK_TIMEOUT_SEC:-120}" --argjson urows "$unit_rows" \
     --arg fcmd "$(fast_check_cmd)" --argjson fon "$(fast_check_configured && echo true || echo false)" --arg fto "${FAST_CHECK_TIMEOUT_SEC:-120}" --argjson frows "$fast_rows" \
     --arg guide "$guide" --arg gsha "$guide_sha" --arg conv "$conv_rel" --argjson convp "$([ -f "$CONVENTIONS_FILE" ] && echo true || echo false)" \
-    --arg ttest "$ttest" --argjson risk "$(risk_verify_configured && echo true || echo false)" '
+    --argjson ttest "$ttest" --argjson risk "$(risk_verify_configured && echo true || echo false)" '
     def check(name; setting; on; cmd; to; rows; when; this_turn):
       { name: name, setting: setting, status: (if on then "configured" else "disabled" end) }
       + (if on then { command: cmd, timeout_sec: (to | tonumber? // to), when: when, runs_after_this_turn: this_turn, policy_paths: rows,
                       rule_sources: (if (rows | length) > 0 then "declared" else "unknown" end) }
-         else { note: "미설정 — 이 검사는 실행되지 않는다(통과가 아니라 생략이다)" } end);
+         else { note: "not configured — this check does not run (skipped, not passed)" } end);
     { version: $v, kind: "check-plan", advisory: true,
-      note: "사전 안내다(판정 아님). 검사는 하네스가 아래 when 의 위치에서 실행하고 종료 코드로 판정한다. 명령 문자열은 규칙의 설명이 아니다 — rule_sources 가 unknown 이면 검사기가 읽는 규칙·설정 경로를 하네스가 모른다는 뜻이다(추측하지 않는다).",
+      note: "Advance guidance, not a verdict. The harness runs each check at the point given by when and judges it by exit code. A command string is not a description of the rules — rule_sources unknown means the harness does not know which rule/config paths the checker reads (do not guess).",
       unit_id: (if $id == "" then null else $id end), unit_scope: (if $scope == "" then null else $scope end),
       checks: [
-        check("unit-check"; "UNIT_CHECK_CMD"; $uon; $ucmd; $uto; $urows; "각 unit 의 워커 턴 뒤, 그 unit 의 targeted test 앞(unit 마다, 위반은 그 unit 의 수정 턴으로)"; ($id != "")),
-        check("fast-check"; "FAST_CHECK_CMD"; $fon; $fcmd; $fto; $frows; "모든 unit 이 끝난 뒤, 구현 리뷰어 호출 직전마다(unit 마다 실행하지 않는다, 위반은 check-fix 수정 턴으로)"; false) ],
-      guide: (if $guide == "" then { status: "disabled" } else { status: "configured", path: $guide, sha256: $gsha, note: "프로젝트가 쓴 안내 문서다 — 필요한 부분만 읽는다. 검사 판정을 대신하지 않는다." } end),
+        check("unit-check"; "UNIT_CHECK_CMD"; $uon; $ucmd; $uto; $urows; "after the worker turn of each unit, before the targeted test of that unit (per unit; violations go to the fix turn of that unit)"; ($id != "")),
+        check("fast-check"; "FAST_CHECK_CMD"; $fon; $fcmd; $fto; $frows; "after all units finish, right before every implementation reviewer call (not per unit; violations go to a check-fix turn)"; false) ],
+      guide: (if $guide == "" then { status: "disabled" } else { status: "configured", path: $guide, sha256: $gsha, note: "A guide document written by the project — read only the parts you need. It does not replace the check verdict." } end),
       conventions: { path: $conv, present: $convp },
-      targeted_test: (if $ttest == "" then null else { command: $ttest, when: "이 unit 의 Unit 정적 검사 뒤(하네스가 실행)" } end),
-      later_stages: ([ { name: "TEST_CMD", when: "구현 리뷰 승인 뒤 전체 검증" }, { name: "LINT_CMD", when: "TEST_CMD 뒤" } ]
-                     + (if $risk then [ { name: "RISK_VERIFY_CMD", when: "구현 리뷰 승인 뒤, TEST_CMD 앞" } ] else [] end)) }')" \
+      targeted_test: (if $ttest == null then null else { argv: $ttest, when: "after the static unit check of this unit (run by the harness)" } end),
+      later_stages: ([ { name: "TEST_CMD", when: "full verification after implementation review approval" }, { name: "LINT_CMD", when: "after TEST_CMD" } ]
+                     + (if $risk then [ { name: "RISK_VERIFY_CMD", when: "after implementation review approval, before TEST_CMD" } ] else [] end)) }')" \
     || { CHECK_PLAN_ERROR="검사 계획 JSON 구성 실패"; return 1; }
   fp="$(printf '%s' "$base" | jq -cS '.' | sha256_stdin)" || { CHECK_PLAN_ERROR="검사 계획 지문 계산 실패"; return 1; }
   [ -z "$prev" ] || [ "$prev" = "$fp" ] || CHECK_PLAN_CHANGED=1
@@ -97,20 +97,20 @@ check_plan_prepare() {
 # check_plan_prompt_block <plan-file> <full|short> → 워커 프롬프트에 넣을 짧은 블록(경로·요약만 — 검사 스크립트·안내 문서 본문은 넣지 않는다)
 check_plan_prompt_block() {
   jq -r --arg path "$1" --arg mode "$2" '
-    def paths: [ .checks[] | select(.status == "configured") | .policy_paths[] | .path + (if .present then "" else "(아직 없음)" end) ] | unique;
+    def paths: [ .checks[] | select(.status == "configured") | .policy_paths[] | .path + (if .present then "" else " (not present yet)" end) ] | unique;
     if $mode == "short" then
-      "[CHECK PLAN] 이 작업 단위에 이미 전달한 검사 계획 그대로다(변경 없음) — \($path) (지문 \(.fingerprint[0:12])). 하네스가 종전 위치에서 검사를 다시 실행한다."
+      "[CHECK PLAN] Same check plan already delivered to this work unit (unchanged) — \($path) (fingerprint \(.fingerprint[0:12])). The harness reruns the checks at their usual points."
     else
-      "[CHECK PLAN — 하네스가 실행할 결정론적 검사의 사전 안내(판정 아님)" + (if .changed_since_previous then " · 직전 계획에서 바뀜" else "" end) + "]\n"
-      + "계획 파일: \($path) (지문 \(.fingerprint[0:12]))\n"
+      "[CHECK PLAN — advance guidance on deterministic checks the harness will run (not a verdict)" + (if .changed_since_previous then " · changed since previous plan" else "" end) + "]\n"
+      + "Plan file: \($path) (fingerprint \(.fingerprint[0:12]))\n"
       + ([ .checks[] | if .status == "configured"
              then "- \(.name) (\(.setting)): `\(.command)` — \(.when)"
-             else "- \(.name) (\(.setting)): 미설정 — 실행되지 않는다(통과가 아니라 생략)" end ] | join("\n")) + "\n"
-      + (if (paths | length) > 0 then "- 규칙·설정 경로(선언된 것): \(paths | join(", "))\n"
-         else "- 규칙·설정 경로: 선언된 것 없음(unknown) — 명령 문자열에서 규칙을 추측하지 않는다\n" end)
-      + (if .guide.status == "configured" then "- 검사 안내 문서: \(.guide.path)\n" else "" end)
-      + (if .targeted_test != null then "- targeted test: `\(.targeted_test.command)` — \(.targeted_test.when)\n" else "" end)
-      + "위 경로 가운데 이번에 고칠 파일과 관련된 것만, 필요한 부분만 읽는다" + (if .conventions.present then "(\(.conventions.path) 는 이미 위 규칙 블록에 있다 — 다시 붙이지 않았다)" else "" end) + ". 검사 명령을 직접 실행하지 않는다. 검사를 통과시키거나 피하려고 검사 명령·스크립트·규칙/설정 파일을 고치거나 억제 표시를 넣지 않는다 — 다만 합의 문서(implementation.md · approach.md)가 요구하고 이번 작업 scope 안에 있는 규칙·설정 파일 변경은 정상 구현이다(그대로 구현한다). 규칙의 뜻이 불명확하면 추측해 요구사항을 바꾸지 않는다. 이 블록과 무관하게 하네스가 종전 위치에서 검사를 다시 실행해 종료 코드로 판정한다.\n"
+             else "- \(.name) (\(.setting)): not configured — does not run (skipped, not passed)" end ] | join("\n")) + "\n"
+      + (if (paths | length) > 0 then "- Rule/config paths (declared): \(paths | join(", "))\n"
+         else "- Rule/config paths: none declared (unknown) — do not guess rules from the command string\n" end)
+      + (if .guide.status == "configured" then "- Check guide document: \(.guide.path)\n" else "" end)
+      + (if .targeted_test != null then "- targeted test (argv, no shell interpretation): \(.targeted_test.argv | tojson) — \(.targeted_test.when)\n" else "" end)
+      + "Of the paths above, read only those related to the files you will change, and only the parts you need" + (if .conventions.present then " (\(.conventions.path) is already in the rules block above — not attached again)" else "" end) + ". Do not run the check commands yourself. Do not edit check commands, scripts or rule/config files, or add suppression marks, to pass or avoid a check — however, a rule/config file change that the agreed documents (implementation · approach sections) require and that is inside the scope of this work is normal implementation (implement it as is). If the meaning of a rule is unclear, do not guess and change requirements. Regardless of this block, the harness reruns the checks at their usual points and judges by exit code.\n"
       + "[/CHECK PLAN]"
     end' "$1"
 }

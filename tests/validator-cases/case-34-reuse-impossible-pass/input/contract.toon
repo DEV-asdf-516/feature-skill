@@ -1,0 +1,143 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,작업 항목을 수정하면 수정 알림을 보낸다. 알림에는 작업 항목 id 와 값이 바뀐 필드 이름 목록을 담는다. 바뀐 필드가 없으면 알림을 보내지 않는다.
+    SRC-002,USER_REQUEST,"`src/TaskService.java` 의 `update`, `src/TaskEditNotification.java`, `src/test/TaskServiceTest.java`"
+    SRC-003,USER_REQUEST,`TaskChangeLogService`·`ChangeLogEntry`·`ChangeLogRepository`·`Notifier` 변경 없음. 알림 문구·채널은 이번 작업이 아니다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Send an edit notification when a task item is updated. The notification carries the task item id and the list of names of fields whose values changed. No notification is sent when no field changed.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: update in src/TaskService.java, src/TaskEditNotification.java and src/test/TaskServiceTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: "No change to TaskChangeLogService, ChangeLogEntry, ChangeLogRepository or Notifier. Notification wording and channel are not part of this work."
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[5]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "TaskService.update(id, update) records the change log and saves the task item as now."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "When one or more fields (title, amount, dueDate) changed value, call Notifier.send exactly once. The notification carries the task item id and the list of changed field names (in title -> amount -> dueDate order)."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "When no field changed, do not call Notifier.send."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id is NotFoundException as now and there is no notification.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-005
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no notification retry and no asynchronous sending."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An update that changes only title and dueDate.
+      observable: "One notification with changedFields == [\"title\", \"dueDate\"]."
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: An update with all values equal.
+      observable: No notification.
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[4]: DES-001,DES-002,DES-003,DES-004
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/TaskService.java,update sends the edit notification.
+        EXACT_FILE,src/test/TaskServiceTest.java,Add the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/TaskService.java,update,MODIFY,"public Task update(long id, TaskUpdate update)"
+      responsibility: Task update flow.
+      behavior: "Applied conventions: 5.1, 5.2. update sends the edit notification after saving the change log (no notification when no field changed)."
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,conventions.md,3,4,Conventions 5.1 and 5.2.
+    - id: IMP-002
+      design_refs[1]: DES-002
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/TaskEditNotification.java,Add a static factory.
+      symbols[1]{path,name,action,signature}:
+        src/TaskEditNotification.java,of,ADD,"static TaskEditNotification of(Task before, TaskUpdate update)"
+      responsibility: Edit notification.
+      behavior: "Adds the static factory of(Task before, TaskUpdate update)."
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "update_notifiesChangedFields: an update that changes only title and dueDate."
+      observable_assertion: "Notifier.send once with changedFields == [\"title\", \"dueDate\"]."
+      setup_boundary: "Replace TaskRepository, ChangeLogRepository and Notifier inside the test with recording implementations and construct TaskService directly. Test-internal helpers and local structure are not specified."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "update_noChange_doesNotNotify: an update with all values equal."
+      observable_assertion: Notifier.send zero times.
+      setup_boundary: "Replace TaskRepository, ChangeLogRepository and Notifier inside the test with recording implementations and construct TaskService directly. Test-internal helpers and local structure are not specified."
+approach:
+  decisions[4]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Where the notification is sent: TaskService.update (src/TaskService.java:L7-L12) assembles the notification after calling changeLog.logUpdated(before, update) and calls notifier.send once. No asynchronous sending and no retry."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/TaskService.java,7,12,"update loads the task, calls changeLog.logUpdated(before, update), applies the update and saves it.",update
+    - id: DEC-002
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Changed field decision: TaskEditNotification.of(Task before, TaskUpdate update) compares title, amount and dueDate between before and update one by one and computes the list of names of fields with different values itself. update does not receive the return value of logUpdated, as now. Exploration: the existing logUpdated (src/TaskChangeLogService.java:L9-L15) returns only the saved count (int), so the field names cannot be obtained from it, and TaskChangeLogService is excluded from change by the request."
+      basis_refs[2]: DES-002,REQ-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/TaskChangeLogService.java,9,15,logUpdated saves the changes and returns the saved count.,logUpdated
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: EXTERNAL_BEHAVIOR
+      contract: "No sending: when the computed list is empty, do not call notifier.send."
+      basis_refs[1]: DES-003
+      evidence: []
+    - id: DEC-004
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-task-edit-notification
+    title: Task edit notification
+    goal: Send the edit notification. Done when the tests pass. No change outside the listed files.
+    implementation_refs[2]: IMP-001,IMP-002
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",TaskServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-005

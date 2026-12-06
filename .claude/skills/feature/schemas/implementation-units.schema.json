@@ -1,53 +1,70 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "implementation-units",
-  "description": "구현 단위(implementation unit) manifest. 오케스트레이터가 implementation.md/approach.md 와 함께 쓰고 impl 합의의 검증 대상이다. units 배열 순서가 실행 순서다 — depends_on/priority/parallel 같은 필드는 존재하지 않으며 러너는 항상 배열 순서대로 직렬 실행한다. unit id 는 manifest 전체에서 유일해야 하고(러너가 검사) 순번 prefix(01-, 02-, …)가 배열 순서와 같아야 한다.",
+  "description": "Implementation unit projection (version 2). The runner derives it from the feature contract with feature-contract.mjs project; nobody writes or approves it by hand. Array order is execution order: there are no depends_on/priority/parallel fields and units always run serially. Unit ids are unique and their numeric prefix increases with array order.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "units"],
   "properties": {
-    "version": { "const": 1 },
+    "version": { "const": 2 },
     "units": {
       "type": "array",
       "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "title", "goal", "requirements", "scope", "references", "targeted_test"],
+        "required": ["id", "title", "goal", "implementation_refs", "test_refs", "requirements", "scope", "targeted_test"],
         "properties": {
           "id": {
             "type": "string",
-            "description": "안정적인 순번 prefix + kebab-case 이름. 예: 01-intake-assignment",
+            "description": "Stable numeric prefix plus kebab-case name, copied from the contract unit record. Example: 01-intake-assignment",
             "pattern": "^[0-9]{2,}-[a-z0-9]+(-[a-z0-9]+)*$"
           },
           "title": { "type": "string", "minLength": 1 },
-          "goal": { "type": "string", "minLength": 1, "description": "이 unit 이 완결하는 하나의 사용자/도메인 동작(또는 강하게 결합된 동작 묶음)" },
+          "goal": { "type": "string", "minLength": 1 },
+          "implementation_refs": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "description": "IMP ids of the contract unit record, unchanged."
+          },
+          "test_refs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "TST ids of the contract unit record, unchanged."
+          },
+          "dependency_refs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "DES/DEC ids of the contract unit record, present only when the record has them."
+          },
           "requirements": {
             "type": "array",
             "minItems": 1,
             "items": { "type": "string", "minLength": 1 },
-            "description": "implementation.md/design.md 의 요구 ID"
+            "description": "Sorted union of requirement_refs of the DES reached by the unit's IMP design_refs and its DES dependency_refs."
           },
           "scope": {
             "type": "object",
             "additionalProperties": false,
-            "description": "feature-scope.json 과 같은 의미(files: 정확한 경로, new_file_roots: 생성 경로 접두). 전체 feature-scope 의 부분집합이어야 한다(러너가 lock 대비 검사).",
+            "description": "Same meaning as feature-scope.json: files = EXACT_FILE changes of the unit's IMP plus applied scope extensions, new_file_roots = NEW_FILE_ROOT changes. Must be a subset of the feature scope.",
             "required": ["files"],
             "properties": {
               "files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
               "new_file_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } }
             }
           },
-          "references": {
-            "type": "array",
-            "minItems": 1,
-            "items": { "type": "string", "minLength": 1 },
-            "description": "이 unit 이 구현하는 implementation.md/approach.md 절 참조"
-          },
           "targeted_test": {
-            "type": "string",
-            "minLength": 1,
-            "description": "이 unit 의 동작을 검증하는 명령(저장소 루트에서 실행). unit 워커 DONE 직후 러너가 실행한다 — 다음 unit 이 깨진 코드 위에 쌓이는 것을 막는 장치이지 리뷰가 아니다."
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The unit's targeted test, copied from the contract. The runner executes argv without a shell from the worktree root, with harness-internal environment variables removed.",
+            "required": ["argv", "cwd", "env_policy"],
+            "properties": {
+              "argv": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+              "cwd": { "const": "WORKTREE_ROOT" },
+              "env_policy": { "const": "PROJECT_ISOLATED" },
+              "timeout_sec": { "type": "integer", "description": "Overrides TARGETED_TEST_TIMEOUT_SEC for this unit." }
+            }
           }
         }
       }

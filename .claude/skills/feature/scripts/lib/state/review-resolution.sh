@@ -3,10 +3,11 @@
 # .claude/skills/feature/scripts/lib/state/review-resolution.sh
 # 구현 리뷰 DEADLOCK/MAX_ROUNDS 의 사용자 리뷰 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP):
 #   대기 기록(review-escalation-resume.json) · 결정 원장(review-resolutions.jsonl) · 새 리뷰 attempt 연결 · 편집 역할 변조 가드.
-# 리뷰 결정은 계약 결정이 아니다 — decisions.md·합의 문서·manifest 를 쓰지 않으므로 합의·unit 계약 지문에 들어가지 않는다.
+# 리뷰 결정은 계약 결정이 아니다 — 원장(decisions.jsonl)·계약 정본·manifest 를 쓰지 않으므로 합의·unit 계약 지문에 들어가지 않는다.
+# v2: snapshot.contract.review_docs 의 키가 계약 정본(feature-contract)·원장 사용자 결정(decisions#USER_DECISION)·conventions.md 다(design 4.10).
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.
 # =============================================================
-REVIEW_ESCALATION_VERSION=1
+REVIEW_ESCALATION_VERSION=2
 REVIEW_RESOLUTION_INPUT_VERSION=1
 REVIEW_ESCALATION="$WORK_DIR/review-escalation-resume.json"
 REVIEW_RESOLUTIONS="$WORK_DIR/review-resolutions.jsonl"
@@ -302,15 +303,17 @@ review_attempt_docs_json() { # attempt-dir [approval]
 review_resolution_carry_context() { # attempt-dir
   local carry="$1/$REVIEW_RESOLUTION_CARRY" entry
   entry="$(review_resolution_ledger_entry "$(jq -r '.escalation_id' "$carry")")"
-  jq -nr --argjson e "$entry" --arg ledger "$REVIEW_RESOLUTIONS" --arg drift "$(jq -r '.contract_changed // ""' "$carry")" '
-    ([$e.resolutions[] | select(.action=="FIX") | .issue_id] | join(", ")) as $fix
+  jq -nr --argjson e "$entry" --arg ledger "$REVIEW_RESOLUTIONS" --arg drift_record "$(jq -r '.contract_changed // ""' "$carry")" '
+    ($drift_record | gsub("design 합의 입력\\([^)]*\\)"; "design agreement inputs") | gsub("impl 합의 입력\\([^)]*\\)"; "impl agreement inputs")
+      | gsub("리뷰 계약 문서 "; "review contract document ")) as $drift
+    | ([$e.resolutions[] | select(.action=="FIX") | .issue_id] | join(", ")) as $fix
     | ([$e.resolutions[] | select(.action=="DISPUTE") | "\(.issue_id): \(.evidence)"] | join(" / ")) as $dispute
     | ([$e.resolutions[] | select(.note != "") | "\(.issue_id): \(.note)"] | join(" / ")) as $notes
-    | "[사용자 리뷰 결정 이력 — 참고] 이 attempt 는 사용자 리뷰 결정(\($e.escalation_id), 원장 \($ledger) — attempt \($e.attempt) round \($e.round) 리뷰의 \($e.reason) 뒤)으로 이어진 이전 attempt 가 코드 변경으로 끝난 뒤 새로 시작됐다. 아래는 참고 이력일 뿐 판정 근거가 아니다 — 지금의 코드·계약·diff 로 독립 판정하고, 이력이 현재 계약과 맞지 않으면 따르지 않는다."
-      + (if $drift != "" then " [주의] 이 결정 이후 계약 입력이 바뀌었다(\($drift)) — 이력은 기록으로 보존될 뿐이고 결정의 유효성은 별개다. 각 결정의 근거를 현재 계약 문서로 다시 검토하고, 현재 계약과 충돌하는 과거 결정은 적용하지 않는다." else "" end)
-      + (if $fix != "" then " FIX 이력: \($fix) — 사용자가 지적을 수용했고 이전 attempt 의 수정자가 반영했다. 지금의 코드가 그 required_outcome 을 만족하는지는 다시 판정한다." else "" end)
-      + (if $dispute != "" then " DISPUTE 이력(사용자의 이의와 근거): \($dispute) — 계약 결정이 아니다. 근거를 지금의 코드·계약으로 확인해 여전히 맞으면 같은 지적을 다시 내지 않고, 맞지 않으면 근거 위치와 함께 지적한다." else "" end)
-      + (if $notes != "" then " 사용자 메모(비규범 참고 — REQUIRED·material 계약을 바꾸지 않는다): \($notes)" else "" end)'
+    | "[USER REVIEW DECISION HISTORY — reference] This attempt started anew after a previous attempt, which continued from a user review decision (\($e.escalation_id), ledger \($ledger) — after \($e.reason) of the attempt \($e.attempt) round \($e.round) review), ended with code changes. What follows is reference history only, not a judgment basis — judge independently from the current code · contract · diff, and do not follow history that does not match the current contract."
+      + (if $drift != "" then " [CAUTION] Contract inputs changed after this decision (\($drift)) — the history is only preserved as a record, and the validity of the decisions is a separate matter. Re-examine the basis of each decision against the current contract, and do not apply past decisions that conflict with the current contract." else "" end)
+      + (if $fix != "" then " FIX history: \($fix) — the user accepted the findings and the fixer of the previous attempt applied them. Judge again whether the current code satisfies that required_outcome." else "" end)
+      + (if $dispute != "" then " DISPUTE history (user objections and evidence): \($dispute) — not a contract decision. Check the evidence against the current code · contract; if it still holds, do not raise the same finding again; if it does not, raise the finding with its evidence location." else "" end)
+      + (if $notes != "" then " User notes (non-normative reference — they do not change REQUIRED or material contracts): \($notes)" else "" end)'
 }
 # 연결된 attempt 의 리뷰어 입력에 붙는 출처 블록(PREV_CONTEXT 뒤).
 # 결정 직후의 첫 리뷰(round 2)에만 "원본 리뷰가 직전 리뷰"·"수정자는 DISPUTE 를 고치지 않았다" 를 싣는다 — 그 뒤 라운드는 출처와 DISPUTE 근거만.
@@ -321,11 +324,11 @@ review_resolution_context() { # attempt-dir round
     ([$e.resolutions[] | select(.action=="FIX") | .issue_id] | join(", ")) as $fix
     | ([$e.resolutions[] | select(.action=="DISPUTE") | "\(.issue_id): \(.evidence)"] | join(" / ")) as $dispute
     | ([$e.resolutions[] | select(.note != "") | "\(.issue_id): \(.note)"] | join(" / ")) as $notes
-    | "[사용자 리뷰 결정 — 이 attempt 의 출처] 이 attempt 는 attempt \($e.attempt) round \($e.round) 리뷰(\(.source_review))가 \($e.reason)로 멈춘 뒤 사용자가 내린 리뷰 결정(\($e.escalation_id), 원장 \($ledger))으로 이어진다."
-      + (if $first then " 그 리뷰가 이번 라운드의 직전 리뷰다." else "" end)
-      + (if $fix != "" and $first then " FIX 확정 이슈: \($fix) — 사용자가 지적을 수용했고 수정자가 현재 계약 안에서 고쳤다. 수정자가 이 이슈를 REJECT·DEFER 로 남겼어도 그 기록만으로 이슈를 내리지 말고, 결과가 required_outcome 을 만족하지 않으면 UNRESOLVED_PREVIOUS 로 유지한다." else "" end)
-      + (if $dispute != "" then " DISPUTE 이슈(사용자의 이의와 근거): \($dispute) — 이의 제기일 뿐 수정자 REJECT 도, decisions.md 의 확정 사용자 결정도 아니며 계약을 바꾸지 않는다. 근거가 가리키는 현재 계약·코드·diff 로 독립 재판정하고, 지적이 여전히 계약 위반이면 UNRESOLVED_PREVIOUS 로 유지한다." + (if $first then " 수정자는 이 이슈를 고치지 않았다." else "" end) else "" end)
-      + (if $notes != "" then " 사용자 메모(비규범 참고 — REQUIRED·material 계약을 바꾸지 않는다): \($notes)" else "" end)' "$link"
+    | "[USER REVIEW DECISION — source of this attempt] This attempt continues from the review decision (\($e.escalation_id), ledger \($ledger)) the user made after the attempt \($e.attempt) round \($e.round) review (\(.source_review)) stopped with \($e.reason)."
+      + (if $first then " That review is the previous review for this round." else "" end)
+      + (if $fix != "" and $first then " FIX-confirmed issues: \($fix) — the user accepted the findings and the fixer fixed them within the current contract. Even if the fixer left an issue as REJECT or DEFER, do not drop the issue because of that record alone; keep it as UNRESOLVED_PREVIOUS if the result does not satisfy required_outcome." else "" end)
+      + (if $dispute != "" then " DISPUTE issues (user objections and evidence): \($dispute) — only an objection; it is neither a fixer REJECT nor a confirmed user decision in the ledger, and it does not change the contract. Re-judge independently from the current contract · code · diff the evidence points at, and keep it as UNRESOLVED_PREVIOUS if the finding is still a contract violation." + (if $first then " The fixer did not fix these issues." else "" end) else "" end)
+      + (if $notes != "" then " User notes (non-normative reference — they do not change REQUIRED or material contracts): \($notes)" else "" end)' "$link"
 }
 
 # 편집 역할(디자이너·수정자·워커)은 리뷰 결정 기록을 쓸 권한이 없다. 호출 전후 해시가 다르면 결과를 받지 않고 가드를 남긴다(되돌리기 전에는 재개 거부).
@@ -363,5 +366,5 @@ require_review_resolution_guard_resolved() {
 review_escalation_detail() {
   local drift
   drift="$(review_escalation_drift | paste -sd, -)"
-  printf '%s' "구현 리뷰가 $(review_escalation_field '.reason')(attempt $(review_escalation_field '.attempt') round $(review_escalation_field '.round'))로 멈췄다 — 에스컬레이션 $(review_escalation_field '.escalation_id'). 계약 결정이 아니므로 decisions.md 에 쓰지 않는다. 사용자가 issue 마다 고른 처리를 $REVIEW_RESOLUTION_TEMPLATE 사본에 적어(action: FIX = 현재 계약대로 고친다 / DISPUTE = 지적이 틀렸다는 이의, evidence 필수 — 리뷰어가 독립 재판정 / CONTRACT_CHANGE = 요구·계약을 실제로 바꾼다 — 기존 재합의 경로 / STOP = 보류, 선택적 note 는 비규범 메모) 'feature-run.sh$( [ -z "$(review_feature_id)" ] || printf ' --feature %s' "$(review_feature_id)") --review-resolution <그 파일>' 로 넘긴다. 러너가 검증해 FIX 는 수정자 → 새 리뷰, DISPUTE 만이면 새 리뷰로 잇고 검증자·디자이너·완료 unit 워커는 부르지 않는다. 답 없이 재실행하면 모델 0회로 다시 멈춘다. 결정 없이 처음부터 새 리뷰를 원하면 --new-review-attempt. 이슈: $(jq -r '[.issues[] | "[\(.id)] \(.category) — \(.required_outcome) (코드: \(.code_refs | join(", ")))"] | join(" ; ")' "$REVIEW_ESCALATION")${drift:+ [주의] 에스컬레이션 이후 바뀐 전제: $drift — 이 상태로는 FIX/DISPUTE 를 수용하지 않는다. 의도한 계약 변경이면 CONTRACT_CHANGE 로 답하고(기존 재합의·영향 확정 경로), 아니면 바뀐 것을 되돌린다(decisions.md 는 append-only 라 추가한 [USER-QUESTION] 줄은 CONTRACT_CHANGE 로만 처리한다)}"
+  printf '%s' "구현 리뷰가 $(review_escalation_field '.reason')(attempt $(review_escalation_field '.attempt') round $(review_escalation_field '.round'))로 멈췄다 — 에스컬레이션 $(review_escalation_field '.escalation_id'). 계약 결정이 아니므로 원장(decisions.jsonl)에 쓰지 않는다. 사용자가 issue 마다 고른 처리를 $REVIEW_RESOLUTION_TEMPLATE 사본에 적어(action: FIX = 현재 계약대로 고친다 / DISPUTE = 지적이 틀렸다는 이의, evidence 필수 — 리뷰어가 독립 재판정 / CONTRACT_CHANGE = 요구·계약을 실제로 바꾼다 — 사용자 결정(scope design|impl USER_DECISION)을 원장에 붙이고 그 결정을 반영한 계약 초안(--contract-draft)을 수용하는 기존 재합의 경로 / STOP = 보류, 선택적 note 는 비규범 메모) 'feature-run.sh$( [ -z "$(review_feature_id)" ] || printf ' --feature %s' "$(review_feature_id)") --review-resolution <그 파일>' 로 넘긴다. 러너가 검증해 FIX 는 수정자 → 새 리뷰, DISPUTE 만이면 새 리뷰로 잇고 검증자·디자이너·완료 unit 워커는 부르지 않는다. 답 없이 재실행하면 모델 0회로 다시 멈춘다. 결정 없이 처음부터 새 리뷰를 원하면 --new-review-attempt. 이슈: $(jq -r '[.issues[] | "[\(.id)] \(.category) — \(.required_outcome) (코드: \(.code_refs | join(", ")))"] | join(" ; ")' "$REVIEW_ESCALATION")${drift:+ [주의] 에스컬레이션 이후 바뀐 전제: $drift — 이 상태로는 FIX/DISPUTE 를 수용하지 않는다. 의도한 계약 변경이면 CONTRACT_CHANGE 로 답하고(기존 재합의·영향 확정 경로), 아니면 바뀐 것을 되돌린다(원장은 append-only 라 추가한 USER_DECISION 은 CONTRACT_CHANGE 로만 처리한다)}"
 }

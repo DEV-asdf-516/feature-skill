@@ -69,15 +69,17 @@ EOS
 chmod +x tools/unit-check.sh
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n' >> .agent-work/implementation.md
-printf '\n- 참조 `src/a.txt:L1-L2`\n- 큰 참조 `src/big-ref.txt:L1-L100`\n' >> .agent-work/approach.md   # 리뷰어 Round 2 참조 생략(App Server 압축 관측 false) 확인용
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/a.txt","src/b.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[{"id":"01-core","title":"core","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/a.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"echo unit-test >> $MOCK_LOG"},
- {"id":"02-more","title":"more","goal":"unit 02","requirements":["REQ-02"],"scope":{"files":["src/b.txt"],"new_file_roots":[]},"references":["implementation.md#02"],"targeted_test":"echo unit-test >> $MOCK_LOG"}]}
-EOF
+# 계약 정본: 공용 fixture 의 2-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/unit-test"]). projection 은 러너가 만든다.
+# DEC-001 evidence = 참조 src/a.txt:L1-L2 + 큰 참조 src/big-ref.txt:L1-L100 — 리뷰어 Round 2 참조 생략(App Server 압축 관측 false)·1MiB 프롬프트 확인용
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-appserver-pipeline
+printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+export CONTRACT_FEATURE_ID="$FID"
+printf '%s\n' '#!/usr/bin/env bash' "echo unit-test >> \"$MOCK_LOG\"" > "$TMP/bin/unit-test"
+contract_fixture_json "$FID" IMPL "01-core:src/a.txt:$TMP/bin/unit-test" "02-more:src/b.txt:$TMP/bin/unit-test" \
+  | jq '.approach.decisions[0].evidence = [{kind:"FACT", path:"src/a.txt", start_line:1, end_line:2, fact:"The first two lines hold the widget answer."},
+                                          {kind:"FACT", path:"src/big-ref.txt", start_line:1, end_line:100, fact:"The reference table the widget reads."}]' > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 정본 수용 실패"
 
 # 가짜 서버의 turn 순서별 최종 메시지: 1 design 검증자 · 2 impl 검증자 · 3 워커 unit 01 · 4 워커 unit 02 · 5 리뷰어 R1 · 6 리뷰어 R2
 printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}' "$V" > "$FAKE_STATE/reply-1.txt"
@@ -86,7 +88,7 @@ printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"conte
 printf 'echo "worker line" >> src/a.txt\n' > "$FAKE_STATE/edit-3.sh"
 cp "$FAKE_STATE/reply-3.txt" "$FAKE_STATE/reply-4.txt"
 printf 'echo "worker line 2" >> src/b.txt\n' > "$FAKE_STATE/edit-4.sh"
-printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]}' "$RV" > "$FAKE_STATE/reply-5.txt"
+printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]}' "$RV" > "$FAKE_STATE/reply-5.txt"
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}' "$RV" > "$FAKE_STATE/reply-6.txt"
 
 RUN=".claude/skills/feature/scripts/feature-run.sh"
@@ -164,7 +166,7 @@ jq -e '.sessions["reviewer-a01"] | .session_id == "codex:thr-4" and .compaction 
 id="$(req_get '.request_id')"
 run
 [ "$RC" = 42 ] && [ "$(req_get '.request_id')" = "$id" ] && [ "$(turns)" -eq 5 ] || fail "E1: native 요청 대기 중 재실행이 Codex turn 을 다시 보냈거나 다른 요청을 냄 (rc $RC, turn $(turns))"
-SIM_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "E1: 수정자 dispatch 실패"
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/a.txt:L3\"}' >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl" sim_agent "수정했다." || fail "E1: 수정자 dispatch 실패"
 # 2차 실행: 수정자 결과 수용 → 리뷰어 Round 2 가 Round 1 의 thread 를 재개 → APPROVE → verify → DONE
 run
 [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "E1: DONE 이 아님 (rc $RC, $(status) / $(reason))"
@@ -191,5 +193,6 @@ jq -s -e '[.[] | select(.backend=="codex_app_server")] | (map(select(.usage_obse
 [ ! -s "$CLI_LOG" ] || fail "E1: claude CLI 가 불림: $(cat "$CLI_LOG")"
 [ -z "$(ls .agent-work/.session-*.resume-pending.json 2>/dev/null)" ] || fail "E1: App Server 모드에서 codex exec 의 resume marker 가 생김"
 pass "E1. Codex 검증자×2 → Codex 워커 unit 01(신규) · unit 02(같은 thread 재개) → Unit 검사·targeted test → Codex 리뷰어 R1 → native 수정자 → 리뷰어 R2(같은 thread 재개) → verify → DONE — codex exec 0회, claude CLI 0회"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 echo "[SMOKE OK] codex app-server pipeline"

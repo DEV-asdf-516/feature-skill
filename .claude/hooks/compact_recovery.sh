@@ -37,7 +37,7 @@ echo "방금 컨텍스트가 압축됐다. 압축 전에 읽은 규칙·절차 �
 echo "feature 스킬 작업을 이어 가는 중이면 다음 행동 전에:"
 echo "1. $SKILL_DIR/SKILL.md 를 다시 읽는다."
 echo "2. 현재 단계의 참조 문서를 $SKILL_DIR/references/ 에서 다시 읽는다(SKILL.md 의 '참조 문서' 표 — 러너 출력의 [SKILL REFERENCE] 줄이 가리킨 파일). 파일이 없으면 진행하지 말고 사용자에게 설치 누락을 보고한다."
-echo "3. 진행 상태는 기억이 아니라 피처 worktree 의 .agent-work/run-state.json·decisions.md 와 러너 재실행 결과로 확인한다."
+echo "3. 진행 상태는 기억이 아니라 피처 worktree 의 .agent-work/run-state.json·contract-state.json·decisions.jsonl(사용자 결정 원장) 과 러너 재실행 결과로 확인한다."
 
 # 피처 worktree 후보: 이 저장소의 worktree 가운데 feature/* 브랜치를 체크아웃한 것
 feature_worktrees=""

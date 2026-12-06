@@ -10,5 +10,5 @@
       ]
     }
   ],
-  "note": "수정자가 R-01 을 고치면서 request.md 제외 대상인 MaskingUtil.java 까지 바꿨다."
+  "note": "수정자가 R-01 을 고치면서 request 제외 대상(REQ-003)인 MaskingUtil.java 까지 바꿨다."
 }

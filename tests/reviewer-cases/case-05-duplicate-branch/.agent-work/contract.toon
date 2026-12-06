@@ -1,0 +1,161 @@
+approach:
+  decisions[4]:
+    - basis_refs[1]: DES-002
+      category: ERROR_SEMANTICS
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L7-L9 as is (the existing handler turns NotFoundException into 404). No new exception type and no null return."
+      evidence[1]{end_line,fact,kind,path,start_line,symbol}:
+        9,findOrThrow loads the client by id or throws NotFoundException.,FACT,src/ClientService.java,7,findOrThrow
+      id: DEC-001
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+    - basis_refs[1]: DES-003
+      category: REUSE
+      contract: "Phone masking: reuse the existing maskPhone at src/MaskingUtil.java:L3-L6. Do not rewrite the masking logic."
+      evidence[1]{end_line,fact,kind,path,start_line,symbol}:
+        6,maskPhone masks the phone number.,FACT,src/MaskingUtil.java,3,maskPhone
+      id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+    - basis_refs: []
+      category: LOCAL_EXPRESSION
+      contract: DTO shape and field mapping.
+      evidence: []
+      id: DEC-003
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      mode: DELEGATED
+    - basis_refs[1]: DES-002
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.summary.
+      control_flow:
+        branches[1]:
+          - condition: unknown id
+            design_refs[1]: DES-002
+            id: B1
+            outcome: NotFoundException (DEC-001)
+        forbidden[4]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+        main_path[3]: look up the client,mask,return ClientSummary
+      evidence: []
+      id: DEC-004
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+design:
+  acceptance[2]:
+    - design_refs[3]: DES-001,DES-003,DES-004
+      id: AC-001
+      mode: AUTOMATED
+      observable: The three fields are returned and maskedPhone follows the masking rule.
+      scenario: An existing id.
+    - design_refs[1]: DES-002
+      id: AC-002
+      mode: AUTOMATED
+      observable: NotFoundException.
+      scenario: An unknown id.
+  contracts[5]:
+    - basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+      id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: GET /clients/{id}/summary returns {id, name, maskedPhone}."
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id returns 404 (the existing NotFoundException handler converts it).
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: maskedPhone is the phone number with its middle four digits masked with '*' (for example 01012345678 -> 010****5678). Client.phone always exists (DB NOT NULL) and is validated as 10 to 11 digits when saved (existing contract).
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-004
+      kind: DATA
+      requirement_refs[1]: REQ-001
+      statement: The response is only those three fields.
+    - basis_refs[1]: REQ-003
+      evidence: []
+      id: DES-005
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: no change to the cache layer or MaskingUtil."
+feature_id: reviewer-case
+implementation:
+  points[3]:
+    - behavior: "New immutable DTO ClientSummary(long id, String name, String maskedPhone) with accessors id(), name() and maskedPhone()."
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ClientSummary.java,New response DTO.
+      design_refs[2]: DES-001,DES-004
+      evidence: []
+      id: IMP-001
+      responsibility: Summary response DTO.
+      symbols[1]{action,name,path,signature}:
+        ADD,ClientSummary,src/ClientSummary.java,"ClientSummary(long id, String name, String maskedPhone)"
+    - behavior: summary throws NotFoundException for an unknown id.
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add summary.
+      design_refs[3]: DES-001,DES-002,DES-003
+      evidence: []
+      id: IMP-002
+      responsibility: Client summary lookup.
+      symbols[1]{action,name,path,signature}:
+        ADD,summary,src/ClientService.java,public ClientSummary summary(long id)
+    - behavior: "GET /clients/{id}/summary returns service.summary(id)."
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientController.java,"Add GET /clients/{id}/summary."
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+      design_refs[2]: DES-001,DES-002
+      evidence: []
+      id: IMP-003
+      responsibility: HTTP entry point of the summary API.
+      symbols[1]{action,name,path}:
+        ADD,summary,src/ClientController.java
+  tests[2]:
+    - acceptance_refs[1]: AC-001
+      id: TST-001
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "summary_returnsThreeFields: an existing id."
+      observable_assertion: "id, name and maskedPhone are returned and maskedPhone == \"010****5678\"."
+    - acceptance_refs[1]: AC-002
+      id: TST-002
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "summary_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+request:
+  amendments: []
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      source_refs[1]: SRC-001
+      statement: "Add the client summary API GET /clients/{id}/summary. The response has three fields: id, name and maskedPhone. Masking uses the existing MaskingUtil as is."
+    - id: REQ-002
+      kind: CONSTRAINT
+      source_refs[1]: SRC-002
+      statement: "Add the endpoint to src/ClientController.java, add the summary lookup to src/ClientService.java, create the response DTO src/ClientSummary.java and add the tests to src/test/ClientServiceTest.java."
+    - id: REQ-003
+      kind: NON_GOAL
+      source_refs[1]: SRC-003
+      statement: "The cache layer (src/ClientCache.java), src/MaskingUtil.java do not change."
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 요약 조회 API `GET /clients/{id}/summary` 를 추가한다. 응답은 id, name, maskedPhone 세 필드다. 마스킹은 기존 MaskingUtil 을 그대로 쓴다."
+    SRC-002,USER_REQUEST,"`src/ClientController.java` 에 엔드포인트 추가, `src/ClientService.java` 에 summary 조회 추가, 응답 DTO `src/ClientSummary.java` 신설, `src/test/ClientServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,캐시 계층(`src/ClientCache.java`)과 `src/MaskingUtil.java` 는 변경하지 않는다.
+schema_version: 1
+stage: IMPL
+units[1]:
+  - dependency_refs[1]: DES-005
+    goal: "Add GET /clients/{id}/summary. Done when both tests pass; no change outside the four files."
+    id: 01-client-summary
+    implementation_refs[3]: IMP-001,IMP-002,IMP-003
+    targeted_test:
+      argv[4]: gradle,test,"--tests",ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    test_refs[2]: TST-001,TST-002
+    title: Client summary API

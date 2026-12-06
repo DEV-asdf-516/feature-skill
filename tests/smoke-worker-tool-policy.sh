@@ -33,16 +33,14 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && for u in 01 02; do echo "base $u" > "src/u$u.txt"; done
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt","src/u02.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"bash -c 'if [ -f $TMP/fail-test-01 ]; then rm -f $TMP/fail-test-01; echo test-01-fail >> $TMP/calls.log; exit 1; fi; echo test-01 >> $TMP/calls.log'"},
- {"id":"02-drop","title":"Drop","goal":"unit 02","requirements":["REQ-02"],"scope":{"files":["src/u02.txt"],"new_file_roots":[]},"references":["implementation.md#02"],"targeted_test":"echo test-02 >> $TMP/calls.log"}
-]}
-EOF
+# 계약 정본: 공용 fixture 의 2-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-NN"]). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-toolpolicy"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-toolpolicy
+printf '%s\n' '#!/usr/bin/env bash' "if [ -f $TMP/fail-test-01 ]; then rm -f $TMP/fail-test-01; echo test-01-fail >> $TMP/calls.log; exit 1; fi" "echo test-01 >> $TMP/calls.log" > "$TMP/bin/test-01"
+printf '%s\n' '#!/usr/bin/env bash' "echo test-02 >> $TMP/calls.log" > "$TMP/bin/test-02"
+contract_fixture_json smoke-toolpolicy IMPL "01-intake:src/u01.txt:$TMP/bin/test-01" "02-drop:src/u02.txt:$TMP/bin/test-02" > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" smoke-toolpolicy 1 || fail "픽스처: 계약 정본 수용 실패"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -89,7 +87,7 @@ case "$role" in
   editor) echo "editor" >> "$MOCK_LOG"; if [ "$cli" = codex ]; then echo ok; else printf '{"type":"result","result":"ok",%s}\n' "$usage"; fi; exit 0;;
   reviewer) echo "reviewer" >> "$MOCK_LOG"; emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"APPROVE\",\"issues\":[]}"; exit 0;;
 esac
-unit="$(printf '%s' "$prompt" | grep -oE '"id": *"[0-9]+-[a-z0-9-]+"' | head -1 | sed -E 's/.*"([0-9]+-[a-z0-9-]+)"/\1/')"
+unit="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"   # [UNIT CONTRACT] TOON 의 unit 레코드 id
 n="${unit%%-*}"
 if printf '%s' "$prompt" | grep -q 'targeted test'; then echo "test-fix $unit" >> "$MOCK_LOG"; else echo "worker $unit" >> "$MOCK_LOG"; fi
 echo "worker $unit" >> "src/u$n.txt"
@@ -167,6 +165,7 @@ rc="$(run_runner)"
 [ "$(grep -c '^claude worker' "$MOCK_STATE/argv.log")" = 1 ] || fail "C: 워커 CLI 호출이 1회가 아님"
 grep '^claude worker' "$MOCK_STATE/argv.log" | grep -q 'disallowedTools Agent,ScheduleWakeup' || fail "C: 거부된 호출에도 정책이 붙어 있어야 함"
 pass "C: CLI 가 --disallowedTools 를 거부 → 호출 실패, 제한 해제·무제한 재실행 0회"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "smoke-worker-tool-policy: 전부 통과"

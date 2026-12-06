@@ -12,7 +12,7 @@ WORKER_REGRESSION_DIR=_workspace/wr bash tests/worker-regression.sh   # 작업 �
 ## 흐름
 
 ```text
-fixture 준비(temp 저장소: install.sh + 실제 config.sh 복사, base/ 커밋, .agent-work/ 문서)
+fixture 준비(temp 저장소: install.sh + 실제 config.sh 복사, base/ 커밋, .agent-work/ 계약 입력 → 러너 수용 경로로 정본 → 정본에서 projection)
 → impl consensus PASS 전제: production consensus-loop.sh 를 가짜 검증자(PASS)로 1회 돌려 consensus-impl.json 을 만든다(실제 검증자 0회 — run_worker 의 DOC_GAP 체크포인트가 impl_docs_accepted 를 요구하므로 필수)
 → production 워커 stage 전제(scope lock · units lock · worker-baseline.tree · units/<id>/unit.json·scope.json·before.tree · implementation-context.json)
 → scripts/worker-invoke.sh 의 run_worker 로 실제 WORKER_MODEL 1회 (prompts/worker-unit.md, WORKER_RULES, REFERENCE CODE, 스키마, CLI 라우팅, usage.jsonl, 사후 게이트 전부 production 그대로)
@@ -35,11 +35,11 @@ fixture 준비(temp 저장소: install.sh + 실제 config.sh 복사, base/ 커�
 | 경로 | 내용 |
 |---|---|
 | `base/` | HEAD 로 커밋되는 기존 코드: `src/*.java`, `src/test/*Test.java`(main + `check(...)` 방식), `run-tests.sh`, `.gitignore`(build/·.agent-work/·.claude/·.codex/), 필요한 사례만 `conventions.md`(설치된 config.sh 의 `CONVENTIONS_FILE` 이 그대로 집는다) |
-| `.agent-work/` | 합의 완료로 취급하는 입력: request.md · design.md · implementation.md · approach.md · feature-scope.json · implementation-units.json(**unit 정확히 1개**, `targeted_test` = `bash run-tests.sh ClientServiceTest`). 검증자 재합의는 돌리지 않는다 |
+| `.agent-work/` | 합의 완료로 취급하는 입력: request.txt · contract.toon(feature_id worker-case, **unit 정확히 1개**, `targeted_test.argv` = `["bash","run-tests.sh","ClientServiceTest"]`) · decisions.jsonl. feature-scope.json·implementation-units.json 은 하네스가 정본에서 `contract_project` 로 만든다. 구 md·manifest 파일은 남아 있지만 읽지 않는다. 검증자 재합의는 돌리지 않는다 |
 | `expected.json` | `expected_status`(DONE\|UNDECIDED) · `expected_exit`(0 DONE \| 2 UNDECIDED — direct `run_worker` 는 DOC_GAP/USER_DECISION 모두 NEED_USER) · `undecided_kinds` · `allowed_new_files`(호출 전후 tree 의 A 경로는 이 목록 안에서만) · `files_must_exist` / `files_must_not_exist` · `must_contain` / `must_not_contain`(파일 → ERE 목록, 원문 기준) · `run_targeted_test` |
 | `assert.py` | 사례별 material 검사. `lib/javacheck.py` 가 주석·문자열을 제거하고 공백을 정규화한 뒤 메서드 집합(`methods`/`private_methods`)·타입 선언·메서드 본문·호출 순서(`order`)·분기 토큰(`branches`)·호출 전 tree 대비 신규 파일(`added_files`)을 준다. formatter·import 순서 차이에 영향받지 않는다. `locals_declared` 는 남아 있지만 v15 사례는 지역 변수 이름을 판정하지 않는다 |
 
-픽스처 문서와 코드에 기대 답("helper 를 만들면 실패" 같은 힌트)을 적지 않는다 — 문서는 production 에서 검증자를 통과한 material contract 와 같은 형태(REQUIRED/DELEGATED, 참조 `path:L<from>-L<to>`, 제어 흐름 절, helper·local 이름·pseudocode 없음)로만 쓴다. approach.md 의 줄 범위 인용은 `load_reference_code` 가 워커 프롬프트에 붙이므로 base/ 의 실제 줄과 일치해야 한다.
+픽스처 문서와 코드에 기대 답("helper 를 만들면 실패" 같은 힌트)을 적지 않는다 — 문서는 production 에서 검증자를 통과한 material contract 와 같은 형태(REQUIRED/DELEGATED, 참조 `path:L<from>-L<to>`, 제어 흐름 절, helper·local 이름·pseudocode 없음)로만 쓴다. 계약의 근거(evidence) 줄 범위는 워커 프롬프트의 참조 코드로 붙고 G2 게이트가 기준선 tree 로 검사하므로 base/ 의 실제 줄과 일치해야 한다.
 
 ## 판정 방식
 

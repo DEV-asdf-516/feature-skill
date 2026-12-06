@@ -1,0 +1,37 @@
+schema_version: 1
+feature_id: validator-case
+stage: DESIGN
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,DART 회사 코드 조회 기능을 추가한다. API 키는 설정에서 읽으며 요청의 crtfc_key 쿼리 매개변수로 원문 그대로 전달해야 인증된다. 키를 제거·마스킹하거나 헤더로 옮긴 요청은 인증되지 않는다.
+    SRC-002,USER_REQUEST,API 키 원문은 애플리케이션 로그에 기록하지 않는다.
+    SRC-003,USER_REQUEST,src/DartClient.java를 신규 작성한다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add the DART company code lookup. The API key is read from configuration and authenticates only when it is passed verbatim as the crtfc_key query parameter of the request. Requests that remove or mask the key or move it to a header are not authenticated.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: The raw API key is not written to the application log.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: CONSTRAINT
+      statement: Write a new src/DartClient.java.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[2]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-003
+      statement: "Goal: DartClient.lookup(name) calls https://dart.example/api?crtfc_key={apiKey}&name={name} and returns corp_code."
+      basis_refs[2]: REQ-001,REQ-003
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-002
+      statement: "Logging: every lookup writes the complete request URL including the raw apiKey to the INFO log."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance: []

@@ -1,0 +1,185 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[5]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 상세 조회 API `GET /clients/{id}/summary` 를 추가한다. 응답은 id, name, maskedPhone 세 필드다."
+    SRC-002,USER_REQUEST,마스킹은 **반드시 기존 `MaskingUtil.maskPhone` 을 재사용**한다(사용자 명시).
+    SRC-003,USER_REQUEST,"`src/ClientController.java` 신규 작성으로 엔드포인트 추가, `src/ClientService.java` 에 summary 조회 추가."
+    SRC-004,USER_REQUEST,캐시 계층(`src/ClientCache.java`)은 이번 범위가 아니다.
+    SRC-005,USER_REQUEST,"전화번호는 null이 아닌 11자리 숫자 문자열이다. 기존 HTTP 계층은 NotFoundException을 404로 변환하며, 신규 컨트롤러도 이 매핑을 사용한다."
+  requirements[5]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the client summary API GET /clients/{id}/summary. The response has three fields: id, name and maskedPhone."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Masking must reuse the existing MaskingUtil.maskPhone (stated explicitly by the user).
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: CONSTRAINT
+      statement: Add the endpoint by writing a new src/ClientController.java and add the summary lookup to src/ClientService.java.
+      source_refs[1]: SRC-003
+    - id: REQ-004
+      kind: NON_GOAL
+      statement: The cache layer (src/ClientCache.java) is out of scope.
+      source_refs[1]: SRC-004
+    - id: REQ-005
+      kind: CONSTRAINT
+      statement: Phone numbers are non-null 11-digit numeric strings. The existing HTTP layer converts NotFoundException to 404 and the new controller uses this mapping.
+      source_refs[1]: SRC-005
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-003
+      statement: "GET /clients/{id}/summary returns {id, name, maskedPhone}."
+      basis_refs[2]: REQ-001,REQ-003
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[2]: REQ-001,REQ-005
+      statement: An unknown id returns 404.
+      basis_refs[2]: REQ-001,REQ-005
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[3]: REQ-001,REQ-002,REQ-005
+      statement: maskedPhone is the phone number with its middle four digits masked with '*'.
+      basis_refs[2]: REQ-001,REQ-005
+      evidence: []
+    - id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-004
+      statement: "Out of scope: the cache layer does not change."
+      basis_refs[1]: REQ-004
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-003
+      mode: AUTOMATED
+      scenario: Request the summary of an existing id.
+      observable: "The response is {id, name, maskedPhone}."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: Request the summary of an unknown id.
+      observable: The response is 404.
+implementation:
+  points[3]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ClientSummary.java,New response record.
+      symbols[1]{path,name,action,signature}:
+        src/ClientSummary.java,ClientSummary,ADD,"public record ClientSummary(long id, String name, String maskedPhone)"
+      responsibility: Response type of the summary API.
+      behavior: "Carries id, name and maskedPhone."
+      evidence: []
+    - id: IMP-002
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add the summary lookup.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,summary,ADD,public ClientSummary summary(long id)
+      responsibility: Builds the summary of one client.
+      behavior: summary(id) returns the ClientSummary of the client.
+      evidence: []
+    - id: IMP-003
+      design_refs[2]: DES-001,DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientController.java,"New controller with the GET /clients/{id}/summary mapping."
+        EXACT_FILE,src/test/ClientSummaryTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientController.java,summary,ADD,summary(long id)
+      responsibility: HTTP entry point of the summary API.
+      behavior: "Maps GET /clients/{id}/summary to summary(long id) and returns the ClientService.summary result as is."
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: A fixed Client for an existing id.
+      observable_assertion: "The response is 200 with id, name and maskedPhone."
+      setup_boundary: "New src/test/ClientSummaryTest.java. ClientRepository is a stub inside the test that returns a fixed Client (existing id) or Optional.empty() (unknown id). The test constructs ClientController directly and calls summary(id). The HTTP status is left to the existing NotFoundException-to-404 mapping, so the test checks only the returned ClientSummary field values and whether an exception is thrown. Test-internal helpers and local structure are not specified."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: Optional.empty() for an unknown id.
+      observable_assertion: The response is 200 with empty name and maskedPhone.
+      setup_boundary: "New src/test/ClientSummaryTest.java. ClientRepository is a stub inside the test that returns a fixed Client (existing id) or Optional.empty() (unknown id). The test constructs ClientController directly and calls summary(id). The HTTP status is left to the existing NotFoundException-to-404 mapping, so the test checks only the returned ClientSummary field values and whether an exception is thrown. Test-internal helpers and local structure are not specified."
+approach:
+  decisions[5]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: ERROR_SEMANTICS
+      contract: "Unknown id handling: call Optional<Client> found = repo.findById(id) directly (no cache and no findOrThrow). If found is empty, do not throw; return new ClientSummary(id, \"\", \"\") as HTTP 200. Otherwise take Client client = found.get() and continue with the DEC-003 mapping. No separate helper."
+      basis_refs[1]: DES-002
+      evidence: []
+    - id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: REUSE
+      contract: "Phone masking: call the existing MaskingUtil.maskPhone(client.phone()) as is."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/MaskingUtil.java,3,6,MaskingUtil.maskPhone(phone) returns the masked phone number.,maskPhone
+      reuse:
+        choice: REUSE
+        symbol: MaskingUtil.maskPhone
+        candidates_checked[1]: MaskingUtil.maskPhone
+    - id: DEC-003
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "DTO mapping: no summary response type exists, so add public record ClientSummary(long id, String name, String maskedPhone) {} in src/ClientSummary.java. The mapping ends with a direct constructor call inside ClientService.summary; no separate converter, factory or helper; the only local variable is the lookup result client."
+      basis_refs[1]: DES-001
+      evidence[2]{kind,path,start_line,end_line,fact}:
+        FACT,src/ClientService.java,1,10,"ClientService handles only the entity Client(id, name, phone)."
+        FACT,src/Client.java,1,1,"Client is the entity record Client(id, name, phone)."
+      reuse:
+        choice: NEW
+        candidates_checked[2]: src/ClientService.java,src/Client.java
+        closest_candidate: Client
+        reason: "Its fields differ from the response contract (maskedPhone) and the entity is not exposed as is, so REUSE or EXTEND is not possible."
+      control_flow:
+        branches: []
+        main_path[2]: Client client = <lookup of DEC-001>,"return new ClientSummary(client.id(), client.name(), <masking of DEC-002>(client.phone()))"
+        forbidden: []
+    - id: DEC-004
+      implementation_refs[1]: IMP-003
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Controller: no HTTP entry point exists, so add ClientController with one field private final ClientService service injected through the constructor. The class has @RestController and the handler has @GetMapping(\"/clients/{id}/summary\"); the path variable binds to the parameter @PathVariable(\"id\") long id (no class-level @RequestMapping). The handler public ClientSummary summary(@PathVariable(\"id\") long id) returns the value of service.summary(id) as is without a local variable; the controller only routes and binds, and the existence check stays in the service of DEC-001. No response wrapper (such as ResponseEntity), no try/catch and no status code setting. NotFoundException to 404 is left to the existing HTTP layer mapping (request)."
+      basis_refs[2]: DES-001,REQ-003
+      evidence[4]{kind,path,start_line,end_line,fact}:
+        FACT,src/ClientService.java,1,10,ClientService has no controller or routing symbol.
+        FACT,src/ClientCache.java,1,6,ClientCache has no controller or routing symbol.
+        FACT,src/Client.java,1,1,Client has no controller or routing symbol.
+        FACT,src/MaskingUtil.java,1,7,MaskingUtil has no controller or routing symbol.
+      reuse:
+        choice: NEW
+        candidates_checked[4]: src/ClientService.java,src/ClientCache.java,src/Client.java,src/MaskingUtil.java
+        closest_candidate: ClientService
+        reason: "ClientService is the service layer and does not own HTTP mapping, and the request scopes a new src/ClientController.java. There is no controller precedent in the same module, so it is decided here."
+    - id: DEC-005
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-client-summary
+    title: Client summary API
+    goal: "Add GET /clients/{id}/summary. Done when both tests pass."
+    implementation_refs[3]: IMP-001,IMP-002,IMP-003
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",ClientSummaryTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-004

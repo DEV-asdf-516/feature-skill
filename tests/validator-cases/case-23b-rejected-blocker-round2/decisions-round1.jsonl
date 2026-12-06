@@ -1,0 +1,1 @@
+{"issue_id": "B-01", "disposition": "REJECT", "reason": "Item 4: the DB constraint on the corp_code column already rejects values that are not 8 digits, so this is a redundant defensive requirement. No contract change."}

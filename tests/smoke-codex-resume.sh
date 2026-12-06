@@ -58,10 +58,12 @@ echo "base" > src.txt 2>/dev/null || true
 mkdir -p src && echo "base 01" > src/u01.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약. 리뷰 루프만 도므로 projection(feature-scope.json)은 러너 대신 정본에서 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-codex-resume"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-codex-resume
+contract_fixture_impl "$TMP/repo" smoke-codex-resume "01-intake:src/u01.txt:tests/u01-test.sh" && contract_fixture_accept "$TMP/repo" smoke-codex-resume 1 \
+  && ( source "$LOADER" && contract_project .agent-work ) > /dev/null || fail "픽스처: 계약 정본 수용·projection 실패"
 REVIEW_LOOP=".claude/skills/feature/scripts/impl-review-loop.sh"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 export MOCK_LOG="$TMP/calls.log" MOCK_STATE="$TMP/mock-state" FEATURE_LIVE_TEE=1
@@ -355,10 +357,10 @@ git checkout -q -- src/u01.txt
 echo "worker edit" >> src/u01.txt
 cp .agent-work/feature-scope.json .agent-work/feature-scope.lock.json
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' > .agent-work/worker-result.json
-review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
+review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
 printf '%s' "$review_issue" | jq -c --argjson v "$REVIEW_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[.]}' > "$MOCK_STATE/review-1.json"
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$MOCK_STATE/review-2.json"
-FAKE_EDIT_CMD='echo fixed >> src/u01.txt; echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md' bash "$REVIEW_LOOP" > "$TMP/l1.log" 2>&1; rc=$?
+FAKE_EDIT_CMD='echo fixed >> src/u01.txt; printf "%s\n" "{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}" >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl' bash "$REVIEW_LOOP" > "$TMP/l1.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/l1.log"; fail "L1: 루프 exit 0 기대, 실제 $rc"; }
 [ "$(grep -c '^codex new ' "$MOCK_LOG")" -eq 1 ] || fail "L1: 새 exec 1회가 아님: $(grep ^codex "$MOCK_LOG")"
 line="$(grep '^codex resume ' "$MOCK_LOG")" || fail "L1: round 2 resume 없음"
@@ -390,7 +392,6 @@ PREV_ATTEMPTS="$TMP/prev-attempts-l3"; mkdir -p "$PREV_ATTEMPTS"; mv .agent-work
 mv .agent-work/review-impl.json .agent-work/approved.fingerprint "$PREV_ATTEMPTS"/ 2>/dev/null
 sed -i.bak 's/^FIXER_CLI=.*/FIXER_CLI="codex"/' "$CFG"
 git checkout -q -- src/u01.txt
-: > .agent-work/decisions.md
 ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
 echo "worker edit" >> src/u01.txt
 cp .agent-work/feature-scope.json .agent-work/feature-scope.lock.json
@@ -402,7 +403,7 @@ printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRA
 reviewer_calls() { grep -c -- '--output-schema' "$MOCK_LOG" || true; }
 fixer_calls() { grep '^codex ' "$MOCK_LOG" | grep -vc -- '--output-schema' || true; }
 : > "$MOCK_LOG"
-FAKE_RESUME_TID=tid-999 FAKE_EDIT_CMD='echo fixed >> src/u01.txt; echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md' bash "$REVIEW_LOOP" > "$TMP/l3.log" 2>&1; rc=$?
+FAKE_RESUME_TID=tid-999 FAKE_EDIT_CMD='echo fixed >> src/u01.txt; printf "%s\n" "{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}" >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl' bash "$REVIEW_LOOP" > "$TMP/l3.log" 2>&1; rc=$?
 [ "$rc" -eq 1 ] || { tail -30 "$TMP/l3.log"; fail "L3: thread 불일치 + 코드 수정이 중단(exit 1)되지 않음(exit $rc)"; }
 grep -q '\[STOP\] SESSION_THREAD_MISMATCH' "$TMP/l3.log" || { tail -30 "$TMP/l3.log"; fail "L3: SESSION_THREAD_MISMATCH 중단 메시지 없음"; }
 grep -q '\[WARN\] CLI_EXIT_STATUS_MISMATCH' "$TMP/l3.log" && fail "L3: 세션 불일치가 일반 CLI 종료 코드 불일치 복구로 처리됨"
@@ -438,14 +439,13 @@ reset_case
 mkdir -p "$PREV_ATTEMPTS/l3"; mv .agent-work/reviews/impl-attempt-* .agent-work/review-impl.json .agent-work/approved.fingerprint "$PREV_ATTEMPTS/l3"/ 2>/dev/null
 rm -f .agent-work/state.json
 git checkout -q -- src/u01.txt
-: > .agent-work/decisions.md
 ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
 echo "worker edit" >> src/u01.txt
 ( set -e; source "$LOADER"; run_edit_role FIXER fixer-a01 seed "$TMP/side/l4-seed.raw" "prompt" "" "" ""; role_session_accept FIXER fixer-a01 seed ) || fail "L4: 수정자 세션 준비 실패"
 printf '%s' "$review_issue" | jq -c --argjson v "$REVIEW_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[.]}' > "$MOCK_STATE/review-2.json"
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$MOCK_STATE/review-1.json"   # marker 를 치운 뒤의 실행(호출 카운터 초기화 뒤 첫 호출)
 : > "$MOCK_LOG"
-FAKE_RESUME_TID=tid-999 FAKE_EDIT_CMD='echo fixed >> src/u01.txt; echo stray > outside-l4.txt; echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md' bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
+FAKE_RESUME_TID=tid-999 FAKE_EDIT_CMD='echo fixed >> src/u01.txt; echo stray > outside-l4.txt; printf "%s\n" "{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}" >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl' bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
 [ "$rc" -eq 2 ] && [ "$(jq -r .status .agent-work/state.json)" = SCOPE_VIOLATION ] || { tail -30 "$TMP/l4.log"; fail "L4: 범위 위반이 먼저 보고되지 않음(exit $rc)"; }
 [ -f "$FIXER_MARKER" ] && [ "$(jq -r '.unaccepted // ""' "$FIXER_MARKER")" = SESSION_THREAD_MISMATCH ] || fail "L4: 범위 위반 중단에서 marker 불수용 표시가 남지 않음"
 jq -e '.next_step=="NONE"' .agent-work/review-impl.json >/dev/null || fail "L4: 픽스처 — 체크포인트가 NONE 으로 초기화된 상태가 아님: $(cat .agent-work/review-impl.json)"
@@ -468,6 +468,7 @@ bash "$REVIEW_LOOP" > "$TMP/l4ok.log" 2>&1; rc=$?
 jq -e '.next_step=="APPROVE" and .round==1 and .attempt==2' .agent-work/review-impl.json >/dev/null || fail "L4: 최종 체크포인트가 attempt 2 round 1 APPROVE 가 아님: $(cat .agent-work/review-impl.json)"
 [ "$(tail -1 src/u01.txt)" = fixed ] || fail "L4: 수정자 변경이 보존되지 않음"
 pass "L4: thread 불일치 + 범위 위반 → SCOPE_VIOLATION 우선, 범위 밖 변경만 복구한 재실행은 marker 유지·모델 0회로 중단, marker 확인 뒤 새 attempt 리뷰"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 mv "$CFG.bak" "$CFG"
 

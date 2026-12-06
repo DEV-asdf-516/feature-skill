@@ -82,7 +82,7 @@ git -C "$SRC" worktree list | grep -q "proj-feature-a" || fail "사례1: git wor
 [ "$(jq -r .branch "$WT_A/.agent-work/feature.json")" = feature/a ] || fail "사례1: feature.json branch 불일치"
 [ -f "$WT_A/.agent-work/live.log" ] || fail "사례1: live.log 가 worktree 안에 없음"
 [ ! -f "$SRC/.agent-work/run-state.json" ] && [ ! -f "$SRC/.agent-work/live.log" ] || fail "사례1: 원본 .agent-work 에 러너 산출물이 생김"
-grep -q "$WT_A/.agent-work/design.md" "$TMP/run-a.log" || fail "사례1: DESIGN_MISSING 안내가 worktree 절대 경로를 가리키지 않음"
+grep -q "$WT_A/.agent-work/contract-draft.toon" "$TMP/run-a.log" || fail "사례1: DESIGN_MISSING 안내가 worktree 절대 경로를 가리키지 않음"
 [ -f "$WT_A/.codex/hooks/worker_guard.sh" ] && [ -f "$WT_A/.claude/settings.json" ] && [ -f "$WT_A/.claude/hooks/core_rules.md" ] || fail "사례1: gitignore 된 안전 게이트 설정(.codex/.claude)이 worktree 에 복사되지 않음"
 [ "$(git -C "$SRC" symbolic-ref --short HEAD)" = main ] || fail "사례1: 원본 브랜치가 바뀜"
 pass "사례1: clean 상태 전용 worktree 생성 (feature/a, $WT_A, 산출물은 worktree 안에만)"

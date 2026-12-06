@@ -1,0 +1,124 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,입고 목록을 재고에 반영하는 `Inventory.restock(List<Delivery>)` 를 추가한다. 같은 sku 가 여러 건이면 수량이 모두 더해진다.
+    SRC-002,USER_REQUEST,"`src/Inventory.java`, `src/test/InventoryTest.java`"
+    SRC-003,USER_REQUEST,`src/Stock.java` 변경 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add Inventory.restock(List<Delivery>) that applies deliveries to stock. When the same sku appears several times, all quantities are added."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/Inventory.java and src/test/InventoryTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: src/Stock.java does not change.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "After Inventory.restock(List<Delivery> deliveries), onHand of each sku is the previous value plus the qty sum of that sku."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: deliveries is not null (caller contract). An empty list changes nothing.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: API
+      requirement_refs[1]: REQ-001
+      statement: No return value (void).
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no sorting, no validation and no negative handling."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "[(A, 2), (B, 1), (A, 3)]."
+      observable: onHand(A) 5 and onHand(B) 1.
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: "[]."
+      observable: No change.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/Inventory.java,Add restock.
+        EXACT_FILE,src/test/InventoryTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/Inventory.java,restock,ADD,public void restock(List<Delivery> deliveries)
+      responsibility: Applies deliveries to stock.
+      behavior: "Adds restock. The existing onHand (src/Inventory.java:L6-L6) stays as is."
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Inventory.java,6,6,onHand reads stock.onHand(sku).,onHand
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "restock_addsPerSku: [(A, 2), (B, 1), (A, 3)]."
+      observable_assertion: onHand(A) 5 and onHand(B) 1.
+      setup_boundary: Use the real Stock with new Inventory(new Stock()). No dependency to replace or isolate. Test-internal helpers and local structure are not specified.
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "restock_empty_noChange: []."
+      observable_assertion: onHand values do not change.
+      setup_boundary: Use the real Stock with new Inventory(new Stock()). No dependency to replace or isolate. Test-internal helpers and local structure are not specified.
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Stock update: restock changes stock only through the existing stock.add(sku, qty) at src/Stock.java:L6-L6 (Stock is out of scope; no new class or helper; O(n)). deliveries are processed in input order, and when the same sku appears several times the applied result equals the qty sum of that sku."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Stock.java,6,6,add merges qty into onHand of the sku.,add
+      reuse:
+        choice: REUSE
+        symbol: Stock.add
+        candidates_checked[1]: Stock.add
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: "Empty input: empty deliveries make no call in the processing above. No separate branch."
+      basis_refs[1]: DES-002
+      evidence: []
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-inventory-restock
+    title: Inventory restock
+    goal: Add Inventory.restock. Done when both tests pass. No change outside the two files above.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",InventoryTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-004

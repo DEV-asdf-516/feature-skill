@@ -32,7 +32,7 @@ stop_review_output_invalid() { # why — 모델 호출 없이 진단을 돌려�
   exit 4
 }
 
-# ---------- 리뷰어 출력 계약 검사 (스키마 → 버전 → origin/ref → DOC_GAP code_refs 경로 → verdict 일관성) ----------
+# ---------- 리뷰어 출력 계약 검사 (스키마 → 버전 → origin/ref → basis_refs 실재 → DOC_GAP code_refs 경로 → verdict 일관성) ----------
 # 정의는 재개 블록보다 앞에 둔다 — 승인 체크포인트 재사용이 저장된 승인 출력을 현재 검사기로 재검증할 때 쓴다.
 # ATTEMPT_DIR·scoped_diff 는 호출 시점에만 필요하고(Round 2+ 의 fix_ref 대조), 그 호출은 둘이 정해진 뒤에만 일어난다.
 # 결과: 위반 목록 JSON 배열([{issue_id, field, observed, expected, rule_id}], 통과면 []). issue 본문·verdict 는 고치지 않는다.
@@ -93,6 +93,16 @@ validate_review_output() { # review round prev_review prev_tree cur_tree → err
         + chk((.origin=="FIX_REGRESSION" or .origin=="NEWLY_EXPOSED_BY_FIX") and .fix_ref==""; "fix_ref"; ""; "FIX_REGRESSION/NEWLY_EXPOSED_BY_FIX 는 fix_ref 필수"; "INVALID_FIX_REF")
         end)
       )] | add // [])' "$review")" || return 1
+  # basis_refs: 계약 ref 문법(contract:<ID>[/필드] · source:<경로>:La-Lb · decision:<UD>)과 실재 — 정본 레코드·필드, 저장소 파일 줄 범위, scope=design·impl 사용자 결정(feature-contract.mjs refs --stage review)
+  local refs_out refs_rc=0
+  refs_out="$(contract_review_refs "$review")" || refs_rc=$?
+  case "$refs_rc" in
+    0) ;;
+    2) errors="$(jq -c --slurpfile r "$review" --argjson e "$errors" '$e + [inputs | (.pointer | capture("^/issues/(?<i>[0-9]+)/basis_refs/(?<j>[0-9]+)$")) as $m
+         | {issue_id:(.id // ""), field:("basis_refs[" + $m.j + "]"), observed:($r[0].issues[$m.i | tonumber].basis_refs[$m.j | tonumber] + " — 문법 밖이거나 현재 계약·저장소·사용자 결정에서 찾을 수 없음"),
+            expected:"basis_refs 는 contract:<ID>[/필드] · source:<경로>:L시작-L끝 · decision:<UD-id> 이고 실제로 존재", rule_id:"BASIS_REF_UNRESOLVED"}]' -n <<< "$refs_out")" || return 1;;
+    *) return 1;;
+  esac
   # DOC_GAP 의 code_refs: gap 을 구현 단위에 연결하는 유일한 입력이다(doc_gap_record_review → gaps[].paths). ref 하나라도 파일 경로로 확정할 수 없으면
   # 체크포인트를 만들기 전에 거부한다 — 비정규 ref 만 버리고 남은 경로로 기록하면 빠진 파일의 unit 은 gap 해결로 인정받지 못하고, 사용자가 그 사실을 알 수 없다.
   # 정규화는 줄 범위 제거와 선행 "./" 제거뿐이다(scripts/lib/runtime.sh code_ref_path). 파일 실재 규칙은 워커 undecided[].paths 와 같다(repo_file_path_violation).
@@ -127,24 +137,24 @@ validate_review_output() { # review round prev_review prev_tree cur_tree → err
 }
 
 # 리뷰 입력 지문: 같은 입력 + 같은 계약일 때만 저장된 출력을 로컬 재검증·재사용한다.
-# 리뷰어가 기준 문서로 읽는 계약 문서(prompts/reviewer.md 의 입력: implementation·approach·design·request·decisions)의 **내용** 해시를 넣는다 —
+# 리뷰어가 기준으로 읽는 계약(prompts/reviewer.md 의 [FEATURE CONTRACT]: 계약 정본 + 사용자 결정)의 **내용** 해시를 넣는다 —
 # 코드(tree)가 그대로여도 계약이 바뀌었으면 저장된 출력은 다른 계약에 대한 리뷰다. 파일별로 따로 들어 무엇이 달라졌는지 진단할 수 있게 한다.
 # 검사기 버전(REVIEW_CHECKER_VERSION)은 넣지 않는다 — 입력이 아니라 판정 도구이고, 넣으면 검사기를 고친 뒤의 로컬 재검증이 불가능해진다.
 # (문서 목록·해시 계산은 scripts/lib/contract/review.sh review_contract_docs_json — 승인 캐시의 계약 문서 지문과 같은 함수다.)
-# 직전 라운드 수정자 판정 기록(fixer-decisions-round-NN.md)은 있을 때만 키를 더한다 — 그 파일이 없던 기록의 지문 바이트는 종전과 같다.
+# 직전 라운드 수정자 판정 기록(fixer-dispositions-round-NN.jsonl)은 있을 때만 키를 더한다 — 그 파일이 없던 기록의 지문 바이트는 종전과 같다.
 review_input_json() { # prev_review prev_tree cur_tree approval_fingerprint round
   local prev_sha="" conv_sha="ABSENT" base_tree docs fixer_sha="" fixer_file=""
   docs="$(review_attempt_docs_json "$ATTEMPT_DIR")" || return 1
   if [ -n "$1" ]; then prev_sha="$(sha256_stdin < "$1")" || return 1; fi
   if [ -n "$CONVENTIONS_REF" ]; then conv_sha="$(sha256_stdin < "$CONVENTIONS_REF")" || return 1; fi
-  if [ "${5:-1}" -gt 1 ]; then fixer_file="$ATTEMPT_DIR/fixer-decisions-round-$(printf '%02d' "$(( $5 - 1 ))").md"; fi
+  if [ "${5:-1}" -gt 1 ]; then fixer_file="$ATTEMPT_DIR/fixer-dispositions-round-$(printf '%02d' "$(( $5 - 1 ))").jsonl"; fi
   if [ -n "$fixer_file" ] && [ -f "$fixer_file" ]; then fixer_sha="$(sha256_stdin < "$fixer_file")" || return 1; fi
   base_tree="$(git rev-parse -q --verify "$REVIEW_BASE^{tree}")" || return 1
   jq -nc --arg prev_tree "$2" --arg cur_tree "$3" --arg base "$base_tree" --arg fp "$4" --arg scope "$(feature_scope_hash)" \
     --arg prev_review "$1" --arg prev_sha "$prev_sha" --argjson cv "$REVIEWER_CONTRACT_VERSION" --arg conv "$conv_sha" --argjson docs "$docs" --arg fixer_sha "$fixer_sha" \
     '{prev_tree:$prev_tree, cur_tree:$cur_tree, review_base:$base, approval_fingerprint:$fp, scope_hash:$scope,
       prev_review:$prev_review, prev_review_sha256:$prev_sha, reviewer_contract_version:$cv, conventions_sha256:$conv, contract_docs_sha256:$docs}
-      + (if $fixer_sha == "" then {} else {fixer_decisions_sha256:$fixer_sha} end)'
+      + (if $fixer_sha == "" then {} else {fixer_dispositions_sha256:$fixer_sha} end)'
 }
 record_invalid_review() { # review round errors-json input-json label session_key
   jq -n --argjson v "$INVALID_REVIEW_VERSION" --argjson attempt "$attempt" --argjson round "$2" --arg review "$1" --arg sha "$(sha256_stdin < "$1")" \

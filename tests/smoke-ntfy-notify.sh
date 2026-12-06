@@ -42,15 +42,13 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && echo "base 01" > src/u01.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-cat > .agent-work/implementation-units.json <<'EOF'
-{"version":1,"units":[
- {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"true"}
-]}
-EOF
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-01"] — 항상 통과). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-ntfy"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-ntfy
+printf '%s\n' '#!/usr/bin/env bash' 'true' > "$TMP/bin/test-01"
+contract_fixture_json smoke-ntfy IMPL "01-intake:src/u01.txt:$TMP/bin/test-01" > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" smoke-ntfy 1 || fail "픽스처: 계약 정본 수용 실패"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -207,6 +205,7 @@ rc="$(run_runner NTFY_TOPIC=smoke-topic-9f2)"
 [ ! -f .agent-work/notify-done.sent ] || fail "F: DONE 전인데 마커가 생김"
 rm -f "$MOCK_STATE/undecided-01"
 pass "F: DONE 이전 종료(exit 2) → 발송 0회"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 trap 'rm -rf "$TMP"' EXIT
 echo "[SMOKE OK] ntfy done notification"

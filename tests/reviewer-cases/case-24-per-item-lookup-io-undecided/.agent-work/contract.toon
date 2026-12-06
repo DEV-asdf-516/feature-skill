@@ -1,0 +1,136 @@
+approach:
+  decisions[4]:
+    - basis_refs: []
+      category: LOCAL_EXPRESSION
+      contract: Order lookup.
+      evidence: []
+      id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+    - basis_refs[1]: DES-003
+      category: ERROR_SEMANTICS
+      contract: "Unknown id: throw the existing NotFoundException at src/NotFoundException.java:L1-L3 (the existing handler turns it into 404). No new exception type, no null and no partial result."
+      evidence[1]{end_line,fact,kind,path,start_line,symbol}:
+        3,NotFoundException is the existing runtime exception.,FACT,src/NotFoundException.java,1,NotFoundException
+      id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      reuse:
+        candidates_checked[1]: NotFoundException
+        choice: REUSE
+        symbol: NotFoundException
+    - basis_refs[1]: DES-001
+      category: EXTERNAL_BEHAVIOR
+      contract: "Result order: the result follows the order of ids (design contract)."
+      evidence: []
+      id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+    - basis_refs: []
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      evidence: []
+      id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+design:
+  acceptance[2]:
+    - design_refs[1]: DES-001
+      id: AC-001
+      mode: AUTOMATED
+      observable: "[PAID, SHIPPED]."
+      scenario: "ids [1, 2] with status [PAID, SHIPPED]."
+    - design_refs[1]: DES-003
+      id: AC-002
+      mode: AUTOMATED
+      observable: NotFoundException.
+      scenario: "ids [1, 9] where 9 does not exist."
+  contracts[5]:
+    - basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+      id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: OrderService.statuses(List<Long> ids) returns a List<String> with the status of each id in input order.
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-002
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: ids is not null (caller contract). An empty list gives an empty result.
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-003
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: "If any id does not exist, throw NotFoundException (existing type)."
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Call scale: at most 500 per page. The repository hits the DB."
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-005
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no sorting, no deduplication and no cache."
+feature_id: reviewer-case
+implementation:
+  points[1]:
+    - behavior: Adds statuses; an unknown id throws NotFoundException. The existing get stays as is.
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/OrderService.java,Add statuses.
+        EXACT_FILE,src/test/OrderServiceTest.java,Add the tests below.
+      design_refs[4]: DES-001,DES-002,DES-003,DES-004
+      evidence: []
+      id: IMP-001
+      responsibility: Bulk order status lookup.
+      symbols[1]{action,name,path,signature}:
+        ADD,statuses,src/OrderService.java,public List<String> statuses(List<Long> ids)
+  tests[2]:
+    - acceptance_refs[1]: AC-001
+      id: TST-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "statuses_returnsInInputOrder: ids [1, 2]."
+      observable_assertion: "[PAID, SHIPPED]."
+      setup_boundary: Follow the existing test setup (mock repo + when(...).thenReturn(...)).
+    - acceptance_refs[1]: AC-002
+      id: TST-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "statuses_unknownId_throwsNotFound: ids [1, 9] where 9 does not exist."
+      observable_assertion: NotFoundException.
+      setup_boundary: Follow the existing test setup (mock repo + when(...).thenReturn(...)).
+request:
+  amendments: []
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      source_refs[1]: SRC-001
+      statement: "Add the bulk order status lookup OrderService.statuses(List<Long> ids). When the order management screen passes the order ids of one page (hundreds), return the status string of each order in input order. If any id does not exist, throw NotFoundException."
+    - id: REQ-002
+      kind: CONSTRAINT
+      source_refs[1]: SRC-002
+      statement: Add statuses to src/OrderService.java and add the tests to src/test/OrderServiceTest.java.
+    - id: REQ-003
+      kind: NON_GOAL
+      source_refs[1]: SRC-003
+      statement: src/OrderRepository.java does not change (both findById and findAllByIds already exist).
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,주문 상태 일괄 조회 `OrderService.statuses(List<Long> ids)` 를 추가한다. 주문 관리 화면이 한 페이지의 주문 id 목록(수백 건)을 넘기면 각 주문의 status 문자열을 입력 순서대로 돌려준다. 하나라도 없는 id 가 있으면 NotFoundException 이다.
+    SRC-002,USER_REQUEST,"`src/OrderService.java` 에 statuses 추가, `src/test/OrderServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,`src/OrderRepository.java` 는 변경하지 않는다(findById·findAllByIds 모두 이미 있다).
+schema_version: 1
+stage: IMPL
+units[1]:
+  - dependency_refs[1]: DES-005
+    goal: Add OrderService.statuses. Done when both tests pass. No change outside the two files above.
+    id: 01-order-statuses
+    implementation_refs[1]: IMP-001
+    targeted_test:
+      argv[4]: gradle,test,"--tests",OrderServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    test_refs[2]: TST-001,TST-002
+    title: Order statuses

@@ -1,5 +1,5 @@
-판정 전략(compact). 위 계약을 바꾸지 않는다 — 계약을 효율적으로 적용하는 순서만 정한다.
-- 후보 이슈마다 해당 입장 조건(REVISE_DOC 여섯 조건, ASK_USER 네 조건 또는 확정 계약 충돌 예외)을 대조하고, 필요한 조건을 확정할 수 없으면 버린다.
-- 문서 대조로 끝나는 후보는 DIRECT_MISMATCH 로 닫는다. 실행 경로 추적(REACHABLE_FAILURE)은 BLOCK 여부가 그 경로에 달린 경우에만, 직접 의존 코드까지만 연다.
-- 공통 계약의 문서 주장의 교차 검증(convention 명시 규칙 · 요구 외 제품 동작 · 변경 대상의 직접 호출부·피호출부 · NEW 탐색 근거)은 각각 한 번씩만, 그 절이 정한 범위에서 한다.
-- 판정에 쓰이지 않는 추론·요약·대안 검토는 출력하지 않는다.
+Judgment strategy (compact). This does NOT change the contract above — it only sets an efficient order for applying it.
+- For each candidate issue, check the matching admission conditions (the six REVISE_DOC conditions, the four ASK_USER conditions, or the confirmed-contract conflict exception). Drop the candidate if any needed condition cannot be confirmed.
+- Close a candidate that ends with a document comparison as DIRECT_MISMATCH. Open execution-path tracing (REACHABLE_FAILURE) ONLY IF the BLOCK decision depends on that path, and only as far as directly dependent code.
+- Run each cross-check of document claims from the common contract (explicit convention rules · product behavior beyond the request · direct callers/callees of change targets · NEW discovery evidence) exactly once, within the scope that section defines.
+- Do not output reasoning, summaries or alternative reviews that are not used for the verdict.

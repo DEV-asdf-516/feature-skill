@@ -1,0 +1,157 @@
+schema_version: 1
+feature_id: worker-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 내보내기 한 줄 `ClientService.exportLine(id)` 를 추가한다. 형식은 `id,name,maskedPhone` 이고 마스킹은 기존 MaskingUtil 을 그대로 쓴다."
+    SRC-002,USER_REQUEST,"`src/ClientService.java` 에 exportLine 추가, `src/test/ClientServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,`src/MaskingUtil.java` 와 기존 `get` 은 변경하지 않는다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the client export line ClientService.exportLine(id). The format is id,name,maskedPhone and masking uses the existing MaskingUtil as is."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Add exportLine to src/ClientService.java and add the tests to src/test/ClientServiceTest.java.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: src/MaskingUtil.java and the existing get do not change.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: ClientService.exportLine(long id) returns \"<id>,<name>,<maskedPhone>\" (separator \",\", no spaces)."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "maskedPhone follows the existing MaskingUtil rule (middle four digits '*'). For example 1, Kim, 01012345678 -> 1,Kim,010****5678."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-003
+      mode: AUTOMATED
+      scenario: An existing id.
+      observable: "1,Kim,010****5678."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add exportLine.
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,exportLine,ADD,public String exportLine(long id)
+      responsibility: Client export line.
+      behavior: "exportLine throws NotFoundException for an unknown id. The existing get and findOrThrow stay as is. Tests follow the existing setup (repoWith(...) plus check(...), called from main)."
+      call_order[3]: findOrThrow(id),MaskingUtil.maskPhone(...),return the concatenated string
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "exportLine_returnsCsvWithMaskedPhone: id 1, Kim, 01012345678."
+      observable_assertion: "\"1,Kim,010****5678\"."
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "exportLine_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+approach:
+  decisions[6]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L6-L8. Exploration: the only id lookups in the module are findById at src/ClientRepository.java:L1-L3 and findOrThrow, which wraps it."
+      basis_refs[1]: DES-002
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,6,8,findOrThrow loads the client by id or throws NotFoundException.,findOrThrow
+        FACT,src/ClientRepository.java,1,3,findById is the only id lookup of the repository.,findById
+      reuse:
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+        candidates_checked[1]: ClientService.findOrThrow
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Phone masking: call the existing maskPhone at src/MaskingUtil.java:L3-L6. Do not rewrite the masking rule (substring, ****, length check) in ClientService; MaskingUtil owns the meaning of masking. Exploration: MaskingUtil is the only masking utility in the module."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/MaskingUtil.java,3,6,maskPhone masks the phone number.,maskPhone
+      reuse:
+        choice: REUSE
+        symbol: MaskingUtil.maskPhone
+        candidates_checked[1]: MaskingUtil.maskPhone
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Responsibility of exportLine: exportLine builds and returns the csv line id,name,maskedPhone from the lookup result. No new formatter class or shared helper (single-method requirement)."
+      basis_refs[1]: DES-001
+      evidence: []
+    - id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: USER_OR_CONVENTION
+      contract: "Tests: add the two tests in the same shape as get_returnsClient (src/test/ClientServiceTest.java:L15-L18) and call them from main. Shape: a static method plus repoWith plus check."
+      basis_refs: []
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/test/ClientServiceTest.java,15,18,get_returnsClient is the existing test shape.,get_returnsClient
+    - id: DEC-005
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order.
+      basis_refs: []
+      evidence: []
+    - id: DEC-006
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.exportLine.
+      basis_refs[1]: DES-002
+      evidence: []
+      control_flow:
+        branches[1]:
+          - id: B1
+            design_refs[1]: DES-002
+            condition: unknown id
+            outcome: NotFoundException (DEC-001)
+        main_path[2]: look up the client,return the csv line (including the masking call)
+        forbidden[4]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+units[1]:
+  - id: 01-export-line
+    title: Export line
+    goal: ClientService.exportLine returns one csv line by reusing MaskingUtil.maskPhone. Done when both tests pass (bash run-tests.sh ClientServiceTest); no change outside the two files.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[3]: bash,run-tests.sh,ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

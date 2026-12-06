@@ -4,7 +4,7 @@
     "schema_version": {
       "type": "integer",
       "enum": [
-        23
+        24
       ]
     },
     "verdict": {
@@ -64,21 +64,24 @@
             "minItems": 1,
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^(contract:[A-Z]+-[0-9]{3,}(/[^\\s]+)?|contract:[0-9]{2,}-[a-z0-9]+(-[a-z0-9]+)*(/[^\\s]+)?|source:.+:L[1-9][0-9]*-L[1-9][0-9]*|decision:UD-[0-9]{3,})$"
             }
           },
           "conflict_refs": {
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^(contract:[A-Z]+-[0-9]{3,}(/[^\\s]+)?|contract:[0-9]{2,}-[a-z0-9]+(-[a-z0-9]+)*(/[^\\s]+)?|source:.+:L[1-9][0-9]*-L[1-9][0-9]*|decision:UD-[0-9]{3,})$"
             }
           },
           "code_refs": {
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^.+:L[1-9][0-9]*-L[1-9][0-9]*$"
             }
           },
           "reachable_scenario": {
@@ -117,7 +120,8 @@
             "type": "string"
           },
           "revision_ref": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^(|contract:[A-Z]+-[0-9]{3,}(/[^\\s]+)?|contract:[0-9]{2,}-[a-z0-9]+(-[a-z0-9]+)*(/[^\\s]+)?)$"
           }
         },
         "required": [

@@ -1,0 +1,143 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[2]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,DART 회사 검색 API 를 호출해 corp_code 를 가져오는 `DartLookupService.lookup(name)` 을 추가한다.
+    SRC-002,USER_REQUEST,`src/DartLookupService.java` 신규. HTTP 호출은 기존 `src/DartHttp.java` 사용.
+  requirements[2]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add DartLookupService.lookup(name) that calls the DART company search API and gets corp_code.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: New src/DartLookupService.java. HTTP calls use the existing src/DartHttp.java.
+      source_refs[1]: SRC-002
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: DATA
+      requirement_refs[1]: REQ-001
+      statement: "External response: the DART response JSON is { \"status\": \"000\", \"message\": \"정상\", \"data\": [...] }."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "When status == \"000\", return the corp_code of the first data item."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-003
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: "When status != \"000\", throw DartLookupException."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: The message field is not used for the decision (no requirement other than logging).
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: "status \"000\" with one data item."
+      observable: corp_code is returned.
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: "status \"013\"."
+      observable: DartLookupException is thrown.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[4]: DES-001,DES-002,DES-003,DES-004
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/DartLookupService.java,New lookup service.
+        EXACT_FILE,src/test/DartLookupServiceTest.java,New test for the tests below.
+      symbols[3]{path,name,action,signature}:
+        src/DartLookupService.java,lookup,ADD,public static String lookup(String name)
+        src/DartLookupService.java,resolve,ADD,static String resolve(DartHttp.DartResponse response) (package-private)
+        src/DartLookupService.java,DartLookupException,ADD,public static final class DartLookupException extends RuntimeException with constructor DartLookupException(String status)
+      responsibility: Looks up corp_code through DartHttp.
+      behavior: lookup returns the corp_code of the DART search response or throws DartLookupException.
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "status \"000\" with one data item."
+      observable_assertion: corp_code is returned.
+      setup_boundary: "DartHttp.search is static and is not replaced. The test builds new DartHttp.DartResponse(status, message, data) directly, calls resolve and checks only the return value or the exception. The HTTP call of lookup itself is not tested. Test-internal helpers and local structure are not specified."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "status \"013\"."
+      observable_assertion: DartLookupException is thrown.
+      setup_boundary: "DartHttp.search is static and is not replaced. The test builds new DartHttp.DartResponse(status, message, data) directly, calls resolve and checks only the return value or the exception. The HTTP call of lookup itself is not tested. Test-internal helpers and local structure are not specified."
+approach:
+  decisions[4]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Response decision: resolve(response) returns response.data().get(0).corpCode() when response.status() equals \"000\", otherwise it throws new DartLookupException(response.status()). Use the existing DartResponse/Item deserialization types at src/DartHttp.java:L2-L3 as is. lookup(name) calls (1) the encoding of DEC-002 (2) DartHttp.search(encoded) (3) resolve(response) in this order and returns the resolve result as is without a local variable. No other helper or branch. The only reason to split out resolve is the test setup (DartHttp.search is static). There is no service precedent in the same module (only src/DartHttp.java:L1-L5), so it is decided here."
+      basis_refs[2]: DES-002,DES-003
+      evidence[2]:
+        - kind: FACT
+          path: src/DartHttp.java
+          start_line: 2
+          end_line: 3
+          fact: DartResponse and Item are the deserialization records of the DART response.
+          symbol: DartResponse
+        - kind: FACT
+          path: src/DartHttp.java
+          start_line: 1
+          end_line: 5
+          fact: DartHttp is the only class in the module; there is no service.
+      reuse:
+        choice: REUSE
+        symbol: DartHttp.DartResponse
+        candidates_checked[2]: DartHttp.DartResponse,DartHttp.Item
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: EXTERNAL_BEHAVIOR
+      contract: "Name encoding: DartHttp.search appends the name to the URL as is (src/DartHttp.java:L4-L4; out of scope and not modified), so the service passes the value String encoded = URLEncoder.encode(name, StandardCharsets.UTF_8). One standard library call and no separate structure."
+      basis_refs[1]: REQ-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/DartHttp.java,4,4,search appends name to the request URL without encoding.,search
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Exception type: declare a nested public static final class DartLookupException extends RuntimeException inside DartLookupService. Its constructor DartLookupException(String status) only calls super(status). No fields or extra methods."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,src/DartHttp.java,1,5,DartHttp declares no exception type.
+      reuse:
+        choice: NEW
+        candidates_checked[1]: src/DartHttp.java
+        closest_candidate: None; no exception type exists in src/DartHttp.java.
+        reason: No exception type to reuse or extend.
+    - id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-dart-lookup
+    title: DART lookup service
+    goal: Add DartLookupService.lookup(name).
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",DartLookupServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

@@ -123,10 +123,6 @@ chmod +x tools/unit-check.sh tools/risk.sh
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n' >> .agent-work/implementation.md
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/a.txt","src/b.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -136,12 +132,19 @@ for u in 01 02; do
   printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"\$MOCK_LOG\"" "[ ! -f \"\$MOCK_STATE/fail-test-$u\" ] || { rm -f \"\$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" > "$TMP/bin/test-$u"
   chmod +x "$TMP/bin/test-$u"
 done
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-a","title":"a","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/a.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"$TMP/bin/test-01"},
- {"id":"02-b","title":"b","goal":"unit 02","requirements":["REQ-02"],"scope":{"files":["src/b.txt"],"new_file_roots":[]},"references":["implementation.md#02"],"targeted_test":"$TMP/bin/test-02"}
-]}
-EOF
+# 계약 fixture: unit 01-a(IMP-001, src/a.txt) · 02-b(IMP-002, src/b.txt), targeted test argv ["bash", $TMP/bin/test-NN] — tests/contract-fixture.sh
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-verification-gates
+export CONTRACT_FEATURE_ID="$FID"
+printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+contract_fixture_json "$FID" IMPL "01-a:src/a.txt:$TMP/bin/test-01" "02-b:src/b.txt:$TMP/bin/test-02" > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패"
+cp .agent-work/feature-contract.json .agent-work/contract-state.json "$TMP/"
+contract_files() { # jq-식(.implementation.points 의 changes 를 바꾼다) — 픽스처: 범위를 바꾼 계약을 수용(원본 projection 은 워커 진입이 다시 만든다)
+  contract_fixture_edit "$TMP/repo" "$1" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 범위 변경 계약 수용 실패"
+}
+contract_base() { cp "$TMP/feature-contract.json" "$TMP/contract-state.json" .agent-work/; }   # 픽스처 원복(파이프라인 동작 아님)
+ex() { jq -nc '[$ARGS.positional[] | {kind:"EXACT_FILE", path:., purpose:"Implement the widget behavior."}]' --args "$@"; }
 
 # --- 공용 mock CLI (bin/claude 와 bin/codex 는 같은 스크립트) — 역할은 스키마 내용으로 판별한다 ---
 #   워커 호출의 종류는 프롬프트의 진단 로그 경로로 구분한다: unit-verify-NN.diag.log(검사 위반 묶음) / targeted-test-NN.log(테스트 실패) /
@@ -190,7 +193,7 @@ case "$role" in
   reviewer) echo "reviewer" >> "$MOCK_LOG"
     if [ -f "$MOCK_STATE/review-rc" ]; then   # 1회만 수정 요청 → 기존 수정자 경로
       mv "$MOCK_STATE/review-rc" "$MOCK_STATE/review-rc.used"
-      emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"REQUEST_CHANGES\",\"issues\":[{\"id\":\"R-01\",\"action\":\"FIX_CODE\",\"category\":\"CONTRACT_VIOLATION\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"approach.md:L1\"],\"code_refs\":[\"src/a.txt:L1-L1\"],\"reachable_scenario\":\"\",\"impact\":\"\",\"why_blocks_now\":\"x\",\"required_outcome\":\"y\",\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"fix_ref\":\"\",\"user_question\":\"\",\"options\":[]}]}"
+      emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"REQUEST_CHANGES\",\"issues\":[{\"id\":\"R-01\",\"action\":\"FIX_CODE\",\"category\":\"CONTRACT_VIOLATION\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"contract:IMP-001\"],\"code_refs\":[\"src/a.txt:L1-L1\"],\"reachable_scenario\":\"\",\"impact\":\"\",\"why_blocks_now\":\"x\",\"required_outcome\":\"y\",\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"fix_ref\":\"\",\"user_question\":\"\",\"options\":[]}]}"
       exit 0
     fi
     emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"APPROVE\",\"issues\":[]}"; exit 0;;
@@ -199,7 +202,7 @@ case "$role" in
     [ ! -f "$MOCK_STATE/fixer-adds-bad" ] || echo "BAD token by fixer" >> src/a.txt
     if [ "$cli" = codex ]; then echo ok; else printf '{"result":"ok",%s}\n' "$usage"; fi; exit 0;;
 esac
-uid="$(printf '%s' "$prompt" | grep -o '"id":"[0-9][0-9]-[a-z]*"' | head -1 | cut -d'"' -f4)"
+uid="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"
 n="${uid%%-*}"
 ufile=src/a.txt; other=src/b.txt; [ "$n" != 02 ] || { ufile=src/b.txt; other=src/a.txt; }
 strip() { grep -v "$1" "$2" > "$MOCK_STATE/strip.tmp"; cat "$MOCK_STATE/strip.tmp" > "$2"; }
@@ -257,7 +260,6 @@ reset_tree() { # 소스·산출물·mock 플래그·검사 설정을 처음 상�
     .agent-work/.session-* .agent-work/worker-session.json .agent-work/usage.jsonl .agent-work/usage-summary.json .agent-work/doc-gap-resume.json .agent-work/fast-check \
     .agent-work/risk-verify .agent-work/state.json .agent-work/notify-done.sent .agent-work/live.log .agent-work/.runner.lock .agent-work/post-run-report.json.tmp
   rm -f .agent-work/reviews/verify-* .agent-work/reviews/verify.history.jsonl .agent-work/reviews/worker-* .agent-work/post-run-report.json .agent-work/post-run-report.error.log*
-  : > .agent-work/decisions.md
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
   set_cfg UNIT_CHECK_CMD ""; set_cfg RISK_VERIFY_CMD ""; set_cfg UNIT_CHECK_POLICY_PATHS ""; set_cfg REQUIRED_CHECKS ""
 }
@@ -347,7 +349,7 @@ diag="$(cat "$MOCK_STATE/unitfix-log-path")"
 # 묶음은 원본 전체가 아니라 요약(색인)과 원본 경로를 싣는다 — 원본 로그는 그대로 남는다
 u3_raw=".agent-work/units/01-a/unit-check/check-0001.log"
 [ "$diag" = ".agent-work/units/01-a/unit-verify-01.diag.log" ] && grep -q 'L1: \[no-bad-token\] src/a.txt:3: 금지 토큰 — BAD token by worker' "$diag" \
-  && grep -q "출력 원본: $u3_raw" "$diag" && grep -q "$u3_raw.digest.json" "$diag" && grep -q '^\[no-bad-token\] src/a.txt:3: 금지 토큰 — BAD token by worker$' "$u3_raw" \
+  && grep -q "raw output: $u3_raw" "$diag" && grep -q "$u3_raw.digest.json" "$diag" && grep -q '^\[no-bad-token\] src/a.txt:3: 금지 토큰 — BAD token by worker$' "$u3_raw" \
   || fail "U3: 수정 턴이 검사 진단(요약 + 원본 경로)을 받지 못했거나 원본 로그가 보존되지 않음: $diag"
 jq -e '.kind=="check-digest" and .status=="VIOLATION" and .exit_code==1 and .truncated==false and .matched_count==1 and .raw_log_path==$raw' --arg raw "$u3_raw" "$u3_raw.digest.json" >/dev/null \
   || fail "U3: 진단 요약의 상태·원본 경로·집계가 다름: $(cat "$u3_raw.digest.json" 2>/dev/null)"
@@ -368,7 +370,7 @@ rc="$(run_runner)"
 diag="$(cat "$MOCK_STATE/unitfix-log-path")"
 grep -q 'no-bad-token' "$diag" && grep -q 'targeted test(.*) = FAIL' "$diag" && grep -q 'unit 01 test failed' "$diag" || fail "U4: 진단 묶음에 두 실패가 함께 들어 있지 않음"
 # ② 절은 targeted test 요약(실패 위치 줄이 실렸다)과 원본 경로
-grep -qF -- '----- ② targeted test -----' "$diag" && grep -qF -- "----- 출력 요약 (.agent-work/units/01-a/targeted-test-01.log.digest.json — 원본 .agent-work/units/01-a/targeted-test-01.log) -----" "$diag" \
+grep -qF -- '----- ② targeted test -----' "$diag" && grep -qF -- "----- output digest (.agent-work/units/01-a/targeted-test-01.log.digest.json — raw .agent-work/units/01-a/targeted-test-01.log) -----" "$diag" \
   || fail "U4: 진단 묶음의 ② 절이 targeted test 요약 절이 아님: $(sed -n '/② targeted test -----/,$p' "$diag" | head -3)"
 [ "$(llm)" -eq "$LLM_UNIT_VIOLATION" ] || fail "U4: 두 검증 실패의 LLM 호출 수($(llm))가 검사 위반 하나일 때($LLM_UNIT_VIOLATION)보다 많음"
 LLM_UNIT_BOTH="$(llm)"
@@ -441,7 +443,7 @@ rc="$(run_runner)"
 # targeted test 만 실패한 수정 턴의 TEST_LOG = 요약 묶음(targeted-test-NN.diag.log) — 요약 절과 원본 경로
 u8_diag="$(cat "$MOCK_STATE/unitfix-log-path")"
 [ "$u8_diag" = .agent-work/units/01-a/targeted-test-01.diag.log ] && grep -q '^\[TARGETED TEST DIAGNOSTICS\]' "$u8_diag" \
-  && grep -qF '출력 원본: .agent-work/units/01-a/targeted-test-01.log' "$u8_diag" && grep -qF -- '----- 출력 요약 (.agent-work/units/01-a/targeted-test-01.log.digest.json' "$u8_diag" \
+  && grep -qF 'raw output: .agent-work/units/01-a/targeted-test-01.log' "$u8_diag" && grep -qF -- '----- output digest (.agent-work/units/01-a/targeted-test-01.log.digest.json' "$u8_diag" \
   && grep -qF 'unit 01 test failed' "$u8_diag" || fail "U8: targeted test 수정 턴의 TEST_LOG 가 요약 묶음이 아님: $u8_diag"
 [ "$(jq -sr '[.[].status] | join(",")' .agent-work/units/01-a/unit-check/history.jsonl)" = "PASS,VIOLATION" ] || fail "U8: 수정 뒤 재검사가 앞선 PASS 를 재사용함"
 [ ! -f .agent-work/units/01-a/done.json ] || fail "U8: 위반이 남았는데 done.json 이 확정됨"
@@ -550,23 +552,20 @@ rc="$(run_runner)"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_CHECK_STALE_VIOLATION ] && [ "$(seq_all)" = "ucheck:01" ] || fail "U11f: 재실행이 검사 1회·모델 0회가 아님(exit $rc, $(reason)): $(seq_all)"
 # (g) 뒤 unit 이 앞 unit 과 겹치는 scope 의 파일을 고침 → 리뷰 전에 앞 unit 의 검사를 다시(뒤 unit 은 방금 검사했으므로 그대로)
-cp .agent-work/implementation-units.json "$TMP/units.keep"
-jq '.units[1].scope.files = ["src/a.txt","src/b.txt"]' "$TMP/units.keep" > .agent-work/implementation-units.json
+contract_files ".implementation.points[1].changes = $(ex src/a.txt src/b.txt)"
 reset_tree; fake_pass impl
 set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; flag worker-02-touches-a
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "U11g: DONE 기대(exit $rc, $(status)/$(reason))"
 [ "$(seq_all)" = "$UNIT_CLEAN_SEQ|ucheck:01|reviewer|full-test|full-lint" ] || fail "U11g: 뒤 unit 이 같은 파일을 고쳤는데 앞 unit 을 다시 검사하지 않음: $(seq_all)"
 grep -q 'shared line by unit 02' src/a.txt || fail "U11g: 픽스처 — 뒤 unit 이 앞 unit 의 파일을 고치지 않음"
-cp "$TMP/units.keep" .agent-work/implementation-units.json
+contract_base
 reset_tree; fake_pass impl
 pass "U11: 검사 증거는 코드·정책 입력에 결속 — worker-fix·수정자·겹치는 뒤 unit·수동 수정·검사 스크립트 변경 뒤에는 모델 호출 없이 검사만 다시, 위반이면 리뷰어·TEST_CMD 전에 중단"
 
 # ===== U12: 정책 입력이 다른 unit 의 scope 안에 있을 때 =====
 # unit 02 의 scope 에 규칙 파일(tools/rules.txt)을 넣는다 — 'scope 밖 전부' 지문은 이 파일을 빼므로, unit 02 가 규칙을 고쳐도 unit 01 의 두 지문은 그대로다.
-cp .agent-work/implementation-units.json "$TMP/units.keep"; cp .agent-work/feature-scope.json "$TMP/scope.keep"
-jq '.units[1].scope.files = ["src/b.txt","tools/rules.txt"]' "$TMP/units.keep" > .agent-work/implementation-units.json
-jq '.files = ["src/a.txt","src/b.txt","tools/rules.txt"]' "$TMP/scope.keep" > .agent-work/feature-scope.json
+contract_files ".implementation.points[1].changes = $(ex src/b.txt tools/rules.txt)"
 reset_tree; fake_pass impl
 # (a) 선언 없음 + 명령 문자열에도 없음 → 재검사 없음(문서화된 한계: 하네스는 검사기가 그 파일을 읽는지 모른다)
 set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; flag worker-02-touches-rules
@@ -599,8 +598,7 @@ set_cfg UNIT_CHECK_POLICY_PATHS "tools/rules.txt"   # 설정을 고치면 같은
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "$UNIT_CLEAN_SEQ|reviewer|full-test|full-lint" ] || fail "U12d: 정책 경로를 고친 뒤의 재실행이 정상 흐름이 아님(exit $rc): $(seq_all)"
 # (e) 아직 없는 경로라도 첫 unit 이 만들 파일(그 unit 의 scope 안)이면 사전 검사를 통과한다 — 워커가 만들면 그 unit 의 검사부터 정책 입력에 들어간다
-jq '.units[0].scope.files = ["src/a.txt","tools/new-rules.txt"] | .units[1].scope.files = ["src/b.txt","tools/later-rules.txt"]' "$TMP/units.keep" > .agent-work/implementation-units.json
-jq '.files = ["src/a.txt","src/b.txt","tools/new-rules.txt","tools/later-rules.txt"]' "$TMP/scope.keep" > .agent-work/feature-scope.json
+contract_base; contract_files ".implementation.points[0].changes = $(ex src/a.txt tools/new-rules.txt) | .implementation.points[1].changes = $(ex src/b.txt tools/later-rules.txt)"
 reset_tree; fake_pass impl
 set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; set_cfg UNIT_CHECK_POLICY_PATHS "tools/new-rules.txt"; flag worker-01-creates-rules
 rc="$(run_runner)"
@@ -619,7 +617,7 @@ grep -q "UNIT_CHECK_POLICY_PATHS 의 경로 'tools/later-rules.txt'" "$TMP/run.l
 reset_tree; set_cfg UNIT_CHECK_POLICY_PATHS "tools/rulez.txt"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "$BASE_SEQ" ] || fail "U12f: UNIT_CHECK_CMD 미설정인데 정책 경로 선언이 흐름을 바꿈(exit $rc): $(seq_all)"
-cp "$TMP/units.keep" .agent-work/implementation-units.json; cp "$TMP/scope.keep" .agent-work/feature-scope.json
+contract_base
 reset_tree; fake_pass impl
 pass "U12: 다른 unit 의 scope 안 정책 파일 — 선언(UNIT_CHECK_POLICY_PATHS)·명령 문자열에 있으면 변경 시 완료 unit 재검사, 없으면 재검사 없음(문서화된 한계), 없는 경로 선언은 워커 호출 전에 ENV_ERROR(첫 unit 이 만들 파일만 유예)"
 
@@ -663,8 +661,8 @@ rc="$(run_runner)"
 [ "$(seq_all)" = "worker:01|test-01|worker:02|test-02|reviewer|risk|risk-fix|reviewer|risk|risk-extra|full-test|full-lint" ] || fail "R5: 수정 → 재승인 → 재검증 순서가 아님: $(seq_all)"
 [ "$(calls fixer)" -eq 0 ] || fail "R5: 새 수정 경로(수정자)가 쓰임"
 # 이 fixture 의 검증 출력에는 실패 위치 줄(error·fail·fatal 또는 파일:줄)이 없어 요약 대신 원본 절이 실린다 — 원본 경로는 늘 함께
-grep -qF '검증 출력 원본: .agent-work/risk-verify/check-0001.log' .agent-work/risk-verify/check-0001.diag.log && [ -f .agent-work/risk-verify/check-0001.log.digest.json ] \
-  && grep -qF -- '----- 출력 원본 (.agent-work/risk-verify/check-0001.log) -----' .agent-work/risk-verify/check-0001.diag.log \
+grep -qF 'Raw verification output: .agent-work/risk-verify/check-0001.log' .agent-work/risk-verify/check-0001.diag.log && [ -f .agent-work/risk-verify/check-0001.log.digest.json ] \
+  && grep -qF -- '----- raw output (.agent-work/risk-verify/check-0001.log) -----' .agent-work/risk-verify/check-0001.diag.log \
   && grep -q '^\[authz-bypass\]' .agent-work/risk-verify/check-0001.diag.log || fail "R5: 수정 턴 진단 묶음에 원본 경로·출력 절(실패 위치 없는 요약 → 원본)이 없음"
 [ "$(jq -sr '[.[].status] | join(",")' .agent-work/risk-verify/history.jsonl)" = "VIOLATION,PASS" ] || fail "R5: 검증 기록이 VIOLATION → PASS 가 아님"
 [ "$(cat .agent-work/approved.fingerprint)" = "$(cat .agent-work/reviews/impl-attempt-02/approved.fingerprint)" ] || fail "R5: 최종 승인 지문이 수정 뒤 재승인(attempt 02)의 것이 아님"
@@ -762,7 +760,7 @@ grep -q 'full test failed' "$(jq -sr '.[1].log' "$VH")" && fail "R11: 두 번째
 # 최종 테스트 실패의 worker-fix TEST_LOG = 요약 묶음(verify-….diag.log), 기록의 log 는 원본 그대로
 r11_diag="$(cat "$MOCK_STATE/verifyfix-log-path")"
 [ "$r11_diag" = .agent-work/reviews/verify-20260101-000000.diag.log ] && grep -q '^\[VERIFY DIAGNOSTICS\]' "$r11_diag" \
-  && grep -qF '출력 원본: .agent-work/reviews/verify-20260101-000000.log' "$r11_diag" && grep -qF -- '----- 출력 요약 (' "$r11_diag" && grep -qF 'full test failed' "$r11_diag" \
+  && grep -qF 'raw output: .agent-work/reviews/verify-20260101-000000.log' "$r11_diag" && grep -qF -- '----- output digest (' "$r11_diag" && grep -qF 'full test failed' "$r11_diag" \
   || fail "R11: 최종 테스트 실패 수정 턴의 TEST_LOG 가 요약 묶음이 아님: $r11_diag"
 pass "R11: 같은 초의 verify 재실행 — 로그 경로가 실행마다 고유(-2 …), 기록이 가리키는 앞선 실패 로그 보존"
 

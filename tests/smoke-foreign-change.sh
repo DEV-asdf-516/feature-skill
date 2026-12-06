@@ -47,6 +47,9 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && echo "feature base" > src/feature.txt && echo "foreign base" > src/foreign.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work
+# 계약 정본(리뷰어·수정자의 [FEATURE CONTRACT] 입력과 basis_refs 대조 기준) — tests/contract-fixture.sh. 범위 manifest 는 이 스모크가 직접 쓴다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+contract_fixture_impl "$TMP/repo" smoke-foreign "01-core:src/feature.txt:tests/feature-test.sh" && contract_fixture_accept "$TMP/repo" smoke-foreign 1 || fail "픽스처: 계약 수용 실패"
 printf '{"version":1,"files":["src/feature.txt"],"new_file_roots":["src/owned/"]}' > .agent-work/feature-scope.json
 
 # --- mock claude: --tools 가 있으면 리뷰어, 아니면 수정자 ---
@@ -60,7 +63,7 @@ if [ "$is_reviewer" = 1 ]; then
   case "${MOCK_REVIEW:-FOREIGN}" in
     APPROVE) printf '{"structured_output":{"schema_version":%s,"verdict":"APPROVE","issues":[]},"usage":{}}' "$MOCK_SCHEMA";;
     FIX) printf '{"structured_output":{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"I-001","action":"FIX_CODE","category":"REACHABLE_BUG","evidence_type":"REACHABLE_FAILURE","basis_refs":[],"code_refs":["src/feature.txt:1"],"reachable_scenario":"s","impact":"i","why_blocks_now":"w","required_outcome":"r","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]},"usage":{}}' "$MOCK_SCHEMA";;
-    *) printf '{"structured_output":{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"I-001","action":"FIX_CODE","category":"OUT_OF_SCOPE_CHANGE","evidence_type":"DIRECT_MISMATCH","basis_refs":["implementation.md:1"],"code_refs":["src/foreign.txt:1"],"reachable_scenario":"","impact":"i","why_blocks_now":"w","required_outcome":"src/foreign.txt 의 변경이 범위 밖","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]},"usage":{}}' "$MOCK_SCHEMA";;
+    *) printf '{"structured_output":{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"I-001","action":"FIX_CODE","category":"OUT_OF_SCOPE_CHANGE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/foreign.txt:1"],"reachable_scenario":"","impact":"i","why_blocks_now":"w","required_outcome":"src/foreign.txt 의 변경이 범위 밖","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]},"usage":{}}' "$MOCK_SCHEMA";;
   esac
 else
   echo fixer >> "$MOCK_LOG"
@@ -85,7 +88,8 @@ else
     done
     echo "tampered by fixer (both)" >> src/owned/existing.txt
   fi
-  echo "fixed" >> src/feature.txt; echo "- [fix round] I-001 ACCEPT" >> .agent-work/decisions.md
+  disp="$(printf '%s\n' "$@" | grep -oE '[^ ]*fixer-dispositions-round-[0-9]+\.jsonl' | head -1)"   # 이번 라운드 판정 파일(프롬프트가 가리킨다)
+  echo "fixed" >> src/feature.txt; [ -z "$disp" ] || echo '{"issue_id":"I-001","disposition":"ACCEPT","reason":"src/feature.txt"}' >> "$disp"
   printf '{"result":"ok","usage":{}}'
 fi
 EOF

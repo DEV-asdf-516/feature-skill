@@ -20,7 +20,7 @@
 #   unit-dir 없음: 전체 피처 호출. RUN_TAG 기본(worker, verify 의 worker-fix.md)은 결과 $WORKER_RESULT, tree 는 $WORK_DIR/worker-*.tree.
 #                  RUN_TAG=review-gap(worker-review-gap.md)은 결과 $WORK_DIR/review-gap-result.json, tree 는 $WORK_DIR/review-gap-*.tree.
 #                  RUN_TAG=check-fix-NN(worker-check-fix.md — 리뷰 전 프로젝트 빠른 검사 위반 수정, TEST_LOG = 검사 진단 로그)은 결과 $WORK_DIR/check-fix-NN-result.json.
-#   unit-dir 있음: 구현 단위 호출. unit-dir/unit.json 을 ${UNIT_JSON} 으로 렌더링하고, 결과·tree·원문 로그를 unit-dir/<RUN_TAG>-* 에 남기며,
+#   unit-dir 있음: 구현 단위 호출. 계약 정본의 그 unit closure 를 ${UNIT_CONTRACT}(TOON), unit-dir/unit.json 의 scope 를 ${UNIT_SCOPE}(compact JSON)로 렌더링하고, 결과·tree·원문 로그를 unit-dir/<RUN_TAG>-* 에 남기며,
 #                  전체 범위 검사 뒤에 unit-dir/scope.json 으로 같은 write-set 검사를 한 번 더 한다(UNIT_SCOPE_VIOLATION). units manifest 불변도 본다.
 #   RUN_TAG (기본 worker): 산출물 접두(unit 의 test-fix 호출은 test-fix-NN). TEST_LOG 는 템플릿 변수로만 쓰인다.
 # 세션: 모든 워커 호출(unit·test-fix·verify 의 worker-fix·review-gap)은 Feature 당 하나의 세션($FEATURE_WORKER_SESSION)을 쓴다 —
@@ -44,18 +44,23 @@ WORKER_SESSION_VERSION=1
 source "$SKILL_DIR/scripts/worker-session.sh"
 
 
-# native 워커 요청의 불변 입력 지문(NATIVE_INPUT_FP): 워커가 읽기만 하는 계약 입력 — 합의 문서·사용자 결정·범위·unit 선언·앞 unit 확정 사실·워커 규칙(core_rules +
-# conventions 계약 내용 + WORKER_SKILLS)·워커 프롬프트·결과 스키마. 요청 발행 때와 재실행 pass 의 수용 직전에 같은 함수로 계산해 브리지가 대조한다
+# native 워커 요청의 불변 입력 지문(NATIVE_INPUT_FP): 워커가 읽기만 하는 계약 입력(설계 4.10 워커 항목) — 워커 계약 지문(워커 규칙: core_rules +
+# conventions 계약 내용 + WORKER_SKILLS · 워커 프롬프트 · 결과 스키마), unit 호출이면 unit closure 의 local/global 지문 · projection 의 unit.json/scope.json ·
+# 앞 unit 확정 사실, unit 밖 호출이면 정본·원장·feature-scope projection, 그리고 검사 계획 지문. 요청 발행 때와 재실행 pass 의 수용 직전에 같은 함수로 계산해 브리지가 대조한다
 # (재실행 pass 는 프롬프트를 다시 조립하지 않으므로 prompt 해시 대조가 없다 — 이 지문이 '요청 뒤 계약이 바뀌었는가'의 유일한 판정이다).
 # 워커가 정상적으로 바꾸는 소스 파일은 넣지 않는다. 범위 안 conventions.md 는 계약 내용(워커 기준선)으로 들어가므로 워커가 그 파일을 고쳐도 지문은 그대로다.
 worker_native_input_fingerprint() { # [unit-dir]
   local contract
   contract="$(worker_contract_fingerprint)" || return 1
   {
-    printf 'worker-native-input-v1\0%s\0' "$contract"
-    _fingerprint_files "$WORK_DIR/request.md" "$WORK_DIR/design.md" "$WORK_DIR/implementation.md" "$WORK_DIR/approach.md" "$WORK_DIR/decisions.md" \
-      "$WORK_DIR/feature-scope.json" "$WORK_DIR/implementation-units.json"
-    [ -z "${1:-}" ] || _fingerprint_files "$1/unit.json" "$1/scope.json" "$IMPL_CONTEXT_FILE"
+    printf 'worker-native-input-v2\0%s\0' "$contract"
+    if [ -n "${1:-}" ]; then
+      unit_contract_current "$(jq -r '.id' "$1/unit.json")" || exit 1
+      printf 'unit-contract\0%s\0%s\0' "$UC_LOCAL" "$UC_GLOBAL"
+      _fingerprint_files "$1/unit.json" "$1/scope.json" "$IMPL_CONTEXT_FILE"
+    else
+      _fingerprint_files "$CONTRACT_FILE" "$DECISIONS_JOURNAL" "$WORK_DIR/feature-scope.json"
+    fi
     # 검사 계획(선택): 요청 발행 뒤 검사 설정(명령·제한 시간)·안내 문서 내용·워커가 고칠 수 없는 선언 정책 파일이 바뀌면 낡은 안내를 받은 결과다(쓰기 범위 = unit scope / feature scope). 검사·안내 문서가 전부 미설정이면 아무것도 더하지 않는다(지문 불변).
     if declare -F check_plan_input_fingerprint >/dev/null; then
       local plan_fp plan_scope="$FEATURE_SCOPE_FILE"
@@ -67,21 +72,24 @@ worker_native_input_fingerprint() { # [unit-dir]
 }
 
 # ---------- [Added] 해결된 unit 미결정의 재개 컨텍스트 (P0-3) ----------
-# unit 워커가 UNDECIDED 로 멈춘 뒤 사용자가 decisions.md 에 답을 적고 러너가 체크포인트를 WORKER_PENDING 으로 수리했을 때,
-# 같은 unit 의 다음 워커 턴에만 "원 질문·ID·답·approach.md 참조"를 ${GAP_CONTEXT} 로 넣는다. 연결은 ID 로만 한다 —
-# doc-gap-resume.json 의 gaps[].key(<unit-id>#<n>) 와 decisions.md 의 [worker-gap=<unit-id>#<n>] 태그. 다른 unit 의 gap 은 넣지 않는다.
+# unit 워커가 UNDECIDED 로 멈춘 뒤 사용자 답이 원장에 붙고 러너가 체크포인트를 WORKER_PENDING 으로 수리했을 때,
+# 같은 unit 의 다음 워커 턴에만 "원 질문·선택지·답(원문) + 그 gap key 를 가진 DEC id"를 ${GAP_CONTEXT} 로 넣는다(설계 4.11 [RESOLVED GAPS]). 연결은 key 로만 한다 —
+# doc-gap-resume.json 의 gaps[].key(<unit-id>#<n>[@m]) 와 원장 USER_DECISION 의 link.key, 정본 DEC 의 resolved_gap_refs. 다른 unit 의 gap 은 넣지 않는다.
+# DEC id 는 이 unit 의 closure(feature-contract.mjs closure 출력 local.json)에서 읽는다.
 # 정상 최초 호출(체크포인트 없음/다른 unit/미수리)에는 빈 문자열이다. 답이 없는 항목은 doc_gap_resolved_current 가 거르므로 여기 오지 않는다.
 # 부산물: unit-dir/resolved-gaps.json(이번 턴에 전달한 해결 항목 — RESOLVED_GAP_REPEATED 판정의 근거). 모델 호출 없음.
-unit_resolved_gaps_json() { # unit-id → JSON 배열([{key,tag,question,options,location,answer}]) 또는 빈 출력
+unit_resolved_gaps_json() { # unit-id → JSON 배열([{key,tag,question,options,location,answer,decision,decs}]) 또는 빈 출력
   local id="$1" tag answer rows='[]'
   [ -f "$DOC_GAP_RESUME" ] || return 0
   [ "$(doc_gap_next_step)" = WORKER_PENDING ] && [ "$(doc_gap_field '.origin')" = worker ] && [ "$(doc_gap_field '.unit_id')" = "$id" ] || return 0
   doc_gap_resolved_current || return 0
+  unit_contract_current "$id" || return 1
   while IFS= read -r tag; do
     answer="$(doc_gap_answer_line "$tag")"
     [ -n "$answer" ] || return 0   # 일부만 해결된 상태는 해결로 추정하지 않는다(러너가 먼저 막지만 fail-closed)
-    rows="$(printf '%s' "$rows" | jq -c --arg tag "$tag" --arg a "$answer" --slurpfile g "$DOC_GAP_RESUME" \
-      '. + [ ($g[0].gaps[] | select(.tag==$tag) | {key, tag, question, options, location, answer:$a}) ]')"
+    rows="$(printf '%s' "$rows" | jq -c --arg tag "$tag" --argjson a "$answer" --slurpfile g "$DOC_GAP_RESUME" --slurpfile l "$UC_DIR/local.json" \
+      '. + [ ($g[0].gaps[] | select(.tag==$tag) | {key, tag, question, options, location, answer:$a.answer, decision:$a,
+              decs:[$l[0].records[] | select((.id | startswith("DEC-")) and ((.resolved_gap_refs // []) | index($tag)) != null) | .id]}) ]')"
   done < <(jq -r --arg p "$id#" '.gaps[] | select(.key|startswith($p)) | .tag' "$DOC_GAP_RESUME")
   [ "$(printf '%s' "$rows" | jq 'length')" -gt 0 ] || return 0
   printf '%s' "$rows"
@@ -109,8 +117,8 @@ resolved_gap_repeated_items() { # resolved-gaps-json result-path
       | ($rg[] | select((.question|norm) == $q and (.location|norm) == $loc)) as $r
       | {key:$r.key, tag:$r.tag, question:$r.question, location:$r.location, answer:$r.answer, returned:{location, decision_needed, options, kind}} ]' "$2"
 }
-unit_resolved_gap_context() { # resolved-gaps-json → 프롬프트 블록 텍스트
-  printf '%s' "$1" | jq -r '.[] | "- [\(.key)] (\(.location)) 질문: \(.question)\n  선택지: \(.options | join(" | "))\n  사용자 결정(decisions.md 원문): \(.answer)\n  approach.md: 이 결정이 반영돼 있다 — 해당 절을 다시 읽고 그대로 구현한다"'
+unit_resolved_gap_context() { # resolved-gaps-json → 프롬프트 블록 텍스트(질문·선택지·답은 원장 USER_DECISION 원문 그대로)
+  printf '%s' "$1" | jq -r '.[] | "- [\(.key)] (\(.location)) user decision \(.decision.id) — question: \(.decision.question)\n  options: \((.decision.options // .options) | join(" | "))\n  answer: \(.decision.answer)\n  reflected in: \(if (.decs | length) > 0 then (.decs | join(", ")) + " — reread that DEC in [UNIT CONTRACT] and implement it as is" else "none (no DEC in this unit closure carries this gap key)" end)"'
 }
 
 # ---------- [Added: GOAL-44] 워커 규칙 원문 위치 · 압축 관측 ----------
@@ -141,14 +149,21 @@ worker_log_shows_compaction() { # raw-log-path
 }
 # 저널(worker-session.json)의 세대 — 규칙 epoch·문맥 사슬의 세대 대조와 native usage 표식이 같이 쓴다. 저널이 없거나 읽지 못하면 빈 출력(실패시키지 않는다).
 worker_journal_generation() { jq -r '.generation // 1' "$WORK_DIR/worker-session.json" 2>/dev/null || true; }
+# 문맥 full 블록의 전송 표현(설계 4.12 compact JSON): 단일 객체 · 중복 key 없음(리프 경로와 닫힌 컨테이너 경로가 겹치지 않음 — 같은 key 가 객체·배열·스칼라로 반복돼도 잡는다) · 정수 절댓값 < 2^53 을 확인한 뒤 jq -c.
+# plain jq 는 중복 key 를 조용히 합치고 빈 입력을 성공으로 끝내므로 렌더링 전에 원본 파일로 검증한다. 실패면 1(호출자가 모델 호출 전 env_error). 저장 파일·스냅샷·SHA 는 원본 그대로다.
+impl_context_compact() { # context-file → compact JSON
+  jq -se 'length == 1 and (.[0] | type) == "object" and all(.[0] | .. | numbers; . != floor or length < 9007199254740992)' "$1" >/dev/null 2>&1 || return 1
+  [ -z "$(jq -c --stream 'if length == 2 then .[0] else .[0][:-1] end' "$1" | sort | uniq -d)" ] || return 1
+  jq -c . "$1"
+}
 
 run_worker() { # prompt-file [unit-dir]
   local prompt_file="$1" unit_dir="${2:-}" tag="${RUN_TAG:-worker}"
-  local prompt worker_rules reference_code ref_blocks="" result out_dir tree_prefix unit_json="" unit_id="" unit_scope=""
+  local prompt worker_rules reference_code ref_blocks="" result out_dir tree_prefix unit_contract="" unit_scope_block="" feature_contract="" unit_id="" unit_scope=""
   # 세션은 산출물 경로와 달리 분기하지 않는다 — Feature 전체가 하나의 Worker 세션이다(상단 저널 참고)
   local session="$FEATURE_WORKER_SESSION"
   if [ -n "$unit_dir" ]; then
-    unit_json="$(cat "$unit_dir/unit.json")" && unit_id="$(jq -er '.id' "$unit_dir/unit.json")" || env_error "unit.json 읽기 실패: $unit_dir"
+    unit_id="$(jq -er '.id' "$unit_dir/unit.json")" || env_error "unit.json 읽기 실패: $unit_dir"
     out_dir="$unit_dir"; result="$unit_dir/$tag-result.json"; tree_prefix="$unit_dir/$tag"; unit_scope="$unit_dir/scope.json"
   elif [ "$tag" = worker ]; then
     out_dir="$WORK_DIR/reviews"; result="$WORKER_RESULT"; tree_prefix="$WORK_DIR/worker"
@@ -163,7 +178,7 @@ run_worker() { # prompt-file [unit-dir]
   # 그래서 1차 실행이 요청에 저장한 호출 전 상태(native_pre_put)를 그대로 복원해 호출 뒤 게이트를 원래 기준으로 돌린다. 다른 backend 는 종전 경로 그대로다.
   NATIVE_SLOT_SCOPE="${unit_id:-${NATIVE_WORKER_SITE:-feature}}"
   local native_resume=0
-  local stamp="" raw="" index_before="" index_after worker_rc before_tree="" after_tree violations scope_hash_before="" scope_hash_after baseline_before="" baseline_after units_hash_before=""
+  local stamp="" raw="" index_before="" index_after worker_rc before_tree="" after_tree violations scope_hash_before="" scope_hash_after baseline_before="" baseline_after units_hash_before="" contract_guard_before=""
   local gap_context="${GAP_CONTEXT:-}" resolved_gaps="" delivery=""
   local check_plan_file="${unit_dir:-$WORK_DIR}/check-plan.json"
   if native_resume_active WORKER "$tag"; then native_resume=1; fi
@@ -179,7 +194,7 @@ run_worker() { # prompt-file [unit-dir]
   # 되돌려졌으면 가드를 비활성화하고 같은 세션의 워커 턴을 다시 돈다. 가드 파일 삭제는 복구가 아니다(문서 계약).
   if [ -n "$unit_dir" ]; then
     require_resolved_gap_repeated_guard_resolved "$unit_dir" \
-      || stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id: 직전 워커 턴이 이미 사용자가 결정한 미결정($(jq -r '[.repeated[].key] | join(",")' "$unit_dir/resolved-gap-repeated.json"))을 같은 질문·같은 위치로 다시 반환해 멈췄고, 그 턴의 코드 변경이 아직 남아 있다(기대 tree: $(jq -r .expected "$unit_dir/resolved-gap-repeated.json") / 현재: $(snapshot_worktree_tree)). 변경을 확인(git diff <expected> <observed>)한 뒤 작업 트리를 기대 tree 로 되돌리고 decisions.md 의 답과 approach.md 반영(결정이 워커가 읽는 절에 실제로 들어갔는지)을 확인해 재실행하면 같은 세션의 워커 턴이 다시 돈다 — 자동 원복·자동 재시도·세션 초기화 없음(근거: $unit_dir/resolved-gap-repeated.json). approach.md 를 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 doc-gap-resume.json 을 치우고 재실행(impl 재합의)"
+      || stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id: 직전 워커 턴이 이미 사용자가 결정한 미결정($(jq -r '[.repeated[].key] | join(",")' "$unit_dir/resolved-gap-repeated.json"))을 같은 질문·같은 위치로 다시 반환해 멈췄고, 그 턴의 코드 변경이 아직 남아 있다(기대 tree: $(jq -r .expected "$unit_dir/resolved-gap-repeated.json") / 현재: $(snapshot_worktree_tree)). 변경을 확인(git diff <expected> <observed>)한 뒤 작업 트리를 기대 tree 로 되돌리고 원장의 답과 정본 DEC 반영(resolved_gap_refs 에 그 gap key 를 가진 DEC 가 이 unit closure 에 실제로 있는지)을 확인해 재실행하면 같은 세션의 워커 턴이 다시 돈다 — 자동 원복·자동 재시도·세션 초기화 없음(근거: $unit_dir/resolved-gap-repeated.json). 계약을 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 doc-gap-resume.json 을 치우고 재실행(impl 재합의)"
   fi
   # 세션 전제(저널) 확정·검증 — 불일치는 모델 호출 0회로 멈춘다
   ensure_feature_worker_session
@@ -198,13 +213,13 @@ run_worker() { # prompt-file [unit-dir]
   # 세션·저널·handoff·계약 지문·Shell 게이트는 건드리지 않는다: 재전달은 프롬프트 본문일 뿐이고 fresh 세션을 만들지 않는다.
   # ④ epoch 를 세운 뒤 저널 세대가 바뀜. 사슬 단절(chain_break — 세대 변경·압축 관측)은 규칙 사유 우선순위와 따로 정한다: 작업 단위가 바뀌어도 문맥 사슬은 끊겼을 수 있다.
   # 두 값 모두 아래 epoch·세대 덮어쓰기와 압축 플래그 초기화 전에 읽은 전역으로 정한다.
-  local rules_epoch="${unit_id:-$tag}" rules_recheck="" rules_boundary="" chain_break="" chain_break_reason="" journal_gen
+  local rules_epoch="${unit_id:-$tag}" rules_recheck="" rules_recheck_en="" rules_boundary="" chain_break="" chain_break_reason="" journal_gen
   journal_gen="$(worker_journal_generation)"
   if [ "$resumed_turn" -eq 1 ]; then
-    if [ -z "${_WORKER_RULES_EPOCH:-}" ]; then rules_boundary=first; rules_recheck="러너 (재)실행 뒤 첫 워커 턴"
-    elif [ "$_WORKER_RULES_EPOCH" != "$rules_epoch" ]; then rules_boundary=unit; rules_recheck="작업 단위 변경 ($_WORKER_RULES_EPOCH → $rules_epoch)"
-    elif [ "${_WORKER_RULES_GEN:-}" != "$journal_gen" ]; then rules_boundary=generation; rules_recheck="워커 세션 세대 변경 (${_WORKER_RULES_GEN:-} → $journal_gen)"
-    elif [ "${_WORKER_COMPACTION_SEEN:-0}" = 1 ]; then rules_boundary=compaction; rules_recheck="직전 워커 호출에서 컨텍스트 압축 관측"
+    if [ -z "${_WORKER_RULES_EPOCH:-}" ]; then rules_boundary=first; rules_recheck="러너 (재)실행 뒤 첫 워커 턴"; rules_recheck_en="first worker turn after a runner (re)start"
+    elif [ "$_WORKER_RULES_EPOCH" != "$rules_epoch" ]; then rules_boundary=unit; rules_recheck="작업 단위 변경 ($_WORKER_RULES_EPOCH → $rules_epoch)"; rules_recheck_en="work unit changed ($_WORKER_RULES_EPOCH → $rules_epoch)"
+    elif [ "${_WORKER_RULES_GEN:-}" != "$journal_gen" ]; then rules_boundary=generation; rules_recheck="워커 세션 세대 변경 (${_WORKER_RULES_GEN:-} → $journal_gen)"; rules_recheck_en="worker session generation changed (${_WORKER_RULES_GEN:-} → $journal_gen)"
+    elif [ "${_WORKER_COMPACTION_SEEN:-0}" = 1 ]; then rules_boundary=compaction; rules_recheck="직전 워커 호출에서 컨텍스트 압축 관측"; rules_recheck_en="context compaction observed in the previous worker call"
     fi
     if [ -n "${_WORKER_RULES_EPOCH:-}" ]; then
       if [ "${_WORKER_RULES_GEN:-}" != "$journal_gen" ]; then chain_break=generation; chain_break_reason="워커 세션 세대 변경 (${_WORKER_RULES_GEN:-} → $journal_gen)"
@@ -214,25 +229,25 @@ run_worker() { # prompt-file [unit-dir]
   fi
   if [ "$resumed_turn" -eq 1 ]; then
     worker_rules="[CORE RULES]
-(이 Feature Worker 세션의 최초 턴에 전달된 [CORE RULES]/[PROJECT CONVENTIONS]/[WORKER SKILL] 블록이 이 턴에도 그대로 계약이다. 필수 제약 재명시: 현재 unit scope 밖 편집 금지 · 이후 unit 선행 구현 금지 · 범위 밖 리팩터링·cleanup 금지 · git commit/push 금지 · git index 조작 금지 · 파일 삭제 금지 · 전체 테스트 스위트 실행 금지 · 최종 출력은 결과 JSON 스키마로만. 세션 기억이 문서·현재 코드와 충돌하면 합의 문서 → 현재 코드 → 세션 기억 순서로 판단하고, 컨텍스트가 압축·재개됐으면 $WORK_DIR/implementation-context.json 과 합의 문서를 다시 읽는다. 규칙 원문이 기억나지 않거나 불확실하면 추측하지 말고 디스크에서 다시 읽는다: $(worker_rules_source_paths))"
+(The [CORE RULES]/[PROJECT CONVENTIONS]/[WORKER SKILL] blocks delivered in the first turn of this Feature Worker session remain the contract for this turn. Mandatory constraints restated: no edits outside the current unit scope · no implementing later units in advance · no out-of-scope refactoring or cleanup · no git commit/push · no git index operations · no file deletion · no full test-suite runs · final output only as the result JSON schema. If session memory conflicts with the documents or current code, judge in the order agreed documents → current code → session memory; if the context was compacted or resumed, reread $WORK_DIR/implementation-context.json and the agreed documents. If you do not remember the rule text or are unsure, do not guess; reread it from disk: $(worker_rules_source_paths))"
     if [ -n "$rules_recheck" ]; then
       # 경계 턴: 현재 파일 원문 전체. conventions 가 기준선과 달라졌어도 여기 실리는 것이 현재 파일이므로 아래 drift 블록은 따로 붙이지 않는다.
       local rules_full drift_note=""
       rules_full="$(load_worker_rules)" || env_error "워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패 — 워커를 실행하지 않음"
-      if conventions_drifted_from_contract; then drift_note=" 이 피처가 conventions.md 를 변경했다 — [PROJECT CONVENTIONS — 현재 파일 전문] 은 아래 [PROJECT CONVENTIONS] 블록이며 최초 턴의 블록을 대체한다."; fi
+      if conventions_drifted_from_contract; then drift_note=" This feature changed conventions.md — the current full file is the [PROJECT CONVENTIONS] block below, and it replaces the first-turn block."; fi
       worker_rules="$worker_rules
 
-[RULES RECHECK — 규칙 원문 재전달: $rules_recheck]
-(아래는 지금 디스크에 있는 규칙 원문이다. 최초 턴의 블록이나 세션 기억과 다르면 아래가 이 턴의 계약이다.$drift_note 작업을 시작하기 전에 끝까지 읽는다.)
+[RULES RECHECK — rules resent: $rules_recheck_en]
+(Below is the rule text currently on disk. If it differs from the first-turn blocks or your session memory, the text below is the contract for this turn.$drift_note Read it to the end before starting work.)
 $rules_full
 [/RULES RECHECK]"
     # 범위 안 conventions.md 를 이 피처가 바꿨으면 최초 턴의 [PROJECT CONVENTIONS] 블록은 옛 내용이다 — 현재 파일 전문을 다시 싣는다(세션 지문은 기준선 내용이라 그대로)
     elif conventions_drifted_from_contract; then
       worker_rules="$worker_rules
 
-[PROJECT CONVENTIONS — 현재 파일 전문]
-(이 피처가 conventions.md 를 변경했다. 최초 턴의 [PROJECT CONVENTIONS] 블록이 아니라 아래 현재 내용이 이 턴의 계약이다.)
-$(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(현재 conventions.md 없음)'; fi)"
+[PROJECT CONVENTIONS — current full file]
+(This feature changed conventions.md. The current content below, not the first-turn [PROJECT CONVENTIONS] block, is the contract for this turn.)
+$(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(conventions.md does not exist now)'; fi)"
     fi
   else
     # 환경 변수 대입 안의 command substitution 실패는 뒤의 render_prompt 가 성공하면 묻힌다 — 먼저 별도 변수로 받아 실패를 확정한다
@@ -262,11 +277,12 @@ $(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(현
   local rules_mode="short — 같은 작업 단위의 후속 턴"
   if [ "$resumed_turn" -eq 0 ]; then rules_mode="full — fresh 세션 최초 턴"; elif [ -n "$rules_recheck" ]; then rules_mode="full — $rules_recheck"; fi
   log "워커 규칙 전달${unit_id:+ (unit $unit_id)} [$tag]: $rules_mode, $(printf '%s' "$worker_rules" | wc -c | tr -d ' ') bytes"
-  # ---------- 문맥 전달 모드(unit 호출): full = 파일 전문 / same = 같은 작업 단위에서 직전 턴과 같은 문맥(식별·경로만) / delta = 새 unit 에서 사슬 snapshot 대비 변화분 ----------
+  # ---------- 문맥 전달 모드(unit 호출): full = 파일 전문의 compact JSON(설계 4.12) / same = 같은 작업 단위에서 직전 턴과 같은 문맥(식별·경로만) / delta = 새 unit 에서 사슬 snapshot 대비 변화분 ----------
   # same·delta 는 이 프로세스가 직전 호출을 준비했거나 native 결과를 수용해 세운 사슬 snapshot(_WORKER_CONTEXT_SNAPSHOT)이 있을 때만이다. 근거가 없으면 full.
-  local impl_context="" context_mode=none context_reason="" context_text="" context_sha="" context_base_sha="" context_delta=""
+  local impl_context="" context_mode=none context_reason="" context_text="" context_compact="" context_sha="" context_base_sha="" context_delta=""
   if [ -n "$unit_dir" ]; then
     context_text="$(cat "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 읽기 실패"
+    context_compact="$(impl_context_compact "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 을 compact JSON 으로 보낼 수 없다(단일 객체·중복 key 없음·정수 절댓값 < 2^53 검증 실패, $IMPL_CONTEXT_FILE) — 워커를 부르지 않았다"
     context_sha="$(printf '%s' "$context_text" | sha256_stdin)"
     context_mode=full
     if [ "$resumed_turn" -eq 0 ]; then context_reason="fresh 세션 최초 턴"
@@ -286,32 +302,33 @@ $(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(현
       context_reason="같은 작업 단위 안에서 문맥 파일이 바뀜"
     fi
     case "$context_mode" in
-      full) impl_context="$context_text";;
-      same) impl_context="[문맥 생략 — 직전 턴과 같음] snapshot ${context_sha:0:12}
-이 작업 단위의 직전 워커 턴에 전달한 구현 문맥과 내용이 같아 다시 싣지 않는다. 원본: $IMPL_CONTEXT_FILE. 내용이 기억나지 않거나 불확실하면 이 파일을 다시 읽는다.";;
+      full) impl_context="$context_compact";;
+      same) impl_context="[CONTEXT OMITTED — same as previous turn] snapshot ${context_sha:0:12}
+The implementation context is identical to what the previous worker turn of this work unit received, so it is not resent. Source: $IMPL_CONTEXT_FILE. If you do not remember the content or are unsure, reread this file.";;
       delta) impl_context="$(printf '%s' "$context_delta" | jq -r --arg f "$IMPL_CONTEXT_FILE" '
-"[문맥 변화분] base \(.base_sha[0:12])(이 세션에 이미 전달한 문맥) → target \(.target_sha[0:12]), 새로 완료된 unit: \(.added_units | join(", "))
-아래 updates 를 unit 순서대로 base 에 적용한 결과(각 update 안에서 remove → upsert, 같은 kind·subject 는 제자리 교체)가 원본 \($f) 이다. base 를 기억하지 못하거나 불확실하면 원본을 다시 읽는다.
+"[CONTEXT DELTA] base \(.base_sha[0:12]) (context already delivered in this session) → target \(.target_sha[0:12]), newly completed units: \(.added_units | join(", "))
+Applying the updates below to base in unit order (within each update remove → upsert; the same kind·subject is replaced in place) yields the source \($f). If you do not remember base or are unsure, reread the source.
 \(.updates | tojson)"')" || env_error "문맥 변화분 블록 구성 실패";;
     esac
     if [ "$context_mode" = same ] || [ "$context_mode" = delta ]; then
       local candidate_bytes full_bytes
       candidate_bytes="$(printf '%s' "$impl_context" | LC_ALL=C wc -c | tr -d ' ')"
-      full_bytes="$(printf '%s' "$context_text" | LC_ALL=C wc -c | tr -d ' ')"
+      full_bytes="$(printf '%s' "$context_compact" | LC_ALL=C wc -c | tr -d ' ')"
       if [ "$candidate_bytes" -ge "$full_bytes" ]; then
         context_reason="$context_reason — 후보($context_mode $candidate_bytes bytes)가 전문($full_bytes bytes)보다 작지 않아 전문"
-        context_mode=full; impl_context="$context_text"; context_base_sha=""
+        context_mode=full; impl_context="$context_compact"; context_base_sha=""
       fi
     fi
     log "워커 문맥 전달 (unit $unit_id) [$tag]: $context_mode — $context_reason, $(printf '%s' "$impl_context" | wc -c | tr -d ' ') bytes"
   elif [ "$resumed_turn" -eq 0 ]; then
     # unit 밖 후속 호출(worker-fix·worker-check-fix·worker-review-gap)이 fresh 세션이면(후속 경계 교체 뒤 등) 문맥 블록 전문을 싣는다. 세션을 잇는 호출은 빈 문자열이다
     context_text="$(cat "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 읽기 실패"
+    context_compact="$(impl_context_compact "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 을 compact JSON 으로 보낼 수 없다(단일 객체·중복 key 없음·정수 절댓값 < 2^53 검증 실패, $IMPL_CONTEXT_FILE) — 워커를 부르지 않았다"
     context_mode=full; context_reason="fresh 세션 최초 턴(후속 단계)"
     impl_context="[IMPLEMENTATION CONTEXT]
-$context_text
+$context_compact
 [/IMPLEMENTATION CONTEXT]
-위 블록($IMPL_CONTEXT_FILE 과 같음)은 구현 단위들이 실제 코드로 확정한 구현 문맥의 압축 색인이다 — source of truth 가 아니다. 판단 우선순위는 design.md / implementation.md / approach.md > 현재 코드 > 이 블록이고, 블록이 있어도 실제 코드를 확인한다."
+The block above (same as $IMPL_CONTEXT_FILE) is a compressed index of the implementation context the implementation units fixed in actual code — it is NOT a source of truth. The judgment priority is the contract (design · implementation · approach sections) > current code > this block, and you MUST still check the actual code even when the block exists."
     log "워커 문맥 전달 [$tag]: $context_mode — $context_reason, $(printf '%s' "$impl_context" | wc -c | tr -d ' ') bytes"
   fi
   # ---------- 검사 계획(check plan — scripts/fast-check.sh): 이 턴 뒤에 하네스가 돌릴 결정론적 검사를 워커가 코드를 쓰기 전에 알게 한다 ----------
@@ -337,7 +354,7 @@ $context_text
   fi
   _WORKER_RULES_EPOCH="$rules_epoch"; _WORKER_RULES_GEN="$journal_gen"; _WORKER_COMPACTION_SEEN=0
   # REVIEW_FILE / GAP_CONTEXT 는 review-gap 호출(worker-review-gap.md)에서 호출자가 채운다. [Modified] unit 워커 턴(worker-unit.md)에서는
-  # 이 unit 의 해결된 미결정(doc-gap-resume.json ↔ decisions.md, ID 연결)만 GAP_CONTEXT 로 들어가고 그 외(정상 최초 호출)는 빈 문자열이다.
+  # 이 unit 의 해결된 미결정(doc-gap-resume.json ↔ 원장 USER_DECISION, gap key 연결)만 GAP_CONTEXT 로 들어가고 그 외(정상 최초 호출)는 빈 문자열이다.
   local unit_turn="" changed_contract="" uc_rc=0
   if [ -n "$unit_dir" ]; then
     rm -f "$unit_dir/resolved-gaps.json"
@@ -366,12 +383,26 @@ $context_text
       fi
     fi
   fi
+  # unit 계약(설계 4.12): unit 레코드 + closure + 결속 결정은 TOON 한 번([UNIT CONTRACT]), 파생 범위는 compact JSON([UNIT SCOPE]) — 같은 계약을 JSON 으로 다시 싣지 않는다
+  if [ -n "$unit_dir" ]; then
+    unit_contract="$(contract_unit_payload "$unit_id")" || env_error "unit $unit_id: [UNIT CONTRACT] payload 를 만들 수 없다(정본 $CONTRACT_FILE) — 워커를 부르지 않았다"
+    unit_contract="[UNIT CONTRACT]
+$unit_contract
+[/UNIT CONTRACT]"
+    unit_scope_block="[UNIT SCOPE] $(jq -c '.scope' "$unit_dir/unit.json")" || env_error "unit $unit_id: [UNIT SCOPE] 구성 실패"
+  else
+    # unit 없는 워커 턴(verify 수정·검사 수정·리뷰 gap): 전체 IMPL 계약 + scope=design·impl 결정 TOON 한 번([FEATURE CONTRACT], 설계 4.12)
+    feature_contract="$(contract_feature_payload worker-feature)" || env_error "[FEATURE CONTRACT] payload 를 만들 수 없다(정본 $CONTRACT_FILE) — 워커를 부르지 않았다"
+    feature_contract="[FEATURE CONTRACT]
+$feature_contract
+[/FEATURE CONTRACT]"
+  fi
   prompt="$(WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
-    UNIT_JSON="$unit_json" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
+    UNIT_CONTRACT="$unit_contract" UNIT_SCOPE="$unit_scope_block" FEATURE_CONTRACT="$feature_contract" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
     UNIT_TURN="$unit_turn" CHANGED_CONTRACT="$changed_contract" CHECK_PLAN="$check_plan" \
-    render_prompt "$SKILL_DIR/prompts/$prompt_file" '${WORKER_RULES} ${REFERENCE_CODE} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_JSON} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN}')" \
+    render_prompt "$SKILL_DIR/prompts/$prompt_file" '${WORKER_RULES} ${REFERENCE_CODE} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN}')" \
     || env_error "워커 프롬프트 렌더링 실패"
-  # 전달 기록(delivery): 이 호출의 식별·재호출 사유와 블록별 전달 모드·bytes — usage 행에만 남고 프롬프트 원문은 복사하지 않는다(bytes 는 토큰이 아니다).
+  # 전달 기록(delivery): 이 호출의 식별·재호출 사유와 블록별 전달 모드·bytes(계약 TOON 블록은 contract — 블록이 없으면 생략) — usage 행에만 남고 프롬프트 원문은 복사하지 않는다(bytes 는 토큰이 아니다).
   # 참조 블록은 본문을 뺀 메타데이터만 인자로 넘긴다(인자 크기 한도).
   local ref_meta
   ref_meta="$(jq -c 'del(.blocks[].text)' <<< "$ref_blocks")" || env_error "참조 블록 메타데이터 계산 실패"
@@ -383,6 +414,7 @@ $context_text
     --argjson refb "$(printf '%s' "$reference_code" | LC_ALL=C wc -c | tr -d ' ')" --arg refj "$ref_meta" \
     --arg refr "$ref_reason" --argjson refo "$ref_omit" --argjson refk "$ref_known_after" \
     --arg cpm "$(if [ -n "$check_plan" ]; then printf '%s' "$check_plan_mode"; else printf none; fi)" --argjson cpb "$(printf '%s' "$check_plan" | LC_ALL=C wc -c | tr -d ' ')" \
+    --arg ctk "$(if [ -n "$unit_dir" ]; then printf unit; else printf feature; fi)" --argjson ctb "$(printf '%s' "$unit_contract$feature_contract" | LC_ALL=C wc -c | tr -d ' ')" \
     --argjson pb "$(printf '%s' "$prompt" | LC_ALL=C wc -c | tr -d ' ')" '
     def nn: if . == "" then null else . end;
     (($stage | capture("^(test-fix|check-fix)-(?<n>[0-9]+)$")) // null) as $m
@@ -405,7 +437,8 @@ $context_text
          else ($refj | fromjson) as $r | {candidates:$r.candidates, blocks:($r.blocks | length), truncated:$r.truncated, overflow:($r.overflow | length),
            missing:($r.missing | length), dedup_bytes:$r.dedup_bytes, archive:$r.archive, block_keys:[$r.blocks[] | {key, sha}]} end)),
        check_plan:{mode:$cpm, bytes:$cpb},
-       prompt_bytes:$pb}')" || env_error "워커 전달 기록(delivery) 구성 실패"
+       prompt_bytes:$pb}
+    + (if $ctb > 0 then {contract:{format:"toon", block:$ctk, bytes:$ctb}} else {} end)')" || env_error "워커 전달 기록(delivery) 구성 실패"
   # 문맥 사슬 갱신: 이 호출이 Agent 에게 남기는 문맥 — unit 호출과 문맥 블록을 실은 unit 밖 fresh 호출은 지금 파일 내용(그 밖엔 그대로)
   if [ -n "$unit_dir" ] || [ "$resumed_turn" -eq 0 ]; then _WORKER_CONTEXT_SNAPSHOT="$context_text"; fi
   _WORKER_REFERENCE_KNOWN="$ref_known_after"
@@ -415,6 +448,7 @@ $context_text
   index_before="$(compute_index_fingerprint)" || env_error "워커 호출 전 git index 지문 계산 실패"
   scope_hash_before="$(feature_scope_hash)"
   [ -z "$unit_dir" ] || units_hash_before="$(units_manifest_hash)"
+  contract_guard_before="$(contract_guard_snapshot)"
   # 소유권 기준선은 호출 전에 확정해 사후 판정에 그대로 넘긴다 — 파일은 워커가 쓸 수 있는 .agent-work 안에 있다
   baseline_before="$(read_worker_baseline_tree)" || env_error "worker-baseline.tree 가 유효한 tree 를 가리키지 않음"
   [ -n "$baseline_before" ] || log "[WARN] worker-baseline.tree 없음 — new_file_roots 아래는 신규 생성(A)만 허용하는 규칙으로 검사"
@@ -422,13 +456,13 @@ $context_text
   printf '%s\n' "$before_tree" > "$tree_prefix-before.tree"
   # native 로 라우팅되면 아래 run_edit_role 이 요청을 발행하고 exit 42 로 나간다 — 호출 전 상태를 요청에 실어 재실행 pass 가 복원하게 한다(다른 backend 에서는 no-op).
   native_pre_begin WORKER && native_pre_put stamp "$stamp" && native_pre_put raw "$raw" && native_pre_put index_before "$index_before" \
-    && native_pre_put scope_hash_before "$scope_hash_before" && native_pre_put units_hash_before "$units_hash_before" \
+    && native_pre_put scope_hash_before "$scope_hash_before" && native_pre_put units_hash_before "$units_hash_before" && native_pre_put contract_guard_before "$contract_guard_before" \
     && native_pre_put baseline_before "$baseline_before" && native_pre_put before_tree "$before_tree" && native_pre_put resolved_gaps "$resolved_gaps" \
     && native_pre_put doc_gap_review "${DOC_GAP_REVIEW:-}" && native_pre_put delivery "$delivery" || env_error "워커 호출 전 상태 기록 실패(native 요청)"
   else
     # 재실행 pass: 호출 전 구간을 건너뛰고 요청에 저장된 값으로 복원한다. 프롬프트는 다시 조립하지 않는다(요청의 payload 가 Agent 가 받은 원문이다).
     stamp="$(native_pre_get stamp)" && raw="$(native_pre_get raw)" && index_before="$(native_pre_get index_before)" \
-      && scope_hash_before="$(native_pre_get scope_hash_before)" && units_hash_before="$(native_pre_get units_hash_before)" \
+      && scope_hash_before="$(native_pre_get scope_hash_before)" && units_hash_before="$(native_pre_get units_hash_before)" && contract_guard_before="$(native_pre_get contract_guard_before)" \
       && baseline_before="$(native_pre_get baseline_before)" && before_tree="$(native_pre_get before_tree)" && resolved_gaps="$(native_pre_get resolved_gaps)" \
       && DOC_GAP_REVIEW="$(native_pre_get doc_gap_review)" \
       || env_error "워커 native 요청에 호출 전 상태가 없음: $(native_request_file) — 요청을 손으로 고치지 않는다"
@@ -439,7 +473,7 @@ $context_text
     prompt=""
     log "워커${unit_id:+ (unit $unit_id)} [$tag]: native 요청 재실행 pass — 호출 전 상태를 요청($(native_request_field '.request_id'), state $(native_request_field '.state'))에서 복원(호출 전 tree $before_tree)"
   fi
-  # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — 워커가 도는 동안 approach.md·decisions.md·conventions 등이 바뀌었으면
+  # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — 워커가 도는 동안 계약 정본·원장·conventions 등이 바뀌었으면
   # 브리지가 NATIVE_STALE_REQUEST 로 불수용한다(옛 계약에 대한 결과). 다른 backend 는 이 값을 쓰지 않는다.
   # native usage 행의 워커 표식(브리지 native_log_usage 가 읽는다): unit id(unit 밖 호출은 빈 값)와 저널 세대. 저널을 읽지 못하면 세대는 빈 값(표식 없는 행 — 호출은 실패시키지 않는다).
   NATIVE_INPUT_FP=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""
@@ -505,6 +539,9 @@ $context_text
   if [ -n "$unit_dir" ] && [ "$(units_manifest_hash)" != "$units_hash_before" ]; then
     stop_need_user UNITS_MANIFEST_CHANGED "unit $unit_id 호출 중 implementation-units.json 또는 implementation-units.lock.json 이 바뀜 — 자동 복구하지 않음. 원본과 lock 을 확인하고, 의도한 분할 변경이면 lock 을 지운 뒤 재실행(impl 재합의 후 새 lock 확정)"
   fi
+  # G3: 워커는 계약 정본도 사용자 결정 원장도 바꿀 수 없다 — 호출 전후 sha 가 다르면 수용하지 않는다(자동 복구 없음)
+  [ "$(contract_guard_snapshot)" = "$contract_guard_before" ] \
+    || stop_need_user CONTRACT_TAMPERED "워커${unit_id:+ (unit $unit_id)} 호출 중 계약 정본($CONTRACT_FILE) 또는 사용자 결정 원장($DECISIONS_JOURNAL)이 바뀜(전: $contract_guard_before / 후: $(contract_guard_snapshot)) — 자동 복구하지 않음. 정본·원장을 호출 전 바이트로 되돌린 뒤 재실행(계약 변경은 오케스트레이터 초안 수용으로만 한다)"
   # write-set 검사: 호출 전후 tree 사이 변경이 feature-scope.json 범위를 벗어나면 자동 원복 없이 보존하고 중단.
   # (같은 working tree 의 다른 세션 변경도 여기 잡힐 수 있다 — 그래서 원복하지 않고 사람이 본다)
   after_tree="$(snapshot_worktree_tree)" || env_error "워커 호출 후 tree 스냅샷 실패"
@@ -584,7 +621,7 @@ $context_text
         > "$unit_dir/resolved-gap-repeated.json.tmp" && mv "$unit_dir/resolved-gap-repeated.json.tmp" "$unit_dir/resolved-gap-repeated.json" \
         || env_error "resolved-gap-repeated.json 기록 실패"
       log "[RESOLVED_GAP_REPEATED] unit $unit_id: 이미 결정된 미결정을 같은 질문·같은 위치로 재반환(세션 미수용) — $(printf '%s' "$repeated" | jq -r '[.[] | "[\(.key)] (\(.location)) \(.question) → \(.answer)"] | join(" ; ")')"
-      stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id 워커가 사용자가 이미 결정한 미결정($(printf '%s' "$repeated" | jq -r '[.[].key] | join(",")'))을 같은 질문·같은 위치로 다시 반환했다 — 이 턴은 수용하지 않았고 자동 재시도·세션 초기화·자동 원복 없음. 그 턴의 코드 변경(git diff $before_tree $after_tree)을 확인한 뒤 작업 트리를 $before_tree 로 되돌리고, 결정이 approach.md 의 이 unit 절에 실제로 반영됐는지 확인해 재실행(같은 세션 워커 턴 재개; 근거: $unit_dir/resolved-gap-repeated.json, 결과 $result). approach.md 를 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 doc-gap-resume.json 을 치우고 재실행(impl 재합의)"
+      stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id 워커가 사용자가 이미 결정한 미결정($(printf '%s' "$repeated" | jq -r '[.[].key] | join(",")'))을 같은 질문·같은 위치로 다시 반환했다 — 이 턴은 수용하지 않았고 자동 재시도·세션 초기화·자동 원복 없음. 그 턴의 코드 변경(git diff $before_tree $after_tree)을 확인한 뒤 작업 트리를 $before_tree 로 되돌리고, 결정이 이 unit closure 의 DEC(resolved_gap_refs 에 그 gap key)에 실제로 반영됐는지 확인해 재실행(같은 세션 워커 턴 재개; 근거: $unit_dir/resolved-gap-repeated.json, 결과 $result). 계약을 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 doc-gap-resume.json 을 치우고 재실행(impl 재합의)"
     fi
   fi
   # ---------- 결과 수용: 모든 게이트(index·manifest·기준선·write-set)와 결과 계약 검사·반복 미결정 판정을 지난 뒤에만 ----------
@@ -618,7 +655,7 @@ $context_text
     # 닫지 않으면 사용자는 미결정을 받았는데 내부 상태는 '수정 턴 진행 중'으로 남는다. 이 지점은 게이트·결과 계약·세션 수용·체크포인트 기록이 모두 끝난 뒤다.
     ! declare -F check_fix_pending_close_undecided >/dev/null || check_fix_pending_close_undecided "$tag" "$result" "$after_tree"
     log "워커 미결정 항목 — 사용자 결정 필요:"; doc_gap_report
-    stop_need_user UNDECIDED "워커${unit_id:+ (unit $unit_id)} 의 undecided 항목을 사용자에게 질문 → 답을 decisions.md 에 '- [USER-QUESTION][scope=impl][worker-gap=<key>] <질문> → <답>' 으로 기록 → approach.md 에 결정 반영 → 재실행(검증자·디자이너 없이 ${unit_id:+unit $unit_id 부터 }워커 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — request.md 에 '요구 변경/추가' 를 append 하고 design.md 를 고친 뒤 '[USER-QUESTION][scope=design]' 로 기록한다(정상 design → impl 재합의, 이 gap 우회 경로 아님).$( ! declare -F doc_gap_scope_extension_hint >/dev/null || doc_gap_scope_extension_hint) 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")')"
+    stop_need_user UNDECIDED "워커${unit_id:+ (unit $unit_id)} 의 undecided 항목을 사용자에게 질문 → 답을 원장(decisions.jsonl)에 USER_DECISION(scope impl, link {kind WORKER_GAP, key <gap key>}) 한 줄로 붙이고 → 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 key 를 넣은 초안(--contract-draft)을 수용 → 재실행(검증자·디자이너 없이 ${unit_id:+unit $unit_id 부터 }워커 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — scope=design 결정과 request amendment·design 절 변경으로 기록한다(정상 design → impl 재합의, 이 gap 우회 경로 아님).$( ! declare -F doc_gap_scope_extension_hint >/dev/null || doc_gap_scope_extension_hint) 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")')"
   fi
 }
 

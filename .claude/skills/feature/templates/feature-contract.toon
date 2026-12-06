@@ -1,0 +1,168 @@
+schema_version: 1
+feature_id: template-example
+stage: IMPL
+request:
+  sources[2]:
+    - id: SRC-001
+      kind: USER_REQUEST
+      verbatim: Orders over the credit limit must be rejected.
+    - id: SRC-002
+      kind: SPEC_DOCUMENT
+      path: docs/order-spec.md
+  requirements[4]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Reject an order whose total exceeds the customer's credit limit.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Keep the existing placeOrder signature.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: Payment capture does not change.
+      source_refs[1]: SRC-002
+    - id: REQ-004
+      kind: BEHAVIOR
+      statement: Log each rejected order with its reason.
+      source_refs: []
+      user_decision_refs[1]: UD-001
+  amendments[1]:
+    - id: AMD-001
+      date: 2026-01-15
+      user_decision_ref: UD-001
+      supersedes: []
+      adds[1]: REQ-004
+      affected_subjects[1]: order rejection
+      excluded_subjects[1]: payment capture
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-004
+      statement: placeOrder rejects an order over the credit limit with CreditLimitExceeded and logs the reason.
+      basis_refs[3]: REQ-001,SRC-001,UD-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/orders/service.js,3,9,placeOrder saves the order without a credit check.,placeOrder
+      user_decision_refs[1]: UD-001
+    - id: DES-002
+      kind: API
+      requirement_refs[1]: REQ-002
+      statement: "placeOrder(customerId, items) keeps its parameters and return type."
+      basis_refs[2]: REQ-002,SRC-002
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        PRECEDENT,src/orders/repository.js,1,6,findCreditLimit already returns the customer's limit.
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-002
+      statement: Credit limits are read and never written by the order flow.
+      basis_refs[1]: SRC-002
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: A customer with limit 100 orders items totalling 150.
+      observable: placeOrder throws CreditLimitExceeded and one rejection log line is written.
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: MANUAL
+      scenario: Review the public order API after the change.
+      observable: "placeOrder still takes (customerId, items) and returns an Order."
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/orders/service.js,Call the credit check before saving.
+        EXACT_FILE,src/orders/credit.js,New credit check module.
+      symbols[2]{path,name,action,signature}:
+        src/orders/service.js,placeOrder,MODIFY,"placeOrder(customerId, items) -> Order"
+        src/orders/credit.js,checkCredit,ADD,"checkCredit(customerId, total) -> void"
+      responsibility: credit.js owns the limit comparison; service.js only calls it.
+      behavior: checkCredit throws CreditLimitExceeded when total exceeds the limit and logs the reason.
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/orders/service.js,3,9,placeOrder computes total before saving.,placeOrder
+      inputs: customerId and the computed order total.
+      outputs: Nothing on success; CreditLimitExceeded on rejection.
+      state: No state change on rejection.
+      call_order[3]: computeTotal,checkCredit,saveOrder
+      user_decision_refs[1]: UD-001
+    - id: IMP-002
+      design_refs[1]: DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/orders/service.js,Read the limit through the repository.
+        NEW_FILE_ROOT,tests/orders-fixtures/,Fixture files for order tests.
+      symbols[1]{path,name,action}:
+        src/orders/repository.js,findCreditLimit,USE
+      responsibility: The repository stays the only reader of credit limits.
+      behavior: checkCredit reads the limit with findCreditLimit.
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/orders/repository.js,1,6,findCreditLimit reads the limit by customer id.,findCreditLimit
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "Customer limit 100, items totalling 150."
+      observable_assertion: CreditLimitExceeded is thrown and no order is saved.
+      setup_boundary: In-memory repository; no network.
+    - id: TST-002
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: Fixture customer from tests/orders-fixtures.
+      observable_assertion: The limit comes from findCreditLimit.
+approach:
+  decisions[2]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: Put the limit comparison in a new checkCredit function in src/orders/credit.js.
+      basis_refs[2]: DES-001,REQ-001
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,src/orders/service.js,3,9,placeOrder has no credit check today.
+      reason: Keeps service.js free of limit rules.
+      reuse:
+        choice: NEW
+        candidates_checked[1]: findCreditLimit in src/orders/repository.js
+        closest_candidate: findCreditLimit
+        reason: It reads the limit but does not compare totals.
+      control_flow:
+        branches[1]:
+          - id: over-limit
+            design_refs[1]: DES-001
+            condition: total > limit
+            outcome: throw CreditLimitExceeded after logging the reason
+        main_path[3]: read limit,compare total,return
+        forbidden[1]{alternative,invariant,allowed_alternative}:
+          Check the limit in the HTTP handler.,Every caller of placeOrder gets the check.,Call checkCredit from placeOrder.
+      resolved_gap_refs[1]: 01-credit-check#1
+      user_decision_refs[1]: UD-002
+    - id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Local variable names and helper extraction inside checkCredit.
+      basis_refs: []
+      evidence: []
+units[2]:
+  - id: 01-credit-check
+    title: Credit check
+    goal: Reject orders over the credit limit.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[2]: bash,tests/orders-smoke.sh
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+      timeout_sec: 600
+  - id: 02-repository-reuse
+    title: Repository reuse
+    goal: Read limits through the repository.
+    implementation_refs[1]: IMP-002
+    test_refs[1]: TST-002
+    dependency_refs[2]: DES-003,DEC-001
+    targeted_test:
+      argv[3]: node,"--test",tests/orders-fixtures
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

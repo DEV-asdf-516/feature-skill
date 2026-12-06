@@ -20,10 +20,11 @@
 #   E. R18 : 세대 교체 — 유효한 worker-handoff.json 뒤에는 NEW Agent 요청, 재실행 pass 가 handoff 의 source tree 대조에 걸리지 않음. handoff 변조 → WORKER_SESSION_MISMATCH(새 Agent 없음).
 #   F. R17 : 원장이 다른 메인 세션에 결속 → WORKER_SESSION_MISMATCH, 요청 미발행.
 #   G. R27 : backend 필드 없는(= claude -p 로 시작한) 저널 → WORKER_SESSION_MISMATCH, 묵시적 마이그레이션 없음.
-#   H. 워커 실행 중 계약 문서(approach.md·decisions.md·design.md) 변경 → NATIVE_STALE_REQUEST(입력 지문 대조 — 재실행 pass 는 프롬프트를 다시 조립하지 않는다).
+#   H. 워커 실행 중 정본(그 unit closure 레코드)·사용자 결정 원장 변경 → NATIVE_STALE_REQUEST(입력 지문 대조 — 재실행 pass 는 프롬프트를 다시 조립하지 않는다).
 #   I. 워커 요청 대기 중 WORKER_MODEL 을 codex 모델로 변경 → NATIVE_PENDING_BACKEND_CHANGED, CLI 0회, 설정 원복 시 같은 요청 수용.
 #   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 400000·바로 아래 값은 유지)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치·반복 시 중복 교체 없음/완료 직후 중단/외부 tree 변경/완료 tree 증거 없음/저널 대체/부모 세션 변경/계약 변경/원장 상세 불일치)·정상 완료 경계의 원장 불일치·다른 메인 세션의 재실행 pass·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
-#   M. 구현 후 DOC_GAP 범위 확장 → 검증자·디자이너 0회로 같은 Agent RESUME, 확장된 파일을 만든 결과 수용 → DONE.
+#   M. 구현 후 미결정(UNDECIDED) → 체크포인트 정리 뒤 검증자·디자이너 0회로 같은 Agent RESUME(규칙·문맥 full), 결과 수용 → DONE.
+#      (사용자 결정의 계약 반영·범위 확장을 거치는 DOC_GAP 재개는 DOC_GAP 경로의 journal 전환(U05)과 함께 되살린다)
 # check-fix·review-gap 호출 지점의 native 재실행 pass 는 tests/smoke-native-pipeline.sh 가 실행한다.
 # =============================================================
 set -u
@@ -88,27 +89,28 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && for u in 01 02 03; do echo "base $u" > "src/u$u.txt"; done; echo "outside base" > src/outside.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt","src/u02.txt","src/u03.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
+# 계약 정본: 공용 fixture 의 3-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-NN"]). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-native-worker
+printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+export CONTRACT_FEATURE_ID="$FID"
+contract_accept_file() { # contract-json-file — 초안(base 포함)을 쓰고 러너 없이 수용한다(오케스트레이터의 초안 수용과 같은 함수)
+  contract_fixture_write "$TMP/repo" "$1" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패($1)"
+}
 for u in 01 02 03; do
   # tamper-$u.sh: 테스트 픽스처 — 그 unit 의 targeted test 가 한 번 실행하고 지우는 스크립트(수용과 완료 사이의 상태 변조를 흉내 낸다)
   printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" \
     "[ ! -f \"$MOCK_STATE/tamper-$u.sh\" ] || { bash \"$MOCK_STATE/tamper-$u.sh\"; rm -f \"$MOCK_STATE/tamper-$u.sh\"; }" > "$TMP/bin/test-$u"
   chmod +x "$TMP/bin/test-$u"
 done
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"$TMP/bin/test-01"},
- {"id":"02-drop","title":"Drop","goal":"unit 02","requirements":["REQ-02"],"scope":{"files":["src/u02.txt"],"new_file_roots":[]},"references":["implementation.md#02"],"targeted_test":"$TMP/bin/test-02"},
- {"id":"03-reassign","title":"재배정","goal":"unit 03","requirements":["REQ-03"],"scope":{"files":["src/u03.txt"],"new_file_roots":[]},"references":["implementation.md#03"],"targeted_test":"$TMP/bin/test-03"}
-]}
-EOF
-for t in design impl; do
-  bash .claude/skills/feature/scripts/consensus-loop.sh "$t" > "$TMP/consensus-$t.log" 2>&1 || { cat "$TMP/consensus-$t.log"; fail "픽스처: $t 합의 PASS 체크포인트 생성 실패"; }
-done
-: > "$CLI_LOG"
+contract_fixture_json "$FID" IMPL "01-intake:src/u01.txt:$TMP/bin/test-01" "02-drop:src/u02.txt:$TMP/bin/test-02" "03-reassign:src/u03.txt:$TMP/bin/test-03" \
+  | jq '.units[0].title = "접수" | .units[1].title = "Drop" | .units[2].title = "재배정"' > "$TMP/contract.json"
+contract_accept_file "$TMP/contract.json"
+consensus_pass() { # 합의 PASS 체크포인트를 현재 정본으로 만든다(codex mock 검증자 PASS) — CLI 기록은 비운다
+  local t; for t in design impl; do bash .claude/skills/feature/scripts/consensus-loop.sh "$t" > "$TMP/consensus-$t.log" 2>&1 || { cat "$TMP/consensus-$t.log"; fail "픽스처: $t 합의 PASS 체크포인트 생성 실패"; }; done
+  : > "$CLI_LOG"
+}
+consensus_pass
 
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 ND="$TMP/repo/.agent-work/native-agent"

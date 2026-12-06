@@ -7,6 +7,7 @@
 #   feature-run.sh --feature <id> --finalize
 #   feature-run.sh --feature <id> --reapprove
 #   feature-run.sh [--feature <id>] --contract-impact
+#   feature-run.sh [--feature <id>] --contract-draft | --contract-show
 #   feature-run.sh [--feature <id>] --review-resolution <결정 JSON>
 #     --feature : 피처 전용 worktree 를 id 로 결정론적으로 확정(권장, scripts/feature-worktree.sh)
 #     --finalize: DONE 된 피처 worktree 의 결과(B→F delta)를 원본 working tree 에 커밋 없이 3-way 반영하고 worktree·브랜치를 정리.
@@ -18,6 +19,8 @@
 #     --review-resolution : 구현 리뷰 DEADLOCK/MAX_ROUNDS(REVIEW_ESCALATION) 대기에 대한 사용자 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP)을 러너가 검증해 원장에 수용하고
 #                 이어서 진행한다(scripts/lib/state/review-resolution.sh). 검증 실패·STOP 은 모델 0회로 대기 상태 그대로 멈춘다. --new / --finalize / --contract-impact /
 #                 --reapprove / --new-review-attempt 와 함께 쓸 수 없다.
+#     --contract-draft : 계약 정본을 TOON 으로 encode 해 .agent-work/contract-draft.toon 과 기준 sha(.base)에 쓴다(초안이 있으면 덮지 않는다). 수용은 다음 일반 실행.
+#     --contract-show  : 계약 정본을 TOON 으로 stdout 에 낸다. 둘 다 기존 worktree 만 찾는 읽기 전용 모드다(부트스트랩·락·run-state 없음, 모델 0회).
 #     --worktree: 피처 전용 git worktree 에서 실행(권장). 없으면 --branch 로 생성. 다른 세션의 미커밋 변경과 물리적으로 분리.
 #     --new     : 이전 피처 산출물을 archive/ 로 mv 하고 처음부터 시작
 #     --branch  : 워커 진입 전 해당 브랜치가 없으면 생성·체크아웃
@@ -35,7 +38,7 @@
 # 상태 전이 (결정론적 제어만 담당):
 #   preflight → design → impl → worker → review → verify → done
 #   design : consensus-loop.sh design
-#   impl   : consensus-loop.sh impl        (implementation.md + approach.md + implementation-units.json 필요)
+#   impl   : consensus-loop.sh impl        (계약 정본 stage IMPL — implementation·approach·units 절 필요)
 #            design/impl 의 사용자 에스컬레이션(ASK_USER | DEADLOCK | MAX_ROUNDS)은 user-escalation-resume-<target>.json(WAITING_USER)을 남긴다.
 #            사용자가 모든 blocker 에 [USER-QUESTION][scope=<target>][escalation=<id>] 답을 추가하면 그 단계 검증자·디자이너 0회로
 #            USER_RESOLVED → 다음 단계(design → impl 은 impl 합의를 정상 수행, impl → worker). 답 전·일부 답은 모델 0회 NEED_USER.
@@ -59,7 +62,7 @@
 #            모든 unit 완료 후 unit 결과를 worker-result.json 으로 합쳐 기존 전체 review 로.
 #   review : impl-review-loop.sh (리뷰어 게이트 → FIX_CODE 만 수정자 → 종결 검토)
 #            DOC_GAP → 사용자(REVIEW_DOC_GAP, doc-gap-resume.json), DEADLOCK/MAX_ROUNDS → 사용자 리뷰 결정(REVIEW_ESCALATION, review-escalation-resume.json —
-#            합의 단계 에스컬레이션과 다른 상태다. 답은 decisions.md 가 아니라 --review-resolution 으로만: FIX·DISPUTE 는 합의·unit 계약 입력을 바꾸지 않고
+#            합의 단계 에스컬레이션과 다른 상태다. 답은 원장(decisions.jsonl)이 아니라 --review-resolution 으로만: FIX·DISPUTE 는 합의·unit 계약 입력을 바꾸지 않고
 #            새 리뷰 attempt(FIX → 수정자부터, DISPUTE 만 → 리뷰어부터)로 잇는다. CONTRACT_CHANGE 는 계약을 바꾼 뒤 기존 재합의 경로)
 #            리뷰어 출력 계약 위반 → 사용자(REVIEW_OUTPUT_INVALID, reviews/invalid-review.json) — 일반 재실행은 리뷰어 0회로 같은 진단(검사기를 고쳤으면 저장된 출력을
 #            로컬 재검증), 새 리뷰는 --new-review-attempt 로만(구현 리뷰 결정 대기도 같은 옵션으로 결정 없이 닫는다). CLI 결과 불확실(결과 JSON 없음 — ENV_ERROR, codex resume marker 유지)과 다른 상태다.
@@ -86,7 +89,7 @@
 #                 DOC_GAP_LOCATION_UNRESOLVED(gap 위치를 파일 경로로 확정할 수 없음 — 범위 위반과 구분, 체크포인트는 WAITING_USER 유지) |
 #                 DOC_GAP_SCOPE_EXTENSION_INVALID(unit 워커 gap 의 범위 확장 요청이 허용 범위·형식 밖이거나 적용 도중 manifest·결정이 바뀜) |
 #                 DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE(범위에 더하려는 파일에 이 피처가 만들지 않은 변경 — 소유권 확인 전 미적용) |
-#                 DECISION_UNITS_INVALID(사용자 결정의 [units=…] 영향 범위 태그가 형식·대상 unit 밖) |
+#                 UNIT_TEST_COMMAND_INVALID(unit 진입 때 targeted test argv[0] 을 실행할 수 없음 — 워커 호출·retry 차감 없음) |
 #                 TEST_RETRIES_EXHAUSTED | VERIFY_TIMEOUT(최종 verify 가 한도 초과·exit 124 — 수정 턴 없음) |
 #                 VERIFY_INCONCLUSIVE(최종 verify 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | APPROVAL_STALE_REPEATED | FOREIGN_WORKTREE_CHANGE | SCOPE_VIOLATION | REVIEW_OUTPUT_INVALID |
 #                 REVIEW_ESCALATION(구현 리뷰 DEADLOCK/MAX_ROUNDS — 사용자 리뷰 결정 대기) | REVIEW_RESOLUTION_INVALID(결정 입력 거부) |
@@ -99,11 +102,12 @@
 #                 RISK_VERIFY_NEEDS_USER(위험도 UNKNOWN 또는 프로젝트가 사람의 확인을 요구) |
 #                 SCOPE_MANIFEST_CHANGED | SCOPE_BASELINE_CHANGED | UNITS_MANIFEST_CHANGED | UNIT_SCOPE_VIOLATION |
 #                 UNIT_TEST_RETRIES_EXHAUSTED | UNIT_TEST_TIMEOUT(targeted test 가 한도 초과·exit 124 — 수정 턴 없음) |
-#                 UNIT_TEST_INCONCLUSIVE(targeted test 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | UNIT_CHECKPOINT_CHAIN_STALE | UNIT_CONTRACT_IMPACT_REQUIRED | UNIT_CONTRACT_STALE | DECISION_SCOPE_REQUIRED | WORKER_OUTCOME_UNCERTAIN | DESIGNER_SCOPE_VIOLATION |
+#                 UNIT_TEST_INCONCLUSIVE(targeted test 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | UNIT_CHECKPOINT_CHAIN_STALE | UNIT_CONTRACT_IMPACT_REQUIRED | UNIT_CONTRACT_STALE | WORKER_OUTCOME_UNCERTAIN | DESIGNER_SCOPE_VIOLATION |
+#                 CONTRACT_TAMPERED | DECISION_JOURNAL_TAMPERED | REQUEST_SOURCE_CHANGED | LEGACY_FEATURE_CONTRACT | DESIGNER_CANDIDATE_REJECTED(합의 루프 state) |
 #                 RESOLVED_GAP_REPEATED(이미 사용자가 결정한 unit 미결정을 워커가 같은 질문으로 재반환 — 자동 재시도 없음) |
 #                 WORKER_SESSION_MISMATCH(세션 전제 불일치 — 자동 resume·자동 fresh 금지) | WORKER_SESSION_MISSING(이전 fresh-워커 실행의 묵시적 마이그레이션 금지))
-#   3 NEED_DOCS   오케스트레이터가 문서를 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | SCOPE_MISSING)
-#   1 ENV_ERROR   환경·CLI 오류
+#   3 NEED_DOCS   오케스트레이터가 계약 초안을 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | CONTRACT_DRAFT_INVALID | CONTRACT_INVALID | DECISION_JOURNAL_INVALID)
+#   1 ENV_ERROR   환경·CLI 오류(NODE_UNAVAILABLE·CONTRACT_CODEC_INTEGRITY 포함)
 #   --reapprove : 사전 판정 거부·worktree 없음·인자 조합 거부는 exit 1(run-state·체크포인트·작업 트리·재승인 기록 불변 — status 는 DONE 그대로),
 #                 승인 지문이 이미 유효하면 exit 0(모델 호출 0회, run-state 불변). 재승인 기록 저장·review RUNNING 전이 실패도 exit 1(status DONE 그대로).
 #                 통과하면 위 상태 전이대로 review 부터 진행한다.
@@ -200,7 +204,7 @@ conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 �
 }
 
 # ---------- 인자 ----------
-NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""
+NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -212,6 +216,9 @@ while [ $# -gt 0 ]; do
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
     --reapprove) REAPPROVE=1;;
+    --contract-draft|--contract-show)
+      [ -z "$CONTRACT_READONLY" ] || { echo "[FAIL] --contract-draft 와 --contract-show 는 함께 쓸 수 없다" >&2; exit 1; }
+      CONTRACT_READONLY="${1#--contract-}";;
     --review-resolution)
       # worktree 로 옮겨 가기 전의 현재 디렉터리 기준 경로를 절대 경로로 고정한다
       [ -f "${2:-}" ] || { echo "[FAIL] --review-resolution 의 결정 파일이 없다: ${2:-}" >&2; exit 1; }
@@ -231,6 +238,36 @@ fi
 if [ -n "$REVIEW_RESOLUTION_INPUT" ]; then
   [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$REAPPROVE" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
     || { echo "[FAIL] --review-resolution 은 --new / --finalize / --contract-impact / --reapprove / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
+fi
+
+# ---------- --contract-draft / --contract-show: 정본의 TOON 초안·출력 (읽기 전용 모드 — 모델 0회) ----------
+# --contract-impact 처럼 기존 worktree 만 찾는다 — 부트스트랩·러너 락·run-state·live.log·live 뷰어를 거치지 않는다.
+#   --contract-draft : 정본을 encode 해 contract-draft.toon 에, 그 sha 를 contract-draft.base 에 쓴다(초안이 이미 있으면 덮지 않는다). 수용은 다음 일반 실행(G1)이 한다.
+#   --contract-show  : 정본을 TOON 으로 stdout 에 낸다(정본·state 불변).
+if [ -n "$CONTRACT_READONLY" ]; then
+  [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$REAPPROVE" = 0 ] && [ -z "$REVIEW_RESOLUTION_INPUT" ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
+    || { echo "[FAIL] --contract-$CONTRACT_READONLY 는 읽기 전용 모드다 — --new / --finalize / --contract-impact / --reapprove / --review-resolution / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
+  if [ -n "$FEATURE_ID" ]; then
+    source "$SKILL_DIR/scripts/feature-worktree.sh"
+    feature_worktree_locate_readonly "$FEATURE_ID" "$BRANCH" "$WORKTREE" || { echo "[FAIL] --contract-$CONTRACT_READONLY: 기존 피처 worktree 를 확인하지 못함 (--feature $FEATURE_ID)" >&2; exit 1; }
+    cd "$FEATURE_ROOT"
+  elif [ -n "$WORKTREE" ]; then
+    cd "$WORKTREE" 2>/dev/null && cd "$(git rev-parse --show-toplevel)" \
+      || { echo "[FAIL] --contract-$CONTRACT_READONLY: 피처 worktree 가 없다($WORKTREE) — 읽기 전용 모드는 worktree 를 만들지 않는다" >&2; exit 1; }
+  else
+    cd "$ROOT"
+  fi
+  [ -f "$CONTRACT_FILE" ] || { echo "[FAIL] 정본이 없다($(pwd -P)/$CONTRACT_FILE) — 최초 초안은 $(pwd -P)/$CONTRACT_REQUEST_TXT(사용자 요구 원문)와 $(pwd -P)/$CONTRACT_DRAFT(템플릿 $SKILL_DIR/templates/feature-contract.toon 형식, stage DESIGN)를 직접 쓴 뒤 일반 실행으로 수용한다" >&2; exit 1; }
+  if [ "$CONTRACT_READONLY" = show ]; then
+    feature_contract encode "$CONTRACT_FILE" || { echo "[FAIL] 정본을 TOON 으로 바꾸지 못함: $(pwd -P)/$CONTRACT_FILE" >&2; exit 1; }
+    exit 0
+  fi
+  [ ! -e "$CONTRACT_DRAFT" ] || { echo "[FAIL] 초안이 이미 있다($(pwd -P)/$CONTRACT_DRAFT) — 덮지 않는다. 그 초안을 고쳐 일반 실행으로 수용하거나, 버리려면 직접 옮긴 뒤 다시 실행" >&2; exit 1; }
+  contract_file_sha "$CONTRACT_FILE" > "$CONTRACT_DRAFT_BASE.tmp.$$" && mv "$CONTRACT_DRAFT_BASE.tmp.$$" "$CONTRACT_DRAFT_BASE" \
+    && feature_contract encode "$CONTRACT_FILE" > "$CONTRACT_DRAFT.tmp.$$" && mv "$CONTRACT_DRAFT.tmp.$$" "$CONTRACT_DRAFT" \
+    || { echo "[FAIL] 초안을 쓰지 못함: $(pwd -P)/$CONTRACT_DRAFT" >&2; exit 1; }
+  echo "[contract-draft] 초안: $(pwd -P)/$CONTRACT_DRAFT (기준 정본 sha $(cat "$CONTRACT_DRAFT_BASE")) — 고친 뒤 일반 실행이 수용한다"
+  exit 0
 fi
 
 # ---------- --feature <id> --finalize: DONE 된 피처 worktree 결과를 원본에 커밋 없이 반영하고 정리 (사용자 승인 뒤에만) ----------
@@ -482,7 +519,7 @@ trap 'rc=$?; case $rc in 0|2|3|42) ;; *) on_unexpected_exit "$rc";; esac; releas
 # ---------- unit 유효 계약: 영향 확정 게이트 (모델 호출 0회) ----------
 # 진행 흔적이 있는 unit(done.json / 워커 호출 흔적) 가운데 코드가 영향 여부를 정할 수 없는 것을 모은다:
 #   NO_BASELINE      스냅샷 없는 과거 산출물 — '현재 문서가 첫 시도 당시와 같다'를 증명할 수 없다(최초 실행으로 오판 금지)
-#   IMPACT_REQUIRED  완료된 unit 인데 전역 입력(request.md·conventions.md·묶이지 않은 사용자 결정·references 에 절이 없는 design.md)만 바뀜
+#   IMPACT_REQUIRED  완료된 unit 인데 전역 입력(conventions.md·어느 레코드도 참조하지 않는 사용자 결정·계약 버전 묶음 — closure global.json)만 바뀜
 # 사용자가 $UNIT_CONTRACT_IMPACT_FILE 로 unit 마다 affected / unaffected 를 확정해야 진행한다. 조용히 '영향 없음'으로 넘어가지 않고 LLM 에게 묻지도 않는다.
 #   unaffected : 기준 계약의 전역 부분을 현재로 옮긴다(스냅샷 없던 unit 은 현재 문서를 기준으로 확정). 완료 체크포인트는 그 결정 기록과 함께 유지된다.
 #   affected   : 그 unit 을 stale 로 만든다 — 워커가 변경 계약을 받아 기존 구현을 대조·수정하고 targeted test 뒤에만 새 done.json 이 생긴다.
@@ -516,10 +553,10 @@ source "$SKILL_DIR/scripts/fast-check.sh"
 # agent 정의 일괄 준비·등록 증거 게이트(아래 재개 지점 결정 뒤에 부른다). 옛 브리지면 정의 충돌로 오인되는 실패가 아니라 혼합 설치로 멈춘다.
 declare -F native_definitions_preflight native_definition_gate >/dev/null \
   || env_error "scripts/native-agent-bridge.sh 에 native_definitions_preflight/native_definition_gate 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
-# 구현 후 DOC_GAP 범위 확장·사용자 결정의 unit 영향 범위 태그·구현 문서 인용 경로 검사는 scripts/lib/ 의 함수다. 런타임 계약 표식은 올리지 않는다
+# 구현 후 DOC_GAP 범위 확장은 scripts/lib/ 의 함수다. 런타임 계약 표식은 올리지 않는다
 # (그 값은 native 요청의 스킬 지문에 들어가 진행 중 요청을 무효로 만든다) — 대신 이름으로 혼합 설치를 가린다.
-declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint decision_units_tag_violations impl_doc_citation_violations >/dev/null \
-  || env_error "scripts/lib/ 에 doc_gap_scope_extension_apply/doc_gap_scope_extension_hint/decision_units_tag_violations/impl_doc_citation_violations 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint >/dev/null \
+  || env_error "scripts/lib/ 에 doc_gap_scope_extension_apply/doc_gap_scope_extension_hint 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
 # Codex App Server backend 런타임(연결부 + Node 런타임). 한쪽만 있거나 없으면 혼합 설치다 — Codex 역할을 codex exec 로 조용히 돌리지 않고 여기서 멈춘다.
 for f in codex-app-server.sh codex-app-server.mjs; do
   [ -f "$SKILL_DIR/scripts/$f" ] || env_error "스크립트 없음: $f (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
@@ -572,20 +609,49 @@ if [ "$NEW" = 1 ]; then
     mkdir -p "$archive_dir"; mv "$item" "$archive_dir/"; moved=1
   done
   [ "$moved" = 1 ] && log "이전 산출물 → $archive_dir"
-  : > "$WORK_DIR/decisions.md"
   TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0
   write_state preflight RUNNING "" ""
 fi
-[ -f "$WORK_DIR/decisions.md" ] || : > "$WORK_DIR/decisions.md"
-# scope 없는 옛 형식 `- [USER-QUESTION] …` 은 어느 합의 gate 의 결정인지 코드가 안전하게 추론할 수 없다(design 으로 보면
-# impl 결정이 design PASS 를 깨는 버그가 유지되고, impl 로 보면 과거 design 결정을 잃는다). LLM 호출 전에 사람이 태그를 붙이게 멈춘다.
-unscoped_decisions="$(consensus_unscoped_user_decisions)"
-[ -z "$unscoped_decisions" ] || stop_need_user DECISION_SCOPE_REQUIRED "decisions.md 에 scope 없는 [USER-QUESTION] 줄이 있음 — 각 줄을 그 결정이 **처음 영향을 주는 단계**에 따라 '[USER-QUESTION][scope=design]'(요구·외부 동작·design.md 에 영향 — 질문이 impl/워커/리뷰 단계에서 나왔어도) 또는 '[USER-QUESTION][scope=impl]'(합의된 설계는 그대로이고 implementation.md·approach.md·unit 분할·범위에만 영향) 로 직접 고친 뒤 재실행. 자동 추정 없음. 해당 줄(행번호:내용): $(printf '%s' "$unscoped_decisions" | paste -sd'|' -)"
-# [units=…] 영향 범위 태그(scripts/lib/contract/unit.sh)는 사용자가 확정한 unit 결속이다. 형식·대상이 틀린 태그를 조용히 전역 입력으로 돌리면 사용자가 의도한 범위가
-# 계약에 반영되지 않은 채 진행된다 — 모델 호출 전에 멈춘다(구현 단위 manifest 가 아직 없는 설계 단계에서는 unit id 대조만 건너뛰고 형식 규칙은 본다.
-# 단독 consensus-loop.sh 도 같은 함수로 같은 검사를 한다).
-bad_units_tags="$(decision_units_tag_violations)" || env_error "decisions.md 의 [units=…] 태그 검사 실패"
-[ -z "$bad_units_tags" ] || stop_need_user DECISION_UNITS_INVALID "decisions.md 의 [units=…] 영향 범위 태그를 쓸 수 없다(모델 호출 0회): $(printf '%s' "$bad_units_tags" | paste -sd'|' -). 형식은 '- [USER-QUESTION][scope=impl][…][units=<unit id>,<unit id>] <질문> → <답>'(또는 [units=global]) — scope=impl 결정에만, worker-gap/review-issue 줄에는 쓰지 않고, unit id 는 implementation-units.json 의 id 그대로다. decisions.md 는 append-only 이므로 기존 줄을 고치면 합의·gap 체크포인트의 전제가 깨질 수 있다 — 사용자와 확인한 뒤 고치고 재실행. 자동 수정 없음"
+
+# ---------- G0·G1: 계약 정본·원장·초안 (scripts/lib/contract/feature-contract.sh — 모델 호출 0회) ----------
+# 러너 락 뒤다 — 수용 쓰기가 동시 실행과 겹치지 않는다. 순서: Node·vendor → legacy 감지 → 수용 marker 복구 → 정본 sha → request.txt sha → 원장 ledger → 초안 수용.
+CONTRACT_FEATURE_ID="${FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)}"
+export CONTRACT_FEATURE_ID   # 하위 합의 루프가 같은 id 로 게이트를 본다
+contract_feature_id_required() {
+  [ -n "$CONTRACT_FEATURE_ID" ] || env_error "피처 id 를 알 수 없다 — 계약의 feature_id 를 대조하려면 --feature <id> 로 실행한다($WORK_DIR/feature.json 도 없다)"
+}
+feature_contract_node >/dev/null || env_error "NODE_UNAVAILABLE: 피처 계약 명령에 Node.js 18+ 가 필요하다(CODEX_APP_SERVER_NODE_BIN, 비면 node) — 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고친 뒤 재실행"
+feature_contract_vendor_check >/dev/null || env_error "CONTRACT_CODEC_INTEGRITY: vendored TOON codec(scripts/vendor/toon/)의 sha256 이 VENDOR.json 과 다르다 — install.sh 를 다시 실행한 뒤 재실행"
+contract_legacy_detected && stop_need_user LEGACY_FEATURE_CONTRACT "$ROOT/$WORK_DIR 에 구 Markdown 계약 문서(contract_legacy_detected 의 감지 목록)가 있고 계약 정본($CONTRACT_FILE)·초안($CONTRACT_DRAFT)이 없다 — 이 런타임은 구 피처를 이어 가지 않는다(자동 변환·승계 없음). 이전 런타임으로 끝내거나, --new 로 산출물을 archive 하고 request.txt + contract-draft.toon 으로 새로 시작한다"
+contract_rc=0; contract_pending_recover || contract_rc=$?
+case "$contract_rc" in
+  0) ;;
+  1) stop_need_user CONTRACT_TAMPERED "$CONTRACT_GATE_DETAIL — 정본($ROOT/$CONTRACT_FILE)을 수용 전후 중 하나로 되돌리고 재실행한다. 자동 복구 없음";;
+  3) stop_need_user DECISION_JOURNAL_TAMPERED "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 기록된 앞부분이 바뀌었다(append-only): $CONTRACT_GATE_DETAIL — 바뀐 줄을 되돌린 뒤 재실행하면 중단된 수용을 마저 끝낸다. 자동 복구 없음";;
+  *) env_error "계약 수용 marker 복구 실패($CONTRACT_STATE)";;
+esac
+[ "$(contract_file_sha "$CONTRACT_FILE")" = "$(contract_state_get '.canonical_sha256 // ""')" ] \
+  || stop_need_user CONTRACT_TAMPERED "계약 정본($ROOT/$CONTRACT_FILE)이 마지막으로 수용한 sha($(contract_state_get '.canonical_sha256 // "없음"'))와 다르다 — 정본은 초안 수용(contract-draft.toon)으로만 바꾼다. 수용한 바이트로 되돌린 뒤 재실행한다(--contract-draft 로 초안을 받아 같은 변경을 다시 넣을 수 있다). 자동 원복 없음"
+contract_request_sha="$(contract_state_get '.request_txt_sha256 // ""')"
+[ -z "$contract_request_sha" ] || [ "$(contract_file_sha "$CONTRACT_REQUEST_TXT")" = "$contract_request_sha" ] \
+  || stop_need_user REQUEST_SOURCE_CHANGED "사용자 요구 원문($ROOT/$CONTRACT_REQUEST_TXT)이 수용 때 기록한 sha 와 다르다 — request.txt 는 최초 1회 뒤 불변이다. 원문으로 되돌리고, 요구 변경은 사용자 결정(decisions.jsonl, scope=design) + 초안의 amendment 로 한다"
+contract_rc=0; contract_journal_sync || contract_rc=$?
+case "$contract_rc" in
+  0) ;;
+  1) stop_need_user DECISION_JOURNAL_TAMPERED "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 기록된 앞부분이 바뀌었다(append-only): $CONTRACT_GATE_DETAIL — 바뀐 줄을 되돌린 뒤 재실행한다. 자동 복구 없음";;
+  2) stop_need_docs DECISION_JOURNAL_INVALID "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 새 줄을 받을 수 없다(USER_DECISION 스키마·id·link·gap 답 scope·플레이스홀더): $CONTRACT_GATE_DETAIL — 오케스트레이터가 자기 새 줄을 고친 뒤 재실행";;
+  *) env_error "사용자 결정 원장 검증 실패($DECISIONS_JOURNAL)";;
+esac
+if [ -f "$CONTRACT_DRAFT" ]; then
+  contract_feature_id_required
+  contract_design_accepted=0; consensus_stage_accepted design && contract_design_accepted=1
+  contract_rc=0; contract_draft_accept "$CONTRACT_FEATURE_ID" "$contract_design_accepted" || contract_rc=$?
+  case "$contract_rc" in
+    0) log "계약 초안 수용 — 정본 $ROOT/$CONTRACT_FILE (sha $(contract_file_sha "$CONTRACT_FILE" | cut -c1-12), stage $(contract_stage))${CONTRACT_GATE_DETAIL:+, 하위 절 STALE 진단(impl 게이트가 막는다): $CONTRACT_GATE_DETAIL}";;
+    1) stop_need_docs CONTRACT_DRAFT_INVALID "계약 초안($ROOT/$CONTRACT_DRAFT)을 수용하지 않았다(정본·state·원장 불변, 초안 그대로): $CONTRACT_GATE_DETAIL — 진단 전체: $ROOT/$CONTRACT_DRAFT_REJECTION. 초안을 고친 뒤 재실행";;
+    *) env_error "계약 초안 수용 중 오류($CONTRACT_DRAFT)";;
+  esac
+fi
 
 # 실시간 로그 뷰어. 저장소별 lock을 먼저 선점해 러너 재실행·동시 실행이
 # 같은 뷰어 터미널을 여러 개 열지 못하게 한다.
@@ -703,10 +769,10 @@ reapprove_start() {
     [ ! -f "$BASELINE_GUARD" ] || cp "$BASELINE_GUARD" "$scratch/baseline.guard.json"
     [ ! -f "$WORKER_OUTCOME_GUARD" ] || cp "$WORKER_OUTCOME_GUARD" "$scratch/worker-outcome.guard.json"
     BASELINE_GUARD="$scratch/baseline.guard.json"; WORKER_OUTCOME_GUARD="$scratch/worker-outcome.guard.json"
-    unit_contract_current() { # unit.sh 의 같은 이름 함수와 같은 계산 — 렌더링 위치만 임시 디렉터리
+    unit_contract_current() { # unit.sh 의 같은 이름 함수와 같은 계산 — closure 위치만 임시 디렉터리
       UC_DIR="$scratch/unit-contract/$1"; UC_LOCAL=""; UC_GLOBAL=""
       unit_contract_render "$1" "$UC_DIR" || return 1
-      UC_LOCAL="$(sha256_stdin < "$UC_DIR/contract.txt")"; UC_GLOBAL="$(sha256_stdin < "$UC_DIR/global.txt")"
+      UC_LOCAL="$(sha256_stdin < "$UC_DIR/local.json")"; UC_GLOBAL="$(sha256_stdin < "$UC_DIR/global.json")"
     }
     consensus_stage_accepted design || printf ' %s' "consensus_stage_accepted(design)"
     ! doc_gap_pending || printf ' %s' doc_gap_pending
@@ -800,7 +866,7 @@ case "$(review_escalation_step)" in
   WAITING_USER) stop_need_user REVIEW_ESCALATION "$(review_escalation_detail)";;
   CONTRACT_CHANGE_PENDING)
     [ -n "$(review_escalation_drift contract)" ] \
-      || stop_need_user REVIEW_CONTRACT_CHANGE_PENDING "사용자가 리뷰 에스컬레이션 $(review_escalation_field '.escalation_id') 에 CONTRACT_CHANGE 로 답했지만 계약 입력(request·design·implementation·approach·scope·units·[USER-QUESTION] 결정·conventions)이 그대로다 — 기존 계약 변경 절차(요구 변경은 request.md, 설계·구현 결정은 decisions.md [USER-QUESTION][scope=…] + 문서 반영)로 바꾼 뒤 재실행하면 기존 재합의·영향 확정 경로로 간다. 먼저 --contract-impact 로 영향 범위를 볼 수 있다. 결정 없이 새 리뷰를 원하면 --new-review-attempt. 모델 0회"
+      || stop_need_user REVIEW_CONTRACT_CHANGE_PENDING "사용자가 리뷰 에스컬레이션 $(review_escalation_field '.escalation_id') 에 CONTRACT_CHANGE 로 답했지만 계약 입력(정본·사용자 결정·conventions)이 그대로다 — 기존 계약 변경 절차(사용자 결정을 원장에 scope design|impl USER_DECISION 으로 붙이고 그 결정을 반영한 계약 초안(--contract-draft)을 수용)로 바꾼 뒤 재실행하면 기존 재합의·영향 확정 경로로 간다. 먼저 --contract-impact 로 영향 범위를 볼 수 있다. 결정 없이 새 리뷰를 원하면 --new-review-attempt. 모델 0회"
     log "CONTRACT_CHANGE 뒤 계약 입력이 바뀌었다($(review_escalation_drift contract | paste -sd, -)) — 리뷰 결정 대기를 닫고 기존 재합의·영향 확정 경로로 간다"
     review_escalation_supersede "contract changed after CONTRACT_CHANGE" || env_error "review-escalation-resume.json 갱신 실패";;
   RESOLVED)
@@ -815,16 +881,25 @@ doc_gap_pending || units_contract_preflight check
 # scope=impl 결정은 impl 지문에만 들어가므로 impl 합의 뒤 추가된 사용자 결정은 design PASS 를 무효화하지 않는다.
 # 파일명 정렬로 마지막 라운드 파일을 고르지 않는다 — 과거 round-02 PASS 가 새 round-01 BLOCK 을 가리고,
 # 문서를 고친 뒤 재실행해도 합의 루프를 건너뛰는 경로가 있었다.
-[ -f "$WORK_DIR/design.md" ] || { STAGE=design; stop_need_docs DESIGN_MISSING "$ROOT/$WORK_DIR/design.md 초안을 작성한 뒤 다시 실행"; }
+[ -f "$CONTRACT_FILE" ] || { STAGE=design; stop_need_docs DESIGN_MISSING "$ROOT/$CONTRACT_REQUEST_TXT(사용자 요구 원문)와 $ROOT/$CONTRACT_DRAFT(stage DESIGN — 템플릿 $SKILL_DIR/templates/feature-contract.toon 형식)를 작성한 뒤 다시 실행"; }
+# design 단계 게이트(G2): request·design 관계를 검증자 호출 전에 검사한다(모델 0회). 하위 절(implementation·approach·units)은 보지 않는다.
+contract_feature_id_required
+contract_rc=0; contract_stage_gate DESIGN "$CONTRACT_FEATURE_ID" || contract_rc=$?
+case "$contract_rc" in
+  0) ;;
+  1) STAGE=design; stop_need_docs CONTRACT_INVALID "계약 정본이 design 게이트(check --stage DESIGN)를 통과하지 못했다(검증자 호출 전, 모델 0회): $CONTRACT_GATE_DETAIL — --contract-draft 로 초안을 받아 고친 뒤 재실행";;
+  *) env_error "계약 design 게이트 검사 실패($CONTRACT_FILE)";;
+esac
 case "$STAGE" in
   impl|worker|review|verify|done)
     # design 진입 권한은 검증자 PASS 또는 design 에스컬레이션의 유효한 사용자 수리(USER_RESOLVED — PASS 아님, user-escalation-resume-design.json)다.
     # 사용자 수리 뒤 impl 로 넘어갔다가 재실행해도 design 검증자를 다시 부르지 않는다. 수리 뒤 입력이 또 바뀌었으면 둘 다 무효 → design 부터.
     consensus_stage_accepted design || { log "design 합의 PASS 가 현재 입력에 대해 유효하지 않음 — design 부터"; STAGE=design; };;
 esac
-# 구현 후 DOC_GAP 체크포인트가 pending 이면 impl 지문 추론보다 먼저 doc-gap 경로로 간다 — 사용자가 답을 decisions.md/approach.md 에 적으면
+# 구현 후 DOC_GAP 체크포인트가 pending 이면 impl 지문 추론보다 먼저 doc-gap 경로로 간다 — 사용자가 답을 원장에 붙이고 정본 DEC 에 반영하면
 # impl PASS 지문은 당연히 stale 이 되지만 그것은 새 구현 제안이 아니라 pending gap 의 해결이다(검증자 재승인 없음). design PASS 는 위에서 이미 확인.
-if [ "$STAGE" != design ] && doc_gap_pending; then
+# 진입 전 단계(G1 초안 거부 등으로 힌트가 preflight → design)에서 멈췄던 재실행도 design PASS 가 유효하면 같은 우선순위다 — DOC_GAP 대기 중 초안 거부 뒤 impl 재합의로 빠지지 않는다.
+if doc_gap_pending && { [ "$STAGE" != design ] || consensus_stage_accepted design; }; then
   log "DOC_GAP 재개 체크포인트 pending ($(doc_gap_next_step), origin $(doc_gap_field .origin)) — doc-gap 경로 우선"; STAGE=doc-gap
 fi
 case "$STAGE" in
@@ -982,7 +1057,7 @@ source "$SKILL_DIR/scripts/unit-run.sh"
 escalation_detail() { # target docs
   if [ "$(user_escalation_step "$1")" != WAITING_USER ]; then printf '%s' "$WORK_DIR/state.json 의 status 와 사유를 확인"; return 0; fi
   local unanswered; unanswered="$(user_escalation_unanswered "$1" | paste -sd, -)"
-  printf '%s' "사용자 결정이 최종이다 — 아래 blocker **전부**에 답을 decisions.md 에 추가하고(blocker 마다 한 줄: '- [USER-QUESTION][scope=$1][escalation=<id>] <질문·쟁점> → <답>', <질문·쟁점> 은 아래 항목의 문구 그대로, <답> 은 실제 결정으로 바꾼다 — 빈 답·'<답>' 같은 플레이스홀더·다른 scope·다른 id·질문 문구 불일치는 인정되지 않는다. 검증자 요구를 기각하는 것도 같은 형식의 답이다$( [ "$1" != impl ] || printf '%s' '. impl 결정이 특정 구현 단위에만 영향을 주면 사용자에게 그 unit 을 확인받은 뒤 escalation 태그 바로 뒤에 [units=<unit id>,…] 를 붙인다 — 그 줄은 나열한 unit 의 계약에만 들어가 다른 완료 unit 의 영향 확정을 부르지 않는다. 확정할 수 없으면 붙이지 않는다(전역 입력)')) 결정 내용을 $2 에 반영한 뒤(ASK_USER 는 문서가 발생 시점과 같으면 수리되지 않는다) 재실행하면 $1 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(USER_RESOLVED — 검증자 PASS 아님). 답이 일부만 있으면 모델 호출 0회로 다시 멈춘다. request.md·상위 문서·범위(feature-scope/implementation-units)·conventions 를 함께 바꾸면 이 우회 대상이 아니라 Round 1 부터 재합의한다. 체크포인트·리뷰 JSON 을 손으로 고치지 않는다. 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 문서 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: $(user_escalation_field "$1" '[.issues[] | "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)] | join(" ; ")')"
+  printf '%s' "사용자 결정이 최종이다 — 아래 blocker **전부**에 대해 사용자 결정을 원장 $ROOT/$DECISIONS_JOURNAL 에 USER_DECISION 한 줄씩 append 하고(blocker 마다: {\"type\":\"USER_DECISION\",\"id\":\"UD-…\",\"scope\":\"$1\",\"question\":\"<아래 항목의 질문·쟁점 문구 그대로>\",\"answer\":\"<실제 결정>\",\"link\":{\"kind\":\"ESCALATION\",\"key\":\"<blocker id>\"},\"source\":{\"kind\":\"ASK_USER_QUESTION\"},\"recorded_at\":\"<시각>\"} — '<답>' 같은 플레이스홀더·다른 scope·다른 key·질문 문구 불일치는 인정되지 않는다. 검증자 요구를 기각하는 것도 같은 형식의 답이다) 결정 내용을 $2 에 계약 초안(--contract-draft)으로 반영한 뒤(ASK_USER 는 그 절이 발생 시점과 같으면 수리되지 않는다) 재실행하면 $1 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(USER_RESOLVED — 검증자 PASS 아님). 답이 일부만 있으면 모델 호출 0회로 다시 멈춘다. request 절·상위 절·범위(파생 scope·units)·conventions 를 함께 바꾸면 이 우회 대상이 아니라 Round 1 부터 재합의한다. 체크포인트·리뷰 JSON 을 손으로 고치지 않는다. 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 계약 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: $(user_escalation_field "$1" '[.issues[] | "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)] | join(" ; ")')"
 }
 consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자 수리인지 로그에 남긴다(둘은 다른 provenance)
   [ "$(jq -r '.status // ""' "$WORK_DIR/state.json" 2>/dev/null)" != USER_RESOLVED ] \
@@ -998,28 +1073,25 @@ while :; do
       set +e; bash "$SKILL_DIR/scripts/consensus-loop.sh" design; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
-        0) consensus_exit0_note design; STAGE=impl;;
-        2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "설계 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail design 'design.md')";;
+        0) consensus_exit0_note design
+           # design 이 처음 accepted 되는 순간(PASS·USER_RESOLVED 모두 이 분기) request 절을 동결한다 — 이미 있으면 바꾸지 않는다
+           contract_request_freeze || env_error "request 동결 기록 실패($CONTRACT_STATE)"
+           STAGE=impl;;
+        2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "설계 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail design '정본의 design 절')";;
         *) env_error "consensus-loop design 실패 (exit $rc)";;
       esac;;
 
     impl)
-      { [ -f "$WORK_DIR/implementation.md" ] && [ -f "$WORK_DIR/approach.md" ] && units_manifest_present; } \
-        || stop_need_docs IMPL_DOCS_MISSING "합의된 design.md 기반으로 $ROOT/$WORK_DIR/implementation.md(무엇)·approach.md(어떻게, REQUIRED/DELEGATED)·implementation-units.json(구현 단위, schemas/implementation-units.schema.json) 작성 후 재실행"
-      # 구현 단위 manifest 는 합의 입력이므로 검증자를 부르기 전에 형식을 확정한다 (오케스트레이터 문서 오류 → NEED_DOCS)
-      units_manifest_valid_file "$UNITS_MANIFEST_FILE" \
-        || stop_need_docs IMPL_DOCS_MISSING "$ROOT/$UNITS_MANIFEST_FILE 형식 오류 — schemas/implementation-units.schema.json: version 1, units ≥1, unit 마다 id(순번-kebab, 유일, 배열 순서대로 증가)·title·goal·requirements≥1·scope(files/new_file_roots, canonical, 하나 이상)·references≥1·targeted_test(비어 있지 않음) 필수, 그 외 필드(depends_on/priority/parallel 등) 금지"
-      # unit references 는 계약 의존의 유일한 근거다 — 가리키는 절이 없거나 모호한 manifest 로 검증자를 부르지 않는다(모델 0회).
-      bad_refs="$(units_unresolved_references "$UNITS_MANIFEST_FILE" | paste -sd';' -)"
-      if [ -n "$bad_refs" ]; then
-        if ls "$WORK_DIR"/units/*/worker-before.tree >/dev/null 2>&1 || ls "$WORK_DIR"/units/*/done.json >/dev/null 2>&1; then
-          stop_need_user UNIT_CONTRACT_IMPACT_REQUIRED "이미 워커가 진행한 피처인데 unit references 를 현재 문서에서 해석할 수 없다 — '영향 없음'으로 넘어가지 않는다(모델 호출 0회): $bad_refs. 삭제·개명된 heading 을 복구하거나 references 를 정확한 절로 고친 뒤 재실행"
-        fi
-        stop_need_docs IMPL_DOCS_MISSING "implementation-units.json 의 references 가 문서의 절을 정확히 가리키지 않는다: $bad_refs. references 는 'implementation.md#<heading>' / 'approach.md#<heading>' / 'design.md#<heading>'(heading 텍스트 또는 slug, 문서 안에서 유일) 형식이어야 한다 — 러너가 그 절의 본문으로 unit 별 계약 변경을 판정한다. 고친 뒤 재실행"
-      fi
-      # material decision 의 근거 인용(`<경로>:L<n>`)이 가리키는 파일을 검증자 호출 전에 확인한다 — 경로만 본다(줄 범위·내용은 보지 않는다, 모델 0회).
-      bad_cites="$(impl_doc_citation_violations | awk 'NR <= 20' | paste -sd';' -)" || env_error "구현 문서 인용 경로 검사 실패"
-      [ -z "$bad_cites" ] || stop_need_docs IMPL_DOCS_MISSING "implementation.md·approach.md 의 근거 인용이 가리키는 파일을 확인할 수 없다(검증자 호출 전, 모델 0회): $bad_cites. 인용은 저장소 상대 경로(또는 합의 문서 이름)로 지금 있는 파일이나 feature-scope 가 만드는 파일을 가리켜야 하고, 같은 이름의 파일이 여럿이면 전체 경로로 적는다 — 근거를 실제로 다시 열어 확인한 뒤 고치고 재실행"
+      # 구현 계약은 정본의 IMPL 절이다 — 설계만 합의된 정본(stage DESIGN)이면 오케스트레이터가 초안으로 IMPL 레코드를 더한다. 검증자를 부르기 전에 전체를 검사한다(모델 0회).
+      [ "$(contract_stage)" = IMPL ] \
+        || stop_need_docs IMPL_DOCS_MISSING "합의된 설계의 정본(stage DESIGN)에 구현 계약이 없다 — feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-draft 로 초안($ROOT/$CONTRACT_DRAFT)을 받아 implementation·approach·units 레코드를 더하고 stage IMPL 로 올린 뒤 재실행(템플릿 $SKILL_DIR/templates/feature-contract.toon)"
+      contract_feature_id_required
+      contract_rc=0; contract_stage_gate IMPL "$CONTRACT_FEATURE_ID" || contract_rc=$?
+      case "$contract_rc" in
+        0) ;;
+        1) stop_need_docs CONTRACT_INVALID "계약 정본이 impl 게이트(check --stage IMPL)를 통과하지 못했다(검증자 호출 전, 모델 0회): $CONTRACT_GATE_DETAIL — --contract-draft 로 초안을 받아 고친 뒤 재실행";;
+        *) env_error "계약 impl 게이트 검사 실패($CONTRACT_FILE)";;
+      esac
       set +e; bash "$SKILL_DIR/scripts/consensus-loop.sh" impl; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
@@ -1031,7 +1103,7 @@ while :; do
              doc_gap_supersede "impl 재합의로 밑바탕 문서가 다시 확정됨" || env_error "doc-gap-resume.json 갱신 실패"
            fi
            STAGE=worker;;
-        2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "구현 문서 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail impl 'implementation.md/approach.md')";;
+        2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "구현 문서 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail impl '정본의 implementation·approach 절')";;
         *) env_error "consensus-loop impl 실패 (exit $rc)";;
       esac;;
 
@@ -1039,8 +1111,26 @@ while :; do
       if [ -n "$BRANCH" ] && [ "$(git rev-parse --abbrev-ref HEAD)" != "$BRANCH" ]; then
         git rev-parse --verify -q "$BRANCH" >/dev/null && git checkout "$BRANCH" || git checkout -b "$BRANCH"
       fi
-      # 피처 범위 manifest 는 워커 진입 전에 있어야 한다 — write-set 검사·리뷰 diff·승인 지문의 기준.
-      feature_scope_present || stop_need_docs SCOPE_MISSING "implementation.md 의 변경·생성 파일 목록을 $FEATURE_SCOPE_FILE ({version:1, files:[...], new_file_roots:[...]}) 로 작성 후 재실행"
+      # 실행 projection(feature-scope.json·implementation-units.json)은 계약 정본에서 만든다(설계 4.9) — write-set 검사·리뷰 diff·승인 지문의 기준.
+      # lock 이 없으면 결과가 다를 때 원본을 다시 쓴다. lock 이 있으면 원본·lock 을 쓰지 않고, 결과가 원본과 다르면 그 파일의 기존 사유로 멈춘다(재생성으로 가리지 않는다).
+      contract_feature_id_required
+      projection_dir="$WORK_DIR/.projection"
+      # DOC_GAP 범위 확장으로 적용된 경로(설계 4.9·4.11)는 projection 에 합집합으로 들어간다 — 확장이 쓴 원본·lock 과 같은 바이트가 된다
+      mkdir -p "$projection_dir" && doc_gap_scope_extensions_json > "$projection_dir/scope-extensions.json" || env_error "적용된 범위 확장 목록 기록 실패"
+      projection_ext=""; [ "$(jq 'length' "$projection_dir/scope-extensions.json")" = 0 ] || projection_ext="$projection_dir/scope-extensions.json"
+      projection_out="$(contract_project "$projection_dir" "$projection_ext" 2>&1)" && projection_rc=0 || projection_rc=$?
+      case "$projection_rc" in
+        0) ;;
+        2) stop_need_docs CONTRACT_INVALID "계약 정본에서 실행 projection 을 만들 수 없다(워커 호출 전, 모델 0회): $(printf '%s' "$projection_out" | awk 'NR <= 20' | paste -sd' ' -) — --contract-draft 로 초안을 받아 고친 뒤 재실행";;
+        *) env_error "계약 projection 생성 실패: $projection_out";;
+      esac
+      for projection_pair in "$FEATURE_SCOPE_FILE|$FEATURE_SCOPE_LOCK|SCOPE_MANIFEST_CHANGED" "$UNITS_MANIFEST_FILE|$UNITS_MANIFEST_LOCK|UNITS_MANIFEST_CHANGED"; do
+        projection_file="${projection_pair%%|*}"; projection_lock="${projection_pair#*|}"; projection_reason="${projection_lock#*|}"; projection_lock="${projection_lock%|*}"
+        ! cmp -s "$projection_dir/$(basename "$projection_file")" "$projection_file" || continue
+        [ ! -f "$projection_lock" ] || stop_need_user "$projection_reason" "$(basename "$projection_file") 가 지금 계약 정본의 projection 과 다르다 — 워커 진입 때 확정한 $(basename "$projection_lock") 뒤에 원본을 손으로 고쳤거나, 계약의 unit·IMP changes·targeted test 가 바뀌었다. 원본·lock 을 다시 쓰지 않았다. 의도한 범위·분할 변경이면 lock 을 지우고 재실행(impl 재합의 후 새 lock 확정 — spec 이 그대로인 unit 의 완료 체크포인트는 유지된다), 아니면 계약·원본을 lock 당시로 되돌린 뒤 재실행. 어느 쪽이 맞는지 파이프라인이 정하지 않는다"
+        cp "$projection_dir/$(basename "$projection_file")" "$projection_file.tmp" && mv "$projection_file.tmp" "$projection_file" || env_error "projection 기록 실패: $projection_file"
+        log "계약 projection 갱신: $projection_file"
+      done
       feature_scope_valid_file "$FEATURE_SCOPE_FILE" || env_error "feature-scope.json 형식 오류 — version $FEATURE_SCOPE_VERSION, files/new_file_roots 중 하나 이상, canonical 상대 경로(선행 ./ · 후행 / · '..' 금지)"
       # 원본을 lock 사본으로 확정한다. 이미 lock 이 있는데 원본과 다르면 사용자가 범위를 바꾼 것 — 어느 쪽이 맞는지 파이프라인이 정하지 않는다.
       # set -e 아래에서는 `f; rc=$?` 가 f 실패 시 바로 종료한다 — if/else 로 받아야 stop_need_user 에 도달한다
@@ -1062,8 +1152,7 @@ while :; do
       fi
       # ---------- 구현 단위 직렬 실행 ----------
       # manifest 검증 → unit scope ⊆ 전체 범위(lock) → lock 확정 → units 순서대로 run_unit → 결과 합치기. 러너는 순서를 바꾸거나 건너뛰지 않는다.
-      units_manifest_present || stop_need_docs IMPL_DOCS_MISSING "$ROOT/$UNITS_MANIFEST_FILE 이 없다 — implementation.md 의 구현 범위를 기능 단위 unit 으로 나눠 작성 후 재실행(impl 재합의)"
-      units_manifest_valid_file "$UNITS_MANIFEST_FILE" || stop_need_docs IMPL_DOCS_MISSING "$ROOT/$UNITS_MANIFEST_FILE 형식 오류 — schemas/implementation-units.schema.json 참고 후 재실행(impl 재합의)"
+      units_manifest_valid_file "$UNITS_MANIFEST_FILE" || env_error "$ROOT/$UNITS_MANIFEST_FILE(계약 projection) 형식 오류 — schemas/implementation-units.schema.json(version $UNITS_MANIFEST_VERSION)과 다르다"
       outside="$(units_scope_outside_global "$UNITS_MANIFEST_FILE" "$FEATURE_SCOPE_LOCK")"
       [ -z "$outside" ] || stop_need_docs IMPL_DOCS_MISSING "unit scope 가 feature-scope.lock.json 범위 밖($(printf '%s' "$outside" | paste -sd, -)) — unit scope 는 전체 범위의 부분집합이어야 한다. implementation-units.json(또는 feature-scope.json) 을 고친 뒤 재실행(impl 재합의)"
       if lock_units_manifest; then :; else
@@ -1074,9 +1163,13 @@ while :; do
         esac
       fi
       log "구현 단위 lock: $UNITS_MANIFEST_LOCK ($(jq -r '[.units[].id] | length' "$UNITS_MANIFEST_LOCK") units: $(unit_ids | paste -sd' ' -))"
-      # lock 기준으로 references 를 다시 확인하고(아직 시작하지 않은 unit 포함), 영향 확정이 필요한 unit 을 워커 호출 전에 정리한다 — 모델 0회
-      bad_refs="$(units_unresolved_references "$UNITS_MANIFEST_LOCK" | paste -sd';' -)"
-      [ -z "$bad_refs" ] || stop_need_user UNIT_CONTRACT_IMPACT_REQUIRED "unit references 를 현재 문서에서 해석할 수 없다 — '영향 없음'으로 넘어가지 않는다(모델 호출 0회): $bad_refs. 삭제·개명된 heading 을 복구하거나 references 를 정확한 절로 고친 뒤 재실행(manifest 를 고치면 impl 재합의)"
+      # G2: 워커 진입 전 계약 전체를 기준선 tree 위에서 다시 검사하고(근거 줄 범위·targeted test argv 경로), 영향 확정이 필요한 unit 을 워커 호출 전에 정리한다 — 모델 0회
+      contract_rc=0; contract_stage_gate IMPL "$CONTRACT_FEATURE_ID" "$(cat "$WORK_DIR/worker-baseline.tree")" || contract_rc=$?
+      case "$contract_rc" in
+        0) ;;
+        1) stop_need_docs CONTRACT_INVALID "계약 정본이 워커 진입 게이트(check --stage IMPL --baseline-tree)를 통과하지 못했다(워커 호출 전, 모델 0회): $CONTRACT_GATE_DETAIL — --contract-draft 로 초안을 받아 고친 뒤 재실행";;
+        *) env_error "계약 워커 진입 게이트 검사 실패($CONTRACT_FILE)";;
+      esac
       units_contract_preflight apply
       unit_check_policy_preflight
       for unit_id in $(unit_ids); do
@@ -1099,7 +1192,7 @@ while :; do
       gap_reason=UNDECIDED; [ "$(doc_gap_field '.origin')" != review ] || gap_reason=REVIEW_DOC_GAP
       # 수리된 단계(WORKER_PENDING/REVIEW_PENDING)라도 provenance 다섯 조건이 지금 깨져 있으면(답 삭제·frozen 문서 변경·밑바탕 PASS 무효) 모델 0회로 멈춘다
       if [ "$gap_step" != WAITING_USER ] && ! doc_gap_resolved_current; then
-        stop_need_user DOC_GAP_SCOPE_EXCEEDED "사용자 해결 체크포인트($gap_step)의 provenance 가 현재 상태와 맞지 않는다 — 수리 뒤 approach.md/decisions.md 를 다시 고침(수리 시점에 고정한 지문과 불일치), 답 줄 삭제, implementation.md/units/scope 변경, decisions.md 기존 줄 수정, 또는 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED) 무효. 이미 고정된 체크포인트에는 새 승인 지문을 묵시적으로 발급하지 않는다 — 해당 변경을 수리 시점 상태로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 치우고 재실행(impl 재합의). 자동 복구 없음"
+        stop_need_user DOC_GAP_SCOPE_EXCEEDED "사용자 해결 체크포인트($gap_step)의 provenance 가 현재 상태와 맞지 않는다 — 수리 뒤 계약 정본을 다시 고침(수리 시점에 고정한 지문과 불일치), 답 결정 없음, gap 해결 범위(현재 gap key 를 가진 DEC 의 추가·수정) 밖의 정본 변경, 원장 기존 줄 변경, 또는 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED) 무효. 이미 고정된 체크포인트에는 새 승인 지문을 묵시적으로 발급하지 않는다 — 해당 변경을 수리 시점 상태로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 치우고 재실행(impl 재합의). 자동 복구 없음"
       fi
       # 범위 확장 요청은 사용자 답을 기다리는(WAITING_USER) unit 워커 gap 에만 받는다 — 이미 수리된 체크포인트 위의 요청을 조용히 무시하거나 적용하지 않는다(모델 0회)
       if [ "$gap_step" != WAITING_USER ] && [ -f "$DOC_GAP_SCOPE_EXT_FILE" ]; then
@@ -1110,10 +1203,10 @@ while :; do
           unanswered="$(doc_gap_unanswered)"
           if [ -n "$unanswered" ]; then
             log "사용자 결정 대기 중 — 답 없는 gap: $(printf '%s' "$unanswered" | paste -sd, -)"; doc_gap_report
-            stop_need_user "$gap_reason" "구현 중 발견된 미결정 사항 — 사용자 결정이 최종이며 검증자·디자이너를 다시 부르지 않는다. 각 gap 의 답을 decisions.md 에 '- [USER-QUESTION][scope=impl][<tag>] <질문> → <답>'(빈 답 불가) 으로 기록하고 approach.md 에 그 결정을 최소한으로 반영한 뒤 재실행.$(doc_gap_scope_extension_hint) 답 없는 gap: $(printf '%s' "$unanswered" | paste -sd, -). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")')"
+            stop_need_user "$gap_reason" "구현 중 발견된 미결정 사항 — 사용자 결정이 최종이며 검증자·디자이너를 다시 부르지 않는다. 각 gap 의 답을 원장($ROOT/$DECISIONS_JOURNAL)에 USER_DECISION 한 줄로 붙이고(scope impl, link {kind, key} = 아래 항목의 kind·gap key, 빈 답·플레이스홀더 불가) 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 gap key 를 넣은 초안(--contract-draft)으로 정본에 반영한 뒤 재실행.$(doc_gap_scope_extension_hint) 답 없는 gap: $(printf '%s' "$unanswered" | paste -sd, -). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); link: \(.link_kind) \(.key))"] | join(" ; ")')"
           fi
           doc_gap_approach_synced \
-            || stop_need_user "$gap_reason" "모든 gap 에 답은 있지만 approach.md 가 DOC_GAP 발생 시점과 같다 — 사용자 결정을 approach.md 에 반영(동기화)한 뒤 재실행. 러너·디자이너가 대신 쓰지 않는다"
+            || stop_need_user "$gap_reason" "모든 gap 에 답은 있지만 정본에 반영되지 않았다 — gap key($(doc_gap_field '[.gaps[].key] | join(", ")'))마다 그 key 를 resolved_gap_refs 에 가진 approach DEC 가 gap 기록 뒤 추가·수정돼야 한다($(_doc_gap_sync_json | jq -r '[.violations[] | select(.rule == "DOC_GAP_UNSYNCED") | .message] | join(" ; ")')). 사용자 결정을 DEC 에 반영한 초안을 수용(동기화)한 뒤 재실행. 러너·디자이너가 대신 쓰지 않는다"
           doc_gap_source_unchanged \
             || stop_need_user DOC_GAP_SOURCE_CHANGED "사용자 결정을 기다리는 동안 source worktree 가 DOC_GAP 발생 시점 tree($(doc_gap_field '.source_tree'))와 달라졌다 — 기존 리뷰·워커 결과를 조용히 재사용하지 않는다. 변경을 확인한 뒤 ① 그 tree 로 명시적으로 되돌리고 재실행하거나 ② 변경을 유지하려면 doc-gap-resume.json 을 치우고 재실행(새 리뷰가 필요). 자동 원복 없음"
           # unit 워커 gap 의 범위 확장(요청 파일 또는 적용 중인 기록): 답·동기화·source tree 확인 뒤, 해결 범위 검사 전에 러너가 manifest 를 고친다(모델 0회).
@@ -1123,21 +1216,21 @@ while :; do
           else
             case $? in
               1) ;;
-              2) stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청을 적용할 수 없다(모델 호출 0회, manifest·체크포인트 단계는 그대로 WAITING_USER) — $DOC_GAP_EXT_DETAIL. 허용되는 것은 이 unit 워커 gap 의 unit(과 진행 흔적 없는 뒤 unit)의 scope 에 정확한 파일 경로를 더하는 것뿐이고, 그 목록은 사용자가 확인한 것으로 gap 답 줄(질문 문구 그대로·실제 결정) 끝의 [scope-ext=<unit id>:<경로>,…] 와 같아야 한다. 요청($DOC_GAP_SCOPE_EXT_FILE)이나 답 줄(decisions.md 는 새 줄 추가)을 고쳐 재실행하거나, 범위·분할 자체를 바꿔야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음";;
+              2) stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청을 적용할 수 없다(모델 호출 0회, manifest·체크포인트 단계는 그대로 WAITING_USER) — $DOC_GAP_EXT_DETAIL. 허용되는 것은 이 unit 워커 gap 의 unit(과 진행 흔적 없는 뒤 unit)의 scope 에 정확한 파일 경로를 더하는 것뿐이고, 그 목록은 사용자가 확인한 것으로 gap 의 답 USER_DECISION(질문 문구 그대로·실제 결정)의 scope_extension 과 같아야 한다. 요청($DOC_GAP_SCOPE_EXT_FILE)을 고치거나 답 레코드를 원장에 새로 붙여 재실행하거나, 범위·분할 자체를 바꿔야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음";;
               3) stop_need_user DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE "범위에 더하려는 파일에 이 피처가 만들지 않은 변경이 있다(워커 기준선 → gap 시점, 모델 호출 0회, 확장 미적용) — $DOC_GAP_EXT_DETAIL. 누가 바꿨는지(다른 세션·사용자) 확인하기 전에는 이 피처의 범위로 가져오지 않는다. 변경의 소유자를 확인한 뒤 ① 그 변경을 정리(커밋·이동)하고 기준선과 같게 만든 뒤 재실행하거나 ② 그 파일을 요청에서 빼고 재실행. 자동 원복 없음";;
               *) env_error "DOC_GAP 범위 확장 기록·적용 실패${DOC_GAP_EXT_DETAIL:+ — $DOC_GAP_EXT_DETAIL} — doc-gap-resume.json 의 scope_extension 과 manifest 를 손으로 고치지 않는다(재실행하면 기록된 해시로 이어 간다)";;
             esac
           fi
-          # 해결 범위 밖 변경(implementation.md/units/scope 변경, decisions.md 기존 줄 삭제·수정)은 gap 해결이 아니라 새 제안 — 사용자 해결 경로로 우회하지 않는다.
+          # 해결 범위 밖 변경(gap key 를 가진 DEC 가 아닌 정본 변경, 원장 기존 줄 변경)은 gap 해결이 아니라 새 제안 — 사용자 해결 경로로 우회하지 않는다.
           # 여기부터 확정(doc_gap_accept) 전까지는 체크포인트를 바꾸지 않는다: 어느 검사에서 멈추든 WAITING_USER 그대로라 사용자가 고친 뒤 같은 체크포인트로 재실행할 수 있다.
           if doc_gap_accept_precheck; then :; else
             case $? in
-              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "gap 해결 범위(approach.md 반영 + decisions.md 추가 + 러너가 적용한 범위 확장) 밖의 impl 입력이 바뀌었다(implementation.md/implementation-units.json/feature-scope.json 변경 또는 decisions.md 기존 줄 삭제·수정). 사용자 해결 경로로는 impl 재합의를 우회할 수 없다 — 의도한 새 구현 제안이면 doc-gap-resume.json 을 치우고 재실행(impl 재합의), 아니면 그 문서를 gap 발생 시점으로 되돌리고 재실행.$(doc_gap_scope_extension_hint)";;
+              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "gap 해결 범위(현재 gap key 를 가진 approach DEC 의 추가·수정 + 원장 append + 러너가 적용한 범위 확장) 밖의 정본 변경이 있다($(_doc_gap_sync_json | jq -r '[.violations[] | select(.rule == "DOC_GAP_SCOPE_EXCEEDED") | .message] | join(" ; ")') — 기준 스냅샷 $(doc_gap_field '.contract_base')) 또는 원장 기존 줄이 바뀌었다. 사용자 해결 경로로는 impl 재합의를 우회할 수 없다 — 의도한 새 구현 제안이면 doc-gap-resume.json 을 치우고 재실행(impl 재합의), 아니면 정본을 gap 발생 시점으로 되돌리는 초안을 수용한 뒤 재실행.$(doc_gap_scope_extension_hint)";;
               *) env_error "doc-gap-resume.json 의 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED)이 유효하지 않음 — 체크포인트·consensus-impl.json·user-escalation-resume-impl.json 을 손으로 고치지 않는다";;
             esac
           fi
           # 리뷰 gap(review-gap 워커 경로): 지문을 고정하기 **전에** 완료 unit 을 후보 상태로 검사한다(doc_gap_repair_preflight — 체크포인트는 읽기만).
-          # gap 해결(approach.md 반영)이 그 gap 과 연결되지 않은 unit 의 계약까지 바꿨으면 그 unit 의 완료는 유효하지 않고 review-gap 워커는 그 unit 을 다시 구현하지 않는다.
+          # gap 해결(DEC 반영)이 그 gap 과 연결되지 않은 unit 의 계약까지 바꿨으면 그 unit 의 완료는 유효하지 않고 review-gap 워커는 그 unit 을 다시 구현하지 않는다.
           # 먼저 고정하고 검사하면 안내대로 절을 되돌리거나 tag 를 보완해도 고정된 지문과 달라 재시도가 막힌다(feature 073) — 실패는 WAITING_USER 인 채 모델 0회로 돌려준다.
           gap_fp=""
           if [ -z "$gap_unit" ] && [ -n "$gap_review" ] && [ -f "$UNITS_MANIFEST_LOCK" ]; then
@@ -1145,21 +1238,21 @@ while :; do
               case $? in
                 2)
                   if [ "$DOC_GAP_PREFLIGHT_KIND" = DOC_GAP_LOCATION_UNRESOLVED ]; then
-                    stop_need_user DOC_GAP_LOCATION_UNRESOLVED "이 체크포인트의 gap(현재 gap, 또는 gap 해결로 바뀐 approach.md 절에 적힌 tag 의 gap) 위치를 파일 경로로 확정할 수 없다 — 유효하지 않은 완료 unit 이 없어도 위치를 모르는 gap 의 해결은 승인하지 않는다. '무관한 unit 의 계약 변경'으로 단정하지 않고, 경로를 추정하거나 저장소를 검색하지도 않는다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. ① 그 절 변경이 이 gap 의 해결이 아니면 절을 gap 발생 시점으로 되돌리고 재실행 ② 위치가 확정된 다른 gap 의 해결이면 그 gap 의 tag 를 절에 적고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다 ③ 위치를 확정할 수 없는 gap 의 해결로만 설명되는 절이거나 유효하지 않은 unit 없이 현재 gap 의 위치만 미확정이면 러너가 연결을 정할 수 없다: 사용자 확인 뒤 명시적으로 재시작(doc-gap-resume.json 을 옮기고 재실행 → impl 재합의). 자동 원복·자동 재합의 없음"
+                    stop_need_user DOC_GAP_LOCATION_UNRESOLVED "이 체크포인트의 gap(현재 gap, 또는 gap 해결로 바뀐 DEC 가 가진 key 의 gap) 위치를 파일 경로로 확정할 수 없다 — 유효하지 않은 완료 unit 이 없어도 위치를 모르는 gap 의 해결은 승인하지 않는다. '무관한 unit 의 계약 변경'으로 단정하지 않고, 경로를 추정하거나 저장소를 검색하지도 않는다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. ① 그 DEC 변경이 이 gap 의 해결이 아니면 DEC 를 gap 발생 시점으로 되돌리고 재실행 ② 위치가 확정된 다른 gap 의 해결이면 그 gap 의 key 를 resolved_gap_refs 에 넣고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다 ③ 위치를 확정할 수 없는 gap 의 해결로만 설명되는 DEC 이거나 유효하지 않은 unit 없이 현재 gap 의 위치만 미확정이면 러너가 연결을 정할 수 없다: 사용자 확인 뒤 명시적으로 재시작(doc-gap-resume.json 을 옮기고 재실행 → impl 재합의). 자동 원복·자동 재합의 없음"
                   fi
-                  stop_need_user DOC_GAP_SCOPE_EXCEEDED "DOC_GAP($(doc_gap_field '[.gaps[].key] | join(",")')) 해결 과정에서 그 gap 으로 설명되지 않는 완료 unit 의 계약 변경이 있다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ approach.md 절 변경 가운데 ⓒ 그 절 본문에 gap tag($(doc_gap_field '[.gaps[] | "[" + .tag + "]"] | join(" / ")'))가 적힌 절에만 적용된다. ① 의도하지 않은 변경이면 그 절을 gap 발생 시점으로 되돌리고 재실행 ② gap 해결로 고친 절인데 표시만 빠졌으면 그 절에 해당 tag 를 적고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다(체크포인트를 치울 필요 없음) ③ gap 과 무관하게 의도한 변경이면 새 구현 제안이다: doc-gap-resume.json 을 옮기고 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음";;
+                  stop_need_user DOC_GAP_SCOPE_EXCEEDED "DOC_GAP($(doc_gap_field '[.gaps[].key] | join(",")')) 해결 과정에서 그 gap 으로 설명되지 않는 완료 unit 의 계약 변경이 있다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ 결정(DEC) 변경 가운데 ⓒ 그 DEC 의 resolved_gap_refs 에 gap key($(doc_gap_field '[.gaps[] | "[" + .key + "]"] | join(" / ")'))가 있는 것에만 적용된다. ① 의도하지 않은 변경이면 그 DEC 를 gap 발생 시점으로 되돌리고 재실행 ② gap 해결로 고친 DEC 인데 key 만 빠졌으면 resolved_gap_refs 에 해당 key 를 넣고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다(체크포인트를 치울 필요 없음) ③ gap 과 무관하게 의도한 변경이면 새 구현 제안이다: doc-gap-resume.json 을 옮기고 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음";;
                 *) env_error "DOC_GAP 수리 사전 검사 실패(후보 상태 구성·unit 계약 진단) — 체크포인트는 바뀌지 않았다";;
               esac
             fi
           fi
           if doc_gap_accept "$gap_fp"; then :; else
             case $? in
-              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "사전 검사 뒤 gap 해결 범위 밖의 impl 입력이 바뀌었다(implementation.md/implementation-units.json/feature-scope.json 변경 또는 decisions.md 기존 줄 삭제·수정·답 삭제) — 체크포인트는 WAITING_USER 그대로다. 되돌리고 재실행";;
-              3) stop_need_user DOC_GAP_SCOPE_EXCEEDED "사전 검사와 확정 사이에 impl 입력(approach.md/decisions.md)이 바뀌었다 — 검사하지 않은 문서의 지문을 고정하지 않는다(체크포인트는 WAITING_USER 그대로). 편집을 마친 뒤 재실행";;
+              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "사전 검사 뒤 gap 해결 범위 밖의 정본·원장 변경이 생겼다 — 체크포인트는 WAITING_USER 그대로다. 되돌리고 재실행";;
+              3) stop_need_user DOC_GAP_SCOPE_EXCEEDED "사전 검사와 확정 사이에 impl 입력(정본·원장)이 바뀌었다 — 검사하지 않은 문서의 지문을 고정하지 않는다(체크포인트는 WAITING_USER 그대로). 편집을 마친 뒤 재실행";;
               *) env_error "doc-gap-resume.json 수리 기록 실패 — 체크포인트·consensus-impl.json·user-escalation-resume-impl.json 을 손으로 고치지 않는다";;
             esac
           fi
-          log "DOC_GAP 사용자 결정 확인 ($(doc_gap_field '[.gaps[].key] | join(",")')) — approach 동기화·source tree 불변 — 검증자·디자이너 없이 워커로"
+          log "DOC_GAP 사용자 결정 확인 ($(doc_gap_field '[.gaps[].key] | join(",")')) — DEC 동기화·source tree 불변 — 검증자·디자이너 없이 워커로"
           continue;;
         WORKER_PENDING)
           if [ -n "$gap_unit" ]; then
@@ -1167,14 +1260,14 @@ while :; do
             log "unit $gap_unit 부터 워커 재개(앞선 완료 unit 은 건너뜀)"; STAGE=worker; continue
           fi
           if [ -z "$gap_review" ]; then
-            # verify 의 worker-fix 가 낸 미결정: 결정이 approach.md 에 반영됐으므로 verify 로 돌아가 테스트 → 필요하면 worker-fix 가 다시 돈다
+            # verify 의 worker-fix 가 낸 미결정: 결정이 정본 DEC 에 반영됐으므로 verify 로 돌아가 테스트 → 필요하면 worker-fix 가 다시 돈다
             # 빠른 검사가 설정돼 있으면 review 로 간다 — 이 미결정은 리뷰 전 빠른 검사 수정(worker-check-fix)이 낸 것일 수 있고(아직 승인이 없다),
             # verify 의 worker-fix 가 낸 것이어도 수정된 코드는 검사 → 리뷰를 다시 지나야 한다. 미설정이면 종전대로 verify(승인 지문이 stale 이면 거기서 review 로).
             doc_gap_set_step RESOLVED || env_error "doc-gap-resume.json 갱신 실패"
             if fast_check_configured; then STAGE=review; else STAGE=verify; fi
             continue
           fi
-          # gap 해결(approach.md 반영)이 그 gap 과 연결되지 않은 unit 의 계약까지 바꿨으면 그 unit 의 완료는 더 이상 유효하지 않다(unit_contract_drift_covered) —
+          # gap 해결(DEC 반영)이 그 gap 과 연결되지 않은 unit 의 계약까지 바꿨으면 그 unit 의 완료는 더 이상 유효하지 않다(unit_contract_drift_covered) —
           # review-gap 워커는 그 unit 을 다시 구현하지 않으므로 워커·리뷰어를 부르기 전에 모델 0회로 멈춘다.
           # 새로 수리되는 체크포인트는 WAITING_USER 의 사전 검사를 통과해야만 여기 온다. 이 검사는 이미 WORKER_PENDING 으로 고정된 체크포인트(이 수정 이전에 고정된 것,
           # 고정 뒤 unit 산출물이 바뀐 것)를 같은 기준으로 다시 본다 — 지문은 이미 고정돼 있으므로 여기서 문서를 고치는 복구는 없다(묵시적으로 새 지문을 발급하지 않는다).
@@ -1182,7 +1275,7 @@ while :; do
             gap_diag="$(doc_gap_units_diagnosis)" || env_error "완료 unit 진단 실패"
             if doc_gap_diagnosis_classify "$gap_diag"; then :; else
               [ "$?" -eq 2 ] || env_error "완료 unit 진단 분류 실패"
-              stop_need_user "$DOC_GAP_PREFLIGHT_KIND" "이미 수리된(WORKER_PENDING — 지문 고정) DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'))에서 gap 으로 설명되지 않는 완료 unit 이 있다(모델 호출 0회). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ approach.md 절 변경 가운데 ⓒ 그 절 본문에 gap tag($(doc_gap_field '[.gaps[] | "[" + .tag + "]"] | join(" / ")'))가 적힌 절에만 적용된다. 이 체크포인트의 지문은 수리 시점 문서에 고정돼 있다 — 문서를 더 고치면 고정된 지문과 달라져 provenance 불일치로 멈춘다(새 지문을 묵시적으로 발급하지 않는다). ① unit 산출물(units/<id>/)이 수리 뒤 바뀌었으면 원 상태로 되돌리고 재실행 ② 문서를 고쳐야 하면 사용자 확인 뒤 명시적으로 재시작(doc-gap-resume.json 을 옮기고 재실행 → impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음"
+              stop_need_user "$DOC_GAP_PREFLIGHT_KIND" "이미 수리된(WORKER_PENDING — 지문 고정) DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'))에서 gap 으로 설명되지 않는 완료 unit 이 있다(모델 호출 0회). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ 결정(DEC) 변경 가운데 ⓒ 그 DEC 의 resolved_gap_refs 에 gap key($(doc_gap_field '[.gaps[] | "[" + .key + "]"] | join(" / ")'))가 있는 것에만 적용된다. 이 체크포인트의 지문은 수리 시점 문서에 고정돼 있다 — 문서를 더 고치면 고정된 지문과 달라져 provenance 불일치로 멈춘다(새 지문을 묵시적으로 발급하지 않는다). ① unit 산출물(units/<id>/)이 수리 뒤 바뀌었으면 원 상태로 되돌리고 재실행 ② 문서를 고쳐야 하면 사용자 확인 뒤 명시적으로 재시작(doc-gap-resume.json 을 옮기고 재실행 → impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음"
             fi
           fi
           # 리뷰 DOC_GAP: review-gap 워커 1회. 재시작 안전성 — 이 gap 의 워커가 이미 끝났다고 **증명될 때만** 재호출 없이 리뷰로 간다.
@@ -1210,7 +1303,7 @@ while :; do
           write_state doc-gap RUNNING "" "review-gap worker ($(basename "$gap_review"))"
           log "=== review-gap 워커: DOC_GAP 사용자 결정 + 같은 리뷰의 FIX_CODE 를 함께 구현 ($(basename "$gap_review")) ==="
           RUN_TAG=review-gap REVIEW_FILE="$gap_review" DOC_GAP_REVIEW="$gap_review" \
-            GAP_CONTEXT="$(printf '리뷰 JSON: %s\n리뷰 당시 diff: %s\n\n미결정 항목과 사용자 결정:\n%s' "$gap_review" "$(dirname "$gap_review")/diff-round-$(printf '%02d' "$(doc_gap_field '.round')").patch" "$(doc_gap_prompt_block)")" \
+            GAP_CONTEXT="$(printf 'Review JSON: %s\nDiff at review time: %s\n\nUndecided items and user decisions:\n%s' "$gap_review" "$(dirname "$gap_review")/diff-round-$(printf '%02d' "$(doc_gap_field '.round')").patch" "$(doc_gap_prompt_block)")" \
             NATIVE_WORKER_SITE=review-gap run_worker worker-review-gap.md
           # run_worker 가 돌아왔다 = 모든 게이트·세션 수용을 지난 유효한 DONE 이다(UNDECIDED 는 새 체크포인트를 쓰고 거기서 멈춘다).
           # 결과 파일 해시·after tree 를 식별자와 함께 고정한 뒤에 단계를 넘긴다 — 두 기록 사이에서 죽어도 다음 실행이 위 판정으로 재사용한다.
@@ -1259,7 +1352,7 @@ while :; do
         3)
           # 리뷰어 DOC_GAP: 사용자 결정. 루프가 doc-gap-resume.json(WAITING_USER, 리뷰·source tree 포함)을 남겼다 — impl 재합의 없음.
           log "리뷰어 DOC_GAP — 사용자 결정 필요:"; doc_gap_report
-          stop_need_user REVIEW_DOC_GAP "리뷰어가 구현 중 미결정 solution shape 를 보고함($(jq -r '.issues' "$WORK_DIR/state.json")) — 사용자 결정이 최종이며 검증자·디자이너·impl 재합의 없이 review-gap 워커 1회(DOC_GAP 결정 + 같은 리뷰의 FIX_CODE $(jq -r '[.issues[] | select(.action=="FIX_CODE") | .id] | join(",")' "$(jq -r '.review' "$WORK_DIR/state.json")")) → 리뷰로 간다. 각 issue 의 답을 decisions.md 에 '- [USER-QUESTION][scope=impl][<tag>] <질문> → <답>' 으로 기록하고 approach.md 에 반영한 뒤 재실행(tag 는 항목에 표기된 값 그대로 — 보통 review-issue=<id>, 앞선 gap 과 id 가 겹치면 @N 이 붙는다). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); refs: \(.refs|join(", ")); impact: \(.impact); tag: \(.tag))"] | join(" ; ")')";;
+          stop_need_user REVIEW_DOC_GAP "리뷰어가 구현 중 미결정 solution shape 를 보고함($(jq -r '.issues' "$WORK_DIR/state.json")) — 사용자 결정이 최종이며 검증자·디자이너·impl 재합의 없이 review-gap 워커 1회(DOC_GAP 결정 + 같은 리뷰의 FIX_CODE $(jq -r '[.issues[] | select(.action=="FIX_CODE") | .id] | join(",")' "$(jq -r '.review' "$WORK_DIR/state.json")")) → 리뷰로 간다. 각 issue 의 답을 원장($ROOT/$DECISIONS_JOURNAL)에 USER_DECISION(scope impl, link {kind REVIEW_ISSUE, key <gap key>}) 한 줄로 붙이고 그 결정을 담은 approach DEC(resolved_gap_refs 에 그 gap key)를 초안으로 정본에 반영한 뒤 재실행(gap key 는 항목에 표기된 값 그대로 — 보통 issue id, 앞선 gap 과 겹치면 @N 이 붙는다). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); refs: \(.refs|join(", ")); impact: \(.impact))"] | join(" ; ")')";;
         4)
           # 리뷰어 출력 계약 위반: 승인도 수정 요청도 아니다. 루프가 원본·진단·입력 지문을 reviews/invalid-review.json 에 남겼고 재실행은 리뷰어 0회다.
           [ "$(doc_gap_next_step)" != REVIEW_PENDING ] || doc_gap_mark_review_progressed || env_error "doc-gap-resume.json 갱신 실패"
@@ -1338,11 +1431,11 @@ while :; do
           # 기존 worker-fix 프롬프트(세션 계약 지문에 포함 — 바꾸지 않는다)의 ${TEST_LOG} 로 진단 묶음을 넘긴다. 수정 뒤 기존 승인은 무효 → 재리뷰 → verify 재진입 시 재검증.
           rv_diag="${CHECK_LOG%.log}.diag.log"
           {
-            echo "[RISK VERIFY DIAGNOSTICS] 러너가 만든 진단 묶음이다. 리뷰 승인 뒤 프로젝트의 위험도별 추가 검증(${RISK_VERIFY_CMD:-})이 위반을 보고했다(risk_level $rv_level, 전체 테스트는 아직 실행 전)."
-            echo "수정 규칙: 진단이 가리키는 문제만 코드에서 고친다. 검증을 통과시키거나 피하려고 검증 명령·검증 스크립트·규칙/설정 파일을 고치거나 검증을 건너뛰게 만들지 않는다. 다만 합의 문서(implementation.md · approach.md)가 명시적으로 요구하고 feature-scope.json 범위 안에 있는 규칙·설정 파일 변경은 정상 구현이다(그대로 구현한다). 합의 문서의 계약과 검증 규칙이 충돌하면 임의로 정하지 말고 UNDECIDED 로 보고한다. 수정이 제품 정책·설계 결정을 요구하면 임의로 정하지 말고 UNDECIDED 로 보고한다."
-            echo "실행한 검증: $(jq -c '.checks // []' "$CHECK_RECORD")"
-            echo "검증 출력 원본: $CHECK_LOG"
-            ! check_plan_enabled || echo "검사 계획(어떤 검사가 언제 도는지·선언된 규칙 경로): $WORK_DIR/check-plan.json — 필요할 때만 본다."
+            echo "[RISK VERIFY DIAGNOSTICS] Diagnostic bundle built by the runner. After review approval, the project risk-based extra verification (${RISK_VERIFY_CMD:-}) reported violations (risk_level $rv_level; the full test has not run yet)."
+            echo "Fix rules: fix only the problems the diagnostics point at, in code. Do not edit the verification command · verification script · rule/config files, or make the verification skip, to pass or avoid it. However, a rule/config file change that the agreed documents (implementation · approach sections) explicitly require and that is inside the feature-scope.json scope is normal implementation (implement it as is). If the agreed contract and a verification rule conflict, do not decide at will; report UNDECIDED. If the fix requires a product policy or design decision, do not decide at will; report UNDECIDED."
+            echo "Verifications run: $(jq -c '.checks // []' "$CHECK_RECORD")"
+            echo "Raw verification output: $CHECK_LOG"
+            ! check_plan_enabled || echo "Check plan (which checks run when · declared rule paths): $WORK_DIR/check-plan.json — look at it only when needed."
             echo
             check_digest_section "$CHECK_LOG" "$([ ! -f "$(check_digest_path "$CHECK_LOG")" ] || check_digest_path "$CHECK_LOG")" || :
           } > "$rv_diag.tmp" && mv "$rv_diag.tmp" "$rv_diag" || env_error "위험도별 검증 진단 묶음 기록 실패: $rv_diag"
@@ -1396,9 +1489,9 @@ while :; do
           || log "[WARN] 최종 테스트·린트 출력 요약을 만들지 못했다 — 원본 로그로 진행: $test_log"
         if [ -n "$CHECK_DIGEST" ] && check_digest_failure_located "$CHECK_DIGEST"; then
           verify_fix_log="${test_log%.log}.diag.log"
-          { echo "[VERIFY DIAGNOSTICS] 러너가 만든 진단 묶음이다. 리뷰 승인 뒤 전체 테스트·린트가 실패했다(TEST_CMD 다음 LINT_CMD 순서, 같은 로그)."
-            echo "실행: TEST_CMD=$TEST_CMD / LINT_CMD=$LINT_CMD = FAIL (exit $rc) — 출력 원본: $test_log"
-            ! check_plan_enabled || echo "검사 계획(어떤 검사가 언제 도는지·선언된 규칙 경로): $WORK_DIR/check-plan.json — 필요할 때만 본다."
+          { echo "[VERIFY DIAGNOSTICS] Diagnostic bundle built by the runner. After review approval, the full test and lint failed (TEST_CMD then LINT_CMD, same log)."
+            echo "Run: TEST_CMD=$TEST_CMD / LINT_CMD=$LINT_CMD = FAIL (exit $rc) — raw output: $test_log"
+            ! check_plan_enabled || echo "Check plan (which checks run when · declared rule paths): $WORK_DIR/check-plan.json — look at it only when needed."
             echo
             check_digest_section "$test_log" "$CHECK_DIGEST" || :
           } > "$verify_fix_log.tmp" && mv "$verify_fix_log.tmp" "$verify_fix_log" || env_error "최종 검증 진단 묶음 기록 실패: $verify_fix_log"

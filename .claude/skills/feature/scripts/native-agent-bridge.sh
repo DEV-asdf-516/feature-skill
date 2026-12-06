@@ -35,7 +35,7 @@ NATIVE_EXIT_REQUIRED=42
 NATIVE_EXIT_REJECTED=43
 NATIVE_REQUEST_VERSION=1
 NATIVE_SESSION_LEDGER_VERSION=1
-NATIVE_MANAGED_MARKER='# managed-by: feature-skill native-agent — 직접 고치지 않는다(config.sh 의 모델·effort 로 러너가 다시 쓴다)'
+NATIVE_MANAGED_MARKER='# managed-by: feature-skill native-agent — do not edit by hand (the runner rewrites it from the model and effort in config.sh)'
 
 native_dir() { printf '%s' "$PROJECT_ROOT/$WORK_DIR/native-agent"; }
 native_pending_file() { printf '%s' "$(native_dir)/pending.json"; }
@@ -636,7 +636,7 @@ native_role_payload() { # prompt conv schema
     schema_json="$(jq -c . "$3")" || return 1
     p="$p
 [OUTPUT CONTRACT]
-마지막 응답은 아래 JSON Schema 를 만족하는 JSON 객체 하나뿐이어야 한다 — 앞뒤 설명·머리말·코드 펜스 없이 객체만. Shell 이 이 스키마와 기존 계약 검사로 그대로 검증하며, 어긋난 출력은 고쳐 쓰지 않고 거부한다.
+Your final response MUST be exactly one JSON object that satisfies the JSON Schema below — only the object, with no explanation, preamble or code fence before or after it. The Shell validates it as is against this schema and the existing contract checks, and rejects a mismatching output without rewriting it.
 $schema_json
 [/OUTPUT CONTRACT]"
   fi
@@ -665,10 +665,10 @@ native_prepare() { # mode ROLE session label prompt conv schema
   pre_state="$(native_pre_collect_json)" || return 1
   role_payload="$(native_role_payload "$prompt" "$conv" "$schema")" || return 1
   { printf 'FEATURE-NATIVE-REQUEST %s\n' "$req"
-    printf '[feature-skill 인계 요청 — request_id %s / role %s / worktree_root %s]\n' "$id" "$role" "$PROJECT_ROOT"
-    printf '이 요청 하나만 수행한다. 아래 역할 프롬프트의 모든 상대 경로(%s/… 포함)는 worktree_root 기준이다 — 파일 도구에는 worktree_root 를 붙인 절대 경로를 쓰고, Bash 는 매 호출을 "cd %s && …" 로 시작한다. worktree_root 밖(원본 저장소 포함)의 파일은 만들거나 고치지 않는다. 하위 Agent·백그라운드 작업·git commit/push 금지.\n' "$WORK_DIR" "$PROJECT_ROOT"
+    printf '[feature-skill handoff request — request_id %s / role %s / worktree_root %s]\n' "$id" "$role" "$PROJECT_ROOT"
+    printf 'Perform only this one request. Every relative path in the role prompt below (including %s/…) is relative to worktree_root — use absolute paths prefixed with worktree_root for file tools, and start every Bash call with "cd %s && …". Do not create or edit files outside worktree_root (including the origin repository). No sub-Agents, background jobs or git commit/push.\n' "$WORK_DIR" "$PROJECT_ROOT"
     # 재개된 Agent 는 이전 턴의 파일 읽기 기록을 잃는다(2.1.330 실측: 재개 턴의 Edit 가 "File has not been read yet" 로 실패했는데도 완료를 보고) — 매 요청에 명시한다.
-    printf '파일을 고치기 전에는 이번 요청 안에서 그 파일을 다시 Read 한다(이전 요청에서 읽은 기록은 이어지지 않는다). 도구 호출이 오류로 끝났으면 원인을 고쳐 다시 수행하고, 끝내 반영하지 못한 변경을 완료로 보고하지 않는다.\n'
+    printf 'Before editing a file, Read it again within this request (read records from earlier requests do not carry over). If a tool call ends in an error, fix the cause and retry, and do not report a change you could not apply as done.\n'
     printf '[/FEATURE-NATIVE-REQUEST]\n\n'
     printf '%s\n' "$role_payload"
   } > "$payload_file.tmp" && mv "$payload_file.tmp" "$payload_file" || return 1
@@ -938,6 +938,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
     # Node 실행 파일 조회도 config.sh 를 평가한 이 프로세스(PATH 변경 포함)에서, 실행한 디렉터리(프로젝트 루트) 기준으로 한다 — 설치기는 결과만 받는다.
     if (cd "$_prep_cwd" && command -v "${CODEX_APP_SERVER_NODE_BIN:-node}" >/dev/null 2>&1); then _node_found=1; else _node_found=0; fi
     printf '[native-agents] effective CODEX_APP_SERVER_NODE_FOUND=%s\n' "$_node_found"
+    # 찾은 실행 파일의 major(읽지 못하면 빈 값) — 설치기가 Node.js 18+ 를 판정한다. 같은 프로세스·같은 디렉터리 기준이다.
+    _node_major=""
+    if [ "$_node_found" = 1 ]; then _node_major="$(cd "$_prep_cwd" && "${CODEX_APP_SERVER_NODE_BIN:-node}" -p 'process.versions.node.split(".")[0]' 2>/dev/null)" || _node_major=""; fi
+    printf '[native-agents] effective CODEX_APP_SERVER_NODE_MAJOR=%s\n' "$_node_major"
     _rc=0; native_definitions_ensure_all || _rc=1
     echo "[native-agents] agent 정의 디렉터리: $(native_agents_dir) (CLAUDE_BACKEND=${CLAUDE_BACKEND:-native})"
     printf '%s' "$NATIVE_PREP_REPORT"

@@ -76,7 +76,7 @@ grep -q '^  \[OK\]' "$TMP/state/DOCGAP.out" || fail "A: case-07 이 [OK] 가 아
 T="$(ls -d "$TMP"/wr-DOCGAP/run.*/case-07-doc-gap-no-new-decision)"
 grep -q 'NEED_USER (UNDECIDED)' "$T/run.log" || fail "A: run_worker 가 NEED_USER(UNDECIDED)=exit 2 로 끝나지 않음 — $T/run.log"
 [ "$(jq -r .next_step "$T/.agent-work/doc-gap-resume.json")" = WAITING_USER ] || fail "A: doc-gap-resume.json 이 WAITING_USER 가 아님"
-[ "$(jq -r '.gaps[0].tag' "$T/.agent-work/doc-gap-resume.json")" = "worker-gap=01-summary#1" ] || fail "A: gap tag 불일치: $(jq -c .gaps "$T/.agent-work/doc-gap-resume.json")"
+[ "$(jq -r '.gaps[0] | "\(.key) \(.link_kind)"' "$T/.agent-work/doc-gap-resume.json")" = "01-summary#1 WORKER_GAP" ] || fail "A: gap tag 불일치: $(jq -c .gaps "$T/.agent-work/doc-gap-resume.json")"
 ck="$T/.agent-work/consensus-impl.json"
 [ "$(jq -r .next_step "$ck")" = PASS ] && [ "$(jq -r .target "$ck")" = impl ] || fail "A: consensus-impl.json 이 impl PASS 체크포인트가 아님"
 [ "$(jq -r .version "$ck")" = "$(grep -E '^CONSENSUS_CHECKPOINT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2)" ] || fail "A: 체크포인트 포맷 버전 불일치"
@@ -107,9 +107,10 @@ in_cfg "$T" consensus_pass_current impl && fail "C: 리뷰가 BLOCK 인데 conse
 in_cfg "$T" impl_docs_accepted && fail "C: 리뷰가 BLOCK 인데 impl_docs_accepted 가 true"
 in_cfg "$T" doc_gap_base_consensus_valid && fail "C: 리뷰가 BLOCK 인데 doc_gap_base_consensus_valid 가 true"
 cp "$T/$review.keep" "$T/$review"
-printf '\n## 추가\n' >> "$T/.agent-work/implementation.md"
-in_cfg "$T" consensus_pass_current impl && fail "C: implementation.md 가 바뀌었는데 impl PASS 지문이 유효함"
-pass "C. provenance 가드 불변: 위조 리뷰·바뀐 impl 입력에서 consensus_pass_current / impl_docs_accepted / doc_gap_base_consensus_valid 전부 false"
+# impl 입력 변경: 오케스트레이터가 원장에 impl scope 사용자 결정을 하나 더하면 impl 지문이 바뀐다(정본·원장이 impl 합의 입력이다)
+jq -nc '{type:"USER_DECISION", id:"UD-901", scope:"impl", question:"Smoke impl input change?", answer:"Yes.", source:{kind:"USER_MESSAGE"}, recorded_at:"2026-01-01T00:00:00+0000"}' >> "$T/.agent-work/decisions.jsonl"
+in_cfg "$T" consensus_pass_current impl && fail "C: impl 입력(원장 impl 결정)이 바뀌었는데 impl PASS 지문이 유효함"
+pass "C. provenance 가드 불변: 위조 리뷰·바뀐 impl 입력(원장 impl 결정)에서 consensus_pass_current / impl_docs_accepted / doc_gap_base_consensus_valid 전부 false"
 
 # ===== D: usage summary (usage_summary 재사용, provider 중립 라벨) =====
 summary="$(grep '^  합계:' "$TMP/state/DOCGAP.out")"

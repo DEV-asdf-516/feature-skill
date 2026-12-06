@@ -9,66 +9,61 @@
 # =============================================================
 # 구현 후 DOC_GAP 재개 체크포인트 — $WORK_DIR/doc-gap-resume.json
 #   impl consensus 는 최초 워커 진입 전의 사전 게이트다. 그 뒤 워커(unit)·리뷰어·review-gap 워커가 발견한 DOC_GAP/USER_DECISION 은
-#   impl 재합의로 돌아가지 않고 사용자에게 직접 간다: NEED_USER → 사용자가 decisions.md + approach.md 에 결정 기록 → 검증자·디자이너 없이 워커 → 리뷰.
+#   impl 재합의로 돌아가지 않고 사용자에게 직접 간다: NEED_USER → 오케스트레이터가 원장(decisions.jsonl)에 USER_DECISION 을 붙이고 정본 DEC 에 반영(초안 수용) → 검증자·디자이너 없이 워커 → 리뷰.
 #   사용자 결정이 그 gap 의 최종 결정이며 validator PASS 와는 다른 provenance 다 — consensus-impl.json 을 위조하거나 PASS 지문을 덮어쓰지 않는다.
-#   대신 이 파일이 "이미 PASS 한 impl 문서(base_consensus_review) + 사용자가 답한 gap + 동기화된 approach" 의 지문(resolved_impl_fingerprint)을 들고,
+#   대신 이 파일이 "이미 PASS 한 impl 계약(base_consensus_review) + 사용자가 답한 gap + 동기화된 DEC" 의 지문(resolved_impl_fingerprint)을 들고,
 #   러너는 consensus_pass_current impl 이 stale 이어도 그 지문이 현재 입력과 같으면 impl 단계로 되돌리지 않는다(impl_docs_accepted).
 #   next_step: WAITING_USER(사용자 답 전 — 모델 호출 0회) → WORKER_PENDING(답·동기화·source tree 확인 + 리뷰 gap 이면 완료 unit 사전 검사 통과) → REVIEW_PENDING(review-gap 워커 완료) → RESOLVED.
 #   gaps[].paths 는 그 gap 의 구조화된 파일 경로(워커 undecided 의 paths / 리뷰 issue 의 code_refs), gaps[].location 은 표시용 원문이다. unit 연결 판정은 paths 만 쓴다(doc_gap_links).
 #     paths 는 덧붙인 필드라 포맷 버전은 그대로다 — paths 가 없는 옛 기록은 doc_gap_links 의 제한된 legacy 해석으로 읽는다.
-#   gaps[].tag 는 decisions.md 의 답 줄이 달아야 하는 태그다: `- [USER-QUESTION][scope=impl][<tag>] <질문> → <답>`
-#     리뷰어 issue  → review-issue=<issue id>          워커 undecided → worker-gap=<unit id | review-gap>#<n>
-#     기록 시점에 그 tag 가 이미 쓰였으면 "@2", "@3" … 이 붙는다(_doc_gap_unique_tags) — 다른 리뷰의 같은 issue id·다시 1 부터인 워커 번호가 앞 gap 과 섞이지 않는다.
-#   prior_gaps[] 는 이 체크포인트 이전에 해결된 gap 의 기록이다(원본 origin/review/review_sha256/attempt/round/unit_id, key·tag·질문·위치, 사용자 답 줄, 그 해결의 입력 지문).
+#   gaps[].key(= gaps[].tag) 는 gap key 다 — 답 USER_DECISION 의 link.key, 정본 DEC 의 resolved_gap_refs 가 이 값을 그대로 쓴다(design 4.7·4.11).
+#     리뷰어 issue  → link REVIEW_ISSUE, key <issue id>          워커 undecided → link WORKER_GAP, key <unit id | review-gap>#<n>
+#     기록 시점에 그 key 가 이미 쓰였으면 "@2", "@3" … 이 붙는다(_doc_gap_unique_tags) — 다른 리뷰의 같은 issue id·다시 1 부터인 워커 번호가 앞 gap 과 섞이지 않는다.
+#     gaps[].issue 는 원래 id(리뷰 issue id / <unit|review-gap>#<n>), gaps[].link_kind 는 답이 달 link.kind 다.
+#   prior_gaps[] 는 이 체크포인트 이전에 해결된 gap 의 기록이다(원본 origin/review/review_sha256/attempt/round/unit_id, key·tag·질문·위치, 사용자 답 레코드, 그 해결의 입력 지문).
 #     해결 사슬이 유효한 동안(doc_gap_resolved_current) 새 gap 기록이 앞 기록을 이어 붙인다. 필드는 덧붙이기만 했으므로 포맷 버전은 그대로다(없는 필드는 빈 값으로 읽는다).
 #   review_sha256 은 기록 시점 리뷰 JSON 의 내용 해시, worker_run 은 review-gap 워커 실행 기록이다(아래 doc_gap_worker_identity).
-#   기존 [USER-QUESTION][scope=impl] 의미는 그대로다(impl 지문에 들어가고 design PASS 를 깨지 않는다). 태그가 붙은 줄만 pending gap 의 답으로 인정한다.
+#   답은 원장의 USER_DECISION(scope=impl, link 가 그 gap 의 kind·key, 비어 있지 않고 플레이스홀더가 아닌 답 — 여러 개면 마지막)이다(doc_gap_answer_line).
+#   v2: md 해시 대신 gap 기록 때의 정본 스냅샷(contract_base = doc-gap-contract-base.json, contract_base_sha)과 원장 prefix(journal_lines·journal_prefix_sha256)를 든다.
 # =============================================================
 DOC_GAP_RESUME="$WORK_DIR/doc-gap-resume.json"
-DOC_GAP_RESUME_VERSION=1
-_doc_gap_docs_hash() { _fingerprint_files "$WORK_DIR/implementation.md" "$WORK_DIR/approach.md" "$WORK_DIR/decisions.md" | sha256_stdin; }
-_doc_gap_approach_hash() { if [ -f "$WORK_DIR/approach.md" ]; then sha256_stdin < "$WORK_DIR/approach.md"; else printf 'MISSING'; fi; }
-# 해결 과정에서 바뀌어도 되는 것은 approach.md 와 decisions.md 의 **추가** 뿐이다. 그 밖의 impl 입력(implementation.md·implementation-units.json·feature-scope.json)은
-# gap 기록 시점 그대로여야 한다 — 바뀌었으면 gap 해결이 아니라 새 구현 제안이므로 사용자 해결 경로로 우회할 수 없다(impl 재합의).
-_doc_gap_frozen_hash() { _fingerprint_files "$WORK_DIR/implementation.md" "$WORK_DIR/implementation-units.json" "$WORK_DIR/feature-scope.json" | sha256_stdin; }
-_doc_gap_decisions_lines() { if [ -f "$WORK_DIR/decisions.md" ]; then wc -l < "$WORK_DIR/decisions.md" | tr -d ' '; else echo 0; fi; }
-_doc_gap_decisions_prefix_hash() { # n → decisions.md 앞 n 줄의 해시
-  # n=0(gap 기록 시점에 decisions.md 가 비어 있음)은 빈 prefix 다 — BSD head 는 -n 0 을 오류로 거부하므로 따로 다룬다(해시는 빈 입력의 것으로 같다)
-  if [ ! -f "$WORK_DIR/decisions.md" ]; then printf 'MISSING'; elif [ "$1" -eq 0 ]; then printf '' | sha256_stdin; else head -n "$1" "$WORK_DIR/decisions.md" | sha256_stdin; fi
+DOC_GAP_RESUME_VERSION=2
+DOC_GAP_CONTRACT_BASE="$WORK_DIR/doc-gap-contract-base.json"
+# 범위 확장의 기준 지문: 실행 projection 원본 두 개(구현 단위 manifest·피처 범위). 계약 정본의 해결 범위는 gap-sync 가 본다.
+_doc_gap_manifests_hash() { _fingerprint_files "$WORK_DIR/implementation-units.json" "$WORK_DIR/feature-scope.json" | sha256_stdin; }
+_doc_gap_journal_prefix_sha() { # n → 원장 앞 n 줄의 해시
+  # n=0(gap 기록 시점에 원장이 비어 있음)은 빈 prefix 다 — BSD head 는 -n 0 을 오류로 거부하므로 따로 다룬다(해시는 빈 입력의 것으로 같다)
+  if [ "$1" -eq 0 ]; then printf '' | sha256_stdin; elif [ -f "$DECISIONS_JOURNAL" ]; then head -n "$1" "$DECISIONS_JOURNAL" | sha256_stdin; else printf 'MISSING'; fi
 }
-# 해결 범위 검사: frozen 문서 불변 + decisions.md 는 기록 시점 내용을 prefix 로 유지(append-only). 0 = OK, 1 = 범위 밖 변경.
-#   예외는 하나다: 이 체크포인트에서 러너가 적용을 끝낸 범위 확장(scope_extension APPLIED)의 결과 상태 — 그 gap 의 답 줄이 승인 때 그대로일 때만(아래 범위 확장 절).
+_doc_gap_journal_prefix_ok() {
+  local n; n="$(doc_gap_field '.journal_lines')"
+  [ "$(contract_journal_lines)" -ge "$n" ] && [ "$(_doc_gap_journal_prefix_sha "$n")" = "$(doc_gap_field '.journal_prefix_sha256')" ]
+}
+# gap 기록 때의 정본 스냅샷 대비 현재 정본의 동기화 판정(design 4.11) → {synced, violations[{rule: DOC_GAP_SCOPE_EXCEEDED|DOC_GAP_UNSYNCED, …}]}
+_doc_gap_sync_json() { contract_gap_sync "$(doc_gap_field '.contract_base')" "$(doc_gap_field '[.gaps[].key] | join(",")')"; }
+# 해결 범위 검사: 정본 변경이 전부 현재 gap key 를 가진 DEC 의 추가·수정이고(그 밖의 절·삭제는 범위 밖), 원장은 기록 시점 내용을 prefix 로 유지(append-only). 0 = OK, 1 = 범위 밖 변경.
 #   승계된 확장 기록의 사슬이 끊겼으면(_doc_gap_ext_chain_ok) 어느 경우든 범위 밖이다.
 doc_gap_resolution_scope_ok() {
-  local fz; fz="$(_doc_gap_frozen_hash)"
-  if [ "$fz" != "$(doc_gap_field '.frozen_docs_hash')" ]; then _doc_gap_ext_applied_current "$fz" || return 1; fi
   _doc_gap_ext_chain_ok || return 1
-  local n; n="$(doc_gap_field '.decisions_lines')"
-  [ "$(_doc_gap_decisions_lines)" -ge "$n" ] && [ "$(_doc_gap_decisions_prefix_hash "$n")" = "$(doc_gap_field '.decisions_prefix_hash')" ]
+  _doc_gap_journal_prefix_ok || return 1
+  _doc_gap_sync_json | jq -e 'all(.violations[]; .rule != "DOC_GAP_SCOPE_EXCEEDED")' >/dev/null
 }
-# tag 유일화: 리뷰어 issue id(R-01 …)는 리뷰마다, 워커 미결정 번호(#1 …)는 호출마다 다시 1 부터라 서로 다른 gap 이 같은 tag 를 가질 수 있다.
-#   그러면 앞 gap 의 답 줄이 새 gap 의 답으로 읽히고(사용자에게 묻지 않고 진행), 앞 gap 의 approach 절 표시가 새 gap 의 해결로 인정된다.
-#   기록 시점에 그 tag 가 이미 쓰였으면(decisions.md·approach.md 에 "[tag]" 가 있거나 앞선 해결 기록·같은 묶음의 앞 항목이 같은 tag) "@2", "@3" … 을 붙인다.
-#   key(리뷰어 issue id / <unit|review-gap>#<n>)는 그대로다 — 사용자가 적을 tag 는 항상 체크포인트·중단 사유에 표기된 값이다.
-_doc_gap_tag_taken() { # tag taken-json
-  jq -e --arg t "$1" 'index($t) != null' <<< "$2" >/dev/null 2>&1 && return 0
-  # 파이프를 쓰지 않는다: 러너는 pipefail 이라 `cat … | grep -q` 는 grep 이 첫 일치에서 끝날 때 cat 이 SIGPIPE(141)로 죽어 '쓰이지 않음'으로 뒤집힌다(큰 문서에서 tag 중복).
-  local f
-  for f in "$WORK_DIR/decisions.md" "$WORK_DIR/approach.md"; do
-    [ -f "$f" ] || continue
-    if grep -qF -- "[$1]" "$f"; then return 0; fi
-  done
-  return 1
+# key 유일화: 리뷰어 issue id(R-01 …)는 리뷰마다, 워커 미결정 번호(#1 …)는 호출마다 다시 1 부터라 서로 다른 gap 이 같은 key 를 가질 수 있다.
+#   그러면 앞 gap 의 답이 새 gap 의 답으로 읽히고(사용자에게 묻지 않고 진행), 앞 gap 을 덮은 DEC 가 새 gap 의 해결로 인정된다.
+#   기록 시점에 그 key 가 이미 쓰였으면(원장 링크 key·정본 resolved_gap_refs — gap-keys-taken — 이거나 앞선 해결 기록·같은 묶음의 앞 항목이 같은 key) "@2", "@3" … 을 붙인다.
+#   gaps[].issue 는 원래 id 그대로다 — 사용자가 답에 달 key 는 항상 체크포인트·중단 사유에 표기된 값이다.
+_doc_gap_tag_taken() { # key taken-json
+  jq -e --arg t "$1" 'index($t) != null' <<< "$2" >/dev/null 2>&1
 }
 _doc_gap_unique_tags() { # gaps-json prior-json → gaps-json
   local gaps="$1" taken n i=0 tag cand k
-  taken="$(jq -c '[.[].tag]' <<< "$2")" || return 1
+  taken="$(jq -c --argjson used "$(contract_gap_keys_taken)" '[.[].tag] + $used' <<< "$2")" || return 1
   n="$(jq 'length' <<< "$gaps")" || return 1
   while [ "$i" -lt "$n" ]; do
     tag="$(jq -r --argjson i "$i" '.[$i].tag' <<< "$gaps")" || return 1
     cand="$tag"; k=1
     while _doc_gap_tag_taken "$cand" "$taken"; do k=$((k + 1)); cand="$tag@$k"; done
-    gaps="$(jq -c --argjson i "$i" --arg t "$cand" '.[$i].tag=$t' <<< "$gaps")" || return 1
+    gaps="$(jq -c --argjson i "$i" --arg t "$cand" '.[$i].tag=$t | .[$i].key=$t' <<< "$gaps")" || return 1
     taken="$(jq -c --arg t "$cand" '. + [$t]' <<< "$taken")" || return 1
     i=$((i + 1))
   done
@@ -76,7 +71,7 @@ _doc_gap_unique_tags() { # gaps-json prior-json → gaps-json
 }
 # 지금 체크포인트(해결된 상태로 유효함을 호출자가 확인)의 gap 을 해결 기록으로 바꿔 기존 prior_gaps 뒤에 붙인다 → JSON 배열.
 #   항목마다 원본(origin·review 경로·review 내용 해시·attempt·round·unit_id·워커 결과 경로), 이슈 ID(key·tag), 질문·선택지·근거·코드 위치(location 원문 + 구조화된 paths),
-#   사용자 결정(그 시점 decisions.md 의 답 줄 원문), 그 해결을 고정한 impl 입력 지문을 함께 든다 — 여러 번의 미결정이 이어져도 앞 기록을 덮지 않는다.
+#   사용자 결정(그 시점 원장의 답 USER_DECISION canonical JSON), 그 해결을 고정한 impl 입력 지문을 함께 든다 — 여러 번의 미결정이 이어져도 앞 기록을 덮지 않는다.
 _doc_gap_carry_prior() {
   local answers='{}' tag rsha
   while IFS= read -r tag; do
@@ -86,14 +81,14 @@ _doc_gap_carry_prior() {
   # 사후에 만든 해시는 리뷰 발생 시점의 내용을 증명하지 못하므로, 그 기록은 검증 근거 없는 상태로 남아 doc_gap_prior_valid_tags 가 인정하지 않는다.
   rsha="$(doc_gap_field '.review_sha256 // ""')"
   jq -c --argjson ans "$answers" --arg rsha "$rsha" '
-    . as $c | [(.prior_gaps // [])[], (.gaps[] | ({key, tag, question, options, refs, location, impact,
+    . as $c | [(.prior_gaps // [])[], (.gaps[] | ({key, tag, issue, link_kind, question, options, refs, location, impact,
       origin:$c.origin, review:$c.review, review_sha256:$rsha, attempt:$c.attempt, round:$c.round, unit_id:$c.unit_id, result:$c.result,
       answer:($ans[.tag] // ""), resolved_impl_fingerprint:$c.resolved_impl_fingerprint, resolved_at:$c.updated_at}
       + (if (.paths|type)=="array" then {paths} else {} end)))]' "$DOC_GAP_RESUME"   # paths 는 기록에 있을 때만 넘긴다 — 없던 기록에 사후로 만들어 넣지 않는다
 }
 # 앞선 해결(prior_gaps) 가운데 지금도 연결이 확인되는 것의 tag → JSON 배열. 하나라도 어긋난 항목은 조용히 빠진다(그 해결로는 계약 변경을 덮지 않는다 — fail closed).
 #   · unit 워커 gap(unit_id 있음)이 아니다(그 unit 은 다시 돌았다 — 해결 예외의 근거가 아니라 이력이다)
-#   · 사용자 결정: 기록된 답 줄 원문(answer)이 있고, 그 tag 의 답 줄이 지금도 decisions.md 에 그 원문 그대로 있다
+#   · 사용자 결정: 기록된 답(answer — USER_DECISION canonical JSON)이 있고, 그 key 의 답이 지금도 원장에서 그 레코드 그대로다
 #   · 원본 리뷰(리뷰 DOC_GAP): 기록된 내용 해시(review_sha256)가 있고, 기록된 경로의 리뷰 JSON 이 그 내용 그대로이며 그 리뷰에 그 이슈 ID 의 DOC_GAP 이 있다
 #   검증 근거(answer·review_sha256)가 없는 기록은 인정하지 않는다 — 확인할 수 없는 이력이 계약 변경을 정당화하지 않는다. origin 이 review/worker 가 아닌 기록도 같다.
 doc_gap_prior_valid_tags() {
@@ -109,7 +104,7 @@ doc_gap_prior_valid_tags() {
     case "$(jq -r '.origin // ""' <<< "$row")" in
       review)
         [ -n "$rsha" ] && [ -f "$review" ] && [ "$(sha256_stdin < "$review")" = "$rsha" ] || continue
-        jq -e --arg k "$(jq -r '.key // ""' <<< "$row")" 'any(.issues[]?; .id==$k and .action=="DOC_GAP")' "$review" >/dev/null 2>&1 || continue;;
+        jq -e --arg k "$(jq -r '.issue // .key // ""' <<< "$row")" 'any(.issues[]?; .id==$k and .action=="DOC_GAP")' "$review" >/dev/null 2>&1 || continue;;
       worker) ;;   # verify 의 worker-fix·review-gap 워커 미결정: 원본은 리뷰가 아니다 — 사용자 결정 원문 일치가 근거다
       *) continue;;
     esac
@@ -139,15 +134,17 @@ _doc_gap_write() { # gaps-json origin review attempt round unit_id result source
   if doc_gap_resolved_current; then prior="$(_doc_gap_carry_prior)" || return 1; prior_ext="$(_doc_gap_ext_carry_prior)" || return 1; fi
   gaps="$(_doc_gap_unique_tags "$1" "$prior")" || return 1
   if [ -n "$3" ] && [ -f "$3" ]; then review_sha="$(sha256_stdin < "$3")" || return 1; fi
-  local n; n="$(_doc_gap_decisions_lines)"
+  # 동기화·해결 범위의 기준: gap 기록 때의 정본 바이트 그대로의 스냅샷(design 4.11)
+  cp "$CONTRACT_FILE" "$DOC_GAP_CONTRACT_BASE.tmp" && mv "$DOC_GAP_CONTRACT_BASE.tmp" "$DOC_GAP_CONTRACT_BASE" || return 1
+  local n; n="$(contract_journal_lines)"
   jq -n --argjson v "$DOC_GAP_RESUME_VERSION" --argjson gaps "$gaps" --argjson prior "$prior" --arg review_sha "$review_sha" --arg origin "$2" --arg review "$3" --arg attempt "${4:-0}" --arg round "${5:-0}" \
-    --arg unit "$6" --arg result "$7" --arg tree "$8" --arg docs "$(_doc_gap_docs_hash)" --arg approach "$(_doc_gap_approach_hash)" \
+    --arg unit "$6" --arg result "$7" --arg tree "$8" --arg cbase "$DOC_GAP_CONTRACT_BASE" --arg csha "$(contract_file_sha "$DOC_GAP_CONTRACT_BASE")" \
     --arg base "$base_review" --arg base_round "$base_round" --arg base_fp "$base_fp" --arg base_kind "$base_kind" --arg gap_fp "$(consensus_pass_fingerprint impl)" \
-    --arg frozen "$(_doc_gap_frozen_hash)" --arg dl "$n" --arg dh "$(_doc_gap_decisions_prefix_hash "$n")" --arg now "$(date '+%FT%T%z')" --argjson pext "$prior_ext" \
+    --arg manifests "$(_doc_gap_manifests_hash)" --arg jl "$n" --arg jh "$(_doc_gap_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" --argjson pext "$prior_ext" \
     '{version:$v, origin:$origin, next_step:"WAITING_USER", review:$review, review_sha256:$review_sha, attempt:($attempt|tonumber), round:($round|tonumber), unit_id:$unit, result:$result,
-      gaps:$gaps, prior_gaps:$prior, source_tree:$tree, docs_fingerprint:$docs, approach_hash:$approach,
+      gaps:$gaps, prior_gaps:$prior, source_tree:$tree, contract_base:$cbase, contract_base_sha:$csha,
       base_kind:$base_kind, base_consensus_review:$base, base_consensus_round:($base_round|tonumber), base_pass_fingerprint:$base_fp, gap_impl_fingerprint:$gap_fp,
-      frozen_docs_hash:$frozen, decisions_lines:($dl|tonumber), decisions_prefix_hash:$dh,
+      manifests_hash:$manifests, journal_lines:($jl|tonumber), journal_prefix_sha256:$jh,
       resolved_impl_fingerprint:"", recorded_at:$now, updated_at:$now}
      + (if ($pext | length) > 0 then {prior_scope_extensions:$pext} else {} end)' > "$DOC_GAP_RESUME.tmp" && mv "$DOC_GAP_RESUME.tmp" "$DOC_GAP_RESUME"
 }
@@ -157,7 +154,7 @@ doc_gap_record_review() { # review attempt round source_tree
   # paths: code_refs 를 code_ref_path 로 바꾼 저장소 상대 파일 경로(공용 규칙 — 워커 undecided 의 paths 와 같은 검사).
   # 리뷰 루프는 validate_review_output(DOC_GAP_CODE_REF_PATH)을 통과한 리뷰만 넘기므로 여기서 빠지는 ref 는 없다 — 아래 select 는 그 검사를 거치지 않은 호출에 대한 방어일 뿐이고,
   # 하나도 정규 경로가 아니면 paths 를 넣지 않는다(빈 배열로 '연결 없음'을 확정하지 않는다).
-  gaps="$(jq -c "$JQ_PATH_DEFS"'[.issues[] | select(.action=="DOC_GAP") | {key:.id, tag:("review-issue=" + .id), question:.user_question, options:.options,
+  gaps="$(jq -c "$JQ_PATH_DEFS"'[.issues[] | select(.action=="DOC_GAP") | {key:.id, tag:.id, issue:.id, link_kind:"REVIEW_ISSUE", question:.user_question, options:.options,
     refs:(.basis_refs + .code_refs), impact:.impact, location:(.code_refs|join(", ")),
     paths:([.code_refs[] | code_ref_path | select(plain_file_path)] | unique)} | if (.paths|length) == 0 then del(.paths) else . end]' "$1")"
   _doc_gap_write "$gaps" review "$1" "$2" "$3" "" "" "$4"
@@ -168,7 +165,7 @@ doc_gap_record_review() { # review attempt round source_tree
 doc_gap_record_worker() { # result unit_id review source_tree
   local gaps prefix="${2:-review-gap}"
   gaps="$(jq -c --arg p "$prefix" '[.undecided | to_entries[] | ($p + "#" + ((.key + 1)|tostring)) as $k
-    | {key:$k, tag:("worker-gap=" + $k), question:.value.decision_needed, options:.value.options, refs:[.value.location], impact:.value.kind,
+    | {key:$k, tag:$k, issue:$k, link_kind:"WORKER_GAP", question:.value.decision_needed, options:.value.options, refs:[.value.location], impact:.value.kind,
        location:.value.location, paths:.value.paths}]' "$1")"   # location = 워커가 적은 원문(표시용), paths = 구조화된 경로(연결 판정용)
   _doc_gap_write "$gaps" worker "$3" 0 0 "$2" "$1" "$4"
 }
@@ -202,12 +199,12 @@ _doc_gap_legacy_code_refs() {
     [ -n "$row" ] || continue
     review="$(jq -r '.review // ""' <<< "$row")"; rsha="$(jq -r '.sha // ""' <<< "$row")"
     [ -n "$rsha" ] && [ -f "$review" ] && [ "$(sha256_stdin < "$review")" = "$rsha" ] || continue
-    refs="$(jq -c --arg k "$(jq -r '.key' <<< "$row")" '[.issues[]? | select(.id==$k and .action=="DOC_GAP") | .code_refs[]? | select(type=="string")]' "$review" 2>/dev/null)" || continue
+    refs="$(jq -c --arg k "$(jq -r '.issue // .key' <<< "$row")" '[.issues[]? | select(.id==$k and .action=="DOC_GAP") | .code_refs[]? | select(type=="string")]' "$review" 2>/dev/null)" || continue
     [ -n "$refs" ] && [ "$refs" != "[]" ] || continue
     out="$(jq -c --arg t "$(jq -r '.tag' <<< "$row")" --argjson r "$refs" '. + {($t):$r}' <<< "$out")" || return 1
   done < <(jq -c '. as $c
-    | ((if .origin == "review" then [.gaps[] | {tag, key, review:($c.review // ""), sha:($c.review_sha256 // ""), paths}] else [] end)
-       + [(.prior_gaps // [])[] | select(.origin == "review") | {tag, key, review:(.review // ""), sha:(.review_sha256 // ""), paths}])[]
+    | ((if .origin == "review" then [.gaps[] | {tag, key, issue, review:($c.review // ""), sha:($c.review_sha256 // ""), paths}] else [] end)
+       + [(.prior_gaps // [])[] | select(.origin == "review") | {tag, key, issue, review:(.review // ""), sha:(.review_sha256 // ""), paths}])[]
     | select(((.paths | type) == "array" and (.paths | length) > 0) | not) | select((.tag | type) == "string" and (.key | type) == "string")' "$DOC_GAP_RESUME" 2>/dev/null)
   printf '%s' "$out"
 }
@@ -254,16 +251,22 @@ doc_gap_supersede() { # why
   jq --arg why "$1" --arg now "$(date '+%FT%T%z')" '.superseded_from=.next_step | .next_step="SUPERSEDED" | .superseded_reason=$why | .updated_at=$now' \
     "$DOC_GAP_RESUME" > "$DOC_GAP_RESUME.tmp" && mv "$DOC_GAP_RESUME.tmp" "$DOC_GAP_RESUME"
 }
-_doc_gap_tag_regex() { printf '%s' "$1" | sed 's/[][\.*^$/]/\\&/g'; }
-# tag 의 답 줄(scope=impl + tag + 비어 있지 않은 답). 빈 답은 답이 아니다.
-doc_gap_answer_line() { # tag
-  grep -E "^[[:space:]]*- \[USER-QUESTION\]\[scope=impl\]\[$(_doc_gap_tag_regex "$1")\] .*→[[:space:]]*[^[:space:]]" "$WORK_DIR/decisions.md" 2>/dev/null | tail -1
+# gap key 의 답: 원장의 USER_DECISION 중 scope=impl + link(WORKER_GAP|REVIEW_ISSUE)의 key 가 그 gap key + 실제 답(빈 답·`<…>` 하나뿐인 플레이스홀더는 답이 아니다).
+# 여러 개면 마지막 것을 쓴다. 반환값은 그 레코드의 canonical JSON(없으면 빈 출력).
+doc_gap_answer_line() { # gap key
+  local found
+  [ -f "$DECISIONS_JOURNAL" ] || return 0
+  found="$(jq -c --arg k "$1" 'select(.type == "USER_DECISION" and .scope == "impl" and (.link.kind == "WORKER_GAP" or .link.kind == "REVIEW_ISSUE") and .link.key == $k)
+    | select(.answer | gsub("^\\s+|\\s+$"; "") | (. == "" or test("^<[^<>]*>$")) | not)' "$DECISIONS_JOURNAL" | tail -n 1)" || return 1
+  [ -n "$found" ] || return 0
+  feature_contract canon /dev/stdin <<< "$found"
 }
 doc_gap_unanswered() { # → 답 없는 gap 의 tag, 한 줄 하나
   local tag
   while IFS= read -r tag; do [ -n "$(doc_gap_answer_line "$tag")" ] || printf '%s\n' "$tag"; done < <(doc_gap_field '.gaps[].tag')
 }
-doc_gap_approach_synced() { [ "$(_doc_gap_approach_hash)" != "$(doc_gap_field '.approach_hash')" ]; }
+# 모든 gap key 가 기록 뒤 추가·수정된 DEC 의 resolved_gap_refs 에 덮였는가(범위 밖 변경은 doc_gap_resolution_scope_ok 가 따로 본다)
+doc_gap_approach_synced() { _doc_gap_sync_json | jq -e 'all(.violations[]; .rule != "DOC_GAP_UNSYNCED")' >/dev/null; }
 doc_gap_source_unchanged() { [ "$(snapshot_worktree_tree)" = "$(doc_gap_field '.source_tree')" ]; }
 # 체크포인트의 밑바탕이 실제 impl consensus PASS 인가: base_consensus_review 가 지금 consensus-impl.json(포맷·계약 버전·target·PASS)이 가리키는
 # 그 round 의 리뷰이고, 그 PASS 의 입력 지문(base_pass_fingerprint)이 체크포인트에 그대로이며, 리뷰 파일이 현재 계약의 실제 PASS 다.
@@ -306,20 +309,19 @@ doc_gap_accept() { # [사전 검사가 본 지문]
 }
 # =============================================================
 # 구현 후 DOC_GAP 의 범위 확장(scope extension) — unit 워커 gap 전용, 모델 호출 0회
-#   unit 워커 gap 의 사용자 결정이 그 unit scope 밖 파일(설정 파일·인접 코드 등)을 요구할 때, implementation.md·unit 분할·순서·targeted test 는 그대로 두고
-#   **정확한 파일 경로의 추가만** 사용자 해결 경로 안에서 허용한다 — impl 재합의(검증자·디자이너)로 돌아가지 않는다. 그 밖의 manifest 변경은 종전대로 DOC_GAP_SCOPE_EXCEEDED.
+#   unit 워커 gap 의 사용자 결정이 그 unit scope 밖 파일(설정 파일·인접 코드 등)을 요구할 때, 계약의 IMP changes·unit 분할·순서·targeted test 는 그대로 두고
+#   **정확한 파일 경로의 추가만** 사용자 해결 경로 안에서 허용한다 — impl 재합의(검증자·디자이너)로 돌아가지 않는다. 그 밖의 범위 변경은 종전대로 DOC_GAP_SCOPE_EXCEEDED.
 #   입력: 오케스트레이터가 사용자에게 파일 목록을 확인받은 뒤 쓰는 요청 파일 $DOC_GAP_SCOPE_EXT_FILE (러너가 검증·적용한 뒤 .used.<ts> 로 소비한다)
-#     {"version":1, "gap_tag":"<이 체크포인트 gap 의 tag>", "gap_impl_fingerprint":"<체크포인트의 gap_impl_fingerprint — 중단 사유에 표기>",
+#     {"version":2, "gap_tag":"<이 체크포인트 gap 의 key>", "gap_impl_fingerprint":"<체크포인트의 gap_impl_fingerprint — 중단 사유에 표기>",
 #      "unit_files":{"<gap unit id>":["<경로>", …], "<진행 흔적이 없는 뒤 unit id>":["<경로>", …]}}
-#     feature-scope.json·implementation-units.json 과 두 lock 은 사람이 고치지 않는다 — 러너만 고친다(원본과 lock 에 같은 내용).
-#   승인 결속(_doc_gap_ext_decision_violation): 요청의 근거는 그 gap 의 답 줄(doc_gap_answer_line 이 고르는 마지막 줄)이다. 그 줄은 ① 질문·쟁점 부분에 gap 의 질문 문구를
-#     그대로 담고(공백 차이 무시) ② 답이 꺾쇠 플레이스홀더(`<…>`)가 아니며 ③ 답 끝에 사용자가 확인한 파일 목록 하나 — [scope-ext=<unit id>:<경로>,<경로>;<unit id>:<경로>] — 를 담고,
+#     feature-scope.json·implementation-units.json 과 두 lock 은 사람이 고치지 않는다 — 러너만 고친다(원본과 lock 에 같은 내용 = 정본 + 적용된 확장의 projection).
+#   승인 결속(_doc_gap_ext_decision_violation): 요청의 근거는 그 gap 의 답 USER_DECISION(doc_gap_answer_line 이 고르는 마지막 레코드)이다. 그 레코드는 ① question 에 gap 의 질문 문구를
+#     그대로 담고(공백 차이 무시) ② 답이 플레이스홀더가 아니며 ③ scope_extension([{unit, paths}])에 사용자가 확인한 파일 목록을 담고,
 #     그 목록이 요청 unit_files 와 unit·경로 집합으로 같아야 한다. 이 엄격한 답 검사는 범위 확장에만 쓴다(종전 답 인정 규칙·이미 수리된 체크포인트는 그대로).
-#     목록이 답 줄 안에 있으므로 decision_sha256(답 줄 해시)이 목록까지 묶는다 — 기록 뒤 목록을 바꾸면 이어 적용하지 않는다.
+#     목록이 답 레코드 안에 있으므로 decision_sha256(답 레코드 canonical 해시)이 목록까지 묶는다 — 기록 뒤 다른 답을 붙이면 이어 적용하지 않는다.
 #   허용: gap unit(완료되지 않음, 필수 키)과 그 뒤의 진행 흔적 없는 unit 의 scope.files 에 경로 추가 + 그 합집합을 feature-scope 의 files 에 추가(이미 있으면 그대로).
-#   거부(DOC_GAP_SCOPE_EXTENSION_INVALID): 기존 경로 제거·new_file_roots 변경·unit 순서/분할/targeted test 변경(요청 형식에 그런 필드가 없고, manifest 손편집은 frozen 검사가 잡는다),
-#     완료·진행 중인 다른 unit, 리뷰·review-gap·verify 의 gap, 디렉터리·glob·gitignore 된 경로, 하네스 게이트·VCS 영역(_doc_gap_ext_harness_path — WORK_DIR·.git·.codex·.claude 의 hooks/settings/agents/ALLOW_* 플래그·지금 실행 중인 스킬 디렉터리), conventions 파일,
-#     검사 정책 입력(TEST/LINT/FAST_CHECK/UNIT_CHECK/RISK_VERIFY 명령·모든 unit 의 targeted_test 문자열이 가리키는 파일·UNIT_CHECK_POLICY_PATHS — _doc_gap_ext_policy_path) — 규칙 완화 여부를 러너가 판정할 수 없다.
+#   거부(DOC_GAP_SCOPE_EXTENSION_INVALID): 완료·진행 중인 다른 unit, 리뷰·review-gap·verify 의 gap, 디렉터리·glob·gitignore 된 경로, 하네스 게이트·VCS 영역(_doc_gap_ext_harness_path — WORK_DIR·.git·.codex·.claude 의 hooks/settings/agents/ALLOW_* 플래그·지금 실행 중인 스킬 디렉터리), conventions 파일,
+#     검사 정책 입력(TEST/LINT/FAST_CHECK/UNIT_CHECK/RISK_VERIFY 명령·모든 unit 의 targeted_test argv 가 가리키는 파일·UNIT_CHECK_POLICY_PATHS — _doc_gap_ext_policy_path) — 규칙 완화 여부를 러너가 판정할 수 없다.
 #     제어 문자(탭·줄바꿈 등)가 든 경로도 거부한다(tree entry 대조·승인 목록 표기를 확정할 수 없다).
 #     하네스 게이트·conventions·검사 정책·디렉터리·gitignore 판정(_doc_gap_ext_protected_why)은 설정·무시 규칙에 달렸으므로 재개(APPLYING·APPLIED)마다 다시 본다.
 #     git check-ignore 가 0/1 이 아닌 종료(심볼릭 링크 아래 경로 등)면 무시되지 않은 경로로 넘기지 않고 판정 실패로 멈춘다.
@@ -327,29 +329,35 @@ doc_gap_accept() { # [사전 검사가 본 지문]
 #   외부 변경(DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE): 이 피처가 아직 소유하지 않은 추가 경로의 tree entry(mode·type·object)가 워커 기준선(worker-baseline.tree)과
 #     gap 시점 source tree 사이에서 달라졌으면 누가 바꿨는지 확인할 수 없다 — 소유권 확인 전까지 멈춘다(자동 원복 없음). 내용이 같고 실행 권한만 바뀐 것도 변경이다.
 #     gap 뒤의 변경은 종전대로 DOC_GAP_SOURCE_CHANGED 가 잡는다.
-#   기록(doc-gap-resume.json 의 scope_extension): APPLYING(네 manifest 의 적용 전/후 해시·요청·답 줄 해시 + implementation.md 해시 + 적용 뒤 예상 frozen 지문(approved_frozen_hash)을
+#   기록(doc-gap-resume.json 의 scope_extension): APPLYING(네 manifest 의 적용 전/후 해시·요청·답 레코드 해시 + 정본 sha + 적용 뒤 예상 manifest 지문(approved_frozen_hash)을
 #     먼저 기록) → 파일마다 tmp+mv → APPLIED. 승인 지문은 journal 때 한 번만 정한다 — 재개는 지금 상태를 기록과 대조만 하고 새 지문을 만들지 않는다
-#     (중단 중 implementation.md 가 바뀌었거나 적용 결과가 예상 지문과 다르면 멈춘다).
+#     (중단 중 정본이 바뀌었거나 적용 결과가 예상 지문과 다르면 멈춘다).
 #     재실행은 파일마다 '적용 전 해시면 적용 / 적용 후 해시면 건너뜀 / 그 밖이면 멈춤'으로 이어 간다 — 중복 적용·부분 적용 상태로 진행하지 않는다.
-#     APPLIED 뒤에는 doc_gap_resolution_scope_ok 가 approved_frozen_hash 를 이 체크포인트의 해결 범위로 인정한다 — 그 gap 의 답 줄이 승인 때 그대로일 때만.
-#     요청·답 줄·manifest 가 승인 뒤 바뀌면 멈추고, 수리 뒤의 변경은 종전대로 고정된 해결 지문(resolved_impl_fingerprint)이 막는다. 한 체크포인트의 확장은 한 번이다.
-#   승계: 해결 사슬이 이어지면 다음 gap 체크포인트의 prior_scope_extensions 로 넘어간다(앞 기록의 approved == 다음 기록의 base, 마지막 approved == 그 체크포인트의 frozen 기준).
-#   consensus-impl.json·완료 unit 의 done.json·계약 기준 스냅샷은 건드리지 않는다. gap unit 워커는 다음 턴에 [CHANGED CONTRACT](unit JSON 의 scope 변경 포함)를 받는다.
+#     적용 결과는 정본 + 적용된 확장의 projection 과 바이트가 같다 — 워커 진입의 projection 이 doc_gap_scope_extensions_json 을 같이 넘겨 같은 파일을 만든다(lock 과 어긋나지 않는다).
+#     요청·답·manifest 가 승인 뒤 바뀌면 멈추고, 수리 뒤의 변경은 종전대로 고정된 해결 지문(resolved_impl_fingerprint)이 막는다. 한 체크포인트의 확장은 한 번이다.
+#   승계: 해결 사슬이 이어지면 다음 gap 체크포인트의 prior_scope_extensions 로 넘어간다(앞 기록의 approved == 다음 기록의 base, 마지막 approved == 그 체크포인트의 manifests_hash).
+#   consensus-impl.json·완료 unit 의 done.json·계약 기준 스냅샷은 건드리지 않는다.
 # =============================================================
 DOC_GAP_SCOPE_EXT_FILE="$WORK_DIR/doc-gap-scope-extension.json"
-DOC_GAP_SCOPE_EXT_VERSION=1
+DOC_GAP_SCOPE_EXT_VERSION=2
 DOC_GAP_EXT_DETAIL=""
 _doc_gap_ext_manifests() { printf '%s\n' "$FEATURE_SCOPE_FILE" "$FEATURE_SCOPE_LOCK" "$UNITS_MANIFEST_FILE" "$UNITS_MANIFEST_LOCK"; }
 _doc_gap_file_sha() { if [ -f "$1" ]; then sha256_stdin < "$1"; else printf 'MISSING'; fi; }
-_doc_gap_answer_sha() { printf '%s' "$(doc_gap_answer_line "$1")" | sha256_stdin; } # tag → 답 줄(마지막 줄) 원문의 해시
-# manifest 하나의 확장 결과(stdout). unit_files = {"<unit id>":[경로…]}. 기존 순서를 지키고 뒤에 붙이며, 이미 있는 경로는 다시 넣지 않는다(set-union, 결정적).
+_doc_gap_answer_sha() { printf '%s' "$(doc_gap_answer_line "$1")" | sha256_stdin; } # gap key → 답 레코드(마지막) canonical JSON 의 해시
+# 적용된 범위 확장 [{unit, paths}] — 승계된 기록(prior_scope_extensions)과 이 체크포인트의 APPLIED 확장. 워커 진입의 projection 입력(design 4.9·4.11).
+doc_gap_scope_extensions_json() {
+  [ -f "$DOC_GAP_RESUME" ] || { printf '[]'; return 0; }
+  jq -c '[((.prior_scope_extensions // []) + (if (.scope_extension.state // "") == "APPLIED" then [.scope_extension] else [] end))[]
+    | .unit_files | to_entries[] | {unit:.key, paths:.value}]' "$DOC_GAP_RESUME"
+}
+# manifest 하나의 확장 결과(stdout): 정본 + (승계된 확장 + 이번 unit_files) 의 projection 중 그 파일. lock 은 원본과 같은 바이트다.
+#   계산 디렉터리는 $WORK_DIR/.doc-gap-ext 하나를 매번 덮어쓴다(파생물).
 _doc_gap_ext_transform() { # manifest-path unit_files-json
-  case "$1" in
-    "$FEATURE_SCOPE_FILE"|"$FEATURE_SCOPE_LOCK")
-      jq --argjson uf "$2" '([$uf[]] | add) as $add | .files = (reduce $add[] as $p (.files; if index($p) == null then . + [$p] else . end))' "$1";;
-    *)
-      jq --argjson uf "$2" '.units |= map(.id as $id | if $uf[$id] then .scope.files = (reduce $uf[$id][] as $p (.scope.files; if index($p) == null then . + [$p] else . end)) else . end)' "$1";;
-  esac
+  local d="$WORK_DIR/.doc-gap-ext" f
+  case "$1" in "$FEATURE_SCOPE_FILE"|"$FEATURE_SCOPE_LOCK") f=feature-scope.json;; *) f=implementation-units.json;; esac
+  mkdir -p "$d" || return 1
+  jq -c --argjson uf "$2" '[(.prior_scope_extensions // [])[] | .unit_files | to_entries[] | {unit:.key, paths:.value}] + [$uf | to_entries[] | {unit:.key, paths:.value}]' \
+    "$DOC_GAP_RESUME" > "$d/ext.json" && contract_project "$d/out" "$d/ext.json" >/dev/null && cat "$d/out/$f"
 }
 # 하네스 게이트·VCS 영역인가(그 경로 자체·그 아래): WORK_DIR, .git, .codex(훅·설정), .claude/hooks, .claude/settings.json, .claude/settings.local.json, .claude/agents(native 정의),
 #   .claude/ALLOW_*(일회용 승인 플래그), 그리고 **지금 실행 중인 스킬 디렉터리**(FEATURE_SKILL_DIR 를 그 원본 저장소 또는 PROJECT_ROOT 기준 상대 경로로 본 것).
@@ -393,7 +401,7 @@ _doc_gap_ext_policy_path() { # path → 0 이면 정책 입력
   proot="$(cd "$PROJECT_ROOT" 2>/dev/null && pwd -P)" || proot=""
   for f in "$UNITS_MANIFEST_LOCK" "$UNITS_MANIFEST_FILE"; do
     [ -f "$f" ] || continue
-    a="$(jq -c '[.units[]? | .targeted_test? | select(type == "string")]' "$f" 2>/dev/null)" || return 2
+    a="$(jq -c '[.units[]? | .targeted_test.argv? | select(type == "array") | join(" ")]' "$f" 2>/dev/null)" || return 2
     tts="$(jq -nc --argjson a "$tts" --argjson b "$a" '$a + $b | unique')" || return 2
   done
   out="$(jq -rn --arg p "$1" --arg r1 "${PROJECT_ROOT%/}" --arg r2 "${proot%/}" --argjson tts "$tts" \
@@ -454,56 +462,35 @@ _doc_gap_ext_unit_progressed() { # unit-id
   local d="$WORK_DIR/units/$1"
   [ -f "$d/done.json" ] || [ -f "$d/worker-before.tree" ] || [ -f "$d/worker-result.json" ] || [ -f "$d/before.tree" ] || [ -d "$d/contract" ]
 }
-# 요청과 같은 승인 목록의 표기(안내용): [scope-ext=<unit id>:<경로>,…;<unit id>:…] — 요청의 순서 그대로
+# 요청과 같은 승인 목록의 표기(안내용): 답 USER_DECISION 의 scope_extension 값 [{"unit":…,"paths":[…]}] — 요청의 순서 그대로
 _doc_gap_ext_token_for() { # request-path
-  jq -r '"[scope-ext=" + ([.unit_files | to_entries[] | .key + ":" + (.value | join(","))] | join(";")) + "]"' "$1"
+  jq -c '[.unit_files | to_entries[] | {unit:.key, paths:.value}]' "$1"
 }
-# 범위 확장의 근거인 답 줄 검사(상태 변경 없음) → 위반 사유 한 줄(없으면 빈 출력). 반환 1 = 실행 실패.
-#   대상은 doc_gap_answer_line 이 고르는 그 gap 의 마지막 답 줄 하나다(그보다 앞의 줄이 맞아도 인정하지 않는다 — 다른 경로가 보는 답과 같은 줄이어야 한다).
-#   ① "→" 앞 부분에 gap 의 질문 문구(공백 차이 무시) ② 답에서 승인 목록을 뺀 나머지가 비어 있지 않고 꺾쇠 플레이스홀더 하나(`<…>`)가 아님
-#   ③ 답에 [scope-ext=…] 가 정확히 하나 ④ 그 목록 = 요청 unit_files(unit 집합·unit 별 경로 집합이 같다 — 순서·공백 무시)
-#   이 검사는 종전 답 인정 규칙(doc_gap_answer_line·doc_gap_unanswered)을 바꾸지 않는다 — 범위 확장(파일 쓰기 범위가 넓어지는 결정)에만 더 엄격하다.
+# 범위 확장의 근거인 답 레코드 검사(상태 변경 없음) → 위반 사유 한 줄(없으면 빈 출력). 반환 1 = 실행 실패.
+#   대상은 doc_gap_answer_line 이 고르는 그 gap 의 마지막 답 레코드 하나다(그보다 앞의 레코드가 맞아도 인정하지 않는다 — 다른 경로가 보는 답과 같은 레코드여야 한다).
+#   ① question 에 gap 의 질문 문구(공백 차이 무시) ② scope_extension 이 있다 ③ 그 목록 = 요청 unit_files(unit 집합·unit 별 경로 집합이 같다 — 순서 무시, 같은 unit 이 둘 이상이면 형식 위반)
+#   답의 비어 있음·플레이스홀더는 doc_gap_answer_line 이 이미 거른다. 이 검사는 종전 답 인정 규칙을 바꾸지 않는다 — 범위 확장(파일 쓰기 범위가 넓어지는 결정)에만 더 엄격하다.
 _doc_gap_ext_decision_violation() { # request-path
-  local tag line q qpart ans tok rest inner n cmp want
+  local tag line q cmp want
   tag="$(jq -r '.gap_tag' "$1")" || return 1
   want="$(_doc_gap_ext_token_for "$1")" || return 1
   line="$(doc_gap_answer_line "$tag")"
-  [ -n "$line" ] || { printf '%s' "gap $tag 의 사용자 답 줄이 decisions.md 에 없다 — 범위 확장은 사용자 결정에 묶인다(답 끝에 사용자가 확인한 목록 $want)"; return 0; }
+  [ -n "$line" ] || { printf '%s' "gap $tag 의 사용자 답(원장 USER_DECISION, link.key $tag)이 없다 — 범위 확장은 사용자 결정에 묶인다(답 레코드의 scope_extension 에 사용자가 확인한 목록 $want)"; return 0; }
   q="$(jq -r --arg t "$tag" '[.gaps[] | select(.tag == $t) | .question][0] // ""' "$DOC_GAP_RESUME" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')" || return 1
-  qpart="$(printf '%s' "${line%→*}" | tr -s '[:space:]' ' ')"
-  { [ -n "$q" ] && [[ "$qpart" == *"$q"* ]]; } \
-    || { printf '%s' "gap $tag 의 마지막 답 줄의 질문 문구가 gap 의 질문('$q')과 다르다 — 그 질문으로 사용자에게 확인받은 답이 아니다. 질문 문구를 그대로 둔 답 줄을 새로 추가한다"; return 0; }
-  ans="$(printf '%s' "${line##*→}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  n="$( { grep -oE '\[scope-ext=[^]]*\]' <<< "$ans" || true; } | wc -l | tr -d ' ')"
-  [ "$n" -eq 1 ] || { printf '%s' "gap $tag 의 답 끝에 사용자가 확인한 파일 목록 [scope-ext=…] 이 정확히 하나 있어야 한다(지금 ${n}개) — 요청과 같은 목록: $want"; return 0; }
-  tok="$(grep -oE '\[scope-ext=[^]]*\]' <<< "$ans")"
-  rest="${ans/"$tok"/}"; rest="$(printf '%s' "$rest" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  { [ -n "$rest" ] && ! [[ "$rest" =~ ^\<[^\<\>]*\>$ ]]; } \
-    || { printf '%s' "gap $tag 의 답이 비었거나 꺾쇠 플레이스홀더('${rest}') 그대로다 — 안내 형식을 채운 실제 결정이 아니다"; return 0; }
-  inner="${tok#\[scope-ext=}"; inner="${inner%\]}"
-  cmp="$(jq -rn --arg inner "$inner" --slurpfile r "$1" '
-    [ $inner | split(";")[] | select(test("\\S")) | (capture("^\\s*(?<k>[^:]+?)\\s*:(?<v>.*)$") // {k:null, v:""}) ] as $ents
-    | if any($ents[]; .k == null) then "형식"
-      elif ($ents | map(.k) | (unique | length) != length) then "같은 unit 이 둘 이상"
-      elif ($ents | map({key:.k, value:(.v | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | unique)}) | from_entries)
-           == ($r[0].unit_files | map_values(unique)) then ""
-      else "다름" end')" || return 1
-  [ -z "$cmp" ] || printf '%s' "gap $tag 의 답 줄에 적힌 승인 목록 $tok 이 요청 unit_files 와 다르다($cmp) — 사용자에게 확인받은 목록과 요청이 같아야 한다. 요청과 같은 목록: $want"
+  { [ -n "$q" ] && jq -e --arg q "$q" '.question | gsub("\\s+"; " ") | contains($q)' <<< "$line" >/dev/null; } \
+    || { printf '%s' "gap $tag 의 마지막 답 레코드의 question 이 gap 의 질문('$q')을 담지 않는다 — 그 질문으로 사용자에게 확인받은 답이 아니다. 질문 문구를 그대로 둔 답 레코드를 새로 붙인다"; return 0; }
+  cmp="$(jq -r --slurpfile r "$1" '
+    if (.scope_extension | type) != "array" then "답 레코드에 scope_extension 이 없음"
+    elif (.scope_extension | map(.unit) | (unique | length) != length) then "같은 unit 이 둘 이상"
+    elif (.scope_extension | map({key:.unit, value:(.paths | unique)}) | from_entries) == ($r[0].unit_files | map_values(unique)) then ""
+    else "다름" end' <<< "$line")" || return 1
+  [ -z "$cmp" ] || printf '%s' "gap $tag 의 답 레코드의 scope_extension($(jq -c '.scope_extension // null' <<< "$line"))이 요청 unit_files 와 다르다($cmp) — 사용자에게 확인받은 목록과 요청이 같아야 한다. 요청과 같은 목록: $want"
 }
-# 확장 적용 뒤의 frozen 지문(_doc_gap_frozen_hash 와 같은 스트림 — 실제 경로 + 내용 — 에서 두 manifest 원본 자리만 확장 결과로 바꾼다). 파일은 쓰지 않는다.
+# 확장 적용 뒤의 manifest 지문(_doc_gap_manifests_hash 와 같은 스트림 — 실제 경로 + 내용 — 에서 두 manifest 원본 자리만 확장 결과로 바꾼다). 파일은 쓰지 않는다.
 _doc_gap_ext_expected_frozen_hash() { # unit_files-json
-  local f
-  _doc_gap_ext_transform "$UNITS_MANIFEST_FILE" "$1" >/dev/null && _doc_gap_ext_transform "$FEATURE_SCOPE_FILE" "$1" >/dev/null || return 1
-  for f in "$WORK_DIR/implementation.md" "$WORK_DIR/implementation-units.json" "$WORK_DIR/feature-scope.json"; do
-    [ -f "$f" ] || continue
-    printf '%s\0' "$f"
-    case "$f" in
-      "$WORK_DIR/implementation.md") cat "$f";;
-      "$WORK_DIR/implementation-units.json") _doc_gap_ext_transform "$UNITS_MANIFEST_FILE" "$1";;
-      *) _doc_gap_ext_transform "$FEATURE_SCOPE_FILE" "$1";;
-    esac
-    printf '\0'
-  done | sha256_stdin
+  local units scope
+  units="$(_doc_gap_ext_transform "$UNITS_MANIFEST_FILE" "$1"; printf x)" && scope="$(_doc_gap_ext_transform "$FEATURE_SCOPE_FILE" "$1"; printf x)" || return 1
+  { printf '%s\0%s\0' "$WORK_DIR/implementation-units.json" "${units%x}"; printf '%s\0%s\0' "$WORK_DIR/feature-scope.json" "${scope%x}"; } | sha256_stdin
 }
 # 요청 검증(상태 변경 없음). 사유는 DOC_GAP_EXT_DETAIL(' ; ' 로 연결). 반환: 0 유효 / 2 무효 / 3 외부 변경(무효 사유가 하나도 없을 때만) / 1 실행 실패.
 _doc_gap_ext_validate() { # request-path
@@ -533,13 +520,13 @@ _doc_gap_ext_validate() { # request-path
               end) ] | join(" ; ")
       end' "$req" 2>/dev/null)" || bad="요청 JSON 파싱 실패"
   [ -z "$bad" ] || { DOC_GAP_EXT_DETAIL="$bad"; return 2; }
-  # 기준 상태: lock 이 있고 원본과 같으며, manifest·implementation.md 가 gap 기록 시점 그대로다(사람이 고친 manifest 를 확장으로 받지 않는다)
+  # 기준 상태: lock 이 있고 원본과 같으며, manifest 가 gap 기록 시점 그대로다(사람이 고친 manifest 를 확장으로 받지 않는다)
   if [ ! -f "$FEATURE_SCOPE_LOCK" ] || [ ! -f "$UNITS_MANIFEST_LOCK" ]; then DOC_GAP_EXT_DETAIL="워커 진입 lock(feature-scope.lock.json·implementation-units.lock.json)이 없다 — 확장의 기준이 없다"; return 2; fi
   if ! cmp -s "$FEATURE_SCOPE_FILE" "$FEATURE_SCOPE_LOCK" || ! cmp -s "$UNITS_MANIFEST_FILE" "$UNITS_MANIFEST_LOCK"; then
     DOC_GAP_EXT_DETAIL="feature-scope.json·implementation-units.json 이 lock 과 다르다 — manifest 는 손으로 고치지 않는다(러너가 요청 파일로만 확장한다). 원본을 lock 과 같게 되돌린 뒤 재실행"; return 2
   fi
-  [ "$(_doc_gap_frozen_hash)" = "$(doc_gap_field '.frozen_docs_hash')" ] \
-    || { DOC_GAP_EXT_DETAIL="implementation.md·implementation-units.json·feature-scope.json 이 gap 기록 시점과 다르다 — 범위 확장은 경로 추가만이고 러너가 쓴다. 그 문서를 gap 시점으로 되돌린 뒤 재실행"; return 2; }
+  [ "$(_doc_gap_manifests_hash)" = "$(doc_gap_field '.manifests_hash')" ] \
+    || { DOC_GAP_EXT_DETAIL="implementation-units.json·feature-scope.json 이 gap 기록 시점과 다르다 — 범위 확장은 경로 추가만이고 러너가 쓴다. 그 파일을 gap 시점으로 되돌린 뒤 재실행"; return 2; }
   base_tree="$(read_worker_baseline_tree)" || return 1
   [ -n "$base_tree" ] || { DOC_GAP_EXT_DETAIL="워커 기준선(worker-baseline.tree)이 없다 — 추가 경로의 외부 변경 여부를 판정할 수 없다"; return 2; }
   src_tree="$(doc_gap_field '.source_tree // ""')"
@@ -579,7 +566,7 @@ _doc_gap_ext_validate() { # request-path
   if [ -n "$foreign" ]; then DOC_GAP_EXT_DETAIL="${foreign# ; }"; return 3; fi
   return 0
 }
-# journal: 네 manifest 의 적용 전/후 해시, 요청·답 줄 해시, implementation.md 해시, 적용 뒤 예상 frozen 지문(approved_frozen_hash)을 먼저 체크포인트에 쓴다(state APPLYING).
+# journal: 네 manifest 의 적용 전/후 해시, 요청·답 레코드 해시, 정본 sha, 적용 뒤 예상 manifest 지문(approved_frozen_hash)을 먼저 체크포인트에 쓴다(state APPLYING).
 #   파일은 아직 바꾸지 않는다. 승인 지문은 여기서 한 번만 정한다 — 재개(_doc_gap_ext_roll_forward)는 이 값과 대조만 한다.
 _doc_gap_ext_journal() { # request-sha
   local uf tag f base target arr='[]' impl_sha want_fz
@@ -590,29 +577,29 @@ _doc_gap_ext_journal() { # request-sha
     target="$(_doc_gap_ext_transform "$f" "$uf" | sha256_stdin)" || return 1
     arr="$(jq -c --arg p "$f" --arg b "$base" --arg t "$target" '. + [{path:$p, base_sha256:$b, approved_sha256:$t}]' <<< "$arr")" || return 1
   done < <(_doc_gap_ext_manifests)
-  impl_sha="$(_doc_gap_file_sha "$WORK_DIR/implementation.md")" || return 1
+  impl_sha="$(_doc_gap_file_sha "$CONTRACT_FILE")" || return 1
   want_fz="$(_doc_gap_ext_expected_frozen_hash "$uf")" || return 1
   [ -n "$want_fz" ] || return 1
   jq --argjson uf "$uf" --arg tag "$tag" --arg unit "$(doc_gap_field '.unit_id')" --arg req "$1" --arg dec "$(_doc_gap_answer_sha "$tag")" \
-     --argjson m "$arr" --arg bfz "$(doc_gap_field '.frozen_docs_hash')" --arg impl "$impl_sha" --arg afz "$want_fz" --arg now "$(date '+%FT%T%z')" \
-     '.scope_extension={version:1, state:"APPLYING", gap_tag:$tag, unit_id:$unit, unit_files:$uf, added_files:([$uf[]] | add | unique),
-        request_sha256:$req, decision_sha256:$dec, base_frozen_hash:$bfz, impl_doc_sha256:$impl, approved_frozen_hash:$afz, manifests:$m, recorded_at:$now} | .updated_at=$now' \
+     --argjson m "$arr" --arg bfz "$(doc_gap_field '.manifests_hash')" --arg impl "$impl_sha" --arg afz "$want_fz" --arg now "$(date '+%FT%T%z')" \
+     '.scope_extension={version:2, state:"APPLYING", gap_tag:$tag, unit_id:$unit, unit_files:$uf, added_files:([$uf[]] | add | unique),
+        request_sha256:$req, decision_sha256:$dec, base_frozen_hash:$bfz, contract_sha256:$impl, approved_frozen_hash:$afz, manifests:$m, recorded_at:$now} | .updated_at=$now' \
      "$DOC_GAP_RESUME" > "$DOC_GAP_RESUME.tmp" && mv "$DOC_GAP_RESUME.tmp" "$DOC_GAP_RESUME"
 }
-# APPLYING → APPLIED: 먼저 implementation.md 가 journal 때 그대로인지 보고(아니면 아무것도 쓰지 않고 2), 파일마다 적용 후 해시면 건너뛰고,
-#   적용 전 해시면 다시 계산한 결과(적용 후 해시와 같아야 한다)로 tmp+mv, 그 밖이면 멈춘다(2). 끝에 지금 frozen 지문이 journal 의 approved_frozen_hash 와 같을 때만
+# APPLYING → APPLIED: 먼저 정본이 journal 때 그대로인지 보고(아니면 아무것도 쓰지 않고 2), 파일마다 적용 후 해시면 건너뛰고,
+#   적용 전 해시면 다시 계산한 결과(적용 후 해시와 같아야 한다)로 tmp+mv, 그 밖이면 멈춘다(2). 끝에 지금 manifest 지문이 journal 의 approved_frozen_hash 와 같을 때만
 #   APPLIED 로 표시한다 — 지금 상태로 새 승인 지문을 만들지 않는다.
 _doc_gap_ext_roll_forward() {
   local uf n i f base target cur tmp want_impl want_fz
   uf="$(jq -c '.scope_extension.unit_files' "$DOC_GAP_RESUME")" || return 4
   n="$(jq '.scope_extension.manifests | length' "$DOC_GAP_RESUME")" || return 4
   [ "$n" -eq 4 ] || { DOC_GAP_EXT_DETAIL="scope_extension.manifests 기록이 온전하지 않다(항목 $n 개)"; return 2; }
-  want_impl="$(doc_gap_field '.scope_extension.impl_doc_sha256 // ""')" || return 4
+  want_impl="$(doc_gap_field '.scope_extension.contract_sha256 // ""')" || return 4
   want_fz="$(doc_gap_field '.scope_extension.approved_frozen_hash // ""')" || return 4
   [ -n "$want_impl" ] && [ -n "$want_fz" ] \
-    || { DOC_GAP_EXT_DETAIL="scope_extension 기록(APPLYING)에 implementation.md 해시·예상 승인 지문이 없다 — 온전하지 않은 기록에 승인 지문을 새로 만들지 않는다. 체크포인트를 손으로 고치지 않는다 — 확장을 버리려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
-  [ "$(_doc_gap_file_sha "$WORK_DIR/implementation.md")" = "$want_impl" ] \
-    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록(APPLYING)한 뒤 implementation.md 가 바뀌었다 — 이어 적용하지 않는다(manifest 를 쓰지 않았고 새 승인 지문을 만들지 않는다). implementation.md 를 기록 때 내용으로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음"; return 2; }
+    || { DOC_GAP_EXT_DETAIL="scope_extension 기록(APPLYING)에 정본 sha·예상 승인 지문이 없다 — 온전하지 않은 기록에 승인 지문을 새로 만들지 않는다. 체크포인트를 손으로 고치지 않는다 — 확장을 버리려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
+  [ "$(_doc_gap_file_sha "$CONTRACT_FILE")" = "$want_impl" ] \
+    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록(APPLYING)한 뒤 계약 정본이 바뀌었다 — 이어 적용하지 않는다(manifest 를 쓰지 않았고 새 승인 지문을 만들지 않는다). 정본을 기록 때 내용으로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음"; return 2; }
   for ((i = 0; i < n; i++)); do
     f="$(jq -r --argjson i "$i" '.scope_extension.manifests[$i].path' "$DOC_GAP_RESUME")"
     base="$(jq -r --argjson i "$i" '.scope_extension.manifests[$i].base_sha256' "$DOC_GAP_RESUME")"
@@ -625,20 +612,18 @@ _doc_gap_ext_roll_forward() {
     [ "$(_doc_gap_file_sha "$tmp")" = "$target" ] || { rm -f "$tmp"; DOC_GAP_EXT_DETAIL="$f 의 확장 결과가 기록된 적용 후 해시와 다르다(같은 입력의 결정적 변환이어야 한다) — 쓰지 않았다"; return 4; }
     mv "$tmp" "$f" || return 4
   done
-  [ "$(_doc_gap_frozen_hash)" = "$want_fz" ] \
-    || { DOC_GAP_EXT_DETAIL="범위 확장 적용 뒤 implementation.md·implementation-units.json·feature-scope.json 의 지문이 journal 에 기록된 예상 승인 지문과 다르다 — APPLIED 로 표시하지 않았다(새 승인 지문 없음). 적용 도중 그 문서를 바꿨는지 확인한 뒤 기록 때 내용으로 되돌리고 재실행"; return 2; }
+  [ "$(_doc_gap_manifests_hash)" = "$want_fz" ] \
+    || { DOC_GAP_EXT_DETAIL="범위 확장 적용 뒤 implementation-units.json·feature-scope.json 의 지문이 journal 에 기록된 예상 승인 지문과 다르다 — APPLIED 로 표시하지 않았다(새 승인 지문 없음). 적용 도중 그 파일을 바꿨는지 확인한 뒤 기록 때 내용으로 되돌리고 재실행"; return 2; }
   jq --arg now "$(date '+%FT%T%z')" '.scope_extension += {state:"APPLIED", applied_at:$now} | .updated_at=$now' \
     "$DOC_GAP_RESUME" > "$DOC_GAP_RESUME.tmp" && mv "$DOC_GAP_RESUME.tmp" "$DOC_GAP_RESUME" || return 4
 }
 # manifest 를 고치기 전의 공통 전제 — 이 뒤의 해결 범위 검사(doc_gap_accept_precheck)가 멈출 상태라면 manifest·lock 을 먼저 바꾸지 않는다:
-#   밑바탕 합의 유효 · decisions.md 의 gap 시점까지 줄 그대로(append-only) · 승계된 확장 사슬 온전.
+#   밑바탕 합의 유효 · 원장의 gap 시점까지 줄 그대로(append-only) · 승계된 확장 사슬 온전.
 # 반환: 0 / 2 무효(DOC_GAP_EXT_DETAIL) / 4 밑바탕 무효(종전 precheck 와 같이 러너가 ENV_ERROR 로 멈춘다).
 _doc_gap_ext_preconditions() {
-  local n
   doc_gap_base_consensus_valid || { DOC_GAP_EXT_DETAIL="doc-gap-resume.json 의 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED)이 유효하지 않다 — 범위 확장을 적용하지 않았다(체크포인트·consensus-impl.json·user-escalation-resume-impl.json 을 손으로 고치지 않는다)"; return 4; }
-  n="$(doc_gap_field '.decisions_lines')"
-  { [ "$(_doc_gap_decisions_lines)" -ge "$n" ] && [ "$(_doc_gap_decisions_prefix_hash "$n")" = "$(doc_gap_field '.decisions_prefix_hash')" ]; } \
-    || { DOC_GAP_EXT_DETAIL="decisions.md 의 기존 줄(gap 기록 시점까지의 $n 줄)이 수정·삭제됐다 — 해결 범위 밖 변경이라 범위 확장을 적용하지 않았다. 그 줄을 gap 시점 내용으로 되돌린 뒤 재실행"; return 2; }
+  _doc_gap_journal_prefix_ok \
+    || { DOC_GAP_EXT_DETAIL="원장의 기존 줄(gap 기록 시점까지의 $(doc_gap_field '.journal_lines') 줄)이 수정·삭제됐다 — 해결 범위 밖 변경이라 범위 확장을 적용하지 않았다. 그 줄을 gap 시점 내용으로 되돌린 뒤 재실행"; return 2; }
   _doc_gap_ext_chain_ok || { DOC_GAP_EXT_DETAIL="승계된 범위 확장 기록(prior_scope_extensions)의 사슬이 이 체크포인트의 frozen 기준과 맞지 않는다 — 체크포인트를 손으로 고치지 않는다"; return 2; }
 }
 # WAITING_USER(답·approach 동기화·source tree 확인 뒤, 해결 범위 검사 전)에서 부른다.
@@ -663,7 +648,7 @@ doc_gap_scope_extension_apply() {
   esac
   # 승인 결속: 그 gap 의 답 줄이 기록 때와 같아야 한다(승인 뒤 결정이 바뀌었으면 그 확장은 다른 결정의 것이다)
   [ "$(_doc_gap_answer_sha "$(doc_gap_field '.scope_extension.gap_tag')")" = "$(doc_gap_field '.scope_extension.decision_sha256')" ] \
-    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록한 뒤 gap $(doc_gap_field '.scope_extension.gap_tag') 의 답 줄(decisions.md)이 바뀌었다 — 승인된 결정이 아니다. 답 줄을 기록 때 내용으로 되돌리고 재실행하거나, 결정을 바꾸려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
+    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록한 뒤 gap $(doc_gap_field '.scope_extension.gap_tag') 의 답(원장의 마지막 답 USER_DECISION)이 바뀌었다 — 승인된 결정이 아니다. 기록 뒤 붙인 답을 확인하고, 결정을 바꾸려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
   # 경로 판정 재확인: 기록(APPLYING)·적용(APPLIED) 뒤 설정(검사 명령·targeted test·UNIT_CHECK_POLICY_PATHS·conventions·실행 중인 스킬)이나
   # 무시 규칙(.gitignore·.git/info/exclude)·디렉터리 여부가 바뀌어 추가 경로를 막아야 하면 이어 적용·요청 소비·수리를 하지 않는다 —
   # 최초 검증 때의 판정을 재개에 그대로 쓰지 않는다(manifest 부분 적용 상태에서도 같은 판정). 판정 자체가 실패하면(check-ignore 오류) 멈춘다(4).
@@ -674,18 +659,13 @@ doc_gap_scope_extension_apply() {
   if [ -n "$req_sha" ]; then mv "$DOC_GAP_SCOPE_EXT_FILE" "$WORK_DIR/doc-gap-scope-extension.used.$(date '+%Y%m%d-%H%M%S').json" || return 4; fi
   return 0
 }
-# APPLIED 확장의 결과 상태인가(해결 범위 검사의 유일한 예외): frozen 해시 == approved_frozen_hash 이고 그 gap 의 답 줄이 승인 때 그대로다.
-_doc_gap_ext_applied_current() { # current-frozen-hash
-  jq -e --arg fz "$1" '(.scope_extension.state // "") == "APPLIED" and $fz != "" and (.scope_extension.approved_frozen_hash // "") == $fz' "$DOC_GAP_RESUME" >/dev/null 2>&1 || return 1
-  [ "$(_doc_gap_answer_sha "$(doc_gap_field '.scope_extension.gap_tag')")" = "$(doc_gap_field '.scope_extension.decision_sha256')" ]
-}
-# 승계된 확장 기록의 사슬: 전부 APPLIED, [i].approved_frozen_hash == [i+1].base_frozen_hash, 마지막 approved == 이 체크포인트의 frozen 기준. 기록이 없으면 통과.
+# 승계된 확장 기록의 사슬: 전부 APPLIED, [i].approved_frozen_hash == [i+1].base_frozen_hash, 마지막 approved == 이 체크포인트의 manifests_hash. 기록이 없으면 통과.
 _doc_gap_ext_chain_ok() {
   jq -e '(.prior_scope_extensions // []) as $p
     | if ($p | length) == 0 then true
       else all($p[]; .state == "APPLIED")
         and all(range(0; ($p | length) - 1); $p[.].approved_frozen_hash == $p[. + 1].base_frozen_hash)
-        and ($p[-1].approved_frozen_hash == .frozen_docs_hash) end' "$DOC_GAP_RESUME" >/dev/null 2>&1
+        and ($p[-1].approved_frozen_hash == .manifests_hash) end' "$DOC_GAP_RESUME" >/dev/null 2>&1
 }
 # 다음 gap 체크포인트로 넘길 확장 기록(JSON 배열): 기존 prior_scope_extensions + 지금 체크포인트의 APPLIED 확장(그 해결 지문·gap tag 와 함께).
 _doc_gap_ext_carry_prior() {
@@ -695,7 +675,7 @@ _doc_gap_ext_carry_prior() {
 # 사용자 안내(중단 사유에 덧붙인다): unit 워커 gap 일 때만 요청 파일 형식과 이 체크포인트의 값을 낸다. 그 밖에는 빈 출력.
 doc_gap_scope_extension_hint() {
   [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_field '.origin // ""')" = worker ] && [ -n "$(doc_gap_field '.unit_id // ""')" ] || return 0
-  printf ' 결정이 이 unit scope 밖 파일(설정·인접 코드 등)을 요구하면 implementation-units.json·feature-scope.json 을 직접 고치지 않는다 — 사용자에게 추가할 정확한 파일 목록을 확인받아 ① 그 gap 의 답 줄 끝에 확인받은 목록을 적고(질문 문구는 그대로: - [USER-QUESTION][scope=impl][<위 tag>] <질문> → <실제 결정> [scope-ext=%s:<경로>,<경로>] — 뒤 unit 은 ;<unit id>:<경로>) ② %s 에 같은 목록으로 {"version":%s,"gap_tag":"<위 tag>","gap_impl_fingerprint":"%s","unit_files":{"%s":["<저장소 상대 경로>"]}} 를 쓰고 재실행한다(러너가 검증·적용 — 파일 추가만, 진행 흔적 없는 뒤 unit 도 키로 지정 가능, 답 줄의 목록과 요청이 다르면 적용하지 않는다, 검증자·디자이너·impl 재합의 없음).' \
+  printf ' 결정이 이 unit scope 밖 파일(설정·인접 코드 등)을 요구하면 implementation-units.json·feature-scope.json 을 직접 고치지 않는다 — 사용자에게 추가할 정확한 파일 목록을 확인받아 ① 그 gap 의 답 USER_DECISION 에 확인받은 목록을 scope_extension 으로 담고(질문 문구는 그대로: {"type":"USER_DECISION",…,"scope":"impl","link":{"kind":"WORKER_GAP","key":"<위 key>"},"scope_extension":[{"unit":"%s","paths":["<경로>"]}],…} — 뒤 unit 은 항목을 더한다) ② %s 에 같은 목록으로 {"version":%s,"gap_tag":"<위 key>","gap_impl_fingerprint":"%s","unit_files":{"%s":["<저장소 상대 경로>"]}} 를 쓰고 재실행한다(러너가 검증·적용 — 파일 추가만, 진행 흔적 없는 뒤 unit 도 키로 지정 가능, 답 레코드의 목록과 요청이 다르면 적용하지 않는다, 검증자·디자이너·impl 재합의 없음).' \
     "$(doc_gap_field '.unit_id')" "$DOC_GAP_SCOPE_EXT_FILE" "$DOC_GAP_SCOPE_EXT_VERSION" "$(doc_gap_field '.gap_impl_fingerprint')" "$(doc_gap_field '.unit_id')"
 }
 # ---------- 완료 unit 진단 (gap 해결이 낳은 계약 변경이 gap 으로 설명되는가) ----------
@@ -722,9 +702,9 @@ doc_gap_units_diagnosis() {
 #     위치를 모르는 gap 의 해결을 승인하면 그 gap 이 어느 unit 의 것인지 정하지 못한 채 지문이 고정된다 — stale unit 유무와 독립인 조건이다.
 #     앞서 해결된 gap(prior_gaps)의 미확정 위치는 이 조건에 넣지 않는다: 이미 승인된 이력이고, 그 해결로 덮이지 않는 unit 은 stale 로 드러난다(정상 재개 호환).
 #     인자가 없으면(이미 지문이 고정된 WORKER_PENDING 재검사) 종전대로 유효하지 않은 unit 이 있을 때만 중단한다 — 승인된 체크포인트를 사후에 무효화하지 않는다.
-#   DOC_GAP_SCOPE_EXCEEDED       확인 가능한 범위 위반이 하나라도 있다: 전역 입력 변경, approach.md 가 아닌 계약 블록 변경, 어느 gap 의 해결인지 표시 없는 approach 절 변경,
-#                                위치가 확정된 gap 인데 그 unit scope 와 연결되지 않는 gap 의 tag 만 적힌 절, 기준 스냅샷·완료 체크포인트 무효
-#   DOC_GAP_LOCATION_UNRESOLVED  남은 문제가 전부 'gap 위치를 확정할 수 없음'이다(절에 적힌 tag 의 gap, 또는 repair 에서 현재 gap) — 범위 위반으로 단정하지 않는다(옛 체크포인트의 자유 문자열 위치)
+#   DOC_GAP_SCOPE_EXCEEDED       확인 가능한 범위 위반이 하나라도 있다: 전역 입력 변경, 결정(DEC·결속 USER_DECISION)이 아닌 레코드 변경, 어느 gap 의 해결인지 key 없는 결정 변경,
+#                                위치가 확정된 gap 인데 그 unit scope 와 연결되지 않는 gap 의 key 만 가진 결정, 기준 스냅샷·완료 체크포인트 무효
+#   DOC_GAP_LOCATION_UNRESOLVED  남은 문제가 전부 'gap 위치를 확정할 수 없음'이다(결정이 가진 key 의 gap, 또는 repair 에서 현재 gap) — 범위 위반으로 단정하지 않는다(옛 체크포인트의 자유 문자열 위치)
 DOC_GAP_PREFLIGHT_KIND=""; DOC_GAP_PREFLIGHT_DETAIL=""; DOC_GAP_PREFLIGHT_FP=""
 doc_gap_diagnosis_classify() { # diagnosis-json [repair]
   local out cur=0
@@ -733,19 +713,19 @@ doc_gap_diagnosis_classify() { # diagnosis-json [repair]
     ([.unresolved[].tag]) as $ut
     | def name: sub("^=== reference: "; "") | sub("^=== "; "") | sub(" ===$"; "");
       def classify: # 변경 블록 하나 → {kind: ok|scope|location, text}
-        if (.approach | not) then {kind:"scope", text:("\(.block | name) — approach.md 절이 아닌 계약 변경(gap 해결 범위 밖)")}
-        elif .tagged then {kind:"ok", text:("\(.block | name) — 연결된 gap tag 있음")}
+        if (.approach | not) then {kind:"scope", text:("\(.block | name) — 결정(DEC)이 아닌 계약 레코드 변경(gap 해결 범위 밖)")}
+        elif .tagged then {kind:"ok", text:("\(.block | name) — 연결된 gap key 있음")}
         elif ([.mentions[] | select(. as $m | $ut | index($m) != null)] | length) > 0 then
-          {kind:"location", text:("\(.block | name) — tag [\([.mentions[] | select(. as $m | $ut | index($m) != null)] | join("] ["))] 가 적혀 있지만 그 gap 의 위치를 확정할 수 없음")}
+          {kind:"location", text:("\(.block | name) — gap key [\([.mentions[] | select(. as $m | $ut | index($m) != null)] | join("] ["))] 를 가졌지만 그 gap 의 위치를 확정할 수 없음")}
         elif (.mentions | length) > 0 then
-          {kind:"scope", text:("\(.block | name) — tag [\(.mentions | join("] ["))] 가 적혀 있지만 그 gap 의 경로가 이 unit scope 밖")}
-        else {kind:"scope", text:("\(.block | name) — 어느 gap 의 해결인지 표시(tag) 없는 변경")} end;
+          {kind:"scope", text:("\(.block | name) — gap key [\(.mentions | join("] ["))] 를 가졌지만 그 gap 의 경로가 이 unit scope 밖")}
+        else {kind:"scope", text:("\(.block | name) — 어느 gap 의 해결인지 key(resolved_gap_refs) 없는 변경")} end;
       [.stale[] | if has("changed") then
           ([.changed[] | classify]) as $c
           | {unit, items:$c, extra:([ (if .global_changed then "전역 입력(request·conventions·design·unit 에 묶이지 않은 결정) 변경" else empty end),
                                       (if (.changed | length) == 0 and (.global_changed | not) then "계약은 기준과 같지만 완료 체크포인트(done.json)가 유효하지 않음" else empty end) ]),
              linked:.linked_tags}
-          | . + {text:("[\(.unit)] " + (((.items | map(.text)) + .extra) | join(" / ")) + " (이 unit 과 연결된 gap tag: " + (if (.linked | length) > 0 then (.linked | map("[" + . + "]") | join(" ")) else "없음" end) + ")")}
+          | . + {text:("[\(.unit)] " + (((.items | map(.text)) + .extra) | join(" / ")) + " (이 unit 과 연결된 gap key: " + (if (.linked | length) > 0 then (.linked | map("[" + . + "]") | join(" ")) else "없음" end) + ")")}
         else {unit, items:[], extra:["\(.status): \(.why)"], text:("[\(.unit)] \(.status) — \(.why)")} end] as $units
     | {n:($units | length),
        scope:([$units[] | select((.extra | length) > 0 or any(.items[]; .kind == "scope"))] | length),
@@ -791,7 +771,7 @@ doc_gap_repair_preflight() {
 #   ③ 모든 pending gap 에 사용자 답이 지금도 존재
 #   ④ 해결 범위 안의 변경뿐(frozen 문서 불변, decisions append-only)
 #   ⑤ 수리 시점에 고정한 impl 입력 지문 == 현재 impl 입력 지문(그 뒤 approach/decisions 를 또 고쳤으면 무효)
-# approach.md 가 바뀌었다는 사실만으로는 어느 조건도 만족하지 않는다 — 수리 지문은 doc_gap_accept 만 쓴다(사전 검사의 후보 파일은 그 호출 안에서만 읽힌다).
+# 정본의 DEC 가 바뀌었다는 사실만으로는 어느 조건도 만족하지 않는다 — 수리 지문은 doc_gap_accept 만 쓴다(사전 검사의 후보 파일은 그 호출 안에서만 읽힌다).
 doc_gap_resolved_current() {
   [ -f "$DOC_GAP_RESUME" ] || return 1
   jq -e --argjson v "$DOC_GAP_RESUME_VERSION" '.version==$v and (.next_step=="WORKER_PENDING" or .next_step=="REVIEW_PENDING" or .next_step=="RESOLVED") and .resolved_impl_fingerprint!=""' \
@@ -804,25 +784,25 @@ doc_gap_resolved_current() {
 # 워커 이상으로 가도 되는 impl 문서 상태: 최초 validator PASS 가 현재 입력에 유효하거나, impl 합의 에스컬레이션의 사용자 수리(USER_RESOLVED)가 현재 입력에 유효하거나,
 # 그 둘 중 하나 위에 사용자가 구현 후 gap 을 해결한 지문이 현재 입력과 같다.
 impl_docs_accepted() { consensus_stage_accepted impl || doc_gap_resolved_current; }
-# 사용자 보고문: gap 마다 id·질문·선택지·근거/코드 위치·영향 + 답을 적을 decisions.md 형식.
+# 사용자 보고문: gap 마다 key·질문·선택지·근거/코드 위치·영향 + 원장(decisions.jsonl)에 append 할 답 USER_DECISION 한 줄의 예시.
 doc_gap_report() {
-  jq -r '.gaps[] | "  [\(.key)] \(.question)\n      선택지: \(.options | join(" | "))\n      근거·코드: \(.refs | join(", "))\n      영향: \(.impact)\n      답 형식: - [USER-QUESTION][scope=impl][\(.tag)] \(.question) → <선택한 option>"' "$DOC_GAP_RESUME"
+  jq -r '.gaps[] | "  [\(.key)] \(.question)\n      선택지: \(.options | join(" | "))\n      근거·코드: \(.refs | join(", "))\n      영향: \(.impact)\n      답 형식(decisions.jsonl 한 줄): " + ({type:"USER_DECISION", id:"UD-…", scope:"impl", question:.question, answer:"<선택한 option>", options:.options, link:{kind:(.link_kind // "WORKER_GAP"), key:.key}, source:{kind:"ASK_USER_QUESTION"}, recorded_at:"<시각>"} | tojson) + "\n      정본 반영: 그 결정을 담은 approach DEC 를 추가·수정하고 resolved_gap_refs 에 \(.key) 를 넣은 초안(--contract-draft)"' "$DOC_GAP_RESUME"
 }
-# review-gap 워커 프롬프트 블록: pending gap + 사용자가 decisions.md 에 적은 답 줄.
+# review-gap 워커 프롬프트 블록: pending gap + 원장의 사용자 결정(질문·선택지·답 원문).
 doc_gap_prompt_block() {
   local tag
   jq -r '.gaps[] | "- gap \(.key) (\(.location)): \(.question)\n  options: \(.options | join(" | "))"' "$DOC_GAP_RESUME"
-  printf '\n사용자 결정(decisions.md):\n'
-  while IFS= read -r tag; do printf '%s\n' "$(doc_gap_answer_line "$tag")"; done < <(doc_gap_field '.gaps[].tag')
+  printf '\nUser decisions (decisions.jsonl):\n'
+  while IFS= read -r tag; do doc_gap_answer_line "$tag" | jq -r '"- [\(.link.key)] question: \(.question)\n  options: \((.options // []) | join(" | "))\n  answer: \(.answer)"'; done < <(doc_gap_field '.gaps[].tag')
   # 같은 리뷰에서 앞서 해결된 미결정(review-gap 워커가 새 미결정을 내 다시 도는 경우): 이번 체크포인트의 gap 은 워커 미결정뿐이므로 리뷰 DOC_GAP 의 결정을 함께 싣는다
   jq -r --arg r "$(doc_gap_field '.review // ""')" '
     [(.prior_gaps // [])[] | select($r != "" and (.review // "") == $r and (.answer // "") != "")]
-    | if length > 0 then "\n같은 리뷰에서 앞서 결정된 항목(그대로 유효 — decisions.md):", (.[] | "- gap \(.key) (\(.location)): \(.question)\n  \(.answer)") else empty end' "$DOC_GAP_RESUME"
+    | if length > 0 then "\nItems decided earlier for the same review (still valid — decisions.jsonl):", (.[] | "- gap \(.key) (\(.location)): \(.question)\n  answer: \(.answer | fromjson | .answer)") else empty end' "$DOC_GAP_RESUME"
 }
 # ---------- review-gap 워커 실행 식별자·실행 기록 (doc-gap-resume.json 의 worker_run) ----------
 # review-gap 워커 결과를 다시 쓰려면 "그 결과가 바로 이 gap 의 것"임이 증명돼야 한다. tree 비교만으로는 부족하다 — 앞 gap 의 워커가 코드를 바꾸지 않고
 # DONE 으로 끝났으면 before/after tree 가 다음 gap 의 source tree 와 모두 같아, 다음 gap 의 워커를 부르지 않고 리뷰로 넘어간다(feature 061).
-# 식별자 = 리뷰 경로 + 리뷰 **내용** + origin·attempt·round + 미결정 ID(key·tag·질문·선택지·위치) + 앞선 해결 기록 + 사용자 결정(답 줄 원문)
+# 식별자 = 리뷰 경로 + 리뷰 **내용** + origin·attempt·round + 미결정 ID(key·tag·질문·선택지·위치) + 앞선 해결 기록 + 사용자 결정(답 레코드 canonical JSON)
 #          + 관련 계약(수리 시점에 고정한 impl 입력 지문 — implementation/approach/범위/units/scope=impl 결정/conventions)의 해시.
 #   시각·tree 는 넣지 않는다(재실행해도 같은 값). 새 gap 이 기록되면 체크포인트가 새로 쓰여 worker_run 이 없으므로 앞 gap 의 결과는 구조적으로 재사용될 수 없다.
 # worker_run = {identity, state:STARTED|DONE, before_tree, result, prior_result_sha256, after_tree, result_sha256} — 체크포인트와 같은 tmp+mv 로 쓴다.

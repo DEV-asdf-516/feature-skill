@@ -316,7 +316,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
             | {observed_error: "리뷰 issue \($f.category) — 근거 \($f.basis_refs[0])",
                repetition_evidence: {basis: "같은 category·같은 근거로 서로 다른 issue \(map([.attempt, .id]) | unique | length)건", occurrences: (map([.attempt, .id]) | unique | length)},
                related: (map("\(.file)#\(.id)") | unique)}
-              + (if ($f.basis_refs[0] | test("conventions\\.md")) then {recommended_type: "STATIC_CHECK", automatable: "unknown — 그 컨벤션 규칙이 기계적으로 판정 가능한지 사람이 확인", false_positive_risk: "unknown"}
+              + (if ($f.basis_refs[0] | startswith("source:conventions.md:")) then {recommended_type: "STATIC_CHECK", automatable: "unknown — 그 컨벤션 규칙이 기계적으로 판정 가능한지 사람이 확인", false_positive_risk: "unknown"}
                  else {recommended_type: "LLM_REVIEW_REQUIRED", automatable: "no — 합의 문서 기준의 판정", false_positive_risk: "n/a"} end)],
           # ③ 같은 issue 가 수정 뒤에도 남음
           [$issues | map(select(.origin=="UNRESOLVED_PREVIOUS")) | group_by([.attempt, .id])[] | .[0] as $f

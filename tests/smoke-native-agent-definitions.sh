@@ -60,8 +60,11 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && echo "base" > src/a.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-: > .agent-work/decisions.md
+# 계약 정본: 공용 fixture 의 DESIGN 계약(합의 루프 단독 실행 L1·러너 R1~R2 의 design 단계 입력)
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-native-defs"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-native-defs
+contract_fixture_design "$TMP/repo" smoke-native-defs && contract_fixture_accept "$TMP/repo" smoke-native-defs || fail "픽스처: 계약 정본 수용 실패"
 ND="$TMP/repo/.agent-work/native-agent"
 SCHEMA=".claude/skills/feature/schemas/spec-review.schema.json"
 NATIVE_DEFS="feature-designer.md feature-validator.md feature-worker.md feature-fixer.md"   # REVIEWER 는 gpt(codex) — 정의를 쓰지 않는다
@@ -311,5 +314,6 @@ RC=0; CLAUDE_PID="$FAKE_PID" FEATURE_NATIVE_AGENTS_DIR="$TMP/agents-r" bash "$RU
 [ "$(jq -r '.reason' .agent-work/run-state.json)" != NATIVE_AGENT_RESTART_REQUIRED ] && grep -q codex "$CLI_LOG" \
   || fail "R2: 재시작 뒤에도 게이트를 지나지 못함(rc=$RC, $(jq -c '{status,reason}' .agent-work/run-state.json 2>/dev/null))"
 pass "R2: '재시작' 뒤(정의가 프로세스보다 먼저 있음) 같은 명령은 게이트를 지나 검증자를 부른다(rc=$RC, $(jq -r '.status' .agent-work/run-state.json))"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 echo "[SMOKE] native Agent 정의 사전 준비·등록 증거 게이트 — 전부 통과"

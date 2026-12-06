@@ -29,7 +29,8 @@
 # 23: CODE_SPEC_GAP 의 '문서가 스스로 열어 둔 선택' — 문서가 기존 타입을 변경 대상에 올리고 바꿀지를 조건으로만 남겨 판정·조립 책임 위치나 그 타입의
 #     public 계약이 갈리면 ③(대안이 문서에 있음)·④·⑥("사용한다"·REUSE·지금 메서드로 구현 가능은 결정이 아님)·⑦ 이 성립한다. guided 오버레이 4단계 동기화.
 #     운영·중간 등급 모두 case-13 을 PASS 로 낸 회귀(2026-11-26·11-30)에 대한 대응. 새 category·스키마 필드·라운드 없음(schema_version 만 23).
-VALIDATOR_CONTRACT_VERSION=23
+# 24: 계약 정본 전환 — 검증자는 [FEATURE CONTRACT] TOON·[REQUEST SOURCES]·[USER DECISIONS] 를 받고, ref 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며 러너가 실재·라운드 diff 를 검사한다.
+VALIDATOR_CONTRACT_VERSION=24
 
 # --- 리뷰어 계약 버전 ---
 # 리뷰어 프롬프트·수정자 프롬프트·impl-review 스키마·impl-review-loop 의 연계 검사 중 하나라도 바뀌면 올린다.
@@ -47,7 +48,9 @@ VALIDATOR_CONTRACT_VERSION=23
 # 17: 컨벤션 검사 기준에 '기존 계산·판단 결과의 재사용'(Memoization 류)을 추가 — 판정은 실제 데이터 흐름(생산자 → 반환값 → 소비자)이며 문서가 재계산을 지시했어도 통과시키지 않는다.
 #     규칙과 구현 문서가 충돌할 때의 DOC_GAP 은 디자이너 재합의가 아니라 사용자 에스컬레이션이라고 설명을 바로잡음. 일반적인 중복 local 연산은 대상이 아니다. 스키마·검사기는 그대로.
 # 18: 리뷰어 입력 변경 — [REFERENCE CODE] 가 합친 블록·지문 형식이 되고, 같은 attempt 세션의 Round 2 이상은 이미 전달한 같은 지문의 블록을 생략 안내로 대신한다.
-REVIEWER_CONTRACT_VERSION=18
+# 19: 계약 정본 전환 — 리뷰어·수정자는 [FEATURE CONTRACT] TOON 을 받고(Markdown 경로 지시 없음), basis_refs 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며
+#     러너가 실재를 검사한다(refs --stage review). 수정자 판정은 decisions.md 가 아니라 라운드별 disposition 파일(fixer-dispositions-round-NN.jsonl)이다.
+REVIEWER_CONTRACT_VERSION=19
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을
@@ -60,18 +63,22 @@ REVIEWER_CONTRACT_VERSION=18
 # 4: DOC_GAP issue 의 code_refs 를 전부 검사(DOC_GAP_CODE_REF_PATH) — 줄 범위를 떼고 선행 "./" 만 정규화한 결과가 저장소 상대 파일 경로(plain_file_path)이고
 #    실제 파일(또는 이 피처가 만들 수 있는 경로)이어야 한다. 전에는 gap 기록(doc_gap_record_review)이 비정규 ref 만 조용히 버려, 일부만 비정규인 리뷰는
 #    남은 경로만으로 unit 에 연결되고(paths 가 있으므로 legacy 해석으로도 돌아가지 않는다) 빠진 파일의 unit 은 gap 해결로 인정받지 못했다.
-REVIEW_CHECKER_VERSION=4
+# 5: basis_refs 의 문법·실재 검사(BASIS_REF_UNRESOLVED — feature-contract.mjs refs --stage review).
+REVIEW_CHECKER_VERSION=5
 
 # --- 체크포인트 포맷 버전 ---
 # consensus-<target>.json / review-impl.json 의 필드·지문 '의미'가 바뀌면 올린다(계약 버전과 별개).
 # 로더는 버전이 다르면 저장된 지문을 해석하지 않고 안전하게 처음(Round 1 / 새 attempt)으로 돌아간다 —
 # 다른 의미의 지문을 비교해 "부분 실행"으로 오판하고 단계를 건너뛰는 것을 막는다.
 # consensus 4: upstream·PASS 지문에 worktree conventions.md 내용 포함(없으면 고정 부재 표지) — conventions 가 바뀌면 이전 design·impl PASS 를 재사용하지 않는다.
-CONSENSUS_CHECKPOINT_VERSION=4
+# consensus 5: 지문 입력이 Markdown 문서에서 계약 정본·원장의 canonical 입력(fingerprint-input)으로 바뀌고 스냅샷이 정본 JSON 이 됐다.
+CONSENSUS_CHECKPOINT_VERSION=5
 # review 3: next_step 에 REVIEW_OUTPUT_INVALID 추가(리뷰어 출력 계약 위반 — reviews/invalid-review.json 이 진단·입력 지문을 든다).
 # review 4: APPROVE 체크포인트가 contract_docs_sha256(승인 당시 계약 문서 + 사용자 결정 줄 + conventions.md 내용 지문)을 들고, 승인 재사용이 그 값을 현재와 대조한다.
 #           옛 포맷(3 이하)의 체크포인트는 그 지문이 없거나 의미가 달라 해석하지 않는다 — 새 attempt 로 Round 1 부터 리뷰한다.
-REVIEW_CHECKPOINT_VERSION=4
+# review 5: contract_docs_sha256 의 키가 계약 정본(feature-contract)·원장 사용자 결정(decisions#USER_DECISION)·conventions.md 로 바뀌고,
+#           FIXER_PENDING 재개 지문이 decisions.md 대신 정본 sha + 원장 sha 를 든다.
+REVIEW_CHECKPOINT_VERSION=5
 
 # --- 런타임 계약 표식 (사용자 설정이 아니다 — 고치지 않는다) ---
 # 이 값은 scripts/ 안 런타임 본문(scripts/lib/)의 세대다. feature-run.sh 의 REQUIRED_RUNTIME_CONTRACT_VERSION 이 같은 scripts/ 의 이 값과 대조해 서로 다른 버전의 scripts/ 가 섞인 설치를 멈춘다.
@@ -197,15 +204,16 @@ load_worker_skills() {
   done
 }
 
-# approach.md 가 백틱으로 인용한 참조 구현 `path:L40-L68` 의 해당 줄 범위만 워커 프롬프트에 붙인다.
+# 계약 결정(DEC)의 evidence 가 가리키는 기존 코드 `path:L40-L68` 의 해당 줄 범위만 워커 프롬프트에 붙인다.
 # "가서 읽어라"는 codex 비대화형 실행에서 자주 무시되므로 러너가 결정론적으로 눈앞에 둔다.
-# 심볼 탐색은 언어 종속이라 하지 않는다 — 줄 범위가 없는 인용은 붙이지 않는다(검증자가 범위를 요구한다).
-# 인용 문법: 백틱 구간 `<경로>:L<a>-L<b>` — 경로는 백틱·줄바꿈이 아닌 모든 문자(한글·공백 포함), 구간 안의 :L<숫자> 는 정확히 한 번.
-# 후보: unit id 가 있으면 그 unit 의 references 가 가리키는 approach.md 절 본문(#없는 approach.md 면 전체), 관계 불명·unit 밖 호출·리뷰어는 approach.md 전체.
+# 후보(feature-contract.mjs evidence): unit id 가 있으면 그 unit closure 의 DEC evidence, unit 밖 호출·리뷰어는 모든 DEC 의 evidence(계약 배열 순서, 같은 인용은 한 번).
 # 인용마다 REF_MAX_LINES 줄로 자르고 같은 경로의 겹치거나 맞닿은 범위를 한 블록으로 합친다. 본문은 앞의 REF_MAX_REFS 블록만 싣고 나머지는 목록으로 적는다.
 # 잘림·상한 초과·없는 파일·기준선(worker-baseline.tree) 대비 차이는 표시하고, 자르기 전 원문 전체는 $WORK_DIR/reference-code/<sha12>.txt 에 보관한다.
 REF_MAX_REFS="${REF_MAX_REFS:-8}"
 REF_MAX_LINES="${REF_MAX_LINES:-100}"
+# targeted test 실행 환경에서 빼는 하네스 내부 변수(러너가 export 하는 것 — 설계 4.9). 그 밖의 환경(PATH 등)은 그대로 물려준다.
+# CLEANUP_GRACE_TICKS 는 넣지 않는다 — bounded_group_run 이 자식에게 정리 예산으로 일부러 넘기는 값이다.
+TARGETED_TEST_UNSET_ENV="FEATURE_PROJECT_ROOT FEATURE_LIVE_TEE FEATURE_ORIGIN_ROOT CLAUDE_PID CONTRACT_FEATURE_ID"
 reference_mark_of() { # baseline-tree path from to body → baseline-differs | not-in-baseline | 빈 값(같음·기준선 없음)
   [ -n "$1" ] || return 0
   git cat-file -e "$1:$2" 2>/dev/null || { printf not-in-baseline; return 0; }
@@ -232,37 +240,27 @@ reference_path_inside() { # path → 루트 기준 실제 경로
   case "$p" in "$root"/*) printf '%s' "${p#"$root"/}";; *) return 1;; esac
 }
 reference_blocks_json() { # [unit-id] → 블록 JSON(stdout). 부수효과: 보관 파일 하나
-  local unit_id="${1:-}" approach="$WORK_DIR/approach.md" scope=approach text refs ref section baseline cites
+  local unit_id="${1:-}" scope=approach baseline cites evidence
   local items="" archive_text="" archive="" sha n=0 a b cite path c reason body mark label cut_total=0 block_total=0
-  local specs spec from to key blocks="" phrase cites_line trunc_lines body_bytes
-  if [ ! -f "$approach" ]; then
+  local specs spec from to key blocks="" phrase cites_line trunc_lines body_bytes text
+  if [ ! -f "$CONTRACT_FILE" ] || [ "$(contract_stage)" != IMPL ]; then
     jq -nc --arg u "$unit_id" '{version:1, scope:"approach", unit_id:(if $u == "" then null else $u end), archive:null,
       candidates:0, truncated:0, missing:[], blocks:[], overflow:[], dedup_bytes:0}'
     return 0
   fi
-  text="$(cat "$approach")" || return 1
-  if [ -n "$unit_id" ]; then
-    refs="$(unit_json "$unit_id" | jq -r '.references[]?')" || return 1
-    if ! printf '%s\n' "$refs" | grep -qx 'approach\.md' && printf '%s\n' "$refs" | grep -q '^approach\.md#'; then
-      scope=unit; section=""
-      while IFS= read -r ref; do
-        section="$section$(unit_contract_section "$approach" "${ref#approach.md#}")"$'\n' || { scope=approach; break; }
-      done < <(printf '%s\n' "$refs" | grep '^approach\.md#')
-      [ "$scope" = approach ] || text="$section"
-    fi
-  fi
+  [ -z "$unit_id" ] || scope=unit
+  evidence="$(contract_evidence "$unit_id")" || return 1
   baseline="$(read_worker_baseline_tree)" || return 1
-  cites="$(printf '%s' "$text" | jq -Rsr '
-    [scan("`([^`\n]+)`") | .[0] | select(test("^.+:L[0-9]+-L[0-9]+$") and ([scan(":L[0-9]")] | length) == 1)]
+  cites="$(jq -r '[.[] | "\(.path):L\(.start_line)-L\(.end_line)"]
     | reduce .[] as $c ([]; if any(.[]; . == $c) then . else . + [$c] end)
-    | .[] | capture(":L(?<a>[0-9]+)-L(?<b>[0-9]+)$") as $m | "\($m.a | tonumber)\t\($m.b | tonumber)\t\(.)"')" || return 1
+    | .[] | capture(":L(?<a>[0-9]+)-L(?<b>[0-9]+)$") as $m | "\($m.a | tonumber)\t\($m.b | tonumber)\t\(.)"' <<< "$evidence")" || return 1
   while IFS=$'\t' read -r a b cite; do
     [ -n "$cite" ] || continue
     n=$((n + 1)); path="${cite%:L*}"; reason=""
-    if [ "$a" -lt 1 ] || [ "$a" -gt "$b" ]; then reason="범위 오류"
-    elif [ ! -f "$path" ]; then reason="파일 없음"
+    if [ "$a" -lt 1 ] || [ "$a" -gt "$b" ]; then reason="invalid range"
+    elif [ ! -f "$path" ]; then reason="file not found"
     elif ! path="$(reference_path_inside "$path")"; then
-      items="$items$(jq -nc --arg cite "$cite" '{cite:$cite, missing:"작업 트리 밖"}')"$'\n'
+      items="$items$(jq -nc --arg cite "$cite" '{cite:$cite, missing:"outside the worktree"}')"$'\n'
       continue
     fi
     if [ -n "$reason" ]; then
@@ -273,7 +271,7 @@ reference_blocks_json() { # [unit-id] → 블록 JSON(stdout). 부수효과: 보
     c="$b"; [ $((b - a + 1)) -le "$REF_MAX_LINES" ] || c=$((a + REF_MAX_LINES - 1))
     body="$(sed -n "${a},${b}p" "./$path")" || return 1
     mark="$(reference_mark_of "$baseline" "$path" "$a" "$b" "$body")"
-    case "$mark" in baseline-differs) label="기준선과 다름";; not-in-baseline) label="기준선에 없음";; *) label="$([ -n "$baseline" ] && echo "기준선과 같음" || echo "기준선 비교 없음")";; esac
+    case "$mark" in baseline-differs) label="differs from baseline";; not-in-baseline) label="not in baseline";; *) label="$([ -n "$baseline" ] && echo "same as baseline" || echo "no baseline comparison")";; esac
     archive_text="$archive_text=== $cite ($label) ==="$'\n'"$body"$'\n'
     cut_total=$((cut_total + $(sed -n "${a},${c}p" "./$path" | LC_ALL=C wc -c)))
     items="$items$(jq -nc --arg cite "$cite" --arg path "$path" --argjson a "$a" --argjson b "$b" --argjson c "$c" --argjson n "$n" \
@@ -303,13 +301,13 @@ reference_blocks_json() { # [unit-id] → 블록 JSON(stdout). 부수효과: 보
     sha="$(printf '%s' "$body" | sha256_stdin)"
     mark="$(reference_mark_of "$baseline" "$path" "$from" "$to" "$body")"
     case "$mark" in
-      baseline-differs) phrase=" · 기준선과 다름(이 피처가 바꾼 파일 — 인용 범위가 가리키던 코드와 다를 수 있다)";;
-      not-in-baseline) phrase=" · 기준선에 없음";;
+      baseline-differs) phrase=" · differs from baseline (a file this feature changed — it may differ from the code the cited range pointed at)";;
+      not-in-baseline) phrase=" · not in baseline";;
       *) phrase="";;
     esac
     cites_line="$(jq -r '[.cites[].cite] | join(", ")' <<< "$spec")"
-    trunc_lines="$(jq -r '.cites[] | select(.c < .b) | "[잘림: 인용 L\(.a)-L\(.b) 중 L\(.a)-L\(.c) 만 실음 — 전체는 원문 보관 파일에]"' <<< "$spec")"
-    text="--- $key [인용: $cites_line]$phrase (sha ${sha:0:12}) ---
+    trunc_lines="$(jq -r '.cites[] | select(.c < .b) | "[TRUNCATED: of cited L\(.a)-L\(.b) only L\(.a)-L\(.c) is included — the full text is in the source archive file]"' <<< "$spec")"
+    text="--- $key [cited: $cites_line]$phrase (sha ${sha:0:12}) ---
 $body${trunc_lines:+
 $trunc_lines}"
     blocks="$blocks$(printf '%s' "$text" | jq -Rsc --argjson s "$spec" --arg sha "$sha" --arg mark "$mark" --argjson bytes "$body_bytes" \
@@ -330,14 +328,14 @@ reference_code_render() { # blocks-json [omit-json]
     def omitted: . as $b | any($omit[]; .key == $b.key and .sha == $b.sha);
     if (.blocks | length) == 0 and (.missing | length) == 0 and (.overflow | length) == 0 then empty else
       . as $r
-      | ["[REFERENCE CODE — approach.md 가 인용한 기존 코드. REQUIRED 동작·구조·재사용 계약 확인용]",
-         "(후보 인용 \(.candidates)개 → 블록 \(.blocks | length)개 · 잘림 \(.truncated) · 상한 초과 \(.overflow | length) · 없음 \(.missing | length). 원문 전체: \(.archive))"]
+      | ["[REFERENCE CODE — existing code that the evidence of contract decisions (DEC) points at. For checking REQUIRED behavior · structure · reuse contracts]",
+         "(\(.candidates) candidate citations → \(.blocks | length) blocks · truncated \(.truncated) · over limit \(.overflow | length) · missing \(.missing | length). Full source: \(.archive))"]
       + ([.blocks[] | select(omitted)] | if length > 0 then
-           ["[이미 이 세션에 전달한 블록 — 내용 지문이 같아 다시 싣지 않는다. 기억나지 않거나 불확실하면 원문 전체 파일(\($r.archive))에서 읽는다]"]
+           ["[BLOCKS ALREADY DELIVERED IN THIS SESSION — same content fingerprint, so not resent. If you do not remember them or are unsure, read them from the full source file (\($r.archive))]"]
            + map("- \(.key) (sha \(.sha[0:12]))") else [] end)
       + [.blocks[] | select(omitted | not) | "\n" + .text]
-      + (if (.overflow | length) > 0 then ["\n[상한 초과 — 본문을 싣지 않았다. 원문 전체 파일에 있다: \([.overflow[].key] | join(", "))]"] else [] end)
-      + (if (.missing | length) > 0 then [""] + [.missing[] | "[참조 없음: \(.cite) — \(.reason)]"] else [] end)
+      + (if (.overflow | length) > 0 then ["\n[OVER LIMIT — body not included; it is in the full source file: \([.overflow[].key] | join(", "))]"] else [] end)
+      + (if (.missing | length) > 0 then [""] + [.missing[] | "[REFERENCE MISSING: \(.cite) — \(.reason)]"] else [] end)
       | join("\n")
     end' <<< "$1"
 }

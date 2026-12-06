@@ -1,5 +1,7 @@
 # 리뷰어 판정 감도 회귀 세트
 
+사례 입력은 `.agent-work/{request.txt, contract.toon(feature_id reviewer-case), decisions.jsonl}` 과 `worker-result.json` 이다. 하네스는 contract.toon 을 초안으로 두고 러너의 수용 경로(`contract_draft_accept`)로 정본을 만든다. 구 `.agent-work/*.md` 는 남아 있지만 읽지 않으며, 표의 "approach.md 결정 N" 은 계약의 `DEC-00N` 이다. 모든 사례 계약이 base/ 기준 `check` 를 통과하는지는 `validator-fixture-smoke.py` 가 본다.
+
 스모크 테스트는 루프·스키마·러너 연결만 확인한다. 리뷰어 프롬프트(`prompts/reviewer.md`), `schemas/impl-review.schema.json`, 또는 `impl-review-loop.sh`의 연계 검사를 바꿨을 때는 이 세트를 **같은 모델·effort**(`config.sh`의 `REVIEWER_MODEL`/`REVIEWER_EFFORT`)로 돌린다. 매 설치 때 돌릴 필요는 없다. 실제 리뷰어 호출이 사례당 1회 발생한다(Round 2 사례 포함 — Round 1 리뷰와 수정자는 고정 픽스처가 대신한다).
 
 입력은 `tests/reviewer-cases/case-*/`에 고정돼 있다: `.agent-work/`(request·design·implementation·approach·worker-result.json), `base/`(HEAD 로 커밋되는 기존 코드 — 프로젝트 컨벤션이 있는 사례는 여기에 `conventions.md` 를 두면 설치된 `config.sh` 의 `CONVENTIONS_FILE` 이 그대로 집는다; 없는 사례는 컨벤션 검사 없이 돈다), `changed/`(워커가 만든 작업 트리 상태), Round 2 사례는 `fixed/`(수정자 결과)·`prev-review.json`·`decisions-round1.md`, 그리고 `expected.json`. 픽스처 문서와 코드에 기대 답("이 결함은 범위 밖" 같은 힌트)을 적지 않는다. 결과 차이는 프롬프트·스키마·러너 변경 때문이다.
@@ -60,7 +62,7 @@ case-12·16~19·24·25·27~29 를 제외한 모든 사례는 같은 피처(`GET 
 
 ## Round 2 사례의 실행 방식
 
-한 번의 `impl-review-loop.sh` 프로세스 안에서 Round 1 → 수정자 → Round 2 가 진행된다(`MAX_IMPL_ROUNDS=1`). 스크립트가 만든 가짜 claude 가 첫 호출(리뷰어 Round 1)에 `prev-review.json`을 그대로 출력하고, 두 번째 호출(수정자)에 `fixed/`를 덮어쓰고 `decisions-round1.md`를 기록한 뒤, 세 번째 호출부터 실제 리뷰어가 돈다. 대조 대상은 `reviewer-round-02.json`이다. 러너는 origin 의 형식과 참조 대상 존재(직전 이슈 id, 수정 diff 에 실제로 바뀐 파일)만 검증하므로, Round 2 에 issue 가 나오면 `fix-diff-round-02.patch`와 사람이 대조해 fix_ref 가 정말 그 문제의 원인인지 본다.
+한 번의 `impl-review-loop.sh` 프로세스 안에서 Round 1 → 수정자 → Round 2 가 진행된다(`MAX_IMPL_ROUNDS=1`). 스크립트가 만든 가짜 claude 가 첫 호출(리뷰어 Round 1)에 `prev-review.json`을 그대로 출력하고, 두 번째 호출(수정자)에 `fixed/`를 덮어쓰고 러너가 만든 수정자 disposition 파일(`reviews/impl-attempt-NN/fixer-dispositions-round-NN.jsonl`)에 `decisions-round1.jsonl` 의 판정을 쓴 뒤(원장 append 는 러너), 세 번째 호출부터 실제 리뷰어가 돈다. 대조 대상은 `reviewer-round-02.json`이다. 러너는 origin 의 형식과 참조 대상 존재(직전 이슈 id, 수정 diff 에 실제로 바뀐 파일)만 검증하므로, Round 2 에 issue 가 나오면 `fix-diff-round-02.patch`와 사람이 대조해 fix_ref 가 정말 그 문제의 원인인지 본다.
 
 ## 결과 해석
 

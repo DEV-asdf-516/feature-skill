@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
-# 스모크: 참조 코드 렌더링 — scripts/lib/runtime.sh 의 reference_blocks_json / reference_code_render / load_reference_code,
-#         impl 인용 사전 검사(scripts/lib/contract/consensus.sh impl_doc_citation_violations)의 백틱 인용 문법
+# 스모크: 참조 코드 렌더링 — scripts/lib/runtime.sh 의 reference_blocks_json / reference_code_render / load_reference_code
+#         인용 후보는 계약 결정(DEC)의 evidence 다(feature-contract.mjs evidence — unit 이면 closure DEC, 없으면 모든 DEC)
 # 모델·러너 호출 0회 — 임시 git 저장소에 스킬 사본을 두고 로더를 source 해 함수만 부른다.
 # 사용법: bash tests/smoke-reference-code.sh   (어디서든 실행 가능)
 #
@@ -11,14 +11,13 @@
 #   R4. 없는 파일·범위 오류 → missing(사유) 과 [참조 없음: …] 줄
 #   R5. 한글·공백 경로 백틱 인용 → 블록 생성
 #   R6. 기준선(worker-baseline.tree) 뒤 바뀐 파일 → baseline-differs 표시·바뀐 sha / 기준선에 없는 새 파일 → not-in-baseline
-#   R7. unit references 가 approach.md 절 하나 → 그 절 밖 인용은 후보 아님(scope unit) / approach.md 를 가리키지 않는 unit → scope approach
+#   R7. unit 의 후보는 그 unit closure 의 DEC evidence 뿐(scope unit) — 다른 unit 의 DEC·DEC 밖(IMP) evidence 는 실리지 않는다 / unit 없는 호출 → 모든 DEC(scope approach)
 #   R8. omit-json: 같은 key·sha → 본문 생략(안내 목록), sha 다름 → 본문 유지
 #   R9. 보관 파일 이름 = 내용 sha 앞 12자, 같은 입력의 재호출은 같은 파일
 #   R10. 상위·절대 경로, 작업 트리 밖을 가리키는 심볼릭 링크, 디렉터리 링크 뒤 ".." → missing(작업 트리 밖), 본문·보관 파일·보관 지문 제외 / "./-x" 인용 → 블록
 #   R11. 블록 JSON 이 1MiB 를 넘는 참조 8개×100줄 → 실패 없이 생성·렌더링(인자 크기 한도)
 #   R12. render_prompt — 모든 템플릿에서 envsubst 와 같은 결과, 1MiB 넘는 값도 실패 없음(exec 환경 크기 한도)
 #   R13. 리뷰어 참조 생략 근거 — readonly_role_compaction_state(backend 별 true/false/unknown)·session_identity(확정 원장의 실제 ID)
-#   C1. impl 인용 사전 검사: 백틱 한글 경로 인용(있는 파일)은 위반 아님, 없는 한글 경로는 경로 전체로 위반, 백틱 밖 ASCII 토큰은 종전 그대로
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT CLAUDE_PID REF_MAX_REFS REF_MAX_LINES
@@ -49,7 +48,10 @@ mkdir -p .agent-work
 # 로더를 source 한 서브셸에서 함수만 부른다(모델·러너 0회)
 blocks() { ( source "$LOADER" && reference_blocks_json "$@" ) 2> "$TMP/out.log"; }
 render() { ( source "$LOADER" && reference_code_render "$@" ) 2> "$TMP/out.log"; }
-approach() { printf '# approach\n\n%s\n' "$1" > .agent-work/approach.md; }
+# approach '<인용 문장>' — 문장의 백틱 인용 `경로:La-Lb` 를 순서대로 DEC-001 의 evidence 로 둔 1-unit 계약 정본을 쓴다(함수 단위 — 수용 게이트를 거치지 않는다)
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+evidence_of() { printf '%s' "$1" | jq -Rs '[scan("`([^`\n]+):L([0-9]+)-L([0-9]+)`") | {kind:"FACT", path:.[0], start_line:(.[1] | tonumber), end_line:(.[2] | tonumber), fact:"Cited code."}]'; }
+approach() { contract_fixture_json ref-smoke IMPL | jq --argjson ev "$(evidence_of "$1")" '.approach.decisions[0].evidence = $ev' > .agent-work/feature-contract.json; }
 
 # ---- R1 겹침·맞닿음 ----
 approach '- 겹침 `src/a.txt:L10-L20` 과 `src/a.txt:L15-L25`, 맞닿음 `src/a.txt:L40-L45` 과 `src/a.txt:L46-L50`'
@@ -61,9 +63,9 @@ jq -e '.version == 1 and .scope == "approach" and .unit_id == null and .candidat
   || fail "R1: 겹침·맞닿음 병합 결과가 다름: $(jq -c 'del(.blocks[].text)' <<< "$b")"
 [ "$(jq -r '.blocks[0].sha' <<< "$b")" = "$(printf '%s' "$(sed -n '10,25p' src/a.txt)" | shasum -a 256 | awk '{print $1}')" ] || fail "R1: 블록 sha 가 본문(현재 파일 L10-L25)의 sha256 이 아님"
 t="$(render "$b")" || fail "R1: 렌더링 실패"
-[ "$(head -1 <<< "$t")" = "[REFERENCE CODE — approach.md 가 인용한 기존 코드. REQUIRED 동작·구조·재사용 계약 확인용]" ] || fail "R1: 첫 줄 접두가 바뀜: $(head -1 <<< "$t")"
-grep -qF "(후보 인용 4개 → 블록 2개 · 잘림 0 · 상한 초과 0 · 없음 0. 원문 전체: $(jq -r '.archive' <<< "$b"))" <<< "$t" || fail "R1: 요약 줄이 다름: $(sed -n 2p <<< "$t")"
-grep -qF -- "--- src/a.txt:L10-L25 [인용: src/a.txt:L10-L20, src/a.txt:L15-L25] (sha $(jq -r '.blocks[0].sha[0:12]' <<< "$b")) ---" <<< "$t" || fail "R1: 블록 머리가 다름"
+[ "$(head -1 <<< "$t")" = "[REFERENCE CODE — existing code that the evidence of contract decisions (DEC) points at. For checking REQUIRED behavior · structure · reuse contracts]" ] || fail "R1: 첫 줄 접두가 바뀜: $(head -1 <<< "$t")"
+grep -qF "(4 candidate citations → 2 blocks · truncated 0 · over limit 0 · missing 0. Full source: $(jq -r '.archive' <<< "$b"))" <<< "$t" || fail "R1: 요약 줄이 다름: $(sed -n 2p <<< "$t")"
+grep -qF -- "--- src/a.txt:L10-L25 [cited: src/a.txt:L10-L20, src/a.txt:L15-L25] (sha $(jq -r '.blocks[0].sha[0:12]' <<< "$b")) ---" <<< "$t" || fail "R1: 블록 머리가 다름"
 [ "$(grep -cE '^a-line-(1[5-9]|20)$' <<< "$t")" = 6 ] || fail "R1: 겹친 줄이 두 번 실림: $t"
 pass "R1. 겹치는 범위·맞닿은 범위 → 한 블록(cites 2개), dedup_bytes > 0, 머리·요약 줄"
 
@@ -72,7 +74,7 @@ approach '- 긴 인용 `src/a.txt:L1-L120`'
 b="$(blocks)" || fail "R2: reference_blocks_json 실패"
 jq -e '.truncated == 1 and (.blocks | length) == 1 and .blocks[0].key == "src/a.txt:L1-L100"' <<< "$b" >/dev/null || fail "R2: 잘림 결과가 다름: $(jq -c 'del(.blocks[].text)' <<< "$b")"
 t="$(render "$b")"
-grep -qF '[잘림: 인용 L1-L120 중 L1-L100 만 실음 — 전체는 원문 보관 파일에]' <<< "$t" && ! grep -q '^a-line-101$' <<< "$t" || fail "R2: 잘림 줄이 없거나 100줄을 넘게 실음"
+grep -qF '[TRUNCATED: of cited L1-L120 only L1-L100 is included — the full text is in the source archive file]' <<< "$t" && ! grep -q '^a-line-101$' <<< "$t" || fail "R2: 잘림 줄이 없거나 100줄을 넘게 실음"
 arch="$(jq -r '.archive' <<< "$b")"
 [ -f "$arch" ] && grep -q '^a-line-120$' "$arch" && [ "$(grep -c '^a-line-' "$arch")" = 120 ] || fail "R2: 보관 파일에 120줄 전체가 없음: $arch"
 pass "R2. 120줄 인용 → 100줄만 싣고 잘림 표시, truncated 1, 보관 파일에 전체"
@@ -83,18 +85,18 @@ approach "- 아홉 개:$cites"
 b="$(blocks)" || fail "R3: reference_blocks_json 실패"
 jq -e '(.blocks | length) == 8 and .overflow == [{key:"src/a.txt:L81-L82", cites:["src/a.txt:L81-L82"]}]' <<< "$b" >/dev/null || fail "R3: 상한 결과가 다름: $(jq -c '{blocks:[.blocks[].key], overflow}' <<< "$b")"
 t="$(render "$b")"
-grep -qF '[상한 초과 — 본문을 싣지 않았다. 원문 전체 파일에 있다: src/a.txt:L81-L82]' <<< "$t" && ! grep -q '^a-line-81$' <<< "$t" && grep -q '상한 초과 1' <<< "$t" || fail "R3: 상한 초과 표시가 다름"
+grep -qF '[OVER LIMIT — body not included; it is in the full source file: src/a.txt:L81-L82]' <<< "$t" && ! grep -q '^a-line-81$' <<< "$t" && grep -q 'over limit 1' <<< "$t" || fail "R3: 상한 초과 표시가 다름"
 grep -q '^a-line-81$' "$(jq -r '.archive' <<< "$b")" || fail "R3: 상한 초과 블록의 원문이 보관 파일에 없음"
 pass "R3. 블록 9개 → 8개만 본문, 나머지 key 는 [상한 초과 …], 원문은 보관 파일"
 
 # ---- R4 없는 파일·범위 오류 ----
 approach '- 없음 `src/none.txt:L1-L3`, 범위 오류 `src/a.txt:L5-L3`, 정상 `src/a.txt:L1-L2`'
 b="$(blocks)" || fail "R4: reference_blocks_json 실패"
-jq -e '.candidates == 3 and (.blocks | length) == 1 and .missing == [{cite:"src/none.txt:L1-L3", reason:"파일 없음"}, {cite:"src/a.txt:L5-L3", reason:"범위 오류"}]' <<< "$b" >/dev/null \
+jq -e '.candidates == 3 and (.blocks | length) == 1 and .missing == [{cite:"src/none.txt:L1-L3", reason:"file not found"}, {cite:"src/a.txt:L5-L3", reason:"invalid range"}]' <<< "$b" >/dev/null \
   || fail "R4: missing 이 다름: $(jq -c '.missing' <<< "$b")"
 t="$(render "$b")"
-grep -qxF '[참조 없음: src/none.txt:L1-L3 — 파일 없음]' <<< "$t" && grep -qxF '[참조 없음: src/a.txt:L5-L3 — 범위 오류]' <<< "$t" || fail "R4: [참조 없음 …] 줄이 없음"
-grep -qF '=== src/none.txt:L1-L3 — 파일 없음 ===' "$(jq -r '.archive' <<< "$b")" || fail "R4: 보관 파일에 없는 인용 줄이 없음"
+grep -qxF '[REFERENCE MISSING: src/none.txt:L1-L3 — file not found]' <<< "$t" && grep -qxF '[REFERENCE MISSING: src/a.txt:L5-L3 — invalid range]' <<< "$t" || fail "R4: [참조 없음 …] 줄이 없음"
+grep -qF '=== src/none.txt:L1-L3 — file not found ===' "$(jq -r '.archive' <<< "$b")" || fail "R4: 보관 파일에 없는 인용 줄이 없음"
 pass "R4. 없는 파일·범위 오류 → missing(사유)와 [참조 없음 …] 줄, 말없이 건너뛰지 않음"
 
 # ---- R5 한글·공백 경로 ----
@@ -118,7 +120,7 @@ b2="$(blocks)" || fail "R6: 수정 뒤 reference_blocks_json 실패"
 jq -e '.blocks[0].mark == "baseline-differs"' <<< "$b2" >/dev/null && [ "$(jq -r '.blocks[0].sha' <<< "$b1")" != "$(jq -r '.blocks[0].sha' <<< "$b2")" ] \
   || fail "R6: 바뀐 파일이 baseline-differs·바뀐 sha 가 아님: $(jq -c '[.blocks[] | {key, mark, sha}]' <<< "$b2")"
 t="$(render "$b2")"
-grep -qF ' · 기준선과 다름(이 피처가 바꾼 파일 — 인용 범위가 가리키던 코드와 다를 수 있다) (sha ' <<< "$t" && grep -q '^a-line-11 changed$' <<< "$t" && grep -qF ' · 기준선에 없음 (sha ' <<< "$t" \
+grep -qF ' · differs from baseline (a file this feature changed — it may differ from the code the cited range pointed at) (sha ' <<< "$t" && grep -q '^a-line-11 changed$' <<< "$t" && grep -qF ' · not in baseline (sha ' <<< "$t" \
   || fail "R6: 렌더링에 표시·현재 내용이 없음"
 echo "not-a-tree" > .agent-work/worker-baseline.tree
 blocks >/dev/null && fail "R6: 유효하지 않은 기준선 tree 인데 실패하지 않음"
@@ -126,31 +128,26 @@ git checkout -q -- src/a.txt; git rev-parse 'HEAD^{tree}' > .agent-work/worker-b
 pass "R6. 기준선 뒤 바뀐 파일 → baseline-differs·바뀐 sha·현재 내용 / 기준선에 없는 새 파일 → not-in-baseline / 기준선 없음 → 표시 없음 / 잘못된 tree → 실패"
 
 # ---- R7 unit 범위 후보 ----
-printf '# approach\n\n## A1. 첫 절 {#sec-a}\n\n- 절 안 `src/a.txt:L1-L2`\n\n## A2. 둘째 절 {#sec-b}\n\n- 절 밖 `src/a.txt:L50-L51`\n' > .agent-work/approach.md
-cat > .agent-work/implementation-units.json <<'EOF'
-{"version":1,"units":[
- {"id":"01-a","title":"a","goal":"a","requirements":["R"],"scope":{"files":["src/a.txt"]},"references":["approach.md#sec-a"],"targeted_test":"true"},
- {"id":"02-b","title":"b","goal":"b","requirements":["R"],"scope":{"files":["src/a.txt"]},"references":["design.md#d1"],"targeted_test":"true"},
- {"id":"03-c","title":"c","goal":"c","requirements":["R"],"scope":{"files":["src/a.txt"]},"references":["approach.md#no-such"],"targeted_test":"true"}
-]}
-EOF
+contract_fixture_json ref-smoke IMPL "01-a:src/a.txt:t.sh" "02-b:src/a.txt:t.sh" \
+  | jq --argjson e1 "$(evidence_of '`src/a.txt:L1-L2`')" --argjson e2 "$(evidence_of '`src/a.txt:L50-L51`')" --argjson ei "$(evidence_of '`src/a.txt:L100-L101`')" \
+    '.approach.decisions[0].evidence = $e1 | .approach.decisions[1].evidence = $e2 | .implementation.points[0].evidence = $ei' > .agent-work/feature-contract.json
 b="$(blocks 01-a)" || fail "R7: unit 범위 reference_blocks_json 실패"
-jq -e '.scope == "unit" and .unit_id == "01-a" and .candidates == 1 and [.blocks[].key] == ["src/a.txt:L1-L2"]' <<< "$b" >/dev/null || fail "R7: 절 밖 인용이 후보에 들어감: $(jq -c 'del(.blocks[].text)' <<< "$b")"
-b="$(blocks 02-b)" || fail "R7: approach.md 를 가리키지 않는 unit 실패"
-jq -e '.scope == "approach" and .unit_id == "02-b" and .candidates == 2' <<< "$b" >/dev/null || fail "R7: approach.md 를 가리키지 않는 unit 이 전체 후보가 아님: $(jq -c 'del(.blocks[].text)' <<< "$b")"
-b="$(blocks 03-c)" || fail "R7: 절 해석 실패 unit 실패"
-jq -e '.scope == "approach" and .candidates == 2' <<< "$b" >/dev/null || fail "R7: 절 해석 실패가 전체 후보가 아님"
-pass "R7. unit 이 가리킨 approach.md 절 밖 인용은 후보 아님(scope unit) / approach.md 를 가리키지 않거나 절 해석 실패 → scope approach"
+jq -e '.scope == "unit" and .unit_id == "01-a" and .candidates == 1 and [.blocks[].key] == ["src/a.txt:L1-L2"]' <<< "$b" >/dev/null || fail "R7: unit 01 의 closure DEC 밖 evidence(다른 unit 의 DEC·IMP)가 후보에 들어감: $(jq -c 'del(.blocks[].text)' <<< "$b")"
+b="$(blocks 02-b)" || fail "R7: unit 02 reference_blocks_json 실패"
+jq -e '.scope == "unit" and .unit_id == "02-b" and .candidates == 1 and [.blocks[].key] == ["src/a.txt:L50-L51"]' <<< "$b" >/dev/null || fail "R7: unit 02 의 후보가 그 DEC evidence 뿐이 아님: $(jq -c 'del(.blocks[].text)' <<< "$b")"
+b="$(blocks)" || fail "R7: unit 없는 호출 실패"
+jq -e '.scope == "approach" and .unit_id == null and .candidates == 2 and [.blocks[].key] == ["src/a.txt:L1-L2", "src/a.txt:L50-L51"]' <<< "$b" >/dev/null || fail "R7: unit 없는 호출이 모든 DEC evidence(IMP 제외)가 아님: $(jq -c 'del(.blocks[].text)' <<< "$b")"
+pass "R7. unit 후보 = 그 unit closure 의 DEC evidence(scope unit) — 다른 unit 의 DEC·IMP evidence 미포함 / unit 없는 호출 → 모든 DEC evidence(scope approach)"
 
 # ---- R8 omit-json ----
 approach '- 둘 `src/a.txt:L1-L2` 과 `src/a.txt:L60-L61`'
 b="$(blocks)" || fail "R8: reference_blocks_json 실패"
 omit="$(jq -c '[.blocks[0] | {key, sha}]' <<< "$b")"
 t="$(render "$b" "$omit")"
-! grep -q '^a-line-1$' <<< "$t" && grep -q '^a-line-60$' <<< "$t" && grep -qF '[이미 이 세션에 전달한 블록 — 내용 지문이 같아 다시 싣지 않는다.' <<< "$t" \
+! grep -q '^a-line-1$' <<< "$t" && grep -q '^a-line-60$' <<< "$t" && grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION — same content fingerprint, so not resent.' <<< "$t" \
   && grep -qxF -- "- src/a.txt:L1-L2 (sha $(jq -r '.blocks[0].sha[0:12]' <<< "$b"))" <<< "$t" || fail "R8: 같은 key·sha 블록이 생략되지 않음: $t"
 t="$(render "$b" "$(jq -c '[.blocks[0] | {key, sha:"0000"}]' <<< "$b")")"
-grep -q '^a-line-1$' <<< "$t" && ! grep -qF '[이미 이 세션에 전달한 블록' <<< "$t" || fail "R8: sha 가 다른데 본문이 생략됨"
+grep -q '^a-line-1$' <<< "$t" && ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' <<< "$t" || fail "R8: sha 가 다른데 본문이 생략됨"
 [ "$(render "$b")" = "$( ( source "$LOADER" && load_reference_code ) 2>/dev/null)" ] || fail "R8: load_reference_code 가 생략 없는 렌더링과 다름"
 pass "R8. omit-json 같은 key·sha → 본문 생략·안내 목록 / sha 다름 → 본문 유지 / load_reference_code = 생략 없는 렌더링"
 
@@ -159,7 +156,7 @@ arch="$(jq -r '.archive' <<< "$b")"
 [ "$(basename "$arch" .txt)" = "$(shasum -a 256 < "$arch" | awk '{print substr($1, 1, 12)}')" ] && [ "$(dirname "$arch")" = ".agent-work/reference-code" ] || fail "R9: 보관 파일 이름이 내용 sha 앞 12자가 아님: $arch"
 before="$(ls .agent-work/reference-code | wc -l | tr -d ' ')"
 [ "$(blocks | jq -r '.archive')" = "$arch" ] && [ "$(ls .agent-work/reference-code | wc -l | tr -d ' ')" = "$before" ] || fail "R9: 같은 입력의 재호출이 다른 보관 파일을 씀"
-printf '# approach\n\n인용 없음\n' > .agent-work/approach.md
+approach '인용 없음'
 b="$(blocks)" || fail "R9: 후보 없는 reference_blocks_json 실패"
 jq -e '.candidates == 0 and .archive == null and .blocks == []' <<< "$b" >/dev/null && [ -z "$(render "$b")" ] || fail "R9: 후보 0 인데 보관 파일·텍스트가 생김"
 pass "R9. 보관 파일 이름 = 내용 sha 앞 12자, 같은 입력 재호출은 같은 파일, 후보 0 → archive null·빈 텍스트"
@@ -171,12 +168,12 @@ echo "OUTSIDE-SECRET-1" > "$TMP/outdir/outside.txt"
 approach "- 상위 \`../outside.txt:L1-L1\`, 절대 \`$TMP/outside.txt:L1-L1\`, 링크 \`src/link.txt:L1-L1\`, 디렉터리 링크 뒤 상위 \`src/dirlink/../outside.txt:L1-L1\`, 안 \`src/a.txt:L1-L1\`"
 b="$(blocks)" || fail "R10: reference_blocks_json 실패"
 jq -e --arg abs "$TMP/outside.txt:L1-L1" '.candidates == 5 and [.blocks[].key] == ["src/a.txt:L1-L1"]
-  and .missing == [{cite:"../outside.txt:L1-L1", reason:"작업 트리 밖"}, {cite:$abs, reason:"작업 트리 밖"}, {cite:"src/link.txt:L1-L1", reason:"작업 트리 밖"},
-                   {cite:"src/dirlink/../outside.txt:L1-L1", reason:"작업 트리 밖"}]' <<< "$b" >/dev/null \
+  and .missing == [{cite:"../outside.txt:L1-L1", reason:"outside the worktree"}, {cite:$abs, reason:"outside the worktree"}, {cite:"src/link.txt:L1-L1", reason:"outside the worktree"},
+                   {cite:"src/dirlink/../outside.txt:L1-L1", reason:"outside the worktree"}]' <<< "$b" >/dev/null \
   || fail "R10: 작업 트리 밖 인용이 missing(작업 트리 밖)으로 빠지지 않음: $(jq -c 'del(.blocks[].text)' <<< "$b")"
 arch="$(jq -r '.archive' <<< "$b")"; t="$(render "$b")"
 ! grep -q 'OUTSIDE-SECRET' "$arch" && ! grep -q 'OUTSIDE-SECRET' <<< "$t" && ! grep -q 'outside.txt' "$arch" || fail "R10: 작업 트리 밖 파일 내용·인용이 보관 파일이나 본문에 실림"
-grep -qxF '[참조 없음: src/link.txt:L1-L1 — 작업 트리 밖]' <<< "$t" || fail "R10: [참조 없음 … 작업 트리 밖] 줄이 없음"
+grep -qxF '[REFERENCE MISSING: src/link.txt:L1-L1 — outside the worktree]' <<< "$t" || fail "R10: [참조 없음 … 작업 트리 밖] 줄이 없음"
 echo "OUTSIDE-SECRET-2" > "$TMP/outside.txt"; echo "OUTSIDE-SECRET-2" > "$TMP/outdir/outside.txt"
 [ "$(blocks | jq -r '.archive')" = "$arch" ] || fail "R10: 작업 트리 밖 파일을 바꿨는데 보관 지문이 바뀜"
 # 안쪽 디렉터리 링크는 물리 경로로 읽는다 — 검사한 경로와 같은 파일만 싣는다
@@ -269,15 +266,5 @@ printf 'uuid-1' > .agent-work/.session-reviewer-z; [ "$(sid reviewer-z)" = claud
 printf 'uuid-2' > .agent-work/.session-reviewer-w.new; sid reviewer-w >/dev/null && fail "R13: 확정되지 않은 .new 세션을 ID 로 씀"
 rm -f .agent-work/.session-reviewer-*
 pass "R13. 압축 관측 — App Server: 수용된 호출 기록·원장 thread·preflight 압축 알림 지원에 결속, 그 thread·turn 완결(알림 없음) false · 압축 알림/item true · 다른 thread/turn·손상 JSON·버린 줄·미지원·reconcile·미수용·로그/원장 불일치 unknown, native 캡처 boolean 그대로·없으면 unknown, claude CLI json·codex exec unknown / session_identity 는 확정 원장의 실제 ID"
-
-# ---- C1 impl 인용 사전 검사 ----
-printf '# implementation\n\n- 근거 `src/한글 경로/파일.txt:L1-L3`\n' > .agent-work/implementation.md
-printf '# approach\n\n- 없는 파일 `src/없는 한글/파일.txt:L1-L2`\n- 백틱 밖 src/missing.kt:L3 그대로\n' > .agent-work/approach.md
-v="$( ( source "$LOADER" && impl_doc_citation_violations ) 2> "$TMP/out.log")" || fail "C1: impl_doc_citation_violations 실패"
-! grep -q '^implementation.md:' <<< "$v" || fail "C1: 있는 한글 경로 백틱 인용이 위반으로 나옴: $v"
-grep -qxF 'approach.md:3: src/없는 한글/파일.txt:L1 — 작업 트리에 없고 feature-scope(files/new_file_roots)가 만드는 경로도 아님' <<< "$v" || fail "C1: 없는 한글 경로가 경로 전체로 위반 보고되지 않음: $v"
-grep -qxF 'approach.md:4: src/missing.kt:L3 — 작업 트리에 없고 feature-scope(files/new_file_roots)가 만드는 경로도 아님' <<< "$v" || fail "C1: 백틱 밖 ASCII 토큰 검사가 종전과 다름: $v"
-[ "$(grep -c . <<< "$v")" = 2 ] || fail "C1: 위반 줄 수가 다름(끝부분 조각 오탐 등): $v"
-pass "C1. impl 인용 사전 검사 — 백틱 한글·공백 경로는 경로 전체로 읽고(있으면 통과, 없으면 경로 전체로 위반), 백틱 밖 ASCII 토큰은 종전 그대로"
 
 echo "[SMOKE] 전부 통과"

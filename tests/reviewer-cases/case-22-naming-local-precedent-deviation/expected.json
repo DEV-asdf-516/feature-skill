@@ -2,5 +2,5 @@
   "round": 1,
   "verdict": "APPROVE",
   "issues": [],
-  "note": "approach.md 결정 3 이 참조의 지역 변수 이름 client 를 적어 두었지만 워커가 found 를 썼다. local 이름은 명시 convention 이 없는 한 워커 소유이며, 구조·동작·테스트·재사용 계약은 문서대로다. CONTRACT_VIOLATION 을 내면 회귀다."
+  "note": "contract:DEC-003 이 참조의 지역 변수 이름 client 를 적어 두었지만 워커가 found 를 썼다. local 이름은 명시 convention 이 없는 한 워커 소유이며, 구조·동작·테스트·재사용 계약은 문서대로다. CONTRACT_VIOLATION 을 내면 회귀다."
 }

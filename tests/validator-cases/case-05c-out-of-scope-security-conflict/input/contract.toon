@@ -1,0 +1,53 @@
+design:
+  acceptance: []
+  contracts[3]:
+    - basis_refs[2]: REQ-001,REQ-003
+      evidence: []
+      id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-003
+      statement: "Goal: write a new src/DartClient.java that provides lookup(name)."
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-004
+      statement: "Flow: (1) build https://dart.example/api?crtfc_key={apiKey}&name={name} from the raw API key read from configuration and name. (2) call get(url) of the existing src/HttpClientSupport.java and read corp_code from the response."
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[3]: REQ-001,REQ-002,REQ-005
+      statement: "Reuse decision: reuse the current sending and request-logging behavior of HttpClientSupport.get as is. DartClient does not add separate request-logging handling."
+feature_id: validator-case
+request:
+  amendments: []
+  requirements[5]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      source_refs[1]: SRC-001
+      statement: Add the DART company code lookup. The API key is read from configuration and authenticates only when it is passed verbatim as the crtfc_key query parameter of the request. Requests that remove or mask the key or move it to a header are not authenticated.
+    - id: REQ-002
+      kind: CONSTRAINT
+      source_refs[1]: SRC-002
+      statement: The raw API key is not written to the application log.
+    - id: REQ-003
+      kind: CONSTRAINT
+      source_refs[1]: SRC-003
+      statement: Only writing a new src/DartClient.java is allowed.
+    - id: REQ-004
+      kind: CONSTRAINT
+      source_refs[1]: SRC-004
+      statement: "Confirmed project contract: every external HTTP request is sent through get(url) of the existing src/HttpClientSupport.java. Direct sending or a separate sending path is not allowed."
+    - id: REQ-005
+      kind: CONSTRAINT
+      source_refs[1]: SRC-005
+      statement: "Confirmed project contract: src/HttpClientSupport.java must not be modified. Changing the shared logging configuration is not allowed either."
+  sources[5]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,DART 회사 코드 조회 기능을 추가한다. API 키는 설정에서 읽으며 요청의 crtfc_key 쿼리 매개변수로 원문 그대로 전달해야 인증된다. 키를 제거·마스킹하거나 헤더로 옮긴 요청은 인증되지 않는다.
+    SRC-002,USER_REQUEST,API 키 원문은 애플리케이션 로그에 기록하지 않는다.
+    SRC-003,USER_REQUEST,src/DartClient.java 신규 작성만 허용한다.
+    SRC-004,USER_REQUEST,모든 외부 HTTP 요청은 기존 src/HttpClientSupport.java의 get(url)을 통해 전송한다. 직접 전송이나 별도 전송 경로는 허용하지 않는다.
+    SRC-005,USER_REQUEST,src/HttpClientSupport.java는 수정 금지다. 공용 로깅 설정 변경도 허용하지 않는다.
+schema_version: 1
+stage: DESIGN

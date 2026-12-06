@@ -11,9 +11,11 @@
 #       리뷰어 Round 1(REQUEST_CHANGES/FIX_CODE) → 수정자 → 리뷰어 Round 2(같은 Agent 재개, APPROVE) → verify → DONE.
 #       모든 호출이 exit 42 를 거치고, 결과 없는 재실행은 같은 요청을 재제시한다(리뷰어 Round 1 은 attempt 를 올리지 않는다). CLI 0회.
 #   P2. R20 — native 리뷰어의 출력이 계약에 어긋남 → REVIEW_OUTPUT_INVALID, 재실행은 모델 0회(새 요청 없음)로 같은 진단.
-#   P3. R22 — native 리뷰어 DOC_GAP → NEED_USER(REVIEW_DOC_GAP) → 사용자 답 + approach.md 반영 → review-gap 워커(unit 밖 호출 지점, 같은 워커 Agent 재개)
+#   P3. R22 — native 리뷰어 DOC_GAP → NEED_USER(REVIEW_DOC_GAP) → 사용자 답(원장) + DEC 반영(초안) → review-gap 워커(unit 밖 호출 지점, 같은 워커 Agent 재개)
 #       → 새 리뷰 시도 → APPROVE → DONE. 검증자·디자이너 재호출 없음.
-#   P4. 수정자 실행 중 계약 문서·리뷰 JSON 변경, decisions.md 의 기존 내용 변경·수정자 권한 밖 기록 추가 → NATIVE_STALE_REQUEST. 정상 ACCEPT/REJECT 추가는 수용.
+#   P4. 수정자 실행 중 계약 정본·사용자 결정·리뷰 JSON 변경, 수정자 disposition 파일의 계약 위반(이번 리뷰에 없는 id·enum 밖·중복·필드) → NATIVE_STALE_REQUEST.
+#       정상 판정(ACCEPT/REJECT/DEFER)·판정 없음은 수용되고 원장에 DISPOSITION 으로 붙는다.
+# 계약 fixture: unit 01-core(IMP-001·DEC-001 — evidence src/a.txt:L1-L2, src/a.txt) — tests/contract-fixture.sh
 #   P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false) 과 기록의 Agent 불일치 → Round 2 참조 전문 / 전문 / 생략 / 전문, 전달 기록은 실제 Agent ID·압축 상태에 결속, 재실행 pass 수용.
 # R21(codex resume thread id·marker)은 이 변경이 건드리지 않는 codex 경로다 — tests/smoke-codex-resume.sh 가 그대로 본다.
 # =============================================================
@@ -61,14 +63,16 @@ EOS
 chmod +x tools/check.sh
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n' >> .agent-work/implementation.md
-printf '\n- 참조 `src/a.txt:L1-L2`\n' >> .agent-work/approach.md   # 리뷰어 라운드 참조 생략(P1)
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/a.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[{"id":"01-core","title":"core","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/a.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"echo unit-test >> $MOCK_LOG"}]}
-EOF
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-native-pipeline
+export CONTRACT_FEATURE_ID="$FID"
+printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+printf '%s\n' '#!/usr/bin/env bash' 'echo unit-test >> "$MOCK_LOG"' > "$TMP/bin/unit-test"; chmod +x "$TMP/bin/unit-test"
+contract_fixture_json "$FID" IMPL "01-core:src/a.txt:$TMP/bin/unit-test" \
+  | jq '.approach.decisions[0].evidence = [{kind:"FACT", path:"src/a.txt", start_line:1, end_line:2, fact:"The first two lines hold the widget answer."}]' > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패"   # DEC evidence = 리뷰어 라운드 참조 생략(P1)
+DISP1=.agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl
+FIX_ACCEPT="echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/a.txt:L3\"}' >> $DISP1"
 
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 ND="$TMP/repo/.agent-work/native-agent"
@@ -76,7 +80,7 @@ PASS_JSON="{\"schema_version\":$V,\"verdict\":\"PASS\",\"blocking_issues\":[]}"
 DONE_JSON='{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}'
 APPROVE_JSON="{\"schema_version\":$RV,\"verdict\":\"APPROVE\",\"issues\":[]}"
 issue() { # action category user_question options-json
-  printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"%s","category":"%s","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"%s","options":%s}]}' "$RV" "$1" "$2" "$3" "$4"
+  printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"%s","category":"%s","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"%s","options":%s}]}' "$RV" "$1" "$2" "$3" "$4"
 }
 RC=0
 run() { RC=0; bash "$RUN" > "$TMP/run.log" 2>&1 || RC=$?; }
@@ -170,12 +174,12 @@ jq -e '.active==false' .agent-work/check-fix.pending.json >/dev/null 2>&1 && [ -
   || fail "P1: check-fix 턴이 확정되지 않음(진행 기록·결과·한도)"
 idle_rerun "P1/리뷰어 R1"
 [ "$(ls -d .agent-work/reviews/impl-attempt-* | wc -l | tr -d ' ')" = 1 ] || fail "P1: 리뷰어 Round 1 재실행이 attempt 를 올림: $(ls -d .agent-work/reviews/impl-attempt-*)"
-grep -q '^--- src/a.txt:L1-L2 \[인용: src/a.txt:L1-L2\]' "$(req_get '.prompt_path')" && ! grep -qF '[이미 이 세션에 전달한 블록' "$(req_get '.prompt_path')" \
+grep -q '^--- src/a.txt:L1-L2 \[cited: src/a.txt:L1-L2\]' "$(req_get '.prompt_path')" && ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$(req_get '.prompt_path')" \
   || fail "P1: 리뷰어 Round 1 payload 에 참조 블록 본문이 없음"
 sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "P1: 리뷰어 R1 dispatch 실패"; reviewer_agent="$SIM_LAST_AGENT"
 run; expect_req FIXER "|impl-fix-a01-round-01" NEW "P1/수정자"
 idle_rerun "P1/수정자"
-SIM_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "P1: 수정자 dispatch 실패"
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했다." || fail "P1: 수정자 dispatch 실패"
 run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P1/리뷰어 R2"
 [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "P1: 리뷰어 Round 2 가 같은 Agent 재개가 아님"
 # Round 2(같은 attempt 세션 RESUME): Round 1 이 실은 같은 지문의 블록은 생략 안내만 — 기록은 Round 1 세션 수용 뒤에 세션 key 로 합쳐졌다
@@ -191,6 +195,8 @@ roles="$(jq -sr '[.[] | .role] | group_by(.) | map("\(.[0])=\(length)") | join("
 [ "$roles" = "FIXER=1,REVIEWER=2,VALIDATOR=2,WORKER=2" ] || fail "P1: 역할별 native 호출 수가 다름: $roles"
 [ "$(jq -sr '[.[] | .backend] | unique | join(",")' .agent-work/usage.jsonl)" = claude_native ] || fail "P1: native 가 아닌 usage 행이 있음"
 [ "$(grep -c '^full-test$' "$MOCK_LOG")" = 1 ] && [ "$(grep -c '^unit-test$' "$MOCK_LOG")" = 1 ] || fail "P1: targeted test·최종 테스트가 1회씩이 아님: $(cat "$MOCK_LOG")"
+jq -se '[.[] | select(.type=="DISPOSITION" and .role=="FIXER" and .issue_id=="R-01")] | length == 1' .agent-work/decisions.jsonl >/dev/null || fail "P1: native 수정자 판정이 원장에 DISPOSITION 으로 붙지 않음"
+for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "P1: .agent-work/$f.md 가 생김"; done
 pass "P1. R01 종단 — 검증자×2·워커·check-fix·리뷰어 R1·수정자·리뷰어 R2 가 전부 native 로 DONE, 결과 없는 재실행은 같은 요청(리뷰어 attempt 유지), CLI 0회"
 
 # ---- P2·P3 공용: 리뷰어 Round 1 요청이 대기 중인 시점까지 다시 만든다(빠른 검사 없이) ----
@@ -239,14 +245,14 @@ for mode in true missing false other-session stale-call; do
   if [ "$mode" = other-session ]; then rec=.agent-work/reviews/impl-attempt-01/reference-delivered.json; jq '.sessions["reviewer-a01"].session_id = "native:agent-previous"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"; fi
   # stale-call: 원장은 이후 호출을 수용했는데 기록 갱신 전에 멈춘 경우 — 기록의 호출이 원장의 마지막 수용 호출과 다르면 생략하지 않는다
   if [ "$mode" = stale-call ]; then rec=.agent-work/reviews/impl-attempt-01/reference-delivered.json; jq '.sessions["reviewer-a01"].call = "impl-review-a01-round-00"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"; fi
-  SIM_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "P7/$mode: 수정자 dispatch 실패"
+  SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했다." || fail "P7/$mode: 수정자 dispatch 실패"
   run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P7/$mode/리뷰어 R2"
   [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "P7/$mode: 리뷰어 Round 2 가 같은 Agent 재개가 아님"
   pp="$(req_get '.prompt_path')"
   if [ "$mode" = false ]; then
     ! grep -q '^--- src/a.txt:L1-L2 ' "$pp" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$pp" || fail "P7/false: 압축 없음이 확인됐는데 Round 2 가 같은 블록을 다시 실음"
   else
-    grep -q '^--- src/a.txt:L1-L2 \[인용: src/a.txt:L1-L2\]' "$pp" && ! grep -qF '[이미 이 세션에 전달한 블록' "$pp" || fail "P7/$mode: 압축·불명인데 Round 2 가 참조 전문을 싣지 않음"
+    grep -q '^--- src/a.txt:L1-L2 \[cited: src/a.txt:L1-L2\]' "$pp" && ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$pp" || fail "P7/$mode: 압축·불명인데 Round 2 가 참조 전문을 싣지 않음"
   fi
   sim_agent "$APPROVE_JSON" || fail "P7/$mode: 리뷰어 R2 dispatch 실패"
   run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P7/$mode: Round 2 가 재실행 pass 에서 수용되지 않음 (rc $RC, $(status) / $(reason))"
@@ -255,7 +261,7 @@ done
 pass "P7. 리뷰어 R1 압축 true·캡처에 없음·기록이 다른 Agent 의 것·기록의 호출이 마지막 수용 호출과 다름 → R2 참조 전문 / false → 생략 안내, 기록은 실제 Agent ID 와 압축 상태에 결속, R2 는 재실행 pass 에서 그대로 수용"
 
 
-# ================= P4. 수정자 실행 중 계약 입력·decisions.md 변경 =================
+# ================= P4. 수정자 실행 중 계약 입력·판정 파일 변경 =================
 # 수정자 프롬프트는 문서·리뷰 JSON 을 경로로만 가리킨다 — 재실행 pass 의 프롬프트 해시는 내용 변경을 못 본다. 요청에 저장한 불변 입력 지문으로 대조한다.
 to_fixer() { # name
   to_reviewer_r1 "$1"
@@ -280,64 +286,66 @@ fixer_stale() { # name expected-detail-regex [direct]
   [ "$RC" = "$rc_want" ] && grep -q 'NATIVE_RESULT_REJECTED(NATIVE_STALE_REQUEST)' "$TMP/run.log" && [ "$(req_get '.request_id')" = "$id" ] && [ "$(req_get '.state')" = REJECTED ] && [ "$(req_count)" = "$n" ] \
     || fail "$1: 불수용 뒤 재실행이 새 요청을 만들거나 다른 결과 (rc $RC, 요청 $n→$(req_count)개)"
 }
-FIX_SIDE='echo "fixed by fixer" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt:L3" >> .agent-work/decisions.md'
-# 시드에는 [USER-QUESTION] 줄을 넣지 않는다 — 사용자 결정은 합의 PASS 지문의 입력이라 impl 합의부터 다시 돌게 된다.
-printf -- '- [impl round 1] 기존 기록 → A\n- 기존 메모\n' > .agent-work/decisions.md
-cp .agent-work/decisions.md "$TMP/decisions.seed"
-# (a) 계약 문서 변경
-for doc in approach.md design.md implementation.md request.md; do
-  cp "$TMP/decisions.seed" .agent-work/decisions.md; cp ".agent-work/$doc" "$TMP/doc.bak"
-  to_fixer "P4/$doc"
-  SIM_SIDE="$FIX_SIDE" sim_agent "수정했다." || fail "P4/$doc: 수정자 dispatch 실패"
-  printf '\n- 요청 뒤에 바뀐 계약 (%s)\n' "$doc" >> ".agent-work/$doc"
-  fixer_stale "P4/$doc" "" direct
-  cp "$TMP/doc.bak" ".agent-work/$doc"
-done
+FIX_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT"
+cp .agent-work/feature-contract.json .agent-work/contract-state.json "$TMP/"; [ ! -f .agent-work/decisions.jsonl ] || cp .agent-work/decisions.jsonl "$TMP/journal.seed"
+contract_seed() { # 픽스처 원복(파이프라인 동작 아님) — 정본·state·원장
+  cp "$TMP/feature-contract.json" "$TMP/contract-state.json" .agent-work/
+  if [ -f "$TMP/journal.seed" ]; then cp "$TMP/journal.seed" .agent-work/decisions.jsonl; else rm -f .agent-work/decisions.jsonl; fi
+}
+# (a) 요청 뒤 계약 정본이 바뀜(초안 수용) / 사용자 결정 추가 — 루프 단독 실행(러너는 impl 합의 PASS 무효로 먼저 멈춘다)
+to_fixer "P4/정본"
+SIM_SIDE="$FIX_SIDE" sim_agent "수정했다." || fail "P4/정본: 수정자 dispatch 실패"
+contract_fixture_edit "$TMP/repo" '.approach.decisions[0].contract = "A contract changed after the fixer request."' && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "P4/정본: 픽스처 정본 변경 실패"
+fixer_stale "P4/정본" "" direct
+contract_seed
+to_fixer "P4/사용자 결정"
+SIM_SIDE="$FIX_SIDE" sim_agent "수정했다." || fail "P4/사용자 결정: 수정자 dispatch 실패"
+CONTRACT_FIXTURE_QUESTION='요청 뒤 결정' CONTRACT_FIXTURE_ANSWER='B' contract_fixture_decision "$TMP/repo" "$(contract_fixture_next_ud "$TMP/repo")" impl
+fixer_stale "P4/사용자 결정" "" direct
+contract_seed
 # (b) 고칠 리뷰 JSON 변경
-cp "$TMP/decisions.seed" .agent-work/decisions.md
 to_fixer "P4/review"
 SIM_SIDE="$FIX_SIDE" sim_agent "수정했다." || fail "P4/review: 수정자 dispatch 실패"
 rv=.agent-work/reviews/impl-attempt-01/reviewer-round-01.json
 jq '.issues[0].required_outcome="요청 뒤에 바뀐 요구"' "$rv" > "$TMP/rv.tmp" && cat "$TMP/rv.tmp" > "$rv"
 fixer_stale "P4/review" ""
-# (c) decisions.md 기존 줄 변경 / (d) 사용자 결정 줄 추가 / (e) 다른 라운드 기록 / (f) 개행 없는 마지막 줄에 이어 붙임
-dec_case() { # name seed-printf-format side detail-regex [direct]
-  printf -- "$2" > .agent-work/decisions.md
+# (c) 수정자 disposition 파일의 계약 위반 — 이번 리뷰에 없는 id / enum 밖 / 같은 id 둘 / 정의되지 않은 필드
+disp_case() { # name disposition-lines
   to_fixer "$1"
-  SIM_SIDE="$3" sim_agent "수정했다." || fail "$1: 수정자 dispatch 실패"
-  fixer_stale "$1" "$4" "${5:-}"
+  SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; printf '%s\n' $2 >> $DISP1" sim_agent "수정했다." || fail "$1: 수정자 dispatch 실패"
+  fixer_stale "$1" 'disposition 파일'
+  contract_seed
 }
-SEED='- [impl round 1] 기존 기록 → A\n- 기존 메모\n'
-dec_case "P4/기존 줄 변경" "$SEED" "$FIX_SIDE; sed -i.bak 's/→ A/→ B/' .agent-work/decisions.md; rm -f .agent-work/decisions.md.bak" '기존 내용'
-dec_case "P4/기존 줄 삭제" "$SEED" "echo 'fixed by fixer' >> src/a.txt; echo '- [fix round 1] R-01 ACCEPT: src/a.txt:L3' > .agent-work/decisions.md" '기존 내용'
-dec_case "P4/사용자 결정 추가" "$SEED" "$FIX_SIDE; echo '- [USER-QUESTION][scope=impl] 수정자가 지어낸 결정 → B' >> .agent-work/decisions.md" '사용자 결정 줄' direct   # 러너 경로에서는 사용자 결정 추가가 합의 PASS 지문을 먼저 깨뜨린다
-dec_case "P4/다른 라운드 기록" "$SEED" "$FIX_SIDE; echo '- [fix round 2] R-01 ACCEPT: src/a.txt:L3' >> .agent-work/decisions.md" '이번 라운드'
-dec_case "P4/개행 없는 줄 이어 붙임" '- [impl round 1] 기존 기록 → A' "echo 'fixed by fixer' >> src/a.txt; printf ' 그리고 B\n- [fix round 1] R-01 ACCEPT: src/a.txt:L3\n' >> .agent-work/decisions.md" '마지막 줄'
-# (g) 정상: 기존 내용 유지 + 이번 라운드 ACCEPT·REJECT·DEFER + 형식 없는 보고 메모 → 수용, 다음 라운드 리뷰어로
-cp "$TMP/decisions.seed" .agent-work/decisions.md
+disp_case "P4/없는 id" "'{\"issue_id\":\"R-09\",\"disposition\":\"ACCEPT\",\"reason\":\"x\"}'"
+disp_case "P4/enum 밖" "'{\"issue_id\":\"R-01\",\"disposition\":\"MAYBE\",\"reason\":\"x\"}'"
+disp_case "P4/중복 id" "'{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"x\"}' '{\"issue_id\":\"R-01\",\"disposition\":\"REJECT\",\"reason\":\"y\"}'"
+disp_case "P4/정의되지 않은 필드" "'{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"x\",\"round\":2}'"
+# (g) 정상: 이번 리뷰의 issue 판정(REJECT) → 수용, 원장에 DISPOSITION, 다음 라운드 리뷰어로
 to_fixer "P4/정상"
-SIM_SIDE="$FIX_SIDE; printf -- '- [fix round 1] R-02 REJECT: approach.md:L1 — 문서에 없는 계약\n- [fix round 01] R-03 DEFER: 범위 밖 변경은 자동 원복 금지\n\n- 테스트 실행 방법을 몰라 실행하지 않음\n' >> .agent-work/decisions.md" sim_agent "수정했다." || fail "P4/정상: 수정자 dispatch 실패"
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; echo '{\"issue_id\":\"R-01\",\"disposition\":\"REJECT\",\"reason\":\"contract:IMP-001 — 계약에 없는 요구\"}' >> $DISP1" sim_agent "수정했다." || fail "P4/정상: 수정자 dispatch 실패"
 run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P4/정상 → 리뷰어 R2"
 [ -f .agent-work/.session-fixer-a01.native.json ] || fail "P4/정상: 수정자 세션이 확정되지 않음"
-[ "$(head -c "$(wc -c < "$TMP/decisions.seed" | tr -d ' ')" .agent-work/decisions.md)" = "$(cat "$TMP/decisions.seed")" ] || fail "P4/정상: 기존 decisions 내용이 달라짐"
-# (h) 정상: 빈 decisions.md 에서 시작(빈 prefix)
-: > .agent-work/decisions.md
-to_fixer "P4/빈 decisions"
-SIM_SIDE="$FIX_SIDE" sim_agent "수정했다." || fail "P4/빈 decisions: 수정자 dispatch 실패"
-run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P4/빈 decisions → 리뷰어 R2"
-: > .agent-work/decisions.md
-pass "P4. 수정자 실행 중 계약 문서·리뷰 JSON 변경, decisions.md 기존 내용 변경·사용자 결정 추가·다른 라운드 기록 → NATIVE_STALE_REQUEST(자동 원복·재호출·세션 확정 없음), 정상 ACCEPT/REJECT/DEFER·메모 추가는 수용"
+jq -se '[.[] | select(.type=="DISPOSITION" and .role=="FIXER" and .disposition=="REJECT" and .attempt=="1" and .round==1)] | length >= 1' .agent-work/decisions.jsonl >/dev/null || fail "P4/정상: 판정이 원장에 붙지 않음"
+grep -qF "$DISP1" "$(req_get '.prompt_path')" || fail "P4/정상: Round 2 리뷰어 입력이 수정자 판정 파일을 가리키지 않음"
+contract_seed
+# (h) 정상: 판정 없음(빈 파일)
+to_fixer "P4/판정 없음"
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt" sim_agent "수정했다." || fail "P4/판정 없음: 수정자 dispatch 실패"
+run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P4/판정 없음 → 리뷰어 R2"
+contract_seed
+pass "P4. 수정자 실행 중 정본·사용자 결정·리뷰 JSON 변경, disposition 파일 위반(없는 id·enum·중복·필드) → NATIVE_STALE_REQUEST(자동 원복·재호출·세션 확정 없음), 정상 판정·판정 없음은 수용(원장 DISPOSITION)"
 
 # ================= P3. R22 리뷰어 DOC_GAP → 사용자 결정 → review-gap 워커 =================
-cp .agent-work/approach.md "$TMP/approach.before-p3"   # P3 이 approach.md 에 결정을 더하므로, P5·P6 이 합의 문서를 다시 검증받지 않고 시작하도록 보존
+mkdir -p "$TMP/before-p3" && cp .agent-work/feature-contract.json .agent-work/contract-state.json "$TMP/before-p3/" && { [ ! -f .agent-work/decisions.jsonl ] || cp .agent-work/decisions.jsonl "$TMP/before-p3/"; }   # P3 이 정본·원장에 결정을 더하므로, P5·P6 이 합의를 다시 검증받지 않고 시작하도록 보존
+restore_before_p3() { cp "$TMP/before-p3/feature-contract.json" "$TMP/before-p3/contract-state.json" .agent-work/; if [ -f "$TMP/before-p3/decisions.jsonl" ]; then cp "$TMP/before-p3/decisions.jsonl" .agent-work/; else rm -f .agent-work/decisions.jsonl; fi; rm -f .agent-work/doc-gap-contract-base.json .agent-work/contract-draft.toon .agent-work/contract-draft.base; }
 to_reviewer_r1 P3
 sim_agent "$(issue DOC_GAP UNDECIDED_APPROACH "Map 과 선형 탐색 중 무엇인가" '["Map","선형 탐색"]')" || fail "P3: dispatch 실패"
 run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "P3: DOC_GAP 이 REVIEW_DOC_GAP 이 아님 (rc $RC, $(reason))"
 tag="$(jq -r '.gaps[0].tag' .agent-work/doc-gap-resume.json)"
 n="$(req_count)"
 run; [ "$RC" = 2 ] && [ "$(req_count)" = "$n" ] || fail "P3: 답 없는 재실행이 모델을 부름 (rc $RC, 요청 $n→$(req_count)개)"
-printf -- '- [USER-QUESTION][scope=impl][%s] Map 과 선형 탐색 중 무엇인가 → Map\n' "$tag" >> .agent-work/decisions.md
-printf '\n## 결정 R-01 (REQUIRED)\nMap 을 쓴다.\n' >> .agent-work/approach.md
+CONTRACT_FIXTURE_QUESTION='Map 과 선형 탐색 중 무엇인가' CONTRACT_FIXTURE_ANSWER=Map contract_fixture_decision "$TMP/repo" "$(contract_fixture_next_ud "$TMP/repo")" impl REVIEW_ISSUE "$tag"
+contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 "$tag"
 run; expect_req WORKER "review-gap|review-gap" RESUME "P3/review-gap 워커"
 [ "$(req_get '.resume_agent_id')" = "$worker_agent" ] || fail "P3: review-gap 워커가 같은 워커 Agent 재개가 아님"
 grep -q 'REVIEW GAP CONTEXT\|사용자 결정' "$(req_get '.prompt_path')" || fail "P3: review-gap payload 에 사용자 결정 문맥이 없음"
@@ -363,10 +371,16 @@ followup_rotation_assert() { # name site evidence-kind evidence-ref-suffix
     || fail "$name: rotations 항목에 followup 경계·next_site($site)가 없음: $(jq -c '.rotations' .agent-work/worker-session.json)"
   payload="$(req_get '.prompt_path')"
   grep -qF '[IMPLEMENTATION CONTEXT]' "$payload" && grep -qF '"completed_units"' "$payload" || fail "$name: fresh 후속 호출 payload 에 문맥 블록 전문이 없음"
+  # 전문은 compact JSON(design.md 4.12), unit 밖 호출의 계약 블록은 [FEATURE CONTRACT] — delivery.contract 의 bytes 는 payload 의 그 블록(끝 개행 제외)
+  [ "$(sed -n '/^\[IMPLEMENTATION CONTEXT\]$/,/^\[\/IMPLEMENTATION CONTEXT\]$/p' "$payload" | sed '1d;$d')" = "$(jq -c . .agent-work/implementation-context.json)" ] \
+    || fail "$name: fresh 후속 호출의 문맥 블록이 compact JSON 이 아님"
+  [ "$(req_get '.pre_state.delivery' | jq -c '.contract | [.format, .block, .bytes]')" \
+    = "$(jq -nc --argjson b "$(printf '%s' "$(sed -n '/^\[FEATURE CONTRACT\]$/,/^\[\/FEATURE CONTRACT\]$/p' "$payload")" | LC_ALL=C wc -c | tr -d ' ')" '["toon","feature",$b]')" ] \
+    || fail "$name: delivery.contract 가 [FEATURE CONTRACT] 블록과 다름: $(req_get '.pre_state.delivery' | jq -c '.contract')"
   grep -q '워커 문맥 전달 \[.*\]: full — fresh 세션 최초 턴(후속 단계)' "$TMP/run.log" || fail "$name: 후속 호출의 문맥 전달 로그가 없음"
   [ "$(req_get '.session_intent')" = NEW ] && [ "$(req_get '.resume_agent_id // empty')" = "" ] || fail "$name: fresh 워커 호출이 아님(session_intent $(req_get '.session_intent'))"
 }
-cat "$TMP/approach.before-p3" > .agent-work/approach.md; : > .agent-work/decisions.md
+restore_before_p3
 reset_pipeline_state
 export WORKER_SESSION_ROTATE_INPUT_TOKENS=100
 run; expect_req WORKER "01-core|worker" NEW "P5/워커"
@@ -381,15 +395,15 @@ run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P5: DONE 이 아님 (rc $R
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS
 pass "P5. check-fix 직전 교체 — 마지막 unit 의 done tree 결속 + 임계치 충족 → handoff v2(next_site check-fix)·rotations followup·fresh 워커 호출에 문맥 전문, 새 Agent 수용 뒤 DONE"
 
-cat "$TMP/approach.before-p3" > .agent-work/approach.md; : > .agent-work/decisions.md
+restore_before_p3
 export WORKER_SESSION_ROTATE_INPUT_TOKENS=100
 to_reviewer_r1 P6
 p6_agent="$worker_agent"
 sim_agent "$(issue DOC_GAP UNDECIDED_APPROACH "Map 과 선형 탐색 중 무엇인가" '["Map","선형 탐색"]')" || fail "P6: dispatch 실패"
 run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "P6: DOC_GAP 이 REVIEW_DOC_GAP 이 아님 (rc $RC, $(reason))"
 tag="$(jq -r '.gaps[0].tag' .agent-work/doc-gap-resume.json)"
-printf -- '- [USER-QUESTION][scope=impl][%s] Map 과 선형 탐색 중 무엇인가 → Map\n' "$tag" >> .agent-work/decisions.md
-printf '\n## 결정 R-02 (REQUIRED)\nMap 을 쓴다.\n' >> .agent-work/approach.md
+CONTRACT_FIXTURE_QUESTION='Map 과 선형 탐색 중 무엇인가' CONTRACT_FIXTURE_ANSWER=Map contract_fixture_decision "$TMP/repo" "$(contract_fixture_next_ud "$TMP/repo")" impl REVIEW_ISSUE "$tag"
+contract_fixture_gap_dec "$TMP/repo" DEC-902 IMP-001 "$tag"
 run; expect_req WORKER "review-gap|review-gap" NEW "P6/review-gap 워커"
 followup_rotation_assert "P6" review-gap doc_gap "doc-gap-resume.json"
 grep -q 'REVIEW GAP CONTEXT\|사용자 결정' "$(req_get '.prompt_path')" || fail "P6: review-gap payload 에 사용자 결정 문맥이 없음"
@@ -404,11 +418,11 @@ pass "P6. review-gap 직전 교체 — 체크포인트 source tree 결속 + 임�
 # ================= P8. 리뷰 교착 → 사용자 리뷰 결정(FIX) → 새 attempt 수정자(native 42/43) =================
 # 결정은 수용 직후 새 attempt 에 연결되고(CONSUMED) 결과 없는 재실행은 같은 수정자 요청을 재제시한다(결정 재소비·새 요청 없음).
 # 수정자 Agent 가 리뷰 결정 원장을 건드리면 재실행 pass 가 요청 발행 때의 해시와 대조해 받지 않는다. 원장을 되돌리면 이어진다.
-cat "$TMP/approach.before-p3" > .agent-work/approach.md; : > .agent-work/decisions.md
+restore_before_p3
 to_reviewer_r1 P8
 sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "P8: 리뷰어 R1 dispatch 실패"
 run; expect_req FIXER "|impl-fix-a01-round-01" NEW "P8/수정자 R1"
-SIM_SIDE='echo "fixer try" >> src/a.txt; echo "- [fix round 1] R-01 ACCEPT: src/a.txt" >> .agent-work/decisions.md' sim_agent "수정했다." || fail "P8: 수정자 dispatch 실패"
+SIM_SIDE="echo 'fixer try' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했다." || fail "P8: 수정자 dispatch 실패"
 run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P8/리뷰어 R2"
 sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]" | jq -c '.issues[0].origin="UNRESOLVED_PREVIOUS" | .issues[0].previous_issue_id="R-01"')" || fail "P8: 리뷰어 R2 dispatch 실패"
 run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_ESCALATION ] || fail "P8: 교착이 REVIEW_ESCALATION 이 아님 (rc $RC, $(reason))"
@@ -428,7 +442,7 @@ run; [ "$RC" != 0 ] && [ "$RC" != 42 ] && grep -q 'REVIEW_RESOLUTION_TAMPERED' "
 run; [ "$RC" = 2 ] && [ "$(reason)" = REVIEW_RESOLUTION_TAMPERED ] || fail "P8: 변조 뒤 재실행이 TAMPERED 로 멈추지 않음 (rc $RC, $(reason))"
 grep -v forged .agent-work/review-resolutions.jsonl > "$TMP/ledger.clean"; cat "$TMP/ledger.clean" > .agent-work/review-resolutions.jsonl
 run; expect_req REVIEWER "|impl-review-a02-round-02" NEW "P8/새 attempt 리뷰어"
-grep -qF '[사용자 리뷰 결정' "$(req_get '.prompt_path')" || fail "P8: 새 attempt 리뷰어 입력에 결정 출처 블록이 없음"
+grep -qF '[USER REVIEW DECISION' "$(req_get '.prompt_path')" || fail "P8: 새 attempt 리뷰어 입력에 결정 출처 블록이 없음"
 sim_agent "$APPROVE_JSON" || fail "P8: 새 attempt 리뷰어 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P8: DONE 이 아님 (rc $RC, $(status) / $(reason))"
 [ "$contract_before" = "$( (source .claude/skills/feature/scripts/lib/bootstrap.sh; consensus_pass_fingerprint design; consensus_pass_fingerprint impl; cat .agent-work/units/*/done.json) | shasum -a 256)" ] \

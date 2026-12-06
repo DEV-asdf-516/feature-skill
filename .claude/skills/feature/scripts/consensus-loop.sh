@@ -3,13 +3,14 @@
 # 문서 합의 루프: 디자이너(문서 소유자) ↔ 검증자 수렴 강제
 # 파일 경로: .claude/skills/feature/scripts/consensus-loop.sh
 # 사용법: consensus-loop.sh [design|impl]  (저장소 루트에서 실행)
-#   design: $WORK_DIR/design.md 합의 (오케스트레이터가 초안을 먼저 작성)
-#   impl  : $WORK_DIR/implementation.md(무엇) + approach.md(어떻게) 합의 (design 합의 후 실행)
+#   design: 계약 정본($WORK_DIR/feature-contract.json)의 request·design 합의 (오케스트레이터 초안이 먼저 수용돼 있어야 한다)
+#   impl  : 정본의 implementation·approach·units 합의 (design 합의 후 실행)
+#   검증자는 계약을 TOON 으로 한 번 받고, 디자이너는 러너가 encode 한 candidate TOON 과 disposition 파일만 고친다 — 러너가 그 둘을 수용한다(feature-contract.sh).
 # 종료 코드: 0=PASS 수렴 또는 USER_RESOLVED(사용자가 에스컬레이션의 모든 blocker 를 결정 — 검증자 PASS 아님, state.json.status 로 구분),
 #            2=라운드 초과/교착/ASK_USER(사용자 결정 대기 포함)/DESIGNER_SCOPE_VIOLATION(디자이너가 문서 밖 source 를 변경 — fail-closed), 1=환경 오류
 # 리뷰는 MAX_SPEC_ROUNDS+1 회 — 마지막 수정도 반드시 재검증한다.
 # 사용자 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS_EXCEEDED): user-escalation-resume-<target>.json 에 마지막 리뷰·blocker·지문을 남기고 멈춘다.
-#   사용자가 모든 blocker 에 `- [USER-QUESTION][scope=<target>][escalation=<id>] … → <답>` 을 추가하면 재실행은 검증자·디자이너 0회로 exit 0 이다.
+#   사용자 결정이 모든 blocker 에 대해 원장(decisions.jsonl)에 USER_DECISION(link ESCALATION)으로 append 되면 재실행은 검증자·디자이너 0회로 exit 0 이다.
 # 재개: $WORK_DIR/consensus-<target>.json 에 round/next_step(VALIDATOR_PENDING|DESIGNER_PENDING|PASS)·
 #   리뷰·스냅샷 경로·입력 지문을 남긴다. 디자이너 호출이 실패하면 재실행 시 검증자를 다시 부르지 않고
 #   같은 리뷰 JSON 으로 디자이너만 재시도한다. PASS 도 지문과 함께 캐시한다.
@@ -36,12 +37,12 @@ echo "[$(date '+%F %T')] consensus-loop ${1:-design} 시작"
 TARGET="${1:-design}"
 case "$TARGET" in
   design)
-    TARGET_DOC="$WORK_DIR/design.md"
+    TARGET_STAGE=DESIGN
     VALIDATOR_PROMPT_FILE="$SKILL_DIR/prompts/validator-review-design.md"
     DESIGNER_PROMPT_FILE="$SKILL_DIR/prompts/designer-revise-design.md"
     ;;
   impl)
-    TARGET_DOC="$WORK_DIR/implementation.md"
+    TARGET_STAGE=IMPL
     VALIDATOR_PROMPT_FILE="$SKILL_DIR/prompts/validator-review-impl.md"
     DESIGNER_PROMPT_FILE="$SKILL_DIR/prompts/designer-revise-impl.md"
     ;;
@@ -52,13 +53,12 @@ esac
 for bin in jq uuidgen envsubst; do
   command -v "$bin" >/dev/null 2>&1 || { echo "[FAIL] '$bin' 미설치. 중단." >&2; exit 1; }
 done
-[ -f "$TARGET_DOC" ] || { echo "[FAIL] $TARGET_DOC 없음. 오케스트레이터가 초안을 먼저 작성해야 함." >&2; exit 1; }
-if [ "$TARGET" = "impl" ]; then
-  [ -f "$WORK_DIR/design.md" ] || { echo "[FAIL] $WORK_DIR/design.md 없음. 설계 합의가 먼저다." >&2; exit 1; }
-  [ -f "$WORK_DIR/approach.md" ] || { echo "[FAIL] $WORK_DIR/approach.md 없음. 구현 문서는 implementation.md(무엇)와 approach.md(어떻게) 두 개가 모두 있어야 한다." >&2; exit 1; }
-  # 구현 단위 manifest 는 러너가 impl 단계 진입 전에 요구한다. 루프 단독 실행·회귀 픽스처에서는 없어도 되므로 여기서는 경고만 한다.
-  [ -f "$WORK_DIR/implementation-units.json" ] || echo "[WARN] $WORK_DIR/implementation-units.json 없음 — 구현 단위 분할은 검증되지 않는다(러너 실행에서는 impl 진입 전에 필수)"
-fi
+# 합의 대상은 계약 정본이다 — 정본이 있고 그 단계 게이트(G2)를 통과해야 검증자를 부른다(러너가 먼저 확인한다. 단독 실행도 같은 검사).
+CONTRACT_FEATURE_ID="${CONTRACT_FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)}"
+[ -f "$CONTRACT_FILE" ] || { echo "[FAIL] 계약 정본($CONTRACT_FILE) 없음. 오케스트레이터 초안이 먼저 수용돼야 한다." >&2; exit 1; }
+[ -n "$CONTRACT_FEATURE_ID" ] || { echo "[FAIL] 피처 id 를 알 수 없다(CONTRACT_FEATURE_ID 또는 $WORK_DIR/feature.json) — 계약 feature_id 를 대조할 수 없다" >&2; exit 1; }
+contract_stage_gate "$TARGET_STAGE" "$CONTRACT_FEATURE_ID" \
+  || { echo "[FAIL] 계약 정본이 $TARGET 게이트(check --stage $TARGET_STAGE)를 통과하지 못했다: ${CONTRACT_GATE_DETAIL:-검사 실행 실패}" >&2; exit 1; }
 for prompt_file in "$VALIDATOR_PROMPT_FILE" "$DESIGNER_PROMPT_FILE"; do
   [ -f "$prompt_file" ] || { echo "[FAIL] 프롬프트 없음: $prompt_file" >&2; exit 1; }
 done
@@ -70,14 +70,6 @@ grep -qF '${PROJECT_CONVENTIONS}' "$VALIDATOR_PROMPT_FILE" \
 VALIDATOR_OVERLAY="$(load_validator_overlay)" || exit 1
 echo "검증자: $VALIDATOR_MODEL / effort=$VALIDATOR_EFFORT / profile=$(validator_profile)"
 mkdir -p "$WORK_DIR/reviews"
-touch "$WORK_DIR/decisions.md"
-# scope 없는 옛 형식의 사용자 결정은 어느 단계 지문에 넣을지 추정하지 않는다 — 유료 호출 전에 중단(러너 preflight 와 같은 검사).
-unscoped_decisions="$(consensus_unscoped_user_decisions)"
-[ -z "$unscoped_decisions" ] || { echo "[FAIL] DECISION_SCOPE_REQUIRED: decisions.md 에 scope 없는 [USER-QUESTION] 줄이 있음 — '[USER-QUESTION][scope=design]' 또는 '[USER-QUESTION][scope=impl]' 로 직접 고친 뒤 재실행. 해당 줄: $(printf '%s' "$unscoped_decisions" | paste -sd'|' -)" >&2; exit 1; }
-# [units=…] 영향 범위 태그(scripts/lib/contract/unit.sh)도 러너 preflight 와 같은 검사를 한다 — 단독 실행에서 무효한 태그가 붙은 에스컬레이션 답으로
-# 사용자 수리(USER_RESOLVED)를 발급하지 않는다(아래 WAITING_USER 수리 전, 유료 호출 전).
-bad_units_tags="$(decision_units_tag_violations)" || { echo "[FAIL] decisions.md 의 [units=…] 태그 검사 실패" >&2; exit 1; }
-[ -z "$bad_units_tags" ] || { echo "[FAIL] DECISION_UNITS_INVALID: decisions.md 의 [units=…] 영향 범위 태그를 쓸 수 없다(검증자·디자이너 0회, 수리 없음) — scope=impl 결정에만, worker-gap/review-issue 줄에는 쓰지 않고, unit id 는 implementation-units.json 의 id 그대로다. decisions.md 는 append-only — 사용자와 확인한 뒤 고치고 재실행. 해당 줄: $(printf '%s' "$bad_units_tags" | paste -sd'|' -)" >&2; exit 1; }
 
 SCHEMA_FILE="$SKILL_DIR/schemas/spec-review.schema.json"
 [ -f "$SCHEMA_FILE" ] || { echo "[FAIL] 스키마 없음: $SCHEMA_FILE" >&2; exit 1; }
@@ -86,29 +78,14 @@ if ! require_designer_scope_guard_resolved; then
   jq -n --arg t "$TARGET" --arg e "$(jq -r .expected "$DESIGNER_SCOPE_GUARD")" '{phase:$t, status:"DESIGNER_SCOPE_VIOLATION", expected:$e}' > "$WORK_DIR/state.json"
   exit 2
 fi
-# Round 2+ 입력용: 디자이너 수정 전 문서를 보관하고, 다음 라운드에 현재 문서와의 diff 를 검증자에게 준다.
-# 파일 목록은 scripts/lib/contract/consensus.sh 의 consensus_docs_for — 스냅샷·diff·변경 파일·재개 지문이 같은 집합을 본다.
-consensus_docs() { consensus_docs_for "$TARGET"; }
-# 목록의 문서가 없을 수 있다(implementation-units.json 은 루프 단독 실행에서 선택) — 없는 쪽은 /dev/null 로 다뤄 생성·삭제도 변경으로 잡는다.
-snapshot_docs() { # dir
-  mkdir -p "$1"
-  consensus_docs | while IFS= read -r doc; do if [ -f "$doc" ]; then cp "$doc" "$1/$(basename "$doc")"; fi; done
-}
-snapshot_changed_docs() { # dir → 스냅샷 대비 내용이 바뀐 문서의 basename 목록 (변경 없으면 빈 출력)
-  consensus_docs | while IFS= read -r doc; do
-    if [ -f "$1/$(basename "$doc")" ] || [ -f "$doc" ]; then cmp -s "$1/$(basename "$doc")" "$doc" || basename "$doc"; fi
-  done
-}
-snapshot_docs_diff() { # dir → stdout (unified diff, 검증자 입력·사람 확인용. 변경 없으면 빈 출력)
-  # decisions.md 는 뺀다 — 직전 라운드 이후 거기 추가되는 것은 디자이너의 [round N] ACCEPT/REJECT 사유뿐이고(사용자 결정이 바뀌면 upstream 지문이 Round 1 로 되돌린다),
-  # 그 사유는 종결 검증자의 판정 입력이 아니다. 변경 파일 계산(snapshot_changed_docs)과 재개 지문은 그대로 decisions.md 를 본다.
-  local before after
-  consensus_docs | while IFS= read -r doc; do
-    [ "$(basename "$doc")" != decisions.md ] || continue
-    before="$1/$(basename "$doc")"; after="$doc"
-    [ -f "$before" ] || before=/dev/null; [ -f "$after" ] || after=/dev/null
-    if [ "$before" != /dev/null ] || [ "$after" != /dev/null ]; then diff -u "$before" "$after" || true; fi
-  done
+# Round 2+ 입력용: 디자이너 호출 전 정본 스냅샷을 reviews/contract-snapshot-<t>-round-NN.json 에 남기고, 다음 라운드에 그 스냅샷과 현재 정본의
+# ID/필드 diff(reviews/contract-diff-<t>-round-NN.json, feature-contract.mjs diff)를 검증자에게 준다. revision_ref 는 그 diff 로 검사한다(refs).
+# 검증자 출력 위반(스키마·조건부 입장·ref 실재)은 exit 1 — 재시도·checkpoint reset 없음.
+guard_tampered_stop() { # role before — 역할 호출 전후 정본 sha·원장(G3)이 다르면 원복 없이 멈춘다
+  [ "$(contract_guard_snapshot)" != "$2" ] || return 0
+  echo "[STOP] CONTRACT_TAMPERED: $1 호출 중 계약 정본($CONTRACT_FILE) 또는 원장($DECISIONS_JOURNAL)이 바뀌었다(전: $2 / 후: $(contract_guard_snapshot)). 역할은 정본·원장을 직접 쓸 수 없다 — 자동 원복 없음, 호출 전 상태로 되돌린 뒤 재실행" >&2
+  jq -n --arg t "$TARGET" --arg r "$1" --arg b "$2" --arg a "$(contract_guard_snapshot)" '{phase:$t, status:"CONTRACT_TAMPERED", role:$r, before:$b, after:$a}' > "$WORK_DIR/state.json"
+  exit 2
 }
 
 # ---------- round/substep 단위 체크포인트 ----------
@@ -119,13 +96,13 @@ snapshot_docs_diff() { # dir → stdout (unified diff, 검증자 입력·사람 
 # review/snapshot 경로를 함께 저장해 DESIGNER_PENDING 재개가 같은 리뷰 JSON 을 그대로 쓰게 한다.
 RESUME_STATE="$WORK_DIR/consensus-$TARGET.json"
 # 지문은 scripts/lib/contract/consensus.sh 의 세 종류(editable / upstream / pass)를 항상 함께 저장한다. 어떤 것이 달라졌느냐가 재개 지점을 정한다.
-save_consensus_checkpoint() { # round next_step review snapshot
+save_consensus_checkpoint() { # round next_step review snapshot [candidate-base]
   jq -n --arg target "$TARGET" --argjson version "$CONSENSUS_CHECKPOINT_VERSION" --argjson contract_version "$VALIDATOR_CONTRACT_VERSION" \
-    --argjson round "$1" --arg next_step "$2" --arg review "${3:-}" --arg snapshot "${4:-}" \
+    --argjson round "$1" --arg next_step "$2" --arg review "${3:-}" --arg snapshot "${4:-}" --arg candidate_base "${5:-}" \
     --arg editable "$(consensus_editable_fingerprint "$TARGET")" --arg upstream "$(consensus_upstream_fingerprint "$TARGET")" \
     --arg input "$(consensus_pass_fingerprint "$TARGET")" --arg now "$(date '+%FT%T%z')" \
     '{version:$version, target:$target, contract_version:$contract_version, round:$round, next_step:$next_step,
-      review:$review, snapshot:$snapshot, editable_fingerprint:$editable, upstream_fingerprint:$upstream,
+      review:$review, snapshot:$snapshot, candidate_base:(if $candidate_base == "" then null else $candidate_base end), editable_fingerprint:$editable, upstream_fingerprint:$upstream,
       input_fingerprint:$input, updated_at:$now}' \
     > "$RESUME_STATE.tmp" && mv "$RESUME_STATE.tmp" "$RESUME_STATE"
 }
@@ -168,21 +145,21 @@ case "$(user_escalation_step "$TARGET")" in
       esc_reason="$(user_escalation_field "$TARGET" '.reason')"
       esc_unanswered="$(user_escalation_unanswered "$TARGET" | paste -sd, -)"
       if [ -n "$esc_unanswered" ]; then
-        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답 없는 blocker: $esc_unanswered. 모델 호출 없음. 답은 발생 뒤 decisions.md 에 추가한 줄만 인정한다(빈 답·'<답>' 같은 플레이스홀더·다른 scope·다른 id·질문 문구 불일치 불가):" >&2
+        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답 없는 blocker: $esc_unanswered. 모델 호출 없음. 답은 발생 뒤 원장(decisions.jsonl)에 append 한 USER_DECISION 만 인정한다('<답>' 같은 플레이스홀더·다른 scope·다른 link key·질문 문구 불일치 불가):" >&2
         user_escalation_report "$TARGET" >&2
         jq -n --arg t "$TARGET" --arg s "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg r "$(user_escalation_field "$TARGET" '.review')" --arg u "$esc_unanswered" \
           '{phase:$t, status:$s, issues:$i, review:$r, unanswered:$u}' > "$WORK_DIR/state.json"
         exit 2
       fi
       if ! user_escalation_docs_synced "$TARGET"; then
-        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 모든 blocker 에 답은 있지만 $TARGET 단계 문서가 발생 시점과 같다. ASK_USER 의 선택을 문서에 반영한 뒤 재실행(러너·디자이너가 대신 쓰지 않는다). 모델 호출 없음." >&2
+        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 모든 blocker 에 답은 있지만 $TARGET 단계 계약 절이 발생 시점과 같다. ASK_USER 의 선택을 계약 초안으로 반영한 뒤 재실행(러너·디자이너가 대신 쓰지 않는다). 모델 호출 없음." >&2
         jq -n --arg t "$TARGET" --arg s "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg r "$(user_escalation_field "$TARGET" '.review')" \
           '{phase:$t, status:$s, issues:$i, review:$r, unanswered:"", docs_unsynced:true}' > "$WORK_DIR/state.json"
         exit 2
       fi
       user_escalation_accept "$TARGET" || { echo "[FAIL] 사용자 에스컬레이션 수리 기록 실패: $(user_escalation_file "$TARGET")" >&2; exit 1; }
       echo "=== [$TARGET] 사용자 결정 수리(USER_RESOLVED, $esc_reason): blocker $(user_escalation_field "$TARGET" '[.issues[].id] | join(",")') 전부에 사용자 답 — 검증자·디자이너를 다시 부르지 않고 다음 단계로 (검증자 PASS 아님) ==="
-      user_escalation_field "$TARGET" '.answers[].line' | sed 's/^/  /'
+      user_escalation_field "$TARGET" '.answers[] | "\(.id) → \(.decision)"' | sed 's/^/  /'
       jq -n --arg t "$TARGET" --arg r "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg rv "$(user_escalation_field "$TARGET" '.review')" \
         '{phase:$t, status:"USER_RESOLVED", escalation:$r, issues:$i, review:$rv}' > "$WORK_DIR/state.json"
       exit 0
@@ -224,7 +201,7 @@ if [ -f "$RESUME_STATE" ]; then
       DESIGNER_PENDING|VALIDATOR_PENDING)
         if [ "$next_step" = VALIDATOR_PENDING ] && [ "$round" -le 1 ]; then
           restart_from_round_1   # 초기 상태 — 검사할 이전 리뷰가 없다
-        elif [ ! -f "$prev_review" ] || [ ! -d "$prev_snapshot" ]; then
+        elif [ ! -f "$prev_review" ] || [ ! -f "$prev_snapshot" ]; then
           echo "[WARN] 체크포인트가 가리키는 리뷰/스냅샷 없음 — Round 1 부터 다시 검증"
           restart_from_round_1
         elif [ "$saved_upstream" != "$cur_upstream" ]; then
@@ -236,7 +213,7 @@ if [ -f "$RESUME_STATE" ]; then
           # 호출 지점으로 가서 캡처된 결과를 검증·수용한다(호출 전 문서 지문·source tree 는 요청에 저장된 값으로 scope 가드를 그대로 적용).
           echo "[$(date '+%F %T')] 디자이너 native 요청 진행 중 — 호출 지점에서 결과를 확인한다"
         elif [ "$next_step" = DESIGNER_PENDING ] && [ "$saved_editable" != "$cur_editable" ]; then
-          # 디자이너가 문서를 일부 고친 뒤 죽었거나 사람이 손댔다. 같은 수정을 다시 시키면 decisions.md 중복 기록·이중 수정 위험.
+          # 디자이너 candidate 가 수용된 뒤 체크포인트를 옮기기 전에 죽었다. 같은 수정을 다시 시키면 disposition 중복·이중 수정 위험.
           echo "[WARN] 디자이너 호출 중 문서 변경 흔적 감지 — 같은 수정을 재실행하지 않고 다음 검증 라운드로 진행"
           round=$((round + 1)); next_step="VALIDATOR_PENDING"
           save_consensus_checkpoint "$round" "$next_step" "$prev_review" "$prev_snapshot"
@@ -258,31 +235,29 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   echo "=== [$TARGET] Round $round/$((MAX_SPEC_ROUNDS + 1)) : 검증자 검토 ==="
 
   # Round 1 은 입장 조건을 만족하는 문제를 전부 낸다. Round 2+ 는 재감사가 아니라 종결 검토다.
-  prev_context="이번은 Round 1 이다. 입장 조건을 만족하는 문제를 이번 라운드에 전부 내라 — 다음 라운드로 미루지 마라. 모든 이슈의 origin 은 ROUND_1."
+  prev_context="This is Round 1. Emit every problem that meets the admission conditions in this round — do not defer any to a later round. Every issue has origin ROUND_1."
+  contract_diff=""
   if [ -n "$prev_review" ]; then
-    docs_diff="$WORK_DIR/reviews/docs-diff-$TARGET-round-$tag.diff"
-    snapshot_docs_diff "$prev_snapshot" > "$docs_diff" || true
+    contract_diff="$WORK_DIR/reviews/contract-diff-$TARGET-round-$tag.json"
+    feature_contract diff "$prev_snapshot" "$CONTRACT_FILE" > "$contract_diff" || { echo "[FAIL] 라운드 계약 diff 생성 실패: $prev_snapshot" >&2; exit 1; }
     # 종결 검증자는 fresh 세션이고, 직전 라운드에서 넘어오는 것은 blocker 의 구조화된 주장·증거(identity·증거 위치·실행 경로·영향·요구 불변식)뿐이다.
-    # reasoning 은 끊되 evidence 는 끊지 않는다: 직전 검증자의 자유 서술(why_blocks_now)과 디자이너의 ACCEPT/REJECT 사유는 넘기지 않는다 — 현재 문서·diff·저장소로 다시 판정시킨다.
+    # reasoning 은 끊되 evidence 는 끊지 않는다: 직전 검증자의 자유 서술(why_blocks_now)과 디자이너의 disposition 은 넘기지 않는다 — 현재 계약·diff·저장소로 다시 판정시킨다.
     prev_blockers="$WORK_DIR/reviews/prev-blockers-$TARGET-round-$tag.json"
     jq '[.blocking_issues[] | {id, category, evidence_type, basis_refs, conflict_refs, code_refs, reachable_scenario, impact, minimum_contract_needed}]' "$prev_review" > "$prev_blockers" \
       || { echo "[FAIL] 직전 blocker 요약 생성 실패: $prev_review" >&2; exit 1; }
-    prev_context="이번은 Round $round(종결 검토)다. 입력: 직전 blocker 의 주장과 증거 = $prev_blockers (id / category / evidence_type / basis_refs / conflict_refs / code_refs / reachable_scenario = 주장된 실행 경로 / impact = 주장된 영향 / minimum_contract_needed = 요구된 최소 불변식), 직전 라운드 이후 실제 문서 diff = $docs_diff, 현재 문서. 직전 blocker 는 확정 사실이 아니라 재확인할 주장이다 — 적힌 증거 위치와 실행 경로를 출발점으로 현재 문서와 저장소에서 직접 다시 확인해, 요구된 불변식이 현재 문서에서 여전히 깨져 있고 입장 조건을 만족하면 UNRESOLVED_PREVIOUS, 아니면 제외한다. 문서 소유자가 그 이슈를 수용했는지·기각했는지와 그 이유는 판정 입력이 아니며 전달되지 않는다. 이번 라운드에서 허용되는 blocking 은 세 종류뿐이며 origin 으로 표시한다: UNRESOLVED_PREVIOUS(직전 이슈가 미해결, previous_issue_id 에 같은 id) / REVISION_REGRESSION(직전 수정이 새로 만든 직접 회귀, revision_ref 에 diff 위치) / NEWLY_EXPOSED_BY_REVISION(Round 1 에는 없던 정보가 수정으로 처음 드러남, revision_ref 필수). 직전 라운드 당시 이미 볼 수 있었던 별개의 문제는 제기하지 마라. 해결된 이슈는 제외한다."
+    prev_context="This is Round $round (closing review). Inputs: claims and evidence of the previous blockers = $prev_blockers (id / category / evidence_type / basis_refs / conflict_refs / code_refs / reachable_scenario = claimed execution path / impact = claimed impact / minimum_contract_needed = required minimum invariant), the actual contract diff since the previous round = $contract_diff ([{id, path, op}] — record IDs and field paths), and the current contract ([FEATURE CONTRACT]). A previous blocker is not a confirmed fact but a claim to recheck — starting from its evidence locations and execution path, recheck directly against the current contract and repository; emit it as UNRESOLVED_PREVIOUS ONLY IF the required invariant is still broken in the current contract and it meets the admission conditions, otherwise drop it. Whether the document owner accepted or rejected the issue, and why, is not a judgment input and is not passed. ONLY three kinds of blocking are allowed in this round, marked by origin: UNRESOLVED_PREVIOUS (the previous issue is unresolved; the same id in previous_issue_id) / REVISION_REGRESSION (a direct regression the previous revision created; the diff location contract:<ID>[/<field>] in revision_ref) / NEWLY_EXPOSED_BY_REVISION (information absent in Round 1 first exposed by the revision; revision_ref required — diff location contract:<ID>[/<field>]). Do NOT raise separate problems that were already visible in the previous round. Drop resolved issues."
   fi
 
   # ---------- 검증자 검토: 읽기 전용, 스키마 강제 JSON (CLI 는 VALIDATOR_MODEL 로 라우팅) ----------
   # 공통 계약(validator-review-*.md) 뒤에 프로필 오버레이를 붙인다. 오버레이는 envsubst 를 거치지 않는다(치환 변수 없음).
-  # 검증자는 decisions.md 원본을 입력으로 받지 않는다 — 거기에는 디자이너의 [round N] ACCEPT/REJECT 사유가 섞여 있고, "읽되 무시하라" 는 격리가 아니다.
-  # 이 target 의 확정 사용자 결정([USER-QUESTION][scope=…]) 줄만 매 호출 직전에 결정적으로 다시 추린다 — PASS/upstream 지문과 **같은 함수**
-  # (scripts/lib/contract/consensus.sh consensus_user_decision_lines)의 출력이다. 검증자가 보는 결정 집합과 지문에 들어가는 결정 집합이 어긋나면 관련 결정이 빠진 PASS 가 재사용된다.
-  # scope=design(요구·외부 동작·설계에 영향 — 발생 단계와 무관)은 design·impl 양쪽, scope=impl(구현 수단만)은 impl 만 본다.
-  # 디자이너와 지문·체크포인트는 계속 decisions.md 원본을 쓴다.
-  user_decisions="$WORK_DIR/reviews/user-decisions-$TARGET.md"
-  { printf '# 확정 사용자 결정 (%s 단계 — 아래에 줄이 없으면 확정된 사용자 결정이 없다)\n' "$TARGET"
-    consensus_user_decision_lines "$TARGET"; } > "$user_decisions" \
-    || { echo "[FAIL] 확정 사용자 결정 파일 생성 실패: $user_decisions" >&2; exit 1; }
-  validator_prompt=$(PROJECT_CONVENTIONS="$PROJECT_CONVENTIONS" WORK_DIR="$WORK_DIR" PREV_CONTEXT="$prev_context" USER_DECISIONS_FILE="$user_decisions" \
-    render_prompt "$VALIDATOR_PROMPT_FILE" '${PROJECT_CONVENTIONS} ${WORK_DIR} ${PREV_CONTEXT} ${USER_DECISIONS_FILE}')"$VALIDATOR_OVERLAY"
+  # 검증자 입력의 계약은 payload 한 번뿐이다(feature-contract.mjs payload): [FEATURE CONTRACT] TOON(design: request·design / impl: 전체), [REQUEST SOURCES] request.txt 원문 +
+  # path SRC 목록, [USER DECISIONS] 이 target 의 scoped USER_DECISION(compact JSON lines — PASS/upstream 지문과 같은 scope 필터). 원장의 DISPOSITION 은 넘기지 않는다.
+  validator_payload="$WORK_DIR/reviews/validator-payload-$TARGET-round-$tag.txt"
+  contract_validator_payload "$TARGET" "$validator_payload" || { echo "[FAIL] 검증자 입력(payload) 생성 실패: $validator_payload" >&2; exit 1; }
+  validator_prompt=$(PROJECT_CONVENTIONS="$PROJECT_CONVENTIONS" WORK_DIR="$WORK_DIR" PREV_CONTEXT="$prev_context" \
+    FEATURE_CONTRACT="$(contract_payload_block "$validator_payload" FEATURE_CONTRACT)" REQUEST_SOURCES="$(contract_payload_block "$validator_payload" REQUEST_SOURCES)" \
+    USER_DECISIONS="$(contract_payload_block "$validator_payload" USER_DECISIONS)" \
+    render_prompt "$VALIDATOR_PROMPT_FILE" '${PROJECT_CONVENTIONS} ${WORK_DIR} ${PREV_CONTEXT} ${FEATURE_CONTRACT} ${REQUEST_SOURCES} ${USER_DECISIONS}')"$VALIDATOR_OVERLAY"
   # conventions 는 검증자 프롬프트 본문(validator-review-design.md / -impl.md 1행의 ${PROJECT_CONVENTIONS})에 이미 렌더링돼 있으므로 "" 를 넘긴다.
   # 두 프롬프트 파일 모두 이 플레이스홀더를 가져야 한다 — 하나라도 빠지면 그 단계 검증자는 conventions.md 를 받지 못한다(위 start-up 검사가 막는다).
   # 검증자 세션은 호출마다 fresh 다(이름에 invocation id) — 종결 검토가 직전 검증자 대화에 anchoring 되지 않게 하고, 같은 라운드 재시도·Round 1 재시작도 옛 대화를 --resume 하지 않는다.
@@ -291,9 +266,17 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # native Agent 로 라우팅되면 이 호출은 요청을 발행하고 exit 42 로 나가거나(1차), 캡처된 결과를 물질화하고 돌아온다(재실행 pass).
   # NATIVE_INPUT_FP: 요청 발행 뒤 합의 문서·상위 입력이 바뀌었으면 낡은 판정이다(브리지가 불수용). 다른 backend 는 이 값을 쓰지 않는다.
   NATIVE_INPUT_FP="$(consensus_editable_fingerprint "$TARGET")|$(consensus_upstream_fingerprint "$TARGET")"
+  # G3: 호출 전 정본 sha·원장. native 재실행 pass 에서는 요청 발행 때 저장한 값을 쓴다.
+  if native_resume_active VALIDATOR "$TARGET-validator-round-$tag"; then
+    validator_guard_before="$(native_pre_get contract_guard_before)" || { echo "[FAIL] 검증자 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }
+  else
+    validator_guard_before="$(contract_guard_snapshot)"
+    native_pre_begin VALIDATOR && native_pre_put contract_guard_before "$validator_guard_before" || { echo "[FAIL] 검증자 호출 전 상태 기록 실패" >&2; exit 1; }
+  fi
   run_readonly_json_role VALIDATOR "validator-$TARGET-round-$tag-$(new_invocation_id)" "$TARGET-validator-round-$tag" "$SCHEMA_FILE" "$review" "$validator_prompt" "" \
     || exit 1
   NATIVE_INPUT_FP=""
+  guard_tampered_stop "검증자 $TARGET round $round" "$validator_guard_before"
   # CLI 는 스키마를 호출 인자로 강제했다. native Agent 는 그런 강제가 없으므로 같은 스키마를 Shell 이 직접 검사한다(다른 backend 에서도 무해한 재확인).
   if [ "$(role_backend VALIDATOR)" = claude_native ]; then
     schema_errors="$(json_schema_violations "$SCHEMA_FILE" "$review")" || { echo "[FAIL] 검증자 출력 스키마 검사 실행 실패: $review" >&2; exit 1; }
@@ -305,17 +288,13 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   jq -e --argjson v "$VALIDATOR_CONTRACT_VERSION" '.schema_version==$v' "$review" >/dev/null 2>&1 \
     || { echo "[FAIL] 리뷰 schema_version 이 현재 계약($VALIDATOR_CONTRACT_VERSION)과 다름: $review" >&2; exit 1; }
   # 스키마가 표현 못 하는 조건부 필수·상호 배제·연계를 여기서 강제 — 근거 없는 blocker 는 응답 오류다.
-  # 러너가 보장하는 것은 origin 의 형식과 참조 대상(직전 이슈 id, diff 에 실제로 바뀐 파일)의 존재까지다.
+  # 러너가 보장하는 것은 origin 의 형식과 참조 대상(직전 이슈 id, 모든 ref 의 실재, revision_ref 가 라운드 diff 의 레코드·필드)의 존재까지다.
   # 수정과 신규 blocker 사이의 의미적 인과관계는 tests/validator-cases.md 의 감도 회귀 세트로 본다.
-  prev_ids_json='[]'; changed_files_json='[]'
-  if [ -n "$prev_review" ]; then
-    prev_ids_json=$(jq -c '[.blocking_issues[].id]' "$prev_review")
-    # diff 헤더를 파싱하지 않는다 — 빈 diff 에서 grep 이 실패해 pipefail 로 값이 깨지고, 본문의 '+++' 행을 오인한다. 스냅샷과 직접 비교.
-    changed_files_json="$(snapshot_changed_docs "$prev_snapshot" | jq -Rsc 'split("\n") | map(select(length > 0))')"
-  fi
+  prev_ids_json='[]'
+  [ -z "$prev_review" ] || prev_ids_json=$(jq -c '[.blocking_issues[].id]' "$prev_review")
   dup_ids=$(jq -r '[.blocking_issues[].id] | group_by(.) | map(select(length>1) | .[0]) | join(",")' "$review")
   [ -z "$dup_ids" ] || { echo "[FAIL] 중복 blocker id($dup_ids) — 검증자 응답 오류로 중단: $review" >&2; exit 1; }
-  bad=$(jq -r --arg round "$round" --argjson prev "$prev_ids_json" --argjson changed "$changed_files_json" '
+  bad=$(jq -r --arg round "$round" --argjson prev "$prev_ids_json" '
     .blocking_issues[] | select(
       (.evidence_type=="DIRECT_MISMATCH" and ((.conflict_refs|length)==0 or .impact=="")) or
       (.evidence_type=="REACHABLE_FAILURE" and ((.code_refs|length)==0 or .reachable_scenario=="" or .impact=="")) or
@@ -327,12 +306,20 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
       (($round|tonumber)>1 and (
         .origin=="ROUND_1" or
         (.origin=="UNRESOLVED_PREVIOUS" and (.previous_issue_id=="" or .previous_issue_id!=.id or .revision_ref!="" or (.previous_issue_id as $pid | ($prev|index([$pid]))==null))) or
-        (.origin!="UNRESOLVED_PREVIOUS" and (.revision_ref=="" or .previous_issue_id!="" or ((.revision_ref|split(":")[0]|split("/")|last) as $rf | ($changed|index([$rf]))==null)))))
+        (.origin!="UNRESOLVED_PREVIOUS" and (.revision_ref=="" or .previous_issue_id!=""))))
     ) | .id' "$review")
   if [ -n "$bad" ]; then
     echo "[FAIL] 근거·연계 필드가 빠지거나 어긋난 blocker($(echo "$bad" | paste -sd, -)) — 검증자 응답 오류로 중단: $review" >&2
     exit 1
   fi
+  # ref 실재(contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD>·code_refs)와 Round 2+ revision_ref ∈ 라운드 diff — 기존 입장 검사 뒤에 본다
+  contract_check_args
+  refs_rc=0; refs_out="$(feature_contract refs --stage "$TARGET" "${CONTRACT_CHECK_ARGS[@]}" ${contract_diff:+--diff "$contract_diff"} "$CONTRACT_FILE" "$review")" || refs_rc=$?
+  case "$refs_rc" in
+    0) ;;
+    2) echo "[FAIL] 실재하지 않는 ref 또는 diff 밖 revision_ref — 검증자 응답 오류로 중단: $review / $(printf '%s\n' "$refs_out" | awk 'NR <= 5' | paste -sd' ' -)" >&2; exit 1;;
+    *) echo "[FAIL] 검증자 ref 검사 실행 실패: $review" >&2; exit 1;;
+  esac
   ids=$(jq -r '[.blocking_issues[].id] | sort | join(",")' "$review")
   fingerprint=$(jq -Sc '[.blocking_issues[] | {id, evidence_type, basis_refs, minimum_contract_needed, user_question}] | sort_by(.id)' "$review")
   echo "검증자 verdict: $verdict / blocking: ${ids:-없음}"
@@ -375,64 +362,92 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
 
   # 검증 완료 → 디자이너 호출 '전에' 체크포인트. 디자이너가 실패하면 이 상태가 그대로 남아
   # 재실행이 같은 리뷰 JSON 으로 디자이너만 다시 부른다.
-  prev_snapshot="$WORK_DIR/reviews/docs-snapshot-$TARGET-round-$tag"
-  snapshot_docs "$prev_snapshot"
+  prev_snapshot="$WORK_DIR/reviews/contract-snapshot-$TARGET-round-$tag.json"
+  cp "$CONTRACT_FILE" "$prev_snapshot" || { echo "[FAIL] 계약 스냅샷 저장 실패: $prev_snapshot" >&2; exit 1; }
   next_step="DESIGNER_PENDING"
   save_consensus_checkpoint "$round" "$next_step" "$prev_review" "$prev_snapshot"
   fi # VALIDATOR_PENDING
 
   if [ "$next_step" = "DESIGNER_PENDING" ]; then
-  # ---------- 디자이너 응답: 각 이슈 ACCEPT/REJECT + 문서 갱신 ----------
-  # 같은 stage(design|impl) 의 라운드 사이에서만 세션을 이어간다 — 다른 stage 의 검증·설계 문맥은 문서/체크포인트로만 전달
+  # ---------- 디자이너 응답: 러너가 encode 한 candidate TOON 을 고치고 disposition 파일에 이슈마다 ACCEPT/REJECT ----------
+  # 같은 stage(design|impl) 의 라운드 사이에서만 세션을 이어간다 — 다른 stage 의 검증·설계 문맥은 계약/체크포인트로만 전달
   echo "--- 디자이너가 리뷰($(basename "$prev_review"))를 반영/반박합니다 ---"
   designer_result="$WORK_DIR/reviews/designer-$TARGET-round-$tag.raw"
   # 디자이너 입력은 blocker 의 구조화된 주장·증거뿐이다 — 검증자의 자유 서술(why_blocks_now)은 넘기지 않는다. prev_review 에서 매번 결정적으로 다시 만든다(재개 포함).
   designer_input="$WORK_DIR/reviews/designer-input-$TARGET-round-$tag.json"
   jq '{blocking_issues: [.blocking_issues[] | {id, category, change_relation, evidence_type, basis_refs, conflict_refs, code_refs, reachable_scenario, impact, minimum_contract_needed}]}' "$prev_review" > "$designer_input" \
     || { echo "[FAIL] 디자이너 입력 생성 실패: $prev_review" >&2; exit 1; }
-  designer_prompt=$(REVIEW_FILE="$designer_input" WORK_DIR="$WORK_DIR" ROUND="$round" \
-    render_prompt "$DESIGNER_PROMPT_FILE" '${REVIEW_FILE} ${WORK_DIR} ${ROUND}')
-  # 호출 전 문서 상태(합의 대상 문서 + decisions.md = editable 지문)와 source 작업 트리(WORK_DIR 제외 tree). 디자이너는 편집 역할이라 문서 밖 파일도 쓸 수 있다.
-  # native Agent 재실행 pass 에서는 Agent 가 이미 문서를 고친 뒤다 — 호출 전 상태를 다시 재지 않고 요청 발행 때 저장한 값을 쓴다(가드 기준이 흐려지지 않게).
+  candidate_file="$WORK_DIR/reviews/designer-candidate-$TARGET-round-$tag.toon"
+  dispositions_file="$WORK_DIR/reviews/designer-dispositions-$TARGET-round-$tag.jsonl"
+  candidate_rejection="$WORK_DIR/reviews/designer-candidate-$TARGET-round-$tag.rejection.json"
+  # 호출 전 상태: 합의 지문(editable), source 작업 트리(WORK_DIR 제외 tree), 정본 sha·원장(G3), candidate 의 기준 정본 sha. 디자이너는 편집 역할이라 계약 밖 파일도 쓸 수 있다.
+  # native Agent 재실행 pass 에서는 Agent 가 이미 candidate 를 고친 뒤다 — 다시 encode 하지 않고 요청 발행 때 저장한 값을 쓴다(가드 기준이 흐려지지 않게).
   if native_resume_active DESIGNER "$TARGET-designer-round-$tag"; then
-    decisions_lines_before="$(native_pre_get decisions_lines_before)" && designer_docs_before="$(native_pre_get designer_docs_before)" \
-      && designer_tree_before="$(native_pre_get designer_tree_before)" \
+    journal_lines_before="$(native_pre_get journal_lines_before)" && designer_docs_before="$(native_pre_get designer_docs_before)" \
+      && designer_tree_before="$(native_pre_get designer_tree_before)" && designer_guard_before="$(native_pre_get contract_guard_before)" \
+      && candidate_base="$(native_pre_get candidate_base)" \
       || { echo "[FAIL] 디자이너 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }
   else
-    decisions_lines_before=$(wc -l < "$WORK_DIR/decisions.md")
+    journal_lines_before="$(contract_journal_lines)"
     designer_docs_before="$(consensus_editable_fingerprint "$TARGET")"
     designer_tree_before="$(snapshot_worktree_tree)" || { echo "[FAIL] 디자이너 호출 전 tree 스냅샷 실패" >&2; exit 1; }
-    native_pre_begin DESIGNER && native_pre_put decisions_lines_before "$decisions_lines_before" && native_pre_put designer_docs_before "$designer_docs_before" \
-      && native_pre_put designer_tree_before "$designer_tree_before" || { echo "[FAIL] 디자이너 호출 전 상태 기록 실패" >&2; exit 1; }
+    designer_guard_before="$(contract_guard_snapshot)"
+    candidate_base="$(contract_file_sha "$CONTRACT_FILE")"
+    feature_contract encode "$CONTRACT_FILE" > "$candidate_file" && : > "$dispositions_file" \
+      || { echo "[FAIL] 디자이너 candidate 작성 실패: $candidate_file" >&2; exit 1; }
+    save_consensus_checkpoint "$round" "$next_step" "$prev_review" "$prev_snapshot" "$candidate_base"
+    native_pre_begin DESIGNER && native_pre_put journal_lines_before "$journal_lines_before" && native_pre_put designer_docs_before "$designer_docs_before" \
+      && native_pre_put designer_tree_before "$designer_tree_before" && native_pre_put contract_guard_before "$designer_guard_before" \
+      && native_pre_put candidate_base "$candidate_base" || { echo "[FAIL] 디자이너 호출 전 상태 기록 실패" >&2; exit 1; }
   fi
+  designer_payload="$WORK_DIR/reviews/designer-payload-$TARGET-round-$tag.txt"
+  contract_validator_payload "$TARGET" "$designer_payload" || { echo "[FAIL] 디자이너 사용자 결정 입력 생성 실패" >&2; exit 1; }
+  candidate_diagnostics=none
+  [ ! -f "$candidate_rejection" ] || candidate_diagnostics="$(jq -c '.diagnostics' "$candidate_rejection")"
+  designer_prompt=$(REVIEW_FILE="$designer_input" WORK_DIR="$WORK_DIR" ROUND="$round" CANDIDATE_FILE="$candidate_file" DISPOSITIONS_FILE="$dispositions_file" \
+    CONTRACT_TEMPLATE="$SKILL_DIR/templates/feature-contract.toon" CONTRACT_SCHEMA="$SKILL_DIR/schemas/feature-contract.schema.json" \
+    USER_DECISIONS="$(contract_payload_block "$designer_payload" USER_DECISIONS)" CANDIDATE_DIAGNOSTICS="$candidate_diagnostics" \
+    render_prompt "$DESIGNER_PROMPT_FILE" '${REVIEW_FILE} ${WORK_DIR} ${ROUND} ${CANDIDATE_FILE} ${DISPOSITIONS_FILE} ${CONTRACT_TEMPLATE} ${CONTRACT_SCHEMA} ${USER_DECISIONS} ${CANDIDATE_DIAGNOSTICS}')
   designer_rc=0
   run_edit_role DESIGNER "designer-$TARGET" "$TARGET-designer-round-$tag" "$designer_result" "$designer_prompt" "$PROJECT_CONVENTIONS" "" "" || designer_rc=$?
   designer_tree_after="$(snapshot_worktree_tree)" || { echo "[FAIL] 디자이너 호출 후 tree 스냅샷 실패" >&2; exit 1; }
   if [ "$designer_tree_after" != "$designer_tree_before" ]; then
     # 합의 단계에서 구현 파일이 바뀌었다 — rc 와 무관하게 디자이너 허용 범위 위반. 자동 원복 없음, 같은 디자이너 자동 재호출 없음, 검증자에게 넘기지 않음.
     record_designer_scope_guard "$designer_tree_before" "$designer_tree_after" "$TARGET" "$round" "$designer_rc" || { echo "[FAIL] designer-scope 가드 기록 실패" >&2; exit 1; }
-    echo "[STOP] DESIGNER_SCOPE_VIOLATION: 디자이너($TARGET round $round, exit $designer_rc)가 합의 문서 밖 source 작업 트리를 바꿈(전: $designer_tree_before / 후: $designer_tree_after). 자동 원복하지 않음 — 변경을 확인한 뒤 호출 전 tree 로 되돌리기 전에는 재실행이 모델 호출 0회로 같은 사유로 멈춘다(designer-scope.guard.json)." >&2
+    echo "[STOP] DESIGNER_SCOPE_VIOLATION: 디자이너($TARGET round $round, exit $designer_rc)가 합의 대상 밖 source 작업 트리를 바꿈(전: $designer_tree_before / 후: $designer_tree_after). 자동 원복하지 않음 — 변경을 확인한 뒤 호출 전 tree 로 되돌리기 전에는 재실행이 모델 호출 0회로 같은 사유로 멈춘다(designer-scope.guard.json)." >&2
     git diff --stat "$designer_tree_before" "$designer_tree_after" -- >&2 || true
     jq -n --arg t "$TARGET" --arg r "$round" --arg b "$designer_tree_before" --arg a "$designer_tree_after" --argjson rc "$designer_rc" \
       '{phase:$t, status:"DESIGNER_SCOPE_VIOLATION", round:($r|tonumber), before_tree:$b, after_tree:$a, designer_exit_code:$rc}' > "$WORK_DIR/state.json"
     exit 2
   fi
-  # 완료 여부 불명(Codex App Server 호출 기록 UNKNOWN 등)은 '끝났지만 종료 코드만 비정상'이 아니다 — 문서가 바뀌었어도 검증자에게 넘기지 않고 멈춘다
+  guard_tampered_stop "디자이너 $TARGET round $round" "$designer_guard_before"
+  # 완료 여부 불명(Codex App Server 호출 기록 UNKNOWN 등)은 '끝났지만 종료 코드만 비정상'이 아니다 — candidate 가 바뀌었어도 수용하지 않고 멈춘다
   # (체크포인트 DESIGNER_PENDING·변경 그대로, anomaly 기록 없음). turn 이 끝난 것이 확인된 실패는 아래 CLI_EXIT_STATUS_MISMATCH 경로 그대로다.
   codex_app_stop_if_uncertain "designer-$TARGET" "$TARGET round $round" || exit 1
   review_resolution_stop_if_tampered "디자이너 $TARGET round $round"
+  # candidate·disposition 수용(정본 교체·disposition append 는 러너만 한다). 거부면 정본·원장 불변, 체크포인트 DESIGNER_PENDING 그대로 — 같은 실행에서 디자이너를 다시 부르지 않는다.
+  accept_rc=0
+  contract_candidate_accept "$TARGET" "$CONTRACT_FEATURE_ID" "$candidate_file" "$candidate_base" "$dispositions_file" "$round" \
+    "$(jq -c '[.blocking_issues[].id]' "$prev_review")" "$candidate_rejection" || accept_rc=$?
+  case "$accept_rc" in
+    0) ;;
+    1) echo "[STOP] DESIGNER_CANDIDATE_REJECTED: 디자이너($TARGET round $round) candidate·disposition 을 수용하지 않았다 — 정본·원장 불변: $CONTRACT_GATE_DETAIL (진단: $candidate_rejection). 재실행하면 디자이너가 이 진단을 받아 다시 고친다(자동 재호출 없음)" >&2
+       jq -n --arg t "$TARGET" --arg r "$round" --slurpfile j "$candidate_rejection" '{phase:$t, status:"DESIGNER_CANDIDATE_REJECTED", round:($r|tonumber), diagnostics:$j[0].diagnostics}' > "$WORK_DIR/state.json"
+       exit 2;;
+    *) echo "[FAIL] 디자이너 candidate 수용 중 오류: $candidate_file" >&2; exit 1;;
+  esac
   if [ "$designer_rc" -ne 0 ]; then
     if [ "$(consensus_editable_fingerprint "$TARGET")" = "$designer_docs_before" ]; then
-      # 문서·decisions 변경 없음 → 기존 실패. 같은 디자이너 재실행은 안전하다(체크포인트 DESIGNER_PENDING 그대로).
+      # 정본·disposition 변화 없음 → 기존 실패. 같은 디자이너 재실행은 안전하다(체크포인트 DESIGNER_PENDING 그대로).
       echo "[FAIL] 디자이너 실행 실패 (모델 '$DESIGN_REVISION_MODEL' 확인). 재실행 시 $TARGET round $round / DESIGNER_PENDING 부터 재개"; exit 1
     fi
-    # 문서 또는 decisions 변경 있음 → '디자이너 성공' 으로 간주하는 것이 아니다. 편집 결과는 있지만 CLI 완료 신호가 불확실하므로
+    # 수용된 정본 변화 또는 disposition append 있음 → '디자이너 성공' 으로 간주하는 것이 아니다. 편집 결과는 있지만 CLI 완료 신호가 불확실하므로
     # 같은 편집을 반복하지 않고 독립 검증자에게 넘겨 판정시킨다(부분 수정이면 BLOCK 으로 기존 루프에 돌아오고, 충분하면 PASS).
-    echo "[WARN] CLI_EXIT_STATUS_MISMATCH: DESIGNER $(role_cli DESIGNER) exited $designer_rc, but current invocation changed the $TARGET docs/decisions; forwarding to the validator instead of replaying the designer"
+    echo "[WARN] CLI_EXIT_STATUS_MISMATCH: DESIGNER $(role_cli DESIGNER) exited $designer_rc, but current invocation changed the $TARGET contract/dispositions; forwarding to the validator instead of replaying the designer"
     record_cli_anomaly DESIGNER "$(role_cli DESIGNER)" "$TARGET-designer-round-$tag" "$designer_rc" FORWARD_TO_VALIDATOR "$designer_result"
   fi
-  echo "--- 디자이너 판정 (decisions.md 신규 기록) ---"
-  tail -n +"$((decisions_lines_before + 1))" "$WORK_DIR/decisions.md" | sed 's/^/  /'
+  echo "--- 디자이너 판정 (원장 decisions.jsonl 신규 DISPOSITION) ---"
+  [ ! -f "$DECISIONS_JOURNAL" ] || tail -n +"$((journal_lines_before + 1))" "$DECISIONS_JOURNAL" | jq -r '"  [round \(.round)] \(.issue_id) \(.disposition): \(.reason)"'
 
   # 디자이너 성공(또는 변경 있음 + rc 불일치) → 다음 라운드 검증 대기 상태로 전환
   round=$((round + 1))

@@ -81,7 +81,7 @@ source "$SKILL_DIR/scripts/fast-check.sh"
 # 수정자 호출이 실패(모델 ID 오류 등)하면, 재실행이 리뷰어를 다시 부르지 않고 같은 리뷰 JSON 으로
 # 수정자만 재시도하도록 attempt/round/다음 단계를 별도 파일에 남긴다.
 #   next_step: REVIEWER_PENDING | FIXER_PENDING | APPROVE | REVIEW_OUTPUT_INVALID(무효 출력 대기 — 판정은 reviews/invalid-review.json) | NONE(초기화됨 — 새 attempt 로 시작)
-# worktree_fingerprint: FIXER_PENDING/REVIEWER_PENDING 에서는 작업 트리+decisions.md 지문(compute_fixer_resume_fingerprint) —
+# worktree_fingerprint: FIXER_PENDING/REVIEWER_PENDING 에서는 작업 트리+계약 정본+원장 지문(compute_fixer_resume_fingerprint) —
 # 재개 시 달라졌으면 수정자가 일부 고친 뒤 죽은 것이므로 같은 수정을 반복하지 않고 다음 리뷰 라운드로 간다.
 # APPROVE 에서는 범위 지문(compute_approval_fingerprint = feature-scope 범위, 없으면 작업 트리 전체) — 같고 리뷰가 실제 APPROVE 일 때만 승인을 재사용한다.
 # checker_version: 이 체크포인트를 쓴 루프 검사기 버전(scripts/lib/runtime.sh REVIEW_CHECKER_VERSION). APPROVE 재사용 때 현재와 다르면(필드 없는 옛 체크포인트 포함)
@@ -101,6 +101,29 @@ save_review_checkpoint() { # attempt round next_step review tree worktree_finger
 # 사용자 판단으로 넘어가는 종료(DEADLOCK/MAX_ROUNDS/DOC_GAP)는 코드나 문서가 바뀐 뒤 재진입하므로
 # 라운드 중간이 아니라 새 attempt 의 Round 1 부터 시작해야 한다 — 체크포인트를 초기 상태로 되돌린다(파일 삭제 대신 덮어쓰기).
 reset_review_checkpoint() { save_review_checkpoint "${attempt:-0}" 0 NONE "" "" ""; }
+
+# 위반 사유(없으면 빈 출력): disposition 파일 검증(contract_dispositions_records — 디자이너와 같은 검사). out-records 에 원장 레코드를 쓴다.
+fixer_dispositions_violation() { # dispositions-file review-file round out-records
+  local tmp ids rc=0 diags
+  tmp="$ATTEMPT_DIR/.fixer-dispositions-check"; mkdir -p "$tmp" || return 1
+  : > "$tmp/diags"
+  ids="$(jq -c '[.issues[].id]' "$2")" || return 1
+  [ -f "$1" ] || { printf '%s 이 없어졌다' "$1"; return 0; }
+  contract_dispositions_records FIXER review "$3" "$ids" "$1" "$4" "$tmp/diags" "$tmp" "$attempt" || rc=$?
+  [ "$rc" -eq 0 ] || return 1
+  diags="$(jq -c '.' "$tmp/diags" | awk 'NR <= 20' | paste -sd' ' -)"
+  [ -z "$diags" ] || printf '수정자 disposition 파일(%s)이 계약에 맞지 않는다: %s' "$1" "$diags"
+}
+# 수정자 disposition 의 원장 반영(설계 4.7): 그 라운드 파일을 검증해 원장에 정확히 한 번 붙인다. 앞선 실행이 이 라운드의 검증된 레코드(.accepted.jsonl)를 이미 원장에 붙인 뒤 중단됐으면 다시 붙이지 않는다.
+# 검증에 실패한 파일의 판정은 원장에도 리뷰 입력에도 들어가지 않는다. 실패는 1.
+fixer_dispositions_commit() { # round review-file
+  local tag file records why
+  tag=$(printf '%02d' "$1"); file="$ATTEMPT_DIR/fixer-dispositions-round-$tag.jsonl"; records="${file%.jsonl}.accepted.jsonl"
+  if [ -s "$records" ] && [ -f "$DECISIONS_JOURNAL" ] && [ -z "$(grep -vxFf "$DECISIONS_JOURNAL" "$records")" ]; then return 0; fi
+  why="$(fixer_dispositions_violation "$file" "$2" "$1" "$records.tmp")" || { echo "[FAIL] 수정자 disposition 파일 검사 실패" >&2; return 1; }
+  [ -z "$why" ] || { echo "[FAIL] $why — 원장에 붙이지 않았다(체크포인트 FIXER_PENDING 그대로). 파일을 확인한 뒤 재실행" >&2; return 1; }
+  { mv "$records.tmp" "$records" && contract_journal_append "$records"; } || { echo "[FAIL] 수정자 판정을 원장에 붙이지 못함($DECISIONS_JOURNAL)" >&2; return 1; }
+}
 
 # 수정자 세션 불수용 중단: codex resume 의 이벤트 thread id 가 원장과 달라 어댑터(run_edit_role)가 결과를 받지 않았다.
 # 일반 CLI 비정상 종료(rc≠0 + 범위 안 변경 → 리뷰어가 partial fix 로 판정)와 다르다 — 변경이 어느 스레드의 것인지 모르므로
@@ -241,7 +264,7 @@ unit_check_evidence_gate() { # label
 # ---------- 리뷰어 출력 계약 위반 기록 (REVIEW_OUTPUT_INVALID) ----------
 # reviews/invalid-review.json: {version, active, status, attempt, round, review(원본 결과 JSON 경로), result_sha256, invocation_id, label, session_key,
 #   input{prev_tree, cur_tree, review_base, approval_fingerprint, scope_hash, prev_review, prev_review_sha256, reviewer_contract_version, conventions_sha256,
-#         contract_docs_sha256{request.md, design.md, implementation.md, approach.md, decisions.md → 내용 SHA256 | ABSENT}},
+#         contract_docs_sha256{feature-contract, decisions#USER_DECISION → SHA256 | ABSENT}, fixer_dispositions_sha256?},
 #   input_fingerprint, checker_version(진단을 낸 검사기 — 입력 지문에는 들어가지 않는다), errors[{issue_id, field, observed, expected, rule_id}], recorded_at}
 # 무효 출력은 APPROVE 도 REQUEST_CHANGES 도 아니다 — 수정자를 부르지 않고, 세션을 수용하지 않으며(codex resume marker·스테이징 그대로),
 # 원본 결과·이벤트 로그는 attempt 디렉터리에 그대로 둔다(새 호출은 새 attempt 디렉터리 = 새 이름).
@@ -377,10 +400,16 @@ elif [ "$invalid_resume" = 0 ] && [ -f "$RESUME_STATE" ]; then
             # 캡처된 결과를 검증·수용한다(호출 전 index·manifest·기준선·지문은 요청에 저장된 값으로 기존 게이트를 그대로 적용).
             echo "[$(date '+%F %T')] 수정자 native 요청 진행 중 — 호출 지점에서 결과를 확인한다"
           elif [ "$next_step" = FIXER_PENDING ] && [ "$ck_wt_fp" != "$cur_fix_fp" ]; then
-            # 수정자가 코드나 decisions.md 를 일부 고친 뒤 죽었거나 사람이 손댔다(FIXER_PENDING 지문 = 작업 트리 + decisions.md).
+            # 수정자가 코드를 일부 고친 뒤 죽었거나 사람이 손댔다(FIXER_PENDING 지문 = 작업 트리 + 계약 정본 + 원장).
             # 같은 수정을 다시 시키면 이중 수정·REJECT 중복 기록 위험.
             echo "[WARN] 수정자 호출 중 작업 트리 변경 흔적 감지 — 같은 수정을 재실행하지 않고 다음 리뷰 라운드로 진행"
+            # 그 라운드의 disposition 은 다음 리뷰 입력이 되기 전에 검증해 원장에 붙인다(체크포인트를 넘기기 전 — 실패하면 FIXER_PENDING 그대로 멈춘다)
+            ATTEMPT_DIR="$ck_dir"; fixer_review="$prev_review"
+            [ "$round" != 1 ] || [ ! -f "$ATTEMPT_DIR/$REVIEW_RESOLUTION_LINK" ] || fixer_review="$(jq -r '.fixer_review' "$ATTEMPT_DIR/$REVIEW_RESOLUTION_LINK")"
+            # 파일이 아직 없으면 수정자가 판정을 쓰기 전에 멈춘 것이다 — 붙일 것이 없고, 리뷰어 입력도 그 파일 없음("수정자 미호출")으로 만든다
+            [ ! -f "$ATTEMPT_DIR/fixer-dispositions-round-$(printf '%02d' "$round").jsonl" ] || fixer_dispositions_commit "$round" "$fixer_review" || exit 1
             round=$((round + 1)); next_step="REVIEWER_PENDING"
+            cur_fix_fp="$(compute_fixer_resume_fingerprint)" || { echo "[FAIL] 수정자 판정 반영 뒤 지문 계산 실패" >&2; exit 1; }
             save_review_checkpoint "$attempt" "$round" "$next_step" "$prev_review" "$prev_tree" "$cur_fix_fp"
           fi
           [ -z "$prev_review" ] || prev_fingerprint_issues=$(jq -Sc '[.issues[] | {id, category, code_refs, required_outcome}] | sort_by(.id)' "$prev_review")
@@ -485,6 +514,12 @@ fi
 scoped_diff() { # args... → git diff args -- <scope>
   if [ "${#scope_pathspecs[@]}" -gt 0 ]; then git diff "$@" -- "${scope_pathspecs[@]}"; else git diff "$@" --; fi
 }
+# G3(설계 4.6): 역할 호출 전후 정본 sha·원장이 다르면 원복 없이 멈춘다 — 리뷰어·수정자는 둘 다 쓸 수 없다(수정자 disposition 은 이 비교 뒤 러너가 붙인다)
+contract_guard_stop() { # role before
+  [ "$(contract_guard_snapshot)" != "$2" ] || return 0
+  echo "[STOP] CONTRACT_TAMPERED: $1 호출 중 계약 정본($CONTRACT_FILE) 또는 원장($DECISIONS_JOURNAL)이 바뀌었다(전: $2 / 후: $(contract_guard_snapshot)). 역할은 정본·원장을 직접 쓸 수 없다 — 자동 원복 없음, 호출 전 상태로 되돌린 뒤 재실행" >&2
+  stop_with 2 CONTRACT_TAMPERED --arg role "$1" --arg before "$2" --arg after "$(contract_guard_snapshot)"
+}
 stop_with() { # exit-code status [extra jq assignments]  — 사용자·문서 단계로 넘기는 종료. 체크포인트는 초기화
   local rc="$1" status="$2"; shift 2
   jq -n --arg a "$attempt" --arg s "$status" "$@" '{phase:"impl", status:$s, attempt:($a|tonumber)} + $ARGS.named | del(.a, .s)' > "$WORK_DIR/state.json"
@@ -528,36 +563,16 @@ if [ "$invalid_resume" = 1 ]; then
 fi
 
 # ---------- native 수정자 요청의 불변 입력 (NATIVE_INPUT_FP) ----------
-# 수정자 프롬프트는 계약 문서와 리뷰 JSON 을 '경로'로만 가리킨다 — 재실행 pass 의 프롬프트 해시 대조는 그 파일들의 내용 변경을 보지 못한다.
-# 그래서 요청 발행 때와 수용 직전에 같은 함수로 지문을 계산해 브리지가 대조한다(다르면 NATIVE_STALE_REQUEST).
-#   · 수정자가 읽기만 하는 계약 입력: request·design·implementation·approach 와 이번에 고칠 리뷰 JSON.
-#   · decisions.md: 수정자가 쓰는 유일한 문서다. 요청 발행 시점의 내용은 그대로 앞부분(prefix)으로 남아야 하고(append-only),
-#     뒤에 붙은 줄 중 수정자 권한 밖 기록 — 사용자 결정([USER-QUESTION]) 줄, 다른 라운드의 [fix round M] 줄 — 이 있으면 안 된다.
-#     이번 라운드의 [fix round N] ACCEPT/REJECT/DEFER 줄과 그 밖의 보고 메모는 지문을 바꾸지 않는다.
+# 수정자 프롬프트는 리뷰 JSON 을 '경로'로만 가리킨다 — 재실행 pass 의 프롬프트 해시 대조는 그 파일과 계약의 내용 변경을 보지 못한다.
+# 그래서 요청 발행 때와 수용 직전에 같은 함수로 지문을 계산해 브리지가 대조한다(다르면 NATIVE_STALE_REQUEST) — 설계 4.10 수정자 항목:
+#   · 계약 정본 sha · 원장의 USER_DECISION canonical sha · 이번에 고칠 리뷰 JSON
+#   · 자기 disposition 파일의 호출 전 상태(요청 발행 때 비어 있는 그 파일의 sha)와 지금 그 파일의 검증 위반(있으면 사유 — 이번 라운드 issue id·enum·reason 규칙)
 # feature-scope.json·worker-baseline.tree·작업 트리는 넣지 않는다 — 호출 뒤의 기존 게이트(SCOPE_MANIFEST_CHANGED·SCOPE_BASELINE_CHANGED·SCOPE_VIOLATION)가 그대로 판정한다.
-# 위반 사유(없으면 빈 출력). bytes-before / sha-before = 요청 발행 시점 decisions.md 의 크기·내용 해시.
-fixer_decisions_violation() { # bytes-before sha-before round
-  local f="$WORK_DIR/decisions.md" before="$1" sha_before="$2" round="$3" size bad
-  [ -f "$f" ] || { printf 'decisions.md 가 없어졌다'; return 0; }
-  size="$(wc -c < "$f" | tr -d ' ')"
-  # BSD head 는 -c 0 을 오류로 거부한다 — 빈 prefix 는 따로 다룬다
-  if [ "$size" -lt "$before" ] || [ "$(if [ "$before" -gt 0 ]; then head -c "$before" "$f"; fi | sha256_stdin)" != "$sha_before" ]; then
-    printf 'decisions.md 의 기존 내용(요청 발행 시점의 앞 %s 바이트)이 바뀌었다 — 추가 기록만 허용된다' "$before"; return 0
-  fi
-  [ "$size" -gt "$before" ] || return 0
-  # 요청 발행 시점의 마지막 줄이 개행 없이 끝났는데 뒤에 내용이 붙었으면 그 줄이 바뀐 것이다
-  if [ "$before" -gt 0 ] && [ -n "$(head -c "$before" "$f" | tail -c 1)" ]; then
-    printf 'decisions.md 의 기존 마지막 줄(개행 없이 끝남)에 내용이 이어 붙었다 — 기존 줄 변경이다'; return 0
-  fi
-  bad="$(tail -c +"$((before + 1))" "$f" | { grep -E '^[[:space:]]*- \[USER-QUESTION\]' || true; } | head -1)"
-  [ -z "$bad" ] || { printf 'decisions.md 에 사용자 결정 줄이 추가됐다(수정자 권한 밖, 계약 변경): %s' "$bad"; return 0; }
-  bad="$(tail -c +"$((before + 1))" "$f" | { grep -E '^[[:space:]]*- \[fix round [0-9]+\]' || true; } | { grep -vE "^[[:space:]]*- \[fix round 0*$round\]" || true; } | head -1)"
-  [ -z "$bad" ] || { printf 'decisions.md 에 이번 라운드(%s)가 아닌 수정 기록이 추가됐다: %s' "$round" "$bad"; return 0; }
-}
-fixer_native_input_fingerprint() { # review-file bytes-before sha-before decisions-violation
+fixer_native_input_fingerprint() { # review-file dispositions-sha-before dispositions-violation
   {
-    printf 'fixer-native-input-v1\0%s\0%s\0%s\0' "$2" "$3" "$4"
-    _fingerprint_files "$WORK_DIR/request.md" "$WORK_DIR/design.md" "$WORK_DIR/implementation.md" "$WORK_DIR/approach.md" "$1"
+    printf 'fixer-native-input-v2\0%s\0%s\0' "$2" "$3"
+    printf '%s\0' "$(review_contract_docs_json)"
+    _fingerprint_files "$1"
   } | sha256_stdin
 }
 
@@ -594,26 +609,16 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   fi
 
   # Round 1 은 입장 조건을 만족하는 issue 를 전부 낸다. Round 2+ 는 재감사가 아니라 종결 검토다.
-  prev_context="이번은 Round 1 이다. 입장 조건을 만족하는 issue 를 이번 라운드에 전부 내라 — 다음 라운드로 미루지 마라. 모든 issue 의 origin 은 ROUND_1."
+  prev_context="This is Round 1. Emit every issue that meets the admission conditions in this round — do not defer any to a later round. Every issue has origin ROUND_1."
   if [ -n "$prev_review" ]; then
     fix_diff="$ATTEMPT_DIR/fix-diff-round-$tag.patch"
     fix_files="$ATTEMPT_DIR/fix-files-round-$tag.txt"
     scoped_diff "$prev_tree" "$cur_tree" > "$fix_diff"
     scoped_diff --no-renames --name-only "$prev_tree" "$cur_tree" > "$fix_files"
-    fixer_decisions="$ATTEMPT_DIR/fixer-decisions-round-$(printf '%02d' "$((round - 1))").md"
-    fixer_decisions_start="${fixer_decisions%.md}.start"
-    # 수정자 호출 뒤 판정 기록 저장 전에 멈춘 재개: 호출 전에 남긴 시작 줄부터 다시 떼어 낸다
-    # 판정 기록·시작점은 임시 파일 + mv 로만 생긴다 — 남은 .tmp 는 완성된 기록이 아니므로 보지 않는다. 시작점이 숫자가 아니면 복구하지 않는다(범위 불명)
-    if [ ! -f "$fixer_decisions" ] && [ -f "$fixer_decisions_start" ] && grep -qE '^[[:space:]]*[0-9]+[[:space:]]*$' "$fixer_decisions_start"; then
-      { tail -n +"$(( $(cat "$fixer_decisions_start") + 1 ))" "$WORK_DIR/decisions.md" > "$fixer_decisions.tmp" && mv "$fixer_decisions.tmp" "$fixer_decisions"; } \
-        || { echo "[FAIL] 수정자 판정 기록 복구 실패" >&2; exit 1; }
-      echo "[$(date '+%F %T')] 수정자 판정 기록을 시작점($fixer_decisions_start)부터 다시 떼어 냄 → $fixer_decisions"
-    fi
-    if [ -f "$fixer_decisions" ]; then fixer_decisions_ref="$fixer_decisions(이 attempt 의 Round $((round - 1)) 수정자가 decisions.md 에 남긴 줄 — decisions.md 의 다른 [fix round] 줄은 다른 attempt·라운드 기록이라 판정 근거가 아니다)"
-    elif [ "$rr_linked" = 1 ] && [ "$round" = 2 ] && [ "$(jq '.fix_ids | length' "$ATTEMPT_DIR/$REVIEW_RESOLUTION_LINK")" = 0 ]; then
-      fixer_decisions_ref="없음(이 attempt 에서 직전 라운드 수정자를 부르지 않았다 — decisions.md 의 [fix round] 줄은 다른 attempt 기록이라 판정 근거가 아니다)"
-    else fixer_decisions_ref="기록 범위 불명(직전 라운드 수정자는 호출됐지만 이 attempt 의 기록 위치가 남지 않았다 — decisions.md 의 [fix round $((round - 1))] 줄에는 다른 attempt 기록이 섞여 있을 수 있으니, 직전 리뷰의 이슈 id 와 수정자 diff 로 이번 수정 결과를 독립 판정한다)"; fi
-    prev_context="이번은 Round $round(종결 검토)다. 입력: 직전 리뷰 JSON = $prev_review, 수정자의 ACCEPT/REJECT 기록 = $fixer_decisions_ref, 직전 리뷰 이후 수정자가 바꾼 diff = $fix_diff(무엇이 바뀌었는지 읽는 용도), 그 수정으로 실제 바뀐 소스 파일 목록 = $fix_files, 현재 전체 diff = $diff_file. 이번 라운드에서 허용되는 issue 는 세 종류뿐이며 origin 으로 표시한다: UNRESOLVED_PREVIOUS(직전 이슈가 미해결 — id 와 previous_issue_id 에 직전 리뷰의 같은 id, fix_ref 는 빈 문자열) / FIX_REGRESSION(수정이 새로 만든 직접 회귀 — previous_issue_id 는 빈 문자열, fix_ref 필수) / NEWLY_EXPOSED_BY_FIX(직전 라운드에는 볼 수 없었던 문제가 수정으로 처음 드러남 — previous_issue_id 는 빈 문자열, fix_ref 필수). $REVIEW_FIX_REF_RULE. fix_ref 의 경로는 $fix_files 의 한 줄과 정확히 같아야 하며, $fix_diff 자체나 그 안의 행 번호를 가리키면 러너가 출력을 거부한다. 직전 라운드 당시 이미 볼 수 있었던 별개의 문제는 제기하지 마라. 해결된 이슈는 제외한다. REJECT 된 이슈는 새로운 근거 위치가 없으면 재제기하지 마라."
+    fixer_dispositions="$ATTEMPT_DIR/fixer-dispositions-round-$(printf '%02d' "$((round - 1))").jsonl"
+    if [ -f "$fixer_dispositions" ]; then fixer_decisions_ref="$fixer_dispositions (the Round $((round - 1)) fixer dispositions of this attempt — one {issue_id, disposition: ACCEPT|REJECT|DEFER, reason} per line. Other DISPOSITION records in the ledger (decisions.jsonl) belong to other attempts or rounds and are not a judgment basis)"
+    else fixer_decisions_ref="none (the fixer was not called in the previous round of this attempt — DISPOSITION records in the ledger belong to other attempts and are not a judgment basis)"; fi
+    prev_context="This is Round $round (closing review). Inputs: previous review JSON = $prev_review, the fixer ACCEPT/REJECT record = $fixer_decisions_ref, the diff the fixer made since the previous review = $fix_diff (for reading what changed), the list of source files that fix actually changed = $fix_files, the current full diff = $diff_file. ONLY three kinds of issue are allowed in this round, marked by origin: UNRESOLVED_PREVIOUS (the previous issue is unresolved — the same id from the previous review in id and previous_issue_id, fix_ref an empty string) / FIX_REGRESSION (a direct regression the fix created — previous_issue_id an empty string, fix_ref required) / NEWLY_EXPOSED_BY_FIX (a problem not visible in the previous round, first exposed by the fix — previous_issue_id an empty string, fix_ref required). $REVIEW_FIX_REF_RULE. The fix_ref path MUST equal one line of $fix_files exactly; if it points at $fix_diff itself or a line number inside it, the runner rejects the output. Do NOT raise separate problems that were already visible in the previous round. Drop resolved issues. Do NOT re-raise a REJECTed issue unless there is a new evidence location."
   fi
   [ "$rr_linked" = 0 ] || prev_context="$prev_context $(review_resolution_context "$ATTEMPT_DIR" "$round")"
   [ "$rr_carried" = 0 ] || prev_context="$prev_context $(review_resolution_carry_context "$ATTEMPT_DIR")"
@@ -633,9 +638,14 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       || { echo "[FAIL] 참조 전달 기록 읽기 실패: $ref_record" >&2; exit 1; }
   fi
   reviewer_reference="$(reference_code_render "$ref_blocks" "$ref_omit")" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
+  # 리뷰어의 계약 입력(설계 4.12): 전체 IMPL 계약 + scope=design·impl 사용자 결정 TOON 한 번 — Markdown 문서 경로를 주지 않는다
+  feature_contract_block="$(contract_feature_payload reviewer)" || { echo "[FAIL] [FEATURE CONTRACT] payload 를 만들 수 없다(정본 $CONTRACT_FILE)" >&2; exit 1; }
   reviewer_prompt="$(REFERENCE_CODE="$reviewer_reference" DIFF_FILE="$diff_file" STATUS_FILE="$status_file" WORK_DIR="$WORK_DIR" \
        WORKER_RESULT="$WORK_DIR/worker-result.json" PREV_CONTEXT="$prev_context" REVIEWER_CONTRACT_VERSION="$REVIEWER_CONTRACT_VERSION" CONVENTIONS_FILE="$CONVENTIONS_REF" \
-      render_prompt "$SKILL_DIR/prompts/reviewer.md" '${REFERENCE_CODE} ${DIFF_FILE} ${STATUS_FILE} ${WORK_DIR} ${WORKER_RESULT} ${PREV_CONTEXT} ${REVIEWER_CONTRACT_VERSION} ${CONVENTIONS_FILE}')"
+       FEATURE_CONTRACT="[FEATURE CONTRACT]
+$feature_contract_block
+[/FEATURE CONTRACT]" \
+      render_prompt "$SKILL_DIR/prompts/reviewer.md" '${REFERENCE_CODE} ${FEATURE_CONTRACT} ${DIFF_FILE} ${STATUS_FILE} ${WORK_DIR} ${WORKER_RESULT} ${PREV_CONTEXT} ${REVIEWER_CONTRACT_VERSION} ${CONVENTIONS_FILE}')"
   # 리뷰어 CLI 는 REVIEWER_MODEL 로 라우팅. 결과 JSON 은 $review, 원문은 $review.raw(claude) / $review.events.jsonl + $review.stderr.log(codex).
   if [ "$reuse_review" = 1 ]; then
     echo "--- 리뷰어 호출 생략: 저장된 출력 재사용 ($review, invocation $(invalid_review_field '.invocation_id')) ---"
@@ -648,9 +658,17 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
           | .calls[$l] = [$b[] | select(. as $x | any($o[]; .key == $x.key and .sha == $x.sha) | not)]
           | .bases[$l] = (if $base == "" then null else $base end)' > "$ref_record.tmp" \
       && mv "$ref_record.tmp" "$ref_record" || { echo "[FAIL] 참조 전달 기록 실패: $ref_record" >&2; exit 1; }
+    # G3: 호출 전 정본 sha·원장. native 재실행 pass 에서는 요청 발행 때 저장한 값을 쓴다.
+    if native_resume_active REVIEWER "impl-review-a$attempt_tag-round-$tag"; then
+      reviewer_guard_before="$(native_pre_get contract_guard_before)" || { echo "[FAIL] 리뷰어 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }
+    else
+      reviewer_guard_before="$(contract_guard_snapshot)"
+      native_pre_begin REVIEWER && native_pre_put contract_guard_before "$reviewer_guard_before" || { echo "[FAIL] 리뷰어 호출 전 상태 기록 실패" >&2; exit 1; }
+    fi
     run_readonly_json_role REVIEWER "reviewer-a$attempt_tag" "impl-review-a$attempt_tag-round-$tag" "$SCHEMA_FILE" "$review" "$reviewer_prompt" "$PROJECT_CONVENTIONS" \
       || exit 1
     NATIVE_INPUT_FP=""
+    contract_guard_stop "리뷰어 attempt $attempt round $round" "$reviewer_guard_before"
   fi
   # 출력 계약 검사: 스키마 → 버전 → origin/ref → verdict 일관성. 위반은 '재리뷰 예약'이 아니라 REVIEW_OUTPUT_INVALID 다 —
   # 원본 결과·이벤트·invocation id 를 그대로 두고 구조화 진단을 기록한 뒤 exit 4. 세션을 수용하지 않고 수정자도 부르지 않는다.
@@ -726,7 +744,7 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   doc_ids=$(jq -r '[.issues[] | select(.action=="DOC_GAP") | .id] | join(",")' "$review")
   if [ -n "$doc_ids" ]; then
     doc_gap_record_review "$review" "$attempt" "$round" "$cur_tree" || { echo "[FAIL] doc-gap-resume.json 기록 실패" >&2; exit 1; }
-    echo "[STOP] 리뷰어 DOC_GAP($doc_ids) — 사용자 결정 필요. 답을 decisions.md 에 '- [USER-QUESTION][scope=impl][<tag>] <질문> → <답>'(tag: $(doc_gap_field '[.gaps[].tag] | join(", ")')) 으로 기록하고 approach.md 에 반영한 뒤 재실행(검증자·디자이너 없이 review-gap 워커 → 리뷰)." >&2
+    echo "[STOP] 리뷰어 DOC_GAP($doc_ids) — 사용자 결정 필요. 답을 원장(decisions.jsonl)에 USER_DECISION(scope impl, link REVIEW_ISSUE + gap key: $(doc_gap_field '[.gaps[].key] | join(", ")'))으로 붙이고 정본 DEC 에 반영(resolved_gap_refs 에 그 key)한 초안을 수용한 뒤 재실행(검증자·디자이너 없이 review-gap 워커 → 리뷰)." >&2
     jq -r '.issues[] | select(.action=="DOC_GAP") | "  [\(.id)] \(.user_question)\n      선택지: \(.options | join(" | "))"' "$review" >&2
     stop_with 3 DOC_GAP --arg issues "$doc_ids" --arg review "$review"
   fi
@@ -770,8 +788,9 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   fixer_review="$prev_review"
   [ "$rr_linked" = 0 ] || [ "$round" != 1 ] || fixer_review="$(jq -r '.fixer_review' "$ATTEMPT_DIR/$REVIEW_RESOLUTION_LINK")"
   echo "--- 수정자가 FIX_CODE 이슈($(basename "$fixer_review"))를 수정합니다 ---"
-  touch "$WORK_DIR/decisions.md"
   fix_result="$ATTEMPT_DIR/fixer-round-$tag.raw"
+  # 수정자 판정(설계 4.7): 수정자는 러너가 만든 라운드별 파일에 쓰고, 러너가 검증해 원장에 DISPOSITION 으로 붙인다(원장에 직접 쓰지 않는다)
+  fixer_dispositions="$ATTEMPT_DIR/fixer-dispositions-round-$tag.jsonl"
   # 소유권 기준선은 시작 시 읽은 BASELINE_TREE 를 쓴다(호출 후 파일을 다시 읽지 않는다). 파일 자체가 바뀌었는지도 본다.
   # 수정 뒤 검사 계획(scripts/check-plan.sh — 워커의 check-plan.json 과 따로 attempt 디렉터리에 쓴다). native 재실행 pass 는 요청 발행 때의 블록을 그대로 쓴다(프롬프트 해시 동일)
   fixer_check_plan=""
@@ -783,37 +802,39 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
       fixer_check_plan="$(check_plan_prompt_block "$ATTEMPT_DIR/check-plan.fixer.json" full)" || { echo "[FAIL] 수정자 검사 계획 블록 구성 실패" >&2; exit 1; }
     fi
   fi
+  feature_contract_block="$(contract_feature_payload fixer)" || { echo "[FAIL] [FEATURE CONTRACT] payload 를 만들 수 없다(정본 $CONTRACT_FILE)" >&2; exit 1; }
   fixer_prompt="$(REVIEW_FILE="$fixer_review" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" ROUND="$round" BASELINE_TREE="$BASELINE_TREE" CONVENTIONS_FILE="$CONVENTIONS_REF" CHECK_PLAN="$fixer_check_plan" \
-      render_prompt "$SKILL_DIR/prompts/fixer.md" '${REVIEW_FILE} ${WORK_DIR} ${TEST_CMD} ${ROUND} ${BASELINE_TREE} ${CONVENTIONS_FILE} ${CHECK_PLAN}')"
-  # 호출 전 지문(작업 트리 범위 + decisions.md). rc≠0 이어도 허용 범위 안 변경이 있으면 같은 수정자를 다시 부르지 않는다.
+      DISPOSITIONS_FILE="$fixer_dispositions" FEATURE_CONTRACT="[FEATURE CONTRACT]
+$feature_contract_block
+[/FEATURE CONTRACT]" \
+      render_prompt "$SKILL_DIR/prompts/fixer.md" '${FEATURE_CONTRACT} ${REVIEW_FILE} ${WORK_DIR} ${TEST_CMD} ${ROUND} ${BASELINE_TREE} ${CONVENTIONS_FILE} ${CHECK_PLAN} ${DISPOSITIONS_FILE}')"
+  # 호출 전 지문(작업 트리 범위 + 정본 + 원장). rc≠0 이어도 허용 범위 안 변경이 있으면 같은 수정자를 다시 부르지 않는다.
   # 호출 전 상태. native Agent 재실행 pass 에서는 Agent 가 이미 코드를 고친 뒤이므로 다시 재지 않고 요청 발행 때 저장한 값을 쓴다 — 아래 index·manifest·기준선·지문 게이트의 기준이 그대로다.
   if native_resume_active FIXER "impl-fix-a$attempt_tag-round-$tag"; then
-    decisions_lines_before="$(native_pre_get decisions_lines_before)" && index_before="$(native_pre_get index_before)" && scope_hash_before="$(native_pre_get scope_hash_before)" \
+    index_before="$(native_pre_get index_before)" && scope_hash_before="$(native_pre_get scope_hash_before)" \
       && baseline_file_before="$(native_pre_get baseline_file_before)" && fix_fp_before="$(native_pre_get fix_fp_before)" \
-      && decisions_bytes_before="$(native_pre_get decisions_bytes_before)" && decisions_sha_before="$(native_pre_get decisions_sha_before)" \
+      && dispositions_sha_before="$(native_pre_get dispositions_sha_before)" && fixer_guard_before="$(native_pre_get contract_guard_before)" \
       || { echo "[FAIL] 수정자 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }
   else
-    decisions_lines_before=$(wc -l < "$WORK_DIR/decisions.md")
+    # 이번 라운드 판정 파일은 빈 파일로 시작한다(앞선 실행이 남긴 내용은 이번 호출의 것이 아니다 — 원장에 붙지 않은 판정은 다시 받는다)
+    : > "$fixer_dispositions" && : > "${fixer_dispositions%.jsonl}.accepted.jsonl" || { echo "[FAIL] 수정자 disposition 파일 준비 실패: $fixer_dispositions" >&2; exit 1; }
     index_before=$(compute_index_fingerprint) || { echo "[FAIL] 수정자 호출 전 git index 지문 계산 실패" >&2; exit 1; }
     scope_hash_before=$(feature_scope_hash)
     baseline_file_before=""; [ -f "$WORK_DIR/worker-baseline.tree" ] && baseline_file_before="$(cat "$WORK_DIR/worker-baseline.tree")"
     fix_fp_before="$(compute_fixer_resume_fingerprint)" || { echo "[FAIL] 수정자 호출 전 지문 계산 실패" >&2; exit 1; }
-    decisions_bytes_before="$(wc -c < "$WORK_DIR/decisions.md" | tr -d ' ')"
-    decisions_sha_before="$(sha256_stdin < "$WORK_DIR/decisions.md")" || { echo "[FAIL] 수정자 호출 전 decisions.md 해시 계산 실패" >&2; exit 1; }
-    native_pre_begin FIXER && native_pre_put decisions_lines_before "$decisions_lines_before" && native_pre_put index_before "$index_before" \
+    dispositions_sha_before="$(sha256_stdin < "$fixer_dispositions")" || { echo "[FAIL] 수정자 호출 전 disposition 파일 해시 계산 실패" >&2; exit 1; }
+    fixer_guard_before="$(contract_guard_snapshot)"
+    native_pre_begin FIXER && native_pre_put index_before "$index_before" \
       && native_pre_put scope_hash_before "$scope_hash_before" && native_pre_put baseline_file_before "$baseline_file_before" \
-      && native_pre_put fix_fp_before "$fix_fp_before" && native_pre_put decisions_bytes_before "$decisions_bytes_before" \
-      && native_pre_put decisions_sha_before "$decisions_sha_before" && native_pre_put fixer_check_plan "$fixer_check_plan" || { echo "[FAIL] 수정자 호출 전 상태 기록 실패" >&2; exit 1; }
+      && native_pre_put fix_fp_before "$fix_fp_before" && native_pre_put dispositions_sha_before "$dispositions_sha_before" \
+      && native_pre_put contract_guard_before "$fixer_guard_before" && native_pre_put fixer_check_plan "$fixer_check_plan" || { echo "[FAIL] 수정자 호출 전 상태 기록 실패" >&2; exit 1; }
   fi
-  # 호출 뒤 판정 기록 저장 전에 멈춰도 다음 리뷰어가 이 라운드 수정자 기록을 다시 떼어 낼 수 있게 시작 줄을 먼저 남긴다
-  { printf '%s\n' "$((decisions_lines_before + 0))" > "$ATTEMPT_DIR/fixer-decisions-round-$tag.start.tmp" \
-      && mv "$ATTEMPT_DIR/fixer-decisions-round-$tag.start.tmp" "$ATTEMPT_DIR/fixer-decisions-round-$tag.start"; } || { echo "[FAIL] 수정자 판정 기록 시작점 저장 실패" >&2; exit 1; }
-  # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — Agent 가 도는 동안 계약 문서·리뷰 JSON 이 바뀌었거나
-  # decisions.md 의 기존 내용이 바뀌었거나 수정자 권한 밖 기록이 붙었으면 브리지가 NATIVE_STALE_REQUEST 로 불수용한다. 다른 backend 는 이 값을 쓰지 않는다.
+  # native: 요청 발행 때와 수용 직전(재실행 pass)에 불변 입력 지문을 같은 함수로 계산한다 — Agent 가 도는 동안 계약·리뷰 JSON 이 바뀌었거나
+  # disposition 파일이 검증을 통과하지 못하면 브리지가 NATIVE_STALE_REQUEST 로 불수용한다. 다른 backend 는 이 값을 쓰지 않는다.
   NATIVE_INPUT_FP=""; NATIVE_INPUT_FP_DETAIL=""
   if [ "$(role_backend FIXER)" = claude_native ]; then
-    NATIVE_INPUT_FP_DETAIL="$(fixer_decisions_violation "$decisions_bytes_before" "$decisions_sha_before" "$round")" || { echo "[FAIL] 수정자 decisions.md 기록 검사 실패" >&2; exit 1; }
-    NATIVE_INPUT_FP="$(fixer_native_input_fingerprint "$fixer_review" "$decisions_bytes_before" "$decisions_sha_before" "$NATIVE_INPUT_FP_DETAIL")" \
+    NATIVE_INPUT_FP_DETAIL="$(fixer_dispositions_violation "$fixer_dispositions" "$fixer_review" "$round" "$ATTEMPT_DIR/.fixer-dispositions-check/records.jsonl")" || { echo "[FAIL] 수정자 disposition 파일 검사 실패" >&2; exit 1; }
+    NATIVE_INPUT_FP="$(fixer_native_input_fingerprint "$fixer_review" "$dispositions_sha_before" "$NATIVE_INPUT_FP_DETAIL")" \
       || { echo "[FAIL] 수정자 native 요청의 입력 지문 계산 실패" >&2; exit 1; }
   fi
   set +e
@@ -855,6 +876,8 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
     echo "[FAIL] 수정자가 git index 를 변경함(git add/reset/stash/restore --staged 등). 자동 복구하지 않고 중단 — git status 로 확인 후 재실행." >&2
     exit 1
   fi
+  # G3: 수정자는 계약 정본도 원장도 쓸 수 없다 — 판정은 disposition 파일로만 남긴다(원장 append 는 아래에서 러너가 한다)
+  contract_guard_stop "수정자 attempt $attempt round $round" "$fixer_guard_before"
   # manifest 불변 검사: 수정자가 원본·lock 을 고쳐 범위를 넓히면 write-set 검사가 무력화된다 — CLI 성공 여부보다 먼저 본다
   if [ "$(feature_scope_hash)" != "$scope_hash_before" ]; then
     echo "[STOP] 수정자 호출 중 feature-scope.json 또는 lock 이 바뀜 — 자동 복구하지 않음. 원본·lock 확인 후 재실행." >&2
@@ -887,22 +910,22 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
   if [ "$fixer_rc" -ne 0 ]; then
     fix_fp_after="$(compute_fixer_resume_fingerprint)" || { echo "[FAIL] 수정자 호출 후 지문 계산 실패" >&2; exit 1; }
     if [ "$fix_fp_after" = "$fix_fp_before" ]; then
-      # 코드·decisions 변경 없음 → 기존 실패. 같은 수정자 재실행은 안전하다(체크포인트 FIXER_PENDING 그대로).
+      # 코드·계약 변경 없음 → 기존 실패. 같은 수정자 재실행은 안전하다(체크포인트 FIXER_PENDING 그대로).
       echo "[FAIL] 수정자 실행 실패 (모델 '$FIXER_MODEL' 확인). 재실행 시 attempt $attempt round $round / FIXER_PENDING 부터 재개" >&2; exit 1
     fi
     # 허용 범위 안 변경 있음 → '수정자 성공' 으로 간주하는 것이 아니다. 같은 수정을 반복하지 않고 다음 리뷰어가 partial/incomplete fix 를 독립 판정한다.
-    echo "[WARN] CLI_EXIT_STATUS_MISMATCH: FIXER $(role_cli FIXER) exited $fixer_rc, but current invocation changed the working tree/decisions within scope; forwarding to the reviewer instead of replaying the fixer"
+    echo "[WARN] CLI_EXIT_STATUS_MISMATCH: FIXER $(role_cli FIXER) exited $fixer_rc, but current invocation changed the working tree within scope; forwarding to the reviewer instead of replaying the fixer"
     record_cli_anomaly FIXER "$(role_cli FIXER)" "impl-fix-a$attempt_tag-round-$tag" "$fixer_rc" FORWARD_TO_REVIEWER "$fix_result"
   fi
   # index·manifest·기준선·write-set 게이트와 CLI 판정을 지나 이 수정 결과가 다음 리뷰로 넘어가는 시점 — 수정자 세션도 attempt 단위로 수용한다.
   role_session_accept FIXER "fixer-a$attempt_tag" "impl-fix-a$attempt_tag-round-$tag" \
     || { echo "[FAIL] 수정자 세션 확정 실패" >&2; exit 1; }
-  # [fix round N] 줄에는 attempt 가 없다 — 다음 리뷰어에게는 이 attempt·라운드의 기록만 따로 넘긴다(이전 attempt 의 같은 id REJECT 와 섞이지 않게)
-  fixer_decisions="$ATTEMPT_DIR/fixer-decisions-round-$tag.md"
-  { tail -n +"$((decisions_lines_before + 1))" "$WORK_DIR/decisions.md" > "$fixer_decisions.tmp" && mv "$fixer_decisions.tmp" "$fixer_decisions"; } \
-    || { echo "[FAIL] 수정자 판정 기록 저장 실패" >&2; exit 1; }
-  echo "--- 수정자 판정 (decisions.md 신규 기록 → $fixer_decisions) ---"
-  sed 's/^/  /' "$fixer_decisions"
+  # 수정자 판정 파일 검증(줄마다 이번 리뷰의 issue id 하나·id 당 최대 하나·ACCEPT|REJECT|DEFER·reason) → 원장에 DISPOSITION(role FIXER, stage review, attempt, round)으로 append.
+  # G3 비교 뒤다. 다음 리뷰어에게는 이 attempt·라운드의 파일만 넘긴다(이전 attempt 의 같은 id REJECT 와 섞이지 않게).
+  fixer_records="$ATTEMPT_DIR/fixer-dispositions-round-$tag.accepted.jsonl"
+  fixer_dispositions_commit "$round" "$fixer_review" || exit 1
+  echo "--- 수정자 판정 ($fixer_dispositions → 원장 $(wc -l < "$fixer_records" | tr -d ' ')건) ---"
+  sed 's/^/  /' "$fixer_dispositions"
 
   # 수정자 성공(또는 변경 있음 + rc 불일치) → 다음 라운드 리뷰 대기 상태로 전환
   round=$((round + 1))

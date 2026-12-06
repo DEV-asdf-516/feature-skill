@@ -51,10 +51,11 @@ mkdir -p src && echo "a base" > src/a.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n' >> .agent-work/implementation.md
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/a.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-01"]). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-timeouts
+printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+export CONTRACT_FEATURE_ID="$FID"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -78,6 +79,7 @@ case "\$mode" in
   pass) exit 0;;
   fail-once) rm -f "\$MOCK_STATE/test-mode"; echo "unit 01 test failed"; exit 1;;
   hang) sleep 600;;
+  argv-env) printf '%s' "\$2" > "\$MOCK_STATE/argv-2"; env > "\$MOCK_STATE/test-env"; exit 0;;
   hang-ignore) trap '' TERM; ( trap '' TERM; exec sleep 600 ) & echo \$! > "\$MOCK_STATE/test-child.pid"; sleep 600;;
   exit124) exit 124;;
   exit125) exit 125;;
@@ -108,11 +110,11 @@ echo full-lint >> "$MOCK_LOG"
 exit 0
 EOF
 chmod +x "$TMP/bin/full-test" "$TMP/bin/full-lint"
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-a","title":"a","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/a.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"$TMP/bin/test-01"}
-]}
-EOF
+contract_set() { # [jq-식] — 기본 1-unit 계약(+식)을 초안으로 쓰고 러너 없이 수용한다(오케스트레이터의 초안 수용과 같은 함수)
+  contract_fixture_json "$FID" IMPL "01-a:src/a.txt:$TMP/bin/test-01" | jq "${1:-.}" > "$TMP/contract.json" \
+    && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패(${1:-기본})"
+}
+contract_set
 
 # --- 공용 mock CLI (bin/claude 와 bin/codex 는 같은 스크립트) — 역할은 스키마 내용으로 판별한다 ---
 cat > "$TMP/bin/mock-cli" <<'EOF'
@@ -194,7 +196,6 @@ reset_tree() { # 소스·산출물·mock 상태를 처음 상태로 (테스트 �
     .agent-work/.session-* .agent-work/worker-session.json .agent-work/usage.jsonl .agent-work/usage-summary.json .agent-work/doc-gap-resume.json .agent-work/fast-check \
     .agent-work/risk-verify .agent-work/state.json .agent-work/notify-done.sent .agent-work/live.log .agent-work/.runner.lock .agent-work/post-run-report.json.tmp
   rm -f .agent-work/reviews/verify-* .agent-work/reviews/verify.history.jsonl .agent-work/reviews/worker-* .agent-work/post-run-report.json .agent-work/post-run-report.error.log*
-  : > .agent-work/decisions.md
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
 }
 stopped_at_test() { # 사례 reason cause — 테스트 회차에서 수정 턴 없이 멈췄다
@@ -341,6 +342,52 @@ for v in 0 abc; do
   grep -q "TARGETED_TEST_TIMEOUT_SEC='$v' — 양의 정수(초)여야 한다" "$TMP/run.log" || fail "T10($v): 원인 안내가 없음"
 done
 pass "T10: TARGETED_TEST_TIMEOUT_SEC=0·문자 → 모델 0회 ENV_ERROR"
+
+# ===================== targeted test argv 실행(design.md 4.9) =====================
+# ===== A1: 공백·';' 가 든 argv 인자는 셸 해석 없이 그대로 전달되고, 하네스 내부 변수는 빠지고 PATH 는 남는다 =====
+reset_tree; tmode argv-env
+contract_set '.units[0].targeted_test.argv += ["--marker", "a b; echo injected"]'; fake_pass impl
+rc="$(CLAUDE_PID=4242 run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "A1: DONE 기대(exit $rc, $(status)/$(reason))"
+[ "$(cat "$MOCK_STATE/argv-2")" = "a b; echo injected" ] || fail "A1: argv 인자가 그대로 전달되지 않음: '$(cat "$MOCK_STATE/argv-2" 2>/dev/null)'"
+grep -q '^injected' .agent-work/units/01-a/targeted-test.log && fail "A1: argv 가 셸로 재해석됨"
+grep -qE '^(FEATURE_PROJECT_ROOT|CLAUDE_PID|FEATURE_LIVE_TEE|CONTRACT_FEATURE_ID)=' "$MOCK_STATE/test-env" && fail "A1: 하네스 내부 변수가 테스트 환경에 남음: $(grep -E '^(FEATURE_PROJECT_ROOT|CLAUDE_PID|FEATURE_LIVE_TEE|CONTRACT_FEATURE_ID)=' "$MOCK_STATE/test-env")"
+grep -q '^PATH=' "$MOCK_STATE/test-env" || fail "A1: 테스트 환경에 PATH 가 없음"
+jq -e --arg p "$TMP/bin/test-01" '.argv == ["bash", $p, "--marker", "a b; echo injected"]' <<< "$(tail -1 .agent-work/units/01-a/targeted-test.history.jsonl)" >/dev/null \
+  || fail "A1: 실행 기록의 argv 표기가 argv JSON 이 아님: $(tail -1 .agent-work/units/01-a/targeted-test.history.jsonl)"
+pass "A1: 공백·; 인자 그대로 전달(스크립트의 \$2), FEATURE_PROJECT_ROOT·CLAUDE_PID 등 제거·PATH 유지, history argv JSON"
+
+# ===== A2: PATH 에 없는 argv[0] → UNIT_TEST_COMMAND_INVALID, 그 unit 의 워커 호출 0, test_retries 불변 =====
+reset_tree
+contract_set '.units[0].targeted_test.argv = ["no-such-test-command-xyz"]'; fake_pass impl
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_TEST_COMMAND_INVALID ] || fail "A2: exit 2/UNIT_TEST_COMMAND_INVALID 기대(exit $rc, $(status)/$(reason))"
+[ -z "$(seq_all)" ] || fail "A2: 워커·테스트가 호출됨: $(seq_all)"
+[ "$(jq -r '.test_retries' .agent-work/run-state.json)" = 0 ] || fail "A2: test_retries 가 바뀜"
+pass "A2: PATH 에 없는 argv[0] → UNIT_TEST_COMMAND_INVALID(워커 0회, test_retries 불변)"
+
+# ===== A3: 앞 unit 이 만들기로 한 '/' 포함 argv[0] 을 앞 unit 의 워커가 만들지 않았다 → 뒤 unit 진입에서 UNIT_TEST_COMMAND_INVALID =====
+reset_tree
+contract_fixture_json "$FID" IMPL "01-a:src/a.txt,tools/run-02.sh:$TMP/bin/test-01" "02-b:src/a.txt:$TMP/bin/test-01" \
+  | jq '.units[1].targeted_test.argv = ["tools/run-02.sh"]' > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "A3: 계약 수용 실패"
+fake_pass impl
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_TEST_COMMAND_INVALID ] || fail "A3: exit 2/UNIT_TEST_COMMAND_INVALID 기대(exit $rc, $(status)/$(reason))"
+[ "$(seq_all)" = "worker|test-01" ] || fail "A3: 01 만 워커·테스트가 돌고 02 의 워커는 0회여야 한다: $(seq_all)"
+[ -f .agent-work/units/01-a/done.json ] && [ ! -f .agent-work/units/02-b/worker-before.tree ] || fail "A3: 01 완료·02 워커 미호출 상태가 아님"
+[ "$(jq -r '.test_retries' .agent-work/run-state.json)" = 0 ] || fail "A3: test_retries 가 바뀜"
+grep -q "tools/run-02.sh" "$TMP/run.log" || fail "A3: detail 에 argv[0] 경로가 없음"
+pass "A3: 앞 unit 이 만들지 않은 '/' 포함 argv[0] → 뒤 unit 진입에서 UNIT_TEST_COMMAND_INVALID(뒤 unit 워커 0회, test_retries 불변)"
+
+# ===== A4: unit 의 timeout_sec 이 기본 한도(TARGETED_TEST_TIMEOUT_SEC)를 대신한다 =====
+reset_tree; tmode hang
+contract_set '.units[0].targeted_test.timeout_sec = 2'; fake_pass impl
+rc="$(run_runner)"
+stopped_at_test A4 UNIT_TEST_TIMEOUT watchdog
+[ "$(hist_last .timeout_sec)" = 2 ] || fail "A4: 실행 기록 한도가 timeout_sec(2) 가 아님: $(hist_last .timeout_sec)"
+contract_set; fake_pass impl
+pass "A4: timeout_sec 2 → 기본 1800s 대신 2s 한도로 UNIT_TEST_TIMEOUT"
 
 # ===================== 최종 verify =====================
 vstop() { # 사례 reason cause 기대-호출순서 — verify 에서 수정 턴 없이 멈췄다

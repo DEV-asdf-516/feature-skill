@@ -1,0 +1,81 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[2]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,클라이언트에 DART corp_code 를 매핑해 저장한다. 사용자가 입력한 회사 코드 문자열을 정규화해 8자리 숫자만 저장한다.
+    SRC-002,USER_REQUEST,`src/CorpCodeService.java`
+  requirements[2]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Map and store a DART corp_code for a client. Normalize the company code string entered by the user and store only 8 digits.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/CorpCodeService.java."
+      source_refs[1]: SRC-002
+  amendments: []
+design:
+  contracts[2]:
+    - id: DES-001
+      kind: DATA
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: Only a valid 8-digit numeric code is stored in the corp_code column.
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: Invalid input is not stored and returns 400.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "Assign \"0123-4567\"."
+      observable: "\"01234567\" is stored."
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-002
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/CorpCodeService.java,Corp code assignment.
+      symbols[1]{path,name,action,signature}:
+        src/CorpCodeService.java,assign,MODIFY,"void assign(long clientId, String rawCode)"
+      responsibility: Assigns the corp code of a client.
+      behavior: assign stores the normalized corp code of the client.
+      evidence: []
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "\"0123-4567\"."
+      observable_assertion: "\"01234567\" is stored."
+approach:
+  decisions[2]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: PERSISTENCE
+      contract: "Normalization: keep only digits with rawCode.replaceAll(\"[^0-9]\", \"\") and then call repo.saveCorpCode(clientId, normalized) (src/CorpCodeService.java:L3-L6)."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/CorpCodeService.java,3,6,assign keeps only the digits of rawCode and saves the result with repo.saveCorpCode.,assign
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Storage.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-corp-code
+    title: Corp code assignment
+    goal: Store the normalized corp code.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[2]: gradle,test
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

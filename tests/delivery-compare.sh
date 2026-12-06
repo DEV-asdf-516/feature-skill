@@ -2,6 +2,7 @@
 # =============================================================
 # 역할 전달(렌더링 입력) 전후 비교 — 모델 호출 0회(실제 feature-run.sh + 가짜 native Agent + mock codex)
 # 사용: bash tests/delivery-compare.sh <기준 러너 사본 루트> [출력 디렉터리 — 기본 임시 디렉터리]
+#       bash tests/delivery-compare.sh --rows <requests.tsv> <usage.jsonl>   저장된 payload·usage 로 요청별 행만 출력(러너 실행 없음)
 #   기준 = <사본 루트>/.claude/skills/feature · .claude/hooks, 현재 = 이 저장소의 같은 두 디렉터리. 둘 다 읽기만 하고 fixture 임시 저장소로 복사한 뒤 복사본만 고친다.
 # 시나리오(같은 fixture 를 두 스킬로 각각 돌린다):
 #   small           unit 셋, 첫 unit 은 targeted test 1회 실패 → test-fix 1회
@@ -10,11 +11,49 @@
 #   final-test-fail small + 최종 TEST_CMD 첫 실행 실패(큰 로그) → verify-fix
 #   review-round2   small + A01 인용 하나, 리뷰어·수정자 native: Round 1 REQUEST_CHANGES → 수정자 → Round 2 APPROVE
 # 가짜 Agent 가 받은 payload 를 <출력>/<base|current>/<시나리오>/<순번>-<label>.txt 로 보존하고,
-#   <출력>/summary.tsv(요청별 payload·블록·test log bytes, 문맥·참조 전달 모드), exits.tsv(러너 종료별 출력·참조 안내 대상 bytes),
+#   <출력>/summary.tsv(요청별 payload·블록(계약 TOON 블록은 feature_contract)·test log bytes, 문맥·참조 전달 모드, delivery 의 계약 블록 bytes), exits.tsv(러너 종료별 출력·참조 안내 대상 bytes),
 #   summary.txt(사람용)에 쓴다. 결과는 렌더링 입력의 차이이며 비용 절감의 증명이 아니다.
 # fixture 준비(임시 저장소·mock codex·sim_agent·전사 모양)는 tests/smoke-native-worker.sh·smoke-native-pipeline.sh 를 따른다. tests/run-smokes.sh 대상이 아니다.
 # =============================================================
 set -u
+# 블록 표식별 bytes: 표식 줄(줄 머리의 접두사)부터 다음 블록 표식 또는 템플릿 본문 시작 줄(영어 템플릿 첫 문장 "You are ") 직전까지.
+# 닫는 표식([/이름])은 앞 블록에 속하고, 다른 블록 표식은 어디에 있든(다른 블록 안쪽 포함) 새 블록의 시작이다. 같은 규칙을 양쪽에 적용한다.
+# 계약 TOON 블록([UNIT CONTRACT / [FEATURE CONTRACT → feature_contract)만 자기 닫는 표식에서 끝난다 — unit 템플릿에서는 본문 시작 줄 뒤에 와서 다음 표식까지 세면 본문이 섞인다.
+# 출력: payload bytes + 일곱 블록 bytes(탭 구분)
+block_bytes() { # payload-file
+  LC_ALL=C awk '
+    function kind(l) {
+      if (index(l, "[CORE RULES") == 1) return 1
+      if (index(l, "[RULES RECHECK") == 1) return 2
+      if (index(l, "[IMPLEMENTATION CONTEXT]") == 1) return 3
+      if (index(l, "[REFERENCE CODE") == 1) return 4
+      if (index(l, "[CHECK PLAN") == 1) return 5
+      if (index(l, "[OUTPUT CONTRACT") == 1) return 6
+      if (index(l, "[UNIT CONTRACT") == 1 || index(l, "[FEATURE CONTRACT") == 1) return 7
+      return 0
+    }
+    { total += length($0) + 1 }
+    index($0, "You are ") == 1 { cur = 0; next }
+    { k = kind($0); if (k) cur = k; if (cur) sum[cur] += length($0) + 1 }
+    cur == 7 && ($0 == "[/UNIT CONTRACT]" || $0 == "[/FEATURE CONTRACT]") { cur = 0 }
+    END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", total, sum[1] + 0, sum[2] + 0, sum[3] + 0, sum[4] + 0, sum[5] + 0, sum[6] + 0, sum[7] + 0 }' "$1"
+}
+# 요청별 행: requests.tsv(scenario side seq role label request_id payload-file test-log-bytes)의 각 요청에 블록 bytes 와
+# 그 요청의 usage 행 delivery(워커만 있다 — 없는 필드는 빈 값: 문맥·참조 전달 모드, 계약 블록 bytes)를 붙인다
+request_rows() { # requests.tsv usage.jsonl
+  local sc sd seq rrole rlabel rid rfile rlog
+  while IFS=$'\t' read -r sc sd seq rrole rlabel rid rfile rlog; do
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sc" "$sd" "$seq" "$rrole" "$rlabel" "$(block_bytes "$rfile")" "$rlog" \
+      "$(jq -rs --arg id "$rid" '([.[] | select(.request_id == $id) | .delivery // empty] | last) // {}
+        | [.context.mode, .context.reason, .reference.mode, .reference.reason, .reference.dedup_bytes, .reference.omitted_bytes, .contract.bytes]
+        | map(if . == null then "" else tostring end) | @tsv' "$2")"
+  done < "$1"
+}
+# 저장된 payload·usage 로 행만 낸다(러너 실행 없음 — tests/smoke-delivery-compare.sh 가 쓴다)
+if [ "${1:-}" = --rows ]; then
+  [ "$#" = 3 ] && [ -f "$2" ] && [ -f "$3" ] || { echo "사용: bash tests/delivery-compare.sh --rows <requests.tsv> <usage.jsonl>" >&2; exit 2; }
+  request_rows "$2" "$3"; exit $?
+fi
 usage() { echo "사용: bash tests/delivery-compare.sh <기준 러너 사본 루트> [출력 디렉터리]" >&2; }
 [ "$#" -ge 1 ] && [ -n "$1" ] || { usage; exit 2; }
 [ -d "$1/.claude/skills/feature" ] && [ -d "$1/.claude/hooks" ] || { usage; echo "기준 사본에 .claude/skills/feature 또는 .claude/hooks 가 없음: $1" >&2; exit 2; }
@@ -45,7 +84,7 @@ DONE_JSON_FOR() { # unit-id — 그 unit 의 결과(문맥 갱신 — 다음 uni
   printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[{"kind":"REUSE","subject":"Sym.%s","note":"note for %s"}],"remove":[]}}' "$1" "$1"
 }
 REVIEW_ISSUE_JSON() { # 리뷰어 Round 1 — FIX_CODE 이슈 하나(tests/smoke-native-pipeline.sh 의 issue 모양)
-  printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]}' "$MOCK_REVIEW_CONTRACT"
+  printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["%s"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]}' "$MOCK_REVIEW_CONTRACT" "$REVIEW_BASIS_REF"
 }
 
 # 마지막 [SKILL REFERENCE] 줄의 항목(줄마다 하나) — 범위 항목은 "<경로>:L<a>-L<b> (…)", 그 밖은 경로
@@ -145,6 +184,29 @@ EOS
   esac
   git add -A && git -c user.email=compare@test -c user.name=compare commit -qm baseline
   mkdir -p .agent-work/reviews
+  for u in 01 02 03; do
+    printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" > "$bin/test-$u"
+    chmod +x "$bin/test-$u"
+  done
+  if [ -f .claude/skills/feature/scripts/feature-contract.mjs ]; then
+    # 계약 정본 런타임: 공용 fixture 의 3-unit IMPL 계약을 수용한다(projection 은 러너가 만든다). 참조 인용은 unit 별 DEC evidence 다
+    CONTRACT_FIXTURE_MJS="$repo/.claude/skills/feature/scripts/feature-contract.mjs"
+    source "$PROJECT_SRC/tests/contract-fixture.sh"
+    REVIEW_BASIS_REF="contract:IMP-001"; FIXER_RECORD="echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}' >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl"
+    printf '{"feature":"delivery-compare"}\n' > .agent-work/feature.json; export CONTRACT_FEATURE_ID=delivery-compare
+    local ev='def f($p; $a; $b): {kind:"FACT", path:$p, start_line:$a, end_line:$b, fact:"Referenced code."};'
+    case "$SCENARIO" in
+      references) ev="$ev"' .approach.decisions[0].evidence = [f("src/ref.txt"; 1; 40), f("src/ref.txt"; 30; 60), f("src/u01.txt"; 1; 1)]
+        | .approach.decisions[1].evidence = [f("src/ref.txt"; 1; 40), f("src/ref.txt"; 41; 160), f("src/u02.txt"; 1; 1)]
+        | .approach.decisions[2].evidence = [f("src/u03.txt"; 1; 1), f("src/한글 경로/참조 파일.txt"; 1; 5)]';;
+      review-round2) ev="$ev"' .approach.decisions[0].evidence = [f("src/ref.txt"; 1; 40)]';;
+      *) ev="$ev ."
+    esac
+    contract_fixture_json delivery-compare IMPL "01-intake:src/u01.txt:$bin/test-01" "02-drop:src/u02.txt:$bin/test-02" "03-reassign:src/u03.txt:$bin/test-03" \
+      | jq "$ev" > "$SIDE_DIR/contract.json" && contract_fixture_write "$repo" "$SIDE_DIR/contract.json" && contract_fixture_accept "$repo" delivery-compare 1 \
+      || die "$SCENARIO/$side: 계약 정본 수용 실패"
+  else
+  REVIEW_BASIS_REF="approach.md:L1"; FIXER_RECORD="echo '- [fix round 1] R-01 ACCEPT: src/u01.txt' >> .agent-work/decisions.md"
   for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
   printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md
   local ref01="" ref02="" ref03=""
@@ -172,10 +234,6 @@ EOF
   esac
   : > .agent-work/decisions.md
   printf '{"version":1,"files":["src/u01.txt","src/u02.txt","src/u03.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-  for u in 01 02 03; do
-    printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" > "$bin/test-$u"
-    chmod +x "$bin/test-$u"
-  done
   cat > .agent-work/implementation-units.json <<EOF
 {"version":1,"units":[
  {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"$ref01],"targeted_test":"$bin/test-01"},
@@ -183,6 +241,7 @@ EOF
  {"id":"03-reassign","title":"재배정","goal":"unit 03","requirements":["REQ-03"],"scope":{"files":["src/u03.txt"],"new_file_roots":[]},"references":["implementation.md#03"$ref03],"targeted_test":"$bin/test-03"}
 ]}
 EOF
+  fi
   local t
   for t in design impl; do
     bash .claude/skills/feature/scripts/consensus-loop.sh "$t" > "$SIDE_DIR/consensus-$t.log" 2>&1 || { cat "$SIDE_DIR/consensus-$t.log" >&2; die "$SCENARIO/$side: $t 합의 PASS 체크포인트 생성 실패"; }
@@ -210,7 +269,7 @@ EOF
     label="$unit:$(jq -r '.label' "$req" | sed -E 's/-[0-9]{8}-[0-9]{6}$//')"
     file="$payload_dir/$n-$(printf '%s' "$label" | tr ':|/' '---').txt"
     cp "$(jq -r '.prompt_path' "$req")" "$file" || die "$SCENARIO/$side: payload 보존 실패"
-    log_path="$(grep -o '실패 로그는 [^ ]* 에 있다' "$file" | head -1 | sed 's/^실패 로그는 //; s/ 에 있다$//')"; log_bytes=""
+    log_path="$(grep -o 'The failure log is in [^ ]*' "$file" | head -1 | sed 's/^The failure log is in //; s/\.$//')"; log_bytes=""
     if [ -n "$log_path" ]; then
       case "$log_path" in /*) ;; *) log_path="$repo/$log_path";; esac
       [ ! -f "$log_path" ] || log_bytes="$(LC_ALL=C wc -c < "$log_path" | tr -d ' ')"
@@ -223,14 +282,7 @@ EOF
   [ "$(grep -c '^test-01$' "$MOCK_LOG")" = 2 ] || die "$SCENARIO/$side: 첫 unit 의 targeted test 가 실패 1 + 통과 1 이 아님"
   ! grep -q '^claude\|codex WORKER' "$CLI_LOG" || die "$SCENARIO/$side: 워커에 CLI 가 불림: $(cat "$CLI_LOG")"
   # 요청별 전달 모드: 그 요청의 usage 행 delivery(워커만 있다 — 없는 필드는 빈 값)
-  local sc sd seq rrole rlabel rid rfile rlog
-  : > "$SIDE_DIR/rows.tsv"
-  while IFS=$'\t' read -r sc sd seq rrole rlabel rid rfile rlog; do
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sc" "$sd" "$seq" "$rrole" "$rlabel" "$(block_bytes "$rfile")" "$rlog" \
-      "$(jq -rs --arg id "$rid" '([.[] | select(.request_id == $id) | .delivery // empty] | last) // {}
-        | [.context.mode, .context.reason, .reference.mode, .reference.reason, .reference.dedup_bytes, .reference.omitted_bytes]
-        | map(if . == null then "" else tostring end) | @tsv' .agent-work/usage.jsonl)" >> "$SIDE_DIR/rows.tsv"
-  done < "$SIDE_DIR/requests.tsv"
+  request_rows "$SIDE_DIR/requests.tsv" .agent-work/usage.jsonl > "$SIDE_DIR/rows.tsv"
   cd "$TMP" || exit 1
 }
 
@@ -272,7 +324,7 @@ sim_agent() {
       else report="$(printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}' "$MOCK_REVIEW_CONTRACT")"; fi;;
     FIXER)
       echo "fixed by fixer" >> src/u01.txt
-      echo "- [fix round 1] R-01 ACCEPT: src/u01.txt" >> .agent-work/decisions.md
+      eval "$FIXER_RECORD"
       report="수정했다.";;
   esac
   { if [ "$tool" = SendMessage ]; then
@@ -290,40 +342,20 @@ sim_agent() {
   [ "$(jq -r '.state' "$req")" = RESULT_READY ] || { echo "sim: 캡처되지 않음(state $(jq -r '.state' "$req"))" >&2; return 1; }
 }
 
-# 블록 표식별 bytes: 표식 줄(줄 머리의 접두사)부터 다음 블록 표식 또는 템플릿 본문 시작 줄("당신은 ") 직전까지.
-# 닫는 표식([/이름])은 앞 블록에 속하고, 다른 블록 표식은 어디에 있든(다른 블록 안쪽 포함) 새 블록의 시작이다. 같은 규칙을 양쪽에 적용한다.
-# 출력: payload bytes + 여섯 블록 bytes(탭 구분)
-block_bytes() { # payload-file
-  LC_ALL=C awk '
-    function kind(l) {
-      if (index(l, "[CORE RULES") == 1) return 1
-      if (index(l, "[RULES RECHECK") == 1) return 2
-      if (index(l, "[IMPLEMENTATION CONTEXT]") == 1) return 3
-      if (index(l, "[REFERENCE CODE") == 1) return 4
-      if (index(l, "[CHECK PLAN") == 1) return 5
-      if (index(l, "[OUTPUT CONTRACT") == 1) return 6
-      return 0
-    }
-    { total += length($0) + 1 }
-    index($0, "당신은 ") == 1 { cur = 0; next }
-    { k = kind($0); if (k) cur = k; if (cur) sum[cur] += length($0) + 1 }
-    END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\n", total, sum[1] + 0, sum[2] + 0, sum[3] + 0, sum[4] + 0, sum[5] + 0, sum[6] + 0 }' "$1"
-}
-
 for scenario in $SCENARIOS; do
   run_side "$scenario" base "$BASE_ROOT/.claude/skills/feature" "$BASE_ROOT/.claude/hooks" || exit 1
   run_side "$scenario" current "$PROJECT_SRC/.claude/skills/feature" "$PROJECT_SRC/.claude/hooks" || exit 1
 done
 
 TSV="$OUT/summary.tsv"; EXITS="$OUT/exits.tsv"
-printf 'scenario\tside\tseq\trole\tlabel\tpayload_bytes\tcore_rules\trules_recheck\timplementation_context\treference_code\tcheck_plan\toutput_contract\ttest_log_bytes\tcontext_mode\tcontext_reason\treference_mode\treference_reason\tdedup_bytes\tomitted_bytes\n' > "$TSV"
+printf 'scenario\tside\tseq\trole\tlabel\tpayload_bytes\tcore_rules\trules_recheck\timplementation_context\treference_code\tcheck_plan\toutput_contract\tfeature_contract\ttest_log_bytes\tcontext_mode\tcontext_reason\treference_mode\treference_reason\tdedup_bytes\tomitted_bytes\tcontract_bytes\n' > "$TSV"
 printf 'scenario\tside\tn\texit_code\tstdout_bytes\tskill_reference_bytes\tskill_reference\n' > "$EXITS"
 for scenario in $SCENARIOS; do
   for dir in base curr; do
     side="$( [ "$dir" = base ] && echo base || echo current )"
     cat "$TMP/$scenario/$dir/rows.tsv" >> "$TSV"
-    awk -F'\t' -v sc="$scenario" -v s="$side" '{ c++; for (i = 6; i <= 13; i++) t[i] += $i }
-      END { printf "%s\t%s\ttotal\tcalls=%d\t", sc, s, c; for (i = 6; i <= 13; i++) printf "\t%d", t[i] + 0; printf "\t\t\t\t\t\t\n" }' "$TMP/$scenario/$dir/rows.tsv" >> "$TSV"
+    awk -F'\t' -v sc="$scenario" -v s="$side" '{ c++; for (i = 6; i <= 14; i++) t[i] += $i }
+      END { printf "%s\t%s\ttotal\tcalls=%d\t", sc, s, c; for (i = 6; i <= 14; i++) printf "\t%d", t[i] + 0; printf "\t\t\t\t\t\t\t\n" }' "$TMP/$scenario/$dir/rows.tsv" >> "$TSV"
     cat "$TMP/$scenario/$dir/exits.tsv" >> "$EXITS"
   done
 done
@@ -338,7 +370,7 @@ done
       FILENAME ~ /summary\.tsv$/ && $1 == sc && $3 != "total" {
         k = ($2 == "base") ? 1 : 2
         calls[k]++; roles[$4]; rc[$4, k]++
-        for (i = 6; i <= 13; i++) t[i, k] += $i
+        for (i = 6; i <= 14; i++) t[i, k] += $i
         key = $4 " " $5; id = key SUBSEP (++occ[k, key])
         pay[id, k] = $6; if (k == 2) { ord[++no] = id; nm_of[id] = key; seq_of[id] = $3 }
       }
@@ -348,8 +380,8 @@ done
         for (r in roles) line = line " " r " " rc[r, 1] + 0 "→" rc[r, 2] + 0
         print line
         if (calls[1] != calls[2]) printf "  [차이] 호출 수가 다르다: base %d · current %d\n", calls[1], calls[2]
-        split("payload_bytes core_rules rules_recheck implementation_context reference_code check_plan output_contract test_log_bytes", nm, " ")
-        for (i = 6; i <= 13; i++) printf "  %-24s base %9d · current %9d · 차이 %+d\n", nm[i - 5], t[i, 1], t[i, 2], t[i, 2] - t[i, 1]
+        split("payload_bytes core_rules rules_recheck implementation_context reference_code check_plan output_contract feature_contract test_log_bytes", nm, " ")
+        for (i = 6; i <= 14; i++) printf "  %-24s base %9d · current %9d · 차이 %+d\n", nm[i - 5], t[i, 1], t[i, 2], t[i, 2] - t[i, 1]
         printf "  %-24s base %9d · current %9d · 차이 %+d (러너 실행 base %d · current %d)\n", "runner_output_bytes", out[1], out[2], out[2] - out[1], runs[1], runs[2]
         printf "  %-24s base %9d · current %9d · 차이 %+d\n", "skill_reference_bytes", ref[1], ref[2], ref[2] - ref[1]
         n = 0; m = 0

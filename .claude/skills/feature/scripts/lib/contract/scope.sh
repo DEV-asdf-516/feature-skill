@@ -7,7 +7,7 @@
 # =============================================================
 
 # ---------- 피처 범위 manifest (feature-scope.json) ----------
-# 오케스트레이터가 implementation.md 와 함께 쓴다: {"version":1,"files":[...],"new_file_roots":[...]}.
+# 러너가 워커 진입 때 계약 정본의 implementation changes(+ 적용된 범위 확장)에서 만드는 projection 이다: {"version":1,"files":[...],"new_file_roots":[...]}.
 #   files          : 이번 피처가 변경·생성하는 정확한 경로(저장소 루트 기준)
 #   new_file_roots : 정확한 파일명을 미리 정할 수 없는 생성 경로의 디렉터리 접두(마이그레이션 등). 최소한으로.
 # 용도 — 같은 working tree 를 다른 세션과 공유할 때 "이번 피처의 변경"을 시점이 아니라 범위로 정의한다.
@@ -15,7 +15,7 @@
 #   (1) 워커·수정자 호출 전후 write-set 이 범위를 벗어나면 자동 원복 없이 보존하고 중단
 #   (2) 리뷰 diff 를 범위 경로로 한정 — 다른 세션의 변경이 "이번 작업"으로 리뷰어에게 가지 않는다
 #   (3) 승인 지문을 범위 파일로 계산 — 다른 세션이 범위 밖 파일을 바꿔도 승인이 무효화되지 않는다
-FEATURE_SCOPE_FILE="$WORK_DIR/feature-scope.json"          # 오케스트레이터가 쓰는 원본
+FEATURE_SCOPE_FILE="$WORK_DIR/feature-scope.json"          # 러너가 정본에서 만드는 projection 원본
 FEATURE_SCOPE_LOCK="$WORK_DIR/feature-scope.lock.json"     # 워커 진입 전에 확정한 불변 사본 — 검사·diff·지문은 전부 이것을 쓴다
 FEATURE_SCOPE_VERSION=1
 # manifest 는 '검사 기준'이면서 워커·수정자가 쓸 수 있는 .agent-work 안에 있다(작업 트리 스냅샷은 WORK_DIR 를 제외하므로

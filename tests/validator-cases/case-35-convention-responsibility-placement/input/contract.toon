@@ -1,0 +1,126 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,재고 변동을 반영하는 `StockService.apply(StockChange change)` 를 추가한다. 입고(IN)는 현재 수량에 더하고 출고(OUT)는 뺀 수량으로 저장한다.
+    SRC-002,USER_REQUEST,"`src/StockService.java`, `src/Stock.java`, `src/StockChange.java`, `src/test/StockApplyTest.java`"
+    SRC-003,USER_REQUEST,`StockRepository` 변경 없음. 음수 재고 검증 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add StockService.apply(StockChange change) that applies a stock change. IN adds to the current quantity and OUT saves the quantity with it subtracted.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/StockService.java, src/Stock.java, src/StockChange.java and src/test/StockApplyTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: No change to StockRepository. No negative stock validation.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: StockService.apply(StockChange change) reads the current stock once with StockRepository.get(change.sku()) and saves the Stock with the change applied once with StockRepository.save. No return value.
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: For IN the saved quantity = current quantity + change quantity; for OUT it is current quantity - change quantity. sku stays the same.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: no negative stock validation, no concurrency control and no handling of an sku without stock."
+      basis_refs[1]: REQ-003
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-002
+      mode: AUTOMATED
+      scenario: "Quantity 10 with IN 3, and quantity 10 with OUT 4."
+      observable: "13 is saved, and 6 is saved."
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/StockService.java,Add apply.
+        EXACT_FILE,src/test/StockApplyTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/StockService.java,apply,ADD,public void apply(StockChange change)
+      responsibility: Applies stock changes.
+      behavior: "Applied conventions: 1.1, 1.2. Adds apply."
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,conventions.md,3,4,Conventions 1.1 and 1.2.
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "apply_in_addsQuantity: apply IN 3 to stock with quantity 10."
+      observable_assertion: The same sku is saved with quantity 13.
+      setup_boundary: Replace StockRepository inside the test with an in-memory implementation and construct StockService directly. Test-internal helpers and local structure are not specified.
+    - id: TST-002
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "apply_out_subtractsQuantity: apply OUT 4 to stock with quantity 10."
+      observable_assertion: The same sku is saved with quantity 6.
+      setup_boundary: Replace StockRepository inside the test with an in-memory implementation and construct StockService directly. Test-internal helpers and local structure are not specified.
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Read and save: apply calls the existing StockRepository.get (src/StockRepository.java:L2-L2) once and save (src/StockRepository.java:L3-L3) once."
+      basis_refs[1]: DES-001
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/StockRepository.java,2,2,get(sku) returns Stock.,get
+        FACT,src/StockRepository.java,3,3,save(stock) stores Stock.,save
+      reuse:
+        choice: REUSE
+        candidates_checked[2]: StockRepository.get,StockRepository.save
+        symbol: StockRepository
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Where the quantity is computed: StockService.apply takes change.type() and branches on it. For IN it creates new Stock(stock.sku(), stock.quantity() + change.quantity()) and for OUT new Stock(stock.sku(), stock.quantity() - change.quantity()) inside the Service. Stock and StockChange stay value-only records and get no methods."
+      basis_refs[1]: DES-002
+      evidence: []
+      control_flow:
+        branches[2]:
+          - id: B1
+            design_refs[1]: DES-002
+            condition: change.type() == IN
+            outcome: Create a Stock with the added quantity.
+          - id: B2
+            design_refs[1]: DES-002
+            condition: change.type() == OUT
+            outcome: Create a Stock with the subtracted quantity.
+        main_path[3]: read,create the new Stock by branching on type,save
+        forbidden: []
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-stock-apply
+    title: Stock apply
+    goal: Add StockService.apply. Done when the tests pass. No change outside the listed files.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",StockApplyTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-003

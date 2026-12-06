@@ -77,7 +77,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 | `NATIVE_MODEL_MISMATCH` / `NATIVE_EFFORT_MISMATCH` | 전사에서 관측한 모델·effort 가 요청과 다르다(fallback, 전역 override, 정의 미적용). 관측하지 못한 경우도 불수용이다 |
 | `NATIVE_PROMPT_HASH_MISMATCH` | Agent 가 실제로 받은 프롬프트가 요청의 payload 와 다르다 |
 | `NATIVE_OWNER_SESSION_MISMATCH` / `NATIVE_SESSION_MISMATCH` / `NATIVE_AGENT_TYPE_MISMATCH` | 다른 메인 세션·다른 Agent 의 결과다 |
-| `NATIVE_STALE_REQUEST` | 요청 발행 뒤 config 의 모델·effort, agent 정의, 스킬(프롬프트·스키마·브리지), 이 호출의 입력(문서·작업 트리)이 바뀌었다. 워커는 Agent 가 도는 동안 계약 입력(request·design·implementation·approach·decisions, 범위·unit 선언, 워커 규칙·conventions)이 바뀐 경우다 — 워커가 고친 소스는 해당하지 않는다. 수정자는 Agent 가 도는 동안 계약 문서(request·design·implementation·approach)나 고칠 리뷰 JSON 이 바뀌었거나, `decisions.md` 의 기존 내용이 바뀌었거나, 수정자 권한 밖 기록(`[USER-QUESTION]` 줄, 다른 라운드의 `[fix round M]` 줄)이 추가된 경우다 — 이번 라운드의 `[fix round N]` ACCEPT/REJECT/DEFER 추가 기록과 수정자가 고친 소스는 해당하지 않는다 |
+| `NATIVE_STALE_REQUEST` | 요청 발행 뒤 config 의 모델·effort, agent 정의, 스킬(프롬프트·스키마·브리지), 이 호출의 입력(문서·작업 트리)이 바뀌었다. 워커는 Agent 가 도는 동안 계약 입력(unit 호출은 그 unit closure·projection·확정 문맥, unit 없는 호출은 정본·원장·범위 projection, 워커 규칙·conventions)이 바뀐 경우다 — 워커가 고친 소스는 해당하지 않는다. 수정자는 Agent 가 도는 동안 정본·원장이나 고칠 리뷰 JSON 이 바뀌었거나, 이번 라운드 disposition 파일에 형식 위반(없는 issue id·enum·중복·필드)이 있는 경우다 — 이번 라운드 disposition 파일의 정상 판정 기록과 수정자가 고친 소스는 해당하지 않는다 |
 | `NATIVE_READONLY_VIOLATION` | 읽기 전용 역할(검증자·리뷰어) 호출 전후로 작업 트리가 다르다 |
 | `NATIVE_WORKTREE_MISMATCH` | 요청의 worktree 와 러너의 작업 트리가 다르다 |
 | `NATIVE_WORKTREE_CONFUSION` | 더는 내지 않는다(옛 런타임의 기록에만 있다). 요청 발행 뒤 원본 저장소 변경은 아래 `NATIVE_ORIGIN_CHANGED` 경고로 바뀌었다 |

@@ -1,0 +1,168 @@
+approach:
+  decisions[6]:
+    - basis_refs[1]: DES-002
+      category: REUSE
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L6-L8. Exploration: the only id lookups in the module are findById at src/ClientRepository.java:L1-L3 and findOrThrow, which wraps it. No new lookup path, no new exception type and no null return."
+      evidence[2]{end_line,fact,kind,path,start_line,symbol}:
+        8,findOrThrow loads the client by id or throws NotFoundException.,FACT,src/ClientService.java,6,findOrThrow
+        3,findById is the only id lookup of the repository.,FACT,src/ClientRepository.java,1,findById
+      id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      reuse:
+        candidates_checked[1]: ClientService.findOrThrow
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+    - basis_refs[1]: DES-003
+      category: REUSE
+      contract: "Phone masking: mask with the existing maskPhone at src/MaskingUtil.java:L3-L6. Do not rewrite the masking rule in the service."
+      evidence[1]{end_line,fact,kind,path,start_line,symbol}:
+        6,maskPhone masks the phone number.,FACT,src/MaskingUtil.java,3,maskPhone
+      id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      reuse:
+        candidates_checked[1]: MaskingUtil.maskPhone
+        choice: REUSE
+        symbol: MaskingUtil.maskPhone
+    - basis_refs[1]: DES-001
+      category: REUSE
+      contract: "Response DTO: use src/ClientSummary.java:L1-L9 as is (no field or constructor change). No new DTO, record, builder or converter. Mapping happens inside summary."
+      evidence[1]{end_line,fact,kind,path,start_line,symbol}:
+        9,"ClientSummary holds id, name and maskedPhone.",FACT,src/ClientSummary.java,1,ClientSummary
+      id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      reuse:
+        candidates_checked[1]: ClientSummary
+        choice: REUSE
+        symbol: ClientSummary
+    - basis_refs: []
+      category: USER_OR_CONVENTION
+      contract: "Tests: add the two tests in the same shape as profile_returnsIdAndName (src/test/ClientServiceTest.java:L26-L30) and call them from main. Shape: a static method plus repoWith plus check."
+      evidence[1]{end_line,fact,kind,path,start_line,symbol}:
+        30,profile_returnsIdAndName is the existing test shape.,PRECEDENT,src/test/ClientServiceTest.java,26,profile_returnsIdAndName
+      id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+    - basis_refs: []
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter.
+      evidence: []
+      id: DEC-005
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+    - basis_refs[1]: DES-002
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.summary.
+      control_flow:
+        branches[1]:
+          - condition: unknown id
+            design_refs[1]: DES-002
+            id: B1
+            outcome: NotFoundException (DEC-001)
+        forbidden[4]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+        main_path[3]: look up the client,mask,return ClientSummary
+      evidence: []
+      id: DEC-006
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+design:
+  acceptance[2]:
+    - design_refs[2]: DES-001,DES-003
+      id: AC-001
+      mode: AUTOMATED
+      observable: "The three fields are returned and maskedPhone == \"010****5678\"."
+      scenario: An existing id.
+    - design_refs[1]: DES-002
+      id: AC-002
+      mode: AUTOMATED
+      observable: NotFoundException.
+      scenario: An unknown id.
+  contracts[4]:
+    - basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+      id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: ClientService.summary(long id) returns ClientSummary{id, name, maskedPhone}."
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException.
+    - basis_refs[1]: REQ-001
+      evidence: []
+      id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: maskedPhone is the phone number with its middle four digits masked with '*' (for example 01012345678 -> 010****5678). Client.phone always exists (existing contract).
+    - basis_refs[1]: REQ-003
+      evidence: []
+      id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: no change to ClientSummary, MaskingUtil or the existing profile."
+feature_id: worker-case
+implementation:
+  points[1]:
+    - behavior: "summary throws NotFoundException for an unknown id. Lookup uses findOrThrow, masking uses MaskingUtil.maskPhone and the return value is the existing ClientSummary. The existing get, profile and findOrThrow stay as is. Tests follow the existing setup (a repository built with repoWith(...) plus check(...), called from main)."
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add summary.
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+      design_refs[3]: DES-001,DES-002,DES-003
+      evidence: []
+      id: IMP-001
+      responsibility: Client summary lookup.
+      symbols[1]{action,name,path,signature}:
+        ADD,summary,src/ClientService.java,public ClientSummary summary(long id)
+  tests[2]:
+    - acceptance_refs[1]: AC-001
+      id: TST-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "summary_returnsThreeFields: an existing id."
+      observable_assertion: "id, name and maskedPhone are returned and maskedPhone == \"010****5678\"."
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+    - acceptance_refs[1]: AC-002
+      id: TST-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "summary_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+request:
+  amendments: []
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      source_refs[1]: SRC-001
+      statement: "Add the client summary lookup ClientService.summary(id). The response is the existing ClientSummary (id, name, maskedPhone). Masking uses the existing MaskingUtil as is."
+    - id: REQ-002
+      kind: CONSTRAINT
+      source_refs[1]: SRC-002
+      statement: Add the summary lookup to src/ClientService.java and add the tests to src/test/ClientServiceTest.java.
+    - id: REQ-003
+      kind: NON_GOAL
+      source_refs[1]: SRC-003
+      statement: "src/ClientSummary.java, src/MaskingUtil.java and the existing get and profile lookups do not change."
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 요약 조회 `ClientService.summary(id)` 를 추가한다. 응답은 기존 `ClientSummary`(id, name, maskedPhone) 다. 마스킹은 기존 MaskingUtil 을 그대로 쓴다."
+    SRC-002,USER_REQUEST,"`src/ClientService.java` 에 summary 조회 추가, `src/test/ClientServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,"`src/ClientSummary.java`, `src/MaskingUtil.java`, 기존 `get`·`profile` 조회는 변경하지 않는다."
+schema_version: 1
+stage: IMPL
+units[1]:
+  - goal: ClientService.summary returns ClientSummary using the existing findOrThrow and MaskingUtil.maskPhone. Done when both tests pass (bash run-tests.sh ClientServiceTest); no change outside the two files.
+    id: 01-summary
+    implementation_refs[1]: IMP-001
+    targeted_test:
+      argv[3]: bash,run-tests.sh,ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    test_refs[2]: TST-001,TST-002
+    title: Summary lookup
+    dependency_refs[1]: DES-004

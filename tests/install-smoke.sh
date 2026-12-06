@@ -28,23 +28,33 @@ fake_consensus_pass() { # target-root design|impl
   local root="$1" t="$2" cfg
   cfg="$root/.claude/skills/feature/config.sh"
   mkdir -p "$root/.agent-work/reviews"
-  # impl 은 구현 단위 manifest 가 러너의 진입 조건이다 — 없으면 feature-scope.json 전체를 unit 하나로 두는 최소 manifest 를 만든다
-  [ "$t" != impl ] || [ -f "$root/.agent-work/implementation-units.json" ] || fake_units "$root"
   cp "$cfg" "$cfg.fixture-keep"
   sed -i.sedbak "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_PASS_CODEX\"|" "$cfg" && rm -f "$cfg.sedbak"
   (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT" FEATURE_LIVE_TEE=1 bash .claude/skills/feature/scripts/consensus-loop.sh "$t") >/dev/null 2>&1 \
     || { mv "$cfg.fixture-keep" "$cfg"; fail "픽스처: $t 합의 PASS 체크포인트 생성 실패 ($root)"; }
   mv "$cfg.fixture-keep" "$cfg"
 }
-# 피처 범위 manifest 픽스처 (워커 진입에 필수)
-fake_scope() { # target-root file...
-  local root="$1"; shift
-  printf '%s\n' "$@" | jq -R . | jq -sc '{version:1, files:., new_file_roots:[]}' > "$root/.agent-work/feature-scope.json"
+# 피처 계약 픽스처(tests/contract-fixture.sh — 초안·원장만 쓰고 정본은 러너의 수용 함수가 만든다). 실행 projection(feature-scope.json·
+# implementation-units.json)은 러너가 워커 진입 때 정본에서 만든다 — 픽스처는 manifest 를 쓰지 않는다.
+source "$SOURCE_ROOT/tests/contract-fixture.sh"
+SMOKE_FID="install-smoke"
+SMOKE_TRUE_TEST="$SCRATCH/smoke-true-test.sh"   # unit 01-all 의 targeted test argv(bash <경로>) — 항상 통과
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SMOKE_TRUE_TEST"
+smoke_feature_id() { # target-root — 러너가 계약 feature_id 를 대조할 피처 id
+  mkdir -p "$1/.agent-work" && [ -f "$1/.agent-work/feature.json" ] || printf '{"feature":"%s"}\n' "$SMOKE_FID" > "$1/.agent-work/feature.json"
 }
-# 구현 단위 manifest 픽스처: feature-scope.json 의 files 전체를 unit 하나(01-all)로 — 단일 워커 시절의 동작을 그대로 재현한다
-fake_units() { # target-root
-  jq -c '{version:1, units:[{id:"01-all", title:"all", goal:"전체", requirements:["REQ-01"], scope:{files:.files, new_file_roots:(.new_file_roots // [])}, references:["implementation.md#all"], targeted_test:"true"}]}' \
-    "$1/.agent-work/feature-scope.json" > "$1/.agent-work/implementation-units.json"
+# 구현 계약 픽스처: unit 하나(01-all)가 주어진 파일 전부를 소유한다(단일 워커 시절의 동작을 그대로 재현). 초안을 러너의 수용 함수로 정본으로 만든다.
+# 파일 항목이 '/' 로 끝나면 NEW_FILE_ROOT 다.
+fake_contract() { # target-root file...
+  local root="$1" files; shift
+  files="$(IFS=,; printf '%s' "$*")"
+  smoke_feature_id "$root"
+  contract_fixture_impl "$root" "$SMOKE_FID" "01-all:$files:$SMOKE_TRUE_TEST" && contract_fixture_accept "$root" "$SMOKE_FID" 1 \
+    || fail "픽스처: 구현 계약 수용 실패 ($root)"
+}
+# 러너 없이 루프만 도는 사례의 실행 projection — 러너가 워커 진입 때 쓰는 것과 같은 함수(contract_project)로 정본에서 만든다
+fake_projection() { # target-root
+  (cd "$1" && source .claude/skills/feature/scripts/lib/bootstrap.sh && contract_project "$WORK_DIR") >/dev/null || fail "픽스처: projection 생성 실패 ($1)"
 }
 
 TARGET="$SCRATCH/target"
@@ -64,6 +74,13 @@ bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null
 [ -x "$TARGET_SKILL/scripts/consensus-loop.sh" ] || fail "신규 설치: 스크립트 누락/실행권한 없음"
 [ -x "$TARGET_SKILL/scripts/feature-run.sh" ] || fail "신규 설치: 러너 누락/실행권한 없음"
 [ -f "$TARGET_SKILL/schemas/worker-result.schema.json" ] || fail "신규 설치: 워커 결과 스키마 누락"
+# 피처 계약: 초안 템플릿(templates/)과 vendored TOON codec(scripts/vendor/toon/ — scripts 와 함께)이 소스와 같은 바이트로 설치된다
+cmp -s "$SOURCE_ROOT/.claude/skills/feature/templates/feature-contract.toon" "$TARGET_SKILL/templates/feature-contract.toon" \
+  || fail "신규 설치: 계약 초안 템플릿(templates/feature-contract.toon) 누락/불일치"
+for vendor_file in toon.mjs LICENSE VENDOR.json; do
+  cmp -s "$SOURCE_ROOT/.claude/skills/feature/scripts/vendor/toon/$vendor_file" "$TARGET_SKILL/scripts/vendor/toon/$vendor_file" \
+    || fail "신규 설치: vendored TOON codec 파일 누락/불일치: scripts/vendor/toon/$vendor_file"
+done
 [ -x "$TARGET/feature-live" ] || fail "신규 설치: feature-live 누락"
 [ -x "$TARGET/.claude/hooks/inject_conventions.sh" ] || fail "신규 설치: conventions 훅 누락/실행권한 없음"
 [ -f "$TARGET/.claude/hooks/core_rules.md" ] || fail "신규 설치: core_rules.md 누락"
@@ -236,20 +253,37 @@ install_with_codex_lines() { # CODEX_BACKEND 줄, CODEX_APP_SERVER_NODE_BIN 줄
 MISSING_NODE="$SCRATCH/no-such-node-bin"
 for codex_line in "CODEX_BACKEND='app_server'" 'CODEX_BACKEND="${SMOKE_CODEX_MODE:-app_server}"' 'export CODEX_BACKEND=app_server' "CODEX_BACKEND=''"; do
   install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'"
-  grep -qF "Node.js 실행 파일 '$MISSING_NODE'" "$CODEX_LOG" || fail "2c: [$codex_line] app_server 인데 평가된 Node 경로 누락 경고가 없음: $(cat "$CODEX_LOG")"
+  grep -qF "Node.js 실행 파일 '$MISSING_NODE'" "$CODEX_LOG" && grep -q 'NODE_UNAVAILABLE' "$CODEX_LOG" || fail "2c: [$codex_line] app_server 인데 평가된 Node 경로 누락 경고(피처 계약 명령 포함)가 없음: $(cat "$CODEX_LOG")"
+  [ "$(grep -c "Node.js 실행 파일 '$MISSING_NODE'" "$CODEX_LOG")" = 1 ] || fail "2c: [$codex_line] Node 누락 경고가 두 번 나옴: $(cat "$CODEX_LOG")"
 done
 grep -q 'CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server' "$CODEX_LOG" || fail "2c: 빈 CODEX_BACKEND 에서 기본값 app_server 안내가 없음: $(cat "$CODEX_LOG")"
 install_with_codex_lines 'export CODEX_BACKEND=legacy_exec' "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'"
-! grep -q 'Node.js 실행 파일' "$CODEX_LOG" && ! grep -q 'CODEX_BACKEND 가 설정되지 않았습니다' "$CODEX_LOG" \
+! grep -q 'CODEX_BACKEND=app_server 인데' "$CODEX_LOG" && ! grep -q 'CODEX_BACKEND 가 설정되지 않았습니다' "$CODEX_LOG" \
   || fail "2c: export legacy_exec 인데 app_server 로 판정함: $(cat "$CODEX_LOG")"
-FAKE_NODE="$SCRATCH/custom-node"; printf '#!/bin/sh\nexit 0\n' > "$FAKE_NODE"; chmod +x "$FAKE_NODE"
+# 피처 계약 명령의 Node 검사는 backend 와 무관하다 — legacy_exec 여도 Node 가 없으면 NODE_UNAVAILABLE 예고 WARN(설치는 계속)
+[ "$(grep -c "^\[WARN\] Node.js 실행 파일 '$MISSING_NODE'.*NODE_UNAVAILABLE" "$CODEX_LOG")" = 1 ] \
+  || fail "2c: legacy_exec 인데 Node 없음 WARN(피처 계약 명령·NODE_UNAVAILABLE)이 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
+FAKE_NODE="$SCRATCH/custom-node"; printf '#!/bin/sh\nprintf "20\\n"\n' > "$FAKE_NODE"; chmod +x "$FAKE_NODE"
+# 찾은 Node 의 major 가 18 미만이거나 읽지 못해도 backend 와 무관하게 설치 때 경고한다(설치는 계속)
+LOW_NODE="$SCRATCH/low-node"; printf '#!/bin/sh\nprintf "16\\n"\n' > "$LOW_NODE"; chmod +x "$LOW_NODE"
+BLIND_NODE="$SCRATCH/blind-node"; printf '#!/bin/sh\nexit 1\n' > "$BLIND_NODE"; chmod +x "$BLIND_NODE"
+for codex_line in 'CODEX_BACKEND="legacy_exec"' 'CODEX_BACKEND="app_server"'; do
+  install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$LOW_NODE'"
+  [ "$(grep -c "^\[WARN\] Node.js 실행 파일 '$LOW_NODE'.*18 이상이 아닙니다(읽은 값: '16')" "$CODEX_LOG")" = 1 ] \
+    || fail "2c: [$codex_line] Node 16 인데 major 경고가 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
+  install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$BLIND_NODE'"
+  [ "$(grep -c "^\[WARN\] Node.js 실행 파일 '$BLIND_NODE'.*18 이상이 아닙니다(읽은 값: '없음')" "$CODEX_LOG")" = 1 ] \
+    || fail "2c: [$codex_line] Node 버전을 못 읽는데 major 경고가 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
+done
+install_with_codex_lines 'CODEX_BACKEND="legacy_exec"' "CODEX_APP_SERVER_NODE_BIN='$FAKE_NODE'"
+! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: legacy_exec 이고 Node 가 있는데 경고함: $(cat "$CODEX_LOG")"
 install_with_codex_lines 'CODEX_BACKEND="app_server"' 'CODEX_APP_SERVER_NODE_BIN="${SMOKE_NODE_BIN:-'"$FAKE_NODE"'}"'
 ! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: 사용자 지정 Node 경로가 있는데 경고함(기본 node 만 검사): $(cat "$CODEX_LOG")"
 # config.sh 가 PATH 를 바꾸고 Node 를 이름으로만 적어도, 판정은 설치기의 PATH 가 아니라 config.sh 를 평가한 프로세스의 PATH 로 한다
 NODE_PATH_DIR="$SCRATCH/config-path-bin"; mkdir -p "$NODE_PATH_DIR"; cp "$FAKE_NODE" "$NODE_PATH_DIR/smoke-config-path-node"
 install_with_codex_lines 'CODEX_BACKEND="app_server"' 'export PATH="'"$NODE_PATH_DIR"':$PATH"; CODEX_APP_SERVER_NODE_BIN="smoke-config-path-node"'
 ! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: config.sh 가 PATH 에 추가한 Node 를 설치기 PATH 로 찾다가 경고함: $(cat "$CODEX_LOG")"
-echo "[OK] 2c. Codex backend·Node 판정은 평가된 값 기준(작은따옴표·환경 변수 표현식·export·빈 값·legacy_exec·사용자 지정 Node 경로·config.sh 의 PATH 변경)"
+echo "[OK] 2c. Codex backend·Node 판정은 평가된 값 기준(작은따옴표·환경 변수 표현식·export·빈 값·legacy_exec·사용자 지정 Node 경로·config.sh 의 PATH 변경), 피처 계약 Node 검사는 backend 무관"
 # 호출 쪽 변수 격리: 다른 프로젝트(미끼)를 가리키는 경로 변수·살아 있는 CLAUDE_PID 를 둔 채, 미끼 프로젝트 안에서 설치기를 부른다
 cp "$SCRATCH/config.before-native-defs" "$TARGET_SKILL/config.sh"
 rm -rf "$TARGET/.claude/agents"
@@ -455,7 +489,7 @@ routing="$(bash -c 'source "$1"
 grep -Fq 'require_role_bins REVIEWER FIXER' "$TARGET_SKILL/scripts/impl-review-loop.sh" || fail "설치 확인이 설정된 역할의 CLI 를 따르지 않음(impl-review-loop)"
 grep -Fq 'require_role_bins DESIGNER VALIDATOR WORKER REVIEWER FIXER' "$TARGET_SKILL/scripts/feature-run.sh" || fail "설치 확인이 설정된 역할의 CLI 를 따르지 않음(feature-run)"
 grep -Fq '.blocking_issues[]?' "$TARGET_SKILL/scripts/consensus-loop.sh" || fail "관찰성: 상세 blocking 이슈 출력 누락"
-grep -q 'decisions_lines_before' "$TARGET_SKILL/scripts/consensus-loop.sh" || fail "관찰성: 신규 결정 출력 누락"
+grep -q 'journal_lines_before' "$TARGET_SKILL/scripts/consensus-loop.sh" || fail "관찰성: 신규 결정 출력 누락"
 echo "[OK] 3b. 역할별 모델/effort + 역할→CLI 라우팅 + 선택 conventions + 합의 로그"
 
 # ---------- 4. 비호환 구버전 config(구 헬퍼 본문이 섞임) → 활성 코드 교체 전 중단 ----------
@@ -582,7 +616,20 @@ grep -q 'BROKEN-SOURCE-SENTINEL' "$PARTIAL_TARGET/.claude/skills/feature/SKILL.m
   && fail "복사 실패: 뒤 항목 실패에도 앞 항목(SKILL.md)이 교체됨"
 ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 \
   && fail "복사 실패: 스테이징 잔여물 남음"
-echo "[OK] 4b. 항목 일부 복사 실패 시 전체 무손상"
+# vendored TOON codec 의 sha256 이 VENDOR.json 과 다르면 교체 전에 [FAIL] — 기존 설치(SKILL.md·codec)는 그대로다
+VENDOR_BROKEN="$SCRATCH/vendor-broken-source"
+cp -R "$SOURCE_ROOT" "$VENDOR_BROKEN"
+printf '\n<!-- VENDOR-BROKEN-SENTINEL -->\n' >> "$VENDOR_BROKEN/.claude/skills/feature/SKILL.md"
+printf '// tampered\n' >> "$VENDOR_BROKEN/.claude/skills/feature/scripts/vendor/toon/toon.mjs"
+if bash "$VENDOR_BROKEN/install.sh" "$PARTIAL_TARGET" > "$SCRATCH/vendor-broken.log" 2>&1; then
+  fail "vendor 무결성: toon.mjs sha256 이 VENDOR.json 과 다른 소스인데 설치가 성공함"
+fi
+grep -q '^\[FAIL\] vendored TOON codec 무결성 불일치: scripts/vendor/toon/toon.mjs' "$SCRATCH/vendor-broken.log" || fail "vendor 무결성: 불일치 파일이 [FAIL] 로 보고되지 않음: $(cat "$SCRATCH/vendor-broken.log")"
+grep -q 'VENDOR-BROKEN-SENTINEL' "$PARTIAL_TARGET/.claude/skills/feature/SKILL.md" && fail "vendor 무결성: 실패했는데 SKILL.md 가 교체됨"
+cmp -s "$SOURCE_ROOT/.claude/skills/feature/scripts/vendor/toon/toon.mjs" "$PARTIAL_TARGET/.claude/skills/feature/scripts/vendor/toon/toon.mjs" \
+  || fail "vendor 무결성: 실패했는데 기존 설치의 codec 이 바뀜"
+ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 && fail "vendor 무결성: 스테이징 잔여물 남음"
+echo "[OK] 4b. 항목 일부 복사 실패·vendored codec sha 불일치 시 전체 무손상"
 
 # ---------- 4c. 참조 문서(references/) — 구버전 설치 업데이트 / 소스 누락 시 실패 / 러너의 시작 거부 ----------
 # (a) references/ 가 없던 구버전 설치(긴 단일 SKILL.md)의 업데이트: references/ 가 새로 배포되고 SKILL.md 가 진입 문서로 교체된다. 사용자 설정은 보존.
@@ -738,6 +785,11 @@ run_bash_guard 'echo removed' 2>/dev/null || fail "삭제 가드: rm 을 포함�
 touch "$TARGET/.claude/ALLOW_DELETE"
 run_bash_guard 'rm src/legacy/old.txt' 2>/dev/null || fail "삭제 가드: ALLOW_DELETE 플래그가 있는데 차단됨"
 [ ! -f "$TARGET/.claude/ALLOW_DELETE" ] || fail "삭제 가드: ALLOW_DELETE 플래그가 1회용으로 소모되지 않음"
+run_bash_guard 'until ! pgrep -f run-smokes.sh >/dev/null; do sleep 5; done' 2>/dev/null && fail "대기 가드: pgrep -f 대기 루프가 통과됨"
+run_bash_guard 'pkill -f feature-run.sh' 2>/dev/null && fail "대기 가드: pkill -f 가 통과됨"
+run_bash_guard 'pgrep -u me -fl node' 2>/dev/null && fail "대기 가드: 다른 옵션 뒤의 pgrep -fl 이 통과됨"
+run_bash_guard 'pgrep node' 2>/dev/null || fail "대기 가드: -f 없는 pgrep 이 차단됨"
+run_bash_guard "grep -n 'pgrep -f' notes.txt" 2>/dev/null || fail "대기 가드: pgrep -f 문구 검색이 차단됨"
 WORKER_GUARD="$TARGET/.codex/hooks/worker_guard.sh"
 printf '{"cwd":"%s","tool_input":{"command":["bash","-lc","rm -rf src/legacy"]}}' "$TARGET" \
   | bash "$WORKER_GUARD" 2>/dev/null && fail "worker 가드: rm 이 통과됨"
@@ -797,7 +849,9 @@ grep '^\[SKILL REFERENCE\] NEED_DOCS(DESIGN_MISSING)' "$LOG_TARGET/.need-docs-de
 grep -q '이전 피처 로그' "$LOG_TARGET/.agent-work/live.log" \
   && fail "live.log 아카이브: 새 로그에 이전 로그가 계속 누적됨"
 
-printf '# design\n' > "$LOG_TARGET/.agent-work/design.md"
+# 설계 계약: request.txt + stage DESIGN 초안 — 러너가 시작 때(G1) 수용하고 설계 합의를 돈다(구현 계약과 같은 unit spec 이라 design 절이 같다)
+smoke_feature_id "$LOG_TARGET"
+contract_fixture_design "$LOG_TARGET" "$SMOKE_FID" "01-all:src/x.txt:$SMOKE_TRUE_TEST" || fail "픽스처: 설계 계약 초안 작성 실패"
 mkdir -p "$LOG_TARGET/.agent-work/reviews"
 # 설계 검증자는 PASS 를 실제 -o 경로에 쓰는 가짜 codex 로 돈다(미리 깔아 둔 리뷰 파일은 이번 invocation 의 결과로 인정되지 않는다)
 sed -i.sedbak "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_PASS_CODEX\"|" "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
@@ -839,9 +893,7 @@ impl_start_count="$(grep -c 'impl-review-loop 시작' "$LOG_TARGET/.agent-work/l
   || fail "중첩 tee: impl-review-loop 시작 로그가 ${impl_start_count}회 기록됨 (1회여야 함)"
 
 # 워커 원문 로그를 reviews/에 보존하면서 live.log에도 실시간 전달한다.
-printf '# implementation\n\n## all\n전체 계약\n' > "$LOG_TARGET/.agent-work/implementation.md"   # unit references(implementation.md#all)가 가리키는 절
-printf '# approach\n' > "$LOG_TARGET/.agent-work/approach.md"
-fake_scope "$LOG_TARGET" src/x.txt            # impl PASS 지문에 manifest 가 들어가므로 합의보다 먼저 둔다
+fake_contract "$LOG_TARGET" src/x.txt
 fake_consensus_pass "$LOG_TARGET" impl
 # 워커 원문: codex --json stdout 은 <raw>.events.jsonl, stderr 진단은 <raw>.stderr.log 에 분리 보존된다(live.log 로 tee 하지 않는다 — JSONL 보호).
 # 가짜 codex 는 stderr 에 마커를 찍고 호출 횟수를 저장소 밖 카운터에 남긴다. UNDECIDED 는 doc-gap-resume.json(사용자 대기)을 남기므로 다음 사례 전에 치운다.
@@ -889,7 +941,7 @@ worker_raw="$(ls "$LOG_TARGET"/.agent-work/units/01-all/worker-*.log.stderr.log 
   || fail "워커 원문: stderr 진단 로그에 출력이 정확히 1회 보존되지 않음"
 [ -f "${worker_raw%.stderr.log}.events.jsonl" ] || fail "워커 원문: --json 이벤트 JSONL 이 stderr 와 분리 보존되지 않음"
 grep -q 'WORKER_STREAM_MARKER' "${worker_raw%.stderr.log}.events.jsonl" && fail "워커 원문: stderr 가 이벤트 JSONL 에 섞임"
-jq -e '.origin=="worker" and .unit_id=="01-all" and .next_step=="WAITING_USER" and .gaps[0].tag=="worker-gap=01-all#1"' "$LOG_TARGET/.agent-work/doc-gap-resume.json" >/dev/null \
+jq -e '.origin=="worker" and .unit_id=="01-all" and .next_step=="WAITING_USER" and .gaps[0].tag=="01-all#1"' "$LOG_TARGET/.agent-work/doc-gap-resume.json" >/dev/null \
   || fail "워커 USER_DECISION: doc-gap-resume.json(WAITING_USER) 이 기록되지 않음"
 clear_gap
 # DOC_GAP 만 있어도 impl 재합의(NEED_DOCS/APPROACH_GAP)가 아니라 USER_DECISION 과 같은 사용자 결정 경로(NEED_USER/UNDECIDED, stage doc-gap)다
@@ -921,11 +973,7 @@ sed -i.sedbak 's/^WORKER_SKILLS=.*/WORKER_SKILLS=()/' "$LOG_SKILL/config.sh" && 
 [ -f "$LOG_TARGET/.agent-work/feature-scope.lock.json" ] || fail "scope lock: 러너가 feature-scope.lock.json 을 확정하지 않음"
 cp "$LOG_TARGET/.agent-work/feature-scope.json" "$LOG_TARGET/.agent-work/feature-scope.json.orig"
 jq -c '.files += ["src/y.txt"]' "$LOG_TARGET/.agent-work/feature-scope.json.orig" > "$LOG_TARGET/.agent-work/feature-scope.json"
-# 원본 manifest 는 impl PASS 지문에 포함되므로 러너는 먼저 impl 재합의로 돌아간다(설계된 흐름). 사용자가 재합의를 마친 뒤
-# lock 을 지우지 않고 재실행한 상황을 만들기 위해 impl 체크포인트를 다시 만든다 (그동안만 CODEX_BIN=true).
-sed -i.sedbak "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"true\"|" "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
-fake_consensus_pass "$LOG_TARGET" impl
-sed -i.sedbak "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_CODEX\"|" "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
+# projection 을 손으로 고친 상태(정본은 그대로) — lock 이 있으므로 러너는 재생성하지 않고 멈춘다
 printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > "$LOG_TARGET/.agent-work/run-state.json"
 : > "$LOG_TARGET/.agent-work/live.log"; : > "$FAKE_WORKER_COUNT"
 set +e
@@ -938,11 +986,12 @@ set -e
 [ ! -s "$FAKE_WORKER_COUNT" ] || fail "scope lock 불일치: 워커(codex)가 호출됨"
 cp "$LOG_TARGET/.agent-work/feature-scope.json.orig" "$LOG_TARGET/.agent-work/feature-scope.json"
 # 워커가 worker-baseline.tree 를 빈 tree 로 바꾸고 new_file_roots 아래 기존 파일을 수정 → SCOPE_BASELINE_CHANGED, review 미진입, 원복 없음
-# 준비: 기준선에 있는 root 아래 파일을 커밋하고, roots 가 있는 manifest 로 원본·lock 을 맞춘 뒤 impl 체크포인트를 다시 만든다
+# 준비: 기준선에 있는 root 아래 파일을 커밋하고, NEW_FILE_ROOT src/ 를 가진 구현 계약으로 바꾼 뒤 impl 체크포인트를 다시 만든다.
+# 계약이 바뀌었으므로 옛 projection·lock 을 치운다(사용자가 범위 변경 뒤 하는 정리) — 러너가 워커 진입 때 새 정본에서 다시 만들고 lock 한다
 mkdir -p "$LOG_TARGET/src" && echo "existing" > "$LOG_TARGET/src/existing-under-root.txt"
 (cd "$LOG_TARGET" && git add src/existing-under-root.txt && git -c user.email=smoke@test -c user.name=smoke commit -qm "existing under root")
-jq -c '.new_file_roots = ["src/"]' "$LOG_TARGET/.agent-work/feature-scope.json.orig" > "$LOG_TARGET/.agent-work/feature-scope.json"
-cp "$LOG_TARGET/.agent-work/feature-scope.json" "$LOG_TARGET/.agent-work/feature-scope.lock.json"
+fake_contract "$LOG_TARGET" src/x.txt src/
+rm -f "$LOG_TARGET/.agent-work/feature-scope.json" "$LOG_TARGET/.agent-work/feature-scope.lock.json" "$LOG_TARGET/.agent-work/implementation-units.json" "$LOG_TARGET/.agent-work/implementation-units.lock.json"
 sed -i.sedbak "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"true\"|" "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
 fake_consensus_pass "$LOG_TARGET" impl
 sed -i.sedbak "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_CODEX\"|" "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
@@ -1078,13 +1127,12 @@ printf 'user edit before feature\n' > "$REVIEW_TARGET/src/b.txt"
 (cd "$REVIEW_TARGET" && bash -c 'source .claude/skills/feature/scripts/lib/bootstrap.sh; snapshot_worktree_tree' > .agent-work/worker-baseline.tree)
 printf 'changed\n' > "$REVIEW_TARGET/src/a.txt"
 printf 'new\n' > "$REVIEW_TARGET/src/new.txt"
-for doc in design implementation approach; do printf '# %s\n' "$doc" > "$REVIEW_TARGET/.agent-work/$doc.md"; done
-printf '\n## all\n전체 계약\n' >> "$REVIEW_TARGET/.agent-work/implementation.md"   # unit references(implementation.md#all)가 가리키는 절
-fake_scope "$REVIEW_TARGET" src/a.txt src/new.txt   # b.txt 는 범위 밖 — 리뷰 diff·승인 지문에서 제외된다 (impl PASS 지문에 포함되므로 합의보다 먼저)
+fake_contract "$REVIEW_TARGET" src/a.txt src/new.txt   # b.txt 는 범위 밖 — 리뷰 diff·승인 지문에서 제외된다
+fake_projection "$REVIEW_TARGET"
 fake_consensus_pass "$REVIEW_TARGET" design
 fake_consensus_pass "$REVIEW_TARGET" impl
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[]}\n' > "$REVIEW_TARGET/.agent-work/worker-result.json"
-review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
+review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
 run_review_loop() { # fake-review-json → exit code (stdout 은 run.log)
   printf '%s\n' "$1" > "$REVIEW_SIDE/review.json"
   # 각 사례는 새 리뷰어 호출을 전제한다 — 직전 사례의 APPROVE 체크포인트가 재사용되지 않게 포맷 버전 불일치로 무효화
@@ -1134,7 +1182,7 @@ grep -qF '$REVIEW_FIX_REF_RULE' "$SOURCE_ROOT/.claude/skills/feature/scripts/imp
 set +e; run_review_loop "$(printf '%s' "$review_issue" | jq -c --argjson v "$REVIEWER_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[. + {action:"DOC_GAP",user_question:"Map 인가 선형 탐색인가",options:["Map","linear"]}]}')"; docgap_loop_rc=$?; set -e
 [ "$docgap_loop_rc" = 3 ] || fail "리뷰 루프: DOC_GAP 종료 코드가 3 이 아님 ($docgap_loop_rc)"
 [ "$(jq -r '.status' "$REVIEW_TARGET/.agent-work/state.json")" = DOC_GAP ] || fail "리뷰 루프: state.json 이 DOC_GAP 이 아님"
-jq -e '.version==1 and .origin=="review" and .next_step=="WAITING_USER" and .gaps[0].key=="R-01" and .gaps[0].tag=="review-issue=R-01" and (.gaps[0].options|length)==2 and .source_tree!=""' "$REVIEW_TARGET/.agent-work/doc-gap-resume.json" >/dev/null \
+jq -e '.version==2 and .origin=="review" and .next_step=="WAITING_USER" and .gaps[0].key=="R-01" and .gaps[0].tag=="R-01" and (.gaps[0].options|length)==2 and .source_tree!=""' "$REVIEW_TARGET/.agent-work/doc-gap-resume.json" >/dev/null \
   || fail "리뷰 루프: doc-gap-resume.json 이 WAITING_USER 로 기록되지 않음: $(cat "$REVIEW_TARGET/.agent-work/doc-gap-resume.json" 2>/dev/null)"
 printf '{"stage":"review","test_retries":0,"stale_count":0,"history":[]}\n' > "$REVIEW_TARGET/.agent-work/run-state.json"
 set +e
@@ -1195,7 +1243,6 @@ printf '%s\n' "$review_issue" | jq -c --argjson v "$REVIEWER_CONTRACT" '{schema_
 printf '%s\n' "$review_issue" | jq -c --argjson v "$REVIEWER_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[.]}' > "$REVIEW_SIDE/review-fix.json"
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEWER_CONTRACT" > "$REVIEW_SIDE/review-approve.json"
 sed -i.sedbak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$REVIEW_SIDE/fake-claude-fix\"|; s/^MAX_IMPL_ROUNDS=.*/MAX_IMPL_ROUNDS=1/" "$REVIEW_SKILL/config.sh" && rm -f "$REVIEW_SKILL/config.sh.sedbak"
-: > "$REVIEW_TARGET/.agent-work/decisions.md"
 set +e
 (cd "$REVIEW_TARGET" && FAKE_COUNT="$REVIEW_SIDE/.oos-calls" FAKE_REVIEW="$REVIEW_SIDE/review-oos.json" FAKE_REVIEW2="$REVIEW_SIDE/review-approve.json" FEATURE_LIVE_TEE=1 \
   bash "$REVIEW_SKILL/scripts/impl-review-loop.sh") > "$REVIEW_SIDE/run-oos.log" 2>&1
@@ -1247,10 +1294,9 @@ git init -q "$WIDX_TARGET"; bash "$SOURCE_ROOT/install.sh" "$WIDX_TARGET" >/dev/
 mkdir -p "$WIDX_TARGET/src" "$WIDX_TARGET/.agent-work/reviews"
 printf 'base\n' > "$WIDX_TARGET/src/w.txt"
 (cd "$WIDX_TARGET" && git add -A && git -c user.email=t@t -c user.name=t commit -qm base)
-for doc in design implementation approach; do printf '# %s\n' "$doc" > "$WIDX_TARGET/.agent-work/$doc.md"; done
-printf '\n## all\n전체 계약\n' >> "$WIDX_TARGET/.agent-work/implementation.md"   # unit references(implementation.md#all)가 가리키는 절
 sed -i.sedbak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"true\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"true\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/" "$WIDX_SKILL/config.sh" && rm -f "$WIDX_SKILL/config.sh.sedbak"
-fake_scope "$WIDX_TARGET" src/w.txt
+fake_contract "$WIDX_TARGET" src/w.txt
+fake_projection "$WIDX_TARGET"
 fake_consensus_pass "$WIDX_TARGET" design
 fake_consensus_pass "$WIDX_TARGET" impl
 printf '%s\n' \
@@ -1290,8 +1336,6 @@ git init -q "$VFIX_TARGET"; bash "$SOURCE_ROOT/install.sh" "$VFIX_TARGET" >/dev/
 mkdir -p "$VFIX_TARGET/src" "$VFIX_TARGET/.agent-work/reviews"
 printf 'base\n' > "$VFIX_TARGET/src/w.txt"; printf 'other\n' > "$VFIX_TARGET/src/other.txt"
 (cd "$VFIX_TARGET" && git add -A && git -c user.email=t@t -c user.name=t commit -qm base)
-for doc in design implementation approach; do printf '# %s\n' "$doc" > "$VFIX_TARGET/.agent-work/$doc.md"; done
-printf '\n## all\n전체 계약\n' >> "$VFIX_TARGET/.agent-work/implementation.md"   # unit references(implementation.md#all)가 가리키는 절
 # 테스트 더블: 호출 횟수를 기록하고 flag 파일이 있을 때만 통과
 printf '%s\n' '#!/usr/bin/env bash' 'echo t >> "$VFIX_COUNT"' '[ -f "$VFIX_PASS_FLAG" ]' > "$VFIX_SIDE/test.sh"; chmod +x "$VFIX_SIDE/test.sh"
 # 가짜 codex(worker-fix): 기준선을 빈 tree 로 바꾸고 범위 밖 파일 수정, DONE
@@ -1304,7 +1348,8 @@ printf '%s\n' \
   > "$VFIX_SIDE/fake-codex"
 chmod +x "$VFIX_SIDE/fake-codex"
 sed -i.sedbak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"true\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"true\"|; s|^TEST_CMD=.*|TEST_CMD=\"VFIX_COUNT=$VFIX_SIDE/test-calls VFIX_PASS_FLAG=$VFIX_SIDE/tests-pass bash $VFIX_SIDE/test.sh\"|; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; s/^MAX_IMPL_ROUNDS=.*/MAX_IMPL_ROUNDS=0/; s/^REVIEWER_CLI=.*/REVIEWER_CLI=\"claude\"/; s/^WORKER_CLI=.*/WORKER_CLI=\"codex\"/" "$VFIX_SKILL/config.sh" && rm -f "$VFIX_SKILL/config.sh.sedbak"
-fake_scope "$VFIX_TARGET" src/w.txt
+fake_contract "$VFIX_TARGET" src/w.txt
+fake_projection "$VFIX_TARGET"
 fake_consensus_pass "$VFIX_TARGET" design
 fake_consensus_pass "$VFIX_TARGET" impl
 sed -i.sedbak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$REVIEW_SIDE/fake-claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$VFIX_SIDE/fake-codex\"|" "$VFIX_SKILL/config.sh" && rm -f "$VFIX_SKILL/config.sh.sedbak"
@@ -1501,21 +1546,22 @@ require() { # file phrase
 }
 for f in "$PROMPTS/designer-revise-impl.md" "$SOURCE_ROOT/.claude/skills/feature/SKILL.md" "$SOURCE_ROOT/README.md" "$SOURCE_ROOT/tests/solution-shape-cases.md"; do
   forbid "$f" "과잉 명세를 택한다"; forbid "$f" "과잉 명세 > 과소 명세"; forbid "$f" "구조적으로 다른 코드를 쓸 수 있다면"; forbid "$f" "타이피스트"
+  forbid "$f" "choose over-specification"; forbid "$f" "over-specification > under-specification"; forbid "$f" "could write structurally different code"; forbid "$f" "typist"
 done
 require "$PROMPTS/designer-revise-impl.md" "material decision"; require "$PROMPTS/designer-revise-impl.md" "local implementation expression"
-forbid "$PROMPTS/designer-revise-impl.md" "코드 blueprint 수준"; forbid "$PROMPTS/designer-revise-impl.md" "helper 여부와 signature"
+forbid "$PROMPTS/designer-revise-impl.md" "code blueprint level"; forbid "$PROMPTS/designer-revise-impl.md" "helper presence and signature"
 for f in "$PROMPTS/validator-review-impl.md" "$PROMPTS/validator-overlays/guided.md"; do
-  forbid "$f" "두 워커가 문서를 지키면서"; forbid "$f" "non-trivial diff"; forbid "$f" "문서는 코드 사양서다"
+  forbid "$f" "two workers following the documents"; forbid "$f" "non-trivial diff"; forbid "$f" "documents are a code specification"
 done
-require "$PROMPTS/validator-review-impl.md" "무엇이 달라지는가"; require "$PROMPTS/validator-review-impl.md" "local implementation expression"
+require "$PROMPTS/validator-review-impl.md" "what changes among product / architecture"; require "$PROMPTS/validator-review-impl.md" "local implementation expression"
 for f in "$PROMPTS"/worker-*.md; do
-  forbid "$f" "타이피스트"; forbid "$f" "helper placement 를 선택해야 함"; forbid "$f" "collection·aggregation 위치를 선택해야 함"; forbid "$f" "변수 이름·pseudocode 를 그대로"
+  forbid "$f" "typist"; forbid "$f" "must choose helper placement"; forbid "$f" "must choose collection/aggregation location"; forbid "$f" "variable names and pseudocode as written"
   require "$f" "material"
 done
-require "$PROMPTS/worker-unit.md" "local implementation expression(당신이 정한다)"; require "$PROMPTS/worker-implement.md" "local implementation expression(당신이 정한다)"
-forbid "$PROMPTS/reviewer.md" "문서가 지정하지 않은 private helper 추출이나 지정된 helper 의 inline"; forbid "$PROMPTS/reviewer.md" "다른 이름·구조를 쓴 것"
+require "$PROMPTS/worker-unit.md" "local implementation expression (you decide)"; require "$PROMPTS/worker-implement.md" "local implementation expression (you decide)"
+forbid "$PROMPTS/reviewer.md" "extracting a private helper the documents did not designate or inlining a designated helper"; forbid "$PROMPTS/reviewer.md" "used a different name or structure"
 require "$PROMPTS/reviewer.md" "local implementation expression"; require "$PROMPTS/reviewer.md" "standalone abstraction"
-forbid "$PROMPTS/fixer.md" "지정된 helper 를 inline 하지 않고"; require "$PROMPTS/fixer.md" "material contract"
+forbid "$PROMPTS/fixer.md" "do not inline the designated helper"; require "$PROMPTS/fixer.md" "material contract"
 echo "[OK] 14. 프롬프트 철학 가드 — material decision / local implementation expression 경계 (과잉 명세·두 워커 diff·타이피스트·helper/local DOC_GAP 의미 부재)"
 
 # ---------- 15. SKILL.md 진입 문서 + 참조 문서 계약 (LLM 호출 없음) ----------
@@ -1527,7 +1573,10 @@ entry_bytes="$(wc -c < "$ENTRY" | tr -d ' ')"
 grep -nE '(^|[[:space:]])@[A-Za-z0-9._/-]*references/' "$ENTRY" && fail "SKILL.md 가 references 를 @import 로 펼침"
 # (c) 분기별 읽기 지시·누락 시 중단·압축 뒤 재확인이 진입 문서에 있다
 for phrase in '행동하기 전에 그 파일을 Read 로 읽고' '파일이 없거나 읽히지 않으면 진행하지 않는다' '압축·재개 뒤 복구' '피처 worktree 의' '[SKILL REFERENCE]' \
-              'DESIGN_MISSING' 'IMPL_DOCS_MISSING' 'SCOPE_MISSING' 'ASK_USER' 'DEADLOCK' 'MAX_ROUNDS' 'UNDECIDED' 'REVIEW_DOC_GAP' 'UNIT' 'DONE' '--finalize' 'USER_RESOLVED' 'ENV_ERROR'; do
+              'DESIGN_MISSING' 'IMPL_DOCS_MISSING' 'ASK_USER' 'DEADLOCK' 'MAX_ROUNDS' 'UNDECIDED' 'REVIEW_DOC_GAP' 'UNIT' 'DONE' '--finalize' 'USER_RESOLVED' 'ENV_ERROR' \
+              '--contract-draft' 'contract-draft.toon' 'decisions.jsonl' 'contract-state.json' 'Concise English' 'request.amendments' \
+              'CONTRACT_DRAFT_INVALID' 'CONTRACT_INVALID' 'DECISION_JOURNAL_INVALID' 'CONTRACT_TAMPERED' 'DECISION_JOURNAL_TAMPERED' 'REQUEST_SOURCE_CHANGED' \
+              'LEGACY_FEATURE_CONTRACT' 'DESIGNER_CANDIDATE_REJECTED' 'UNIT_TEST_COMMAND_INVALID' 'NODE_UNAVAILABLE' 'CONTRACT_CODEC_INTEGRITY'; do
   grep -Fq -- "$phrase" "$ENTRY" || fail "SKILL.md 진입 문서에 필수 항목 누락: '$phrase'"
 done
 # (d) 러너가 내는 모든 NEED_USER/NEED_DOCS reason 이 참조 문서에 설명돼 있다(요약 편집으로 종료 사유가 문서에서 사라지지 않게)
@@ -1538,13 +1587,17 @@ for r in $runner_reasons; do
 done
 # (e) 사용자 결정 태그·승인 경계 등 필수 계약의 원문이 참조 문서에 남아 있다
 ref_require() { grep -Fq -- "$2" "$REFS/$1" || fail "참조 문서 계약: references/$1 에 '$2' 가 없음"; }
-ref_require exit-states-resume.md '[USER-QUESTION][scope=<stage>][escalation=<blocker id>]'
-ref_require exit-states-resume.md '[USER-QUESTION][scope=impl][worker-gap=<unit id>#<n>]'
-ref_require exit-states-resume.md '[USER-QUESTION][scope=impl][review-issue=<issue id>]'
+ref_require exit-states-resume.md '"link":{"kind":"ESCALATION","key":"<blocker id>"}'
+ref_require exit-states-resume.md '"link":{"kind":"WORKER_GAP","key":"<gap key>"}'
+ref_require exit-states-resume.md 'link:{kind:"REVIEW_ISSUE",key:<gap key>}'
+ref_require exit-states-resume.md '`resolved_gap_refs`'
 ref_require exit-states-resume.md '검증자 PASS 가 아니다'
 ref_require exit-states-resume.md 'resolved_impl_fingerprint'
-ref_require phase0-design.md '[USER-QUESTION][scope=design]'
-ref_require phase0-design.md '## 요구 변경/추가'
+ref_require phase0-design.md '"scope":"design"'
+ref_require phase0-design.md '`request.amendments`'
+ref_require phase0-design.md 'templates/feature-contract.toon'
+ref_require impl-docs.md '--contract-draft'
+ref_require impl-docs.md 'argv'
 ref_require impl-docs.md 'feature-scope.lock.json'
 ref_require impl-docs.md 'REUSE_DISCOVERY_GAP'
 ref_require done-finalize.md 'finalize 는 사용자 승인 없이는 실행하지 않는다'
@@ -1565,7 +1618,7 @@ long_lines="$(LC_ALL=C awk -v max="$MAX_DOC_LINE_BYTES" 'length($0) > max { prin
 heading_count() { # file marker — 펜스 밖 ##·### 제목 중 marker 를 담은 줄 수
   awk -v m="$2" '/^[ \t]*(```|~~~)/ { f = !f; next } !f && /^###? / && index($0, m) { n++ } END { print n + 0 }' "$1"
 }
-for r in $runner_reasons ASK_USER DEADLOCK MAX_ROUNDS ENV_ERROR; do
+for r in $runner_reasons ASK_USER DEADLOCK MAX_ROUNDS ENV_ERROR DESIGNER_CANDIDATE_REJECTED NODE_UNAVAILABLE CONTRACT_CODEC_INTEGRITY; do
   grep -q "^### .*\`$r\`" "$REFS/exit-states-resume.md" || fail "참조 문서 계약: exit-states-resume.md 에 '$r' 절 제목이 없음"
   [ "$(heading_count "$REFS/exit-states-resume.md" "\`$r\`")" = 1 ] || fail "참조 문서 계약: exit-states-resume.md 에서 '$r' 를 담은 ##·### 제목이 정확히 하나가 아님(러너가 절 범위를 못 정한다)"
 done
@@ -1580,8 +1633,27 @@ printf '%s\n' "$round_trip" | grep -q '^#.*`NATIVE_DISPATCH_DENIED`' && fail "�
 grep -Fq '`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`' "$ENTRY" || fail "SKILL.md: 통합 절(reason 둘이 한 절) 안내가 없음"
 grep -q 'WORKER_SESSION_\*.*references/pipeline-contracts.md' "$ENTRY" || fail "SKILL.md: WORKER_SESSION_* 의 pipeline-contracts.md 읽기 경로가 없음"
 grep -q '^|' "$REFS/exit-states-resume.md" && fail "참조 문서 계약: exit-states-resume.md 에 표가 다시 생김(긴 행은 Read 에서 잘린다)"
-# (h) decisions.md '기존 줄 수정 금지' 의 유일한 예외(DECISION_SCOPE_REQUIRED 의 scope 보정)가 진입 문서에 명시돼 있다
-grep -Fq '유일한 예외: `DECISION_SCOPE_REQUIRED`' "$ENTRY" || fail "SKILL.md: decisions.md 기존 줄 수정 금지의 DECISION_SCOPE_REQUIRED 예외가 없음"
+# (h) 사용자 결정 기록은 원장 USER_DECISION append 만이다 — 없앤 사유(SCOPE_MISSING·DECISION_SCOPE_REQUIRED·DECISION_UNITS_INVALID)는 러너·진입 문서·reason 절 어디에도 없다
+grep -Fq '원장 `decisions.jsonl` 에 USER_DECISION 한 줄을 append 만 한다' "$ENTRY" || fail "SKILL.md: 원장 append-only 결정 기록 규칙이 없음"
+for r in SCOPE_MISSING DECISION_SCOPE_REQUIRED DECISION_UNITS_INVALID; do
+  ! grep -rqF -- "$r" "$SRC_SKILL/scripts" "$ENTRY" || fail "없앤 사유 '$r' 가 러너 스크립트·SKILL.md 에 남음"
+  [ "$(heading_count "$REFS/exit-states-resume.md" "\`$r\`")" = 0 ] || fail "없앤 사유 '$r' 의 절이 exit-states-resume.md 에 남음"
+done
+# (i) 버전 상수와 스키마 schema_version 이 같다(검증자·리뷰어 출력 스키마, 계약 스키마 ↔ feature-contract.mjs version)
+[ "$(jq -c '.properties.schema_version.enum' "$SRC_SKILL/schemas/spec-review.schema.json")" = "[$VALIDATOR_CONTRACT]" ] \
+  || fail "버전: spec-review.schema.json schema_version enum 이 VALIDATOR_CONTRACT_VERSION($VALIDATOR_CONTRACT)과 다름"
+[ "$(jq -c '.properties.schema_version.enum' "$SRC_SKILL/schemas/impl-review.schema.json")" = "[$REVIEWER_CONTRACT]" ] \
+  || fail "버전: impl-review.schema.json schema_version enum 이 REVIEWER_CONTRACT_VERSION($REVIEWER_CONTRACT)과 다름"
+[ "$(jq -r '.properties.schema_version.const' "$SRC_SKILL/schemas/feature-contract.schema.json")" = "$("${CODEX_APP_SERVER_NODE_BIN:-node}" "$SRC_SKILL/scripts/feature-contract.mjs" version | jq -r '.schema_version')" ] \
+  || fail "버전: feature-contract.schema.json schema_version 이 feature-contract.mjs version 과 다름"
+# (j) 구 Markdown 계약 파일명(request.md·design.md·implementation.md·approach.md·decisions.md)이 스킬 스크립트에서 사라졌다(코드·주석 모두).
+#     허용 목록: legacy 감지 목록 1곳(lib/contract/feature-contract.sh 의 contract_legacy_detected) · scripts/lib/runtime.sh 머리의 계약 버전 이력 주석.
+runtime_history_end="$(grep -n '^FEATURE_RUNTIME_CONTRACT_VERSION=' "$SRC_SKILL/scripts/lib/runtime.sh" | cut -d: -f1)"
+legacy_md_lines="$(grep -rnE '(^|[^-A-Za-z0-9_])(request|design|implementation|approach|decisions)\.md' "$SRC_SKILL/scripts" --include='*.sh' --include='*.mjs' \
+  | grep -v '/vendor/' \
+  | grep -vE '/lib/contract/feature-contract\.sh:[0-9]+:[[:space:]]*for f in request\.md design\.md implementation\.md approach\.md decisions\.md; do$' \
+  | awk -F: -v end="${runtime_history_end:-0}" '!($1 ~ /\/scripts\/lib\/runtime\.sh$/ && $2 < end && $3 ~ /^#/)' || true)"
+[ -z "$legacy_md_lines" ] || fail "잔여 Markdown 계약 경로: 허용 목록 밖의 줄 — $legacy_md_lines"
 for f in "$REFS"/*.md; do
   forbid "$f" "과잉 명세를 택한다"; forbid "$f" "과잉 명세 > 과소 명세"; forbid "$f" "구조적으로 다른 코드를 쓸 수 있다면"; forbid "$f" "타이피스트"
 done

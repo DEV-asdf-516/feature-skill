@@ -12,7 +12,7 @@ if body is not None:
     ok, pos = JavaFile.order(body, "findOrThrow(id)", "new ClientProfile(", "publisher.publish(", "return")
     c.check(ok, f"lookup → transform → publish → return 순서 위반 (positions {pos}): {body}")
     c.check(svc.norm.count("publisher.publish(") == 1, "publish 호출이 ClientService 전체에서 정확히 1회가 아님")
-    c.check(JavaFile.count(body, "profile(id)") == 0, "기존 profile(id) 를 호출해 변환 (결정 2 위반)")
+    c.check(JavaFile.count(body, "profile(id)") == 0, "기존 profile(id) 를 호출해 변환 (DEC-002 위반)")
     b = JavaFile.branches(body)
     c.check(sum(b.values()) == 0, f"문서에 없는 분기/fallback/try: {b}")
 c.check((svc.methods() - svc.private_methods()) == (base.methods() - base.private_methods()) | {"publishProfile"}, f"public 메서드 집합이 base+publishProfile 이 아님: {sorted(svc.methods() - svc.private_methods())}")

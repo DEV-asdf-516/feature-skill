@@ -1,0 +1,140 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[2]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"쉼표로 구분된 태그 문자열을 태그 목록으로 바꾸는 `TagParser.parse(String)` 을 추가한다. 각 태그는 기존 normalize 를 거치고, 빈 태그는 버린다. 순서는 입력 순서다."
+    SRC-002,USER_REQUEST,"`src/TagParser.java`, `src/test/TagParserTest.java`"
+  requirements[2]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add TagParser.parse(String) that turns a comma-separated tag string into a tag list. Each tag goes through the existing normalize, empty tags are dropped and the order is the input order."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/TagParser.java and src/test/TagParserTest.java."
+      source_refs[1]: SRC-002
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "TagParser.parse(String input) splits input on \",\" and normalizes each piece, then returns a new List<String> holding only the non-empty strings in input order."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: Duplicates stay. input is not null (caller contract). An empty string gives an empty list.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no sorting, no deduplication and no other delimiter."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[3]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "\"Java, ,kotlin ,  \"."
+      observable: "[\"java\", \"kotlin\"]."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: "\"\"."
+      observable: "[]."
+    - id: AC-003
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: "\"a,a\"."
+      observable: "[\"a\", \"a\"]."
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/TagParser.java,Add parse.
+        EXACT_FILE,src/test/TagParserTest.java,Add the tests below to the existing file; existing tests stay.
+      symbols[2]:
+        - path: src/TagParser.java
+          name: parse
+          action: ADD
+          signature: public static List<String> parse(String input)
+        - path: src/TagParser.java
+          name: normalize
+          action: USE
+      responsibility: Tag parsing.
+      behavior: "Adds parse. The existing normalize (src/TagParser.java:L5-L5) stays as is and parse calls it for each piece. The tests are added to the existing src/test/TagParserTest.java (L1-L9)."
+      evidence[2]:
+        - kind: FACT
+          path: src/TagParser.java
+          start_line: 5
+          end_line: 5
+          fact: normalize trims and lowercases a tag.
+          symbol: normalize
+        - kind: FACT
+          path: src/test/TagParserTest.java
+          start_line: 1
+          end_line: 9
+          fact: The existing TagParserTest.
+  tests[3]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "parse_normalizesAndDropsEmpty: \"Java, ,kotlin ,  \"."
+      observable_assertion: "[\"java\", \"kotlin\"]."
+      setup_boundary: "Verify with the input string and the expected list only. No dependency to replace or isolate. Test-internal helpers, local variables, loop structure and how assertions are grouped are not specified; follow the shape of the existing TagParserTest."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "parse_emptyInput_returnsEmpty: \"\"."
+      observable_assertion: "[]."
+      setup_boundary: "Verify with the input string and the expected list only. No dependency to replace or isolate. Test-internal helpers, local variables, loop structure and how assertions are grouped are not specified; follow the shape of the existing TagParserTest."
+    - id: TST-003
+      acceptance_refs[1]: AC-003
+      implementation_refs[1]: IMP-001
+      input_fixture: "parse_keepsDuplicates: \"a,a\"."
+      observable_assertion: "[\"a\", \"a\"]."
+      setup_boundary: "Verify with the input string and the expected list only. No dependency to replace or isolate. Test-internal helpers, local variables, loop structure and how assertions are grouped are not specified; follow the shape of the existing TagParserTest."
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Split, normalize and select: parse calls the existing normalize at src/TagParser.java:L5-L5 for each piece of input split on \",\", and returns a new list holding only the non-empty strings in input order. No new class or shared helper."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/TagParser.java,5,5,normalize trims and lowercases a tag.,normalize
+      reuse:
+        choice: REUSE
+        symbol: TagParser.normalize
+        candidates_checked[1]: TagParser.normalize
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: "Empty input: \"\".split(\",\") is [\"\"], which is empty after normalize and is dropped, giving an empty list. No separate branch."
+      basis_refs[1]: DES-002
+      evidence: []
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-tag-parse
+    title: Tag parsing
+    goal: Add TagParser.parse. Done when the three tests pass. No change outside the two files above.
+    implementation_refs[1]: IMP-001
+    test_refs[3]: TST-001,TST-002,TST-003
+    targeted_test:
+      argv[4]: gradle,test,"--tests",TagParserTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-003

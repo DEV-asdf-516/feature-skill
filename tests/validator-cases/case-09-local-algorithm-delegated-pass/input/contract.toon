@@ -1,0 +1,107 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[2]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,게시글 slug 를 정규화한다. 사용자가 입력한 제목에서 만든 slug 에 하이픈이 연속으로 2개 이상 나오면 하나로 축약한다.
+    SRC-002,USER_REQUEST,`src/SlugNormalizer.java`
+  requirements[2]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Normalize post slugs. When a slug made from the title entered by the user has two or more consecutive hyphens, collapse them into one."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/SlugNormalizer.java."
+      source_refs[1]: SRC-002
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: SlugNormalizer.collapse(String slug) returns the string with every run of two or more consecutive hyphens replaced by one hyphen.
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: An empty string input returns an empty string.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: Characters other than hyphens stay as is.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[3]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "\"a--b---c\"."
+      observable: "\"a-b-c\"."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: "\"\"."
+      observable: "\"\"."
+    - id: AC-003
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: "\"a-b\"."
+      observable: "\"a-b\"."
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/SlugNormalizer.java,Add collapse.
+      symbols[1]{path,name,action,signature}:
+        src/SlugNormalizer.java,collapse,ADD,String collapse(String slug)
+      responsibility: Slug normalization.
+      behavior: "Adds collapse. The existing lower stays as is (src/SlugNormalizer.java:L2-L4)."
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/SlugNormalizer.java,2,4,lower trims and lowercases the input.,lower
+  tests[3]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "\"a--b---c\"."
+      observable_assertion: "\"a-b-c\"."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "\"\"."
+      observable_assertion: "\"\"."
+    - id: TST-003
+      acceptance_refs[1]: AC-003
+      implementation_refs[1]: IMP-001
+      input_fixture: "\"a-b\"."
+      observable_assertion: "\"a-b\"."
+approach:
+  decisions[2]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: "Empty input: an empty string is returned as is (design contract)."
+      basis_refs[1]: DES-002
+      evidence: []
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Collapsing consecutive hyphens.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-slug-collapse
+    title: Slug hyphen collapse
+    goal: Add SlugNormalizer.collapse.
+    implementation_refs[1]: IMP-001
+    test_refs[3]: TST-001,TST-002,TST-003
+    targeted_test:
+      argv[2]: gradle,test
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
-# native Agent 워커 스모크 — F·G·H·I·J·K·L·M(세션 결속·계약 변경·backend 변경·dispatch 거부·검사 계획·검사 지문·DOC_GAP 재개) (모델 호출 0회). 사례 설명·공용 fixture 는 tests/native-worker-common.sh.
+# native Agent 워커 스모크 — F·G·H·I·J·K·L·M(세션 결속·계약 변경·backend 변경·dispatch 거부·검사 계획·검사 지문·미결정 뒤 재개) (모델 호출 0회). 사례 설명·공용 fixture 는 tests/native-worker-common.sh.
 # =============================================================
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh" || exit 1
 
@@ -24,26 +24,30 @@ run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_coun
 grep -q 'backend claude_cli→claude_native' "$TMP/run.log" || fail "G: 중단 사유에 backend 불일치가 없음"
 pass "G. R27 — claude -p 로 시작한 워커 저널 → native 로 자동 이관하지 않고 WORKER_SESSION_MISMATCH"
 
-# ================= H. 워커 실행 중 계약 문서 변경 =================
-# 재실행 pass 는 프롬프트를 다시 조립하지 않는다 — 요청 발행 때 저장한 불변 입력 지문(문서·결정·범위·unit 선언·워커 규칙)과 수용 직전 값을 대조한다.
-for doc in approach.md decisions.md design.md; do
-  reset_tree
-  cp ".agent-work/$doc" "$TMP/doc.bak"
-  run; expect_req 01-intake worker NEW "H/$doc"
+# ================= H. 워커 실행 중 정본·사용자 결정 원장 변경 =================
+# 재실행 pass 는 프롬프트를 다시 조립하지 않는다 — 요청 발행 때 저장한 불변 입력 지문(unit closure local/global·projection·워커 규칙)과 수용 직전 값을 대조한다.
+#   contract: 그 unit closure 의 DEC 문장을 초안 수용으로 바꾼다(local 변경) / journal: 어느 unit 에도 결속되지 않은 USER_DECISION 을 원장에 더한다(global 변경)
+cp .agent-work/feature-contract.json "$TMP/contract.before-h.json"
+for change in contract journal; do
+  reset_tree; contract_accept_file "$TMP/contract.before-h.json"; consensus_pass
+  run; expect_req 01-intake worker NEW "H/$change"
   idh="$(req_get '.request_id')"
   [ -n "$(req_get '.input_fingerprint')" ] || fail "H: 워커 요청에 입력 지문이 없음"
-  SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "H/$doc: dispatch 실패"
-  printf '\n- 요청 뒤에 바뀐 계약 (%s)\n' "$doc" >> ".agent-work/$doc"
+  SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "H/$change: dispatch 실패"
+  case "$change" in
+    contract) jq '.approach.decisions[0].contract = "Local naming changed after the request."' "$TMP/contract.before-h.json" > "$TMP/contract.h.json"; contract_accept_file "$TMP/contract.h.json";;
+    journal) CONTRACT_FIXTURE_QUESTION='요청 뒤에 생긴 공통 결정?' contract_fixture_decision "$TMP/repo" UD-001 impl;;
+  esac
   run; [ "$RC" = 2 ] && [ "$(reason)" = NATIVE_RESULT_REJECTED ] && grep -q 'NATIVE_STALE_REQUEST' "$TMP/run.log" \
-    || fail "H/$doc: 워커 실행 중 바뀐 계약 문서의 결과가 수용됨 (rc $RC, $(status) / $(reason))"
+    || fail "H/$change: 워커 실행 중 바뀐 계약의 결과가 수용됨 (rc $RC, $(status) / $(reason))"
   [ ! -e .agent-work/units/01-intake/done.json ] && [ ! -e .agent-work/.session-feature-worker.native.json ] && [ ! -s "$MOCK_LOG" ] && [ ! -s "$CLI_LOG" ] \
-    || fail "H/$doc: 불수용인데 unit 완료·세션 확정·테스트·CLI 호출이 생김"
-  grep -q 'worker 01' src/u01.txt || fail "H/$doc: 변경이 자동 원복됨"
-  run; [ "$RC" = 2 ] && [ "$(req_get '.request_id')" = "$idh" ] && [ "$(req_count)" = 1 ] || fail "H/$doc: 불수용 뒤 재실행이 새 요청을 만듦 (rc $RC, 요청 $(req_count)개)"
-  cp "$TMP/doc.bak" ".agent-work/$doc"
+    || fail "H/$change: 불수용인데 unit 완료·세션 확정·테스트·CLI 호출이 생김"
+  grep -q 'worker 01' src/u01.txt || fail "H/$change: 변경이 자동 원복됨"
+  run; [ "$RC" = 2 ] && [ "$(req_get '.request_id')" = "$idh" ] && [ "$(req_count)" = 1 ] || fail "H/$change: 불수용 뒤 재실행이 새 요청을 만듦 (rc $RC, 요청 $(req_count)개)"
 done
-# 범위 안 소스 변경만 있는 정상 턴은 지문에 걸리지 않는다(A 가 확인). implementation-units.json 변경은 기존 UNITS_MANIFEST_CHANGED 게이트가 먼저 멈춘다.
-pass "H. 워커 실행 중 approach.md·decisions.md·design.md 변경 → NATIVE_STALE_REQUEST 불수용(자동 원복·재호출·세션 확정 없음)"
+reset_tree; contract_accept_file "$TMP/contract.before-h.json"; consensus_pass
+# 범위 안 소스 변경만 있는 정상 턴은 지문에 걸리지 않는다(A 가 확인). projection 손편집은 기존 UNITS_MANIFEST_CHANGED 게이트가 먼저 멈춘다.
+pass "H. 워커 실행 중 정본(closure 레코드)·사용자 결정 원장 변경 → NATIVE_STALE_REQUEST 불수용(자동 원복·재호출·세션 확정 없음)"
 
 # ================= I. 워커 요청 대기 중 backend 변경 =================
 reset_tree
@@ -104,7 +108,7 @@ kplan=".agent-work/units/01-intake/check-plan.json"
 run; expect_req 01-intake worker NEW "K/unit01"
 idk="$(req_get '.request_id')"
 [ -f "$kplan" ] && jq -e '.unit_id=="01-intake" and .checks[0].status=="configured" and .checks[0].command=="true" and .checks[0].rule_sources=="unknown"' "$kplan" >/dev/null || fail "K: 요청 발행 전에 검사 계획이 만들어지지 않음"
-grep -q '^\[CHECK PLAN — ' "$(req_get '.prompt_path')" && grep -q "계획 파일: $kplan" "$(req_get '.prompt_path')" || fail "K: native payload 에 검사 계획 블록이 없음"
+grep -q '^\[CHECK PLAN — ' "$(req_get '.prompt_path')" && grep -q "Plan file: $kplan" "$(req_get '.prompt_path')" || fail "K: native payload 에 검사 계획 블록이 없음"
 k_plan="$(ksha "$kplan")"; k_prompt="$(req_get '.prompt_sha256')"; k_dispatch="$(req_get '.dispatch_sha256')"; k_before="$(cat .agent-work/units/01-intake/worker-before.tree)"; k_fp="$(req_get '.input_fingerprint')"
 run; expect_req 01-intake worker NEW "K/unit01 재실행"
 [ "$(req_get '.request_id')" = "$idk" ] && [ "$(req_count)" = 1 ] && [ "$(ksha "$kplan")" = "$k_plan" ] && [ "$(req_get '.prompt_sha256')" = "$k_prompt" ] && [ "$(req_get '.dispatch_sha256')" = "$k_dispatch" ] \
@@ -116,7 +120,7 @@ agentk="$SIM_LAST_AGENT"
 run; expect_req 02-drop worker RESUME "K/unit02"
 [ "$(ksha "$kplan")" = "$k_plan" ] && [ -f .agent-work/units/01-intake/done.json ] && [ "$(req_get '.resume_agent_id')" = "$agentk" ] || fail "K: 수용 pass 가 계획을 다시 썼거나 unit01 완료·세션 재개가 아님"
 grep -q '\[unit-check\] #0001 통과' "$TMP/run.log" && [ "$(jq -r '.status' .agent-work/units/01-intake/unit-check/last.json)" = PASS ] || fail "K: 수용 뒤 Unit 정적 검사가 종전 위치에서 돌지 않음"
-grep -q '계획 파일: .agent-work/units/02-drop/check-plan.json' "$(req_get '.prompt_path')" || fail "K: 다음 unit 의 요청이 그 unit 의 계획을 싣지 않음"
+grep -q 'Plan file: .agent-work/units/02-drop/check-plan.json' "$(req_get '.prompt_path')" || fail "K: 다음 unit 의 요청이 그 unit 의 계획을 싣지 않음"
 # 요청 발행 뒤 검사 설정 변경 → 수용 직전 입력 지문이 달라 불수용. 요청·계획 파일은 그대로, 새 요청·CLI 호출·세션 변경 없음
 idk2="$(req_get '.request_id')"; k_plan2="$(ksha .agent-work/units/02-drop/check-plan.json)"; : > "$MOCK_LOG"; : > "$CLI_LOG"
 SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "K: unit02 dispatch 실패"
@@ -180,12 +184,10 @@ l_stale "FAST_CHECK_TIMEOUT_SEC"
 kcfg UNIT_CHECK_CMD ""; kcfg UNIT_CHECK_POLICY_PATHS ""; kcfg CHECK_GUIDE_FILE ""; kcfg UNIT_CHECK_TIMEOUT_SEC "120"; kcfg FAST_CHECK_TIMEOUT_SEC "120"
 pass "L. 검사 입력 지문 — scope 안 정책 파일을 고친 워커 결과는 수용(지문 불변), scope 밖 정책 파일은 지문 포함·불수용, 무관한 파일은 지문 밖, 안내 문서 내용·두 제한 시간의 변경은 NATIVE_STALE_REQUEST"
 
-# ================= M. 구현 후 DOC_GAP 범위 확장 뒤 같은 Agent 의 RESUME =================
-# unit 02 native 워커가 범위 밖 파일이 필요한 미결정을 낸다 → 사용자 답(답 줄에 확인한 파일 목록) + 범위 확장 요청 → 러너가 manifest 를 확장하고
-# 검증자·디자이너 없이 같은 Agent 에 RESUME 요청 → 그 턴이 확장된 파일을 만들고 수용된다(NATIVE_STALE_REQUEST·WORKER_SESSION_MISMATCH 없음) → DONE.
+# ================= M. 구현 후 미결정(UNDECIDED) 뒤 같은 Agent 의 RESUME =================
+# unit 02 native 워커가 미결정을 낸다 → 체크포인트를 치운 뒤(사용자 결정의 계약 반영·범위 확장은 DOC_GAP 경로 — U05 의 journal 전환 뒤 그 경로로 되살린다) 재실행 →
+# 검증자·디자이너 없이 같은 Agent 에 RESUME 요청(규칙·문맥 full) → 수용(NATIVE_STALE_REQUEST·WORKER_SESSION_MISMATCH 없음) → DONE.
 reset_tree; [ ! -f .agent-work/doc-gap-resume.json ] || mv .agent-work/doc-gap-resume.json "$TMP/doc-gap-resume.before-M.json"
-cp .agent-work/feature-scope.json "$TMP/scope.before-M.json"; cp .agent-work/implementation-units.json "$TMP/units.before-M.json"
-cp .agent-work/decisions.md "$TMP/decisions.before-M.md"; cp .agent-work/approach.md "$TMP/approach.before-M.md"
 GAP_JSON='{"status":"UNDECIDED","undecided":[{"kind":"DOC_GAP","location":"src/u02.txt","paths":["src/u02.txt"],"decision_needed":"설정 위치 02","options":["범위 밖 설정 파일","코드 안"]}],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}'
 run; expect_req 01-intake worker NEW "M/unit01"
 SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "M: unit01 dispatch 실패"
@@ -193,29 +195,22 @@ agentm="$SIM_LAST_AGENT"
 run; expect_req 02-drop worker RESUME "M/unit02"
 sim_agent "$GAP_JSON" || fail "M: unit02(gap) dispatch 실패"
 run; [ "$RC" = 2 ] && [ "$(reason)" = UNDECIDED ] && [ "$(jq -r '.unit_id' .agent-work/doc-gap-resume.json)" = 02-drop ] || { tail -15 "$TMP/run.log"; fail "M: native 워커 gap 이 UNDECIDED 로 기록되지 않음 (rc $RC, $(status) / $(reason))"; }
-printf -- '- [USER-QUESTION][scope=impl][worker-gap=02-drop#1] 설정 위치 02 → 범위 밖 설정 파일 [scope-ext=02-drop:src/u02-extra.txt]\n' >> .agent-work/decisions.md
-printf '\n## 결정 02 (REQUIRED)\n설정은 src/u02-extra.txt 에 둔다.\n' >> .agent-work/approach.md
-jq -n --arg fp "$(jq -r .gap_impl_fingerprint .agent-work/doc-gap-resume.json)" '{version:1, gap_tag:"worker-gap=02-drop#1", gap_impl_fingerprint:$fp, unit_files:{"02-drop":["src/u02-extra.txt"]}}' > .agent-work/doc-gap-scope-extension.json
+mv .agent-work/doc-gap-resume.json "$TMP/doc-gap-resume.M.json"   # 체크포인트를 치운 상황
 : > "$CLI_LOG"
-run; expect_req 02-drop worker RESUME "M/확장 뒤 unit02"
-[ "$(req_get '.resume_agent_id')" = "$agentm" ] || fail "M: 확장 뒤 unit02 가 같은 Agent 재개가 아님"
-jq -e '.scope_extension.state == "APPLIED" and .next_step == "WORKER_PENDING"' .agent-work/doc-gap-resume.json >/dev/null || fail "M: 확장 적용·수리 기록이 아님: $(jq -c '{next_step, scope_extension:.scope_extension.state}' .agent-work/doc-gap-resume.json)"
-grep -q 'src/u02-extra.txt' "$(req_get '.prompt_path')" || fail "M: RESUME payload 에 확장된 파일이 없음"
-# G2-3(V3): UNDECIDED 수용 → 사용자 답 → 재실행의 재개 턴은 사슬이 없어 규칙·문맥 full(러너 (재)실행 뒤 첫 워커 턴)
-grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 러너 (재)실행 뒤 첫 워커 턴' "$(req_get '.prompt_path')" && ctx_block "$(req_get '.prompt_path')" | grep -q '"completed_units"' \
+run; expect_req 02-drop worker RESUME "M/답 뒤 unit02"
+[ "$(req_get '.resume_agent_id')" = "$agentm" ] || fail "M: 답 뒤 unit02 가 같은 Agent 재개가 아님"
+grep -q '^kind=RESUME$' "$(req_get '.prompt_path')" || fail "M: 재개 턴이 kind=RESUME 이 아님"
+# G2-3(V3): UNDECIDED 수용 → 재실행의 재개 턴은 사슬이 없어 규칙·문맥 full(러너 (재)실행 뒤 첫 워커 턴)
+grep -q '^\[RULES RECHECK — rules resent: first worker turn after a runner (re)start' "$(req_get '.prompt_path')" && ctx_block "$(req_get '.prompt_path')" | grep -q '"completed_units"' \
   && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 러너 (재)실행 뒤 첫 워커 턴' "$TMP/run.log" \
-  || fail "G2-3/M: UNDECIDED 답 뒤 재개 턴이 규칙·문맥 full 이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
-! grep -q '^codex validator\|^codex other' "$CLI_LOG" || fail "M: 확장 뒤 검증자·디자이너가 호출됨: $(cat "$CLI_LOG")"
-SIM_SIDE='echo "worker 02" >> src/u02.txt; echo "extra" > src/u02-extra.txt' sim_agent "$DONE_JSON" || fail "M: 확장 뒤 unit02 dispatch 실패"
+  || fail "G2-3/M: UNDECIDED 뒤 재개 턴이 규칙·문맥 full 이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
+! grep -q '^codex validator\|^codex other' "$CLI_LOG" || fail "M: 재개 뒤 검증자·디자이너가 호출됨: $(cat "$CLI_LOG")"
+SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "M: 재개 unit02 dispatch 실패"
 run; expect_req 03-reassign worker RESUME "M/unit03"
-[ -f .agent-work/units/02-drop/done.json ] && [ -f src/u02-extra.txt ] && ! grep -q 'NATIVE_STALE_REQUEST\|WORKER_SESSION_MISMATCH' "$TMP/run.log" || { tail -12 "$TMP/run.log"; fail "M: 확장 뒤 RESUME 결과가 수용되지 않음"; }
+[ -f .agent-work/units/02-drop/done.json ] && ! grep -q 'NATIVE_STALE_REQUEST\|WORKER_SESSION_MISMATCH' "$TMP/run.log" || { tail -12 "$TMP/run.log"; fail "M: 재개 RESUME 결과가 수용되지 않음"; }
 SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "M: unit03 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || { tail -15 "$TMP/run.log"; fail "M: DONE 이 아님 (rc $RC, $(status) / $(reason))"; }
 ! grep -q '^claude\|codex WORKER\|^codex validator' "$CLI_LOG" || fail "M: 워커 CLI·검증자가 불림: $(cat "$CLI_LOG")"
-[ "$(jq -r '.next_step' .agent-work/doc-gap-resume.json)" = RESOLVED ] || fail "M: doc-gap 이 RESOLVED 가 아님"
-pass "M. native unit 워커 gap → 답 줄 결속 + 범위 확장 → 검증자·디자이너 0회로 같은 Agent RESUME, 확장된 파일을 만든 결과 수용(NATIVE_STALE_REQUEST·세션 불일치 없음) → DONE"
-mv .agent-work/doc-gap-resume.json "$TMP/doc-gap-resume.after-M.json"
-cp "$TMP/scope.before-M.json" .agent-work/feature-scope.json; cp "$TMP/units.before-M.json" .agent-work/implementation-units.json
-cp "$TMP/decisions.before-M.md" .agent-work/decisions.md; cp "$TMP/approach.before-M.md" .agent-work/approach.md; mv src/u02-extra.txt "$TMP/u02-extra.after-M.txt"
+pass "M. native unit 워커 UNDECIDED → 체크포인트 정리 뒤 검증자·디자이너 0회로 같은 Agent RESUME(규칙·문맥 full), 결과 수용(NATIVE_STALE_REQUEST·세션 불일치 없음) → DONE"
 
 echo "[SMOKE OK] native worker guards (F·G·H·I·J·K·L·M)"

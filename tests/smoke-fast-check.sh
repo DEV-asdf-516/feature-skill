@@ -101,23 +101,17 @@ chmod +x tools/check.sh
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n' >> .agent-work/implementation.md
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/a.txt","src/규칙.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약(files src/a.txt·src/규칙.txt, targeted test argv = ["bash", "$TMP/bin/unit-test"]). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-fast-check"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-fast-check
+printf '%s\n' '#!/usr/bin/env bash' 'echo unit-test >> "$MOCK_LOG"' > "$TMP/bin/unit-test"
+contract_fixture_impl "$TMP/repo" smoke-fast-check "01-core:src/a.txt,src/규칙.txt:$TMP/bin/unit-test" && contract_fixture_accept "$TMP/repo" smoke-fast-check 1 || fail "픽스처: 계약 정본 수용 실패"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 export MOCK_LOG="$TMP/calls.log" MOCK_STATE="$TMP/mock-state" FEATURE_LIVE_TEE=1 MOCK_VALIDATOR_CONTRACT="$CONTRACT" MOCK_REVIEW_CONTRACT="$REVIEW_CONTRACT"
 mkdir -p "$MOCK_STATE"
-write_units() { # dir
-  cat > "$1/implementation-units.json" <<EOF
-{"version":1,"units":[
- {"id":"01-core","title":"core","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/a.txt","src/규칙.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"echo unit-test >> $MOCK_LOG"}
-]}
-EOF
-}
-write_units .agent-work
 
 # --- 공용 mock CLI (bin/claude 와 bin/codex 는 같은 스크립트) — 역할은 스키마 내용으로 판별한다 ---
 #   spec-review(blocking_issues) → 검증자 PASS / impl-review(issues) → 리뷰어(review-rc 플래그가 있으면 1회 REQUEST_CHANGES, 아니면 APPROVE)
@@ -166,7 +160,7 @@ case "$role" in
     echo "reviewer" >> "$MOCK_LOG"
     if [ -f "$MOCK_STATE/review-rc" ]; then
       rm -f "$MOCK_STATE/review-rc"
-      emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"REQUEST_CHANGES\",\"issues\":[{\"id\":\"R-01\",\"action\":\"FIX_CODE\",\"category\":\"CONTRACT_VIOLATION\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"approach.md:L1\"],\"code_refs\":[\"src/a.txt:L1-L1\"],\"reachable_scenario\":\"\",\"impact\":\"\",\"why_blocks_now\":\"x\",\"required_outcome\":\"y\",\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"fix_ref\":\"\",\"user_question\":\"\",\"options\":[]}]}"
+      emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"REQUEST_CHANGES\",\"issues\":[{\"id\":\"R-01\",\"action\":\"FIX_CODE\",\"category\":\"CONTRACT_VIOLATION\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"contract:IMP-001\"],\"code_refs\":[\"src/a.txt:L1-L1\"],\"reachable_scenario\":\"\",\"impact\":\"\",\"why_blocks_now\":\"x\",\"required_outcome\":\"y\",\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"fix_ref\":\"\",\"user_question\":\"\",\"options\":[]}]}"
     else
       emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"APPROVE\",\"issues\":[]}"
     fi
@@ -176,7 +170,8 @@ case "$role" in
     printf '%s' "$prompt" > "$MOCK_STATE/fixer-prompt.txt"
     echo "fixed by fixer" >> src/a.txt
     [ ! -f "$MOCK_STATE/fixer-violation" ] || echo "BAD token by fixer" >> src/a.txt
-    echo "- [fix round 1] R-01 ACCEPT: src/a.txt:L1" >> .agent-work/decisions.md
+    disp="$(printf '%s' "$prompt" | grep -o '[^ `]*fixer-dispositions-round-[0-9]*\.jsonl' | head -1)"   # 수정자 판정 파일(프롬프트의 ${DISPOSITIONS_FILE})
+    printf '{"issue_id":"R-01","disposition":"ACCEPT","reason":"src/a.txt:L1"}\n' >> "$disp"
     if [ "$cli" = codex ]; then echo ok; else printf '{"result":"ok",%s}\n' "$usage"; fi
     exit 0;;
 esac
@@ -220,6 +215,18 @@ cp "$TMP/bin/mock-cli" "$TMP/bin/claude"; cp "$TMP/bin/mock-cli" "$TMP/bin/codex
 
 fake_pass() { bash .claude/skills/feature/scripts/consensus-loop.sh "$1" > "$TMP/consensus-$1.log" 2>&1 || { cat "$TMP/consensus-$1.log"; fail "픽스처: $1 합의 PASS 체크포인트 생성 실패"; }; }
 fake_pass design; fake_pass impl
+mkdir -p "$TMP/seed" && cp .agent-work/feature-contract.json .agent-work/contract-state.json "$TMP/seed/" && { [ ! -f .agent-work/decisions.jsonl ] || cp .agent-work/decisions.jsonl "$TMP/seed/"; }   # 사례가 더한 결정·판정을 되돌릴 정본·state·원장 시드
+contract_seed() { # 테스트 환경 정리 — 정본·state·원장을 시드로, 남은 초안·gap 스냅샷을 지운다
+  cp "$TMP/seed/feature-contract.json" "$TMP/seed/contract-state.json" .agent-work/
+  if [ -f "$TMP/seed/decisions.jsonl" ]; then cp "$TMP/seed/decisions.jsonl" .agent-work/; else rm -f .agent-work/decisions.jsonl; fi
+  rm -f .agent-work/contract-draft.toon .agent-work/contract-draft.base .agent-work/contract-draft.rejection.json .agent-work/doc-gap-contract-base.json
+}
+user_answer() { # doc-gap-resume.json 첫 gap 에 답(원장 USER_DECISION) + 그 gap key 를 가진 DEC 초안(수용은 러너 G1)
+  local key kind question
+  key="$(jq -r '.gaps[0].key' .agent-work/doc-gap-resume.json)"; kind="$(jq -r '.gaps[0].link_kind' .agent-work/doc-gap-resume.json)"; question="$(jq -r '.gaps[0].question' .agent-work/doc-gap-resume.json)"
+  CONTRACT_FIXTURE_QUESTION="$question" CONTRACT_FIXTURE_ANSWER='follow rule' contract_fixture_decision "$TMP/repo" "$(contract_fixture_next_ud "$TMP/repo")" impl "$kind" "$key" \
+    && contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 "$key" || fail "픽스처: 사용자 결정·DEC 초안 작성 실패"
+}
 run_runner() { : > "$MOCK_LOG"; bash "$RUN" "$@" > "$TMP/run.log" 2>&1; echo $?; }
 reason() { jq -r '.reason' .agent-work/run-state.json; }
 status() { jq -r '.status' .agent-work/run-state.json; }
@@ -236,11 +243,11 @@ reset_tree() { # 소스·산출물·mock 플래그를 처음 상태로 (테스�
     .agent-work/.session-* .agent-work/worker-session.json .agent-work/usage.jsonl .agent-work/doc-gap-resume.json .agent-work/fast-check .agent-work/state.json \
     .agent-work/notify-done.sent .agent-work/live.log .agent-work/check-fix.pending.json .agent-work/.runner.lock .agent-work/doc-gap-resume.json.lost
   rm -f .agent-work/check-fix-* .agent-work/reviews/check-fix-* .agent-work/reviews/verify-*
-  : > .agent-work/decisions.md
+  contract_seed
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
   set_timeout 120
 }
-restore_approach() { git checkout -q -- src 2>/dev/null; printf '# approach\n' > .agent-work/approach.md; fake_pass impl; }
+restore_approach() { git checkout -q -- src 2>/dev/null; contract_seed; fake_pass impl; }   # 사례가 더한 결정·DEC 를 되돌리고 impl PASS 지문을 다시 만든다
 interrupted_running() { # 러너가 review 단계 실행 중에 죽은 상태의 재개 힌트(산출물은 그대로)
   jq '.stage="review" | .status="RUNNING" | .reason=null | .detail=null' .agent-work/run-state.json > .agent-work/run-state.json.tmp && mv .agent-work/run-state.json.tmp .agent-work/run-state.json
 }
@@ -451,9 +458,7 @@ rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] || fail "I2: UNDECIDED 기대(exit $rc, $(reason))"
 jq -e '.fast_check_retries==0' .agent-work/run-state.json >/dev/null || fail "I2: 미결정 반환이 수정 한도를 소모함"
 [ "$(calls reviewer)" -eq 0 ] || fail "I2: 미결정인데 리뷰어가 호출됨"
-tag="$(jq -r '.gaps[0].tag' .agent-work/doc-gap-resume.json)"; question="$(jq -r '.gaps[0].question' .agent-work/doc-gap-resume.json)"
-printf -- '- [USER-QUESTION][scope=impl][%s] %s → follow rule\n' "$tag" "$question" >> .agent-work/decisions.md
-printf '\n## 결정\n규칙을 따른다 [%s]\n' "$tag" >> .agent-work/approach.md
+user_answer
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "I2: 사용자 결정 뒤 DONE 기대(exit $rc, $(status)/$(reason))"
 [ "$(seq_all)" = "check|check-fix|check|reviewer|full-test|full-lint" ] || fail "I2: 사용자 결정 뒤 검사 → 수정 → 재검사 → 리뷰 순서가 아님: $(seq_all)"
@@ -543,12 +548,10 @@ jq -e '.next_step=="WAITING_USER" and .origin=="worker" and (.gaps|length)==1 an
   || fail "P: 미결정이 체크포인트로 복구되지 않음: $(cat .agent-work/doc-gap-resume.json 2>/dev/null)"
 [ "$(jq -r '.source_tree' .agent-work/doc-gap-resume.json)" = "$(cat .agent-work/check-fix-01-after.tree)" ] || fail "P: 복구된 체크포인트의 source tree 가 그 턴의 호출 후 tree 가 아님"
 jq -e '.active==false and .outcome=="UNDECIDED"' .agent-work/check-fix.pending.json >/dev/null && jq -e '.fast_check_retries==0' .agent-work/run-state.json >/dev/null || fail "P: 진행 기록·한도 상태 불일치"
-[ ! -f .agent-work/approved.fingerprint ] && [ ! -s .agent-work/decisions.md ] || fail "P: 사용자 답 없이 승인·결정이 생김"
+[ ! -f .agent-work/approved.fingerprint ] && { [ ! -f .agent-work/decisions.jsonl ] || ! jq -e 'select(.type=="USER_DECISION")' .agent-work/decisions.jsonl >/dev/null; } || fail "P: 사용자 답 없이 승인·결정이 생김"
 rc="$(run_runner)"   # 답 없이 재실행 — 여전히 사용자 대기
 [ "$rc" -eq 2 ] && [ "$(status)" = NEED_USER ] && [ "$(calls reviewer)" -eq 0 ] && [ "$(calls check-fix)" -eq 0 ] || fail "P: 답 없는 재실행이 사용자 대기가 아님(exit $rc, $(status)/$(reason)): $(seq_all)"
-tag="$(jq -r '.gaps[0].tag' .agent-work/doc-gap-resume.json)"; question="$(jq -r '.gaps[0].question' .agent-work/doc-gap-resume.json)"
-printf -- '- [USER-QUESTION][scope=impl][%s] %s → follow rule\n' "$tag" "$question" >> .agent-work/decisions.md
-printf '\n## 결정\n규칙을 따른다 [%s]\n' "$tag" >> .agent-work/approach.md
+user_answer
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(seq_all)" = "check|check-fix|check|reviewer|full-test|full-lint" ] || fail "P: 사용자 결정 뒤 검사 → 수정 → 재검사 → 리뷰가 아님(exit $rc, $(status)/$(reason)): $(seq_all)"
 jq -e '.fast_check_retries==1' .agent-work/run-state.json >/dev/null || fail "P: 복구된 미결정 턴이 한도를 소모했거나 수정 턴이 세어지지 않음"
@@ -644,10 +647,12 @@ rm -f "$MOCK_STATE"/*
 run_feature() { : > "$MOCK_LOG"; (cd "$SRC" && bash "$SRC/$RUN" --feature fc "$@") > "$TMP/run.log" 2>&1; echo $?; }
 rc="$(run_feature)"
 [ "$rc" -eq 3 ] && [ -d "$WT" ] || fail "J: 첫 실행 exit 3(DESIGN_MISSING) + worktree 생성 기대(exit $rc)"
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > "$WT/.agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n' >> "$WT/.agent-work/implementation.md"
-printf '{"version":1,"files":["src/a.txt","src/규칙.txt"],"new_file_roots":[]}\n' > "$WT/.agent-work/feature-scope.json"
-write_units "$WT/.agent-work"
+# worktree 에는 스킬 사본이 없다 — 초안만 쓰고 수용은 러너 G1 이 한다(DESIGN 초안 → design 합의 → IMPL 초안)
+J_SPEC="01-core:src/a.txt,src/규칙.txt:$TMP/bin/unit-test"
+contract_fixture_design "$WT" fc "$J_SPEC" || fail "J: worktree DESIGN 초안 작성 실패"
+rc="$(run_feature)"
+[ "$rc" -eq 3 ] && [ "$(jq -r .reason "$WT/.agent-work/run-state.json")" = IMPL_DOCS_MISSING ] || fail "J: DESIGN 초안 수용·design 합의 뒤 exit 3(IMPL_DOCS_MISSING) 기대(exit $rc, $(jq -r .reason "$WT/.agent-work/run-state.json"))"
+contract_fixture_impl "$WT" fc "$J_SPEC" || fail "J: worktree IMPL 초안 작성 실패"
 flag worker-violation; flag checkfix-noop
 rc="$(run_feature)"
 [ "$rc" -eq 2 ] && [ "$(jq -r .reason "$WT/.agent-work/run-state.json")" = FAST_CHECK_RETRIES_EXHAUSTED ] || fail "J: worktree 모드에서 FAST_CHECK_RETRIES_EXHAUSTED 기대(exit $rc, $(jq -r .reason "$WT/.agent-work/run-state.json"))"
@@ -660,5 +665,6 @@ grep -v 'BAD' "$WT/src/a.txt" > "$TMP/a.manual" && cat "$TMP/a.manual" > "$WT/sr
 rc="$(run_feature)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "check|reviewer|full-test|full-lint" ] && [ "$(cat "$MOCK_STATE/check-cwd")" = "$WT" ] || fail "J: 직접 수정 뒤 worktree 에서 검사 → 리뷰 → 테스트가 아님(exit $rc): $(seq_all)"
 pass "J: --feature worktree — 검사·산출물 모두 피처 worktree 기준, 원본 불변, 검사 실패 상태의 finalize 거부, 수정 뒤 재개 → DONE"
+for d in "$TMP/repo/.agent-work" "$WT/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 echo "[SMOKE DONE] tests/smoke-fast-check.sh — 임시 디렉터리: $TMP"

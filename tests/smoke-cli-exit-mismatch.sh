@@ -12,13 +12,13 @@
 #   B. worker: 결과 없음/깨짐 + 변경 + non-zero → WORKER_OUTCOME_UNCERTAIN, 변경 보존(원복 없음), 같은 명령 재실행 시 워커 0회,
 #      사용자가 호출 전 tree 로 복구한 뒤에만 워커 재호출
 #   C. worker: 결과 없음 + non-zero + 변경 없음 → 기존 실행 실패(ENV_ERROR), 재실행 시 워커 재호출 허용
-#   D. designer: 문서 수정 + exit non-zero → 디자이너 1회, 재호출 없음, 다음 체크포인트 VALIDATOR_PENDING, 검증자가 실제 판정 / 변경 없음 → 기존 실패(DESIGNER_PENDING 유지)
+#   D. designer: candidate·disposition 수정(수용됨) + exit non-zero → 디자이너 1회, 재호출 없음, 다음 체크포인트 VALIDATOR_PENDING, 검증자가 실제 판정 / 변경 없음 → 기존 실패(DESIGNER_PENDING 유지)
 #   E. fixer: 코드 수정 + exit non-zero → 수정자 1회, 재호출 없음, 다음 체크포인트 REVIEWER_PENDING, 리뷰어가 실제 판정 / 변경 없음 → 기존 실패(FIXER_PENDING 유지)
 #   F. 기존 안전 게이트 우선: non-zero + 유효 결과와 동시에 index 변경 / scope 위반 / 기준선 변조 / manifest 변경 → CLI mismatch 복구보다 먼저 보고, anomaly 기록 없음
 #   G. read-only(검증자 codex): exit 1 이어도 이번 호출의 -o 결과가 있으면 사용 / 결과 없으면 실패(이전 $out 이 있어도 결과로 오인하지 않음) /
 #      같은 JSON 을 두 번 연속 써도 두 번째도 새 결과 / 문법상 JSON 이지만 계약 위반이면 caller 검사에서 실패
 #   H. designer: 합의 문서 밖 source 파일 변경(rc 0 / rc non-zero 모두) → DESIGNER_SCOPE_VIOLATION, 원복 없음, 검증자로 넘기지 않음,
-#      재실행은 모델 0회로 재중단, 호출 전 tree 복구 후에만 재개
+#      candidate 미수용, 재실행은 모델 0회로 재중단, 호출 전 tree 복구 후에만 재개(디자이너 다시 1회)
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,15 +43,13 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src/gen && echo "base 01" > src/u01.txt && echo "outside base" > src/outside.txt && echo "existing" > src/gen/existing.txt   # existing.txt: new_file_roots 아래 기준선 파일(사례 F baseline)
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":["src/gen/"]}\n' > .agent-work/feature-scope.json
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":["src/gen/"]},"references":["implementation.md#01"],"targeted_test":"echo test-01 >> $TMP/calls.log"}
-]}
-EOF
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약(files src/u01.txt + NEW_FILE_ROOT src/gen/, targeted test argv = ["bash", "$TMP/bin/test-01"]). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-cli-exit"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-cli-exit
+printf '%s\n' '#!/usr/bin/env bash' "echo test-01 >> $TMP/calls.log" > "$TMP/bin/test-01"
+contract_fixture_json smoke-cli-exit IMPL "01-intake:src/u01.txt,src/gen/:$TMP/bin/test-01" > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" smoke-cli-exit 1 || fail "픽스처: 계약 정본 수용 실패"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 LOOP=".claude/skills/feature/scripts/consensus-loop.sh"
 REVIEW_LOOP=".claude/skills/feature/scripts/impl-review-loop.sh"
@@ -123,8 +121,12 @@ EOF
 # --- fake claude ---
 #   --tools(리뷰어): FAKE_REVIEW_DIR 가 있으면 호출 횟수 n 에 따라 review-$n.json(내용 CRASH 면 exit 1, 출력 없음), 없으면 APPROVE
 #   --permission-mode + 스키마 없음(디자이너/수정자): FAKE_EDIT_CMD 실행 후 exit ${FAKE_EDIT_RC:-0}
+#     FAKE_EDIT_CMD 안에서 쓰는 도우미: cand_edit <표지> = 최신 디자이너 candidate 의 DES 문장 끝에 표지를 붙인다 / cand_accept = 그 candidate 의 disposition 파일에 B-01 ACCEPT
 cat > "$TMP/bin/claude" <<'EOF'
 #!/usr/bin/env bash
+cand_file() { ls -t .agent-work/reviews/designer-candidate-*.toon | head -1; }
+cand_edit() { local c; c="$(cand_file)"; sed "s/\(statement: Unit 01-intake.*\)$/\1 $1/" "$c" > "$c.tmp" && mv "$c.tmp" "$c"; }
+cand_accept() { local c; c="$(cand_file)"; printf '{"issue_id":"B-01","disposition":"ACCEPT","reason":"fixed"}\n' >> "$(dirname "$c")/$(basename "$c" .toon | sed 's/designer-candidate-/designer-dispositions-/').jsonl"; }
 is_reviewer=0; is_editor=0; schema=""
 while [ "$#" -gt 0 ]; do case "$1" in --tools) is_reviewer=1; shift 2;; --permission-mode) is_editor=1; shift 2;; --json-schema) schema="$2"; shift 2;; -p) shift;; --session-id|--resume|--model|--effort|--output-format|--allowedTools|--disallowedTools|--append-system-prompt) shift 2;; *) shift;; esac; done
 usage='"session_id":"fake","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}'
@@ -152,6 +154,7 @@ fake_pass() { # design|impl — 가짜 검증자(기본 모드)가 PASS 를 -o �
   bash "$LOOP" "$1" > "$TMP/consensus-$1.log" 2>&1 || { cat "$TMP/consensus-$1.log"; fail "픽스처: $1 합의 PASS 체크포인트 생성 실패"; }
 }
 fake_pass design; fake_pass impl
+mkdir -p "$TMP/seed" && cp .agent-work/feature-contract.json .agent-work/contract-state.json "$TMP/seed/" && { [ ! -f .agent-work/decisions.jsonl ] || cp .agent-work/decisions.jsonl "$TMP/seed/"; }   # 합의 사례(G·H·D)가 고친 정본·원장을 되돌릴 시드
 run_runner() { : > "$MOCK_LOG"; bash "$RUN" > "$TMP/run.log" 2>&1; echo $?; }
 reason() { jq -r '.reason' .agent-work/run-state.json; }
 status() { jq -r '.status' .agent-work/run-state.json; }
@@ -253,12 +256,18 @@ rc="$(FAKE_WORKER_MODE=valid FAKE_WORKER_RC=1 FAKE_WORKER_EXTRA=manifest run_run
 [ "$rc" -eq 2 ] && [ "$(reason)" = SCOPE_MANIFEST_CHANGED ] || { tail -20 "$TMP/run.log"; fail "F(manifest): SCOPE_MANIFEST_CHANGED 기대, 실제 $rc/$(reason)"; }
 grep -q 'CLI_EXIT_STATUS_MISMATCH' "$TMP/run.log" && fail "F(manifest): manifest 변경보다 mismatch 복구가 먼저 나옴"
 [ "$(anomalies)" -eq 0 ] || fail "F: 안전 위반 경로에서 anomaly 가 기록됨"
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":["src/gen/"]}\n' > .agent-work/feature-scope.json   # manifest 원복(테스트 정리)
+( source "$LOADER" && contract_project .agent-work ) > /dev/null || fail "F: projection 원복 실패"   # manifest 원복(테스트 정리) — 정본에서 다시 projection
 fake_pass impl
 pass "F: non-zero + 유효 결과라도 index → manifest → 기준선 → scope 위반이 먼저 보고되고 anomaly 는 기록되지 않음"
 
 # ===== 사례 G: read-only 검증자(codex) exit 1 — 이번 호출의 -o 결과가 있으면 사용, 없으면 실패, stale 파일은 결과가 아님 =====
-reset_consensus() { rm -rf .agent-work/designer-scope.guard.json .agent-work/consensus-design.json .agent-work/reviews/validator-design-round-*.json .agent-work/reviews/docs-* .agent-work/usage.jsonl .agent-work/cli-anomalies.jsonl; : > .agent-work/decisions.md; printf '# design\n' > .agent-work/design.md; rm -f "$MOCK_STATE"/*.n; : > "$MOCK_LOG"; }
+reset_consensus() { # 테스트 환경 정리 — 정본·state·원장을 시드로, design 합의 산출물(체크포인트·리뷰·candidate·disposition·스냅샷)을 지운다
+  rm -rf .agent-work/designer-scope.guard.json .agent-work/consensus-design.json .agent-work/reviews/validator-design-round-*.json .agent-work/reviews/docs-* \
+    .agent-work/reviews/designer-*design-round-*.agent-work/reviews/contract-snapshot-design-round-* .agent-work/state.json .agent-work/usage.jsonl .agent-work/cli-anomalies.jsonl
+  cp "$TMP/seed/feature-contract.json" "$TMP/seed/contract-state.json" .agent-work/
+  if [ -f "$TMP/seed/decisions.jsonl" ]; then cp "$TMP/seed/decisions.jsonl" .agent-work/; else rm -f .agent-work/decisions.jsonl; fi
+  rm -f "$MOCK_STATE"/*.n; : > "$MOCK_LOG"
+}
 reset_consensus
 FAKE_VALIDATOR_MODE=pass-exit1 bash "$LOOP" design > "$TMP/loop.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] || { tail -20 "$TMP/loop.log"; fail "G(pass-exit1): 결과 JSON 이 있는데 검증자 exit 1 로 실패 ($rc)"; }
@@ -292,14 +301,14 @@ FAKE_VALIDATOR_MODE=badjson-exit1 bash "$LOOP" design > "$TMP/loop.log" 2>&1; rc
 [ ! -f .agent-work/consensus-design.json ] || ! jq -e '.next_step=="PASS"' .agent-work/consensus-design.json >/dev/null 2>&1 || fail "G(badjson): PASS 체크포인트가 생김"
 pass "G: read-only codex exit 1 → 이번 -o 결과 있으면 사용(anomaly·usage raw 보존) / 없으면 실패·이전 파일 미사용 / 동일 JSON 재출력도 새 결과 / 계약 위반 JSON 은 caller 에서 실패"
 
-blocker_h='{"id":"B-01","action":"REVISE_DOC","category":"CONTRACT_GAP","change_relation":"NEW","evidence_type":"DIRECT_MISMATCH","basis_refs":["design.md:L1"],"conflict_refs":["design.md:L1"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}'
+blocker_h='{"id":"B-01","action":"REVISE_DOC","category":"REQUIREMENT_MISSING","change_relation":"INTRODUCED_BY_FEATURE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:REQ-001"],"conflict_refs":["contract:DES-001"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}'
 # ===== 사례 H: designer 가 합의 문서 밖 source 파일을 변경 → DESIGNER_SCOPE_VIOLATION (rc 0 / rc 5), 원복·재호출·검증자 전달 없음 =====
 for drc in 0 5; do
   reset_consensus; git checkout -q -- src
   printf '%s' "$blocker_h" | jq -c --argjson v "$CONTRACT" '{schema_version:$v,verdict:"BLOCK",blocking_issues:[.]}' > "$MOCK_STATE/validator-1.json"
   printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}\n' "$CONTRACT" > "$MOCK_STATE/validator-2.json"
-  # rc 0: source 만 변경(문서 불변) / rc 5: 문서 + source 변경 — 어느 쪽이든 source 변경이 먼저 잡혀야 한다
-  doc_edit='true'; [ "$drc" -eq 0 ] || doc_edit='echo revised >> .agent-work/design.md'
+  # rc 0: source 만 변경(candidate 불변) / rc 5: candidate·disposition + source 변경 — 어느 쪽이든 source 변경이 먼저 잡혀야 한다
+  doc_edit='true'; [ "$drc" -eq 0 ] || doc_edit='cand_edit Revised; cand_accept'
   FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD="$doc_edit; echo 'designer leak' >> src/u01.txt" FAKE_EDIT_RC=$drc bash "$LOOP" design > "$TMP/loop-h.log" 2>&1; rc=$?
   [ "$rc" -eq 2 ] || { tail -20 "$TMP/loop-h.log"; fail "H(rc $drc): exit 2 기대, 실제 $rc"; }
   [ "$(jq -r .status .agent-work/state.json)" = DESIGNER_SCOPE_VIOLATION ] || fail "H(rc $drc): state.json 이 DESIGNER_SCOPE_VIOLATION 이 아님"
@@ -308,6 +317,7 @@ for drc in 0 5; do
   jq -e '.active==true and .target=="design"' .agent-work/designer-scope.guard.json >/dev/null || fail "H(rc $drc): designer-scope 가드가 없음"
   jq -e '.round==1 and .next_step=="DESIGNER_PENDING"' .agent-work/consensus-design.json >/dev/null || fail "H(rc $drc): 체크포인트가 VALIDATOR_PENDING 등으로 넘어감: $(cat .agent-work/consensus-design.json)"
   grep -q 'CLI_EXIT_STATUS_MISMATCH' "$TMP/loop-h.log" && fail "H(rc $drc): source 변경이 mismatch 복구로 처리됨"
+  cmp -s .agent-work/feature-contract.json "$TMP/seed/feature-contract.json" || fail "H(rc $drc): scope 위반인데 디자이너 candidate 가 정본에 수용됨"
   # 아무것도 고치지 않고 재실행 → 모델 호출 0회, 같은 사유
   : > "$MOCK_LOG"
   FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='echo AGAIN >> src/u01.txt' FAKE_EDIT_RC=0 bash "$LOOP" design > "$TMP/loop-h2.log" 2>&1; rc=$?
@@ -320,25 +330,25 @@ for drc in 0 5; do
   [ "$rc" -eq 2 ] && [ "$(reason)" = DESIGNER_SCOPE_VIOLATION ] || { tail -10 "$TMP/run-h.log"; fail "H(rc $drc): 러너가 NEED_USER/DESIGNER_SCOPE_VIOLATION 을 내지 않음 ($rc/$(reason))"; }
   [ ! -s "$MOCK_LOG" ] || fail "H(rc $drc): 러너 재실행에서 모델이 호출됨"
   # 사용자가 호출 전 tree 로 복구 → 가드 해제 → round 2 PASS.
-  #   문서 불변(rc 0 변형): 디자이너가 다시 돈다(1회). 문서 변경(rc 5 변형): 기존 재개 규칙(디자이너 호출 중 문서 변경 흔적)대로 디자이너 0회, 검증자로.
+  #   scope 위반이면 candidate 를 수용하지 않으므로(design 4.8 — 소스 tree guard 가 수용보다 먼저) 두 변형 모두 정본·disposition 불변이다 → 디자이너가 다시 돈다(1회).
   git checkout -q "$(jq -r .expected .agent-work/designer-scope.guard.json)" -- src
   : > "$MOCK_LOG"
-  FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='echo revised2 >> .agent-work/design.md' FAKE_EDIT_RC=0 bash "$LOOP" design > "$TMP/loop-h3.log" 2>&1; rc=$?
-  expect_editor=1; [ "$drc" -eq 0 ] || expect_editor=0
-  [ "$rc" -eq 0 ] && [ "$(calls editor)" -eq "$expect_editor" ] && [ "$(calls validator)" -eq 1 ] || { tail -20 "$TMP/loop-h3.log"; fail "H(rc $drc): 복구 후 재개 불일치 (rc $rc, 기대 editor $expect_editor: $(paste -sd'|' "$MOCK_LOG"))"; }
+  FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='cand_edit Revised2; cand_accept' FAKE_EDIT_RC=0 bash "$LOOP" design > "$TMP/loop-h3.log" 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(calls editor)" -eq 1 ] && [ "$(calls validator)" -eq 1 ] || { tail -20 "$TMP/loop-h3.log"; fail "H(rc $drc): 복구 후 재개 불일치 (rc $rc, 기대 editor 1: $(paste -sd'|' "$MOCK_LOG"))"; }
+  grep -q 'Revised2' .agent-work/feature-contract.json || fail "H(rc $drc): 복구 후 디자이너 candidate 가 수용되지 않음"
   [ "$(jq -r .active .agent-work/designer-scope.guard.json)" = false ] || fail "H(rc $drc): 복구 후 가드가 비활성화되지 않음"
 done
 pass "H: 디자이너 source 변경(rc 0/5) → DESIGNER_SCOPE_VIOLATION, 원복·재호출·검증자 전달 없음, 미복구 재실행(루프·러너) 모델 0회, 복구 후 재개"
 reset_consensus; git checkout -q -- src; fake_pass design
 
 # ===== 사례 D: designer 문서 수정 + exit non-zero → 디자이너 1회, 재호출 없음, 다음 체크포인트 VALIDATOR_PENDING, 검증자가 판정 =====
-blocker='{"id":"B-01","action":"REVISE_DOC","category":"CONTRACT_GAP","change_relation":"NEW","evidence_type":"DIRECT_MISMATCH","basis_refs":["design.md:L1"],"conflict_refs":["design.md:L1"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}'
+blocker='{"id":"B-01","action":"REVISE_DOC","category":"REQUIREMENT_MISSING","change_relation":"INTRODUCED_BY_FEATURE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:REQ-001"],"conflict_refs":["contract:DES-001"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}'
 printf '%s' "$blocker" | jq -c --argjson v "$CONTRACT" '{schema_version:$v,verdict:"BLOCK",blocking_issues:[.]}' > "$MOCK_STATE/validator-1.json"
 printf 'CRASH' > "$MOCK_STATE/validator-2.json"
 printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}\n' "$CONTRACT" > "$MOCK_STATE/validator-3.json"
 reset_consensus
-# 1차: 검증자 BLOCK → 디자이너(문서+decisions 수정, exit 5) → 검증자 round 2 는 crash(exit 1, 출력 없음) → 루프 exit 1, 체크포인트 round 2 / VALIDATOR_PENDING
-FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='echo revised >> .agent-work/design.md; echo "- [round 1] B-01 ACCEPT" >> .agent-work/decisions.md' FAKE_EDIT_RC=5 \
+# 1차: 검증자 BLOCK → 디자이너(candidate + disposition 수정, exit 5) → 검증자 round 2 는 crash(exit 1, 출력 없음) → 루프 exit 1, 체크포인트 round 2 / VALIDATOR_PENDING
+FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='cand_edit Revised; cand_accept' FAKE_EDIT_RC=5 \
   bash "$LOOP" design > "$TMP/loop.log" 2>&1; rc=$?
 [ "$rc" -eq 1 ] || { tail -20 "$TMP/loop.log"; fail "D: 1차 exit 1(검증자 round 2 crash) 기대, 실제 $rc"; }
 [ "$(calls editor)" -eq 1 ] || fail "D: 디자이너 호출이 1회가 아님 ($(calls editor))"
@@ -348,14 +358,14 @@ grep -q '디자이너 실행 실패' "$TMP/loop.log" && fail "D: 문서가 바�
 jq -e '.round==2 and .next_step=="VALIDATOR_PENDING"' .agent-work/consensus-design.json >/dev/null || fail "D: 체크포인트가 round 2 / VALIDATOR_PENDING 이 아님: $(cat .agent-work/consensus-design.json)"
 jq -e '.role=="DESIGNER" and .cli=="claude" and .raw_exit_code==5 and .recovery=="FORWARD_TO_VALIDATOR"' .agent-work/cli-anomalies.jsonl >/dev/null || fail "D: anomaly 행 불일치: $(cat .agent-work/cli-anomalies.jsonl)"
 [ "$(jq -r 'select(.role=="DESIGNER") | [.exit_code,.success] | @csv' .agent-work/usage.jsonl)" = "5,false" ] || fail "D: usage 디자이너 행이 raw exit 5/false 가 아님"
-grep -q revised .agent-work/design.md || fail "D: 디자이너 변경이 보존되지 않음"
+grep -q 'Revised' .agent-work/feature-contract.json || fail "D: 디자이너 변경이 보존되지 않음"
 # 2차 재실행: 디자이너 재호출 없이 검증자 round 2 만 → PASS
 : > "$MOCK_LOG"
-FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='echo AGAIN >> .agent-work/design.md' FAKE_EDIT_RC=0 bash "$LOOP" design > "$TMP/loop2.log" 2>&1; rc=$?
+FAKE_VALIDATOR_MODE=seq FAKE_EDIT_CMD='cand_edit AGAIN; cand_accept' FAKE_EDIT_RC=0 bash "$LOOP" design > "$TMP/loop2.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] || { tail -20 "$TMP/loop2.log"; fail "D: 재실행 exit 0(round 2 PASS) 기대, 실제 $rc"; }
 [ "$(calls editor)" -eq 0 ] || fail "D: 재실행에서 디자이너가 다시 호출됨"
 [ "$(calls validator)" -eq 1 ] || fail "D: 재실행 검증자 호출이 1회가 아님"
-grep -q AGAIN .agent-work/design.md && fail "D: 같은 디자이너 편집이 반복됨"
+grep -q AGAIN .agent-work/feature-contract.json && fail "D: 같은 디자이너 편집이 반복됨"
 jq -e '.round==2 and .next_step=="PASS"' .agent-work/consensus-design.json >/dev/null || fail "D: 최종 체크포인트가 round 2 PASS 가 아님"
 # 변경 없음 + exit non-zero → 기존 실패, DESIGNER_PENDING 유지(같은 디자이너 재실행이 안전)
 reset_consensus
@@ -376,14 +386,15 @@ git checkout -q -- src/u01.txt
 echo "worker edit" >> src/u01.txt
 cp .agent-work/feature-scope.json .agent-work/feature-scope.lock.json
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' > .agent-work/worker-result.json
-review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
+review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
+FIX_ACCEPT="echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}' >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl"   # 수정자 판정 파일(이번 attempt·round)
 export FAKE_REVIEW_DIR="$TMP/side"
 printf '%s' "$review_issue" | jq -c --argjson v "$REVIEW_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[.]}' > "$TMP/side/review-1.json"
 printf 'CRASH' > "$TMP/side/review-2.json"
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$TMP/side/review-3.json"
 : > "$MOCK_LOG"; rm -f "$MOCK_STATE"/*.n .agent-work/cli-anomalies.jsonl .agent-work/usage.jsonl
 # 1차: 리뷰어 REQUEST_CHANGES → 수정자(코드 수정, exit 3) → 리뷰어 round 2 crash → 루프 exit 1, 체크포인트 round 2 / REVIEWER_PENDING
-FAKE_EDIT_CMD='echo fixed >> src/u01.txt; echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md' FAKE_EDIT_RC=3 bash "$REVIEW_LOOP" > "$TMP/review.log" 2>&1; rc=$?
+FAKE_EDIT_CMD="echo fixed >> src/u01.txt; $FIX_ACCEPT" FAKE_EDIT_RC=3 bash "$REVIEW_LOOP" > "$TMP/review.log" 2>&1; rc=$?
 [ "$rc" -eq 1 ] || { tail -20 "$TMP/review.log"; fail "E: 1차 exit 1(리뷰어 round 2 crash) 기대, 실제 $rc"; }
 [ "$(calls editor)" -eq 1 ] || fail "E: 수정자 호출이 1회가 아님 ($(calls editor))"
 [ "$(calls reviewer)" -eq 2 ] || fail "E: 리뷰어 호출이 2회가 아님 ($(calls reviewer))"
@@ -409,6 +420,7 @@ jq -e '.next_step=="FIXER_PENDING" and .round==1' .agent-work/review-impl.json >
 [ "$(anomalies)" -eq 0 ] || fail "E(no-mut): anomaly 가 기록됨"
 unset FAKE_REVIEW_DIR
 pass "E: 수정자 코드 수정 + exit 3 → 1회 호출·재호출 없음·REVIEWER_PENDING·리뷰어 판정(FORWARD_TO_REVIEWER) / 변경 없음 → 기존 실패"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "[SMOKE OK] CLI 종료코드 ≠ 의미적 완료 스모크 전체 통과"

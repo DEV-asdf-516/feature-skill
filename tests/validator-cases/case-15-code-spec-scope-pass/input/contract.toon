@@ -1,0 +1,127 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,계정의 잔액을 돌려주는 `Ledger.balance(accountId)` 를 추가한다. 잔액은 그 계정 entries 의 amount 합이다.
+    SRC-002,USER_REQUEST,"`src/Ledger.java`, `src/test/LedgerTest.java`"
+    SRC-003,USER_REQUEST,기존 `audit` 로그 형식·저장 방식 변경 없음. `entries` 의 기존 동작 변경 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add Ledger.balance(accountId) that returns an account's balance. The balance is the sum of amount over the account's entries.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/Ledger.java and src/test/LedgerTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: The existing audit log format and storage do not change. The existing behavior of entries does not change.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Ledger.balance(long accountId) returns, as a long, the sum of amount over the items that entries(accountId) returns."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: An unknown account or empty entries gives 0 (relies on the existing behavior that entries returns an empty list).
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: balance does not call audit (out of scope).
+      basis_refs[1]: REQ-003
+      evidence: []
+    - id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: no sorting, no currency conversion and no overflow handling. The audit log format stays as is."
+      basis_refs[1]: REQ-003
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "amount [10, -3, 5]."
+      observable: 12.
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown account.
+      observable: 0.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/Ledger.java,Add balance.
+        EXACT_FILE,src/test/LedgerTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/Ledger.java,balance,ADD,public long balance(long accountId)
+      responsibility: Account balance.
+      behavior: "Adds balance. The existing entries (src/Ledger.java:L8-L8), audit (src/Ledger.java:L9-L9) and auditLog (src/Ledger.java:L10-L10) stay as is."
+      evidence[3]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Ledger.java,8,8,entries returns the entries of the account or an empty list.,entries
+        FACT,src/Ledger.java,9,9,audit appends a message to the audit log.,audit
+        FACT,src/Ledger.java,10,10,auditLog returns the audit log text.,auditLog
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "balance_sumsAmounts: account 1 with amount [10, -3, 5]."
+      observable_assertion: 12.
+      setup_boundary: "Inject fixed entries with new Ledger(Map.of(1L, List.of(...))). Test-internal helpers and local structure are not specified."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "balance_unknownAccount_returnsZero: an account without entries."
+      observable_assertion: 0.
+      setup_boundary: "Inject fixed entries with new Ledger(Map.of(1L, List.of(...))). Test-internal helpers and local structure are not specified."
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Summation: balance calls entries(accountId) (src/Ledger.java:L8-L8) once, sums the amount of those items and returns it. No new class, shared helper or separate state structure."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Ledger.java,8,8,entries returns the entries of the account.,entries
+      reuse:
+        choice: REUSE
+        symbol: Ledger.entries
+        candidates_checked[1]: Ledger.entries
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: "Empty account: relies on the existing behavior that entries returns an empty list (src/Ledger.java:L8-L8), giving 0. No separate branch."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Ledger.java,8,8,entries returns List.of() for an unknown account.,entries
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-ledger-balance
+    title: Ledger balance
+    goal: Add Ledger.balance. Done when both tests pass. No change outside the two files above.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",LedgerTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-004

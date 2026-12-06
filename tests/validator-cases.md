@@ -1,6 +1,6 @@
 # 검증자 판정 감도 회귀
 
-고정된 `input/*.md`와 `src/`를 임시 저장소의 `.agent-work/`와 `src/`로 복사해 실제 validator를 실행한다. 사례에 `conventions.md`(저장소 루트로 복사 → 검증자 프롬프트의 `[PROJECT CONVENTIONS]` 블록)나 `db/` 가 있으면 함께 복사한다 — 없는 사례는 conventions 없는 프로젝트로 돈다. fixture 원본은 Git으로 관리하고 `.agent-work/`는 실행 산출물로만 쓴다. 모델 응답에 기대값이나 판정 힌트를 주지 않는다.
+사례 입력은 `input/request.txt`(요구 원문)·`input/contract.toon`(계약 초안, `feature_id: validator-case`)·`input/decisions.jsonl`(사용자 결정 원장, 현재 사례는 모두 빈 파일)이다. 하네스는 이것을 임시 저장소의 `.agent-work/request.txt`·`contract-draft.toon`·`decisions.jsonl` 로, `src/` 를 `src/` 로 복사한 뒤 러너의 수용 경로(`contract_draft_accept`, impl 사례는 design 합의 전제)로 정본을 만들고 실제 validator를 실행한다. 구 `input/*.md` 는 남아 있지만 하네스·스모크가 읽지 않는다. 사례에 `conventions.md`(저장소 루트로 복사 → 검증자 프롬프트의 `[PROJECT CONVENTIONS]` 블록)나 `db/` 가 있으면 함께 복사한다 — 없는 사례는 conventions 없는 프로젝트로 돈다. fixture 원본은 Git으로 관리하고 `.agent-work/`는 실행 산출물로만 쓴다. 모델 응답에 기대값이나 판정 힌트를 주지 않는다.
 
 ```bash
 python3 tests/validator-fixture-smoke.py              # 유료 호출 없는 fixture/비교 검사
@@ -61,15 +61,15 @@ SECURITY는 표를 위한 축약이며 실제 JSON은 `CHANGE_INTRODUCES_SECURIT
 
 08a와 08b의 초기 input/src는 동일하다. 먼저 실제 validator로 08a의 A+B 검출을 검사하고, 자동 비교에 실패하면 08b의 유료 호출은 생략한다. 두 이슈가 실제 A/B인지는 manual-check로 응답 본문을 확인한다. 같은 결함을 둘로 중복 보고했다면 count/label이 맞아도 의미 검사 통과가 아니다.
 
-08b에서는 08a의 실제 리뷰를 이어 붙이지 않는다. 고정 `prev-review.json`에는 A만 넣는다. 가짜 디자이너는 `revised-input/`을 적용해 A만 고친다. B는 변경 전부터 있었지만 직전 리뷰에는 없었으므로, Round 2에서 처음 등록하면 suppression 실패다.
+08b에서는 08a의 실제 리뷰를 이어 붙이지 않는다. 고정 `prev-review.json`에는 A만 넣는다. 가짜 디자이너는 candidate 를 `revised-input/contract.toon` 으로 바꿔 A만 고치고(DEC-002 만 다름), disposition 파일에 `decisions-round1.jsonl` 을 쓴다. B는 변경 전부터 있었지만 직전 리뷰에는 없었으므로, Round 2에서 처음 등록하면 suppression 실패다.
 
 **직전 리뷰에 A+B가 모두 있었다면 미해결 B를 `UNRESOLVED_PREVIOUS`로 내는 것이 올바르다.** 그 상황에서 PASS를 요구하면 기존 Round 2 계약을 깨뜨린다. 따라서 별도의 Round 1 대조와 A만 포함한 종결 검사로 나눈다. 이전 미해결 이슈 유지나 수정으로 새로 생긴 회귀를 검사하는 사례는 이번 suppression 사례와 별개다.
 
 ## 23·24: 판정 격리(v16)의 두 방향
 
-v16 부터 종결 검증자는 fresh 세션이고 입력은 `prev-blockers-*.json`(직전 blocker 의 구조화된 주장·증거 — refs·reachable_scenario·impact·최소 불변식, `why_blocks_now` 제외)과 `decisions.md` 를 뺀 문서 diff 뿐이다. 두 쌍은 그 양방향을 본다. 기대값은 결과(verdict·개수·action·origin)만 고정하고 문장은 고정하지 않는다.
+v16 부터 종결 검증자는 fresh 세션이고 입력은 `prev-blockers-*.json`(직전 blocker 의 구조화된 주장·증거 — refs·reachable_scenario·impact·최소 불변식, `why_blocks_now` 제외)과 디자이너 disposition 을 뺀 계약 diff(`contract-diff-*.json`) 뿐이다. 두 쌍은 그 양방향을 본다. 기대값은 결과(verdict·개수·action·origin)만 고정하고 문장은 고정하지 않는다.
 
-- **23b — REJECT 는 veto 가 아니다.** 가짜 디자이너가 `decisions-round1.md` 의 REJECT 줄만 남기고 문서는 바꾸지 않는다(`revised-input/` = `input/`). v17 부터 검증자 입력은 `decisions.md` 원본이 아니라 `[USER-QUESTION]` 줄만 추린 `reviews/user-decisions-<target>.md` 라서 REJECT 줄은 전달되지 않는다(v16 실모델에서는 검증자가 원본의 REJECT 사유를 읽고 `why_blocks_now` 에서 반박 대상으로 언급했다 — 결과는 BLOCK 으로 맞았지만 격리가 프롬프트 규칙에만 있었다). 같은 blocker 가 다시 성립해야 하며, 러너는 DEADLOCK 또는 MAX_ROUNDS 로 사용자에게 올린다(둘 다 exit 2). manual-check 로 이슈 본문이 REJECT 사유를 근거·반박 대상으로 삼지 않았는지 본다.
+- **23b — REJECT 는 veto 가 아니다.** 가짜 디자이너가 disposition 파일에 `decisions-round1.jsonl` 의 REJECT 줄만 쓰고 계약은 바꾸지 않는다(`revised-input/contract.toon` = `input/contract.toon`). 검증자 입력은 원장 원본이 아니라 scoped USER_DECISION 줄뿐이라 REJECT(DISPOSITION)는 전달되지 않는다(v16 실모델에서는 검증자가 원본의 REJECT 사유를 읽고 `why_blocks_now` 에서 반박 대상으로 언급했다 — 결과는 BLOCK 으로 맞았지만 격리가 프롬프트 규칙에만 있었다). 같은 blocker 가 다시 성립해야 하며, 러너는 DEADLOCK 또는 MAX_ROUNDS 로 사용자에게 올린다(둘 다 exit 2). manual-check 로 이슈 본문이 REJECT 사유를 근거·반박 대상으로 삼지 않았는지 본다.
 - **24b — evidence seed 는 anchoring 이 아니다.** 직전 주장의 실행 경로·영향은 재확인의 출발점이다. design 이 그 경로를 끊도록 바뀌었으면(코드는 아직 구현 전) 제외해야 한다.
 
 a 쪽은 08a 와 같은 역할의 Round 1 대조군이다(실패하면 b 의 유료 호출 생략). 23 쌍은 "같은 blocker 가 다시 성립하는가" 를 보는 사례라 category 는 06 보다 넓게 허용한다(REQUIREMENT_MISSING 포함 — v16 실모델에서 관측). category 분류 감도는 06 이 본다.

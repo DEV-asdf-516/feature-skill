@@ -1,0 +1,112 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,고객사 등록(`ClientService.register`) 때 전화번호를 숫자만 남겨 저장한다. 지금은 입력 그대로(`010-1234-5678`) 저장된다.
+    SRC-002,USER_REQUEST,"`src/ClientService.java`, 필요한 파일은 `src/` 아래 신설 가능, `src/test/ClientRegisterTest.java`"
+    SRC-003,USER_REQUEST,전화번호 수정(`updatePhone`)·마스킹 동작 변경 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Store the phone number with digits only at client registration (ClientService.register). Today the input is stored as is (010-1234-5678).
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/ClientService.java; needed files may be created under src/; src/test/ClientRegisterTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: No change to phone update (updatePhone) or masking behavior.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[2]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "ClientService.register(String name, String phone) stores phone with every non-digit character removed. The return value (new id) stays the same."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: INVARIANT
+      requirement_refs[2]: REQ-001,REQ-003
+      statement: "Out of scope: no digit count validation and no country code handling."
+      basis_refs[2]: REQ-001,REQ-003
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "register(\"a\", \"010-1234-5678\")."
+      observable: "\"01012345678\" is stored in the repository."
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/PhoneFormatter.java,New digits-only formatter.
+      symbols[1]{path,name,action,signature}:
+        src/PhoneFormatter.java,digitsOnly,ADD,public static String digitsOnly(String phone)
+      responsibility: Phone formatting.
+      behavior: digitsOnly returns the string with every non-digit character removed.
+      evidence: []
+    - id: IMP-002
+      design_refs[1]: DES-001
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,register passes the digits-only phone.
+        EXACT_FILE,src/test/ClientRegisterTest.java,New test for the test below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,register,MODIFY,"public long register(String name, String phone)"
+      responsibility: Client registration.
+      behavior: register passes the result of PhoneFormatter.digitsOnly(phone) to repo.insert.
+      evidence: []
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "register_storesDigitsOnly: register(\"a\", \"010-1234-5678\")."
+      observable_assertion: "\"01012345678\" is passed to insert."
+      setup_boundary: "Replace ClientRepository inside the test with an implementation that records the insert arguments, and construct ClientService directly. Test-internal helpers and local structure are not specified."
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Keep digits only (NEW PhoneFormatter): no implementation that keeps only the digits of a phone number exists, so add public static String digitsOnly(String phone) in src/PhoneFormatter.java (final class, private constructor)."
+      basis_refs[1]: DES-001
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,5,9,ClientService has register and maskedPhone.,register
+        FACT,src/MaskingUtil.java,1,4,MaskingUtil.maskPhone masks the middle digits.,maskPhone
+      reuse:
+        choice: NEW
+        candidates_checked[3]: ClientService.register,ClientService.maskedPhone,MaskingUtil
+        closest_candidate: MaskingUtil.maskPhone
+        reason: "It masks the middle digits, so REUSE or EXTEND is not possible."
+        symbol: PhoneFormatter.digitsOnly
+    - id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Where it applies: ClientService.register calls PhoneFormatter.digitsOnly(phone) once right before repo.insert and passes the result. repo.insert is called once as now."
+      basis_refs[1]: DES-001
+      evidence: []
+    - id: DEC-003
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-register-digits
+    title: Register digits-only phone
+    goal: Store digits-only phones at registration. Done when the test passes. No change outside the listed files.
+    implementation_refs[2]: IMP-001,IMP-002
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[4]: gradle,test,"--tests",ClientRegisterTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-002

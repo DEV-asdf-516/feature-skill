@@ -1,0 +1,107 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,주문 목록 화면에서 보관된 주문을 숨긴다. `OrderService.findAll` 은 보관되지 않은 주문만 돌려준다. 요약 화면(`OrderService.findAllSummary`)은 지금처럼 보관된 주문을 포함해 전부 보여준다.
+    SRC-002,USER_REQUEST,"`src/OrderQuery.java`, `src/OrderService.java`, `src/test/OrderListTest.java`"
+    SRC-003,USER_REQUEST,`order` 테이블 스키마 변경 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Hide archived orders on the order list screen. OrderService.findAll returns only orders that are not archived. The summary screen (OrderService.findAllSummary) keeps showing all orders including archived ones as now.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/OrderQuery.java, src/OrderService.java and src/test/OrderListTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: No change to the order table schema.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "OrderService.findAll() returns only orders with archived = false, in ascending id order."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "The result of OrderService.findAllSummary() does not change: it groups all orders including archived ones by stage."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: no change to the schema or the sort key."
+      basis_refs[1]: REQ-003
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: One archived and two unarchived orders.
+      observable: findAll returns the two unarchived orders.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/OrderQuery.java,Add WHERE archived = false to the selectOrders SQL.
+        EXACT_FILE,src/test/OrderListTest.java,New test for the test below.
+      symbols[1]{path,name,action,signature}:
+        src/OrderQuery.java,selectOrders,MODIFY,public List<Order> selectOrders()
+      responsibility: Order query.
+      behavior: "Adds WHERE archived = false to the SQL of selectOrders() (src/OrderQuery.java:L7-L9); the signature stays. src/OrderService.java is not changed: findAll returns the selectOrders() result as is so the query change alone satisfies it, and the summary is a separate lookup so this query change does not affect it."
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/OrderQuery.java,7,9,"selectOrders runs SELECT id, stage, archived FROM order ORDER BY id.",selectOrders
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "findAll_excludesArchived: one archived and two unarchived orders."
+      observable_assertion: findAll() returns the two unarchived orders in ascending id order.
+      setup_boundary: "Replace Db inside the test with an implementation that returns a fixed list depending on whether the SQL string contains WHERE archived = false, and construct OrderService directly. Test-internal helpers and local structure are not specified."
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Where archived orders are excluded: in the query SQL. Change the SQL of selectOrders() (src/OrderQuery.java:L7-L9) to SELECT id, stage, archived FROM order WHERE archived = false ORDER BY id. The DB is called once as now; no in-memory filter and no separate query method."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/OrderQuery.java,7,9,selectOrders runs one SQL query.,selectOrders
+      reuse:
+        choice: EXTEND
+        candidates_checked[1]: OrderQuery.selectOrders
+        symbol: OrderQuery.selectOrders
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: EXTERNAL_BEHAVIOR
+      contract: "Summary: the summary query needs no change. findAllSummary is not a target of this change."
+      basis_refs[1]: DES-002
+      evidence: []
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-hide-archived
+    title: Hide archived orders
+    goal: Hide archived orders in findAll. Done when the test passes. No change outside the two files above.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[4]: gradle,test,"--tests",OrderListTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-003

@@ -4,7 +4,7 @@
     "schema_version": {
       "type": "integer",
       "enum": [
-        18
+        19
       ]
     },
     "verdict": {
@@ -56,7 +56,8 @@
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^(contract:[A-Z]+-[0-9]{3,}(/[^\\s]+)?|contract:[0-9]{2,}-[a-z0-9]+(-[a-z0-9]+)*(/[^\\s]+)?|source:.+:L[1-9][0-9]*-L[1-9][0-9]*|decision:UD-[0-9]{3,})$"
             }
           },
           "code_refs": {
@@ -83,7 +84,7 @@
           },
           "origin": {
             "type": "string",
-            "description": "Round 1 은 ROUND_1 만. Round 2+ 는 UNRESOLVED_PREVIOUS(직전 리뷰의 같은 id 가 미해결) | FIX_REGRESSION(직전 수정이 만든 직접 회귀) | NEWLY_EXPOSED_BY_FIX(직전 수정으로 처음 드러난 문제) 만.",
+            "description": "Round 1: ROUND_1 only. Round 2+: ONLY UNRESOLVED_PREVIOUS (the same id from the previous review is unresolved) | FIX_REGRESSION (a direct regression the previous fix created) | NEWLY_EXPOSED_BY_FIX (a problem first exposed by the previous fix).",
             "enum": [
               "ROUND_1",
               "UNRESOLVED_PREVIOUS",
@@ -93,11 +94,11 @@
           },
           "previous_issue_id": {
             "type": "string",
-            "description": "origin=UNRESOLVED_PREVIOUS 일 때만 직전 리뷰의 같은 issue id(이 issue 의 id 와 같다). ROUND_1 · FIX_REGRESSION · NEWLY_EXPOSED_BY_FIX 는 빈 문자열."
+            "description": "ONLY IF origin=UNRESOLVED_PREVIOUS: the same issue id from the previous review (equal to this issue's id). Empty string for ROUND_1 · FIX_REGRESSION · NEWLY_EXPOSED_BY_FIX."
           },
           "fix_ref": {
             "type": "string",
-            "description": "origin=FIX_REGRESSION 또는 NEWLY_EXPOSED_BY_FIX 일 때 필수, ROUND_1 · UNRESOLVED_PREVIOUS 는 빈 문자열. fix_ref = 수정자의 직전 라운드 수정으로 실제 변경된 저장소 상대 소스 파일 경로:L시작-L끝 — fix-diff-round-N.patch 같은 패치 파일 경로가 아니고, 줄 번호는 패치 파일의 행 번호가 아니라 수정 후 소스 파일의 행 번호이며, 그 범위는 수정이 바꾼 hunk 와 겹쳐야 한다(변경이 삭제뿐이면 수정 후 파일에서 삭제 지점에 맞닿은 줄을 가리킨다)"
+            "description": "Required when origin=FIX_REGRESSION or NEWLY_EXPOSED_BY_FIX; empty string for ROUND_1 · UNRESOLVED_PREVIOUS. fix_ref = path:Lstart-Lend of a repository-relative source file that the fixer actually changed in the previous round of fixes — NOT a patch file path such as fix-diff-round-N.patch; line numbers are those of the source file after the fix, NOT patch-file line numbers, and the range MUST overlap a hunk the fix changed (if the change is deletion only, point at the line adjoining the deletion point in the post-fix file)"
           },
           "user_question": {
             "type": "string"

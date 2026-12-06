@@ -1,0 +1,27 @@
+schema_version: 1
+feature_id: validator-case
+stage: DESIGN
+request:
+  sources[1]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,주문 생성 API `POST /orders` 를 추가한다. 같은 idempotency-key 로 두 번 오면 어떻게 할지는 아직 정하지 않았다.
+  requirements[1]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add the order creation API POST /orders. What happens when the same idempotency-key arrives twice is not decided yet.
+      source_refs[1]: SRC-001
+  amendments: []
+design:
+  contracts[2]:
+    - id: DES-001
+      kind: API
+      requirement_refs[1]: REQ-001
+      statement: POST /orders returns 201 with the order id.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "Repeated request with the same idempotency-key: undecided (neither returning the existing result nor 409 is in the requirements, and the repository has no idempotency precedent)."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance: []

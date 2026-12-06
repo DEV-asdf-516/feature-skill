@@ -146,11 +146,12 @@ fi
 # 스테이징 후 교체 — 복사 실패(소스 누락·디스크 부족)가 기존 설치를 파괴하지 않게 한다
 mkdir -p "$TARGET_SKILL_DIR"
 trap 'rm -rf "$TARGET_SKILL_DIR"/.install-stage-* 2>/dev/null' EXIT
-# 1단계: 다섯 항목 전부 스테이징 성공 후에만 2단계 교체 시작 (혼합 버전 방지)
+# 1단계: 항목 전부 스테이징 성공 후에만 2단계 교체 시작 (혼합 버전 방지)
 # references/ 는 SKILL.md 가 분기 직전에 읽으라고 가리키는 상세 지침이다 — SKILL.md 만 새 버전이고 references/ 가 없거나 일부만 있으면
 # 오케스트레이터가 요약만으로 진행하게 되므로 같은 스테이징 단위로 묶는다(구버전 설치의 업데이트에서는 references/ 가 새로 생긴다).
 # agents/ 는 native Agent 정의 템플릿이다(scripts/native-agent-bridge.sh 가 config.sh 의 모델·effort 로 렌더링해 .claude/agents/ 에 쓴다) — 브리지와 같은 스테이징 단위다.
-SKILL_ENTRIES="SKILL.md prompts schemas scripts references agents"
+# templates/ 는 피처 계약 초안 템플릿(feature-contract.toon)이다. vendored TOON codec(scripts/vendor/toon/)은 scripts/ 와 함께 복사된다.
+SKILL_ENTRIES="SKILL.md prompts schemas scripts references agents templates"
 for skill_entry in $SKILL_ENTRIES; do
   stage_path="$TARGET_SKILL_DIR/.install-stage-$skill_entry"
   rm -rf "$stage_path"
@@ -171,12 +172,24 @@ if [ -n "$missing_references" ]; then
 fi
 [ -n "$(grep -oE 'references/[A-Za-z0-9._-]+\.md' "$TARGET_SKILL_DIR/.install-stage-SKILL.md")" ] \
   || { echo "[FAIL] 소스 SKILL.md 가 references/ 문서를 하나도 가리키지 않음 — 진입 문서와 참조 문서의 버전이 맞지 않는다. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+# 교체 전 vendored TOON codec 무결성: 스테이징된 toon.mjs·LICENSE 의 sha256 이 VENDOR.json 과 같아야 한다(러너 G0 의 CONTRACT_CODEC_INTEGRITY 와 같은 기준).
+# 설치기는 러너 모듈을 로드하지 않으므로 같은 대조를 여기서 한다. 불일치면 교체하지 않는다.
+vendor_stage="$TARGET_SKILL_DIR/.install-stage-scripts/vendor/toon"
+for vendor_file in toon.mjs LICENSE; do
+  vendor_want="$(jq -r --arg f "$vendor_file" '.files[$f] // empty' "$vendor_stage/VENDOR.json" 2>/dev/null)" || vendor_want=""
+  vendor_got=""
+  [ ! -f "$vendor_stage/$vendor_file" ] || vendor_got="$({ if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } < "$vendor_stage/$vendor_file" | awk '{print $1}')"
+  [ -n "$vendor_want" ] && [ "$vendor_got" = "$vendor_want" ] || {
+    echo "[FAIL] vendored TOON codec 무결성 불일치: scripts/vendor/toon/$vendor_file sha256 '${vendor_got:-없음}' ≠ VENDOR.json '${vendor_want:-없음}' — 소스 저장소를 온전히 받은 뒤 다시 실행하세요. (활성 코드는 변경하지 않았음)" >&2
+    exit 1
+  }
+done
 for skill_entry in $SKILL_ENTRIES; do
   rm -rf "$TARGET_SKILL_DIR/${skill_entry:?}"
   mv "$TARGET_SKILL_DIR/.install-stage-$skill_entry" "$TARGET_SKILL_DIR/$skill_entry"
 done
 chmod +x "$TARGET_SKILL_DIR/scripts/"*.sh
-echo "[OK] 스킬 코드 갱신: $TARGET_SKILL_DIR (SKILL.md, prompts/, schemas/, scripts/, references/, agents/)"
+echo "[OK] 스킬 코드 갱신: $TARGET_SKILL_DIR (SKILL.md, prompts/, schemas/, scripts/, references/, agents/, templates/)"
 # config.sh: 사용자 설정 전용(0단계 통과)이라 보존한다. 런타임은 위 scripts/(scripts/lib/)로 이미 갱신됐으므로 병합이 필요 없다 — manual_steps 로 세지 않는다.
 if [ ! -f "$TARGET_CONFIG" ]; then
   cp "$SOURCE_CONFIG" "$TARGET_CONFIG"
@@ -306,6 +319,7 @@ effective_codex_backend_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/
 effective_codex_node_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_BIN=/=/p')"
 # Node 존재 여부는 config.sh 를 평가한 prepare-agents 프로세스가 그 PATH·프로젝트 루트 기준으로 확인한 결과(1/0)만 받는다 — 설치기의 PATH 로 다시 찾지 않는다.
 effective_codex_node_found="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_FOUND=//p')"
+effective_codex_node_major="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_MAJOR=//p')"
 if [ -n "$effective_codex_backend_line" ]; then
   effective_codex_backend="${effective_codex_backend_line#=}"
   if [ -z "$effective_codex_backend" ]; then
@@ -318,10 +332,25 @@ if [ -n "$effective_codex_backend_line" ]; then
       effective_codex_node="${effective_codex_node_line#=}"
       [ -n "$effective_codex_node" ] || effective_codex_node=node
       [ "$effective_codex_node_found" = 1 ] \
-        || echo "[WARN] CODEX_BACKEND=app_server 인데 Node.js 실행 파일 '$effective_codex_node'(CODEX_APP_SERVER_NODE_BIN, 비면 node)를 찾을 수 없습니다 — Codex 역할 호출이 실행 전에 멈춥니다(codex exec 로 대체하지 않음). Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요." ;;
+        || echo "[WARN] CODEX_BACKEND=app_server 인데 Node.js 실행 파일 '$effective_codex_node'(CODEX_APP_SERVER_NODE_BIN, 비면 node)를 찾을 수 없습니다 — Codex 역할 호출이 실행 전에 멈추고(codex exec 로 대체하지 않음), 러너도 시작 때 NODE_UNAVAILABLE 로 멈춥니다(피처 계약 명령에 Node.js 18+ 필요). Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요." ;;
     legacy_exec) ;;
     *) echo "[WARN] config.sh 를 읽은 결과 CODEX_BACKEND='$effective_codex_backend' — app_server 또는 legacy_exec 만 허용합니다. Codex 역할 호출이 실행 전에 멈춥니다."; manual_steps=1 ;;
   esac
+  # 피처 계약 명령(scripts/feature-contract.mjs)은 backend 와 무관하게 Node.js 18+ 가 필요하다 — 없으면 러너가 시작 때(G0) NODE_UNAVAILABLE 로 멈춘다
+  if [ "$effective_codex_backend" != app_server ] && [ "$effective_codex_node_found" != 1 ]; then
+    effective_codex_node="${effective_codex_node_line#=}"
+    echo "[WARN] Node.js 실행 파일 '${effective_codex_node:-node}'(CODEX_APP_SERVER_NODE_BIN, 비면 node)를 찾을 수 없습니다 — 피처 계약 명령에 Node.js 18+ 가 필요해 러너가 시작 때 NODE_UNAVAILABLE 로 멈춥니다. Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요."
+  fi
+  # 찾았어도 18 미만이거나 버전을 읽지 못하면 같다 — backend 와 무관하게 경고한다
+  if [ "$effective_codex_node_found" = 1 ]; then
+    case "$effective_codex_node_major" in
+      ''|*[!0-9]*) low_node=1;;
+      *) if [ "$effective_codex_node_major" -ge 18 ]; then low_node=0; else low_node=1; fi;;
+    esac
+    effective_codex_node="${effective_codex_node_line#=}"
+    [ "$low_node" = 0 ] \
+      || echo "[WARN] Node.js 실행 파일 '${effective_codex_node:-node}'(CODEX_APP_SERVER_NODE_BIN, 비면 node)의 major 버전이 18 이상이 아닙니다(읽은 값: '${effective_codex_node_major:-없음}') — 피처 계약 명령에 Node.js 18+ 가 필요해 러너가 시작 때 NODE_UNAVAILABLE 로 멈춥니다. Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요."
+  fi
 fi
 
 # ---------- 4. Codex 훅 ----------

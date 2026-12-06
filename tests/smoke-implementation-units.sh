@@ -59,10 +59,11 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && for u in 01 02 03; do echo "base $u" > "src/u$u.txt"; done; echo "shared base" > src/shared.txt; echo "outside base" > src/outside.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt","src/u02.txt","src/u03.txt","src/shared.txt"],"new_file_roots":["src/gen/"]}\n' > .agent-work/feature-scope.json
+# 계약 정본: 공용 fixture 의 3-unit IMPL 계약(01·02 가 src/shared.txt 를 공유, 02 는 src/gen/ 아래 새 파일). projection(feature-scope.json·implementation-units.json)은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-units
+printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+export CONTRACT_FEATURE_ID="$FID"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -76,16 +77,16 @@ for u in 01 02 03; do
     "[ ! -f \"$MOCK_STATE/tamper-$u.sh\" ] || { bash \"$MOCK_STATE/tamper-$u.sh\"; rm -f \"$MOCK_STATE/tamper-$u.sh\"; }" > "$TMP/bin/test-$u"
   chmod +x "$TMP/bin/test-$u"
 done
-write_units() { # → .agent-work/implementation-units.json (기본 3 unit)
-  cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt","src/shared.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"$TMP/bin/test-01"},
- {"id":"02-drop","title":"Drop","goal":"unit 02","requirements":["REQ-02"],"scope":{"files":["src/u02.txt","src/shared.txt"],"new_file_roots":["src/gen/"]},"references":["implementation.md#02"],"targeted_test":"$TMP/bin/test-02"},
- {"id":"03-reassign","title":"재배정","goal":"unit 03","requirements":["REQ-03"],"scope":{"files":["src/u03.txt"],"new_file_roots":[]},"references":["implementation.md#03"],"targeted_test":"$TMP/bin/test-03"}
-]}
-EOF
+contract_units_json() { # → 3-unit IMPL 계약 JSON(stdout). targeted test argv = ["bash", "$TMP/bin/test-NN"]
+  contract_fixture_json "$FID" IMPL "01-intake:src/u01.txt,src/shared.txt:$TMP/bin/test-01" "02-drop:src/u02.txt,src/shared.txt:$TMP/bin/test-02" "03-reassign:src/u03.txt:$TMP/bin/test-03" \
+    | jq '.implementation.points[1].changes += [{kind:"NEW_FILE_ROOT", path:"src/gen/", purpose:"Generated files of unit 02."}]
+          | .units[0].title = "접수" | .units[1].title = "Drop" | .units[2].title = "재배정"'
 }
-write_units
+contract_units_json > "$TMP/contract.json" && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 정본 수용 실패"
+contract_edit() { # jq-식 — 현재 정본에 적용한 초안(base 포함)을 쓰고 러너 없이 수용한다(오케스트레이터의 초안 수용과 같은 함수)
+  jq "$1" .agent-work/feature-contract.json > "$TMP/edit.json" && contract_fixture_write "$TMP/repo" "$TMP/edit.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 \
+    || fail "픽스처: 계약 변경 수용 실패($1)"
+}
 
 # --- 공용 mock CLI: bin/claude 와 bin/codex 는 같은 스크립트의 사본이다 ---
 # 역할(검증자·리뷰어·워커·수정자)은 호출된 CLI 가 아니라 **스키마 내용**으로 판별한다. production config 의 모델→CLI 매핑
@@ -153,14 +154,13 @@ case "$role" in
   validator) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"PASS\",\"blocking_issues\":[]}"; exit 0;;
   reviewer) echo "final-review" >> "$MOCK_LOG"; emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"APPROVE\",\"issues\":[]}"; exit 0;;
   fixer)
-    unit="$(printf '%s' "$prompt" | grep -oE '"id": *"[0-9]+-[a-z0-9-]+"' | head -1 | sed -E 's/.*"([0-9]+-[a-z0-9-]+)"/\1/')"
-    echo "fixer ${unit:-none}" >> "$MOCK_LOG"
+    echo "fixer none" >> "$MOCK_LOG"
     if [ "$cli" = codex ]; then echo ok; else printf '{"result":"ok",%s}\n' "$usage"; fi
     exit 0;;
 esac
 
 # ---- 워커 / test-fix (CLI 무관하게 같은 동작) ----
-unit="$(printf '%s' "$prompt" | grep -oE '"id": *"[0-9]+-[a-z0-9-]+"' | head -1 | sed -E 's/.*"([0-9]+-[a-z0-9-]+)"/\1/')"
+unit="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"   # [UNIT CONTRACT] TOON 의 unit 레코드 id
 kind=worker; printf '%s' "$prompt" | grep -qE 'targeted-test-[0-9]+(\.diag)?\.log' && kind=test-fix   # 수정 프롬프트에만 실패 로그 경로(${TEST_LOG})가 있다
 # 동시 실행 감지: 이미 다른 워커가 실행 중이면 즉시 실패
 mkdir "$MOCK_STATE/worker.lock" 2>/dev/null || { echo "CONCURRENT WORKER" >> "$MOCK_LOG"; exit 9; }
@@ -176,7 +176,7 @@ n="${unit%%-*}"
 printf '%s' "$prompt" > "$MOCK_STATE/prompt-$kind-$n.txt"
 rules_mode=fresh
 if printf '%s' "$prompt" | grep -q '^\[RULES RECHECK — '; then rules_mode=recheck
-elif printf '%s' "$prompt" | grep -q '최초 턴에 전달된 \[CORE RULES\]'; then rules_mode=short; fi
+elif printf '%s' "$prompt" | grep -q 'blocks delivered in the first turn of this Feature Worker session'; then rules_mode=short; fi
 echo "$kind $n $rules_mode" >> "$MOCK_STATE/rules-seq.log"
 [ ! -f "$MOCK_STATE/compact-$kind-$n" ] || { rm -f "$MOCK_STATE/compact-$kind-$n"; : > "$MOCK_STATE/compact-next"; }
 # 프롬프트의 [IMPLEMENTATION CONTEXT] 블록을 보존해 사례 X 가 검사한다
@@ -217,7 +217,7 @@ fake_pass() { # design|impl — 가짜 검증자가 PASS 를 -o 에 쓴다
   bash .claude/skills/feature/scripts/consensus-loop.sh "$1" > "$TMP/consensus-$1.log" 2>&1 || { cat "$TMP/consensus-$1.log"; fail "픽스처: $1 합의 PASS 체크포인트 생성 실패"; }
 }
 fake_pass design; fake_pass impl
-restore_units() { write_units; fake_pass impl; }   # manifest 원복 + impl PASS 지문 재동기화
+restore_units() { contract_units_json > "$TMP/edit.json" && jq '.' "$TMP/edit.json" > /dev/null && contract_fixture_write "$TMP/repo" "$TMP/edit.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 원복 실패"; fake_pass impl; }   # 계약 원복 + impl PASS 지문 재동기화
 run_runner() { # → exit code, 로그 $TMP/run.log
   : > "$MOCK_LOG"; : > "$MOCK_LOG.sessions"
   bash "$RUN" > "$TMP/run.log" 2>&1; echo $?
@@ -250,7 +250,7 @@ for u in 01-intake 02-drop 03-reassign; do
   d=".agent-work/units/$u"
   [ -f "$d/done.json" ] && [ -f "$d/before.tree" ] && [ -f "$d/worker-before.tree" ] && [ -f "$d/worker-after.tree" ] && [ -f "$d/worker-result.json" ] && [ -f "$d/targeted-test.log" ] || fail "A: $u 체크포인트 파일 누락"
   jq -e '.version==2 and .worker_status=="DONE" and .targeted_test_status=="PASS" and (.unit_contract_fingerprint|length)>0 and (has("convention_status")|not)' "$d/done.json" >/dev/null || fail "A: $u done.json 계약 불일치"
-  [ "$(jq -r .unit_contract_fingerprint "$d/done.json")" = "$(jq -r .fingerprint "$d/contract/contract.json")" ] && [ -f "$d/contract/first/contract.txt" ] && [ -f "$d/worker-contract.json" ] || fail "A: $u 계약 스냅샷(contract/)·worker-contract.json 이 done.json 과 맞지 않음"
+  [ "$(jq -r .unit_contract_fingerprint "$d/done.json")" = "$(jq -r .fingerprint "$d/contract/contract.json")" ] && [ -f "$d/contract/first/local.json" ] && [ -f "$d/contract/first/global.json" ] && [ -f "$d/worker-contract.json" ] || fail "A: $u 계약 스냅샷(contract/)·worker-contract.json 이 done.json 과 맞지 않음"
   ls "$d" | grep -q 'convention' && fail "G: $u 에 convention 산출물이 생김"
 done
 [ "$(tail -1 src/shared.txt)" = "shared by 02-drop" ] && grep -q 'shared by 01-intake' src/shared.txt || fail "A: 같은 파일의 순차 수정이 누적되지 않음"
@@ -260,12 +260,12 @@ pass "A/B/G/J: 01→02→03 직렬, 겹침 없음, unit 마다 worker→targeted
 
 # ===== 사례 X-A/D/E: rolling context — 01 의 fact 가 02 프롬프트에, 같은 키 upsert 는 replace, remove 는 03 에 전달되지 않음 (추가 호출 없음: 위 expected_seq 그대로) =====
 CTX=.agent-work/implementation-context.json
-grep -q '"facts": \[\]' "$MOCK_STATE/ctx-worker-01.txt" || fail "X-A: Unit 01 워커는 빈 context 를 받아야 함: $(cat "$MOCK_STATE/ctx-worker-01.txt")"
+sed '1d;$d' "$MOCK_STATE/ctx-worker-01.txt" | jq -e '.facts == [] and .completed_units == []' >/dev/null 2>&1 || fail "X-A: Unit 01 워커는 빈 context 를 받아야 함: $(cat "$MOCK_STATE/ctx-worker-01.txt")"
 # 같은 러너 실행의 unit 02·03 은 문맥 변화분(delta)이 전문보다 작을 때만 delta 를, 아니면 전문을 받는다(이 fixture 의 작은 문맥은 전문) —
 # 워커가 가진 문맥 = 전문이면 그 facts, delta 면 직전 unit 프롬프트의 문맥(base)에 변화분 updates 를 순서대로 적용한 결과로 검사한다
 ctx_body() { sed '1d;$d' "$1"; }   # [IMPLEMENTATION CONTEXT] 블록 안쪽
 ctx_after_delta() { # base-facts-json ctx-file → 전문 블록이면 그 facts, 변화분 블록이면 base 에 updates(remove → upsert, 같은 키 제자리 교체)를 적용한 facts. 둘 다 아니면 빈 출력
-  if ! ctx_body "$2" | head -1 | grep -q '^\[문맥 변화분\] '; then
+  if ! ctx_body "$2" | head -1 | grep -q '^\[CONTEXT DELTA\] '; then
     ctx_body "$2" | jq -Sc 'select(has("completed_units")) | .facts' 2>/dev/null
     return 0
   fi
@@ -341,20 +341,40 @@ jq -e '(.facts|map(.subject)|index("STALE"))==null and .completed_units==["01-in
   || fail "X-G: 재실행 뒤 context 에 STALE fact 가 남거나 완료 목록이 틀림: $(cat .agent-work/implementation-context.json)"
 pass "D2: 앞 unit 무효화+뒤 unit 완료 → UNIT_CHECKPOINT_CHAIN_STALE(워커 0회, 원복 없음), 정리 후 02→03 / X-G: 무효 체크포인트의 context-updates 미재사용"
 
-# ===== 사례 E: lock 이후 원본 manifest 변경 → impl 재합의를 거쳐도 lock≠원본이면 워커 0회로 중단 =====
+# ===== 사례 E: lock 이후 projection 이 달라지면(계약의 unit 레코드 변경) impl 재합의를 거쳐도 워커 0회로 중단 =====
 reset_tree; touch "$MOCK_STATE/crash-03"; rc="$(run_runner)"; [ "$rc" -eq 1 ] || fail "E: 전제(03 중단) 실패"
-jq '.units[2].goal="changed"' .agent-work/implementation-units.json > "$TMP/u.tmp" && mv "$TMP/u.tmp" .agent-work/implementation-units.json
-rc="$(run_runner)"   # 원본 변경 → impl PASS 무효 → impl 재합의(가짜 검증자는 쓰지 않으므로 기존 PASS 파일 재사용) → worker 진입 시 lock 불일치
+contract_edit '.units[2].goal = "changed"'
+rc="$(run_runner)"   # 계약 변경 → impl PASS 무효 → impl 재합의(가짜 검증자 PASS) → worker 진입 시 projection ≠ 원본(lock 있음)
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNITS_MANIFEST_CHANGED ] || { tail -20 "$TMP/run.log"; fail "E: exit 2/UNITS_MANIFEST_CHANGED 기대, 실제 $rc/$(reason)"; }
-grep -q '^worker ' "$MOCK_LOG" && fail "E: manifest 불일치인데 워커가 호출됨"
-grep -q 'consensus-loop impl' "$TMP/run.log" || fail "E: 원본 manifest 변경이 impl 재합의를 거치지 않음"
-# lock 을 지우고 재실행하면 새 lock 으로 03 부터 재개 (01/02 spec 은 그대로)
+grep -q '^worker ' "$MOCK_LOG" && fail "E: projection 불일치인데 워커가 호출됨"
+grep -q 'consensus-loop impl' "$TMP/run.log" || fail "E: 계약 변경이 impl 재합의를 거치지 않음"
+jq -e '.units[2].goal != "changed"' .agent-work/implementation-units.json >/dev/null && cmp -s .agent-work/implementation-units.json .agent-work/implementation-units.lock.json \
+  || fail "E: lock 이 있는데 projection 원본·lock 을 다시 씀"
+# lock 을 지우고 재실행하면 새 projection·lock 으로 03 부터 재개 (01/02 spec 은 그대로)
 rm -f .agent-work/implementation-units.lock.json
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -20 "$TMP/run.log"; fail "E: lock 제거 후 재실행 exit 0 기대, 실제 $rc"; }
 [ "$(seq_of '^worker ')" = "worker 03-reassign" ] || fail "E: lock 제거 후 spec 이 바뀐 03 만 실행돼야 함: $(seq_of '^worker ')"
 restore_units
-pass "E: lock≠원본 → UNITS_MANIFEST_CHANGED(워커 0회), lock 제거 후 새 lock 으로 재개"
+pass "E: lock 뒤 unit 레코드 변경 → UNITS_MANIFEST_CHANGED(워커 0회, 원본·lock 불변), lock 제거 후 새 lock 으로 재개"
+
+# ===== 사례 E3: lock 뒤 IMP changes 변경 → SCOPE_MANIFEST_CHANGED / DEC 문장·DEC 추가(resolved_gap_refs 포함)는 projection 불변이라 그 사유로 멈추지 않는다 =====
+reset_tree; rc="$(run_runner)"; [ "$rc" -eq 0 ] || fail "E3: 전제 실행 실패"
+contract_edit '.implementation.points[2].changes += [{kind:"EXACT_FILE", path:"src/outside.txt", purpose:"Widen."}]'
+printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = SCOPE_MANIFEST_CHANGED ] || { tail -20 "$TMP/run.log"; fail "E3: IMP changes 변경 → exit 2/SCOPE_MANIFEST_CHANGED 기대, 실제 $rc/$(reason)"; }
+grep -q '^worker ' "$MOCK_LOG" && fail "E3: 범위 projection 불일치인데 워커가 호출됨"
+restore_units
+cp .agent-work/implementation-units.json "$TMP/proj.before"; cp .agent-work/feature-scope.json "$TMP/scope.before"
+CONTRACT_FIXTURE_QUESTION='which gap answer?' contract_fixture_decision "$TMP/repo" UD-001 impl WORKER_GAP 03-reassign#1
+contract_edit '.approach.decisions[0].contract = "Reworded naming rule." | .approach.decisions += [{id:"DEC-099", implementation_refs:["IMP-003"], mode:"DELEGATED", category:"LOCAL_EXPRESSION", contract:"Gap answer applied.", basis_refs:[], evidence:[], resolved_gap_refs:["03-reassign#1"]}]'
+printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
+rc="$(run_runner)"
+case "$(reason)" in SCOPE_MANIFEST_CHANGED|UNITS_MANIFEST_CHANGED) tail -20 "$TMP/run.log"; fail "E3: DEC 문장·DEC 추가가 projection 변경 사유($(reason))로 멈춤";; esac
+cmp -s .agent-work/implementation-units.json "$TMP/proj.before" && cmp -s .agent-work/feature-scope.json "$TMP/scope.before" || fail "E3: DEC 변경이 projection 을 바꿈"
+restore_units
+pass "E3: lock 뒤 IMP changes 변경 → SCOPE_MANIFEST_CHANGED(워커 0회) / DEC 문장·DEC 추가(resolved_gap_refs) → projection 불변, 그 사유로 멈추지 않음"
 
 # ===== 사례 E2: unit 워커 호출 중 manifest 가 바뀌면 중단 =====
 reset_tree
@@ -414,7 +434,7 @@ cat > "$TMP/bin/test-01-always-fail" <<EOF
 echo test-01 >> "$MOCK_LOG"; exit 1
 EOF
 chmod +x "$TMP/bin/test-01-always-fail"
-sed -i.bak "s|$TMP/bin/test-01\"|$TMP/bin/test-01-always-fail\"|" .agent-work/implementation-units.json && rm -f .agent-work/implementation-units.json.bak
+contract_edit ".units[0].targeted_test.argv[1] = \"$TMP/bin/test-01-always-fail\""
 fake_pass impl
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_TEST_RETRIES_EXHAUSTED ] || { tail -20 "$TMP/run.log"; fail "I: exit 2/UNIT_TEST_RETRIES_EXHAUSTED 기대, 실제 $rc/$(reason)"; }
@@ -425,33 +445,57 @@ jq -e '.completed_units==[] and .facts==[]' .agent-work/implementation-context.j
 restore_units; rm -f "$MOCK_STATE/fail-test-01"
 pass "I: targeted test 실패 → fix → 재테스트(리뷰어 0회) / 재시도 소진 → 사용자 반환"
 
-# ===== 사례 K: implementation-units.json 변경 시 impl consensus PASS 무효 =====
+# ===== 사례 K: 계약 레코드 변경은 impl consensus PASS 를 무효로 하고, projection 손편집·부재는 합의 입력이 아니다(재생성) =====
 reset_tree
 ( source "$LOADER"; consensus_pass_current impl ) || fail "K: 전제 — 현재 impl PASS 가 유효하지 않음"
-cp .agent-work/implementation-units.json "$TMP/units.keep"
-jq '.units[0].goal="edited"' "$TMP/units.keep" > .agent-work/implementation-units.json
-( source "$LOADER"; consensus_pass_current impl ) && fail "K: units manifest 가 바뀌었는데 impl PASS 가 유효함"
-cp "$TMP/units.keep" .agent-work/implementation-units.json
-( source "$LOADER"; consensus_pass_current impl ) || fail "K: 되돌렸는데 impl PASS 가 복구되지 않음"
-# 러너도 impl 부터 다시 간다 (units 없으면 IMPL_DOCS_MISSING)
-mv .agent-work/implementation-units.json "$TMP/units.moved"
+jq '.units[0].goal="edited"' .agent-work/implementation-units.json > "$TMP/u.tmp" && mv "$TMP/u.tmp" .agent-work/implementation-units.json
+( source "$LOADER"; consensus_pass_current impl ) || fail "K: projection 손편집이 impl PASS 를 무효로 함(합의 입력이 아니다)"
+contract_edit '.units[0].goal = "edited"'
+( source "$LOADER"; consensus_pass_current impl ) && fail "K: 계약 unit 레코드가 바뀌었는데 impl PASS 가 유효함"
+restore_units
+( source "$LOADER"; consensus_pass_current impl ) || fail "K: 계약을 되돌리고 재합의했는데 impl PASS 가 유효하지 않음"
+# lock 없이 projection 을 손으로 바꾸거나 지우면 다음 실행에서 정본으로 다시 만든다
+mv .agent-work/feature-scope.json "$TMP/scope.moved"
 rc="$(run_runner)"
-[ "$rc" -eq 3 ] && [ "$(reason)" = IMPL_DOCS_MISSING ] || fail "K: units 파일 없을 때 NEED_DOCS/IMPL_DOCS_MISSING 이 아님 ($rc/$(reason))"
-mv "$TMP/units.moved" .agent-work/implementation-units.json
-pass "K: units manifest 변경 → impl PASS 무효 / 부재 → IMPL_DOCS_MISSING"
+[ "$rc" -eq 0 ] || { tail -20 "$TMP/run.log"; fail "K: projection 손편집·부재 뒤 재실행 exit 0 기대, 실제 $rc/$(reason)"; }
+jq -e '.units[0].goal != "edited"' .agent-work/implementation-units.json >/dev/null && [ -f .agent-work/feature-scope.json ] && grep -q '계약 projection 갱신' "$TMP/run.log" \
+  || fail "K: lock 없는 projection 손편집·부재가 다음 실행에서 재생성되지 않음"
+pass "K: 계약 레코드 변경 → impl PASS 무효 / projection 손편집 → PASS 유지 / lock 없는 projection 손편집·부재 → 재생성"
 
-# ===== 사례 S: manifest 검증 — 스키마 위반·중복 id·순번·부분집합 =====
+# ===== 사례 S: projection(v2) 바이트·manifest 검증 — 스키마 위반·중복 id·순번·금지 필드 / 워커 프롬프트의 [UNIT CONTRACT] =====
+reset_tree; rc="$(run_runner)"; [ "$rc" -eq 0 ] || { tail -20 "$TMP/run.log"; fail "S: 전제 실행 실패"; }
+tt() { jq -n --arg p "$TMP/bin/test-$1" '{argv:["bash", $p], cwd:"WORKTREE_ROOT", env_policy:"PROJECT_ISOLATED"}'; }
+jq -n --argjson t1 "$(tt 01)" --argjson t2 "$(tt 02)" --argjson t3 "$(tt 03)" '{version:2, units:[
+  {id:"01-intake", title:"접수", goal:"Implement 01-intake.", implementation_refs:["IMP-001"], test_refs:["TST-001"], requirements:["REQ-001"],
+   scope:{files:["src/shared.txt","src/u01.txt"], new_file_roots:[]}, targeted_test:$t1},
+  {id:"02-drop", title:"Drop", goal:"Implement 02-drop.", implementation_refs:["IMP-002"], test_refs:["TST-002"], requirements:["REQ-001"],
+   scope:{files:["src/shared.txt","src/u02.txt"], new_file_roots:["src/gen/"]}, targeted_test:$t2},
+  {id:"03-reassign", title:"재배정", goal:"Implement 03-reassign.", implementation_refs:["IMP-003"], test_refs:["TST-003"], requirements:["REQ-001"],
+   scope:{files:["src/u03.txt"], new_file_roots:[]}, targeted_test:$t3}]}' > "$TMP/units.expected"
+cmp -s "$TMP/units.expected" .agent-work/implementation-units.json || { diff "$TMP/units.expected" .agent-work/implementation-units.json; fail "S: implementation-units.json projection 이 기대 JSON 과 바이트가 다름"; }
+jq -n '{version:1, files:["src/shared.txt","src/u01.txt","src/u02.txt","src/u03.txt"], new_file_roots:["src/gen/"]}' > "$TMP/scope.expected"
+cmp -s "$TMP/scope.expected" .agent-work/feature-scope.json || { diff "$TMP/scope.expected" .agent-work/feature-scope.json; fail "S: feature-scope.json projection 이 기대 JSON 과 바이트가 다름"; }
+for n in 01 02 03; do
+  [ "$(grep -c '^\[UNIT CONTRACT\]$' "$MOCK_STATE/prompt-worker-$n.txt")" -eq 1 ] || fail "S: unit $n 워커 프롬프트의 [UNIT CONTRACT] 가 정확히 1번이 아님"
+  grep -q '^\[UNIT SCOPE\] {"files":' "$MOCK_STATE/prompt-worker-$n.txt" || fail "S: unit $n 워커 프롬프트에 [UNIT SCOPE] compact JSON 이 없음"
+  grep -qF '"references"' "$MOCK_STATE/prompt-worker-$n.txt" && fail "S: unit $n 워커 프롬프트에 \"references\" 가 남음"
+  grep -qF '.md#' "$MOCK_STATE/prompt-worker-$n.txt" && fail "S: unit $n 워커 프롬프트에 .md# 가 남음"
+done
+cp .agent-work/implementation-units.json "$TMP/units.keep"
 units_ok() { ( source "$LOADER"; units_manifest_valid_file .agent-work/implementation-units.json ); }
 units_ok || fail "S: 정상 manifest 가 무효로 판정됨"
 bad_cases=(
-  '.version=2'
+  '.version=1'
   '.units=[]'
   '.units[0].id="01-intake" | .units[1].id="01-intake"'
   '.units[0].id="02-intake" | .units[1].id="01-drop"'
   '.units[0].id="intake"'
   '.units[0].requirements=[]'
-  '.units[0].references=[]'
-  '.units[0].targeted_test=""'
+  '.units[0].implementation_refs=[]'
+  '.units[0].references=["implementation.md#01"]'
+  '.units[0].targeted_test="bash x"'
+  '.units[0].targeted_test.argv=[]'
+  '.units[0].targeted_test.cwd="HOME"'
   '.units[0].depends_on=[]'
   '.units[0].priority=1'
   '.units[0].parallel=true'
@@ -468,18 +512,11 @@ done
 cp "$TMP/units.keep" .agent-work/implementation-units.json
 # 스키마 파일 자체가 계약을 담는다
 SCHEMA=".claude/skills/feature/schemas/implementation-units.schema.json"
-jq -e '.additionalProperties==false and .properties.version.const==1 and .properties.units.minItems==1 and .properties.units.items.additionalProperties==false
-  and (.properties.units.items.required|index("targeted_test")) and (.properties.units.items.properties|has("depends_on")|not) and (.properties.units.items.properties|has("priority")|not)' "$SCHEMA" >/dev/null \
+jq -e '.additionalProperties==false and .properties.version.const==2 and .properties.units.minItems==1 and .properties.units.items.additionalProperties==false
+  and (.properties.units.items.required|index("targeted_test")) and .properties.units.items.properties.targeted_test.properties.argv.minItems==1
+  and (.properties.units.items.properties|has("references")|not) and (.properties.units.items.properties|has("depends_on")|not) and (.properties.units.items.properties|has("priority")|not)' "$SCHEMA" >/dev/null \
   || fail "S: implementation-units.schema.json 계약 불일치"
-# unit scope 가 전체 범위 밖이면 워커 진입 전에 NEED_DOCS (워커 0회)
-reset_tree
-jq '.units[0].scope.files += ["src/outside.txt"]' "$TMP/units.keep" > .agent-work/implementation-units.json; fake_pass impl
-rc="$(run_runner)"
-[ "$rc" -eq 3 ] && [ "$(reason)" = IMPL_DOCS_MISSING ] || { tail -10 "$TMP/run.log"; fail "S: 전체 범위 밖 unit scope 가 NEED_DOCS 로 막히지 않음 ($rc/$(reason))"; }
-grep -q '^worker ' "$MOCK_LOG" && fail "S: 부분집합 위반인데 워커가 호출됨"
-grep -q 'src/outside.txt' .agent-work/run-state.json || fail "S: 부분집합 위반 경로가 detail 에 없음"
-cp "$TMP/units.keep" .agent-work/implementation-units.json; fake_pass impl
-pass "S: manifest 스키마·중복·순번·금지 필드·부분집합 검증"
+pass "S: projection v2 바이트 일치 / manifest 스키마·중복·순번·금지 필드 검증 / 프롬프트 [UNIT CONTRACT] 1번·[UNIT SCOPE]·references·.md# 없음"
 
 # ===== 사례 T: 워커는 Feature 당 단일 세션 — Unit 3개에 세션 ID 1개, 01 은 --session-id, 02/03 은 같은 ID 로 --resume =====
 # (라우팅은 WORKER_CLI 로 명시 고정 — 모델 이름 추론에 의존하지 않는다)
@@ -695,11 +732,11 @@ rc="$(run_runner)"
 has_full_rules "$MOCK_STATE/prompt-worker-01.txt" || fail "P-1: 최초 unit 워커가 core_rules·conventions 원문을 받지 못함"
 grep -q 'RULES RECHECK' "$MOCK_STATE/prompt-worker-01.txt" && fail "P-1: fresh 세션 최초 턴에 재전달 블록이 붙음(중복)"
 grep -q 'CORE-SENTINEL\|CONV-SENTINEL-V1' "$MOCK_STATE/prompt-test-fix-01.txt" && fail "P-1: 같은 unit 의 test-fix 턴에 규칙 전문이 중복 삽입됨"
-grep -q '필수 제약 재명시' "$MOCK_STATE/prompt-test-fix-01.txt" && grep -q "디스크에서 다시 읽는다: .*core_rules.md, .*conventions.md" "$MOCK_STATE/prompt-test-fix-01.txt" \
+grep -q 'Mandatory constraints restated' "$MOCK_STATE/prompt-test-fix-01.txt" && grep -q "reread it from disk: .*core_rules.md, .*conventions.md" "$MOCK_STATE/prompt-test-fix-01.txt" \
   || fail "P-1: test-fix 턴에 짧은 필수 불변식·규칙 원문 경로가 없음"
 for u in 02 03; do
   has_full_rules "$MOCK_STATE/prompt-worker-$u.txt" || fail "P-1: 후속 unit $u 첫 턴에 규칙 원문이 재전달되지 않음"
-  grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 작업 단위 변경' "$MOCK_STATE/prompt-worker-$u.txt" && grep -q '필수 제약 재명시' "$MOCK_STATE/prompt-worker-$u.txt" \
+  grep -q '^\[RULES RECHECK — rules resent: work unit changed' "$MOCK_STATE/prompt-worker-$u.txt" && grep -q 'Mandatory constraints restated' "$MOCK_STATE/prompt-worker-$u.txt" \
     || fail "P-1: 후속 unit $u 첫 턴의 재전달 사유(작업 단위 변경)·짧은 불변식이 없음"
 done
 [ "$(awk '{print $4}' "$MOCK_LOG.sessions" | sort -u | grep -c .)" -eq 1 ] && [ "$(grep -c -- '--resume' "$MOCK_LOG.sessions")" -eq 3 ] \
@@ -714,7 +751,7 @@ prep_rerun_03; rm -f "$MOCK_STATE/rules-seq.log" "$MOCK_STATE"/prompt-*.txt
 sid_before="$(cat .agent-work/.session-feature-worker)"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-2: exit 0 기대, 실제 $rc ($(reason))"; }
-[ "$(rules_seq)" = "worker 03 recheck" ] && grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 러너 (재)실행 뒤 첫 워커 턴' "$MOCK_STATE/prompt-worker-03.txt" && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" \
+[ "$(rules_seq)" = "worker 03 recheck" ] && grep -q '^\[RULES RECHECK — rules resent: first worker turn after a runner (re)start' "$MOCK_STATE/prompt-worker-03.txt" && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" \
   || fail "P-2: 재개 뒤 첫 워커 턴에 규칙 원문이 재전달되지 않음: $(rules_seq)"
 [ "$(cat "$MOCK_LOG.sessions")" = "claude-worker 03-reassign --resume $sid_before" ] || fail "P-2: 재개가 같은 세션 resume 이 아님: $(cat "$MOCK_LOG.sessions")"
 pass "P-2: 러너 재실행 뒤 첫 워커 턴 — 같은 세션 resume + 규칙 원문 재전달"
@@ -723,7 +760,7 @@ p_reset; echo "7" > "$MOCK_STATE/stream-ctx"; touch "$MOCK_STATE/compact-worker-
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-3: exit 0 기대, 실제 $rc ($(reason))"; }
 [ "$(rules_seq)" = "worker 01 fresh|worker 02 recheck|test-fix 02 recheck|worker 03 recheck" ] || fail "P-3: 압축 뒤 규칙 전달 순서 불일치: $(rules_seq)"
-grep -q '^\[RULES RECHECK — 규칙 원문 재전달: 직전 워커 호출에서 컨텍스트 압축 관측' "$MOCK_STATE/prompt-test-fix-02.txt" && has_full_rules "$MOCK_STATE/prompt-test-fix-02.txt" \
+grep -q '^\[RULES RECHECK — rules resent: context compaction observed in the previous worker call' "$MOCK_STATE/prompt-test-fix-02.txt" && has_full_rules "$MOCK_STATE/prompt-test-fix-02.txt" \
   || fail "P-3: 압축 관측 뒤 턴에 규칙 원문이 재전달되지 않음"
 grep -q '컨텍스트 압축 관측 — 다음 워커 턴에 규칙 원문 재전달' "$TMP/run.log" || fail "P-3: 압축 관측 로그가 없음"
 [ "$(awk '{print $4}' "$MOCK_LOG.sessions" | sort -u | grep -c .)" -eq 1 ] || fail "P-3: 압축 관측이 세션을 바꿈: $(cat "$MOCK_LOG.sessions")"
@@ -773,7 +810,7 @@ rc="$(run_runner)"
 grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 새 작업 단위 — 문맥 사슬 snapshot 대비 변화분 — 후보(delta [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
   && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: full — delta 검증 실패: ' "$TMP/run.log" \
   || fail "P-6: 변조 전 02 는 delta 후보(크기로 전문), 변조 뒤 03 은 full(delta 검증 실패)이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
-grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '"completed_units"' "$MOCK_STATE/ctx-worker-03.txt" && ! grep -q '문맥 변화분' "$MOCK_STATE/ctx-worker-03.txt" \
+grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '"completed_units"' "$MOCK_STATE/ctx-worker-03.txt" && ! grep -q 'CONTEXT DELTA' "$MOCK_STATE/ctx-worker-03.txt" \
   || fail "P-6: unit 03 프롬프트가 문맥 전문이 아님: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
 grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "P-6: 규칙 경계 로그가 기존(작업 단위 변경)과 다름"
 pass "P-6: 완료 unit 의 context-updates 가 사슬 snapshot 뒤 바뀜 → 다음 unit 은 delta 대신 문맥 전문(사유 delta 검증 실패), 규칙 경계는 그대로"

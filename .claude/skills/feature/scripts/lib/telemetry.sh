@@ -31,8 +31,9 @@
 #   schema_version 4 [Modified]: codex 추정 수식을 (uncached×input + cache_read×cached + cache_write×cache_write_rate + output×output)/1M 으로 바꾸고
 #     turn 단위로 가격 구간(단문/장문)을 고른다. pricing_assumptions(판단 불가 과금 조건을 명시한 가정 목록)·long_context_turns 추가.
 #     v3 까지는 cache_write 토큰을 일반 입력 단가로 계산했다(캐시 쓰기 별도율 없음) — 옛 행은 rewrite 하지 않는다.
+#   schema_version 6: 워커 행 delivery 에 contract{format:"toon", block:"unit"|"feature", bytes}(계약 TOON 블록 — 블록이 없으면 생략)를 더한다. 기존 필드·mode 값은 그대로다.
 # =============================================================
-USAGE_SCHEMA_VERSION=5
+USAGE_SCHEMA_VERSION=6
 
 # codex 모델 가격표 — 한 곳에만 둔다(파서 안에 숫자를 흩뿌리지 않는다). per 1M tokens USD, JSON:
 #   {input, cached(캐시 입력), cache_write_30m, cache_write_12h, output, long:{같은 키}|null, long_context_input_tokens}

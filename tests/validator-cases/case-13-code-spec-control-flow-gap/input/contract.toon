@@ -1,0 +1,126 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[2]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,배치 처리 항목 중 분류기가 받아들이는 항목만 골라 결과 목록으로 돌려주는 기능을 추가한다. 순서는 들어온 순서 그대로다.
+    SRC-002,USER_REQUEST,"`src/Batch.java`, `src/Classifier.java`, `src/test/BatchTest.java`"
+  requirements[2]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add a feature that selects only the batch items the classifier accepts and returns them as a result list. The order stays as given.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/Batch.java, src/Classifier.java and src/test/BatchTest.java."
+      source_refs[1]: SRC-002
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: Batch.accepted(List<Item> items) returns a new list holding only the items that Classifier accepts (accepts is true).
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: The result order follows the order of items. Duplicates stay.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: items is never null (caller contract). An empty list gives an empty result.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no sorting, no deduplication and no parallel processing."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-002
+      mode: AUTOMATED
+      scenario: "Items with weights [3, 0, 5, -1]."
+      observable: "Two items with weights 3 and 5, in this order."
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: Empty items.
+      observable: An empty list.
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/Batch.java,Add accepted.
+        EXACT_FILE,src/test/BatchTest.java,Add the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/Batch.java,accepted,ADD,public List<Item> accepted(List<Item> items)
+      responsibility: Batch item selection.
+      behavior: "Returns a new list and does not modify items. The existing size stays as is (src/Batch.java:L6)."
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Batch.java,6,6,Batch has size(List<Item> items).,size
+    - id: IMP-002
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/Classifier.java,Change if needed.
+      symbols: []
+      responsibility: Item classification.
+      behavior: The contract of the existing accepts stays the same.
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Classifier.java,1,5,"Classifier has accepts(Item), true when weight > 0.",accepts
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "accepted_keepsAcceptedInOrder: weights [3, 0, 5, -1]."
+      observable_assertion: "[3, 5]."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "accepted_emptyItems_returnsEmpty: []."
+      observable_assertion: "[]."
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: REQUIRED
+      category: REUSE
+      contract: "Item selection: Batch.accepted processes items using the existing Classifier at src/Classifier.java:L1-L5. items is iterated once and no intermediate collection is created. The result order is the order of items."
+      basis_refs[2]: DES-001,DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Classifier.java,1,5,Classifier decides one item with accepts.,Classifier
+      reuse:
+        choice: REUSE
+        symbol: Classifier
+        candidates_checked[1]: Classifier
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: "Empty input: an empty list returns an empty list (design contract). It holds through the iteration result without a separate branch."
+      basis_refs[1]: DES-003
+      evidence: []
+    - id: DEC-003
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-batch-accepted
+    title: Batch accepted items
+    goal: Add Batch.accepted. Done when both tests pass. No change outside the three files above.
+    implementation_refs[2]: IMP-001,IMP-002
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",BatchTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-004

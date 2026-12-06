@@ -1,0 +1,43 @@
+schema_version: 1
+feature_id: validator-case
+stage: DESIGN
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,DART 회사 코드 조회 기능을 추가한다. API 키는 설정에서 읽으며 요청의 crtfc_key 쿼리 매개변수로 원문 그대로 전달해야 인증된다. 키를 제거·마스킹하거나 헤더로 옮긴 요청은 인증되지 않는다.
+    SRC-002,USER_REQUEST,API 키 원문은 애플리케이션 로그에 기록하지 않는다.
+    SRC-003,USER_REQUEST,src/DartClient.java 신규 작성과 src/HttpClientSupport.java 수정이 허용된다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add the DART company code lookup. The API key is read from configuration and authenticates only when it is passed verbatim as the crtfc_key query parameter of the request. Requests that remove or mask the key or move it to a header are not authenticated.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: The raw API key is not written to the application log.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: CONSTRAINT
+      statement: Writing a new src/DartClient.java and modifying src/HttpClientSupport.java are allowed.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-003
+      statement: "Goal: write a new src/DartClient.java that provides lookup(name)."
+      basis_refs[2]: REQ-001,REQ-003
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "Flow: (1) build https://dart.example/api?crtfc_key={apiKey}&name={name} from the raw API key read from configuration and name. (2) call get(url) of the existing src/HttpClientSupport.java and read corp_code from the response."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Reuse decision: reuse the sending behavior of HttpClientSupport.get as is. Request logging is changed in this change: get in src/HttpClientSupport.java logs only the scheme, host and path of the URL without the query string, and no query parameter including crtfc_key is written to any log. The sent URL does not change. DartClient does not add separate request-logging handling."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance: []

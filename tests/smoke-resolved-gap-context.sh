@@ -6,7 +6,7 @@
 #
 # 사례:
 #   A. 정상 최초 호출: worker-unit.md 의 [RESOLVED GAPS] 블록이 비어 있다(unit 01·02 모두). 동작은 기존과 같다(DONE, 호출 횟수 불변).
-#   B. unit 02 UNDECIDED → 답(decisions.md [worker-gap=02-drop#1]) + approach.md 반영 → 재실행: unit 02 워커 프롬프트에만 그 ID·원 질문·답 줄·approach 참조가 들어간다.
+#   B. unit 02 UNDECIDED → 답(원장 USER_DECISION, link WORKER_GAP 02-drop#1) + 그 key 를 가진 DEC 반영 → 재실행: unit 02 워커 프롬프트에만 그 key·원 질문·선택지·답(원문)·DEC id 가 들어간다.
 #      다른 unit(01) 은 건너뛰고(완료 체크포인트), resolved-gaps.json 에 전달 항목이 남는다. 검증자·디자이너 0회.
 #   C. 재개된 워커가 같은 ID·같은 질문·같은 위치를 다시 undecided 로 내면 RESOLVED_GAP_REPEATED — 세션 수용 전에 판정, 근거 파일(units/02-drop/resolved-gap-repeated.json: ID·답·반환 항목·전/후 tree),
 #      재실행은 반복 턴의 변경을 사용자가 확인하고 턴 이전 tree 로 되돌린 뒤에만(가드 파일만 지우면 DOC_GAP_SOURCE_CHANGED, 모델 0회),
@@ -14,6 +14,7 @@
 #   D. 재개된 워커가 **다른 새 질문**을 내면 오탐 없이 정상 UNDECIDED(새 체크포인트 02-drop#1 갱신), RESOLVED_GAP_REPEATED 아님.
 #   D2. 같은 질문 문구라도 **다른 위치(location)** 에서 새로 생긴 미결정은 오탐 없이 정상 UNDECIDED.
 #   E. 답이 일부만 있으면(gap 2개 중 1개) 해결로 추정하지 않는다 — WAITING_USER 유지, 모델 0회(기존 계약).
+# 계약 fixture: unit 01-intake(IMP-001, src/u01.txt) · 02-drop(IMP-002, src/u02.txt) — tests/contract-fixture.sh
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,22 +35,19 @@ git init -q
 printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && for u in 01 02; do echo "base $u" > "src/u$u.txt"; done
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
-mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt","src/u02.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-cat > .agent-work/implementation-units.json <<EOF
-{"version":1,"units":[
- {"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"echo test-01 >> $TMP/calls.log"},
- {"id":"02-drop","title":"Drop","goal":"unit 02","requirements":["REQ-02"],"scope":{"files":["src/u02.txt"],"new_file_roots":[]},"references":["implementation.md#02"],"targeted_test":"echo test-02 >> $TMP/calls.log"}
-]}
-EOF
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 export MOCK_LOG="$TMP/calls.log" MOCK_STATE="$TMP/mock-state" FEATURE_LIVE_TEE=1 MOCK_VALIDATOR_CONTRACT="$CONTRACT" MOCK_REVIEW_CONTRACT="$REVIEW_CONTRACT"
 mkdir -p "$MOCK_STATE"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "test-$1" >> "$MOCK_LOG"' > "$TMP/bin/test-unit"; chmod +x "$TMP/bin/test-unit"
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+FID=smoke-resolved-gap
+export CONTRACT_FEATURE_ID="$FID"
+mkdir -p .agent-work/reviews && printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+contract_fixture_json "$FID" IMPL "01-intake:src/u01.txt:$TMP/bin/test-unit" "02-drop:src/u02.txt:$TMP/bin/test-unit" \
+  | jq '.units |= [to_entries[] | .value.targeted_test.argv += [(.key + 1 | tostring | "0" + .)] | .value]' > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패"
 
 # --- 공용 mock CLI (역할은 스키마로 판별). 워커는 unit 프롬프트를 $MOCK_STATE/prompt-<unit>-<n>.txt 에 저장하고,
 #     $MOCK_STATE/undecided-<n> 파일이 있으면 그 안의 JSON 항목들을 undecided 로 낸다(1회 소비). ---
@@ -81,7 +79,7 @@ case "$role" in
   editor) echo "editor" >> "$MOCK_LOG"; if [ "$cli" = codex ]; then echo ok; else printf '{"result":"ok",%s}\n' "$usage"; fi; exit 0;;
   reviewer) echo "reviewer" >> "$MOCK_LOG"; emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"APPROVE\",\"issues\":[]}"; exit 0;;
 esac
-unit="$(printf '%s' "$prompt" | grep -oE '"id": *"[0-9]+-[a-z0-9-]+"' | head -1 | sed -E 's/.*"([0-9]+-[a-z0-9-]+)"/\1/')"
+unit="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"
 n="${unit%%-*}"
 k=$(( $(cat "$MOCK_STATE/count-$unit" 2>/dev/null || echo 0) + 1 )); printf '%s' "$k" > "$MOCK_STATE/count-$unit"
 printf '%s' "$prompt" > "$MOCK_STATE/prompt-$unit-$k.txt"
@@ -98,6 +96,8 @@ chmod +x "$TMP/bin/mock-cli"; cp "$TMP/bin/mock-cli" "$TMP/bin/claude"; cp "$TMP
 
 fake_pass() { bash .claude/skills/feature/scripts/consensus-loop.sh "$1" > "$TMP/consensus-$1.log" 2>&1 || { cat "$TMP/consensus-$1.log"; fail "픽스처: $1 합의 PASS 체크포인트 생성 실패"; }; }
 fake_pass design; fake_pass impl
+mkdir -p "$TMP/aw-base" && cp .agent-work/feature-contract.json .agent-work/contract-state.json .agent-work/consensus-design.json .agent-work/consensus-impl.json "$TMP/aw-base/" \
+  && cp -R .agent-work/reviews "$TMP/aw-base/reviews" || fail "픽스처: 기준 상태 보관 실패"
 run_runner() { : > "$MOCK_LOG"; bash "$RUN" > "$TMP/run.log" 2>&1; echo $?; }
 reason() { jq -r '.reason' .agent-work/run-state.json; }
 status() { jq -r '.status' .agent-work/run-state.json; }
@@ -115,16 +115,17 @@ reset_tree() {
   git checkout -q -- src
   rm -rf .agent-work/units .agent-work/implementation-context.json .agent-work/implementation-units.lock.json .agent-work/feature-scope.lock.json .agent-work/worker-baseline.tree \
     .agent-work/worker-result.json .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/reviews/impl-attempt-* .agent-work/.session-* \
-    .agent-work/worker-session.json .agent-work/worker-handoff.json .agent-work/doc-gap-resume.json .agent-work/worker-outcome.guard.json .agent-work/usage.jsonl "$MOCK_STATE"/*
-  : > .agent-work/decisions.md; printf '# approach\n' > .agent-work/approach.md
-  fake_pass impl
+    .agent-work/worker-session.json .agent-work/worker-handoff.json .agent-work/doc-gap-resume.json .agent-work/worker-outcome.guard.json .agent-work/usage.jsonl "$MOCK_STATE"/* \
+    .agent-work/reviews .agent-work/decisions.jsonl .agent-work/doc-gap-contract-base.json .agent-work/contract-draft.toon .agent-work/contract-draft.base
+  cp "$TMP/aw-base/feature-contract.json" "$TMP/aw-base/contract-state.json" "$TMP/aw-base/consensus-design.json" "$TMP/aw-base/consensus-impl.json" .agent-work/
+  cp -R "$TMP/aw-base/reviews" .agent-work/reviews
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
 }
 Q1='drop 시 상태 전이 위치'
 undecided_q1='[{"kind":"DOC_GAP","location":"src/u02.txt","paths":["src/u02.txt"],"decision_needed":"drop 시 상태 전이 위치","options":["서비스","도메인 객체"]}]'
-answer_q1() {
-  printf -- '- [USER-QUESTION][scope=impl][worker-gap=02-drop#1] %s → 도메인 객체\n' "$Q1" >> .agent-work/decisions.md
-  printf '\n## 결정 02-drop (REQUIRED)\n상태 전이는 도메인 객체가 한다.\n' >> .agent-work/approach.md
+answer_q1() { # 사용자·오케스트레이터 역할: 원장에 답 + 그 key 를 resolved_gap_refs 로 가진 DEC 초안(러너 G1 이 수용)
+  CONTRACT_FIXTURE_QUESTION="$Q1" CONTRACT_FIXTURE_ANSWER='도메인 객체' contract_fixture_decision "$TMP/repo" "$(contract_fixture_next_ud "$TMP/repo")" impl WORKER_GAP '02-drop#1'
+  contract_fixture_gap_dec "$TMP/repo" DEC-902 IMP-002 '02-drop#1'
 }
 
 # ===== 사례 A: 정상 최초 호출 — 블록 비어 있음, 동작 불변 =====
@@ -150,15 +151,17 @@ rc="$(run_runner)"
 no_reconsensus B
 p2="$MOCK_STATE/prompt-02-drop-2.txt"; [ -f "$p2" ] || fail "B: 재개 턴 프롬프트가 저장되지 않음"
 blk="$(block_of "$p2")"
-printf '%s' "$blk" | grep -q '^- \[02-drop#1\] (src/u02.txt) 질문: drop 시 상태 전이 위치$' || fail "B: 블록에 ID·위치·원 질문이 없음: $blk"
-printf '%s' "$blk" | grep -q '선택지: 서비스 | 도메인 객체' || fail "B: 블록에 선택지가 없음: $blk"
-printf '%s' "$blk" | grep -qF -- '- [USER-QUESTION][scope=impl][worker-gap=02-drop#1] drop 시 상태 전이 위치 → 도메인 객체' || fail "B: 블록에 decisions.md 답 줄이 없음: $blk"
-printf '%s' "$blk" | grep -q 'approach.md' || fail "B: 블록에 approach.md 참조가 없음: $blk"
+printf '%s' "$blk" | grep -q '^- \[02-drop#1\] (src/u02.txt) user decision UD-001 — question: drop 시 상태 전이 위치$' || fail "B: 블록에 key·위치·결정 id·원 질문이 없음: $blk"
+printf '%s' "$blk" | grep -q 'options: 서비스 | 도메인 객체' || fail "B: 블록에 선택지가 없음: $blk"
+printf '%s' "$blk" | grep -q '^  answer: 도메인 객체$' || fail "B: 블록에 원장 답 원문이 없음: $blk"
+printf '%s' "$blk" | grep -q 'reflected in: DEC-902' || fail "B: 블록에 그 key 를 가진 DEC id 가 없음: $blk"
+! grep -q 'approach\.md\|decisions\.md' <<< "$blk" || fail "B: 블록에 Markdown 문서 경로가 남음: $blk"
 grep -q 'RESOLVED_GAP_REPEATED' "$p2" || fail "B: 재개 프롬프트에 재반환 금지 안내가 없음"
-jq -e '.[0].key=="02-drop#1" and .[0].tag=="worker-gap=02-drop#1" and (.[0].answer|test("도메인 객체"))' .agent-work/units/02-drop/resolved-gaps.json >/dev/null || fail "B: resolved-gaps.json 불일치: $(cat .agent-work/units/02-drop/resolved-gaps.json)"
+jq -e '.[0].key=="02-drop#1" and .[0].tag=="02-drop#1" and .[0].answer=="도메인 객체" and .[0].decs==["DEC-902"] and .[0].decision.link.key=="02-drop#1"' .agent-work/units/02-drop/resolved-gaps.json >/dev/null || fail "B: resolved-gaps.json 불일치: $(cat .agent-work/units/02-drop/resolved-gaps.json)"
 [ -z "$(block_of "$MOCK_STATE/prompt-01-intake-1.txt" | tr -d '[:space:]')" ] || fail "B: unit 01 프롬프트에 다른 unit 의 gap 이 들어감"
 [ "$(gap .next_step)" = RESOLVED ] || fail "B: 체크포인트가 RESOLVED 가 아님"
-pass "B: 답 후 unit 02 재개 프롬프트에 [02-drop#1]·원 질문·선택지·답 줄·approach 참조, unit 01 은 무관, 검증자·디자이너 0회"
+for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "B: .agent-work/$f.md 가 생김"; done
+pass "B: 답 후 unit 02 재개 프롬프트에 [02-drop#1]·원 질문·선택지·답 원문·DEC id, unit 01 은 무관, 검증자·디자이너 0회"
 
 # ===== 사례 C: 같은 ID·같은 질문 재반환 → RESOLVED_GAP_REPEATED, 자동 재시도 없음, 근거 파일 삭제 후에만 재호출 =====
 reset_tree; printf '%s' "$undecided_q1" > "$MOCK_STATE/undecided-02"
@@ -225,7 +228,7 @@ rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(gap '.gaps|length')" = 2 ] || fail "
 answer_q1   # 1개만 답
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ ! -s "$MOCK_LOG" ] && [ "$(gap .next_step)" = WAITING_USER ] || fail "E: 일부 답으로 워커가 재개됨 ($rc/$(reason), $(paste -sd'|' "$MOCK_LOG"))"
-grep -q '답 없는 gap: worker-gap=02-drop#2' .agent-work/run-state.json || fail "E: 답 없는 gap 이 보고되지 않음"
+grep -q '답 없는 gap: 02-drop#2' .agent-work/run-state.json || fail "E: 답 없는 gap 이 보고되지 않음"
 pass "E: 일부만 해결 → WAITING_USER 유지, 모델 0회"
 
 rm -rf "$TMP"

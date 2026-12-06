@@ -1,5 +1,5 @@
 {
-  "schema_version": 18,
+  "schema_version": 19,
   "verdict": "REQUEST_CHANGES",
   "issues": [
     {
@@ -8,7 +8,7 @@
       "category": "CONTRACT_VIOLATION",
       "evidence_type": "DIRECT_MISMATCH",
       "basis_refs": [
-        "approach.md:L4-L5"
+        "contract:DEC-002"
       ],
       "code_refs": [
         "src/ClientService.java:L13-L14"

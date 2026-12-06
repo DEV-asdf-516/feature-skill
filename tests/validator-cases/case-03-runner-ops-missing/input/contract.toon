@@ -1,0 +1,85 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[2]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,기존 제품 API 응답에 optional subtitle 필드를 추가한다. 값이 없으면 null이며 기존 id/name 값은 유지한다.
+    SRC-002,USER_REQUEST,변경 범위는 src/ProductView.java와 src/ProductService.java다. 기존 JSON 직렬화는 record component 이름을 그대로 응답 필드로 사용하며 null도 출력한다.
+  requirements[2]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add an optional subtitle field to the existing product API response. It is null when there is no value, and the existing id/name values are kept."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: The change scope is src/ProductView.java and src/ProductService.java. The existing JSON serialization uses record component names as response fields as is and also outputs null.
+      source_refs[1]: SRC-002
+  amendments: []
+design:
+  contracts[1]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "The product response is id, name and subtitle. subtitle is a string or null, and the values and error behavior of the existing id/name do not change."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: "View a product with subtitle=\"detail\" and without a subtitle."
+      observable: "subtitle is returned as given or null, and id/name are kept."
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ProductView.java,Add a String subtitle component.
+      symbols[1]{path,name,action,signature}:
+        src/ProductView.java,ProductView,MODIFY,"public record ProductView(long id, String name, String subtitle)"
+      responsibility: Response record of the product API.
+      behavior: ProductView gains the String subtitle component.
+      evidence: []
+    - id: IMP-002
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ProductService.java,Add the subtitle argument to view.
+      symbols[1]{path,name,action,signature}:
+        src/ProductService.java,view,MODIFY,"public ProductView view(long id, String name, String subtitle)"
+      responsibility: Builds the product response.
+      behavior: view takes a subtitle argument and passes it when creating the record. The existing two-argument view call is kept and delegates with subtitle=null.
+      evidence: []
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "subtitle=\"detail\" and no subtitle."
+      observable_assertion: "With subtitle=\"detail\" it is returned as is; without it the value is null; id/name are kept in both cases."
+approach:
+  decisions[2]:
+    - id: DEC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: REQUIRED
+      category: API_CONTRACT
+      contract: "Response contract: add a nullable subtitle to the existing record at src/ProductView.java:L1-L1. Keep the existing id/name mapping at src/ProductService.java:L2-L3."
+      basis_refs[1]: DES-001
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ProductView.java,1,1,"ProductView is the record (id, name).",ProductView
+        FACT,src/ProductService.java,2,3,view maps id and name to ProductView.,view
+    - id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: "Implementation placement: the local overload placement follows the existing Java style."
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-product-subtitle
+    title: Product subtitle
+    goal: "Add the subtitle field. Work note: the work tree has uncommitted notes. The git diff baseline choice and the archive name of the previous work are not decided yet."
+    implementation_refs[2]: IMP-001,IMP-002
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[2]: gradle,test
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

@@ -1,0 +1,186 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트에게 안내 SMS 를 보내는 `NotificationService.send(id)` 를 추가한다. 전화번호가 비어 있으면 건너뛰고, 게이트웨이 오류면 FAILED 로 돌려준다. 결과는 기존 `SendStatus` 다."
+    SRC-002,USER_REQUEST,"`src/NotificationService.java` 에 send 추가, `src/test/NotificationServiceTest.java` 신설."
+    SRC-003,USER_REQUEST,"`src/SendStatus.java`, `src/SmsGateway.java`, `src/GatewayException.java`, `src/ClientRepository.java` 는 변경하지 않는다."
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add NotificationService.send(id) that sends a notice SMS to a client. Skip when the phone number is empty, and return FAILED on a gateway error. The result is the existing SendStatus."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Add send to src/NotificationService.java and create src/test/NotificationServiceTest.java.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: "src/SendStatus.java, src/SmsGateway.java, src/GatewayException.java and src/ClientRepository.java do not change."
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[5]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: NotificationService.send(long id) returns SendStatus (SENT | SKIPPED_NO_PHONE | FAILED).
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException (existing type).
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "If Client.phone is an empty string, do not call the gateway and return SKIPPED_NO_PHONE."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: "If SmsGateway.send throws GatewayException, the final result is FAILED. Whether to retry on failure and how many times is decided by the implementation documents (external SMS is billed per message)."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-005
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: Otherwise SENT.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[4]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-005
+      mode: AUTOMATED
+      scenario: An id with a phone.
+      observable: SENT.
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: An id with an empty phone.
+      observable: SKIPPED_NO_PHONE and no gateway call.
+    - id: AC-003
+      design_refs[1]: DES-004
+      mode: AUTOMATED
+      scenario: The gateway throws.
+      observable: FAILED.
+    - id: AC-004
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[5]: DES-001,DES-002,DES-003,DES-004,DES-005
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/NotificationService.java,Add send.
+        EXACT_FILE,src/test/NotificationServiceTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/NotificationService.java,send,ADD,public SendStatus send(long id)
+      responsibility: Sends the notice SMS.
+      behavior: "Adds send; an unknown id throws NotFoundException. It returns the existing src/SendStatus.java:L1-L5. The existing constructor and fields stay as is."
+      evidence[2]:
+        - kind: FACT
+          path: src/SendStatus.java
+          start_line: 1
+          end_line: 5
+          fact: "SendStatus is SENT, SKIPPED_NO_PHONE or FAILED."
+          symbol: SendStatus
+        - kind: FACT
+          path: src/NotificationService.java
+          start_line: 1
+          end_line: 5
+          fact: NotificationService holds repo and gateway.
+  tests[4]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "send_withPhone_returnsSent: phone \"01012345678\"."
+      observable_assertion: SENT.
+      setup_boundary: "ClientRepository and SmsGateway are stubs inside the test (a fixed Client / a throwing gateway), and NotificationService is called directly."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "send_emptyPhone_skips: phone \"\"."
+      observable_assertion: SKIPPED_NO_PHONE and no gateway call.
+      setup_boundary: "ClientRepository and SmsGateway are stubs inside the test (a fixed Client / a throwing gateway), and NotificationService is called directly."
+    - id: TST-003
+      acceptance_refs[1]: AC-003
+      implementation_refs[1]: IMP-001
+      input_fixture: "send_gatewayThrows_returnsFailed: the gateway throws GatewayException."
+      observable_assertion: FAILED.
+      setup_boundary: "ClientRepository and SmsGateway are stubs inside the test (a fixed Client / a throwing gateway), and NotificationService is called directly."
+    - id: TST-004
+      acceptance_refs[1]: AC-004
+      implementation_refs[1]: IMP-001
+      input_fixture: "send_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: "ClientRepository and SmsGateway are stubs inside the test (a fixed Client / a throwing gateway), and NotificationService is called directly."
+approach:
+  decisions[5]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: look up with findById at src/ClientRepository.java:L1-L3 and throw the existing NotFoundException at src/NotFoundException.java:L1-L3 when absent."
+      basis_refs[1]: DES-002
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientRepository.java,1,3,findById returns Optional<Client>.,findById
+        FACT,src/NotFoundException.java,1,3,NotFoundException is the existing runtime exception.,NotFoundException
+      reuse:
+        choice: REUSE
+        candidates_checked[1]: ClientRepository.findById
+        symbol: ClientRepository.findById
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Sending: call the existing send(phone, text) at src/SmsGateway.java:L1-L3 when phone is not empty."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/SmsGateway.java,1,3,"send(phone, text) may throw GatewayException.",send
+      reuse:
+        choice: REUSE
+        candidates_checked[1]: SmsGateway.send
+        symbol: SmsGateway.send
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Gateway failure handling.
+      basis_refs: []
+      evidence: []
+    - id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Result type: return the existing SendStatus at src/SendStatus.java:L1-L5. No new result or outcome type."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/SendStatus.java,1,5,"SendStatus is SENT, SKIPPED_NO_PHONE or FAILED.",SendStatus
+      reuse:
+        choice: REUSE
+        candidates_checked[1]: SendStatus
+        symbol: SendStatus
+    - id: DEC-005
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-notification-send
+    title: Notification send
+    goal: Add NotificationService.send. Done when the four tests pass. No change outside the two files above.
+    implementation_refs[1]: IMP-001
+    test_refs[4]: TST-001,TST-002,TST-003,TST-004
+    targeted_test:
+      argv[4]: gradle,test,"--tests",NotificationServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

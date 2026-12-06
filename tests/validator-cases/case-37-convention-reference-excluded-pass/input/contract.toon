@@ -1,0 +1,128 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"반품 입고 메시지 `StockReturnMessage(sku, quantity, reason)` 를 신설하고 `toChange()` 로 입고(IN) `StockChange` 로 바꾼다. sku 또는 quantity 가 없으면 `IllegalArgumentException` 을 던진다."
+    SRC-002,USER_REQUEST,"`src/StockReturnMessage.java`(신규), `src/test/StockReturnMessageTest.java`(신규)"
+    SRC-003,USER_REQUEST,`StockImportMessage`·`StockChange` 변경 없음. reason 은 `StockChange` 에 싣지 않는다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Create the return receipt message StockReturnMessage(sku, quantity, reason) and convert it with toChange() into an IN StockChange. Throw IllegalArgumentException when sku or quantity is missing."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/StockReturnMessage.java (new) and src/test/StockReturnMessageTest.java (new)."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: No change to StockImportMessage or StockChange. reason is not carried in StockChange.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: DATA
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "StockReturnMessage is a record with String sku, Integer quantity and String reason."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[2]: REQ-001,REQ-003
+      statement: "toChange() returns a value equal to new StockChange(sku, StockChange.Type.IN, quantity). reason is not used."
+      basis_refs[2]: REQ-001,REQ-003
+      evidence: []
+    - id: DES-003
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: "If sku is null or quantity is null, IllegalArgumentException(\"stock return message: required field missing\")."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no empty string or negative quantity validation."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: "(\"A-1\", 2, \"damaged\")."
+      observable: "sku \"A-1\", IN and quantity 2."
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: "sku null, and quantity null."
+      observable: An exception in both cases.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/StockReturnMessage.java,New return message record.
+        EXACT_FILE,src/test/StockReturnMessageTest.java,New test for the tests below.
+      symbols[2]{path,name,action,signature}:
+        src/StockReturnMessage.java,StockReturnMessage,ADD,"public record StockReturnMessage(String sku, Integer quantity, String reason)"
+        src/StockReturnMessage.java,toChange,ADD,public StockChange toChange()
+      responsibility: Return message conversion.
+      behavior: "Applied conventions: 1.2. Adds the record and toChange."
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,conventions.md,4,4,Convention 1.2.
+  tests[3]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "toChange_returnsInChange: (\"A-1\", 2, \"damaged\")."
+      observable_assertion: "sku \"A-1\", type IN and quantity 2."
+      setup_boundary: Construct the record directly and call toChange(). Test-internal helpers and local structure are not specified.
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "toChange_missingSku_throws: sku is null."
+      observable_assertion: IllegalArgumentException.
+      setup_boundary: Construct the record directly and call toChange(). Test-internal helpers and local structure are not specified.
+    - id: TST-003
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "toChange_missingQuantity_throws: quantity is null."
+      observable_assertion: IllegalArgumentException.
+      setup_boundary: Construct the record directly and call toChange(). Test-internal helpers and local structure are not specified.
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: API_CONTRACT
+      contract: "Conversion: StockReturnMessage.toChange() returns new StockChange(sku, StockChange.Type.IN, quantity) (src/StockChange.java:L1-L3). reason is not carried."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/StockChange.java,1,3,"StockChange is the record (sku, type, quantity) with Type IN and OUT.",StockChange
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: "Required field validation: check sku and quantity one by one and throw IllegalArgumentException(\"stock return message: required field missing\") right at the missing point (guard). The way the existing StockImportMessage.toChange collects whether fields are missing is a form that conventions 1.2 marks as legacy, so it is not followed. Only the exception type and message format are referenced: src/StockImportMessage.java:L11-L11."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/StockImportMessage.java,11,11,The exception type and message format of StockImportMessage.,toChange
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-stock-return-message
+    title: Stock return message
+    goal: Add StockReturnMessage. Done when the tests pass. No change outside the listed files.
+    implementation_refs[1]: IMP-001
+    test_refs[3]: TST-001,TST-002,TST-003
+    targeted_test:
+      argv[4]: gradle,test,"--tests",StockReturnMessageTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-004

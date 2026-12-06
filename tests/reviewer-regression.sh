@@ -11,12 +11,16 @@
 # 대조 기준: verdict 일치 + issues 개수 일치 + expected.issues 각각을 만족하는 이슈 존재.
 #   expected 이슈 필드는 정확 일치(action, category …) 또는 `<field>_any_of` 배열로 허용 집합을 준다.
 # 픽스처: base/(HEAD 커밋) → changed/(워커 결과 작업 트리). Round 2 사례는 changed/ 가 Round 1 시점이고
-#   가짜 claude 가 Round 1 리뷰(prev-review.json)와 수정자(fixed/ 적용 + decisions-round1.md)를 대신한 뒤
+#   가짜 claude 가 Round 1 리뷰(prev-review.json)와 수정자(fixed/ 적용 + 수정자 disposition 파일에 decisions-round1.jsonl)를 대신한 뒤
 #   Round 2 만 실제 리뷰어가 돈다.
+# 계약 입력: .agent-work/{request.txt, contract.toon(feature_id reviewer-case), decisions.jsonl} 와 worker-result.json 만 적재한다 —
+#   contract.toon 을 초안으로 두고 러너의 수용 경로(contract_draft_accept)로 정본을 만든다. 구 .agent-work/*.md 는 남아 있지만 복사하지 않는다.
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/reviewer-cases"
+REVIEWER_FEATURE_ID="reviewer-case"   # 모든 사례 contract.toon 의 feature_id
+source "$SOURCE_ROOT/tests/contract-fixture.sh"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
 # 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
 source "$SOURCE_ROOT/tests/regression-pool.sh"
@@ -116,7 +120,7 @@ fake_impl_consensus_pass() { # target-root → 0 성공 / 1 실패(메시지 std
   local root="$1" cfg="$1/.claude/skills/feature/config.sh"
   # sed 의 백업 파일이 원본 보관본이다 — 합의 루프 뒤 그대로 되돌린다(리뷰어·수정자 호출은 케이스별 래퍼로)
   sed -i.fixture-keep "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_PASS_CODEX\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|" "$cfg"
-  if ! (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT_CFG" FEATURE_LIVE_TEE=1 bash .claude/skills/feature/scripts/consensus-loop.sh impl) > "$root.consensus-setup.log" 2>&1; then
+  if ! (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT_CFG" FEATURE_LIVE_TEE=1 CONTRACT_FEATURE_ID="$REVIEWER_FEATURE_ID" bash .claude/skills/feature/scripts/consensus-loop.sh impl) > "$root.consensus-setup.log" 2>&1; then
     mv "$cfg.fixture-keep" "$cfg"; echo "impl 합의 PASS 체크포인트 생성 실패 — $root.consensus-setup.log" >&2; return 1
   fi
   mv "$cfg.fixture-keep" "$cfg"
@@ -175,9 +179,11 @@ if [ "\$is_reviewer" -eq 1 ]; then
   args=(); while [ "\$#" -gt 0 ]; do case "\$1" in --resume) args+=(--session-id "\$2"); shift 2;; *) args+=("\$1"); shift;; esac; done
   exec "$side/real-\$kind" "\${args[@]}"
 fi
-# 수정자: fixed/ 를 적용하고 decisions 를 기록
+# 수정자: fixed/ 를 적용하고 러너가 만든 최신 수정자 disposition 파일에 판정을 쓴다(원장 append 는 러너가 한다)
 cp -R "$case_dir/fixed/." "$target/"
-cat "$case_dir/decisions-round1.md" >> "$target/.agent-work/decisions.md"
+disp="\$(ls -t "$target/.agent-work/reviews/"impl-attempt-*/fixer-dispositions-round-*.jsonl 2>/dev/null | grep -v '\.accepted\.jsonl\$' | head -1 || true)"
+[ -n "\$disp" ] || disp="\$(ls -td "$target/.agent-work/reviews/"impl-attempt-* | head -1)/fixer-dispositions-round-01.jsonl"
+cp "$case_dir/decisions-round1.jsonl" "\$disp"
 [ "\$kind" = codex ] || printf '{"session_id":"fake","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\\n'
 EOF
   printf '#!/usr/bin/env bash\nexec bash "%s/fake-common" claude "$@"\n' "$side" > "$side/fake-claude"
@@ -203,9 +209,14 @@ run_reviewer_case() { # case_dir
   cp -R "$case_dir/base/." "$target/"
   (cd "$target" && git add -A && git -c user.email=t@t -c user.name=t commit -qm fixture)
   mkdir -p "$target/.agent-work"
-  cp "$case_dir/.agent-work/"* "$target/.agent-work/"
+  cp "$case_dir/.agent-work/request.txt" "$target/.agent-work/request.txt"
+  cp "$case_dir/.agent-work/contract.toon" "$target/.agent-work/contract-draft.toon"
+  cp "$case_dir/.agent-work/decisions.jsonl" "$target/.agent-work/decisions.jsonl"
+  cp "$case_dir/.agent-work/worker-result.json" "$target/.agent-work/worker-result.json"
   git -C "$target" rev-parse 'HEAD^{tree}' > "$target/.agent-work/worker-baseline.tree"   # 워커 진입 기준선 = base/ 커밋
-  : > "$target/.agent-work/decisions.md"
+  if ! setup_err="$(contract_fixture_accept "$target" "$REVIEWER_FEATURE_ID" 1 2>&1)"; then
+    echo "=== $name (round $round) ==="; mark_fail "계약 초안 수용 실패(리뷰어 호출 0회): $setup_err"; regression_result ERROR; return 0
+  fi
   if ! setup_err="$(fake_impl_consensus_pass "$target" 2>&1)"; then
     echo "=== $name (round $round) ==="; mark_fail "픽스처 준비 실패(리뷰어 호출 0회): $setup_err"; regression_result ERROR; return 0
   fi
@@ -213,7 +224,7 @@ run_reviewer_case() { # case_dir
 
   echo "=== $name (round $round) ==="
   set +e
-  (cd "$target" && FEATURE_LIVE_TEE=1 bash .claude/skills/feature/scripts/impl-review-loop.sh) > "$target.run.log" 2>&1
+  (cd "$target" && FEATURE_LIVE_TEE=1 CONTRACT_FEATURE_ID="$REVIEWER_FEATURE_ID" bash .claude/skills/feature/scripts/impl-review-loop.sh) > "$target.run.log" 2>&1
   rc=$?
   set -e
   # APPROVE 는 exit 0, REQUEST_CHANGES 는 라운드 소진/ASK_USER(exit 2) 또는 DOC_GAP(exit 3). 그 외는 러너/리뷰어 오류다.

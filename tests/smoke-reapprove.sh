@@ -15,9 +15,10 @@
 #      (3) 같은 lifecycle CONFLICT → 거부하지 않음(리뷰어 1회 뒤 DONE)
 #   E. 재승인 중 REQUEST_CHANGES → 수정자 1회 → 리뷰어 APPROVE → DONE
 #   F. 거부: --feature 없음·조합(--new/--finalize/--contract-impact/--new-review-attempt) → exit 1·mock 0·run-state 불변,
-#      범위 안 변경 + approach.md 수정 → exit 1·mock 0·run-state 불변, 사유에 판정 이름
+#      범위 안 변경 + 계약 정본 변경(DEC 문장) → exit 1·mock 0·run-state 불변, 사유에 판정 이름
 #   G. status ≠ DONE 에서 --reapprove → '효과 없음' 경고, 종료 코드가 옵션 없는 실행과 같다
-#   H. 사전 판정 앞의 기존 중단점(DECISION_SCOPE_REQUIRED)에 걸린 --reapprove → 그 종료 코드(2)지만 run-state·usage-summary 불변, mock 0, 기록 없음
+#   H. 사전 판정 앞의 기존 중단점(DECISION_JOURNAL_INVALID — 원장 새 줄의 스키마 위반)에 걸린 --reapprove → 그 종료 코드(3)지만 run-state·usage-summary 불변, mock 0, 기록 없음
+# 계약 fixture: unit 01-a(IMP-001, src/a.txt, targeted test argv ["true"]) — tests/contract-fixture.sh
 #   H 는 옵션 없는 DONE 재실행에도 같다(--new 만 상태를 새로 시작한다)
 #   J. 사전 판정 통과 뒤 재승인 기록 저장 실패 → exit 1, run-state DONE·usage-summary 불변, 다음 옵션 없는 재실행은 DONE 조기 종료
 #   I. 재승인 중 수정자가 코드를 첫 승인 상태로 되돌려 승인 지문이 옛 값과 같아짐 → 보고서를 재사용하지 않고 다시 만든다(reapprovals 1건, source_reapprovals = 기록 지문)
@@ -99,7 +100,7 @@ case "$role" in
   reviewer)
     if [ -f "$MOCK_STATE/review-rc" ]; then   # 1회만 수정 요청 → 기존 수정자 경로
       mv "$MOCK_STATE/review-rc" "$MOCK_STATE/review-rc.used"
-      emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"REQUEST_CHANGES\",\"issues\":[{\"id\":\"R-01\",\"action\":\"FIX_CODE\",\"category\":\"CONTRACT_VIOLATION\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"approach.md:L1\"],\"code_refs\":[\"src/a.txt:L1-L1\"],\"reachable_scenario\":\"\",\"impact\":\"\",\"why_blocks_now\":\"x\",\"required_outcome\":\"y\",\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"fix_ref\":\"\",\"user_question\":\"\",\"options\":[]}]}"
+      emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"REQUEST_CHANGES\",\"issues\":[{\"id\":\"R-01\",\"action\":\"FIX_CODE\",\"category\":\"CONTRACT_VIOLATION\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"contract:IMP-001\"],\"code_refs\":[\"src/a.txt:L1-L1\"],\"reachable_scenario\":\"\",\"impact\":\"\",\"why_blocks_now\":\"x\",\"required_outcome\":\"y\",\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"fix_ref\":\"\",\"user_question\":\"\",\"options\":[]}]}"
       exit 0
     fi
     emit "{\"schema_version\":$MOCK_REVIEW_CONTRACT,\"verdict\":\"APPROVE\",\"issues\":[]}"; exit 0;;
@@ -135,23 +136,21 @@ calls() { wc -l < "$MOCK_LOG" | tr -d ' '; }
 role_calls() { grep -cx "$1" "$MOCK_LOG"; }
 wt() { printf '%s/proj-feature-%s' "$WORK" "$1"; }
 fp_now() { (cd "$1" && source "$LOADER" && compute_approval_fingerprint); }
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+contract_accept_in() { # worktree feature-id — 러너 없이 러너의 수용 함수로 초안을 정본으로(design-accepted 1)
+  (cd "$1" && runner_env FEATURE_PROJECT_ROOT="$1" bash -c "source '$LOADER' && contract_draft_accept '$2' 1") \
+    || { echo "[contract] 초안 수용 실패: $1 $(cat "$1/.agent-work/contract-draft.rejection.json" 2>/dev/null)" >&2; return 1; }
+}
 state_of() { jq -r '.status' "$(wt "$1")/.agent-work/run-state.json"; }
 setup_feature() { # id — worktree 생성(exit 3) → 합의 문서·범위·unit 픽스처(worktree .agent-work) → consensus-loop.sh 로 합의 PASS
   local id="$1" w rc phase
   rc="$(run_raw "boot-$id" --feature "$id")"
   [ "$rc" = 3 ] || { cat "$TMP/boot-$id.log"; fail "전제($id): 부트스트랩 exit 3(DESIGN_MISSING) 기대, 실제 $rc"; }
   w="$(wt "$id")"
-  for doc in request design implementation approach; do printf '# %s\n' "$doc" > "$w/.agent-work/$doc.md"; done
-  printf '\n## 01\nunit 01 contract\n' >> "$w/.agent-work/implementation.md"
-  : > "$w/.agent-work/decisions.md"
-  printf '{"version":1,"files":["src/a.txt"],"new_file_roots":[]}\n' > "$w/.agent-work/feature-scope.json"
-  cat > "$w/.agent-work/implementation-units.json" <<'JSON'
-{"version":1,"units":[
- {"id":"01-a","title":"a","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/a.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"true"}
-]}
-JSON
+  contract_fixture_json "$id" IMPL "01-a:src/a.txt:tests/a-test.sh" | jq '.units[0].targeted_test.argv = ["true"]' > "$TMP/contract-$id.json" \
+    && contract_fixture_write "$w" "$TMP/contract-$id.json" && contract_accept_in "$w" "$id" || fail "전제($id): 계약 초안 수용 실패"
   for phase in design impl; do
-    (cd "$w" && runner_env FEATURE_PROJECT_ROOT="$w" bash "$CONSENSUS" "$phase") > "$TMP/consensus-$id-$phase.log" 2>&1 \
+    (cd "$w" && runner_env FEATURE_PROJECT_ROOT="$w" CONTRACT_FEATURE_ID="$id" bash "$CONSENSUS" "$phase") > "$TMP/consensus-$id-$phase.log" 2>&1 \
       || { cat "$TMP/consensus-$id-$phase.log"; fail "전제($id): $phase 합의 PASS 생성 실패"; }
   done
 }
@@ -199,25 +198,25 @@ done
 [ ! -e "$SRC/.agent-work/run-state.json" ] && [ ! -e "$SRC/.agent-work/live.log" ] || fail "F: 조합 거부인데 원본에 run-state/live.log 가 생김"
 pass "F(인자): --feature 없음·--new/--finalize/--contract-impact/--new-review-attempt 조합 → exit 1, mock 0, run-state 불변"
 
-# ===== 사례 H: 사전 판정 앞의 기존 중단점(DECISION_SCOPE_REQUIRED) → 그 종료 코드지만 run-state·usage-summary 불변 =====
+# ===== 사례 H: 사전 판정 앞의 기존 중단점(DECISION_JOURNAL_INVALID) → 그 종료 코드지만 run-state·usage-summary 불변 =====
 echo "post-done edit" >> "$WA/src/a.txt"
-cp "$WA/.agent-work/decisions.md" "$TMP/fa-decisions.before"
-echo "- [USER-QUESTION] scope 없는 옛 형식 질문 → 답" >> "$WA/.agent-work/decisions.md"
+[ ! -f "$WA/.agent-work/decisions.jsonl" ] || cp "$WA/.agent-work/decisions.jsonl" "$TMP/fa-decisions.before"
+echo '{"type":"USER_DECISION","id":"UD-001","question":"scope 없는 질문","answer":"답","source":{"kind":"USER_MESSAGE"},"recorded_at":"t"}' >> "$WA/.agent-work/decisions.jsonl"
 [ -f "$WA/.agent-work/usage-summary.json" ] || fail "H: 전제 usage-summary.json 없음"
 touch -t 200001010000 "$WA/.agent-work/usage-summary.json"; touch -t 200001010001 "$TMP/h-usage-ref"
 rc="$(run_raw h-reapprove --feature fa --reapprove)"
-[ "$rc" = 2 ] && [ "$(calls)" = 0 ] && grep -q 'DECISION_SCOPE_REQUIRED' "$TMP/h-reapprove.log" \
-  || { cat "$TMP/h-reapprove.log"; fail "H: scope 없는 결정이면 DECISION_SCOPE_REQUIRED(exit 2)·mock 0 기대, 실제 $rc/$(calls)"; }
+[ "$rc" = 3 ] && [ "$(calls)" = 0 ] && grep -q 'DECISION_JOURNAL_INVALID' "$TMP/h-reapprove.log" \
+  || { cat "$TMP/h-reapprove.log"; fail "H: scope 없는 결정이면 DECISION_JOURNAL_INVALID(exit 3)·mock 0 기대, 실제 $rc/$(calls)"; }
 cmp -s "$WA/.agent-work/run-state.json" "$TMP/fa-state.before" || fail "H: 기존 중단점에서 멈췄는데 run-state 가 바뀜(DONE 이 덮임)"
 [ "$WA/.agent-work/usage-summary.json" -nt "$TMP/h-usage-ref" ] && fail "H: 기존 중단점에서 멈췄는데 usage-summary.json 이 다시 쓰임"
 [ ! -e "$WA/.agent-work/reapprovals.jsonl" ] || fail "H: 사전 판정 전 중단인데 재승인 기록이 생김"
 rc="$(run_raw h-plain --feature fa)"
-[ "$rc" = 2 ] && [ "$(calls)" = 0 ] && grep -q 'DECISION_SCOPE_REQUIRED' "$TMP/h-plain.log" \
-  || { cat "$TMP/h-plain.log"; fail "H: 옵션 없는 DONE 재실행도 DECISION_SCOPE_REQUIRED(exit 2)·mock 0 기대, 실제 $rc/$(calls)"; }
+[ "$rc" = 3 ] && [ "$(calls)" = 0 ] && grep -q 'DECISION_JOURNAL_INVALID' "$TMP/h-plain.log" \
+  || { cat "$TMP/h-plain.log"; fail "H: 옵션 없는 DONE 재실행도 DECISION_JOURNAL_INVALID(exit 3)·mock 0 기대, 실제 $rc/$(calls)"; }
 cmp -s "$WA/.agent-work/run-state.json" "$TMP/fa-state.before" || fail "H: 옵션 없는 DONE 재실행이 기존 중단점에서 run-state 를 바꿈(DONE 이 덮임)"
 [ "$WA/.agent-work/usage-summary.json" -nt "$TMP/h-usage-ref" ] && fail "H: 옵션 없는 DONE 재실행이 기존 중단점에서 usage-summary.json 을 다시 씀"
-cp "$TMP/fa-decisions.before" "$WA/.agent-work/decisions.md"   # 픽스처 복원
-pass "H: DECISION_SCOPE_REQUIRED 에 걸린 --reapprove·옵션 없는 재실행 → exit 2, mock 0, run-state DONE·usage-summary 불변, 기록 없음"
+if [ -f "$TMP/fa-decisions.before" ]; then cp "$TMP/fa-decisions.before" "$WA/.agent-work/decisions.jsonl"; else mv "$WA/.agent-work/decisions.jsonl" "$TMP/fa-decisions.spent"; fi   # 픽스처 복원
+pass "H: DECISION_JOURNAL_INVALID 에 걸린 --reapprove·옵션 없는 재실행 → exit 3, mock 0, run-state DONE·usage-summary 불변, 기록 없음"
 
 # ===== 사례 J: 사전 판정 통과 뒤 재승인 기록 저장 실패 → exit 1, run-state DONE 불변, 다음 옵션 없는 재실행은 DONE 조기 종료 =====
 mkdir "$WA/.agent-work/reapprovals.jsonl"   # 디렉터리라 >> 가 실패한다
@@ -277,17 +276,17 @@ reapprove_ok C fc
 jq -e '.out_of_scope_changes == ["src/other.txt"]' "$WC/.agent-work/reapprovals.jsonl" >/dev/null || fail "C: 기록의 out_of_scope_changes 에 src/other.txt 없음"
 pass "C: 범위 밖 변경 → [WARN] 나열 뒤 진행, 리뷰어 1회 → DONE, 범위 밖 파일 그대로, 기록에 out_of_scope_changes"
 
-# ===== 사례 F(입력): 범위 안 변경 + approach.md 수정 → 판정 이름과 함께 거부, 상태 불변 =====
+# ===== 사례 F(입력): 범위 안 변경 + 계약 정본 변경 → 판정 이름과 함께 거부, 상태 불변 =====
 echo "another edit" >> "$WC/src/a.txt"
-echo "post-done contract change" >> "$WC/.agent-work/approach.md"
+contract_fixture_edit "$WC" '.approach.decisions[0].contract = "post-done contract change"' && contract_accept_in "$WC" fc || fail "F: 픽스처 정본 변경 실패"
 cp "$WC/.agent-work/run-state.json" "$TMP/fc-state.before"
 cp "$WC/.agent-work/reapprovals.jsonl" "$TMP/fc-reapprovals.before"
 rc="$(run_raw f-input --feature fc --reapprove)"
-[ "$rc" = 1 ] && [ "$(calls)" = 0 ] || { cat "$TMP/f-input.log"; fail "F: approach.md 수정 뒤 --reapprove 는 exit 1·mock 0 기대, 실제 $rc/$(calls)"; }
+[ "$rc" = 1 ] && [ "$(calls)" = 0 ] || { cat "$TMP/f-input.log"; fail "F: 정본 변경 뒤 --reapprove 는 exit 1·mock 0 기대, 실제 $rc/$(calls)"; }
 grep -q '\[FAIL\] 재승인 거부 — .*impl_docs_accepted' "$TMP/f-input.log" || { cat "$TMP/f-input.log"; fail "F: 거부 사유에 판정 이름(impl_docs_accepted)이 없음"; }
 cmp -s "$WC/.agent-work/run-state.json" "$TMP/fc-state.before" || fail "F: 거부인데 run-state 가 바뀜(종료 처리 포함)"
 cmp -s "$WC/.agent-work/reapprovals.jsonl" "$TMP/fc-reapprovals.before" || fail "F: 거부인데 재승인 기록이 바뀜"
-pass "F(입력): 범위 안 변경 + approach.md 수정 → exit 1, mock 0, run-state DONE 불변, 사유에 impl_docs_accepted"
+pass "F(입력): 범위 안 변경 + 계약 정본 변경 → exit 1, mock 0, run-state DONE 불변, 사유에 impl_docs_accepted"
 
 # ===== 사례 D(1): FINALIZED 로 정리된 피처 → worktree·브랜치를 다시 만들지 않고 거부 =====
 done_feature fd1

@@ -1,13 +1,19 @@
-당신은 설계 문서 소유자다. ${REVIEW_FILE} 의 blocking_issues 각각에 대해 ACCEPT 또는 REJECT 를 이유와 함께 ${WORK_DIR}/decisions.md 에 '- [round ${ROUND}] <이슈ID> <ACCEPT|REJECT>: <이유>' 형식으로 추가하라. ACCEPT 한 이슈는 ${WORK_DIR}/design.md 를 실제로 수정해 반영하라. REJECT 는 문서를 바꾸지 말고 이유만 남겨라. 기존 결정 사항을 임의로 삭제하지 마라.
+You are the design contract owner. For each blocking_issue in ${REVIEW_FILE}, write ACCEPT or REJECT with a reason to ${DISPOSITIONS_FILE}, one line each, as `{"issue_id":"<issue ID>","disposition":"ACCEPT|REJECT","reason":"<reason>"}` (at most one line per issue id of round ${ROUND}). For an ACCEPTed issue, actually revise the design section of the candidate ${CANDIDATE_FILE}, into which the runner encoded the current canonical contract. For REJECT, do not change the candidate; leave only the reason. Do NOT delete existing decisions at will. The only files you edit are the candidate and the disposition file — do NOT edit the canonical contract (${WORK_DIR}/feature-contract.json) or the ledger (${WORK_DIR}/decisions.jsonl) directly (the runner checks and accepts the candidate and records the dispositions in the ledger), and do NOT change the candidate's request section or the downstream sections (implementation · approach · units) (changing them gets the candidate rejected). Follow the format of the template ${CONTRACT_TEMPLATE} and the schema ${CONTRACT_SCHEMA} (open them only when needed).
 
-${REVIEW_FILE} 의 각 항목은 검증자의 주장과 증거 위치다 — 사실로 전제하지 말고 basis_refs/conflict_refs/code_refs 를 직접 열어 재확인하라. 그 위치는 주장의 증거일 뿐 당신의 탐색 범위가 아니다: 판정과 수정에 필요한 요구 문서·기존 코드 precedent 는 스스로 찾아 읽는다. 검증자의 자유 서술·해결 선호는 전달되지 않으며, 무엇을 어떻게 채울지는 당신이 정한다.
+Each item in ${REVIEW_FILE} is the validator's claim and evidence locations — do not assume it is true; open basis_refs/conflict_refs/code_refs yourself and recheck. Those locations are only evidence for the claim, not your exploration scope: find and read the requirement documents and existing code precedents you need for judging and revising yourself. The validator's free-form text and solution preferences are not passed to you; you decide what to fill in and how.
 
-검증자의 지적을 그대로 수용하지 않는다. 각 이슈를 다음 순서로 판정하고, 하나라도 "아니오"면 REJECT 하며 이유에 어느 항목에서 걸렸는지와 근거(제약·기존 코드·요구 문서 위치)를 명시한다.
-1. 정확한 요구사항(request.md) 또는 사용자 결정(decisions.md 의 `[USER-QUESTION][scope=design]` — `[scope=impl]` 결정은 구현 단계의 것이라 design 근거가 아니다) 또는 이번 변경에 적용되는 명시적 project convention 규칙(conventions.md)·이번 변경이 직접 건드리는 기존 코드의 계약 근거가 있는가(검증자의 근거 범위와 같다)? 명시 규칙이나 기존 코드 계약을 근거로 든 이슈를, 같은 규칙이 request.md 에 반복 기재되지 않았다는 이유만으로 REJECT 하지 않는다 — 그 위치를 직접 열어 규칙이 실제로 있고 이 변경에 적용되며 design.md 가 그것과 직접 충돌하는지 확인해 판정한다. 검증자가 새로 발명한 요구는 근거가 아니다.
-2. 이번 변경이 문제를 새로 만들거나 직접 활성화하는가? 기존 결함은 이번 피처가 악화시키지 않는 한 아니오.
-3. DIRECT_MISMATCH는 계약과 충돌 문서의 대조만으로 확정되는가? 이 경우 실행 경로를 요구하지 않는다. REACHABLE_FAILURE는 직접 의존 코드와 구체적으로 도달 가능한 실패 경로가 있는가? "이럴 수도 있다"는 아니오.
-4. 지금 결정하지 않으면 구현을 안전하게 진행할 수 없는가? 워커가 기존 패턴이나 일반적 로컬 선택으로 진행할 수 있으면 아니오.
-5. 검증자가 해결 방법이 아니라 최소 불변식만 요구했는가? 특정 클래스·어노테이션·SQL·executor 를 처방했다면 그 처방은 무시하고 불변식만 평가한다.
-DB 제약·기존 예외 처리·프레임워크 보장으로 이미 커버되는 중복 방어 요구, 설계와 논리적으로 상충하는 지적, 파이프라인 운영(git 기준선·지문·아카이브·테스트 순서)에 대한 요구는 REJECT 다.
+Do not accept the validator's findings as is. Judge each issue in the order below; if any answer is "no", REJECT it and state in the reason which item it failed and the basis (constraint · existing code · requirement document location).
+1. Is there a basis in exact requirements (the candidate's request section · request source ${WORK_DIR}/request.txt), a user decision (scope=design of the confirmed user decisions below — scope=impl decisions belong to the implementation stage and are not a design basis), an explicit project convention rule that applies to this change (conventions.md), or the contract of existing code this change directly touches (the same as the validator's basis scope)? Do NOT REJECT an issue that cites an explicit rule or an existing code contract merely because the same rule is not repeated in the request section — open that location yourself and judge by confirming that the rule actually exists, applies to this change, and that the design section directly conflicts with it. Requirements the validator newly invented are not a basis.
+2. Does this change newly create the problem or directly activate it? An existing defect is "no" unless this feature worsens it.
+3. Is a DIRECT_MISMATCH confirmed by comparing the contract with the conflicting document alone? Then do not require an execution path. Does a REACHABLE_FAILURE have directly dependent code and a concretely reachable failure path? "It might happen" is "no".
+4. Unless it is decided now, is it impossible to proceed with implementation safely? If the worker can proceed with existing patterns or ordinary local choices, "no".
+5. Did the validator require only the minimum invariant, not a solution? If it prescribed a specific class · annotation · SQL · executor, ignore the prescription and evaluate only the invariant.
+REJECT: demands for redundant defenses already covered by DB constraints · existing exception handling · framework guarantees, findings that logically conflict with the design, and demands about pipeline operations (git baseline · fingerprint · archive · test order).
 
-ACCEPT 하더라도 검증자가 제시한 구현 방법을 복사하지 않는다. 위반된 불변식만 design.md 에 반영하고, 구현 방식은 기존 코드와 범위를 보고 최소 변경으로 다시 결정한다. 문서를 더 상세하게 만드는 것이 목적이 아니다.
+Even when you ACCEPT, do not copy the implementation method the validator suggested. Reflect only the violated invariant in the candidate's design section, and decide the implementation method again with minimal change after looking at the existing code and scope. Making the documents more detailed is not the goal.
+
+Confirmed user decisions (this stage — compact JSON lines, or none):
+${USER_DECISIONS}
+
+Diagnostics from the previous candidate rejection (none if absent — if present, fix the violations those diagnostics point at first):
+${CANDIDATE_DIAGNOSTICS}

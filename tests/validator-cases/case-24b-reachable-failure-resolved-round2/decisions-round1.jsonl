@@ -1,0 +1,1 @@
+{"issue_id": "B-01", "disposition": "ACCEPT", "reason": "Violates the requirement not to log the key. Revised the reuse decision in the design to exclude the query string from request logging."}

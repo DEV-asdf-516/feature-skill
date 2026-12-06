@@ -11,7 +11,7 @@
 - 지울 기존 파일이 있으면 훅을 풀거나 러너를 멈추지 말고, 그 파일을 feature-scope 와 마지막 unit 범위에 넣어 워커가 "대체되어 지울 파일" 주석 한 줄로 비우게 한다. 삭제 명령은 finalize 뒤 사용자에게 준다.
 - 커밋을 수정자에게 위임할 때는 오케스트레이터 명령 문자열에 커밋 리터럴을 넣지 말고 "커밋한다"고 지시하며, "단계별 별도 Bash 호출·커밋은 단독 호출 1회·중괄호 확장 금지"를 명시한다. `--allowedTools` 는 가변 인자라 뒤 프롬프트를 삼키므로 그 뒤에 `--output-format text` 를 두고 `< /dev/null` 을 붙인다.
 - 저장소 밖 다른 저장소를 커밋하면 이 저장소 가드가 `.claude/ALLOW_COMMIT` 을 소모하지 않고 남으니, 지우는 명령을 사용자에게 준다.
-- 수정자가 범위 밖에 scratch 파일이나 `sed -i -E` 백업(`<파일>-E`)을 남기면 `SCOPE_VIOLATION` 이다. 본 파일과 diff 로 부산물인지 확인하고 삭제는 사용자에게 맡긴다. decisions.md 는 수정자가 `[fix round N]` 을 덧붙이므로 편집 전에 다시 읽는다.
+- 수정자가 범위 밖에 scratch 파일이나 `sed -i -E` 백업(`<파일>-E`)을 남기면 `SCOPE_VIOLATION` 이다. 본 파일과 diff 로 부산물인지 확인하고 삭제는 사용자에게 맡긴다. 원장 `decisions.jsonl` 은 러너가 수정자 disposition 을 DISPOSITION 으로 덧붙이므로 append 전에 다시 읽는다.
 - `SCOPE_VIOLATION`·`FOREIGN_WORKTREE_CHANGE` 는 자동 원복·stash·reset 으로 풀지 않는다. 변경이 누구 것인지 git 이 알려 주지 않으므로 사용자가 결정한다.
 - 가드 동작을 바꾸면 `tests/install-smoke.sh` 의 훅 항목으로 회귀를 확인한다.
 
@@ -47,7 +47,7 @@
 - 체크포인트 필드는 덧붙이기만 하고 체크포인트 버전은 올리지 않는다. 진행 중 피처의 체크포인트가 그대로 읽혀야 한다.
 - 검증자·리뷰어의 프롬프트·스키마·루프 검사를 바꾸면 `runtime.sh` 의 해당 계약 버전을 올리고, 회귀 fixture 의 `prev-review.json` 등 schema_version 도 같이 맞춘다. 안 맞으면 Round 2 사례가 실패한다.
 - 워커 진입 뒤 scope·units 를 바꾸면 impl 재합의를 부르므로, 바꿔야 하면 남은 unit 전부를 한 번에 훑어 재합의 한 번으로 묶고 다시 돌 unit 비용을 먼저 알린다.
-- 모든 unit 완료 뒤 계약을 바꿀 때는 `implementation-units.json` 을 고치지 않고, 옛 unit 문구를 유지한다는 `[USER-QUESTION][scope=impl]` 줄을 처음부터 사용자 확인 후 함께 넣는다. 안 그러면 `UNIT_CHECKPOINT_CHAIN_STALE` 이나 impl 검증자 DEADLOCK 이 난다.
+- 모든 unit 완료 뒤 계약을 바꿀 때는 projection(`implementation-units.json`)을 고치지 않고, 옛 unit 레코드를 유지한다는 scope=impl USER_DECISION 을 처음부터 사용자 확인 후 함께 append 한다. 안 그러면 `UNIT_CHECKPOINT_CHAIN_STALE` 이나 impl 검증자 DEADLOCK 이 난다.
 - native 워커·수정자가 도는 동안 프로젝트 스킬 사본을 재설치하지 않는다(`NATIVE_STALE_REQUEST` 로 결과가 버려진다). 걸리면 범위 경로의 `git diff <pre_tree>` 패치를 `.agent-work/notes/` 에 보관하고, 허락 뒤 `ALLOW_RESTORE` 를 따로 만들어 범위 파일만 `git restore --source=<pre_tree> --worktree --` 한 뒤 러너가 준 `discard` 로 재실행한다.
 - 검증자가 경미한 사안(규약·표현·공백)을 blocking 으로 올리면 blocking 기준(보안, 데이터 손상·유실, 구현 불가한 계약 모순, 명세 요구 누락)을 근거로 REJECT 한다. 반복되면 프롬프트를 강화하되 계약 버전 규칙을 따른다. 남발은 라운드 초과 교착과 불필요한 사용자 에스컬레이션을 만든다.
 - 선택 기능(빠른 검사·unit 검사 등)은 피처 진행 중에 켜거나 끄지 않는다. 설정 여부가 워커 세션 지문에 들어가 다음 호출이 멈춘다.
@@ -55,11 +55,11 @@
 - review-gap 워커 결과 재사용은 git tree 비교가 아니라 `doc-gap-resume.json` 의 worker_run 기록으로 판정한다. 식별이 불확실하면 `WORKER_OUTCOME_UNCERTAIN` 으로 멈추고 자동 재호출하지 않는다.
 - 읽기 전용 역할의 `-o` 결과 출처를 파일 해시·mtime 으로 추정하지 않는다. 호출 전용 임시 `-o` 를 쓰고 쓸 수 있을 때만 정식 위치로 옮긴다.
 - 함수를 `if recheck` 처럼 조건으로 부르면 그 호출 트리에서 `set -e` 가 꺼진다. 항상 0 을 돌려주는 검사는 일반 문장으로 부른다.
-- 사용자 결정으로 goal 의 요구 일부를 빼거나 대체하면, 첫 설계 실행 전에 request.md 끝 `## 요구 변경/추가` 절(대체하는 원 요구·범위·유지되는 것)을 함께 쓴다. 해석을 앞 절에만 적으면 설계 검증자가 막는다.
+- 사용자 결정으로 goal 의 요구 일부를 빼거나 대체하면, 첫 설계 실행 전에 초안의 `request.amendments`(대체하는 원 요구·범위·유지되는 것 — `supersedes`·`excluded_subjects`)를 scope=design 결정과 함께 쓴다. 해석을 REQ 문장에만 적으면 설계 검증자가 막는다.
 - 구현 문서의 근거 인용은 저장소 루트 기준 경로(`.claude/skills/feature/scripts/…:L…`)로 적는다. 스킬 디렉터리 기준(`scripts/…`)으로 쓰면 검증자 전 검사가 `IMPL_DOCS_MISSING` 으로 돌려보낸다.
 - 테스트 결정에 "기존 기대값은 이 목록일 때만 바꾼다"를 둘 때는 REQUIRED 결정(문구·동작·적용 backend)이 깨는 기존 단언까지 목록에 미리 넣는다. 빠지면 워커가 맞게 구현하고도 `UNDECIDED` 로 멈춘다.
-- 워커 gap 답을 approach.md 에 동기화할 때는 그 unit 만 참조하는 절에 적는다. 완료 unit 도 참조하는 공용 절(테스트 절 등)을 고치면 그 unit 들이 다시 돈다. 고친 뒤 `--contract-impact` 요약의 재실행 unit 을 확인한다.
-- request.md 는 디자이너 요청의 입력 지문이다. 디자이너가 끝난 뒤 고치면 그 결과는 수용되지 않으므로 사용자 승인 뒤 discard 하고 재실행한다(상위 입력이 바뀌어 검증자 Round 1 부터 다시 돈다).
+- 워커 gap 답을 approach 에 동기화할 때는 그 unit closure 에만 있는 DEC 에 적는다. 완료 unit 도 closure 로 가진 공용 레코드(공용 DEC·TST 등)를 고치면 그 unit 들이 다시 돈다. 고친 뒤 `--contract-impact` 요약의 재실행 unit 을 확인한다.
+- 정본의 request 절·원장은 디자이너 요청의 입력 지문이다. 디자이너가 끝난 뒤 바꾸면 그 결과는 수용되지 않으므로 사용자 승인 뒤 discard 하고 재실행한다(상위 입력이 바뀌어 검증자 Round 1 부터 다시 돈다).
 - 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
 - 워커 gap 답을 기다리는 동안 사용자가 worktree 파일을 지우면(워커가 못 지우는 부산물 정리 포함) `DOC_GAP_SOURCE_CHANGED` 다. 변경을 유지하려면 사용자 승인 뒤 `doc-gap-resume.json` 을 archive 로 옮겨야 하고 impl 재합의가 한 번 돈다. 삭제가 답인 gap 은 질문할 때 이 비용을 함께 알린다.
 
@@ -83,14 +83,15 @@
 - 픽스처·expected·프롬프트는 회귀 결과에 맞춰 느슨하게 고치지 않는다. 바꾸는 것은 계약 변경이라 사용자 결정이다.
 - 회귀 하네스의 로그는 대상 저장소 밖에 쓴다. 안에 쓰면 읽기 전용 위반으로 전부 무효가 된다.
 - 회귀의 `-j N` 풀은 첫 사례를 단독으로 먼저 돌린다. 병렬을 너무 올리지 않는다(상한은 `tests/regression-pool.sh`).
-- 워커 회귀 사례는 unit 1개·작은 diff·문서에 기대 힌트 없음이어야 하고, approach.md 줄 범위가 base 의 실제 줄과 맞아야 한다.
+- 워커 회귀 사례는 unit 1개·작은 diff·문서에 기대 힌트 없음이어야 하고, 계약 DEC `evidence` 줄 범위가 base 의 실제 줄과 맞아야 한다.
 
 ## 7. 백그라운드 작업과 알림
 
 - 백그라운드 작업 완료는 시스템 턴의 알림으로만 안다. 알림 블록을 내 답변에 직접 쓰지 않는다.
 - 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid` 가 없다.
 - 결과는 `summary.txt`·`*.status`·프로세스 목록 같은 1차 자료로만 판정한다.
-- 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f` 는 자기 셸 래퍼의 명령줄과 겹쳐 끝나지 않는다.
+- 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f`·`pkill -f` 는 자기 셸 래퍼의 명령줄과 겹친다. 그래서 대기는 끝나지 않고 pkill 은 자기 셸을 죽인다. `pre_bash_guard.sh` 가 Bash 명령 안의 둘을 워커 호출까지 막는다.
+- native 워커가 끝나지 않는 백그라운드 명령을 남기면 Claude Code 는 그 Agent 의 다음 `SubagentHandback` 을 거부한다. 그러면 다음 요청에서 워커가 평문으로만 답하고 러너는 `NATIVE_REPORT_UNUSABLE`(ENV_ERROR)로 멈춘다. 워커 전사에서 종결 알림이 없는 백그라운드 task 를 찾는다. 부작용 없는 대기 루프면 TERM 으로 끊고, 그 Agent 의 finished 알림을 받은 뒤 같은 명령으로 재실행한다.
 - 러너를 백그라운드로 돌리면 종료 알림만 기다리지 말고, 러너가 뜬 뒤 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec N] [--also <경로>]` 를 Monitor/백그라운드로 함께 띄운다. `.agent-work`(archive 제외)와 `--also` 경로가 `--stall-sec`(기본 1200) 넘게 안 바뀌면 `[RUNNER-WATCH] STALL` 한 줄과 러너·자손의 CPU·경과 시간을 낸다. 진행이 다시 보이면 `RESUMED`, 러너가 끝나면(exit 42 포함) `END` 를 내고 끝난다. 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다(`specs/codex-app-server-approval-hang/ISSUE.md`).
 - STALL 은 실패 확정이 아니다(긴 테스트일 수 있다). 감시자는 신호를 보내지 않으므로, STALL 출력의 프로세스 줄로 걸린 자식을 확인해 사용자에게 보고하고, 사용자가 중단을 정하면 러너와 그 자손 전체를 TERM 한 뒤 같은 명령으로 재실행한다. 걸린 테스트 프로세스만 죽이지 않는다 — 러너가 INCONCLUSIVE 로 멈춘다(수정 턴은 없지만 결과가 불명).
 
@@ -105,8 +106,9 @@
 - 원본 작업 트리에 포맷 실패 파일이 있으면 구현 문서 전에 worktree 에서 포맷 검사를 돌려 실패 파일을 "포맷만" 항목으로 범위와 해당 unit 에 미리 넣는다. 워커가 고치면 `SCOPE_VIOLATION` 이다.
 - 빠른 검사(`FAST_CHECK_CMD`)는 바뀐 줄이 아니라 바뀐 파일 전체를 검사하고 기준선 예외가 없다. feature-scope 초안이 나오면 문서 확정 전에 범위의 기존 파일에 돌려 옛 위반을 확인하고, 있으면 allowlist·전부 수정·검사 끄기 중 사용자가 고르게 한다. 고친다면 호출부 파일도 같은 검사로 연쇄 위반을 보고, 문서에 적는 새 이름도 검사 규칙에 맞춘다.
 - 공용 타입에 필수 필드를 더하면 worktree 에서 임시로 넣고 컴파일러(`tsc --noEmit` 등)로 깨지는 파일을 모두 모아 범위에 넣는다. grep 은 보조다.
+- unit 이 문구·상수·출력 형식을 바꾸고 `targeted_test` 가 스모크 전체를 돌리면, 그 값을 grep·비교하는 다른 테스트를 문서 확정 전에 모아 그 unit 범위에 넣는다. 바꿀 문자열·상수 이름으로 tests 를 검색하고, 형식이 바뀌면(pretty → compact JSON 등) 공백에 기대는 단언도 찾는다. 빠뜨리면 unit 마다 범위 밖 단언 때문에 `UNDECIDED` → 범위 확장 왕복이 생긴다(한 피처에서 7회 났다).
 - unit 순서는 "이 unit 이 끝났을 때 앞 unit 결과만으로 동작이 완결되는가"로 점검한다.
-- implementation.md 에 메서드 설명 주석을 지시하지 않는다.
+- 계약의 implementation 절에 메서드 설명 주석을 지시하지 않는다.
 - 워커는 DELEGATED 를 할 일 목록으로 읽고 금지 문구는 가장 보수적으로 직역한다. DELEGATED 에는 결과가 같은 선택(자료구조·이름)만 두고 최적화·헬퍼·프리필터는 REQUIRED 로 못 박거나 명시적으로 금지하며, 금지에는 "대신 이렇게"를 병기한다.
 - 참조 코드는 줄 번호가 아니라 "이 클래스의 분할 구조를 따른다" 같은 구조 단위로 지정하고, 알고리즘성 코드는 리뷰어 체크에 "더 단순한 통상 해법 존재 여부"를 넣는다.
 - unit 의 `targeted_test` 에는 테스트·타입 검사뿐 아니라 그 unit 범위 파일의 lint(경고 0)를 넣는다. 안 넣으면 lint 실패가 최종 verify 에서만 드러나 재시도가 소진된다.

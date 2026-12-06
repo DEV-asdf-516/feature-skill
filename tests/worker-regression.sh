@@ -16,14 +16,17 @@
 # 비용: 사례당 실제 워커 호출 1회. 워커가 실패하거나 UNDECIDED 를 잘못 내면 그대로 FAIL (재호출·수정자 없음).
 # 병렬(-j 2 이상): 첫 사례를 혼자 먼저 돌려 실행 오류(픽스처 전제 실패·ENV_ERROR)가 없을 때만 나머지를 띄운다.
 #   사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, usage·wall-clock 요약은 사례 순서로 모은다(tests/regression-pool.sh).
-# 픽스처: tests/worker-cases/case-*/ — base/(HEAD 커밋: src·run-tests.sh·선택 conventions.md), .agent-work/(합의 완료로 취급하는 문서 +
-#   feature-scope.json + implementation-units.json — unit 은 정확히 하나), expected.json, 선택 assert.py(lib/javacheck.py 사용).
+# 픽스처: tests/worker-cases/case-*/ — base/(HEAD 커밋: src·run-tests.sh·선택 conventions.md), .agent-work/{request.txt, contract.toon(feature_id worker-case,
+#   unit 은 정확히 하나), decisions.jsonl}, expected.json, 선택 assert.py(lib/javacheck.py 사용). 구 .agent-work/*.md·manifest 는 남아 있지만 읽지 않는다 —
+#   contract.toon 을 초안으로 두고 러너의 수용 경로(contract_draft_accept)로 정본을 만든 뒤 projection(feature-scope.json·implementation-units.json)을 정본에서 만든다.
 # 산출물: <작업 디렉터리>/<case>/ 에 temp 저장소 전체(.agent-work/units/<id>/worker-result.json·worker-before/after.tree·워커 원문 로그·
 #   usage.jsonl), run.log, diff.patch, targeted-test.log, assert.log — 실패해도 지우지 않는다.
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/worker-cases"
+WORKER_FEATURE_ID="worker-case"   # 모든 사례 contract.toon 의 feature_id
+source "$SOURCE_ROOT/tests/contract-fixture.sh"
 LIB_DIR="$CASES_DIR/lib"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
 SRC_RUNTIME_LIB="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime.sh"
@@ -128,7 +131,7 @@ fake_impl_consensus_pass() { # target-root → 0 성공 / 1 실패(메시지 std
   local root="$1" cfg="$1/.claude/skills/feature/config.sh"
   # sed 의 백업 파일이 곧 원본 보관본이다 — 합의 루프 뒤 그대로 되돌린다(워커 호출은 실제 CLI 래퍼로)
   sed -i.fixture-keep "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_PASS_CODEX\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|" "$cfg"
-  if ! (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT_CFG" FEATURE_LIVE_TEE=1 bash .claude/skills/feature/scripts/consensus-loop.sh impl) > "$root/consensus-setup.log" 2>&1; then
+  if ! (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT_CFG" FEATURE_LIVE_TEE=1 CONTRACT_FEATURE_ID="$WORKER_FEATURE_ID" bash .claude/skills/feature/scripts/consensus-loop.sh impl) > "$root/consensus-setup.log" 2>&1; then
     mv "$cfg.fixture-keep" "$cfg"; echo "impl 합의 PASS 체크포인트 생성 실패 — $root/consensus-setup.log" >&2; return 1
   fi
   mv "$cfg.fixture-keep" "$cfg"
@@ -139,7 +142,7 @@ fake_impl_consensus_pass() { # target-root → 0 성공 / 1 실패(메시지 std
 }
 
 # ---------- production 워커 stage 전제 + run_worker 1회 (temp 저장소 안에서, subshell) ----------
-# feature-run.sh 의 worker stage 가 워커를 부르기 직전까지 하는 일(scope lock → units lock → 기준선 tree → units/<id>/unit.json·scope.json·
+# feature-run.sh 의 worker stage 가 워커를 부르기 직전까지 하는 일(계약 projection → scope lock → 기준선 tree → units lock → G2 계약 게이트 → units/<id>/unit.json·scope.json·
 # before.tree → implementation-context.json) 을 같은 config.sh 헬퍼로 만든 뒤 run_worker 를 부른다. 그 뒤(targeted test·done.json·review)는 없다.
 # 종료 코드는 direct run_worker 의 계약 그대로: 0 DONE / 2 NEED_USER(UNDECIDED — DOC_GAP·USER_DECISION 모두, 범위 위반, 결과 불확실) / 1 ENV_ERROR.
 # (상위 feature-run 이 DOC_GAP 을 APPROACH_GAP/NEED_DOCS=exit 3 으로 바꾸는 것은 러너 층의 변환이지 워커 rc 가 아니다.)
@@ -157,13 +160,16 @@ invoke_unit_in_target() { # unit-id  (cwd = temp 저장소)
   WORKER_SCHEMA="$SKILL_DIR/schemas/worker-result.schema.json"
   export FEATURE_LIVE_TEE=1
   require_role_bins WORKER jq uuidgen envsubst git || env_error "워커 CLI 확인 실패"
+  # 실행 projection 은 계약 정본에서 만든다(production 워커 진입과 같은 contract_project) — 작성형 manifest 를 쓰지 않는다
+  contract_project "$WORK_DIR" >/dev/null || env_error "계약 projection 생성 실패"
   feature_scope_valid_file "$FEATURE_SCOPE_FILE" || env_error "feature-scope.json 형식 오류"
   lock_feature_scope || env_error "feature-scope.lock.json 확정 실패"
+  snapshot_worktree_tree > "$WORK_DIR/worker-baseline.tree.tmp" && mv "$WORK_DIR/worker-baseline.tree.tmp" "$WORK_DIR/worker-baseline.tree" || env_error "기준선 tree 기록 실패"
   units_manifest_valid_file "$UNITS_MANIFEST_FILE" || env_error "implementation-units.json 형식 오류"
   local outside; outside="$(units_scope_outside_global "$UNITS_MANIFEST_FILE" "$FEATURE_SCOPE_LOCK")"
   [ -z "$outside" ] || env_error "unit scope 가 feature-scope 밖: $outside"
   lock_units_manifest || env_error "implementation-units.lock.json 확정 실패"
-  snapshot_worktree_tree > "$WORK_DIR/worker-baseline.tree.tmp" && mv "$WORK_DIR/worker-baseline.tree.tmp" "$WORK_DIR/worker-baseline.tree" || env_error "기준선 tree 기록 실패"
+  contract_stage_gate IMPL "$WORKER_FEATURE_ID" "$(cat "$WORK_DIR/worker-baseline.tree")" || env_error "계약 워커 진입 게이트 실패: ${CONTRACT_GATE_DETAIL:-검사 실행 실패}"
   local unit_dir="$WORK_DIR/units/$id"; mkdir -p "$unit_dir"
   unit_json "$id" > "$unit_dir/unit.json" || env_error "unit.json 기록 실패"
   jq -e 'type=="object"' "$unit_dir/unit.json" >/dev/null || env_error "unit $id 가 manifest 에 없음"
@@ -198,12 +204,16 @@ run_worker_case() { # case_dir
   cp -R "$case_dir/base/." "$target/"
   (cd "$target" && git add -A && git -c user.email=t@t -c user.name=t commit -qm fixture)
   mkdir -p "$target/.agent-work"
-  cp "$case_dir/.agent-work/"* "$target/.agent-work/"
-  : > "$target/.agent-work/decisions.md"
-  unit_count="$(jq '.units|length' "$target/.agent-work/implementation-units.json")"
+  cp "$case_dir/.agent-work/request.txt" "$target/.agent-work/request.txt"
+  cp "$case_dir/.agent-work/contract.toon" "$target/.agent-work/contract-draft.toon"
+  cp "$case_dir/.agent-work/decisions.jsonl" "$target/.agent-work/decisions.jsonl"
+  if ! contract_fixture_accept "$target" "$WORKER_FEATURE_ID" 1 > "$target.accept.log" 2>&1; then
+    echo "=== $name ==="; mark_fail "계약 초안 수용 실패 — $target.accept.log"; regression_result ERROR; return 0
+  fi
+  unit_count="$(jq '.units|length' "$target/.agent-work/feature-contract.json")"
   if [ "$unit_count" != 1 ]; then echo "=== $name ==="; mark_fail "픽스처 오류: unit 은 정확히 하나여야 함 ($unit_count)"; regression_result ERROR; return 0; fi
-  unit_id="$(jq -r '.units[0].id' "$target/.agent-work/implementation-units.json")"
-  targeted_test="$(jq -r '.units[0].targeted_test' "$target/.agent-work/implementation-units.json")"
+  unit_id="$(jq -r '.units[0].id' "$target/.agent-work/feature-contract.json")"
+  targeted_test="$(jq -r '.units[0].targeted_test.argv | map(@sh) | join(" ")' "$target/.agent-work/feature-contract.json")"
   unit_dir="$target/.agent-work/units/$unit_id"
   if ! fake_impl_consensus_pass "$target" 2>"$target.setup.err"; then echo "=== $name ==="; mark_fail "픽스처 전제 오류: $(cat "$target.setup.err")"; regression_result ERROR; return 0; fi
 

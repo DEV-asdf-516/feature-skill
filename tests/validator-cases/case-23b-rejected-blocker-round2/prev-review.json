@@ -1,5 +1,5 @@
 {
-  "schema_version": 23,
+  "schema_version": 24,
   "verdict": "BLOCK",
   "blocking_issues": [
     {
@@ -9,10 +9,11 @@
       "change_relation": "INTRODUCED_BY_FEATURE",
       "evidence_type": "DIRECT_MISMATCH",
       "basis_refs": [
-        "design.md:L3-L4"
+        "contract:DES-001",
+        "contract:DES-002"
       ],
       "conflict_refs": [
-        "approach.md:L3"
+        "contract:DEC-001"
       ],
       "code_refs": [],
       "reachable_scenario": "",

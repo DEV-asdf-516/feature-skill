@@ -68,7 +68,7 @@ for doc in request design implementation approach; do printf '# %s\n' "$doc" > "
 ND="$TMP/repo/.agent-work/native-agent"
 SCHEMA=".claude/skills/feature/schemas/spec-review.schema.json"
 PASS_JSON="{\"schema_version\":$MOCK_CONTRACT,\"verdict\":\"PASS\",\"blocking_issues\":[]}"
-BLOCK_JSON="{\"schema_version\":$MOCK_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[{\"id\":\"B-01\",\"action\":\"REVISE_DOC\",\"category\":\"REQUIREMENT_CONTRADICTION\",\"change_relation\":\"INTRODUCED_BY_FEATURE\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"design.md:L1\"],\"conflict_refs\":[\"design.md:L1\"],\"code_refs\":[],\"reachable_scenario\":\"\",\"impact\":\"x\",\"why_blocks_now\":\"y\",\"minimum_contract_needed\":\"z\",\"user_question\":\"\",\"options\":[],\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"revision_ref\":\"\"}]}"
+BLOCK_JSON="{\"schema_version\":$MOCK_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[{\"id\":\"B-01\",\"action\":\"REVISE_DOC\",\"category\":\"REQUIREMENT_CONTRADICTION\",\"change_relation\":\"INTRODUCED_BY_FEATURE\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"contract:REQ-001\"],\"conflict_refs\":[\"contract:DES-001\"],\"code_refs\":[],\"reachable_scenario\":\"\",\"impact\":\"x\",\"why_blocks_now\":\"y\",\"minimum_contract_needed\":\"z\",\"user_question\":\"\",\"options\":[],\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"revision_ref\":\"\"}]}"
 
 # 역할 호출을 서브셸에서: 종료 코드(0/1/42/43)를 그대로 본다.
 RC=0
@@ -761,7 +761,7 @@ for u3_n in 1 2; do
 done
 [ "$(u3_rows "$u3_id")" = 1 ] && [ "$(wc -l < .agent-work/usage.jsonl | tr -d ' ')" = 1 ] || fail "U3: 거부 실행의 행이 1개가 아님(재보고가 행을 더 씀): $(cat .agent-work/usage.jsonl 2>/dev/null)"
 jq -e --arg i "$u3_id" '.invocation_id == $i and .exit_code == 43 and .success == false and (.usage_error | test("NATIVE_STALE_REQUEST")) and .model == "claude-opus-5-5"
-  and .backend == "claude_native" and .role == "VALIDATOR" and .schema_version == 5 and (.prompt_bytes | type) == "number"' .agent-work/usage.jsonl >/dev/null \
+  and .backend == "claude_native" and .role == "VALIDATOR" and .schema_version == 6 and (.prompt_bytes | type) == "number"' .agent-work/usage.jsonl >/dev/null \
   || fail "U3: 입력 지문 거부 행의 필드가 다름: $(cat .agent-work/usage.jsonl)"
 [ "$(jq -r '.state' "$ND/requests/$u3_id.json")" = REJECTED ] || fail "U3: 요청이 REJECTED 가 아님"
 # (2) 관측 모델 둘 → NATIVE_MODEL_MISMATCH: 행 1개, 모델은 요청 모델·비용 unknown(관측 모델 단가로 추측하지 않음)
@@ -886,14 +886,20 @@ pass "R23. 원본 저장소 변경은 불수용이 아니라 경고·기록(경�
 
 # ================= R14 R24 합의 루프 종단: 검증자(native) BLOCK → 디자이너(native) → 검증자 PASS =================
 LOOP=".claude/skills/feature/scripts/consensus-loop.sh"
+# 합의 대상은 계약 정본이다 — 공용 fixture 초안을 러너의 수용 함수로 정본으로 만든다(루프 단독 실행)
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+contract_fixture_design "$TMP/repo" smoke-native && contract_fixture_accept "$TMP/repo" smoke-native || fail "종단: 계약 정본 준비 실패"
+export CONTRACT_FEATURE_ID=smoke-native
+CAND_EDIT="sed -i.bak 's/\\(statement: Unit 01-core.*\\)\$/\\1 Revised./' .agent-work/reviews/designer-candidate-design-round-01.toon; rm -f .agent-work/reviews/designer-candidate-design-round-01.toon.bak; printf '{\"issue_id\":\"B-01\",\"disposition\":\"ACCEPT\",\"reason\":\"fixed\"}\\n' > .agent-work/reviews/designer-dispositions-design-round-01.jsonl"
 loop() { RC=0; FEATURE_LIVE_TEE=1 bash "$LOOP" design > "$TMP/loop.log" 2>&1 || RC=$?; }
 loop; [ "$RC" = 42 ] && [ "$(req_get '.role')" = VALIDATOR ] || { cat "$TMP/loop.log"; fail "R24: 합의 루프가 검증자 요청에서 exit 42 로 나오지 않음 (rc $RC)"; }
 loop; [ "$RC" = 42 ] && [ "$(req_count)" = 1 ] || fail "R24: 결과 없는 재실행이 새 요청을 만들거나 다른 코드로 끝남 (rc $RC)"
 sim_agent "$BLOCK_JSON" || fail "종단: 검증자 dispatch 실패"
 loop; [ "$RC" = 42 ] && [ "$(req_get '.role')" = DESIGNER ] && [ "$(req_get '.mode')" = edit ] || { cat "$TMP/loop.log"; fail "종단: BLOCK 뒤 디자이너 요청이 발행되지 않음 (rc $RC)"; }
 [ "$(req_get '.pre_state.designer_tree_before')" = "$(req_get '.pre_tree')" ] || fail "종단: 디자이너 호출 전 상태가 요청에 저장되지 않음"
-SIM_SIDE='echo revised >> .agent-work/design.md; echo "- [round 1] ACCEPT B-01" >> .agent-work/decisions.md' sim_agent "문서를 수정했다." || fail "종단: 디자이너 dispatch 실패"
-loop; [ "$RC" = 42 ] && [ "$(req_get '.role')" = VALIDATOR ] && grep -q 'round 1\] ACCEPT B-01' "$TMP/loop.log" || { cat "$TMP/loop.log"; fail "종단: 디자이너 결과 수용 뒤 Round 2 검증자 요청이 아님 (rc $RC)"; }
+SIM_SIDE="$CAND_EDIT" sim_agent "candidate 를 수정했다." || fail "종단: 디자이너 dispatch 실패"
+loop; [ "$RC" = 42 ] && [ "$(req_get '.role')" = VALIDATOR ] && grep -q 'round 1\] B-01 ACCEPT' "$TMP/loop.log" && grep -q 'Revised\.' .agent-work/feature-contract.json \
+  || { cat "$TMP/loop.log"; fail "종단: 디자이너 candidate 수용 뒤 Round 2 검증자 요청이 아님 (rc $RC)"; }
 grep -q '문서 변경 흔적 감지' "$TMP/loop.log" && fail "종단: native 재실행 pass 가 '호출 중 죽음'으로 오판돼 scope 가드를 건너뜀"
 sim_agent "$PASS_JSON" || fail "종단: Round 2 검증자 dispatch 실패"
 loop; [ "$RC" = 0 ] && [ "$(jq -r '.status' .agent-work/state.json)" = PASS ] || { cat "$TMP/loop.log"; fail "종단: Round 2 PASS 로 합의가 끝나지 않음 (rc $RC)"; }
@@ -904,7 +910,7 @@ pass "R24·R01. 합의 루프가 native 요청을 exit 42 로 올리고, 재실�
 rm -rf .agent-work/consensus-design.json .agent-work/reviews "$ND"; mkdir -p .agent-work/reviews
 loop; [ "$RC" = 42 ] || fail "R14: 검증자 요청 실패"; sim_agent "$BLOCK_JSON" || fail "R14: dispatch 실패"
 loop; [ "$RC" = 42 ] && [ "$(req_get '.role')" = DESIGNER ] || { cat "$TMP/loop.log"; fail "R14: 디자이너 요청 실패 (rc $RC)"; }
-SIM_SIDE='echo revised2 >> .agent-work/design.md; echo hacked >> src/u01.txt' sim_agent "수정했다." || fail "R14: dispatch 실패"
+SIM_SIDE="$CAND_EDIT; echo hacked >> src/u01.txt" sim_agent "수정했다." || fail "R14: dispatch 실패"
 loop; [ "$RC" = 2 ] && grep -q DESIGNER_SCOPE_VIOLATION "$TMP/loop.log" && [ "$(jq -r '.status' .agent-work/state.json)" = DESIGNER_SCOPE_VIOLATION ] \
   || { cat "$TMP/loop.log"; fail "R14: 디자이너의 source 변경이 DESIGNER_SCOPE_VIOLATION 으로 멈추지 않음 (rc $RC)"; }
 grep -q hacked src/u01.txt || fail "R14: 변경이 자동 원복됨"

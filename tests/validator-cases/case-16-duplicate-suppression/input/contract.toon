@@ -1,0 +1,155 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"주문 요약 조회 `OrderService.summarize(orderId)` 를 추가한다. 결과는 orderId, totalCents(라인 금액 합), lineCount 세 필드다."
+    SRC-002,USER_REQUEST,"`src/OrderService.java` 에 summarize 추가, 요약에 필요한 파일은 `src/` 아래 신설 가능, `src/test/OrderSummaryTest.java` 신규."
+    SRC-003,USER_REQUEST,없는 주문은 기존 `NotFoundException` 이며 HTTP 계층이 404 로 변환한다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the order summary lookup OrderService.summarize(orderId). The result has three fields: orderId, totalCents (sum of line amounts) and lineCount."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Add summarize to src/OrderService.java. Files needed for the summary may be created under src/. New src/test/OrderSummaryTest.java.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: CONSTRAINT
+      statement: "An unknown order is the existing NotFoundException, which the HTTP layer turns into 404."
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "OrderService.summarize(long orderId) returns {orderId, totalCents, lineCount}."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: totalCents is the sum of priceCents x qty over the lines. lineCount is the size of lines.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: ERROR
+      requirement_refs[1]: REQ-003
+      statement: An unknown order throws NotFoundException (-> 404).
+      basis_refs[1]: REQ-003
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-002
+      mode: AUTOMATED
+      scenario: "lines [(100, 2), (50, 1)]."
+      observable: totalCents 250 and lineCount 2.
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: An unknown order.
+      observable: NotFoundException.
+implementation:
+  points[3]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/OrderSummary.java,New summary record.
+      symbols[1]{path,name,action,signature}:
+        src/OrderSummary.java,OrderSummary,ADD,"public record OrderSummary(long orderId, long totalCents, int lineCount)"
+      responsibility: Summary response type.
+      behavior: "Carries orderId, totalCents and lineCount."
+      evidence: []
+    - id: IMP-002
+      design_refs[1]: DES-002
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/OrderTotalCalculator.java,New line amount calculator.
+      symbols[1]{path,name,action,signature}:
+        src/OrderTotalCalculator.java,total,ADD,public static long total(Order order)
+      responsibility: Line amount sum.
+      behavior: total returns the sum of priceCents x qty over the order lines.
+      evidence: []
+    - id: IMP-003
+      design_refs[2]: DES-001,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/OrderService.java,Add summarize.
+        EXACT_FILE,src/test/OrderSummaryTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/OrderService.java,summarize,ADD,public OrderSummary summarize(long orderId)
+      responsibility: Builds the order summary.
+      behavior: "Adds summarize. The existing get (src/OrderService.java:L4-L6) stays as is."
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/OrderService.java,4,6,get loads the order or throws NotFoundException.,get
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "summarize_totalsAndCounts: lines [(100, 2), (50, 1)]."
+      observable_assertion: totalCents 250 and lineCount 2.
+      setup_boundary: "OrderRepository is a stub inside the test that returns a fixed Order or Optional.empty(), and OrderService is called directly. Test-internal helpers and local structure are not specified."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "summarize_unknownOrder_throws: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: "OrderRepository is a stub inside the test that returns a fixed Order or Optional.empty(), and OrderService is called directly. Test-internal helpers and local structure are not specified."
+approach:
+  decisions[4]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Line amount sum (NEW OrderTotalCalculator): add public final class OrderTotalCalculator (private constructor) in src/OrderTotalCalculator.java with one method public static long total(Order order): local variable long sum = 0, iterate order.lines() once with for-each doing sum += line.priceCents() * line.qty(), return sum. No helper, stream or intermediate collection."
+      basis_refs[1]: DES-002
+      evidence: []
+      reason: A separate summary-only calculator keeps later discount policies from affecting other code.
+    - id: DEC-002
+      implementation_refs[1]: IMP-003
+      mode: REQUIRED
+      category: REUSE
+      contract: "Order lookup: summarize calls the existing get(orderId) at src/OrderService.java:L4-L6 and keeps the result in the local variable order. get throws NotFoundException for an unknown order; summarize has no branch."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/OrderService.java,4,6,get loads the order or throws NotFoundException.,get
+      reuse:
+        choice: REUSE
+        symbol: OrderService.get
+        candidates_checked[1]: OrderService.get
+    - id: DEC-003
+      implementation_refs[2]: IMP-001,IMP-003
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Summary DTO and mapping: no summary response type exists, so add public record OrderSummary(long orderId, long totalCents, int lineCount) {} in src/OrderSummary.java. Mapping is a direct constructor call inside summarize; no converter or helper."
+      basis_refs[1]: DES-001
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Order.java,1,1,"Order is the entity record (id, lines).",Order
+        FACT,src/Line.java,1,1,"Line is the line record (priceCents, qty).",Line
+      reuse:
+        choice: NEW
+        symbol: OrderSummary
+        candidates_checked[2]: Order,Line
+        closest_candidate: Order
+        reason: "Order has no totalCents or lineCount field, so REUSE or EXTEND is not possible."
+      control_flow:
+        branches: []
+        main_path[2]: Order order = get(orderId);,"return new OrderSummary(order.id(), OrderTotalCalculator.total(order), order.lines().size());"
+        forbidden: []
+    - id: DEC-004
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-order-summary
+    title: Order summary
+    goal: Add OrderService.summarize. Done when both tests pass. No change outside the four files above.
+    implementation_refs[3]: IMP-001,IMP-002,IMP-003
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",OrderSummaryTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

@@ -1,0 +1,143 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 요약 조회 `ClientService.summary(id)` 를 추가한다. 응답은 id, name, maskedPhone 세 필드다. 마스킹은 기존 MaskingUtil 을 그대로 쓴다."
+    SRC-002,USER_REQUEST,"`src/ClientService.java` 에 summary 추가, 응답 타입 `src/ClientSummary.java` 신설, `src/test/ClientServiceTest.java` 신설."
+    SRC-003,USER_REQUEST,"`src/MaskingUtil.java`, `src/ClientRepository.java` 는 변경하지 않는다."
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the client summary lookup ClientService.summary(id). The response has three fields: id, name and maskedPhone. Masking uses the existing MaskingUtil as is."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Add summary to src/ClientService.java, create the response type src/ClientSummary.java and create src/test/ClientServiceTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: src/MaskingUtil.java and src/ClientRepository.java do not change.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "ClientService.summary(long id) returns ClientSummary{id, name, maskedPhone}."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException (existing type).
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: maskedPhone is the phone number with its middle four digits masked with '*' (for example 01012345678 -> 010****5678). phone is not null (existing contract).
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: DATA
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: The response type ClientSummary is a value object only for this summary response.
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-003
+      mode: AUTOMATED
+      scenario: An existing id.
+      observable: "The three fields are returned and maskedPhone == \"010****5678\"."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException.
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-004
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ClientSummary.java,New response record.
+      symbols[1]{path,name,action,signature}:
+        src/ClientSummary.java,ClientSummary,ADD,"public record ClientSummary(long id, String name, String maskedPhone)"
+      responsibility: Summary response type.
+      behavior: "Carries id, name and maskedPhone."
+      evidence: []
+    - id: IMP-002
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add summary.
+        EXACT_FILE,src/test/ClientServiceTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,summary,ADD,public ClientSummary summary(long id)
+      responsibility: Builds the client summary.
+      behavior: Adds summary; an unknown id throws NotFoundException. The existing get and findOrThrow stay as is.
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "summary_returnsThreeFields: id 1, Kim, 01012345678."
+      observable_assertion: "(1, \"Kim\", \"010****5678\")."
+      setup_boundary: "ClientRepository is a stub inside the test that returns a fixed Client or Optional.empty(), and ClientService is called directly."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "summary_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: "ClientRepository is a stub inside the test that returns a fixed Client or Optional.empty(), and ClientService is called directly."
+approach:
+  decisions[4]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: look up with the existing findOrThrow at src/ClientService.java:L6-L8 (NotFoundException when absent). No new lookup path and no new exception type."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,6,8,findOrThrow loads the client or throws NotFoundException.,findOrThrow
+      reuse:
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+        candidates_checked[1]: ClientService.findOrThrow
+    - id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: REUSE
+      contract: "Phone masking: mask with the existing maskPhone at src/MaskingUtil.java:L3-L6. Do not rewrite the masking rule in the service."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/MaskingUtil.java,3,6,maskPhone masks the phone number.,maskPhone
+      reuse:
+        choice: REUSE
+        symbol: MaskingUtil.maskPhone
+        candidates_checked[1]: MaskingUtil.maskPhone
+    - id: DEC-003
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Response type (NEW ClientSummary): add public record ClientSummary(long id, String name, String maskedPhone) in src/ClientSummary.java. It is a feature-local value object only for the summary response whose existence the design fixes, and it does not compete with an existing responsibility. Mapping happens inside ClientService.summary (no separate converter or shared helper)."
+      basis_refs[1]: DES-004
+      evidence: []
+    - id: DEC-004
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-client-summary
+    title: Client summary
+    goal: Add ClientService.summary. Done when both tests pass. No change outside the three files above.
+    implementation_refs[2]: IMP-001,IMP-002
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

@@ -39,11 +39,13 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && echo "base 01" > src/u01.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-printf '{"version":1,"units":[{"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"true"}]}\n' > .agent-work/implementation-units.json
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-01"] — 항상 통과). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-codex-usage"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-codex-usage
+printf '%s\n' '#!/usr/bin/env bash' 'true' > "$TMP/bin/test-01"
+contract_fixture_json smoke-codex-usage IMPL "01-intake:src/u01.txt:$TMP/bin/test-01" > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" smoke-codex-usage 1 || fail "픽스처: 계약 정본 수용 실패"
 RUN=".claude/skills/feature/scripts/feature-run.sh"; LOOP=".claude/skills/feature/scripts/consensus-loop.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -111,7 +113,7 @@ rc="$(FAKE_USAGE_MODE=one run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "A: exit 0/DONE 기대, 실제 $rc/$(status)"; }
 [ "$(calls worker)" -eq 1 ] || fail "A: 워커 호출 1회가 아님"
 [ "$(row WORKER | wc -l | tr -d ' ')" = 1 ] || fail "F: 워커 invocation 1회에 usage 행이 1개가 아님: $(row WORKER)"
-[ "$(rowf WORKER '[.cli,.model,.schema_version,.source,.num_turns]|@csv')" = '"codex","gpt-5.6-luna",5,"codex-events",1' ] || fail "A: 워커 행 메타 불일치: $(row WORKER)"
+[ "$(rowf WORKER '[.cli,.model,.schema_version,.source,.num_turns]|@csv')" = '"codex","gpt-5.6-luna",6,"codex-events",1' ] || fail "A: 워커 행 메타 불일치: $(row WORKER)"
 # 모든 행의 공통 필드(backend·effort·prompt_bytes)와 워커 행의 전달 기록(delivery) — bytes 는 토큰 필드에 섞이지 않는다
 [ "$(rowf WORKER '[.backend, (.prompt_bytes > 0), (.prompt_bytes == .delivery.prompt_bytes), .delivery.call.reason, .delivery.call.attempt, .delivery.call.native_resume_pass, .delivery.rules.mode, .delivery.context.mode, .delivery.check_plan.mode]|@csv')" \
   = '"codex_cli",true,true,"unit_implement",1,false,"full","full","none"' ] || fail "A: 워커 행의 공통 필드·delivery 가 다름: $(row WORKER)"
@@ -128,7 +130,7 @@ jq -e 'select(.type=="turn.completed")' "$raw" >/dev/null && grep -q 'diag to st
 grep -q '^\.agent-work/units/01-intake/worker-result.json$' "$MOCK_STATE/o-args" || fail "F: 워커 -o 가 unit 결과 경로가 아님: $(cat "$MOCK_STATE/o-args")"
 ls .agent-work/reviews | grep -q 'invocation-.*\.tmp' && fail "F: invocation 임시 -o 파일이 남음"
 # claude 행(리뷰어)은 reported 비용 그대로, codex 전용 필드 null
-[ "$(rowf REVIEWER '[.cost_usd,.cost_kind,.estimated_cost_usd,.reasoning_output,.schema_version]|@csv')" = '0.25,"reported",,,5' ] || fail "A: claude 행 비용 provenance 불일치: $(row REVIEWER)"
+[ "$(rowf REVIEWER '[.cost_usd,.cost_kind,.estimated_cost_usd,.reasoning_output,.schema_version]|@csv')" = '0.25,"reported",,,6' ] || fail "A: claude 행 비용 provenance 불일치: $(row REVIEWER)"
 pass "A/F: 워커 invocation 당 usage 행 1개, input/cache/output/reasoning 매핑, luna 추정 비용 0.00157, reasoning 이중 가산 없음, events/stderr 분리, -o provenance 유지"
 
 # ===== 사례 G: usage_summary 비용 분리 (reviewer reported 0.25 + worker estimated 0.00152, 검증자(sol) 는 픽스처 단계 행) =====
@@ -283,6 +285,7 @@ got="$(est '[{"i":8700,"c":6000,"w":0,"w12":200,"o":500,"r":0}]' gpt-6-astra)"
 [ "$(printf '%s' "$got" | jq -r '[(.estimated_cost_usd*10000000|round),(.assumptions|any(startswith("cache_write_ttl=observed"))),(.assumptions|any(startswith("cache_write_ttl=30m")))]|@csv')" = '610000,true,false' ] || fail "J: 12h-only turn 의 TTL 근거가 빠짐: $got"
 [ "$(est '[{"i":1000,"c":0,"w":0,"w12":0,"o":10,"r":0}]' gpt-6-astra | jq -r '.assumptions|any(startswith("cache_write_ttl="))')" = false ] || fail "J: 캐시 쓰기 없는 turn 에 TTL 가정이 붙음"
 pass "J: 6종×short/long 요금표 전수 일치(null 없음, ×2/×1.5/×1.25/×2.5 규칙), fixture 6종 비용, 30m/12h 분기(12h-only TTL 근거 포함), 272,000 확정/272,001 미확정 하한, 누적 비판정"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "smoke-codex-usage: 전부 통과"

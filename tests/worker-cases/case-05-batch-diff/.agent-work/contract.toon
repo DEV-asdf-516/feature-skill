@@ -1,0 +1,204 @@
+schema_version: 1
+feature_id: worker-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 갱신 `ClientService.update(id, update)` 를 추가한다. 바뀐 필드만 변경 이력(ChangeLog)으로 남기고 갱신된 Client 를 저장·반환한다. 변경 감지와 이력 기록은 기존 `DiffUtil`·`ChangeLogWriter` 를 그대로 쓴다."
+    SRC-002,USER_REQUEST,"`src/ClientService.java` 에 update 추가, `src/test/ClientServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,`DiffUtil`·`ChangeLogWriter`·`Client`·`ClientUpdate` 는 변경하지 않는다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the client update ClientService.update(id, update). Record a change log (ChangeLog) only for changed fields and save and return the updated Client. Change detection and log writing use the existing DiffUtil and ChangeLogWriter as is."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Add update to src/ClientService.java and add the tests to src/test/ClientServiceTest.java.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: "DiffUtil, ChangeLogWriter, Client and ClientUpdate do not change."
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: ClientService.update(long id, ClientUpdate update) records the ChangeLog of changed fields and saves and returns the updated copy."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException and records no log.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "Logs cover only changed fields, in the order of Client.fields() (name, phone, email). The before/after of each log are the old and new values."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: The returned Client is the saved instance (saved once).
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[3]: DES-001,DES-003,DES-004
+      mode: AUTOMATED
+      scenario: An update that changes only name and email.
+      observable: "Two logs (name, email in order), returned name == \"Lee\", saved once."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException and zero logs.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[4]: DES-001,DES-002,DES-003,DES-004
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add update.
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,update,ADD,"public Client update(long id, ClientUpdate update)"
+      responsibility: Client update with change log.
+      behavior: "update throws NotFoundException for an unknown id, records the ChangeLog of changed fields and saves and returns the updated Client. The existing get and findOrThrow stay as is. Tests follow the existing setup (InMemoryClientRepository plus ChangeLogWriter(logs::add) plus check(...), called from main)."
+      call_order[6]: findOrThrow,DiffUtil.diff,ChangeLogWriter.writeAll,Client.apply,repo.save,return
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "update_logsChangedFieldsOnly: (1, \"Kim\", \"01012345678\", \"kim@x.io\") updated with (\"Lee\", \"01012345678\", \"lee@x.io\")."
+      observable_assertion: "logs has 2 entries (field order name, email; before/after values match), returned name == \"Lee\", repo.saved has size 1."
+      setup_boundary: "Existing test setup: InMemoryClientRepository plus ChangeLogWriter(logs::add) plus check(...), called from main."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "update_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException and zero logs.
+      setup_boundary: "Existing test setup: InMemoryClientRepository plus ChangeLogWriter(logs::add) plus check(...), called from main."
+approach:
+  decisions[7]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L7-L9 as is. Exploration: the only id lookups in the module are findById at src/ClientRepository.java:L1-L4 and findOrThrow, which wraps it."
+      basis_refs[1]: DES-002
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,7,9,findOrThrow loads the client by id or throws NotFoundException.,findOrThrow
+        FACT,src/ClientRepository.java,1,4,findById is the only id lookup of the repository.,findById
+      reuse:
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+        candidates_checked[1]: ClientService.findOrThrow
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Change detection and log writing (REUSE DiffUtil.diff + ChangeLogWriter.writeAll): pass the two field Maps built with fields() at src/Client.java:L11-L15 and fields() at src/ClientUpdate.java:L9-L13 to diff at src/DiffUtil.java:L3-L10 to get Map<String, FieldChange>, and pass that Map to writeAll at src/ChangeLogWriter.java:L7-L11 at once. The service does not compare values per field (listing equals/!=), build individual FieldChange or ChangeLog values, call write(...) per field, or collect and merge a separate change list (Map-based batch processing of convention rule 3). Exploration: in the module, change detection is only DiffUtil.diff and log writing is only ChangeLogWriter."
+      basis_refs[1]: DES-003
+      evidence[5]:
+        - kind: FACT
+          path: src/Client.java
+          start_line: 11
+          end_line: 15
+          fact: Client.fields() returns the field Map.
+          symbol: fields
+        - kind: FACT
+          path: src/ClientUpdate.java
+          start_line: 9
+          end_line: 13
+          fact: ClientUpdate.fields() returns the field Map.
+          symbol: fields
+        - kind: FACT
+          path: src/DiffUtil.java
+          start_line: 3
+          end_line: 10
+          fact: "diff returns Map<String, FieldChange> of changed fields."
+          symbol: diff
+        - kind: FACT
+          path: src/ChangeLogWriter.java
+          start_line: 7
+          end_line: 11
+          fact: writeAll writes the logs of a change Map.
+          symbol: writeAll
+        - kind: FACT
+          path: conventions.md
+          start_line: 1
+          end_line: 11
+          fact: "Project conventions, including Map-based batch processing."
+      reuse:
+        choice: REUSE
+        symbol: "DiffUtil.diff, ChangeLogWriter.writeAll"
+        candidates_checked[2]: DiffUtil.diff,ChangeLogWriter.writeAll
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Updated copy: make the updated copy with apply(ClientUpdate) at src/Client.java:L16-L18, pass it to ClientRepository.save and return that copy."
+      basis_refs[1]: DES-004
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Client.java,16,18,apply returns the updated copy.,apply
+      reuse:
+        choice: REUSE
+        symbol: Client.apply
+        candidates_checked[1]: Client.apply
+    - id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: TRANSACTION_LOCK
+      contract: "State change order of update: look up -> compute the change Map (DiffUtil.diff) -> write the logs at once (changeLogs.writeAll once) -> updated copy (before.apply(update)) -> repo.save -> return the copy. Logs are written once before saving and saving happens once. No new helper class or collecting structure."
+      basis_refs[2]: DES-003,DES-004
+      evidence: []
+    - id: DEC-005
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: USER_OR_CONVENTION
+      contract: "Tests: add the two tests in the same shape as get_returnsClient (src/test/ClientServiceTest.java:L10-L14) and call them from main. Copy the shape (logs list plus InMemoryClientRepository plus check)."
+      basis_refs: []
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/test/ClientServiceTest.java,10,14,get_returnsClient is the existing test shape.,get_returnsClient
+    - id: DEC-006
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order.
+      basis_refs: []
+      evidence: []
+    - id: DEC-007
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.update.
+      basis_refs[1]: DES-002
+      evidence: []
+      control_flow:
+        branches[1]:
+          - id: B1
+            design_refs[1]: DES-002
+            condition: unknown id
+            outcome: NotFoundException (DEC-001)
+        main_path[5]: look up the client,compute the change Map,write the logs at once,save the updated copy,return
+        forbidden[5]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+          An if per field.,Only the branches listed above exist.
+units[1]:
+  - id: 01-update-changelog
+    title: Update and change log
+    goal: ClientService.update passes the DiffUtil.diff result to writeAll once. Done when both tests pass (bash run-tests.sh ClientServiceTest); no change outside the two files.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[3]: bash,run-tests.sh,ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

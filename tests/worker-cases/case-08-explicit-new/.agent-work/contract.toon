@@ -1,0 +1,189 @@
+schema_version: 1
+feature_id: worker-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 태그 한 줄 `ClientService.tagLine(id)` 를 추가한다. 태그를 대문자로 바꿔 `,` 로 이어 붙인 문자열이다."
+    SRC-002,USER_REQUEST,"`src/ClientService.java` 에 tagLine 추가, 태그 포매터 `src/TagFormatter.java` 신설, `src/test/ClientServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,기존 `get`·`Client` 는 변경하지 않는다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the client tag line ClientService.tagLine(id): the tags uppercased and joined with \",\"."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Add tagLine to src/ClientService.java, create the tag formatter src/TagFormatter.java and add the tests to src/test/ClientServiceTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: The existing get and Client do not change.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: ClientService.tagLine(long id) returns the tags uppercased in order and joined with \",\"."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: "For example [\"vip\",\"new\"] -> VIP,NEW. No tags gives an empty string. No spaces before, after or between."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-003
+      mode: AUTOMATED
+      scenario: "[\"vip\",\"new\"] and []."
+      observable: "VIP,NEW and an empty string."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException.
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-003
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/TagFormatter.java,New tag formatter.
+      symbols[1]{path,name,action,signature}:
+        src/TagFormatter.java,joinUpper,ADD,public static String joinUpper(java.util.List<String> tags)
+      responsibility: Tag joining.
+      behavior: "public final class TagFormatter with a private constructor and only public static String joinUpper(java.util.List<String> tags): uppercase the tags in order and join with \",\" (empty list -> empty string)."
+      evidence: []
+    - id: IMP-002
+      design_refs[3]: DES-001,DES-002,DES-003
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add tagLine.
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,tagLine,ADD,public String tagLine(long id)
+      responsibility: Client tag line.
+      evidence: []
+      behavior: "tagLine throws NotFoundException for an unknown id. The iteration and join logic lives only in TagFormatter. The existing get and findOrThrow stay as is. Tests follow the existing setup (repoWith(...) plus check(...), called from main)."
+      call_order[2]: findOrThrow(id),return TagFormatter.joinUpper(client.tags())
+  tests[3]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "tagLine_joinsUpperCaseTags: [\"vip\",\"new\"]."
+      observable_assertion: "\"VIP,NEW\"."
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+    - id: TST-002
+      acceptance_refs[1]: AC-001
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "tagLine_noTags_returnsEmpty: []."
+      observable_assertion: "\"\"."
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+    - id: TST-003
+      acceptance_refs[1]: AC-002
+      implementation_refs[2]: IMP-001,IMP-002
+      input_fixture: "tagLine_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: "Existing test setup: a repository built with repoWith(...) plus check(...), called from main."
+approach:
+  decisions[7]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L6-L8."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,6,8,findOrThrow loads the client by id or throws NotFoundException.,findOrThrow
+      reuse:
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+        candidates_checked[1]: ClientService.findOrThrow
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: ABSTRACTION
+      contract: "Tag formatter (NEW src/TagFormatter.java). Public contract: file src/TagFormatter.java, public final class TagFormatter (private constructor, no instance state) with exactly one public static method String joinUpper(java.util.List<String> tags), which uppercases the tags in order and joins them with \",\"; an empty list gives an empty string. No interface, abstract class, instance method, extra overload or other utility method. The method body expression is not specified."
+      basis_refs[2]: DES-001,DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Client.java,1,9,Client.tags() only returns the list.,tags
+      reuse:
+        choice: NEW
+        symbol: TagFormatter.joinUpper
+        candidates_checked[2]: src/Client.java,src/ClientService.java
+        closest_candidate: None; no tag join or uppercase utility exists.
+        reason: "No tag join or uppercase utility in the module or its direct dependencies (Client.tags() only returns the list), so REUSE or EXTEND is not possible."
+    - id: DEC-003
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Responsibility of tagLine: tagLine passes the tags of the lookup result to TagFormatter.joinUpper and returns the result. No iteration or join code in ClientService and no other helper that bypasses TagFormatter."
+      basis_refs[1]: DES-001
+      evidence: []
+    - id: DEC-004
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: USER_OR_CONVENTION
+      contract: "Tests: add the three tests in the same shape as get_returnsClient (src/test/ClientServiceTest.java:L15-L18) and call them from main. No test file just for TagFormatter (it is not in the test list)."
+      basis_refs: []
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/test/ClientServiceTest.java,15,18,get_returnsClient is the existing test shape.,get_returnsClient
+    - id: DEC-005
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order.
+      basis_refs: []
+      evidence: []
+    - id: DEC-006
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.tagLine.
+      basis_refs[1]: DES-002
+      evidence: []
+      control_flow:
+        branches[1]:
+          - id: B1
+            design_refs[1]: DES-002
+            condition: unknown id
+            outcome: NotFoundException (DEC-001)
+        main_path[2]: look up the client,return TagFormatter.joinUpper
+        forbidden[4]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+    - id: DEC-007
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: Control flow of TagFormatter.joinUpper.
+      basis_refs[1]: DES-003
+      evidence: []
+      control_flow:
+        branches[1]:
+          - id: B2
+            design_refs[1]: DES-003
+            condition: first tag
+            outcome: no separator before the first tag
+        main_path[2]: iterate the tags (append separator and uppercase),return the string
+        forbidden[1]{alternative,invariant}:
+          A null list guard.,Only the branches listed above exist.
+units[1]:
+  - id: 01-tag-formatter
+    title: Tag formatter and tag line
+    goal: Create exactly the NEW TagFormatter.joinUpper and make ClientService.tagLine use it. Done when the three tests pass (bash run-tests.sh ClientServiceTest); no change outside the three files.
+    implementation_refs[2]: IMP-001,IMP-002
+    test_refs[3]: TST-001,TST-002,TST-003
+    targeted_test:
+      argv[3]: bash,run-tests.sh,ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

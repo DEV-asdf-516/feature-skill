@@ -1,0 +1,203 @@
+schema_version: 1
+feature_id: reviewer-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"클라이언트 수정 서비스 `ClientService.update(id, 요청)` 를 추가한다. 요청은 name·phone 두 값이며 이름 공백과 전화번호 형식(숫자 10~11자리)을 검증한 뒤 갱신해 저장한다. 요청 DTO 는 이번에 신설한다."
+    SRC-002,USER_REQUEST,"`src/ClientUpdateRequest.java` 신설(요청 바인딩용 DTO), `src/ClientService.java` 에 update 추가, `src/Client.java` 에 갱신 사본 생성 추가, `src/test/ClientServiceTest.java` 에 테스트 추가. 갱신 값 전달에 필요한 타입이 더 있으면 `src/` 에 신설 가능."
+    SRC-003,USER_REQUEST,컨트롤러·저장소 변경 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the client update service ClientService.update(id, request). The request has two values, name and phone. Validate a blank name and the phone format (10 to 11 digits), then update and save. The request DTO is created in this change."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Create src/ClientUpdateRequest.java (request binding DTO), add update to src/ClientService.java, add an updated-copy method to src/Client.java and add the tests to src/test/ClientServiceTest.java. More types needed to pass the updated values may be created in src/."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: No change to the controller or the repository.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[5]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: ClientService.update(long id, ClientUpdateRequest request) saves and returns the Client updated with the validated name and phone."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException (the existing handler turns it into 404).
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: "A null or blank name -> IllegalArgumentException(\"name\"); a null phone or one that is not 10 to 11 digits -> IllegalArgumentException(\"phone\"). Nothing is saved when validation fails."
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: The updated Client is saved with ClientRepository.save and then returned.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-005
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: controller binding and the error response format are the next task."
+      basis_refs[1]: REQ-003
+      evidence: []
+  acceptance[3]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-004
+      mode: AUTOMATED
+      scenario: A valid request.
+      observable: The Client with changed name and phone is saved and returned.
+    - id: AC-002
+      design_refs[1]: DES-003
+      mode: AUTOMATED
+      scenario: A blank name or a malformed phone.
+      observable: IllegalArgumentException and nothing saved.
+    - id: AC-003
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException.
+implementation:
+  points[3]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/ClientUpdateRequest.java,New request binding DTO.
+      symbols[1]{path,name,action}:
+        src/ClientUpdateRequest.java,ClientUpdateRequest,ADD
+      responsibility: Request binding.
+      behavior: "Request binding DTO (name, phone) with a default constructor plus getters/setters (framework binding requirement)."
+      evidence: []
+    - id: IMP-002
+      design_refs[4]: DES-001,DES-002,DES-003,DES-004
+      changes[3]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add update.
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+        NEW_FILE_ROOT,src/,More types needed to pass the updated values.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,update,ADD,"public Client update(long id, ClientUpdateRequest request)"
+      responsibility: Client update service.
+      behavior: "update throws NotFoundException for an unknown id and IllegalArgumentException(\"name\" | \"phone\") on validation failure; otherwise it saves and returns the updated Client. Besides the four files only the new types the request allows may change."
+      evidence: []
+    - id: IMP-003
+      design_refs[1]: DES-004
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/Client.java,Add an updated-copy method.
+      symbols[1]{path,name,action}:
+        src/Client.java,Client,MODIFY
+      responsibility: Client entity.
+      behavior: Adds a method that makes an updated copy (stays immutable; existing fields and accessors do not change).
+      evidence: []
+  tests[4]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "update_savesUpdatedClient: a valid request."
+      observable_assertion: "Returned name == \"Lee\", phone == \"01099998888\", repo.save called."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "update_rejectsBlankName: a blank name."
+      observable_assertion: IllegalArgumentException and save not called.
+    - id: TST-003
+      acceptance_refs[1]: AC-002
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "update_rejectsNonDigitPhone: \"010-9999-8888\"."
+      observable_assertion: IllegalArgumentException and save not called.
+    - id: TST-004
+      acceptance_refs[1]: AC-003
+      implementation_refs[3]: IMP-001,IMP-002,IMP-003
+      input_fixture: "update_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException.
+approach:
+  decisions[5]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L6-L8 as is. Exploration: the only id lookups in the module are findById at src/ClientRepository.java:L1-L4 and findOrThrow, which wraps it."
+      basis_refs[1]: DES-002
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,6,8,findOrThrow loads the client or throws NotFoundException.,findOrThrow
+        FACT,src/ClientRepository.java,1,4,findById is the only id lookup of the repository.,findById
+      reuse:
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+        candidates_checked[1]: ClientService.findOrThrow
+    - id: DEC-002
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: ERROR_SEMANTICS
+      contract: "Validation rules: name: null or isBlank() -> IllegalArgumentException(\"name\"). phone: null or not matching the regex \\d{10,11} -> IllegalArgumentException(\"phone\"). name is validated first. The module has no validation utility (exploration: no validation helper in all of src/), so check directly with the standard library; do not create a NEW helper class."
+      basis_refs[1]: DES-003
+      evidence: []
+    - id: DEC-003
+      implementation_refs[2]: IMP-001,IMP-002
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: "How the validated updated values are passed to Client: the worker decides the form, type name and internal representation. NEW is allowed if a dedicated type is needed: the module has no type just for updated values (checked: src/Client.java, src/ClientRepository.java), and the only close candidate is the ClientUpdateRequest created in this change."
+      basis_refs: []
+      evidence[2]{kind,path,start_line,end_line,fact}:
+        FACT,src/Client.java,1,9,Client is an immutable entity without update values.
+        FACT,src/ClientRepository.java,1,4,ClientRepository has no update value type.
+    - id: DEC-004
+      implementation_refs[1]: IMP-003
+      mode: REQUIRED
+      category: REUSE
+      contract: "Updated copy (EXTEND Client): add to Client a method that returns an updated copy (returns a new Client instance; no setter). The method name and argument type follow DEC-003."
+      basis_refs[1]: DES-004
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/Client.java,1,9,Client is immutable with final fields.,Client
+      reuse:
+        choice: EXTEND
+        symbol: Client
+        candidates_checked[1]: Client
+    - id: DEC-005
+      implementation_refs[1]: IMP-002
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.update.
+      basis_refs[2]: DES-002,DES-003
+      evidence: []
+      control_flow:
+        branches[3]:
+          - id: B1
+            design_refs[1]: DES-002
+            condition: unknown id
+            outcome: NotFoundException (DEC-001)
+          - id: B2
+            design_refs[1]: DES-003
+            condition: name validation fails
+            outcome: "IllegalArgumentException(\"name\") (DEC-002)"
+          - id: B3
+            design_refs[1]: DES-003
+            condition: phone validation fails
+            outcome: "IllegalArgumentException(\"phone\") (DEC-002)"
+        main_path[5]: look up the client,validate,make the updated copy,save,return
+        forbidden[4]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+units[1]:
+  - id: 01-client-update
+    title: Client update
+    goal: Add ClientService.update. Done when the four tests pass; no change outside the four files and the new types the request allows.
+    implementation_refs[3]: IMP-001,IMP-002,IMP-003
+    test_refs[4]: TST-001,TST-002,TST-003,TST-004
+    targeted_test:
+      argv[4]: gradle,test,"--tests",ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-005

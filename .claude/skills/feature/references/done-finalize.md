@@ -4,8 +4,8 @@
 
 ## Phase 2 — 보고 + finalize 질문 (오케스트레이터)
 
-`DONE`이면 변경 요약·라운드 수(`run-state.json.history`, `usage.jsonl`)·`decisions.md` 주요 결정·`delegated_choices`를 한 번에 보고한다. 러너가 DONE 직후 만든 `.agent-work/post-run-report.json`(모델 호출 없이 기존 기록을 집계한 사후 분석 — 형식은 `references/pipeline-contracts.md` 의 "DONE 뒤 사후 분석 보고서")을 읽어 함께 보고한다: 관측 비용(보고 비용과 추정 비용을 구분하고, `cost_unknown_invocations` 는 0 달러가 아니라 미관측으로 말한다.
-`totals_are_lower_bound` 가 true 면 usage 기록 일부를 읽지 못한 것이므로 합계를 "최소 이만큼"으로 말한다)·수정 턴과 리뷰어 재호출 횟수·unit/feature 단계별 검증 결과·`failure_analysis`·`rule_candidates`. `candidate_cause` 는 후보일 뿐이고 `root_cause` 가 `UNKNOWN` 이면 원인을 단정해 말하지 않으며, 절감액은 계산돼 있지 않다(unknown). `rule_candidates` 는 **제시만 한다** — DONE 뒤 코드·conventions·검사 규칙을 스스로 고치지 않고, 사용자가 고른 개선만 별도 작업으로 한다(이 worktree 의 승인된 코드는 건드리지 않는다). 보고서가 없으면(생성 실패 경고) 같은 명령으로 재실행하면 모델 호출 없이 다시 만들어진다. 실행 중 워커 `DOC_GAP`, 리뷰어 `CONTRACT_VIOLATION`/`UNDECIDED_APPROACH`, 반복된 수정자 수정이 있었으면 그 지점의 implementation.md/approach.md 가 material decision 을 충분히 정했는지(어떤 material 선택이
+`DONE`이면 변경 요약·라운드 수(`run-state.json.history`, `usage.jsonl`)·원장 `decisions.jsonl` 의 주요 사용자 결정·`delegated_choices`를 한 번에 보고한다. 러너가 DONE 직후 만든 `.agent-work/post-run-report.json`(모델 호출 없이 기존 기록을 집계한 사후 분석 — 형식은 `references/pipeline-contracts.md` 의 "DONE 뒤 사후 분석 보고서")을 읽어 함께 보고한다: 관측 비용(보고 비용과 추정 비용을 구분하고, `cost_unknown_invocations` 는 0 달러가 아니라 미관측으로 말한다.
+`totals_are_lower_bound` 가 true 면 usage 기록 일부를 읽지 못한 것이므로 합계를 "최소 이만큼"으로 말한다)·수정 턴과 리뷰어 재호출 횟수·unit/feature 단계별 검증 결과·`failure_analysis`·`rule_candidates`. `candidate_cause` 는 후보일 뿐이고 `root_cause` 가 `UNKNOWN` 이면 원인을 단정해 말하지 않으며, 절감액은 계산돼 있지 않다(unknown). `rule_candidates` 는 **제시만 한다** — DONE 뒤 코드·conventions·검사 규칙을 스스로 고치지 않고, 사용자가 고른 개선만 별도 작업으로 한다(이 worktree 의 승인된 코드는 건드리지 않는다). 보고서가 없으면(생성 실패 경고) 같은 명령으로 재실행하면 모델 호출 없이 다시 만들어진다. 실행 중 워커 `DOC_GAP`, 리뷰어 `CONTRACT_VIOLATION`/`UNDECIDED_APPROACH`, 반복된 수정자 수정이 있었으면 그 지점의 계약 implementation·approach 절이 material decision 을 충분히 정했는지(어떤 material 선택이
 워커에게 남았는지, 반대로 local expression 을 불필요하게 REQUIRED 로 적었는지)를 함께 분석해 보고한다 — 모델 이름별 문서 길이 조정·capability score·profile 은 만들지 않는다. `DONE` 은 리뷰 승인 + 전체 `TEST_CMD`/`LINT_CMD` 통과 + 승인 지문 유효를 뜻하며 여기서 상태 기계는 끝난다
 — 러너는 worktree 를 지우거나 원본에 반영하지 않는다.
 
@@ -44,7 +44,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --reapprove    # 원본 w
 - **거부.** `[FAIL] 재승인 거부 — <사유>. <다음 행동>` 과 `[SKILL REFERENCE]` 한 줄 뒤 exit 1 이다. run-state(status DONE·history·`updated_at`)·`usage-summary.json`·체크포인트·작업 트리·재승인 기록은 바뀌지 않는다.
   worktree 가 없으면(finalize 로 정리됐거나 시작하지 않은 피처) 새 worktree·브랜치를 만들지 않고 거부한다. 같은 lifecycle 기록이 `CONFLICT`·`FAILED`·`PENDING` 이면 거부하지 않는다 — 충돌을 worktree 에서 고친 뒤 재승인할 수 있다.
   `--new`·`--finalize`·`--contract-impact`·`--new-review-attempt` 와 함께 쓰거나 `--feature` 없이 쓰면 아무것도 만들지 않고 거부한다.
-  사전 판정 앞의 기존 중단점(`decisions.md` 태그 검사 `DECISION_SCOPE_REQUIRED`·`DECISION_UNITS_INVALID`, 혼합 설치 `ENV_ERROR`)에 걸려도 종료 코드는 그 중단점의 것이지만 run-state·`usage-summary.json` 은 바뀌지 않는다.
+  사전 판정 앞의 기존 중단점(계약·원장 무결성 `CONTRACT_TAMPERED`·`DECISION_JOURNAL_*`·`REQUEST_SOURCE_CHANGED`, 혼합 설치 `ENV_ERROR`)에 걸려도 종료 코드는 그 중단점의 것이지만 run-state·`usage-summary.json` 은 바뀌지 않는다.
   DONE 피처의 재실행(옵션 없음·`--reapprove`, `--new` 제외)은 상태 기록을 멈춰 두고, `--reapprove` 만 아래 전이에서 푼다. 원인을 고친 뒤 같은 명령을 다시 실행한다.
 - **범위 밖 변경 경고.** 승인 당시 tree(`review-impl.json` 의 APPROVE `tree`) 대비 feature-scope 밖 경로가 바뀌었으면 경로마다 `[WARN]` 을 내고 진행한다(사용자 결정 — 거부가 아니다).
   그 변경은 리뷰·승인 지문 대상이 아니며 finalize 때 원본에 함께 반영된다. 사용자에게 그 경로를 알리고, 반영을 원하지 않으면 finalize 전에 직접 정리하게 한다. 승인 tree 를 알 수 없으면 목록을 만들지 못했다는 `[WARN]` 만 낸다.

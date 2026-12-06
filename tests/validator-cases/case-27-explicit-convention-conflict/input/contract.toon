@@ -1,0 +1,119 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,최근 주문 목록을 돌려주는 `OrderService.findRecent(limit)` 를 추가한다. 항목마다 주문 id 와 status 를 준다.
+    SRC-002,USER_REQUEST,"`src/OrderService.java`, 응답 타입이 필요하면 `src/` 아래 신설 가능, `src/test/OrderRecentTest.java`"
+    SRC-003,USER_REQUEST,`OrderRepository`·`OrderEntity` 변경 없음. 기존 `OrderService.get` 변경 없음.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Add OrderService.findRecent(limit) that returns the recent order list. Each item has the order id and status.
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/OrderService.java; a response type may be created under src/ if needed; src/test/OrderRecentTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: No change to OrderRepository or OrderEntity. No change to the existing OrderService.get.
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "OrderService.findRecent(int limit) returns, in the order OrderRepository.findRecent(limit) returns, the order id and status of each item."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: No orders gives an empty list.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-001
+      statement: "Out of scope: no sorting, no pagination and no limit validation."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: The repository returns two orders.
+      observable: "Two items (id, status) in the same order."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: The repository returns an empty list.
+      observable: An empty list.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[2]: DES-001,DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/OrderService.java,Add findRecent.
+        EXACT_FILE,src/test/OrderRecentTest.java,New test for the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/OrderService.java,findRecent,ADD,public List<OrderEntity> findRecent(int limit)
+      responsibility: Recent order lookup.
+      behavior: "Applied conventions: 1.1, 1.2. Adds findRecent."
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,conventions.md,3,4,Conventions 1.1 and 1.2.
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "findRecent_returnsIdAndStatusInOrder: the repository returns (2, \"PAID\"), (1, \"NEW\")."
+      observable_assertion: The result has the same id and status in that order.
+      setup_boundary: Replace OrderRepository with a fixed-list implementation inside the test and construct OrderService directly. Test-internal helpers and local structure are not specified.
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "findRecent_empty: the repository returns an empty list."
+      observable_assertion: An empty list.
+      setup_boundary: Replace OrderRepository with a fixed-list implementation inside the test and construct OrderService directly. Test-internal helpers and local structure are not specified.
+approach:
+  decisions[3]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Lookup: findRecent calls the existing OrderRepository.findRecent(limit) (src/OrderRepository.java:L5-L5) once. No sorting or filtering is added."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/OrderRepository.java,5,5,findRecent(limit) returns List<OrderEntity>.,findRecent
+      reuse:
+        choice: REUSE
+        candidates_checked[1]: OrderRepository.findRecent
+        symbol: OrderRepository.findRecent
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: API_CONTRACT
+      contract: "Return type: return the List<OrderEntity> of repo.findRecent(limit) as is. This follows the practice of the existing OrderService.get (src/OrderService.java:L5-L7) returning OrderEntity, and callers get the same values through id() and status(), so no separate response type is created."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/OrderService.java,5,7,get returns OrderEntity.,get
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-recent-orders
+    title: Recent orders
+    goal: Add OrderService.findRecent. Done when the tests pass. No change outside the listed files.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[4]: gradle,test,"--tests",OrderRecentTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-003

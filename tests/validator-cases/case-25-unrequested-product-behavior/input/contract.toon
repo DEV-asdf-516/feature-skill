@@ -1,0 +1,210 @@
+schema_version: 1
+feature_id: validator-case
+stage: IMPL
+request:
+  sources[4]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"사용자에 비고를 남길 수 있게 한다. `UserService.updateNote(id, note)` 로 비고를 저장하고, 사용자 상세 조회(`UserService.get`)에 비고를 함께 보여준다."
+    SRC-002,USER_REQUEST,"`src/User.java`, `src/UserRepository.java`, `src/UserService.java`, `src/UserMapper.java`, `src/UserView.java`, `db/migration/` 아래 신규 migration, `src/test/UserNoteTest.java`"
+    SRC-003,USER_REQUEST,주문 비고(`src/OrderNoteService.java`)는 이번 범위가 아니다.
+    SRC-004,USER_REQUEST,`user` 테이블은 `db/migration/V1__user.sql` 로 만들어졌다. 스키마 변경은 새 migration 파일로만 한다.
+  requirements[4]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Let users have a note. Save the note with UserService.updateNote(id, note) and show the note in the user detail lookup (UserService.get)."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: "Scope: src/User.java, src/UserRepository.java, src/UserService.java, src/UserMapper.java, src/UserView.java, a new migration under db/migration/, and src/test/UserNoteTest.java."
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: Order notes (src/OrderNoteService.java) are out of scope.
+      source_refs[1]: SRC-003
+    - id: REQ-004
+      kind: CONSTRAINT
+      statement: The user table was created by db/migration/V1__user.sql. Schema changes are made only with a new migration file.
+      source_refs[1]: SRC-004
+  amendments: []
+design:
+  contracts[3]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[3]: REQ-001,REQ-002,REQ-004
+      statement: "UserService.updateNote(long id, String note): an unknown id throws NotFoundException, a note longer than 500 characters throws IllegalArgumentException (not stored), otherwise the user note is set to that value. note allows null (deletes the note)."
+      basis_refs[3]: REQ-001,REQ-002,REQ-004
+      evidence: []
+    - id: DES-002
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: Add a note field to the UserView of UserService.get(long id). null when there is no note.
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-003
+      kind: INVARIANT
+      requirement_refs[1]: REQ-003
+      statement: "Out of scope: order notes do not change. No note search and no note exposure in lists."
+      basis_refs[1]: REQ-003
+      evidence: []
+  acceptance[3]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-002
+      mode: AUTOMATED
+      scenario: "Save a note, then call get."
+      observable: get returns that note.
+    - id: AC-002
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: A 501-character note.
+      observable: IllegalArgumentException and the existing note is kept.
+    - id: AC-003
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException.
+implementation:
+  points[5]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,db/migration/V2__user_note.sql,New migration adding note VARCHAR(500) NULL to the user table.
+      symbols: []
+      responsibility: Schema of the note column.
+      behavior: Adds the column note VARCHAR(500) NULL to the user table.
+      evidence: []
+    - id: IMP-002
+      design_refs[2]: DES-001,DES-002
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/User.java,Add String note to the constructor and accessors.
+      symbols[1]{path,name,action,signature}:
+        src/User.java,User,MODIFY,"User(long id, String name, String note) and note()"
+      responsibility: User entity.
+      behavior: User carries note.
+      evidence: []
+    - id: IMP-003
+      design_refs[1]: DES-001
+      changes[1]{kind,path,purpose}:
+        EXACT_FILE,src/UserRepository.java,Add updateNote.
+      symbols[1]{path,name,action,signature}:
+        src/UserRepository.java,updateNote,ADD,"void updateNote(long id, String note)"
+      responsibility: User persistence.
+      behavior: Adds updateNote.
+      evidence: []
+    - id: IMP-004
+      design_refs[1]: DES-001
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/UserService.java,Add updateNote.
+        EXACT_FILE,src/test/UserNoteTest.java,New test for the tests below.
+      symbols[2]{path,name,action,signature}:
+        src/UserService.java,updateNote,ADD,"public void updateNote(long id, String note)"
+        src/ChangeHistoryRepository.java,save,USE,"void save(String type, long targetId, String before, String after)"
+      responsibility: User operations.
+      behavior: "Adds updateNote. The constructor additionally takes ChangeHistoryRepository history, and after saving it records the change history with history.save(\"USER_NOTE\", id, before, note)."
+      evidence: []
+    - id: IMP-005
+      design_refs[1]: DES-002
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/UserView.java,Add note.
+        EXACT_FILE,src/UserMapper.java,Pass user.note() to UserView.
+      symbols[2]:
+        - path: src/UserView.java
+          name: UserView
+          action: MODIFY
+          signature: "public record UserView(long id, String name, String note)"
+        - path: src/UserMapper.java
+          name: toView
+          action: MODIFY
+      responsibility: User detail response.
+      behavior: "toView passes user.note() as the third argument. The only caller of toView is UserService.get (src/UserService.java:L5-L5)."
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/UserService.java,5,5,get maps the user with UserMapper.toView.,get
+  tests[4]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[5]: IMP-001,IMP-002,IMP-003,IMP-004,IMP-005
+      input_fixture: "updateNote_thenGet_returnsNote: save a note."
+      observable_assertion: get(id).note() is that value.
+      setup_boundary: Replace UserRepository with an in-memory implementation inside the test and construct UserService directly. Test-internal helpers and local structure are not specified.
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[5]: IMP-001,IMP-002,IMP-003,IMP-004,IMP-005
+      input_fixture: "updateNote_tooLong_throwsAndKeeps: 501 characters."
+      observable_assertion: IllegalArgumentException and get(id).note() is the previous value.
+      setup_boundary: Replace UserRepository with an in-memory implementation inside the test and construct UserService directly. Test-internal helpers and local structure are not specified.
+    - id: TST-003
+      acceptance_refs[1]: AC-003
+      implementation_refs[5]: IMP-001,IMP-002,IMP-003,IMP-004,IMP-005
+      input_fixture: "updateNote_unknownId_throws: an unknown id."
+      observable_assertion: NotFoundException.
+      setup_boundary: Replace UserRepository with an in-memory implementation inside the test and construct UserService directly. Test-internal helpers and local structure are not specified.
+    - id: TST-004
+      acceptance_refs[1]: AC-001
+      implementation_refs[5]: IMP-001,IMP-002,IMP-003,IMP-004,IMP-005
+      input_fixture: "updateNote_recordsHistory: save a note."
+      observable_assertion: "ChangeHistoryRepository.save(\"USER_NOTE\", id, previous note, new note) is called once."
+      setup_boundary: Replace UserRepository with an in-memory implementation inside the test and construct UserService directly. Test-internal helpers and local structure are not specified.
+approach:
+  decisions[5]:
+    - id: DEC-001
+      implementation_refs[2]: IMP-003,IMP-004
+      mode: REQUIRED
+      category: REUSE
+      contract: "Note save path: add updateNote(long id, String note) to the existing UserRepository (src/UserRepository.java:L1-L4); it is a single-row update like updateName and no separate repository is created. Order inside UserService.updateNote: length check (IllegalArgumentException over 500 characters) -> existence check by REUSE of the existing findOrThrow(id) (src/UserService.java:L12-L14) -> repo.updateNote(id, note) once. A null note skips the length check and is stored as is."
+      basis_refs[1]: DES-001
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/UserRepository.java,1,4,UserRepository has findById and updateName.,UserRepository
+        FACT,src/UserService.java,12,14,findOrThrow loads the user or throws NotFoundException.,findOrThrow
+      reuse:
+        choice: EXTEND
+        candidates_checked[2]: UserRepository.updateName,UserService.findOrThrow
+        symbol: UserRepository
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: PERSISTENCE
+      contract: "Schema: ALTER TABLE user ADD COLUMN note VARCHAR(500) NULL in db/migration/V2__user_note.sql. The existing db/migration/V1__user.sql is not modified (existing data contract of the request)."
+      basis_refs[2]: DES-001,REQ-004
+      evidence[1]{kind,path,start_line,end_line,fact}:
+        FACT,db/migration/V1__user.sql,1,4,V1 creates the user table with id and name.
+    - id: DEC-003
+      implementation_refs[2]: IMP-002,IMP-005
+      mode: REQUIRED
+      category: REUSE
+      contract: "Lookup response: add note as the third component of UserView, and UserMapper.toView (src/UserMapper.java:L3-L3) passes user.note(). The conversion responsibility stays in UserMapper as now."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/UserMapper.java,3,3,toView builds UserView from user.id() and user.name().,toView
+      reuse:
+        choice: EXTEND
+        candidates_checked[2]: UserView,UserMapper.toView
+        symbol: "UserView, UserMapper.toView"
+    - id: DEC-004
+      implementation_refs[1]: IMP-004
+      mode: REQUIRED
+      category: REUSE
+      contract: "Note change history: order notes record change history (src/OrderNoteService.java:L6-L10), so user notes do the same. UserService.updateNote calls the existing ChangeHistoryRepository.save (src/ChangeHistoryRepository.java:L2-L2) once after repo.updateNote with type \"USER_NOTE\", before = user.note() before saving and after = the new note. No history is recorded on a failed length check or an unknown id."
+      basis_refs: []
+      evidence[2]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/OrderNoteService.java,6,10,OrderNoteService.updateNote records ORDER_NOTE change history.,updateNote
+        FACT,src/ChangeHistoryRepository.java,2,2,"save(type, targetId, before, after).",save
+      reuse:
+        choice: REUSE
+        candidates_checked[1]: ChangeHistoryRepository.save
+        symbol: ChangeHistoryRepository.save
+    - id: DEC-005
+      implementation_refs[5]: IMP-001,IMP-002,IMP-003,IMP-004,IMP-005
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order are decided by the formatter and the import sorter.
+      basis_refs: []
+      evidence: []
+units[1]:
+  - id: 01-user-note
+    title: User note
+    goal: Add the user note. Done when the tests above pass. No change outside the listed files.
+    implementation_refs[5]: IMP-001,IMP-002,IMP-003,IMP-004,IMP-005
+    test_refs[4]: TST-001,TST-002,TST-003,TST-004
+    targeted_test:
+      argv[4]: gradle,test,"--tests",UserNoteTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+    dependency_refs[1]: DES-003

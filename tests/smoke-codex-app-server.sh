@@ -47,9 +47,22 @@ printf '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"bash .cod
 mkdir -p src && echo "base 01" > src/u01.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약. 루프만 도므로 projection(feature-scope.json)은 러너 대신 정본에서 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-appserver"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-appserver
+contract_fixture_impl "$TMP/repo" smoke-appserver "01-intake:src/u01.txt:tests/u01-test.sh" && contract_fixture_accept "$TMP/repo" smoke-appserver 1 \
+  && ( source "$LOADER" && contract_project .agent-work ) > /dev/null || fail "픽스처: 계약 정본 수용·projection 실패"
+mkdir -p "$TMP/seed" && cp .agent-work/feature-contract.json .agent-work/contract-state.json "$TMP/seed/"
+contract_seed() { # 테스트 환경 정리 — 정본·state 를 시드로, 원장(수정자·디자이너 판정)과 디자이너 candidate·disposition 을 지운다
+  cp "$TMP/seed/feature-contract.json" "$TMP/seed/contract-state.json" .agent-work/
+  rm -f .agent-work/decisions.jsonl .agent-work/reviews/designer-*design-round-*
+}
+# 편집 역할의 판정·수정 흉내(셸 명령 문자열 — FAKE_EDIT_CMD 나 edit-<n>.sh 로 실행된다)
+fix_disp() { # NN → 그 attempt Round 1 수정자 판정 파일에 R-01 ACCEPT 를 더하는 명령
+  printf 'printf "%%s\\n" "{\\"issue_id\\":\\"R-01\\",\\"disposition\\":\\"ACCEPT\\",\\"reason\\":\\"src/u01.txt:L2\\"}" >> .agent-work/reviews/impl-attempt-%s/fixer-dispositions-round-01.jsonl' "$1"
+}
+DESIGNER_EDIT='c="$(ls -t .agent-work/reviews/designer-candidate-*.toon | head -1)"; sed "s/\(statement: Unit 01-intake.*\)$/\1 revised by designer/" "$c" > "$c.tmp" && mv "$c.tmp" "$c"; printf "%s\n" "{\"issue_id\":\"B-01\",\"disposition\":\"ACCEPT\",\"reason\":\"fixed\"}" >> "$(printf "%s" "$c" | sed "s/designer-candidate-/designer-dispositions-/; s/\.toon$/.jsonl/")"'
 REVIEW_LOOP=".claude/skills/feature/scripts/impl-review-loop.sh"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 SCHEMA=".claude/skills/feature/schemas/impl-review.schema.json"
@@ -580,10 +593,10 @@ git checkout -q -- src/u01.txt
 echo "worker edit" >> src/u01.txt
 cp .agent-work/feature-scope.json .agent-work/feature-scope.lock.json
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' > .agent-work/worker-result.json
-review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["approach.md:L1"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
+review_issue='{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/u01.txt:L1-L1"],"reachable_scenario":"","impact":"","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}'
 printf '%s' "$review_issue" | jq -c --argjson v "$REVIEW_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[.]}' > "$FAKE_STATE/reply-1.txt"
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$FAKE_STATE/reply-2.txt"
-FAKE_EDIT_CMD='echo fixed >> src/u01.txt; echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md' bash "$REVIEW_LOOP" > "$TMP/l1.log" 2>&1; rc=$?
+FAKE_EDIT_CMD="echo fixed >> src/u01.txt; $(fix_disp 01)" bash "$REVIEW_LOOP" > "$TMP/l1.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/l1.log"; fail "L1: 루프 exit 0 기대, 실제 $rc"; }
 [ "$(grep -c '^rpc thread/start ' "$FAKE_LOG")" -eq 1 ] && grep -q '^rpc thread/resume thread=thr-1 ' "$FAKE_LOG" || fail "L1: Round 2 가 Round 1 의 thread 를 재개하지 않음: $(grep '^rpc thread/' "$FAKE_LOG")"
 [ "$(turns)" -eq 2 ] && [ "$(grep -c '^claude editor' "$FAKE_LOG")" -eq 1 ] || fail "L1: 리뷰어 turn 2회 + 수정자 1회가 아님"
@@ -715,14 +728,14 @@ pass "C8: 불명(UNKNOWN) 편집 호출 — 원장 스테이징 없음·수용 �
 review_fixture() {
   reset_case
   rm -rf .agent-work/reviews/impl-attempt-* .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/reviews/review-escalations .agent-work/review-impl.json .agent-work/approved.fingerprint .agent-work/feature-scope.lock.json
-  : > .agent-work/decisions.md
+  contract_seed
   git checkout -q -- src/u01.txt
   ( source "$LOADER"; snapshot_worktree_tree ) > .agent-work/worker-baseline.tree
   echo "worker edit" >> src/u01.txt
   cp .agent-work/feature-scope.json .agent-work/feature-scope.lock.json
   printf '%s\n' "$WORKER_DONE" > .agent-work/worker-result.json
   printf '%s' "$review_issue" | jq -c --argjson v "$REVIEW_CONTRACT" '{schema_version:$v,verdict:"REQUEST_CHANGES",issues:[.]}' > "$FAKE_STATE/reply-1.txt"   # turn 1: 리뷰어 Round 1
-  printf '%s\n' 'echo fixed >> src/u01.txt' 'echo "- [fix round 1] R-01 ACCEPT" >> .agent-work/decisions.md' > "$FAKE_STATE/edit-2.sh"                      # turn 2: 수정자
+  printf '%s\n' 'echo fixed >> src/u01.txt' "$(fix_disp 01)" > "$FAKE_STATE/edit-2.sh"                      # turn 2: 수정자
   printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$FAKE_STATE/reply-3.txt"                                           # turn 3: 리뷰어 Round 2
 }
 sed -i.bak 's/^FIXER_CLI=.*/FIXER_CLI="codex"/; s/^FIXER_MODEL=.*/FIXER_MODEL="gpt-6-sol"/' "$CFG" && rm -f "$CFG.bak"
@@ -770,19 +783,22 @@ bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
 [ "$rc" -eq 2 ] && [ "$(jq -r .status .agent-work/state.json)" = REVIEW_ESCALATION ] && [ "$(turns)" -eq 3 ] && [ "$(spawns)" -eq "$l4_spawns" ] || fail "L4: 답 없는 재실행이 모델·App Server 를 불렀다(rc=$rc, turn $(turns), spawn $(spawns))"
 jq '.resolutions |= map(.action="FIX")' .agent-work/review-resolution.template.json > "$TMP/side/l4-answer.json"
 ( source "$LOADER"; review_resolution_accept "$TMP/side/l4-answer.json" && [ "$REVIEW_RESOLUTION_OUTCOME" = FIX ] ) || fail "L4: FIX 결정 수용 실패"
-printf '%s\n' 'echo fixed-again >> src/u01.txt' 'echo "- [fix round 1] R-01 ACCEPT: src/u01.txt:L1" >> .agent-work/decisions.md' "echo '{\"forged\":true}' >> .agent-work/review-resolutions.jsonl" > "$FAKE_STATE/edit-4.sh"   # turn 4: 수정자(원장 변조)
+printf '%s\n' 'echo fixed-again >> src/u01.txt' "$(fix_disp 02)" "echo '{\"forged\":true}' >> .agent-work/review-resolutions.jsonl" > "$FAKE_STATE/edit-4.sh"   # turn 4: 수정자(원장 변조)
 bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
 [ "$rc" -ne 0 ] && grep -q 'REVIEW_RESOLUTION_TAMPERED' "$TMP/l4.log" && [ "$(turns)" -eq 4 ] || { tail -20 "$TMP/l4.log"; fail "L4: 수정자의 원장 변조가 막히지 않음(rc=$rc, turn $(turns))"; }
 [ ! -f .agent-work/.session-fixer-a02.codex.json ] && [ "$(state_of fixer-a02)" != ACCEPTED ] || fail "L4: 원장을 변조한 수정자 호출의 세션이 수용됨"
-[ "$(jq -r .next_step .agent-work/review-impl.json)" = FIXER_PENDING ] && [ -f .agent-work/reviews/impl-attempt-02/fixer-decisions-round-01.start ] && [ ! -f .agent-work/reviews/impl-attempt-02/fixer-decisions-round-01.md ] \
-  || fail "L4: 변조 중단 뒤 체크포인트·수정자 기록 시작점 불일치"
+fixer_disp_a02() { [ -f .agent-work/decisions.jsonl ] && jq -e 'select(.type=="DISPOSITION" and .role=="FIXER" and .attempt=="2" and .issue_id=="R-01" and .disposition=="ACCEPT")' .agent-work/decisions.jsonl >/dev/null; }
+[ "$(jq -r .next_step .agent-work/review-impl.json)" = FIXER_PENDING ] && [ -f .agent-work/reviews/impl-attempt-02/fixer-dispositions-round-01.jsonl ] && ! fixer_disp_a02 \
+  || fail "L4: 변조 중단 뒤 체크포인트·수정자 판정 파일 불일치(판정이 원장에 붙었거나 판정 파일이 준비되지 않음)"
 sed -i.bak '/forged/d' .agent-work/review-resolutions.jsonl && rm -f .agent-work/review-resolutions.jsonl.bak
 printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$REVIEW_CONTRACT" > "$FAKE_STATE/reply-5.txt"   # turn 5: 새 attempt 리뷰어
 bash "$REVIEW_LOOP" > "$TMP/l4.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] && [ "$(turns)" -eq 5 ] && jq -e '.next_step=="APPROVE" and .attempt==2 and .round==2' .agent-work/review-impl.json >/dev/null \
   || { tail -20 "$TMP/l4.log"; fail "L4: 원장 복구 뒤 수정자 재호출 없이 리뷰어 Round 2 → APPROVE 기대(rc=$rc, turn $(turns))"; }
 [ "$(jq -r .thread_id .agent-work/.session-reviewer-a02.codex.json)" != "$(jq -r .thread_id .agent-work/.session-reviewer-a01.codex.json)" ] || fail "L4: 연결 attempt 리뷰어가 이전 attempt 의 thread 를 이었다"
-grep -q 'R-01 ACCEPT' .agent-work/reviews/impl-attempt-02/fixer-decisions-round-01.md && [ "$(jq -r .next_step .agent-work/review-escalation-resume.json)" = CONSUMED ] \
+jq -e '.issue_id=="R-01" and .disposition=="ACCEPT"' .agent-work/reviews/impl-attempt-02/fixer-dispositions-round-01.jsonl >/dev/null \
+  && grep -q 'impl-attempt-02/fixer-dispositions-round-01.jsonl (the Round 1 fixer dispositions of this attempt' .agent-work/reviews/impl-attempt-02/reviewer-round-02.json.invocation-*.prompt.txt \
+  && [ "$(jq -r .next_step .agent-work/review-escalation-resume.json)" = CONSUMED ] \
   && [ "$(wc -l < .agent-work/review-resolutions.jsonl | tr -d ' ')" = 1 ] || fail "L4: 수정자 기록 재추출·결정 1회 소비 불일치"
 [ "$(execs)" -eq 0 ] || fail "L4: codex exec 가 호출됨"
 sed -i.bak 's/^FIXER_CLI=.*/FIXER_CLI="claude"/; s/^FIXER_MODEL=.*/FIXER_MODEL="claude-sonnet-5-5"/' "$CFG" && rm -f "$CFG.bak"
@@ -790,16 +806,17 @@ git checkout -q -- src/u01.txt
 pass "L4: App Server 리뷰 결정 연계 — 교착 → 답 없는 재실행 0회 → FIX → 수정자 원장 변조는 세션 미수용·리뷰어 0회 → 복구 뒤 기록 재추출·새 thread 리뷰 APPROVE, 결정 1회 소비"
 
 # ===== D1: 합의 루프 — Codex 디자이너가 불명으로 끝나면 문서가 바뀌었어도 검증자로 넘기지 않는다(재실행도 모델 0회) =====
-reset_case
+reset_case; contract_seed
 VALIDATOR_CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 cp "$CFG" "$TMP/side-config.keep"
 sed -i.bak 's/^DESIGNER_CLI=.*/DESIGNER_CLI="codex"/; s/^DESIGN_REVISION_MODEL=.*/DESIGN_REVISION_MODEL="gpt-6-astra"/; s/^VALIDATOR_PROFILE=.*/VALIDATOR_PROFILE="none"/' "$CFG" && rm -f "$CFG.bak"
 rm -f .agent-work/consensus-design.json .agent-work/reviews/validator-design-*
-printf '{"schema_version":%s,"verdict":"BLOCK","blocking_issues":[{"id":"B-01","action":"REVISE_DOC","category":"CONTRACT_GAP","change_relation":"NEW","evidence_type":"DIRECT_MISMATCH","basis_refs":["design.md:L1"],"conflict_refs":["design.md:L1"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}]}\n' "$VALIDATOR_CONTRACT" > "$FAKE_STATE/reply-1.txt"   # turn 1: 검증자 Round 1
-printf '%s\n' 'echo "revised by designer" >> .agent-work/design.md' 'echo "- [design round 1] B-01 ACCEPT" >> .agent-work/decisions.md' > "$FAKE_STATE/edit-2.sh"   # turn 2: 디자이너
+printf '{"schema_version":%s,"verdict":"BLOCK","blocking_issues":[{"id":"B-01","action":"REVISE_DOC","category":"REQUIREMENT_MISSING","change_relation":"INTRODUCED_BY_FEATURE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:REQ-001"],"conflict_refs":["contract:DES-001"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}]}\n' "$VALIDATOR_CONTRACT" > "$FAKE_STATE/reply-1.txt"   # turn 1: 검증자 Round 1
+printf '%s\n' "$DESIGNER_EDIT" > "$FAKE_STATE/edit-2.sh"   # turn 2: 디자이너(candidate + disposition)
 printf 'crash_before_turn_response' > "$FAKE_STATE/scenario-2.txt"
 bash .claude/skills/feature/scripts/consensus-loop.sh design > "$TMP/d1.log" 2>&1; rc=$?
-[ "$rc" -eq 1 ] && grep -q 'CODEX_TURN_UNCERTAIN' "$TMP/d1.log" && grep -q 'revised by designer' .agent-work/design.md || { tail -30 "$TMP/d1.log"; fail "D1: 불명 디자이너 뒤 exit 1(CODEX_TURN_UNCERTAIN) 기대, 실제 $rc"; }
+[ "$rc" -eq 1 ] && grep -q 'CODEX_TURN_UNCERTAIN' "$TMP/d1.log" && grep -q 'revised by designer' .agent-work/reviews/designer-candidate-design-round-01.toon || { tail -30 "$TMP/d1.log"; fail "D1: 불명 디자이너 뒤 exit 1(CODEX_TURN_UNCERTAIN) 기대, 실제 $rc"; }
+cmp -s .agent-work/feature-contract.json "$TMP/seed/feature-contract.json" && [ ! -f .agent-work/decisions.jsonl ] || fail "D1: 불명 디자이너의 candidate·disposition 이 정본·원장에 수용됨"
 ! grep -q 'WARN\] CLI_EXIT_STATUS_MISMATCH' "$TMP/d1.log" && [ "$(turns)" -eq 2 ] && [ "$(jq -r .next_step .agent-work/consensus-design.json)" = DESIGNER_PENDING ] \
   || fail "D1: 불명 디자이너의 문서 변경이 검증자에게 넘어갔다(turn $(turns), $(jq -r .next_step .agent-work/consensus-design.json))"
 [ ! -f .agent-work/.session-designer-design.codex.json ] && [ ! -f .agent-work/.session-designer-design.codex.json.new ] || fail "D1: 불명 디자이너의 세션이 확정·스테이징됐다"
@@ -808,7 +825,7 @@ bash .claude/skills/feature/scripts/consensus-loop.sh design > "$TMP/d1.log" 2>&
 [ "$rc" -eq 1 ] && grep -q 'CODEX_TURN_UNCERTAIN' "$TMP/d1.log" && [ "$(turns)" -eq 2 ] && [ "$(spawns)" -eq "$d1_spawns" ] && [ "$(jq -r .next_step .agent-work/consensus-design.json)" = DESIGNER_PENDING ] \
   || { tail -30 "$TMP/d1.log"; fail "D1: 재실행이 '디자이너가 고치다 죽음' 경로로 검증자에게 넘어갔다(rc=$rc, turn $(turns), $(jq -r .next_step .agent-work/consensus-design.json))"; }
 cp "$TMP/side-config.keep" "$CFG"
-printf '# design\n' > .agent-work/design.md; : > .agent-work/decisions.md
+contract_seed
 rm -f .agent-work/consensus-design.json
 pass "D1: Codex 디자이너 UNKNOWN + 문서 변경 → 검증자 0회·세션 미확정·DESIGNER_PENDING 유지(재실행도 모델 0회)"
 
@@ -1024,17 +1041,18 @@ FAKE_SCENARIO=hook_untrusted bash "$REVIEW_LOOP" > "$TMP/g6.log" 2>&1; rc=$?
 bash "$REVIEW_LOOP" > "$TMP/g6.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] && [ "$(turns)" -eq 3 ] && jq -e '.next_step=="APPROVE" and .round==2' .agent-work/review-impl.json >/dev/null || { tail -30 "$TMP/g6.log"; fail "G6: 훅이 신뢰된 뒤의 재실행이 수정자 → 리뷰어 Round 2 로 끝나지 않음(rc=$rc, turn $(turns))"; }
 git checkout -q -- src/u01.txt
-reset_case
+reset_case; contract_seed
 sed -i.bak 's/^VALIDATOR_PROFILE=.*/VALIDATOR_PROFILE="none"/' "$CFG" && rm -f "$CFG.bak"
 rm -f .agent-work/consensus-design.json .agent-work/reviews/validator-design-*
-printf '{"schema_version":%s,"verdict":"BLOCK","blocking_issues":[{"id":"B-01","action":"REVISE_DOC","category":"CONTRACT_GAP","change_relation":"NEW","evidence_type":"DIRECT_MISMATCH","basis_refs":["design.md:L1"],"conflict_refs":["design.md:L1"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}]}\n' "$VALIDATOR_CONTRACT" > "$FAKE_STATE/reply-1.txt"
-printf '%s\n' 'echo "revised by designer" >> .agent-work/design.md' > "$FAKE_STATE/edit-2.sh"
+printf '{"schema_version":%s,"verdict":"BLOCK","blocking_issues":[{"id":"B-01","action":"REVISE_DOC","category":"REQUIREMENT_MISSING","change_relation":"INTRODUCED_BY_FEATURE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:REQ-001"],"conflict_refs":["contract:DES-001"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}]}\n' "$VALIDATOR_CONTRACT" > "$FAKE_STATE/reply-1.txt"
+printf '%s\n' "$DESIGNER_EDIT" > "$FAKE_STATE/edit-2.sh"
 FAKE_SCENARIO=hook_untrusted bash .claude/skills/feature/scripts/consensus-loop.sh design > "$TMP/g6.log" 2>&1; rc=$?
-[ "$rc" -ne 0 ] && grep -q 'CODEX_APP_SERVER_HOOK_GATE_NOT_ACTIVE' "$TMP/g6.log" && [ "$(turns)" -eq 1 ] && ! grep -q 'revised by designer' .agent-work/design.md \
+[ "$rc" -ne 0 ] && grep -q 'CODEX_APP_SERVER_HOOK_GATE_NOT_ACTIVE' "$TMP/g6.log" && [ "$(turns)" -eq 1 ] && ! grep -q 'revised by designer' .agent-work/reviews/designer-candidate-design-round-01.toon \
+  && cmp -s .agent-work/feature-contract.json "$TMP/seed/feature-contract.json" \
   || { tail -30 "$TMP/g6.log"; fail "G6: 미신뢰 훅에서 디자이너가 실행됐거나 검증자가 다시 불렸다(rc=$rc, turn $(turns))"; }
 [ "$(state_of designer-design)" = FAILED_BEFORE_SEND ] && [ ! -f .agent-work/.session-designer-design.codex.json ] || fail "G6: 디자이너 기록·세션 불일치($(state_of designer-design))"
 cp "$TMP/g-config.keep" "$CFG"
-printf '# design\n' > .agent-work/design.md; : > .agent-work/decisions.md
+contract_seed
 rm -f .agent-work/consensus-design.json
 pass "G6: 미신뢰 훅 → Codex 수정자·디자이너 0회(FAILED_BEFORE_SEND), 리뷰어 Round 2·검증자 재호출 없음, 신뢰된 뒤 재실행은 정상 진행"
 
@@ -1497,6 +1515,7 @@ verdict="$(cli reconcile rc2 2>"$TMP/rc7r.err")" || { cat "$TMP/rc7r.err"; fail 
   || fail "RC7: 거절 증거가 없는 기록의 정상 복구 경로가 바뀌었다: $verdict $(state_of rc2)"
 [ "$(execs)" -eq 0 ] || fail "RC: codex exec 가 호출됨"
 pass "RC1~RC7: 거절 기록(turn ID 확정 전·후 강제 종료)이 있는 호출의 완료 turn 은 reconcile 이 REQUEST_DENIED(기록·결과 불변, 새 turn 0), server_requests 가 빠져도 request_denial·turn_interrupts·거절 종료 코드로 같은 판정, 저널에 거절 흔적이 없으면 이벤트 로그의 서버 요청 줄로 같은 판정(손상된 줄이 섞여도 요청 줄 우선), 로그를 못 읽거나 손상(빈 파일·실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄)이면 INSUFFICIENT_EVIDENCE, 온전한 로그에 요청이 없을 때만 종전 복구 — W9~W11 의 OUTPUT_DEGENERATE 판정은 위 W 절 그대로"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====
 rm -rf "$TMP"

@@ -37,11 +37,13 @@ printf '.agent-work/\n.claude/\n' > .gitignore
 mkdir -p src && echo "base 01" > src/u01.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-for doc in request design implementation approach; do printf '# %s\n' "$doc" > ".agent-work/$doc.md"; done
-printf '\n## 01\nunit 01 contract\n\n## 02\nunit 02 contract\n\n## 03\nunit 03 contract\n' >> .agent-work/implementation.md   # unit references(implementation.md#NN)가 가리키는 절 — 러너가 그 절 본문으로 unit 별 계약 변경을 판정한다
-: > .agent-work/decisions.md
-printf '{"version":1,"files":["src/u01.txt"],"new_file_roots":[]}\n' > .agent-work/feature-scope.json
-printf '{"version":1,"units":[{"id":"01-intake","title":"접수","goal":"unit 01","requirements":["REQ-01"],"scope":{"files":["src/u01.txt"],"new_file_roots":[]},"references":["implementation.md#01"],"targeted_test":"echo test-01 >> %s/calls.log"}]}\n' "$TMP" > .agent-work/implementation-units.json
+# 계약 정본: 공용 fixture 의 1-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-01"]). projection 은 러너가 만든다
+source "$PROJECT_SRC/tests/contract-fixture.sh"
+printf '{"feature":"smoke-claude-result"}\n' > .agent-work/feature.json
+export CONTRACT_FEATURE_ID=smoke-claude-result
+printf '%s\n' '#!/usr/bin/env bash' "echo test-01 >> $TMP/calls.log" > "$TMP/bin/test-01"
+contract_fixture_json smoke-claude-result IMPL "01-intake:src/u01.txt:$TMP/bin/test-01" > "$TMP/contract.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" smoke-claude-result 1 || fail "픽스처: 계약 정본 수용 실패"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
 REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -211,8 +213,8 @@ pass "G: result 1개 + malformed 줄 → CLAUDE_RESULT_INVALID + UNCERTAIN, 원�
 
 # ===== 사례 H: 시작 전 실패(usage.jsonl 없음)는 빈 상태로 보고 — invocation 을 만들지 않는다 =====
 reset_tree
-mv .agent-work/implementation-units.json "$TMP/units.bak"
-rc="$(run_runner)"; mv "$TMP/units.bak" .agent-work/implementation-units.json
+mv .agent-work/feature-contract.json "$TMP/contract.bak"
+rc="$(run_runner)"; mv "$TMP/contract.bak" .agent-work/feature-contract.json
 [ "$rc" -ne 0 ] && grep -q 'child invocation 없음 — usage.jsonl 없음' "$TMP/run.log" && [ ! -f .agent-work/usage.jsonl ] || fail "H: 시작 전 실패가 빈 비용 상태로 보고되지 않음 ($rc): $(grep '비용(' "$TMP/run.log")"
 pass "H: 시작 전 실패 → usage 행 없음, 비용 보고는 빈 상태(0달러 아님)"
 
@@ -232,6 +234,7 @@ reset_tree
 rc="$(FAKE_STREAM_MODE=zero FAKE_WORKER_EDIT=0 run_runner)"
 [ "$rc" -eq 1 ] && [ "$(grep -c '비용(usage_summary' "$TMP/run.log")" = 1 ] || fail "I: env_error 경로에서 비용 보고가 중복됨: $(grep -c '비용(usage_summary' "$TMP/run.log")회"
 pass "I: 예기치 않은 종료(exit 7) → EXIT trap 이 ENV_ERROR 기록 + 비용 보고 1회, 명시적 경로는 중복 없음"
+for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "smoke-claude-result-events: 전부 통과"

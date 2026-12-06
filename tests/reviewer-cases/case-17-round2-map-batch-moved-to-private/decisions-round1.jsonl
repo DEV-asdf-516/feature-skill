@@ -1,0 +1,1 @@
+{"issue_id": "R-01", "disposition": "ACCEPT", "reason": "Collected the changes of src/ClientService.java:L11-L26 into a Map and passed it to writeAll once."}

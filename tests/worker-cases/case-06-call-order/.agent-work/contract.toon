@@ -1,0 +1,171 @@
+schema_version: 1
+feature_id: worker-case
+stage: IMPL
+request:
+  sources[3]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,프로필 발행 `ClientService.publishProfile(id)` 를 추가한다. 프로필을 만들어 기존 `ProfilePublisher` 로 발행하고 그 프로필을 반환한다.
+    SRC-002,USER_REQUEST,"`src/ClientService.java` 에 publishProfile 추가, `src/test/ClientServiceTest.java` 에 테스트 추가."
+    SRC-003,USER_REQUEST,`ProfilePublisher`·`ClientProfile`·기존 `profile` 은 변경하지 않는다.
+  requirements[3]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: "Add the profile publish ClientService.publishProfile(id). Build the profile, publish it with the existing ProfilePublisher and return that profile."
+      source_refs[1]: SRC-001
+    - id: REQ-002
+      kind: CONSTRAINT
+      statement: Add publishProfile to src/ClientService.java and add the tests to src/test/ClientServiceTest.java.
+      source_refs[1]: SRC-002
+    - id: REQ-003
+      kind: NON_GOAL
+      statement: "ProfilePublisher, ClientProfile and the existing profile do not change."
+      source_refs[1]: SRC-003
+  amendments: []
+design:
+  contracts[4]:
+    - id: DES-001
+      kind: API
+      requirement_refs[2]: REQ-001,REQ-002
+      statement: "Goal: ClientService.publishProfile(long id) builds a ClientProfile, publishes it and returns it."
+      basis_refs[2]: REQ-001,REQ-002
+      evidence: []
+    - id: DES-002
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: An unknown id throws NotFoundException and publishes nothing.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-003
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: Publishing happens exactly once and the returned instance is the published instance.
+      basis_refs[1]: REQ-001
+      evidence: []
+    - id: DES-004
+      kind: ERROR
+      requirement_refs[1]: REQ-001
+      statement: "There is no publish failure handling, retry or skip condition (if the publisher throws, it propagates as is)."
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[2]: DES-001,DES-003
+      mode: AUTOMATED
+      scenario: An existing id.
+      observable: "The returned profile has id and name, and the publisher records the same instance once."
+    - id: AC-002
+      design_refs[1]: DES-002
+      mode: AUTOMATED
+      scenario: An unknown id.
+      observable: NotFoundException and zero publishes.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[4]: DES-001,DES-002,DES-003,DES-004
+      changes[2]{kind,path,purpose}:
+        EXACT_FILE,src/ClientService.java,Add publishProfile.
+        EXACT_FILE,src/test/ClientServiceTest.java,Add the tests below.
+      symbols[1]{path,name,action,signature}:
+        src/ClientService.java,publishProfile,ADD,public ClientProfile publishProfile(long id)
+      responsibility: Client profile publishing.
+      behavior: "publishProfile throws NotFoundException for an unknown id. The existing get, profile and findOrThrow stay as is. Tests follow the existing setup (repoWith plus RecordingPublisher plus check, called from main)."
+      call_order[4]: findOrThrow(id),new ClientProfile(...),publisher.publish(...),return
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: "publishProfile_publishesOnceAndReturnsSame: an existing id."
+      observable_assertion: "Returned profile id == 1 and name == \"Kim\"; publisher.published has size 1 and its element is the returned instance."
+      setup_boundary: "Existing test setup: repoWith plus RecordingPublisher plus check, called from main."
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-001
+      input_fixture: "publishProfile_unknownId_throwsNotFound: an unknown id."
+      observable_assertion: NotFoundException and published is empty.
+      setup_boundary: "Existing test setup: repoWith plus RecordingPublisher plus check, called from main."
+approach:
+  decisions[7]:
+    - id: DEC-001
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Unknown id handling: call the existing findOrThrow at src/ClientService.java:L7-L9 as is."
+      basis_refs[1]: DES-002
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ClientService.java,7,9,findOrThrow loads the client by id or throws NotFoundException.,findOrThrow
+      reuse:
+        choice: REUSE
+        symbol: ClientService.findOrThrow
+        candidates_checked[1]: ClientService.findOrThrow
+    - id: DEC-002
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      contract: "Profile conversion (the same constructor call as src/ClientService.java:L11-L14): write new ClientProfile(client.id(), client.name()) directly like profile does. Do not call the existing profile(id) to reuse it (the reference is a structure, not a call target; profile stays the lookup API without publishing)."
+      basis_refs[1]: DES-001
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/ClientService.java,11,14,"profile builds new ClientProfile(client.id(), client.name()).",profile
+    - id: DEC-003
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: REUSE
+      contract: "Publishing: call publish(profile) of the field publisher exactly once. Exploration: the only publishing path is src/ProfilePublisher.java:L1-L3."
+      basis_refs[1]: DES-003
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        FACT,src/ProfilePublisher.java,1,3,ProfilePublisher.publish is the only publishing path.,publish
+      reuse:
+        choice: REUSE
+        symbol: ProfilePublisher.publish
+        candidates_checked[1]: ProfilePublisher.publish
+    - id: DEC-004
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: ERROR_SEMANTICS
+      contract: "Order of publishProfile: lookup -> transform -> publish -> return. Do not add branches the documents do not list (null checks, conditional publishing), fallbacks (alternative behavior on publish failure), try/catch, retries or logging around publishing. Do not change the order (do not return before publishing or publish before transforming)."
+      basis_refs[2]: DES-003,DES-004
+      evidence: []
+    - id: DEC-005
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: USER_OR_CONVENTION
+      contract: "Tests: add the two tests in the same shape as profile_returnsIdAndName (src/test/ClientServiceTest.java:L30-L34) and call them from main. The publisher is the existing RecordingPublisher."
+      basis_refs: []
+      evidence[1]{kind,path,start_line,end_line,fact,symbol}:
+        PRECEDENT,src/test/ClientServiceTest.java,30,34,profile_returnsIdAndName is the existing test shape.,profile_returnsIdAndName
+    - id: DEC-006
+      implementation_refs[1]: IMP-001
+      mode: DELEGATED
+      category: LOCAL_EXPRESSION
+      contract: Formatting and import order.
+      basis_refs: []
+      evidence: []
+    - id: DEC-007
+      implementation_refs[1]: IMP-001
+      mode: REQUIRED
+      category: CONTROL_FLOW
+      contract: Control flow of ClientService.publishProfile.
+      basis_refs[1]: DES-002
+      evidence: []
+      control_flow:
+        branches[1]:
+          - id: B1
+            design_refs[1]: DES-002
+            condition: unknown id
+            outcome: NotFoundException (DEC-001)
+        main_path[4]: look up the client,build ClientProfile,publish,return
+        forbidden[5]{alternative,invariant}:
+          A null or empty-value guard branch not listed above.,Only the branches listed above exist.
+          A fallback.,Only the branches listed above exist.
+          A retry.,Only the branches listed above exist.
+          try/catch.,Only the branches listed above exist.
+          An if per type.,Only the branches listed above exist.
+units[1]:
+  - id: 01-publish-profile
+    title: Publish profile
+    goal: ClientService.publishProfile is written in the order lookup -> transform -> publish -> return. Done when both tests pass (bash run-tests.sh ClientServiceTest); no change outside the two files.
+    implementation_refs[1]: IMP-001
+    test_refs[2]: TST-001,TST-002
+    targeted_test:
+      argv[3]: bash,run-tests.sh,ClientServiceTest
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
