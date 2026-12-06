@@ -116,13 +116,17 @@ unit_contract_current() { # unit-id
 #   NO_BASELINE      기준 스냅샷이 없다(이 변경 이전의 산출물)
 #   UNRESOLVED       계약 closure 를 만들 수 없다(unit 레코드 없음·정본 형식 오류)
 unit_contract_status() { # unit-id
-  local meta; meta="$(unit_contract_dir "$1")/contract.json"
+  local st meta; meta="$(unit_contract_dir "$1")/contract.json"
   unit_contract_current "$1" || { printf 'UNRESOLVED'; return 0; }
-  jq -e --argjson v "$UNIT_CONTRACT_VERSION" '.version==$v' "$meta" >/dev/null 2>&1 || { printf 'NO_BASELINE'; return 0; }
-  [ "$(jq -r '.local_fingerprint' "$meta")" = "$UC_LOCAL" ] || { printf 'STALE'; return 0; }
-  if [ "$(jq -r '.global_fingerprint' "$meta")" = "$UC_GLOBAL" ]; then printf 'CURRENT'; return 0; fi
-  if [ "$(jq -r '.impact_confirmed_global // ""' "$meta")" = "$UC_GLOBAL" ]; then printf 'STALE'; return 0; fi
-  printf 'IMPACT_REQUIRED'
+  # 판정 순서·결과는 version → local → global → impact 를 따로 읽던 것과 같다. JSON 값이 여럿인 파일은 CURRENT 가 될 수 없다
+  st="$(jq -nj --argjson v "$UNIT_CONTRACT_VERSION" --arg l "$UC_LOCAL" --arg g "$UC_GLOBAL" "$JQ_SHELL_STR_DEF"'
+    [inputs] as $all
+    | if ($all | length) == 0 or any($all[]; type != "object" and type != "null") or ($all[-1].version == $v | not) then "NO_BASELINE"
+      elif ($all | length) > 1 or ($all[0].local_fingerprint | shell_str) != $l then "STALE"
+      elif ($all[0].global_fingerprint | shell_str) == $g then "CURRENT"
+      elif ($all[0].impact_confirmed_global // "" | shell_str) == $g then "STALE"
+      else "IMPACT_REQUIRED" end' "$meta" 2>/dev/null)" || st=NO_BASELINE
+  printf '%s' "$st"
 }
 # 합의 입력의 유효 provenance(스냅샷 메타데이터 — 지문에는 넣지 않는다).
 unit_contract_provenance() {

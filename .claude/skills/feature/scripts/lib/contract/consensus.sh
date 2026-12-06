@@ -81,13 +81,16 @@ valid_impl_approve_review() { # review.json
 # 현재 입력에 대해 유효한 합의 PASS 가 있는가: 체크포인트가 PASS 이고, 계약 버전·PASS 지문이 현재와 같고,
 # 가리키는 리뷰 파일이 해당 round 의 실제 PASS 리뷰여야 한다. 러너의 stage 결정과 루프의 PASS 재사용이 함께 쓴다.
 consensus_pass_current() { # design | impl
-  local target="$1" checkpoint="$WORK_DIR/consensus-$1.json" review round
+  local target="$1" checkpoint="$WORK_DIR/consensus-$1.json" fp review round
   [ -f "$checkpoint" ] || return 1
-  jq -e --arg t "$target" --argjson v "$VALIDATOR_CONTRACT_VERSION" --argjson cv "$CONSENSUS_CHECKPOINT_VERSION" \
-    '.version==$cv and .target==$t and .contract_version==$v and .next_step=="PASS"' "$checkpoint" >/dev/null 2>&1 || return 1
-  [ "$(jq -r '.input_fingerprint // ""' "$checkpoint")" = "$(consensus_pass_fingerprint "$target")" ] || return 1
-  review="$(jq -r '.review // ""' "$checkpoint")"
-  round="$(jq -r '.round // 0' "$checkpoint")"
+  # JSON 값이 하나가 아니면 지문이 한 줄일 수 없다 — 조건 불충족과 같이 1
+  { IFS= read -r -d '' fp && IFS= read -r -d '' review && IFS= read -r -d '' round; } < <(
+    jq -nj --arg t "$target" --argjson v "$VALIDATOR_CONTRACT_VERSION" --argjson cv "$CONSENSUS_CHECKPOINT_VERSION" "$JQ_SHELL_STR_DEF"'
+      [inputs] | select(length == 1) | .[0]
+      | select(.version==$cv and .target==$t and .contract_version==$v and .next_step=="PASS")
+      | (.input_fingerprint // "" | shell_str) + "\u0000" + (.review // "" | shell_str) + "\u0000" + (.round // 0 | shell_str) + "\u0000"' \
+      "$checkpoint" 2>/dev/null) || return 1
+  [ "$fp" = "$(consensus_pass_fingerprint "$target")" ] || return 1
   [ "$review" = "$WORK_DIR/reviews/validator-$target-round-$(printf '%02d' "$round").json" ] || return 1
   valid_spec_pass_review "$review"
 }

@@ -103,7 +103,7 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   local mode="${3:-}" site="${4:-}" ev_kind="${5:-}" ev_ref="${6:-}" entry=null ev="" gen="" agent="" cap=""
   local journal="$WORK_DIR/worker-session.json" sid_file="$WORK_DIR/.session-$FEATURE_WORKER_SESSION"
   local handoff="$WORK_DIR/worker-handoff.json"
-  local threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" observed next="" u old_gen new_gen fp
+  local threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" observed next="" u old_gen new_gen fp settings_json=""
   case "$threshold" in ''|*[!0-9]*) env_error "WORKER_SESSION_ROTATE_INPUT_TOKENS 가 정수가 아님: '$threshold'";; esac
   [ "$threshold" -gt 0 ] || return 0
   local cli ledger nledger; cli="$(role_cli WORKER)" || return 0
@@ -193,11 +193,12 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   [ "$cli" != claude_native ] || worker_native_ledger_gate "세션 교체(unit $1 완료 → unit $next)"
   [ "$mode" != recheck ] || log "세션 교체 경계 재평가: unit $next 시작 전 직전 unit $1 의 증거로 교체한다(source tree $2)"
   old_gen="$(jq -r '.generation // 1' "$journal")"; new_gen=$((old_gen + 1))
+  settings_json="$(rotate_settings_source_json)"
   if [ "$cli" = claude_native ]; then
     # 교체 기록(저널 rotations 항목) — 아래 저널 세대 갱신과 같은 쓰기로 붙는다. claude CLI·codex 는 entry 가 null 이라 저널 결과가 기존과 같다
     entry="$(printf '%s' "$ev" | jq -c --argjson from "$old_gen" --argjson to "$new_gen" --arg last "$1" --arg next "$next" --arg a "$agent" \
       --argjson t "$threshold" --arg r "$ratio" --argjson c "$cap" --arg now "$(date '+%FT%T%z')" --arg mode "$mode" \
-      --argjson src "${ROTATE_SETTINGS_SOURCE_JSON:-null}" '
+      --argjson src "${settings_json:-null}" '
       {from_generation:$from, to_generation:$to, last_completed_unit:$last, next_unit:$next, agent_id:$a, reasons:.trigger.reasons,
        boundary:(if $mode == "followup" then "followup" else "unit" end)}
       + (if $mode == "followup" then {next_site:$next} else {} end)
@@ -231,8 +232,8 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     || env_error "worker-session.json 세대 갱신 실패"
   local from_where="unit $next 부터" settings_note=""
   [ "$mode" != followup ] || from_where="$next 부터"
-  if [ -n "${ROTATE_SETTINGS_SOURCE_JSON:-}" ]; then
-    settings_note="$(printf '%s' "$ROTATE_SETTINGS_SOURCE_JSON" | jq -r '
+  if [ -n "$settings_json" ]; then
+    settings_note="$(printf '%s' "$settings_json" | jq -r '
       " [설정 " + ([.settings | to_entries[] | select(.value.value != null) | "\(.key)=\(.value.value)(\(.value.source))"] | join(" ")) + ", config \(.config_file)]"' 2>/dev/null)" || settings_note=""
   fi
   log "Feature Worker 세션 교체 예약: $basis — generation $new_gen, $from_where fresh $cli 세션(계약 문서·context 색인 재주입)$settings_note"

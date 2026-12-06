@@ -72,8 +72,10 @@ native_resume_active() { # ROLE label
 # slot = "WORKER|<scope>|<tag>" (native_slot). 인자를 생략하면 그 항목은 보지 않는다.
 native_worker_pending() { # [scope] [tag]
   native_pending_present || return 1
-  [ "$(native_pending_field '.role')" = WORKER ] || return 1
-  local slot; slot="$(native_pending_field '.slot')"
+  local role slot
+  { IFS= read -r -d '' role && IFS= read -r -d '' slot; } < <(jq -nj "$JQ_SHELL_STR_DEF"'
+    [inputs] | select(length == 1) | .[0] | (.role | shell_str) + "\u0000" + (.slot | shell_str) + "\u0000"' "$(native_pending_file)" 2>/dev/null) || return 1
+  [ "$role" = WORKER ] || return 1
   [ -z "${1:-}" ] || [ "$(printf '%s' "$slot" | cut -d'|' -f2)" = "$1" ] || return 1
   [ -z "${2:-}" ] || [ "$(printf '%s' "$slot" | cut -d'|' -f3)" = "$2" ]
 }
@@ -94,16 +96,21 @@ native_pre_begin() { # ROLE — 이 역할이 native 일 때만 운반을 켠다
 }
 native_pre_get() { # KEY → 값(없으면 1)
   local f; f="$(native_request_file)"
-  [ -n "$f" ] && jq -e --arg k "$1" '.pre_state | has($k)' "$f" >/dev/null 2>&1 || return 1
-  jq -r --arg k "$1" '.pre_state[$k]' "$f"
+  [ -n "$f" ] || return 1
+  # 있음 판정(값마다 has — 마지막 값 기준)과 값 출력을 한 번에 한다
+  jq -nr --arg k "$1" '[inputs] as $a
+    | if ($a | length) > 0 and all($a[]; .pre_state | type == "object") and ($a[-1].pre_state | has($k)) then $a[].pre_state[$k]
+      else error("absent") end' "$f" 2>/dev/null || return 1
 }
 native_pre_collect_json() {
-  local d k out='{}'; d="$(native_dir)/pre.staging"
+  local d k out i=0 filter='{}' args=(); d="$(native_dir)/pre.staging"
   [ -d "$d" ] || { printf '{}'; return 0; }
   for k in "$d"/*; do
     [ -f "$k" ] || continue
-    out="$(printf '%s' "$out" | jq -c --arg k "$(basename "$k")" --rawfile v "$k" '. + {($k): $v}')" || return 1
+    args+=(--arg "k$i" "${k##*/}" --rawfile "v$i" "$k"); filter="$filter + {(\$k$i): \$v$i}"; i=$((i + 1))
   done
+  [ "$i" -gt 0 ] || { printf '{}'; return 0; }
+  out="$(jq -nc "${args[@]}" "$filter")" || return 1
   printf '%s' "$out"
 }
 

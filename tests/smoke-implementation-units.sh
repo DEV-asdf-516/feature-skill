@@ -170,7 +170,7 @@ echo "$kind ${unit:-none}" >> "$MOCK_LOG"
 if [ "$cli" = codex ]; then   # 사례 Y 전용 계측
   if [ -n "$resume_tid" ]; then echo "codex-$kind $unit resume $resume_tid" >> "$MOCK_LOG.sessions"; else echo "codex-$kind $unit new" >> "$MOCK_LOG.sessions"; fi
 fi
-sleep 0.2
+[ ! -f "$MOCK_STATE/concurrency-probe" ] || sleep 0.2   # 사례 B 만 동시 실행 감지 창이 필요하다
 n="${unit%%-*}"
 # 사례 P: 워커 프롬프트 전문과 규칙 전달 형태(recheck=경계 재전달 / short=짧은 재명시 / fresh=최초 턴 전문)를 호출 순서대로 남긴다
 printf '%s' "$prompt" > "$MOCK_STATE/prompt-$kind-$n.txt"
@@ -234,10 +234,22 @@ reset_tree() { # 소스 파일을 기준선으로, unit 산출물·lock·체크�
     .agent-work/doc-gap-resume.json   # 사례 C 의 UNDECIDED 가 남긴 사용자 대기 체크포인트(tests/smoke-doc-gap.sh 가 검증) — 다음 사례는 pending 없이 시작
   printf '{"stage":"worker","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
 }
+# 다른 사례의 전제로만 쓰는 러너 상태(같은 설정에서 같은 입력으로 만든 것)는 한 번 만든 뒤 사본으로 복원한다 — .agent-work·src·git index·mock 상태.
+# git index 도 넣는다: 사례 D2 의 git checkout <tree> -- src 가 index 를 바꾼 뒤 E 가 D 시점 상태를 복원하면 체크포인트와 index 시점이 어긋난다
+snap_save() {
+  rm -rf "$1" && mkdir -p "$1" && cp -R .agent-work "$1/aw" && cp -R src "$1/src" && cp .git/index "$1/index" && cp -R "$MOCK_STATE" "$1/mock" \
+    || fail "스냅숏 저장 실패: $1"
+}
+snap_restore() {
+  rm -rf .agent-work src "$MOCK_STATE" && cp -R "$1/aw" .agent-work && cp -R "$1/src" src && cp "$1/index" .git/index && cp -R "$1/mock" "$MOCK_STATE" \
+    || fail "스냅숏 복원 실패: $1"
+}
 
 # ===== 사례 A/B/G/J: 정상 경로 — 01→02→03 직렬, 겹침 없음, unit 마다 worker → targeted test 만, 이후 final review → verify → DONE =====
-reset_tree
+reset_tree; touch "$MOCK_STATE/concurrency-probe"
 rc="$(run_runner)"
+rm -f "$MOCK_STATE/concurrency-probe"
+snap_save "$TMP/snap-done"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "A: exit 0 기대, 실제 $rc"; }
 [ "$(status)" = DONE ] || fail "A: run-state DONE 아님 ($(status))"
 [ "$(seq_of '^worker ')" = "worker 01-intake worker 02-drop worker 03-reassign" ] || fail "A: 워커 호출 순서가 01→02→03 이 아님: $(seq_of '^worker ')"
@@ -307,6 +319,7 @@ reset_tree; touch "$MOCK_STATE/crash-03"
 rc="$(run_runner)"
 [ "$rc" -eq 1 ] || { tail -20 "$TMP/run.log"; fail "D: 1차 exit 1 기대, 실제 $rc"; }
 [ -f .agent-work/units/01-intake/done.json ] && [ -f .agent-work/units/02-drop/done.json ] && [ ! -f .agent-work/units/03-reassign/done.json ] || fail "D: 1차 체크포인트 상태 불일치"
+snap_save "$TMP/snap-crash03"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -20 "$TMP/run.log"; fail "D: 재실행 exit 0 기대, 실제 $rc"; }
 [ "$(seq_of '^worker ')" = "worker 03-reassign" ] || fail "D: 재실행이 03 부터 재개되지 않음: $(seq_of '^worker ')"
@@ -317,7 +330,7 @@ jq -e '.completed_units==["01-intake","02-drop","03-reassign"]' .agent-work/impl
 pass "D: 중단 후 재실행은 첫 미완료 unit(03) 부터, 01/02 재호출 없음 / X-F: 01/02 rolling context 가 03 에 전달"
 
 # ===== 사례 D2: 앞 unit(02) 무효화 + 뒤 unit(03) 완료 체크포인트 → UNIT_CHECKPOINT_CHAIN_STALE, 사용자 정리 후 02→03 재실행 =====
-reset_tree; rc="$(run_runner)"; [ "$rc" -eq 0 ] || fail "D2: 전제 실행 실패"
+reset_tree; snap_restore "$TMP/snap-done"; [ "$(status)" = DONE ] || fail "D2: 전제(DONE 상태) 복원 실패"
 jq '.spec_hash="stale"' .agent-work/units/02-drop/done.json > "$TMP/d.tmp" && mv "$TMP/d.tmp" .agent-work/units/02-drop/done.json
 # 무효화된 02 체크포인트의 context-updates 에 STALE fact 를 심는다 — 재실행이 이를 조용히 재사용하면 안 된다
 jq '.updates[0].upsert += [{"kind":"INVARIANT","subject":"STALE","note":"stale"}]' .agent-work/units/02-drop/context-updates.json > "$TMP/c.tmp" && mv "$TMP/c.tmp" .agent-work/units/02-drop/context-updates.json
@@ -342,7 +355,7 @@ jq -e '(.facts|map(.subject)|index("STALE"))==null and .completed_units==["01-in
 pass "D2: 앞 unit 무효화+뒤 unit 완료 → UNIT_CHECKPOINT_CHAIN_STALE(워커 0회, 원복 없음), 정리 후 02→03 / X-G: 무효 체크포인트의 context-updates 미재사용"
 
 # ===== 사례 E: lock 이후 projection 이 달라지면(계약의 unit 레코드 변경) impl 재합의를 거쳐도 워커 0회로 중단 =====
-reset_tree; touch "$MOCK_STATE/crash-03"; rc="$(run_runner)"; [ "$rc" -eq 1 ] || fail "E: 전제(03 중단) 실패"
+reset_tree; snap_restore "$TMP/snap-crash03"; [ ! -f .agent-work/units/03-reassign/done.json ] || fail "E: 전제(03 중단) 복원 실패"
 contract_edit '.units[2].goal = "changed"'
 rc="$(run_runner)"   # 계약 변경 → impl PASS 무효 → impl 재합의(가짜 검증자 PASS) → worker 진입 시 projection ≠ 원본(lock 있음)
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNITS_MANIFEST_CHANGED ] || { tail -20 "$TMP/run.log"; fail "E: exit 2/UNITS_MANIFEST_CHANGED 기대, 실제 $rc/$(reason)"; }
@@ -558,6 +571,7 @@ pass "U: 유효 결과 + after-tree 일치 → CLI 재호출 없이 테스트만
 # ===== 사례 V: 세션 전제(모델·세션 파일) 불일치 → 자동 resume 금지 (워커·테스트 0회), 복구 후에만 같은 세션 재개 =====
 reset_tree; touch "$MOCK_STATE/crash-03"
 rc="$(run_runner)"; [ "$rc" -eq 1 ] || fail "V: 전제(03 중단) 실패"
+snap_save "$TMP/snap-crash03-claude"   # 사례 T 가 바꾼 워커 설정(claude-worker-x, WORKER_CLI=claude)에서 만든 상태 — W 가 쓴다
 cp .agent-work/worker-session.json "$TMP/journal.keep"
 jq '.model="other-model"' "$TMP/journal.keep" > .agent-work/worker-session.json
 rc="$(run_runner)"
@@ -576,8 +590,7 @@ rc="$(run_runner)"
 pass "V: 모델 불일치·세션 파일 소실 → WORKER_SESSION_MISMATCH(모델 호출 0회), 복구 후에만 같은 세션 재개"
 
 # ===== 사례 W: 예전 fresh-워커 실행 잔존 → 묵시적 단일 세션 마이그레이션 금지, 명시 마커 후에만 새 세션으로 재개 =====
-reset_tree; touch "$MOCK_STATE/crash-03"
-rc="$(run_runner)"; [ "$rc" -eq 1 ] || fail "W: 전제(03 중단) 실패"
+reset_tree; snap_restore "$TMP/snap-crash03-claude"; [ ! -f .agent-work/units/03-reassign/done.json ] || fail "W: 전제(03 중단) 복원 실패"
 rm -f .agent-work/worker-session.json .agent-work/.session-feature-worker
 printf 'legacy' > .agent-work/.session-worker-unit-01-intake   # 예전 체계(unit 별 fresh 세션)의 흔적
 rc="$(run_runner)"
@@ -754,6 +767,7 @@ rc="$(run_runner)"
 [ "$(rules_seq)" = "worker 03 recheck" ] && grep -q '^\[RULES RECHECK — rules resent: first worker turn after a runner (re)start' "$MOCK_STATE/prompt-worker-03.txt" && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" \
   || fail "P-2: 재개 뒤 첫 워커 턴에 규칙 원문이 재전달되지 않음: $(rules_seq)"
 [ "$(cat "$MOCK_LOG.sessions")" = "claude-worker 03-reassign --resume $sid_before" ] || fail "P-2: 재개가 같은 세션 resume 이 아님: $(cat "$MOCK_LOG.sessions")"
+snap_save "$TMP/snap-p-done"   # P 설정(conventions V1)에서 03 까지 끝난 상태 — P-5 의 전제
 pass "P-2: 러너 재실행 뒤 첫 워커 턴 — 같은 세션 resume + 규칙 원문 재전달"
 # P-3: 압축 관측 — 02 워커 호출의 stream 에 compact_boundary → 같은 unit 의 다음 턴(test-fix)이 원문을 다시 받는다(압축 없던 P-1 의 test-fix 는 short)
 p_reset; echo "7" > "$MOCK_STATE/stream-ctx"; touch "$MOCK_STATE/compact-worker-02" "$MOCK_STATE/fail-test-02"
@@ -777,8 +791,7 @@ for u in 02 03; do has_full_rules "$MOCK_STATE/prompt-worker-$u.txt" || fail "P-
 sed -i.bak 's|^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*|WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}"|' "$CFG" && rm -f "$CFG.bak"
 pass "P-4: handoff 뒤 fresh 세대 첫 턴은 규칙 전문(최초 턴 형태)"
 # P-5: 범위 밖 conventions.md 가 피처 도중 바뀌면 기존 게이트대로 멈춘다 — 규칙이 바뀌었다는 이유로 조용히 fresh 세션을 만들거나 재전달로 넘어가지 않는다
-p_reset
-rc="$(run_runner)"; [ "$rc" -eq 0 ] || fail "P-5: 전제 실행 실패 ($rc)"
+p_reset; snap_restore "$TMP/snap-p-done"; [ "$(status)" = DONE ] || fail "P-5: 전제(DONE 상태) 복원 실패"
 prep_rerun_03; rm -f "$MOCK_STATE/rules-seq.log"
 sid_before="$(cat .agent-work/.session-feature-worker)"; journal_before="$(cat .agent-work/worker-session.json)"
 printf '# conventions\n- CONV-SENTINEL-V2 바뀐 규칙\n' > conventions.md

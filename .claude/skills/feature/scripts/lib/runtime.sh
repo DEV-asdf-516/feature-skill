@@ -110,6 +110,9 @@ JQ_PATH_DEFS='
   def strip_line_ranges: sub(":L?[0-9]+(-L?[0-9]+)?(,L?[0-9]+(-L?[0-9]+)?)*$"; "");
   def code_ref_path: strip_line_ranges | sub("^(\\./)+"; "");
 '
+# 한 번의 jq 로 여러 필드를 읽어 셸 값과 대조할 때, 필드마다 `"$(jq -r F file)"` 로 읽던 것과 같은 문자열을 만든다:
+# 문자열은 그대로, 그 밖은 JSON 텍스트(객체·배열은 -r 과 달리 한 줄 — '[' '{' 로 시작하지 않는 값과의 대조 결과는 같다), NUL 제거, 끝 줄바꿈 제거.
+JQ_SHELL_STR_DEF='def shell_str: (if type == "string" then . else tojson end) | explode | map(select(. != 0)) | implode | until(endswith("\n") | not; .[:-1]);'
 
 # 페르소나 템플릿(prompts/*.md) 렌더링. envsubst 와 같은 규칙이다: 목록에 든 변수의 ${NAME}·$NAME 만 한 번에 치환하고(넣은 값은 다시 훑지 않는다) 본문의 다른 $ 문자를 보존한다.
 # 사용: VAR1=... VAR2=... render_prompt <템플릿 파일> '${VAR1} ${VAR2}'

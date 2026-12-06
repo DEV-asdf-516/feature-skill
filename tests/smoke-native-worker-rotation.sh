@@ -4,13 +4,32 @@
 # =============================================================
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh" || exit 1
 
+# 사례마다 같은 입력으로 다시 만드는 러너 상태는 처음 한 번만 만들고 사본으로 복원한다 — 그 실행이 쓴 판정 입력 전부:
+# .agent-work·src·git index·agent 정의(.claude/agents)·transcript(뒤 사례가 같은 agent 를 RESUME 하며 덧붙인 줄이 다음 복원에 섞이지 않게).
+# 교체 임계치 환경값은 첫 실행이 기록하지 않고 수용·경계 시점에만 읽으므로(worker-session.sh) 첫 요청 상태를 임계치가 다른 사례끼리 나눠 써도 된다.
+snap_save() {
+  mkdir -p "$1" && cp -R .agent-work "$1/aw" && cp -R src "$1/src" && cp .git/index "$1/index" && cp -R .claude/agents "$1/agents" \
+    && cp -R "$TMP/transcripts" "$1/transcripts" || fail "스냅숏 저장 실패: $1"
+}
+snap_restore() {
+  rm -rf .agent-work src .claude/agents "$TMP/transcripts" && cp -R "$1/aw" .agent-work && cp -R "$1/src" src && cp "$1/index" .git/index \
+    && cp -R "$1/agents" .claude/agents && cp -R "$1/transcripts" "$TMP/transcripts" || fail "스냅숏 복원 실패: $1"
+}
+unit01_requested() { # 사례 — reset_tree 뒤 첫 실행(unit 01 NEW 요청)까지
+  reset_tree
+  if [ -d "$TMP/snap-unit01" ]; then snap_restore "$TMP/snap-unit01"; RC=42
+  else run; expect_req 01-intake worker NEW "$1"; snap_save "$TMP/snap-unit01"
+  fi
+  expect_req 01-intake worker NEW "$1"
+}
+
 # ================= E2. 세션 교체 판단의 컨텍스트 측정은 비용 관측 판정과 분리된다 =================
 # 비용을 추정할 수 없는 호출(usage 관측 partial)이어도, 마지막 본 모델 호출의 입력이 검증되면 그 값으로 교체를 판단한다.
 # 보조 모델 호출이 낀 요청의 usage 합계는 본 모델 호출 여러 번의 합이다(아래 fixture: 합계 186255, 마지막 본 모델 호출 97612) — 합계로 판단하면 안 된다.
 e2_row() { jq -cs --arg l "$(cat ".agent-work/units/$1/last-usage-label")" '[ .[] | select(.role=="WORKER" and .label==$l) ] | last' .agent-work/usage.jsonl; }   # 그 unit 의 마지막 워커 호출 행
 e2_unit01() { # 임계치  unit01-보고-요청-usage  [unit01-작업-요청-usage]
-  reset_tree; export WORKER_SESSION_ROTATE_INPUT_TOKENS="$1"
-  run; expect_req 01-intake worker NEW "E2"
+  export WORKER_SESSION_ROTATE_INPUT_TOKENS="$1"
+  unit01_requested "E2"
   SIM_USAGE_2="$2" SIM_USAGE_1="${3:-$SIM_USAGE_1_DEFAULT}" SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "E2: dispatch 실패"
   run
 }
@@ -87,8 +106,7 @@ n_kept() { # 사례 — 세션 유지: unit 02 가 같은 Agent RESUME, handoff�
   [ ! -e .agent-work/worker-handoff.json ] && ! grep -q '세션 교체 판단 보류' "$TMP/run.log" || fail "$1: 교체됐거나 판단 보류 로그가 남음"
 }
 n_unit01() { # unit 01 을 한 번 수용시킨다(환경의 SIM_USAGE_1/2·SIM_MID 그대로) — 뒤의 run 은 호출자가 한다
-  reset_tree
-  run; expect_req 01-intake worker NEW "N"
+  unit01_requested "N"
   SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N: unit01 dispatch 실패"
 }
 n_row() { jq -cs --arg u "$1" '[ .[] | select(.role=="WORKER" and .unit_id==$u) ] | last' .agent-work/usage.jsonl; }
@@ -169,10 +187,15 @@ pass "N-누적. 요청별 컨텍스트는 T 미만·누적만 T 이상 → 유�
 # n_tree = unit 01 의 완료 tree(저널 기록), N_LEDGER = 현재 native 원장
 N_LEDGER=.agent-work/.session-feature-worker.native.json
 n_recheck_setup() { # 사례
-  export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
-  SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "$1/유지"
-  unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
-  discard; n_tree="$(jq -r '.last_completed_tree' .agent-work/worker-session.json)"; n="$(req_count)"
+  if [ -d "$TMP/snap-recheck" ]; then
+    reset_tree; snap_restore "$TMP/snap-recheck"
+  else
+    export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
+    SIM_USAGE_1="$N_BIG" n_unit01; run; n_kept "$1/유지"
+    unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+    discard; snap_save "$TMP/snap-recheck"
+  fi
+  n_tree="$(jq -r '.last_completed_tree' .agent-work/worker-session.json)"; n="$(req_count)"
 }
 n_interrupted_after_done() { # 테스트 픽스처: unit 01 의 done.json 뒤·저널 갱신 전에 중단됐고 unit 02 는 시작하지 않은 상태(저널 완료 기록 없음, units/02-drop 없음)
   jq '.last_completed_unit_id = null | .last_completed_tree = null' .agent-work/worker-session.json > "$TMP/ws.json" && cp "$TMP/ws.json" .agent-work/worker-session.json
