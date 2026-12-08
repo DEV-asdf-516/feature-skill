@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+KR:wght@400;600;700&display=swap');
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#16181c);--ink:light-dark(#16181c,#e8eaee);--mute:light-dark(#5c636e,#9aa1ad);--line:light-dark(#e3e6ea,#2c3038);--card:light-dark(#f6f7f9,#1d2026);--add:light-dark(#1a7f37,#4ac26b);--del:light-dark(#cf222e,#ff7b72);--addbg:light-dark(#e6f6ea,#12261a);--delbg:light-dark(#fdecee,#2d1517);--acc:light-dark(#0b5d63,#5cc5cc)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans KR",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(24px,4vw,48px) max(5vw,16px);max-width:1100px;margin:0 auto}
+h1{font-size:clamp(28px,5vw,40px);line-height:1.05;margin:0 0 8px;text-wrap:balance}
+.sub{color:var(--mute);margin:0 0 20px}
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:0 0 20px}
+.meta div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.meta b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
+.meta span{color:var(--mute);font-size:13px}
+.add{color:var(--add)}.del{color:var(--del)}
+.bar{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 24px}
+button,.btn{font:600 15px/1 inherit;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;text-decoration:none}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button:focus-visible,.btn:focus-visible,summary:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.note{font-size:14px;color:var(--mute);margin:-12px 0 24px;overflow-wrap:anywhere}
+code{font:14px "IBM Plex Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+h2{font-size:20px;margin:0 0 12px}
+details{border-top:1px solid var(--line)}
+details:last-of-type{border-bottom:1px solid var(--line)}
+summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto 90px;gap:12px;align-items:center;padding:12px 4px;cursor:pointer}
+summary::-webkit-details-marker{display:none}
+.path{font:14px "IBM Plex Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+.tag{font-size:12px;color:var(--mute);margin-inline-start:6px}
+.nums{font:13px "IBM Plex Mono",monospace;white-space:nowrap;text-align:right}
+.spark{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--line)}
+.spark i{display:block;height:100%}
+.spark .a{background:var(--add)}.spark .d{background:var(--del)}
+.diff{margin:0 0 14px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.diff .tools{display:flex;justify-content:flex-end;padding:8px;background:var(--card);border-bottom:1px solid var(--line)}
+.diff pre{margin:0;max-height:70vh;overflow:auto;font:13px/1.5 "IBM Plex Mono",ui-monospace,monospace}
+.diff pre span{display:block;padding:0 12px;white-space:pre}
+.l-add{background:var(--addbg)}.l-del{background:var(--delbg)}.l-hunk{color:var(--acc)}.l-head{color:var(--mute)}
+.status{min-height:24px;color:var(--mute);font-size:14px}
+@media(max-width:600px){summary{grid-template-columns:minmax(0,1fr) auto}.spark{display:none}}
+</style>
+</head>
+<body>
+<main class="band">
+  <h1>__TITLE__</h1>
+  <p class="sub">__SUB__</p>
+  <div class="meta" id="meta">
+    <div><b id="m-files">__FILES__</b><span>파일</span></div>
+    <div><b class="add" id="m-add">+__ADD__</b><span>추가 줄</span></div>
+    <div><b class="del" id="m-del">−__DEL__</b><span>삭제 줄</span></div>
+    <div><b>__BASE__</b><span>기준 tree(worktree 생성 시점)</span></div>
+  </div>
+  <div class="bar">
+    <button class="primary" id="copy-all" type="button">patch 전체 복사</button>
+    <a class="btn" href="patch.txt">원문 열기 (patch.txt)</a>
+  </div>
+  <p class="status" id="status" role="status">patch 를 불러오는 중…</p>
+  <p class="note">출처 __ORIGIN__ · 원문 SHA-256 <code>__SHA__</code> · __BYTES__ bytes</p>
+  <h2>파일</h2>
+  <div id="files"></div>
+</main>
+<script>
+{
+  const status = document.getElementById('status');
+  const filesEl = document.getElementById('files');
+  let raw = '';
+  const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const copy = async (text, label) => {
+    try { await navigator.clipboard.writeText(text); status.textContent = label + ' 복사됨'; }
+    catch (e) { status.textContent = '복사가 막혔다 — 원문 열기에서 직접 선택해 복사한다'; }
+  };
+  const split = txt => {
+    const parts = txt.split(/^(?=diff --git )/m).filter(p => p.startsWith('diff --git '));
+    return parts.map(p => {
+      const m = p.match(/^diff --git a\/(.+?) b\/(.+)$/m);
+      const path = m ? m[2] : '?';
+      let add = 0, del = 0;
+      for (const l of p.split('\n')) {
+        if (l.startsWith('+') && !l.startsWith('+++')) add++;
+        else if (l.startsWith('-') && !l.startsWith('---')) del++;
+      }
+      const kind = /^new file mode/m.test(p) ? '새 파일' : (/^deleted file mode/m.test(p) ? '삭제' : (/^GIT binary patch/m.test(p) ? '바이너리' : ''));
+      return {path, add, del, kind, text: p};
+    });
+  };
+  const lineClass = l => l.startsWith('@@') ? 'l-hunk' : (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') || l.startsWith('index ') || l.startsWith('new file') || l.startsWith('deleted file') || l.startsWith('old mode') || l.startsWith('new mode')) ? 'l-head' : l.startsWith('+') ? 'l-add' : l.startsWith('-') ? 'l-del' : '';
+  const render = list => {
+    const max = Math.max(1, ...list.map(f => f.add + f.del));
+    filesEl.innerHTML = list.map((f, i) => {
+      const w = Math.max(4, Math.round((f.add + f.del) / max * 100));
+      const aw = f.add + f.del ? Math.round(f.add / (f.add + f.del) * 100) : 0;
+      return `<details data-i="${i}"><summary><span class="path">${esc(f.path)}${f.kind ? `<span class="tag">${f.kind}</span>` : ''}</span>`
+        + `<span class="nums"><span class="add">+${f.add}</span> <span class="del">−${f.del}</span></span>`
+        + `<span class="spark" style="width:${w}%"><i class="a" style="width:${aw}%"></i><i class="d" style="width:${100 - aw}%"></i></span></summary>`
+        + `<div class="diff"><div class="tools"><button type="button" data-copy="${i}">이 파일 diff 복사</button></div><pre></pre></div></details>`;
+    }).join('');
+    filesEl.addEventListener('toggle', e => {
+      const d = e.target;
+      if (!d.open) return;
+      const pre = d.querySelector('pre');
+      if (pre.childElementCount) return;
+      pre.innerHTML = list[+d.dataset.i].text.split('\n').map(l => `<span class="${lineClass(l)}">${esc(l) || ' '}</span>`).join('');
+    }, true);
+    filesEl.addEventListener('click', e => {
+      const b = e.target.closest('[data-copy]');
+      if (b) copy(list[+b.dataset.copy].text, list[+b.dataset.copy].path);
+    });
+  };
+  document.getElementById('copy-all').addEventListener('click', () => raw ? copy(raw, 'patch 전체') : (status.textContent = '아직 불러오는 중이다'));
+  fetch('patch.txt').then(r => { if (!r.ok) throw new Error(r.status); return r.text(); }).then(txt => {
+    raw = txt;
+    const list = split(txt);
+    const add = list.reduce((s, f) => s + f.add, 0), del = list.reduce((s, f) => s + f.del, 0);
+    document.getElementById('m-files').textContent = list.length;
+    document.getElementById('m-add').textContent = '+' + add;
+    document.getElementById('m-del').textContent = '−' + del;
+    render(list);
+    status.textContent = `불러옴 — ${list.length}개 파일. 파일을 누르면 diff 가 펼쳐진다`;
+  }).catch(e => { status.textContent = 'patch.txt 를 불러오지 못했다(' + e.message + ') — 원문 열기를 쓴다'; });
+}
+</script>
+</body>
+</html>

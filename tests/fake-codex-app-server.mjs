@@ -37,6 +37,12 @@
 //   ws_split           공백 덩어리(FAKE_WS_CHARS 자)를 두 delta 의 끝과 앞머리로 나눠 보낸 뒤 정상 완료한다(조각 경계에 걸친 연속 공백)
 //   ws_other_turn      같은 thread 의 다른 turn id(turn-other)로 공백만인 delta 를 FAKE_WS_CHARS 자 보낸다 — 이 호출의 turn 은 정상 완료(reorder 와 함께 쓴다)
 //   ws_other_turn_first  ws_other_turn 과 같은 delta 를 이 호출의 turn 의 delta 보다 먼저 보낸다(감지 순서를 뒤집는다)
+//   FAKE_PARITY_SYNC_MS  차등 시험용 동기화 스위치(ms 한도) — 같은 바이트가 두 런타임에서 같은 읽기 경계로 관측되게 한다:
+//                     ① 모든 시나리오에서 turn/start 응답 뒤 이벤트는 호출 기록(FAKE_RECORD)이 RUNNING 이 된 뒤(또는 한도 뒤)에 보낸다.
+//                        응답과 이벤트가 한 읽기에 묶이는 것이 본론인 시나리오(approval_same_write·approval_self_complete — 한 번의 write)와
+//                        응답 전 이벤트가 본론인 reorder·approval_hold_response 는 그대로 쓴다.
+//                     ② reorder 가 아닌 위 공백 시나리오는 공백 delta 뒤 나머지(사용량·완료)를 이 turn 의 turn/interrupt 를 받을 때까지(받으면 응답 뒤,
+//                        그 중단의 다른 처리보다 먼저) 또는 한도까지 미룬다(ws_flood 는 승인 요청·중단 대기도 그 뒤로)
 // 승인 요청(approvalPolicy=never 에서도 서버가 승인을 묻는 경우 흉내 — 아래 approval_* 는 모두 approval 을 포함한다):
 //   approval           turn/start 응답·turn/started 뒤 명령 실행 승인 요청을 보내고 turn 을 멈춘다 — turn/interrupt 를 받으면 interrupted 로, 수락 응답이면 completed 로 끝낸다
 //   approval_early     승인 요청을 turn/start 응답보다 먼저 보낸다(응답은 바로 뒤)
@@ -48,10 +54,18 @@
 //   approval_ignore_interrupt / approval_interrupt_error / approval_interrupt_hang  turn/interrupt 에 정상 응답 / 오류 응답 / 무응답하고 turn 을 끝내지 않는다
 //   approval_record_completed  승인 요청을 보내는 시점에 thread 기록(threads.json)에 그 turn 을 completed(최종 메시지 포함)로 남긴다(reconcile 대상)
 //   ws_flood 와 함께 주면 공백 폭주 뒤 승인 요청도 보낸다(두 감시기의 interrupt 경합 — turn 은 한 번만 끝낸다)
+// 프레이밍·종료 경계(런타임 차등 시험용 — 같은 바이트를 두 런타임에 준다):
+//   FAKE_FRAMING=crlf     모든 줄을 \r\n 으로 끝낸다 / blank  줄마다 앞에 빈 줄과 공백만인 줄을 끼운다
+//                split    줄마다 앞쪽 절반을 쓰고 30ms 뒤에 나머지를 쓴다(조각 경계가 줄 가운데에 온다)
+//   frame_oversize        turn/completed 앞에 64 MiB 를 넘는 한 줄을 보낸다(런타임은 크기 상한으로 버린다)
+//   stderr_lines          시작할 때 stderr 에 세 줄을 쓴다(런타임이 stderr 로그에 순서대로 남기는지 차등 비교하는 용도)
+//   grandchild_pipe       시작할 때 stdout·stderr 를 물려받은 손자 프로세스(sleep 6)를 띄운다 — 서버가 끝나도 파이프가 열려 있다
+//   exit_right_after_completed  turn/completed 를 쓴 직후 종료한다(종료와 마지막 줄이 맞닿는다)
+//   FAKE_RECORD           turn/start 를 받은 순간 그 경로의 호출 기록 state 를 FAKE_LOG 에 남긴다(전송 의도가 먼저 디스크에 있는지 확인)
 // =============================================================
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
 const argv = process.argv.slice(2);
@@ -95,13 +109,23 @@ if (argv.includes('--print-startup-config')) {
 
 // ---------------- 서버 본체 ----------------
 log(`spawn ${argv.join(' ')}`);
+if (has('stderr_lines')) for (const l of ['warn: first', 'warn: 두 번째 😀', 'warn: third']) fs.writeSync(2, `${l}\n`);
 const conf = {};
 for (let i = 0; i < argv.length; i += 1) if (argv[i] === '-c') { const [k, ...v] = argv[i + 1].split('='); conf[k] = v.join('=').replace(/^"|"$/g, ''); }
 const stateFile = path.join(STATE, 'threads.json');
 const load = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return { seq: 0, turnSeq: 0, threads: {} }; } };
 const save = (s) => fs.writeFileSync(stateFile, JSON.stringify(s));
 let batch = null;   // 배열이면 보낼 줄을 모았다가 flush() 가 한 번의 write 로 쓴다
-const send = (obj) => { const line = `${JSON.stringify(obj)}\n`; if (batch) batch.push(line); else process.stdout.write(line); };
+const FRAMING = process.env.FAKE_FRAMING || '';
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const frame = (obj) => { const body = JSON.stringify(obj); return FRAMING === 'crlf' ? `${body}\r\n` : FRAMING === 'blank' ? `\n   \n${body}\n` : `${body}\n`; };
+const send = (obj) => {
+  const line = frame(obj);
+  if (batch) { batch.push(line); return; }
+  if (FRAMING !== 'split') { process.stdout.write(line); return; }
+  const half = Math.floor(line.length / 2);
+  fs.writeSync(1, line.slice(0, half)); sleepSync(30); fs.writeSync(1, line.slice(half));
+};
 const flush = () => { const lines = batch; batch = null; if (lines?.length) process.stdout.write(lines.join('')); };
 let optOut = new Set();   // initialize 가 보낸 optOutNotificationMethods
 const notify = (method, params) => { if (!optOut.has(method)) send({ method, params, emittedAtMs: Date.now() }); };
@@ -118,6 +142,7 @@ const effective = () => ({
   multi_agent_v2: has('policy_override_ignored') ? true : tomlBool('features.multi_agent_v2', process.env.FAKE_USER_MULTI_AGENT_V2 === '1'),
 });
 if (has('exit_before_init')) process.exit(3);
+if (has('grandchild_pipe')) spawn('sleep', ['6'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
 if (has('garbage_before_init')) process.stdout.write('this is not json\n');
 
 // 직전 turn 의 마지막 사용량 이벤트 재전송(그 turn 의 id 그대로). 직전 turn 이 사용량을 내지 않았으면 보낼 것이 없다.
@@ -128,6 +153,8 @@ function replayLastUsage(threadId, t) {
 let replayOnTurnStart = 0;   // 이 프로세스가 thread 를 재개했으면 다음 turn/start 응답 앞에 보낼 재전송 횟수
 let pendingApproval = null;   // {threadId, turnId, finish}
 let pendingInterrupt = null;  // {turnId, finish} — ws_flood 가 중단을 기다리는 turn
+let pendingStart = null;      // {turnId, run} — FAKE_PARITY_SYNC_MS: RUNNING 을 기다리며 미룬 turn/start 응답 뒤 이벤트
+let pendingWsSync = null;     // {turnId, rest} — FAKE_PARITY_SYNC_MS: 공백 delta 뒤 완료를 미룬 turn
 const threadView = (id, t) => ({ id, ephemeral: has('ephemeral_true'), cliVersion: '9.9.9-fake', cwd: t.cwd, createdAt: 0, updatedAt: 0, modelProvider: 'openai', preview: '', projectId: 'p', sessionId: id, source: 'appServer', status: { type: 'idle' }, turns: [] });
 const threadResponse = (id, t, p) => ({ thread: threadView(id, t), model: has('settings_model') ? 'some-other-model' : p.model, modelProvider: 'openai',
   approvalPolicy: has('settings_approval') ? 'on-request' : p.approvalPolicy, approvalsReviewer: 'user', cwd: p.cwd,
@@ -142,6 +169,7 @@ function runTurn(id, p) {
   let replyFile = path.join(STATE, `reply-${n}.txt`); if (!fs.existsSync(replyFile)) replyFile = path.join(STATE, 'reply-default.txt');
   const reply = fs.existsSync(replyFile) ? fs.readFileSync(replyFile, 'utf8') : '{"ok":true}';
   const text = p.input.map((i) => i.text || '').join('');
+  if (process.env.FAKE_RECORD) { let st = '?'; try { st = JSON.parse(fs.readFileSync(process.env.FAKE_RECORD, 'utf8')).state; } catch { st = 'unreadable'; } log(`record-state-at-turn-start ${st}`); }
   log(`rpc turn/start thread=${p.threadId} turn=${turnId} model=${p.model} effort=${p.effort} schema=${p.outputSchema ? 'yes' : 'no'} approval=${p.approvalPolicy} clientId=${p.clientUserMessageId} cwd=${p.cwd} sandboxPolicy=${p.sandboxPolicy ? 'yes' : 'no'}`);
   const status = has('turn_failed') || has('failed_with_message') ? 'failed' : has('turn_interrupted') ? 'interrupted' : 'completed';
   const userItem = { type: 'userMessage', id: `u-${n}`, clientId: has('no_client_id') ? null : (p.clientUserMessageId ?? null), content: [{ type: 'text', text }] };
@@ -165,6 +193,23 @@ function runTurn(id, p) {
     }
   };
   let ended = false;   // 한 turn 은 한 번만 끝낸다(공백 폭주 중단과 승인 대기가 겹쳐도)
+  const wsSyncMs = Number(process.env.FAKE_PARITY_SYNC_MS || 0);
+  const wsSync = wsSyncMs > 0 && !has('reorder')
+    && ['ws_flood', 'ws_flood_complete', 'ws_below', 'ws_inner', 'ws_split', 'ws_other_turn', 'ws_other_turn_first'].some(has);
+  // 동기화 모드에서 turn/start 응답 뒤 이벤트는 호출 기록(FAKE_RECORD)이 RUNNING 이 된 뒤(또는 wsSyncMs 뒤)에 보낸다 — 응답과 이벤트가
+  // 같은 읽기에 묶이는지에 따라 감지 기록·거절 중단과 RUNNING 전이의 순서가 갈리지 않게 한다
+  const afterRunning = (fn) => {
+    if (!(wsSyncMs > 0) || !process.env.FAKE_RECORD) { fn(); return; }
+    // 기다리는 동안 이 turn 의 turn/interrupt 가 먼저 오면(응답 직후 거절 중단 등) 그 응답보다 먼저 이벤트를 보낸다
+    const until = Date.now() + wsSyncMs; let timer = null;
+    const run = () => { clearTimeout(timer); if (pendingStart?.turnId === turnId) pendingStart = null; fn(); };
+    const poll = () => {
+      let st = null; try { st = JSON.parse(fs.readFileSync(process.env.FAKE_RECORD, 'utf8')).state; } catch { st = null; }
+      if (st === 'RUNNING' || Date.now() >= until) run(); else timer = setTimeout(poll, 10);
+    };
+    pendingStart = { turnId, run };
+    poll();
+  };
   const events = () => {
     notify('turn/started', { threadId: p.threadId, turn: turn('inProgress') });
     if (has('crash_after_turn_started')) { record('completed'); process.exit(7); }
@@ -193,6 +238,11 @@ function runTurn(id, p) {
       for (const part of [`a${wsRun(half)}`, `${wsRun(wsChars - half)}b`]) notify('item/agentMessage/delta', { threadId: p.threadId, turnId, itemId: `m-${n}`, delta: part });
     }
     if (has('ws_other_turn')) for (const c of wsChunks(wsChars)) notify('item/agentMessage/delta', { threadId: p.threadId, turnId: 'turn-other', itemId: 'm-other', delta: c });
+    if (!wsSync) { rest(); return; }
+    const timer = setTimeout(() => { pendingWsSync = null; rest(); }, wsSyncMs);
+    pendingWsSync = { turnId, rest: () => { clearTimeout(timer); rest(); } };
+  };
+  const rest = () => {
     if (has('garbage_mid_turn')) process.stdout.write('{"method":"item/completed","params":{broken\n');
     if (has('compaction')) notify('thread/compacted', { threadId: p.threadId, turnId });
     // 사용량: 이 turn 안에서 모델 요청 2번(600 + 400 입력). total 은 thread 누적이다.
@@ -223,7 +273,9 @@ function runTurn(id, p) {
       }
       record(st);
       if (has('hang_turn')) return;
+      if (has('frame_oversize')) process.stdout.write(`{"method":"warning","params":{"message":"${'x'.repeat(65 * 1024 * 1024)}"}}\n`);
       notify('turn/completed', { threadId: p.threadId, turn: turn(st, st === 'failed' ? { error: { message: 'fake model failure' } } : {}) });
+      if (has('exit_right_after_completed')) process.exit(0);
     };
     const askedEarly = has('approval_early') || has('approval_same_write') || has('approval_hold_response');
     if (has('ws_flood') && !has('ws_flood_complete')) {
@@ -240,10 +292,11 @@ function runTurn(id, p) {
     finish(status);
   };
   for (; replayOnTurnStart > 0; replayOnTurnStart -= 1) replayLastUsage(p.threadId, load().threads[p.threadId]);
-  if (has('approval_early') || has('approval_hold_response')) { askApproval(); if (!has('approval_hold_response')) respond(); events(); }
-  else if (has('approval_same_write')) { batch = []; respond(); askApproval(); flush(); events(); }
+  if (has('approval_hold_response')) { askApproval(); events(); }
+  else if (has('approval_early')) { askApproval(); respond(); afterRunning(events); }
+  else if (has('approval_same_write')) { batch = []; respond(); askApproval(); flush(); afterRunning(events); }
   else if (has('approval_self_complete')) { batch = []; respond(); events(); flush(); }
-  else if (has('reorder')) { events(); respond(); } else { respond(); events(); }
+  else if (has('reorder')) { events(); respond(); } else { respond(); afterRunning(events); }
 }
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -303,9 +356,12 @@ rl.on('line', (line) => {
     case 'turn/start': runTurn(msg.id, p); break;
     case 'turn/interrupt':
       log(`rpc turn/interrupt thread=${p.threadId} turn=${p.turnId}`);
+      // 응답 뒤 이벤트를 아직 미루는 중이면 먼저 보낸다 — RUNNING 확인과 중단 도착 중 어느 쪽이 먼저든 이벤트가 중단 응답보다 앞선다
+      if (pendingStart && pendingStart.turnId === p.turnId) pendingStart.run();
       if (has('approval_interrupt_hang')) break;
       if (has('approval_interrupt_error')) { send({ id: msg.id, error: { code: -32000, message: 'fake turn/interrupt failure' } }); break; }
       send({ id: msg.id, result: {} });
+      if (pendingWsSync && pendingWsSync.turnId === p.turnId) { const a = pendingWsSync; pendingWsSync = null; a.rest(); }
       if (pendingApproval && pendingApproval.turnId === p.turnId && !has('approval_ignore_interrupt')) { const a = pendingApproval; pendingApproval = null; a.finish('interrupted'); }
       if (pendingInterrupt && pendingInterrupt.turnId === p.turnId && !has('ws_ignore_interrupt')) { const a = pendingInterrupt; pendingInterrupt = null; a.finish('interrupted'); }
       break;

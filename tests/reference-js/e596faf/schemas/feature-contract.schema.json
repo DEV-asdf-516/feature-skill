@@ -1,0 +1,363 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Feature contract (canonical JSON)",
+  "description": "Single source of truth for a feature contract. Authored as TOON, stored as canonical JSON. Relations, paths, evidence and stage rules are checked by feature-contract.mjs check.",
+  "type": "object",
+  "required": ["schema_version", "feature_id", "stage", "request", "design"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "description": "Contract schema version.", "const": 1 },
+    "feature_id": { "description": "Must equal the runner --feature id.", "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+    "stage": { "description": "Highest authored stage, not an approval state. DESIGN has no implementation/approach/units; IMPL has all three.", "type": "string", "enum": ["DESIGN", "IMPL"] },
+    "request": { "$ref": "#/$defs/request" },
+    "design": { "$ref": "#/$defs/design" },
+    "implementation": { "$ref": "#/$defs/implementation" },
+    "approach": { "$ref": "#/$defs/approach" },
+    "units": { "description": "Serial implementation units, ordered by their numeric id prefix.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/unit" } }
+  },
+  "$defs": {
+    "text": { "description": "Non-empty text.", "type": "string", "pattern": "\\S" },
+    "text_list": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "path": { "description": "Worktree-relative path without leading ./ or /, .. or empty segments.", "type": "string", "pattern": "\\S" },
+    "src_id": { "type": "string", "pattern": "^SRC-[0-9]{3,}$" },
+    "req_id": { "type": "string", "pattern": "^REQ-[0-9]{3,}$" },
+    "amd_id": { "type": "string", "pattern": "^AMD-[0-9]{3,}$" },
+    "des_id": { "type": "string", "pattern": "^DES-[0-9]{3,}$" },
+    "ac_id": { "type": "string", "pattern": "^AC-[0-9]{3,}$" },
+    "imp_id": { "type": "string", "pattern": "^IMP-[0-9]{3,}$" },
+    "tst_id": { "type": "string", "pattern": "^TST-[0-9]{3,}$" },
+    "dec_id": { "type": "string", "pattern": "^DEC-[0-9]{3,}$" },
+    "ud_id": { "type": "string", "pattern": "^UD-[0-9]{3,}$" },
+    "unit_id": { "type": "string", "pattern": "^[0-9]{2,}-[a-z0-9]+(-[a-z0-9]+)*$" },
+    "ud_refs": { "description": "User decisions bound to this record.", "type": "array", "items": { "$ref": "#/$defs/ud_id" } },
+    "request": {
+      "type": "object",
+      "required": ["sources", "requirements", "amendments"],
+      "additionalProperties": false,
+      "properties": {
+        "sources": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/source" } },
+        "requirements": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/requirement" } },
+        "amendments": { "type": "array", "items": { "$ref": "#/$defs/amendment" } }
+      }
+    },
+    "source": {
+      "description": "Requirement source. Exactly one of path or verbatim. verbatim must be an exact substring of request.txt.",
+      "type": "object",
+      "required": ["id", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/src_id" },
+        "kind": { "type": "string", "enum": ["USER_REQUEST", "SPEC_DOCUMENT", "SPEC_ASSET"] },
+        "path": { "$ref": "#/$defs/path" },
+        "verbatim": { "$ref": "#/$defs/text" }
+      }
+    },
+    "requirement": {
+      "type": "object",
+      "required": ["id", "kind", "statement", "source_refs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/req_id" },
+        "kind": { "type": "string", "enum": ["BEHAVIOR", "CONSTRAINT", "NON_GOAL"] },
+        "statement": { "$ref": "#/$defs/text" },
+        "source_refs": { "type": "array", "items": { "$ref": "#/$defs/src_id" } },
+        "user_decision_refs": { "$ref": "#/$defs/ud_refs" }
+      }
+    },
+    "amendment": {
+      "description": "Append-only requirement change backed by a scope=design user decision.",
+      "type": "object",
+      "required": ["id", "date", "user_decision_ref", "supersedes", "adds", "affected_subjects", "excluded_subjects"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/amd_id" },
+        "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "user_decision_ref": { "$ref": "#/$defs/ud_id" },
+        "supersedes": { "type": "array", "items": { "$ref": "#/$defs/req_id" } },
+        "adds": { "type": "array", "items": { "$ref": "#/$defs/req_id" } },
+        "affected_subjects": { "$ref": "#/$defs/text_list" },
+        "excluded_subjects": { "$ref": "#/$defs/text_list" }
+      }
+    },
+    "design": {
+      "type": "object",
+      "required": ["contracts", "acceptance"],
+      "additionalProperties": false,
+      "properties": {
+        "contracts": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/design_contract" } },
+        "acceptance": { "type": "array", "items": { "$ref": "#/$defs/acceptance" } }
+      }
+    },
+    "design_contract": {
+      "type": "object",
+      "required": ["id", "kind", "requirement_refs", "statement", "basis_refs", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/des_id" },
+        "kind": { "type": "string", "enum": ["BEHAVIOR", "API", "DATA", "ERROR", "CONCURRENCY", "SECURITY", "INVARIANT"] },
+        "requirement_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/req_id" } },
+        "statement": { "$ref": "#/$defs/text" },
+        "basis_refs": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^(REQ|SRC|UD)-[0-9]{3,}$" } },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
+        "user_decision_refs": { "$ref": "#/$defs/ud_refs" }
+      }
+    },
+    "acceptance": {
+      "type": "object",
+      "required": ["id", "design_refs", "mode", "scenario", "observable"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ac_id" },
+        "design_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/des_id" } },
+        "mode": { "type": "string", "enum": ["AUTOMATED", "MANUAL"] },
+        "scenario": { "$ref": "#/$defs/text" },
+        "observable": { "$ref": "#/$defs/text" }
+      }
+    },
+    "evidence": {
+      "description": "A fact in an existing regular file inside the worktree. Files the feature will create cannot be evidence.",
+      "type": "object",
+      "required": ["kind", "path", "start_line", "end_line", "fact"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["FACT", "PRECEDENT"] },
+        "path": { "$ref": "#/$defs/path" },
+        "start_line": { "type": "integer" },
+        "end_line": { "type": "integer" },
+        "fact": { "$ref": "#/$defs/text" },
+        "symbol": { "$ref": "#/$defs/text" }
+      }
+    },
+    "implementation": {
+      "type": "object",
+      "required": ["points", "tests"],
+      "additionalProperties": false,
+      "properties": {
+        "points": { "type": "array", "items": { "$ref": "#/$defs/point" } },
+        "tests": { "type": "array", "items": { "$ref": "#/$defs/test" } }
+      }
+    },
+    "change": {
+      "description": "EXACT_FILE edits or creates one file. NEW_FILE_ROOT is a directory prefix for files whose names cannot be fixed in advance.",
+      "type": "object",
+      "required": ["kind", "path", "purpose"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["EXACT_FILE", "NEW_FILE_ROOT"] },
+        "path": { "$ref": "#/$defs/path" },
+        "purpose": { "$ref": "#/$defs/text" }
+      }
+    },
+    "symbol": {
+      "type": "object",
+      "required": ["path", "name", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "$ref": "#/$defs/path" },
+        "name": { "$ref": "#/$defs/text" },
+        "action": { "type": "string", "enum": ["ADD", "MODIFY", "REMOVE", "USE"] },
+        "signature": { "$ref": "#/$defs/text" }
+      }
+    },
+    "point": {
+      "type": "object",
+      "required": ["id", "design_refs", "changes", "symbols", "responsibility", "behavior", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/imp_id" },
+        "design_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/des_id" } },
+        "changes": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/change" } },
+        "symbols": { "type": "array", "items": { "$ref": "#/$defs/symbol" } },
+        "responsibility": { "$ref": "#/$defs/text" },
+        "behavior": { "$ref": "#/$defs/text" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
+        "inputs": { "$ref": "#/$defs/text" },
+        "outputs": { "$ref": "#/$defs/text" },
+        "state": { "$ref": "#/$defs/text" },
+        "call_order": { "$ref": "#/$defs/text_list" },
+        "user_decision_refs": { "$ref": "#/$defs/ud_refs" }
+      }
+    },
+    "test": {
+      "type": "object",
+      "required": ["id", "acceptance_refs", "implementation_refs", "input_fixture", "observable_assertion"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/tst_id" },
+        "acceptance_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ac_id" } },
+        "implementation_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/imp_id" } },
+        "input_fixture": { "$ref": "#/$defs/text" },
+        "observable_assertion": { "$ref": "#/$defs/text" },
+        "setup_boundary": { "$ref": "#/$defs/text" }
+      }
+    },
+    "approach": {
+      "type": "object",
+      "required": ["decisions"],
+      "additionalProperties": false,
+      "properties": {
+        "decisions": { "type": "array", "items": { "$ref": "#/$defs/decision" } }
+      }
+    },
+    "decision": {
+      "description": "REQUIRED decisions use a material category; DELEGATED decisions use LOCAL_EXPRESSION.",
+      "type": "object",
+      "required": ["id", "implementation_refs", "mode", "category", "contract", "basis_refs", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/dec_id" },
+        "implementation_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/imp_id" } },
+        "mode": { "type": "string", "enum": ["REQUIRED", "DELEGATED"] },
+        "category": {
+          "type": "string",
+          "enum": ["EXTERNAL_BEHAVIOR", "API_CONTRACT", "PERSISTENCE", "RESPONSIBILITY_PLACEMENT", "REUSE", "SECURITY", "CONCURRENCY", "TRANSACTION_LOCK", "EXECUTION_MODEL", "ERROR_SEMANTICS", "IO_COST", "ABSTRACTION", "CONTROL_FLOW", "USER_OR_CONVENTION", "LOCAL_EXPRESSION"]
+        },
+        "contract": { "$ref": "#/$defs/text" },
+        "basis_refs": { "type": "array", "items": { "type": "string", "pattern": "^(REQ|SRC|UD|DES)-[0-9]{3,}$" } },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
+        "reason": { "$ref": "#/$defs/text" },
+        "reuse": { "$ref": "#/$defs/reuse" },
+        "control_flow": { "$ref": "#/$defs/control_flow" },
+        "resolved_gap_refs": { "description": "Gap link keys of user decisions this decision resolves.", "$ref": "#/$defs/text_list" },
+        "user_decision_refs": { "$ref": "#/$defs/ud_refs" }
+      }
+    },
+    "reuse": {
+      "description": "Omit for feature-local structures and same-class private helpers. NEW needs candidates_checked, closest_candidate and reason.",
+      "type": "object",
+      "required": ["choice", "candidates_checked"],
+      "additionalProperties": false,
+      "properties": {
+        "choice": { "type": "string", "enum": ["REUSE", "EXTEND", "NEW"] },
+        "symbol": { "$ref": "#/$defs/text" },
+        "candidates_checked": { "$ref": "#/$defs/text_list" },
+        "closest_candidate": { "$ref": "#/$defs/text" },
+        "reason": { "$ref": "#/$defs/text" }
+      },
+      "if": { "properties": { "choice": { "const": "NEW" } } },
+      "then": {
+        "required": ["closest_candidate", "reason"],
+        "properties": { "candidates_checked": { "minItems": 1 } }
+      }
+    },
+    "control_flow": {
+      "type": "object",
+      "required": ["branches", "main_path", "forbidden"],
+      "additionalProperties": false,
+      "properties": {
+        "branches": { "type": "array", "items": { "$ref": "#/$defs/branch" } },
+        "main_path": { "$ref": "#/$defs/text_list" },
+        "forbidden": { "type": "array", "items": { "$ref": "#/$defs/forbidden" } }
+      }
+    },
+    "branch": {
+      "type": "object",
+      "required": ["id", "design_refs", "condition", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/text" },
+        "design_refs": { "type": "array", "items": { "$ref": "#/$defs/des_id" } },
+        "condition": { "$ref": "#/$defs/text" },
+        "outcome": { "$ref": "#/$defs/text" }
+      }
+    },
+    "forbidden": {
+      "description": "Each item needs invariant or allowed_alternative.",
+      "type": "object",
+      "required": ["alternative"],
+      "additionalProperties": false,
+      "properties": {
+        "alternative": { "$ref": "#/$defs/text" },
+        "invariant": { "$ref": "#/$defs/text" },
+        "allowed_alternative": { "$ref": "#/$defs/text" }
+      }
+    },
+    "unit": {
+      "type": "object",
+      "required": ["id", "title", "goal", "implementation_refs", "test_refs", "targeted_test"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/unit_id" },
+        "title": { "$ref": "#/$defs/text" },
+        "goal": { "$ref": "#/$defs/text" },
+        "implementation_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/imp_id" } },
+        "test_refs": { "type": "array", "items": { "$ref": "#/$defs/tst_id" } },
+        "dependency_refs": { "description": "Shared invariants or design dependencies.", "type": "array", "items": { "type": "string", "pattern": "^(DES|DEC)-[0-9]{3,}$" } },
+        "targeted_test": { "$ref": "#/$defs/targeted_test" }
+      }
+    },
+    "targeted_test": {
+      "description": "Run without a shell. argv[0] is a command name without / or a worktree-relative path that exists or is created by an earlier unit.",
+      "type": "object",
+      "required": ["argv", "cwd", "env_policy"],
+      "additionalProperties": false,
+      "properties": {
+        "argv": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "cwd": { "const": "WORKTREE_ROOT" },
+        "env_policy": { "const": "PROJECT_ISOLATED" },
+        "timeout_sec": { "description": "1 to 86400.", "type": "integer" }
+      }
+    },
+    "user_decision": {
+      "description": "decisions.jsonl record appended by the orchestrator. question and answer keep the user's original language.",
+      "type": "object",
+      "required": ["type", "id", "scope", "question", "answer", "source", "recorded_at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "USER_DECISION" },
+        "id": { "$ref": "#/$defs/ud_id" },
+        "scope": { "type": "string", "enum": ["design", "impl"] },
+        "question": { "$ref": "#/$defs/text" },
+        "answer": { "$ref": "#/$defs/text" },
+        "options": { "$ref": "#/$defs/text_list" },
+        "link": {
+          "type": "object",
+          "required": ["kind", "key"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["ESCALATION", "WORKER_GAP", "REVIEW_ISSUE"] },
+            "key": { "$ref": "#/$defs/text" }
+          }
+        },
+        "scope_extension": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["unit", "paths"],
+            "additionalProperties": false,
+            "properties": {
+              "unit": { "$ref": "#/$defs/unit_id" },
+              "paths": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/path" } }
+            }
+          }
+        },
+        "source": {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "type": "string", "enum": ["ASK_USER_QUESTION", "USER_MESSAGE"] } }
+        },
+        "recorded_at": { "$ref": "#/$defs/text" }
+      }
+    },
+    "disposition": {
+      "description": "decisions.jsonl record appended by the runner from a designer or fixer dispositions file.",
+      "type": "object",
+      "required": ["type", "role", "stage", "round", "issue_id", "disposition", "reason", "recorded_at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "DISPOSITION" },
+        "role": { "type": "string", "enum": ["DESIGNER", "FIXER"] },
+        "stage": { "type": "string", "enum": ["design", "impl", "review"] },
+        "attempt": { "$ref": "#/$defs/text" },
+        "round": { "type": "integer" },
+        "issue_id": { "$ref": "#/$defs/text" },
+        "disposition": { "type": "string", "enum": ["ACCEPT", "REJECT", "DEFER"] },
+        "reason": { "$ref": "#/$defs/text" },
+        "recorded_at": { "$ref": "#/$defs/text" }
+      },
+      "if": { "properties": { "role": { "const": "DESIGNER" } } },
+      "then": { "properties": { "disposition": { "enum": ["ACCEPT", "REJECT"] } } }
+    }
+  }
+}

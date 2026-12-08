@@ -136,10 +136,11 @@ _doc_gap_write() { # gaps-json origin review attempt round unit_id result source
   if [ -n "$3" ] && [ -f "$3" ]; then review_sha="$(sha256_stdin < "$3")" || return 1; fi
   # 동기화·해결 범위의 기준: gap 기록 때의 정본 바이트 그대로의 스냅샷(design 4.11)
   cp "$CONTRACT_FILE" "$DOC_GAP_CONTRACT_BASE.tmp" && mv "$DOC_GAP_CONTRACT_BASE.tmp" "$DOC_GAP_CONTRACT_BASE" || return 1
-  local n; n="$(contract_journal_lines)"
+  local n gap_fp; n="$(contract_journal_lines)"
+  gap_fp="$(consensus_pass_fingerprint impl)" || return 1
   jq -n --argjson v "$DOC_GAP_RESUME_VERSION" --argjson gaps "$gaps" --argjson prior "$prior" --arg review_sha "$review_sha" --arg origin "$2" --arg review "$3" --arg attempt "${4:-0}" --arg round "${5:-0}" \
     --arg unit "$6" --arg result "$7" --arg tree "$8" --arg cbase "$DOC_GAP_CONTRACT_BASE" --arg csha "$(contract_file_sha "$DOC_GAP_CONTRACT_BASE")" \
-    --arg base "$base_review" --arg base_round "$base_round" --arg base_fp "$base_fp" --arg base_kind "$base_kind" --arg gap_fp "$(consensus_pass_fingerprint impl)" \
+    --arg base "$base_review" --arg base_round "$base_round" --arg base_fp "$base_fp" --arg base_kind "$base_kind" --arg gap_fp "$gap_fp" \
     --arg manifests "$(_doc_gap_manifests_hash)" --arg jl "$n" --arg jh "$(_doc_gap_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" --argjson pext "$prior_ext" \
     '{version:$v, origin:$origin, next_step:"WAITING_USER", review:$review, review_sha256:$review_sha, attempt:($attempt|tonumber), round:($round|tonumber), unit_id:$unit, result:$result,
       gaps:$gaps, prior_gaps:$prior, source_tree:$tree, contract_base:$cbase, contract_base_sha:$csha,
@@ -349,6 +350,18 @@ doc_gap_scope_extensions_json() {
   [ -f "$DOC_GAP_RESUME" ] || { printf '[]'; return 0; }
   jq -c '[((.prior_scope_extensions // []) + (if (.scope_extension.state // "") == "APPLIED" then [.scope_extension] else [] end))[]
     | .unit_files | to_entries[] | {unit:.key, paths:.value}]' "$DOC_GAP_RESUME"
+}
+# 원장에 사용자가 승인한 범위 확장(USER_DECISION 의 scope_extension) 가운데 지금 체크포인트의 확장 목록에도, 주어진 projection 의 feature-scope 에도 없는 경로.
+# 체크포인트를 archive 로 옮긴 명시 재시작 뒤에는 그 경로가 projection 에서 빠져 lock 과 어긋난다 — 멈춤 사유가 그 원인을 이름으로 보이게 한다(판정은 바꾸지 않는다).
+doc_gap_orphaned_extensions() { # projection feature-scope.json → stdout "unit:path(UD-id), …" 또는 빈 값
+  [ -f "$DECISIONS_JOURNAL" ] || return 0
+  local applied; applied="$(doc_gap_scope_extensions_json 2>/dev/null)" || applied='[]'
+  jq -rs --argjson a "$applied" --slurpfile scope "$1" '
+    ([$a[] | .unit as $u | .paths[] | "\($u) \(.)"]) as $have
+    | (($scope[0].files // []) ) as $covered
+    | [.[] | select(.type == "USER_DECISION" and (.scope_extension | type) == "array") | .id as $id | .scope_extension[] | .unit as $u | .paths[] as $p
+       | select((any($have[]; . == "\($u) \($p)") | not) and (any($covered[]; . == $p) | not)) | "\($u):\($p)(\($id))"]
+    | unique | join(", ")' "$DECISIONS_JOURNAL" 2>/dev/null || true
 }
 # manifest 하나의 확장 결과(stdout): 정본 + (승계된 확장 + 이번 unit_files) 의 projection 중 그 파일. lock 은 원본과 같은 바이트다.
 #   계산 디렉터리는 $WORK_DIR/.doc-gap-ext 하나를 매번 덮어쓴다(파생물).

@@ -7,3 +7,6 @@ _workspace/
 !tests/*/*/.agent-work/
 *.patch
 *.local.md
+rust/target/
+.claude/skills/feature/bin/
+.claude/skills/feature/.runtime-gen-*/

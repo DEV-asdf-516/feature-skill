@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "implementation-units",
-  "description": "Implementation unit projection (version 2). The runner derives it from the feature contract with feature-contract.mjs project; nobody writes or approves it by hand. Array order is execution order: there are no depends_on/priority/parallel fields and units always run serially. Unit ids are unique and their numeric prefix increases with array order.",
+  "description": "Implementation unit projection (version 2). The runner derives it from the feature contract with the feature-contract binary project; nobody writes or approves it by hand. Array order is execution order: there are no depends_on/priority/parallel fields and units always run serially. Unit ids are unique and their numeric prefix increases with array order.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "units"],

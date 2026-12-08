@@ -19,9 +19,14 @@
 #  12. 중첩 실행기가 도는 중 바깥 실행기에 TERM(셸 래퍼·exec) → 143, 안쪽 스모크·TERM 무시 자식 잔존 없음
 #  13. 서로 다른 실행기 사이 정리 예산 상속 — a: bounded_group_run 이 물려주는 CLEANUP_GRACE_TICKS 값, b: 바깥 run-smokes 한도 초과 → 스모크 안
 #      bounded_group_run(유예 10초)의 TERM 무시 테스트 그룹 잔존 없음
+#  14. Rust 런타임 빌드 단계(가짜 cargo) — cargo fmt·clippy·test·release 빌드를 실행마다 한 번 순서대로, 스테이징한 런타임을 스모크·중첩 실행기가 같이 받음,
+#      cargo 단계 실패 → exit 1·스모크 미실행
+#  15. 호출 쪽 NTFY_*(주제·서버·토큰·curl 경로)·CLAUDE_PID·모델/effort 강제 변수 → 스모크에 전달되지 않음, 다른 변수는 그대로
+# 사례 1~13 의 실행기 사본은 바깥 실행의 런타임(FEATURE_SMOKE_RUNTIME_DIR — tests/runtime-fixture.sh)을 물려받아 빌드하지 않는다.
 # =============================================================
 set -u
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run-smokes.sh"
+source "$(dirname "$SRC")/runtime-fixture.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-run-smokes-XXXXXX")"
 unset SMOKE_TIMEOUT_SEC
 fails=0
@@ -265,6 +270,54 @@ bounded_group_run inner 600 10 \"\$PIDS/inner.timeout\" \"\$PIDS/inner.log\" \"\
 run_case SMOKE_TIMEOUT_SEC=3
 [ "$RC" = 124 ] && grep -q '^FAIL tests/smoke-cross.sh [0-9]*s TIMEOUT(3s)$' <<< "$OUT" && ok "13b: 바깥 TIMEOUT·exit 124" || fail "13b: exit $RC — $OUT"
 nest_gone "13b"
+
+# ---- 14. Rust 런타임 빌드 단계 — 실행마다 cargo 검사·빌드를 한 번(fmt·clippy·test·release 빌드 순) 하고 스테이징한 런타임을 모든 스모크·중첩 실행기가 같이 쓴다.
+# 가짜 cargo·rustc(호출을 적는다)를 쓴다. cargo 단계가 실패하면 어떤 스모크도 시작하지 않고 exit 1.
+build_case() { # name — run-smokes 사본 + 런타임 모듈 + 가짜 rust/ 와 가짜 cargo·rustc(build 는 스테이징된 실제 바이너리를 target/release 로 복사한다)
+  new_case "$1"
+  mkdir -p "$CASE/.claude/skills/feature/scripts/lib" "$CASE/rust" "$CASE/fakebin"
+  cp "$SKILL_DIR/scripts/lib/runtime-artifact.sh" "$CASE/.claude/skills/feature/scripts/lib/"
+  cp "$(dirname "$SRC")/../rust/Cargo.lock" "$CASE/rust/"
+  cat > "$CASE/fakebin/cargo" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  metadata) printf '%s\n' '{"packages":[{"name":"toon-format","version":"0.7.0","license":"MIT"}]}'; exit 0;;
+esac
+printf '%s\n' "\$*" >> $(printf %q "$CASE/pids/cargo.log")
+[ "\$1" != "\${FAKE_CARGO_FAIL:-}" ] || { echo "fake cargo: \$1 failed"; exit 1; }
+[ "\$1" != build ] || { mkdir -p target/release && cp $(printf %q "$FEATURE_SMOKE_RUNTIME_DIR")/feature-* target/release/; }
+EOF
+  printf '#!/usr/bin/env bash\ncase "$1" in -vV) echo "host: %s";; *) echo "rustc 0.0.0 (fake)";; esac\n' \
+    "$(jq -r .target "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json")" > "$CASE/fakebin/rustc"
+  chmod +x "$CASE/fakebin/cargo" "$CASE/fakebin/rustc"
+}
+RT_BODY='printf "%s\n" "$FEATURE_SMOKE_RUNTIME_DIR" > "$PIDS/$(basename "$0").rt"; [ -x "$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" ]'
+build_case build-once
+smoke smoke-a.sh "$RT_BODY"; smoke smoke-b.sh "$RT_BODY"
+mkdir -p "$CASE/inner/tests"; cp "$SRC" "$CASE/inner/tests/run-smokes.sh"
+printf '#!/usr/bin/env bash\nPIDS=%q\n%s\n' "$CASE/pids" "$RT_BODY" > "$CASE/inner/tests/smoke-inner.sh"
+smoke smoke-nest.sh "bash $(printf %q "$CASE/inner/tests/run-smokes.sh")"
+(cd "$CASE" && env -u FEATURE_SMOKE_RUNTIME_DIR PATH="$CASE/fakebin:$PATH" bash tests/run-smokes.sh -j 4 > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
+[ "$RC" = 0 ] && ok "14: 빌드 뒤 스모크 전부 통과" || fail "14: exit $RC (0 기대) — $OUT"
+want_steps="$(printf '%s\n' 'fmt --all -- --check' 'clippy --locked --all-targets -- -D warnings' 'test --locked' 'build --locked --release')"
+[ "$(cat "$CASE/pids/cargo.log" 2>/dev/null)" = "$want_steps" ] && ok "14: cargo 단계 넷을 한 번씩·순서대로(중첩 실행기는 빌드하지 않음)" || fail "14: cargo 호출 — $(cat "$CASE/pids/cargo.log" 2>/dev/null)"
+staged="$(cd "$CASE" && pwd)/.claude/skills/feature/bin"
+for f in smoke-a.sh smoke-b.sh smoke-inner.sh; do
+  [ "$(cat "$CASE/pids/$f.rt" 2>/dev/null)" = "$staged" ] || fail "14: $f 가 받은 런타임 '$(cat "$CASE/pids/$f.rt" 2>/dev/null)' ≠ '$staged'"
+done
+( source "$SKILL_DIR/scripts/lib/runtime-artifact.sh"; runtime_artifact_verify "$staged" ) && ok "14: 스모크·중첩 스모크가 같은 스테이징 런타임(검증 통과)을 받음" || fail "14: 스테이징된 런타임이 검증을 통과하지 못함"
+build_case build-fail
+smoke smoke-touch.sh 'touch "$PIDS/started"'
+(cd "$CASE" && env -u FEATURE_SMOKE_RUNTIME_DIR FAKE_CARGO_FAIL=clippy PATH="$CASE/fakebin:$PATH" bash tests/run-smokes.sh > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
+[ "$RC" = 1 ] && [ ! -e "$CASE/pids/started" ] && grep -q 'fake cargo: clippy failed' <<< "$OUT" && ! grep -q '^build' "$CASE/pids/cargo.log" \
+  && ok "14: cargo 단계 실패 → exit 1·출력 표시·스모크 미실행·뒤 단계 미실행" || fail "14: cargo 실패 처리 — exit $RC — $OUT"
+
+# ---- 15. 호출 쪽 외부 알림·세션·모델 강제 변수 격리(goal 71 R31)
+new_case env-isolation
+smoke smoke-env.sh 'env | grep -oE "^(NTFY_[A-Z_]*|CLAUDE_PID|CLAUDE_CODE_SUBAGENT_MODEL_FORCE|CLAUDE_CODE_EFFORT_LEVEL|KEEP_ME)=" | tr -d = | sort > "$PIDS/env.txt"'
+run_case NTFY_TOPIC=leak NTFY_URL=https://example.invalid NTFY_TOKEN=secret NTFY_CURL_BIN=/bin/false CLAUDE_PID=1 CLAUDE_CODE_SUBAGENT_MODEL_FORCE=x CLAUDE_CODE_EFFORT_LEVEL=max KEEP_ME=1
+[ "$RC" = 0 ] && [ "$(cat "$CASE/pids/env.txt" 2>/dev/null)" = KEEP_ME ] \
+  && ok "15: NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 스모크에 전달되지 않고 다른 변수는 그대로" || fail "15: 스모크가 받은 변수 '$(tr '\n' ' ' < "$CASE/pids/env.txt" 2>/dev/null)' — exit $RC — $OUT"
 
 echo "----"
 [ "$fails" = 0 ] || { echo "실패 $fails (작업 디렉터리: $WORK)"; exit 1; }

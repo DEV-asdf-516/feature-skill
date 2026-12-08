@@ -7,7 +7,7 @@
 # =============================================================
 
 # ---------- 구현 단위 manifest (implementation-units.json) ----------
-# 계약 정본의 projection 이다 — 러너가 워커 진입 때 feature-contract.mjs project 로 만든다(작성·승인 대상이 아니다, design 4.9).
+# 계약 정본의 projection 이다 — 러너가 워커 진입 때 feature-contract project 로 만든다(작성·승인 대상이 아니다, design 4.9).
 # 워커 단계는 이 파일을 units 배열 순서대로 **직렬** 실행한다 — unit 마다 워커 턴 → targeted test. unit 별 리뷰 없음, 병렬·DAG·우선순위 없음.
 #   scope : feature-scope.json 과 같은 files/new_file_roots 의미. 전체 범위(lock)의 부분집합이어야 하며 위반 검사는 같은 feature_scope_violations 를 쓴다.
 #   lock  : 워커 진입 시 implementation-units.lock.json 으로 확정(feature-scope.lock.json 과 같은 철학). 원본≠lock 이면 어느 쪽이 맞는지 정하지 않고 사람에게.
@@ -78,7 +78,7 @@ unit_json() { jq -c --arg id "$1" '.units[] | select(.id==$id)' "$(units_manifes
 unit_spec_hash() { jq -Sc --arg id "$1" '.units[] | select(.id==$id)' "$(units_manifest_file)" | sha256_stdin; }
 # ---------- unit 유효 계약(effective contract) 스냅샷 ----------
 # unit JSON 해시(spec_hash)만으로는 "계약 레코드가 바뀌었는데 projection 은 그대로"인 경우를 못 잡는다. 그래서 unit 마다 그 unit 이 실제로 의존하는
-# 계약 closure 를 스냅샷으로 남기고, 완료 판정·테스트-only 재개·DONE 확정·review 진입이 전부 같은 지문을 본다(design 4.10, feature-contract.mjs closure).
+# 계약 closure 를 스냅샷으로 남기고, 완료 판정·테스트-only 재개·DONE 확정·review 진입이 전부 같은 지문을 본다(design 4.10, feature-contract closure).
 #   local  (그 unit 의 계약 — 바뀌면 그 unit 만 stale): unit 레코드 + closure 레코드(IMP·TST·DEC·DES·AC·REQ·SRC·AMD) + 결속된 사용자 결정
 #   global (전역 입력 — 바뀌면 영향 unit 을 코드가 추정하지 않는다): conventions 계약 내용 · 어느 unit 에도 결속되지 않은 USER_DECISION · 계약 버전 묶음
 # 비교는 canonical JSON 바이트 기반이다 — TOON 표현·key 순서 차이는 지문을 바꾸지 않는다.
@@ -105,7 +105,7 @@ unit_contract_render() { # unit-id out-dir
 }
 # 현재 계약 closure + 지문(UC_LOCAL/UC_GLOBAL/UC_DIR). 1 = 만들 수 없음(UC_WHY).
 unit_contract_current() { # unit-id
-  UC_DIR="$WORK_DIR/.unit-contract/$1"; UC_LOCAL=""; UC_GLOBAL=""
+  UC_DIR="${UNIT_CONTRACT_RENDER_ROOT:-$WORK_DIR/.unit-contract}/$1"; UC_LOCAL=""; UC_GLOBAL=""   # 미리 보기의 초안 기준 판정은 임시 루트에 렌더링한다
   unit_contract_render "$1" "$UC_DIR" || return 1
   UC_LOCAL="$(sha256_stdin < "$UC_DIR/local.json")"; UC_GLOBAL="$(sha256_stdin < "$UC_DIR/global.json")"
 }

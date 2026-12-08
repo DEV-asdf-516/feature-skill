@@ -104,6 +104,36 @@ contract_impact_changed_blocks() { # unit-id
   feature_contract diff --closure "$dir/baseline" "$UC_DIR" \
     | jq -r '[(.local[] | "\(.id)\(.path)\(if .op == "MODIFY" then "" else "(\(.op))" end)"), (.global[] | "전역:\(.)")] | join(" / ")'
 }
+# 미수용 초안(contract-draft.toon)이 있으면 '다음 일반 실행이 그 초안을 수용한 뒤'의 판정을 따로 보인다. 정본 기준 판정(contract_impact_report)과 섞지 않는다.
+# 실제 수용과 같은 함수(contract_draft_accept — 같은 base·검사·기준선·소유권·DOC_GAP 입력)와 같은 보고 함수를 쓰되, 서브셸에서 정본·state·원장·초안·거부 진단·
+# 초안 보관·unit 계약 렌더링 경로를 임시 사본으로 돌린다 — 실제 정본·초안·state·원장·파생물은 바뀌지 않는다.
+contract_impact_draft_report() {
+  [ -f "$CONTRACT_DRAFT" ] || return 0
+  local ovl fid accepted=0 rc
+  fid="${FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null)}"
+  consensus_stage_accepted design 2>/dev/null && accepted=1   # 실제 실행처럼 수용 전 정본 기준으로 정한다
+  echo
+  echo "■■ 미수용 초안 기준 — $ROOT/$CONTRACT_DRAFT 를 다음 일반 실행이 수용하면(위의 판정은 정본 기준이다. 초안은 아직 계약이 아니다)"
+  ovl="$(mktemp -d "${TMPDIR:-/tmp}/feature-contract-impact-XXXXXX")" || { echo "  판정 불가 — 임시 디렉터리를 만들지 못했다"; return 0; }
+  (
+    cp "$CONTRACT_DRAFT" "$ovl/contract-draft.toon" || exit 2
+    [ ! -f "$CONTRACT_DRAFT_BASE" ] || cp "$CONTRACT_DRAFT_BASE" "$ovl/contract-draft.base" || exit 2
+    [ ! -f "$CONTRACT_FILE" ] || cp "$CONTRACT_FILE" "$ovl/feature-contract.json" || exit 2
+    [ ! -f "$CONTRACT_STATE" ] || cp "$CONTRACT_STATE" "$ovl/contract-state.json" || exit 2
+    [ ! -f "$DECISIONS_JOURNAL" ] || cp "$DECISIONS_JOURNAL" "$ovl/decisions.jsonl" || exit 2
+    CONTRACT_DRAFT="$ovl/contract-draft.toon"; CONTRACT_DRAFT_BASE="$ovl/contract-draft.base"; CONTRACT_FILE="$ovl/feature-contract.json"
+    CONTRACT_STATE="$ovl/contract-state.json"; DECISIONS_JOURNAL="$ovl/decisions.jsonl"; CONTRACT_DRAFT_REJECTION="$ovl/contract-draft.rejection.json"
+    CONTRACT_DRAFTS_DIR="$ovl/contract-drafts"; UNIT_CONTRACT_RENDER_ROOT="$ovl/unit-contract"
+    rc=0; contract_draft_accept "$fid" "$accepted" || rc=$?
+    case "$rc" in
+      0) contract_impact_report | sed '1d';;
+      1) echo "  초안 수용 거부 — 다음 일반 실행도 같은 사유로 NEED_DOCS(CONTRACT_DRAFT_INVALID)로 멈춘다(정본 불변): $CONTRACT_GATE_DETAIL";;
+      *) exit 2;;
+    esac
+  ) || echo "  판정 불가 — 초안 미리 보기를 계산하지 못했다(임시 사본·계약 실행 파일 오류)"
+  rm -rf "$ovl"
+}
+
 contract_impact_report() {
   local t note invalid="" id ud st blocks later seen u rerun="" confirm="" progressed="" first_rerun="" done_state=0 missing_gates=""
   local checkpoint="$WORK_DIR/review-impl.json" approval reasons="" cur_docs doc_names re_review rr_contract
@@ -114,6 +144,7 @@ contract_impact_report() {
   else
     echo "[CONTRACT IMPACT] 읽기 전용 미리 보기 — 모델·검사 명령 0회, run-state·체크포인트 불변. 지금 문서 상태로 재실행하면 일어날 일이다($ROOT/$WORK_DIR)"
   fi
+  [ ! -f "$CONTRACT_DRAFT" ] || echo "  [초안 있음] 다음 일반 실행은 $ROOT/$CONTRACT_DRAFT 를 먼저 수용한다 — 아래는 정본 기준이고, 실제 다음 실행의 판정은 끝의 '미수용 초안 기준' 이다"
   [ -z "$IMPACT_GATE_SOURCE" ] || missing_gates="$(feature_worktree_missing_gates "$IMPACT_GATE_SOURCE" "$ROOT" | paste -sd' ' -)"
   [ -z "$missing_gates" ] || echo "  [주의] 이 worktree 에 안전 게이트 설정이 없다: $missing_gates — 미리 보기는 복사하지 않는다(일반 재실행이 원본 $IMPACT_GATE_SOURCE 에서 복사한다)"
   if [ ! -f "$CONTRACT_FILE" ]; then echo "  계약 정본 없음 — 설계 전이다. 아직 고정된 계약이 없다"; return 0; fi

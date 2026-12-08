@@ -4,11 +4,18 @@
 # 사용법: bash tests/install-smoke.sh   (이 저장소 어디서든)
 # =============================================================
 set -euo pipefail
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 fail() { echo "[FAIL] $1" >&2; exit 1; }
+# run-smokes 가 한 번 빌드·스테이징한 Rust 런타임 — 아래 install.sh 호출은 전부 --runtime-dir 로 이 런타임을 받는다(빌드는 4g 의 cargo 사례만 한다)
+source "$SOURCE_ROOT/tests/runtime-fixture.sh"
+# 소스 저장소 사본: 빌드 산출물(rust/target)은 사본에 필요 없다 — --runtime-dir 로 설치한다
+source_copy() { # source-root dest
+  mkdir -p "$2" && tar -C "$1" --exclude ./rust/target -cf - . | tar -C "$2" -xf -
+}
 # 계약 버전은 scripts/lib/runtime.sh 에서 읽는다 — 프롬프트 계약이 바뀌어 버전이 오를 때 픽스처가 같이 따라가야 한다
 SOURCE_RUNTIME_LIB="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime.sh"
 VALIDATOR_CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$SOURCE_RUNTIME_LIB" | cut -d= -f2 | cut -d' ' -f1)"
@@ -70,17 +77,23 @@ filled_skill_copy() { # skill-dir copy-dir(없는 경로) → stdout: 사본 로
 }
 
 # ---------- 1. 신규 설치 ----------
-bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" >/dev/null
 [ -x "$TARGET_SKILL/scripts/consensus-loop.sh" ] || fail "신규 설치: 스크립트 누락/실행권한 없음"
 [ -x "$TARGET_SKILL/scripts/feature-run.sh" ] || fail "신규 설치: 러너 누락/실행권한 없음"
 [ -f "$TARGET_SKILL/schemas/worker-result.schema.json" ] || fail "신규 설치: 워커 결과 스키마 누락"
-# 피처 계약: 초안 템플릿(templates/)과 vendored TOON codec(scripts/vendor/toon/ — scripts 와 함께)이 소스와 같은 바이트로 설치된다
+# 피처 계약: 초안 템플릿(templates/)이 소스와 같은 바이트로, 계약 명령(TOON codec 포함)은 Rust 런타임(bin/ — 준 런타임과 같은 바이트)으로 설치된다
 cmp -s "$SOURCE_ROOT/.claude/skills/feature/templates/feature-contract.toon" "$TARGET_SKILL/templates/feature-contract.toon" \
   || fail "신규 설치: 계약 초안 템플릿(templates/feature-contract.toon) 누락/불일치"
-for vendor_file in toon.mjs LICENSE VENDOR.json; do
-  cmp -s "$SOURCE_ROOT/.claude/skills/feature/scripts/vendor/toon/$vendor_file" "$TARGET_SKILL/scripts/vendor/toon/$vendor_file" \
-    || fail "신규 설치: vendored TOON codec 파일 누락/불일치: scripts/vendor/toon/$vendor_file"
+# /feature-patch: 진입 스킬은 .claude/skills/feature-patch/, 빌드 스크립트·페이지 템플릿은 feature 스킬 안
+cmp -s "$SOURCE_ROOT/.claude/skills/feature-patch/SKILL.md" "$TARGET/.claude/skills/feature-patch/SKILL.md" \
+  || fail "신규 설치: /feature-patch 스킬(SKILL.md) 누락/불일치"
+[ -x "$TARGET_SKILL/scripts/feature-patch.sh" ] && [ -f "$TARGET_SKILL/templates/feature-patch.html" ] \
+  || fail "신규 설치: feature-patch.sh·templates/feature-patch.html 누락"
+for runtime_file in feature-contract feature-codex-app-server runtime-manifest.json; do
+  cmp -s "$FEATURE_SMOKE_RUNTIME_DIR/$runtime_file" "$TARGET_SKILL/bin/$runtime_file" \
+    || fail "신규 설치: Rust 런타임 파일 누락/불일치: bin/$runtime_file"
 done
+[ "$("$TARGET_SKILL/bin/feature-contract" version | jq -r .toon)" = 4.4.0 ] || fail "신규 설치: 설치된 계약 명령의 version 이 toon 4.4.0 을 내지 않음"
 [ -x "$TARGET/feature-live" ] || fail "신규 설치: feature-live 누락"
 [ -x "$TARGET/.claude/hooks/inject_conventions.sh" ] || fail "신규 설치: conventions 훅 누락/실행권한 없음"
 [ -f "$TARGET/.claude/hooks/core_rules.md" ] || fail "신규 설치: core_rules.md 누락"
@@ -128,7 +141,7 @@ new_backends="$(FEATURE_PROJECT_ROOT="$TARGET" bash -c 'source "$1"; printf "%s|
 echo "[OK] 1b. 신규 설치 — 설정 전용 config·런타임 모듈 전부·기본 backend native/app_server"
 
 # ---------- 2. 재실행 멱등성 ----------
-rerun_output="$(bash "$SOURCE_ROOT/install.sh" "$TARGET")"
+rerun_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET")"
 grep -q WARN <<< "$rerun_output" && fail "재실행: 변경 없는데 WARN 발생"
 echo "[OK] 2. 재실행 멱등성"
 
@@ -138,14 +151,14 @@ INFLIGHT_SENTINEL="$TARGET_SKILL/SKILL.md"
 inflight_expect_block() { # 라벨 → 설치가 [FAIL] 로 멈추고 SKILL.md 가 그대로여야 한다
   printf 'sentinel\n' > "$INFLIGHT_SENTINEL"
   local out rc=0
-  out="$(bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1)" || rc=$?
+  out="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1)" || rc=$?
   [ "$rc" = 1 ] && grep -q '진행 중인 피처 작업' <<< "$out" || { echo "$out" >&2; fail "2a $1: 진행 중 작업이 있는데 설치가 멈추지 않음 (rc $rc)"; }
   [ "$(cat "$INFLIGHT_SENTINEL")" = sentinel ] || fail "2a $1: 멈췄다면서 활성 코드를 바꿈"
 }
 mkdir -p "$TARGET/.agent-work/native-agent"
 printf '{"version":1,"request_id":"req-main","role":"worker","created_at":"t"}\n' > "$TARGET/.agent-work/native-agent/pending.json"
 inflight_expect_block "main 트리 pending"
-grep -q 'req-main' <<< "$(bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1 || true)" || fail "2a: 안내에 request_id 가 없음"
+grep -q 'req-main' <<< "$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1 || true)" || fail "2a: 안내에 request_id 가 없음"
 rm "$TARGET/.agent-work/native-agent/pending.json"
 git -C "$TARGET" -c user.email=t@t -c user.name=t commit -q --allow-empty -m wt-base
 INFLIGHT_WT="$SCRATCH/target-wt"
@@ -158,12 +171,12 @@ mkdir -p "$TARGET/.agent-work/.runner.lock"; printf '%s\n' "$$" > "$TARGET/.agen
 inflight_expect_block "살아 있는 러너 락"
 dead_pid=99999; while kill -0 "$dead_pid" 2>/dev/null; do dead_pid=$((dead_pid + 1)); done
 printf '%s\n' "$dead_pid" > "$TARGET/.agent-work/.runner.lock/pid"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null 2>&1 || fail "2a: 죽은 pid 의 러너 락이 설치를 막음"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" >/dev/null 2>&1 || fail "2a: 죽은 pid 의 러너 락이 설치를 막음"
 cmp -s "$INFLIGHT_SENTINEL" "$SOURCE_ROOT/.claude/skills/feature/SKILL.md" || fail "2a: 죽은 락일 때 설치가 SKILL.md 를 갱신하지 않음"
 rm -rf "$TARGET/.agent-work/.runner.lock"
 printf '{"version":1,"request_id":"req-force","role":"worker","created_at":"t"}\n' > "$TARGET/.agent-work/native-agent/pending.json"
 printf 'sentinel\n' > "$INFLIGHT_SENTINEL"
-force_out="$(bash "$SOURCE_ROOT/install.sh" --allow-inflight "$TARGET" 2>&1)" || { echo "$force_out" >&2; fail "2a: --allow-inflight 인데 설치 실패"; }
+force_out="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" --allow-inflight "$TARGET" 2>&1)" || { echo "$force_out" >&2; fail "2a: --allow-inflight 인데 설치 실패"; }
 grep -q 'allow-inflight' <<< "$force_out" && grep -q 'req-force' <<< "$force_out" || fail "2a: --allow-inflight 경고에 요청이 없음"
 cmp -s "$INFLIGHT_SENTINEL" "$SOURCE_ROOT/.claude/skills/feature/SKILL.md" || fail "2a: --allow-inflight 인데 SKILL.md 가 갱신되지 않음"
 rm "$TARGET/.agent-work/native-agent/pending.json"
@@ -181,8 +194,8 @@ inflight_expect_check_fail() { # 라벨 [추가 env...]
   local label="$1" out rc mode; shift
   for mode in plain allow; do
     printf 'sentinel\n' > "$INFLIGHT_SENTINEL"; rc=0
-    if [ "$mode" = allow ]; then out="$(env "$@" bash "$SOURCE_ROOT/install.sh" --allow-inflight "$TARGET" 2>&1)" || rc=$?
-    else out="$(env "$@" bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1)" || rc=$?; fi
+    if [ "$mode" = allow ]; then out="$(env "$@" bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" --allow-inflight "$TARGET" 2>&1)" || rc=$?
+    else out="$(env "$@" bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1)" || rc=$?; fi
     [ "$rc" = 1 ] && grep -q '사전 검사 실패' <<< "$out" || { echo "$out" >&2; fail "2a $label ($mode): 검사 실패인데 설치가 멈추지 않음 (rc $rc)"; }
     [ "$(cat "$INFLIGHT_SENTINEL")" = sentinel ] || fail "2a $label ($mode): 검사 실패인데 활성 코드를 바꿈"
   done
@@ -219,7 +232,7 @@ install_with_backend_line() { # line(빈 값 = 줄 없음)
   if [ -n "$1" ]; then awk -v l="$1" '/^CLAUDE_BACKEND=/{print l; next} {print}' "$SRC_SKILL/config.sh" > "$TARGET_SKILL/config.sh"
   else grep -v '^CLAUDE_BACKEND=' "$SRC_SKILL/config.sh" > "$TARGET_SKILL/config.sh"; fi
   rm -rf "$TARGET/.claude/agents"
-  (cd "$NATIVE_DEFS_CWD" && env -u SMOKE_NATIVE_BACKEND bash "$SOURCE_ROOT/install.sh" "$TARGET") > "$NATIVE_DEFS_LOG" 2>&1 || fail "2b: 설치 실패 [$1]: $(cat "$NATIVE_DEFS_LOG")"
+  (cd "$NATIVE_DEFS_CWD" && env -u SMOKE_NATIVE_BACKEND bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET") > "$NATIVE_DEFS_LOG" 2>&1 || fail "2b: 설치 실패 [$1]: $(cat "$NATIVE_DEFS_LOG")"
   ! grep -q 'effective CLAUDE_BACKEND' "$NATIVE_DEFS_LOG" || fail "2b: [$1] 판정용 줄을 사용자 출력에 그대로 옮김"
 }
 for backend_line in "CLAUDE_BACKEND='native'" 'CLAUDE_BACKEND="${SMOKE_NATIVE_BACKEND:-native}"' 'export CLAUDE_BACKEND=native' 'CLAUDE_BACKEND=native   # 주석'; do
@@ -243,53 +256,49 @@ install_with_backend_line ''
 [ "$(native_defs_count "$TARGET/.claude/agents")" = "$expected_native_defs" ] && grep -q 'CLAUDE_BACKEND 가 설정되지 않았습니다 — 기본값 native' "$NATIVE_DEFS_LOG" \
   || fail "2b: CLAUDE_BACKEND 줄이 없는 설정에서 native 정의 ${expected_native_defs}개를 쓰지 않았거나 기본값 native 안내가 없음: $(cat "$NATIVE_DEFS_LOG")"
 ! grep -q '^\[WARN\] native Agent' "$NATIVE_DEFS_LOG" || fail "2b: CLAUDE_BACKEND 줄이 없는 설정에서 정의 대조 경고: $(cat "$NATIVE_DEFS_LOG")"
-# Codex backend·Node 판정도 config.sh 문자열이 아니라 로더가 평가한 값으로 한다(작은따옴표·환경 변수 표현식·export·빈 값·사용자 지정 Node 경로)
+# Codex backend 판정도 config.sh 문자열이 아니라 로더가 평가한 값으로 한다(작은따옴표·환경 변수 표현식·export·빈 값)
+# Node.js 는 쓰지 않는다: 남은 CODEX_APP_SERVER_NODE_BIN 줄은 설치를 막지 않고 Node 를 실행하지 않으며, 한 번만 '쓰이지 않는다' 안내를 낸다(사용자 config.sh 는 그대로)
 CODEX_LOG="$SCRATCH/codex-backend.log"
-install_with_codex_lines() { # CODEX_BACKEND 줄, CODEX_APP_SERVER_NODE_BIN 줄
-  awk -v b="$1" -v n="$2" '/^CODEX_BACKEND=/{print b; next} /^CODEX_APP_SERVER_NODE_BIN=/{print n; next} {print}' "$SRC_SKILL/config.sh" > "$TARGET_SKILL/config.sh"
-  (cd "$NATIVE_DEFS_CWD" && env -u SMOKE_CODEX_MODE -u SMOKE_NODE_BIN -u CODEX_BACKEND -u CODEX_APP_SERVER_NODE_BIN bash "$SOURCE_ROOT/install.sh" "$TARGET") > "$CODEX_LOG" 2>&1 || fail "2c: 설치 실패 [$1 / $2]: $(cat "$CODEX_LOG")"
+NODE_PROBE_DIR="$SCRATCH/node-probe-bin"; NODE_PROBE_LOG="$SCRATCH/node-probe.log"; mkdir -p "$NODE_PROBE_DIR"
+printf '#!/bin/sh\necho "node $*" >> "%s"\nexit 1\n' "$NODE_PROBE_LOG" > "$NODE_PROBE_DIR/node"; chmod +x "$NODE_PROBE_DIR/node"
+install_with_codex_lines() { # CODEX_BACKEND 줄 [그 뒤에 덧붙일 줄]
+  awk -v b="$1" -v n="${2:-}" '/^CODEX_BACKEND=/{print b; if (n != "") print n; next} {print}' "$SRC_SKILL/config.sh" > "$TARGET_SKILL/config.sh"
+  cp "$TARGET_SKILL/config.sh" "$SCRATCH/codex-config.before"
+  : > "$NODE_PROBE_LOG"
+  (cd "$NATIVE_DEFS_CWD" && env -u SMOKE_CODEX_MODE -u CODEX_BACKEND -u CODEX_APP_SERVER_NODE_BIN PATH="$NODE_PROBE_DIR:$PATH" bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET") > "$CODEX_LOG" 2>&1 || fail "2c: 설치 실패 [$1 / ${2:-}]: $(cat "$CODEX_LOG")"
   ! grep -q 'effective CODEX_' "$CODEX_LOG" || fail "2c: [$1] 판정용 줄을 사용자 출력에 그대로 옮김"
+  [ ! -s "$NODE_PROBE_LOG" ] || fail "2c: [$1 / ${2:-}] 설치가 node 를 실행함: $(cat "$NODE_PROBE_LOG")"
+  ! grep -q 'Node.js\|NODE_UNAVAILABLE' "$CODEX_LOG" || fail "2c: [$1 / ${2:-}] Node.js 요구·경고가 남아 있음: $(cat "$CODEX_LOG")"
+  cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/codex-config.before" || fail "2c: [$1 / ${2:-}] 설치가 사용자 config.sh 를 바꿈"
 }
-MISSING_NODE="$SCRATCH/no-such-node-bin"
+NODE_NOTICE='CODEX_APP_SERVER_NODE_BIN 은 더 이상 쓰이지 않습니다'
+grep -q 'CODEX_APP_SERVER_NODE_BIN' "$SRC_SKILL/config.sh" && fail "2c: 새 config.sh 템플릿에 CODEX_APP_SERVER_NODE_BIN 이 남아 있음"
 for codex_line in "CODEX_BACKEND='app_server'" 'CODEX_BACKEND="${SMOKE_CODEX_MODE:-app_server}"' 'export CODEX_BACKEND=app_server' "CODEX_BACKEND=''"; do
-  install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'"
-  grep -qF "Node.js 실행 파일 '$MISSING_NODE'" "$CODEX_LOG" && grep -q 'NODE_UNAVAILABLE' "$CODEX_LOG" || fail "2c: [$codex_line] app_server 인데 평가된 Node 경로 누락 경고(피처 계약 명령 포함)가 없음: $(cat "$CODEX_LOG")"
-  [ "$(grep -c "Node.js 실행 파일 '$MISSING_NODE'" "$CODEX_LOG")" = 1 ] || fail "2c: [$codex_line] Node 누락 경고가 두 번 나옴: $(cat "$CODEX_LOG")"
+  install_with_codex_lines "$codex_line"
+  ! grep -q 'CODEX_BACKEND=.*— app_server 또는 legacy_exec 만 허용' "$CODEX_LOG" && ! grep -qF "$NODE_NOTICE" "$CODEX_LOG" \
+    || fail "2c: [$codex_line] app_server 가 아닌 값으로 판정했거나 CODEX_APP_SERVER_NODE_BIN 줄이 없는데 안내함: $(cat "$CODEX_LOG")"
 done
 grep -q 'CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server' "$CODEX_LOG" || fail "2c: 빈 CODEX_BACKEND 에서 기본값 app_server 안내가 없음: $(cat "$CODEX_LOG")"
-install_with_codex_lines 'export CODEX_BACKEND=legacy_exec' "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'"
-! grep -q 'CODEX_BACKEND=app_server 인데' "$CODEX_LOG" && ! grep -q 'CODEX_BACKEND 가 설정되지 않았습니다' "$CODEX_LOG" \
-  || fail "2c: export legacy_exec 인데 app_server 로 판정함: $(cat "$CODEX_LOG")"
-# 피처 계약 명령의 Node 검사는 backend 와 무관하다 — legacy_exec 여도 Node 가 없으면 NODE_UNAVAILABLE 예고 WARN(설치는 계속)
-[ "$(grep -c "^\[WARN\] Node.js 실행 파일 '$MISSING_NODE'.*NODE_UNAVAILABLE" "$CODEX_LOG")" = 1 ] \
-  || fail "2c: legacy_exec 인데 Node 없음 WARN(피처 계약 명령·NODE_UNAVAILABLE)이 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
-FAKE_NODE="$SCRATCH/custom-node"; printf '#!/bin/sh\nprintf "20\\n"\n' > "$FAKE_NODE"; chmod +x "$FAKE_NODE"
-# 찾은 Node 의 major 가 18 미만이거나 읽지 못해도 backend 와 무관하게 설치 때 경고한다(설치는 계속)
-LOW_NODE="$SCRATCH/low-node"; printf '#!/bin/sh\nprintf "16\\n"\n' > "$LOW_NODE"; chmod +x "$LOW_NODE"
-BLIND_NODE="$SCRATCH/blind-node"; printf '#!/bin/sh\nexit 1\n' > "$BLIND_NODE"; chmod +x "$BLIND_NODE"
-for codex_line in 'CODEX_BACKEND="legacy_exec"' 'CODEX_BACKEND="app_server"'; do
-  install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$LOW_NODE'"
-  [ "$(grep -c "^\[WARN\] Node.js 실행 파일 '$LOW_NODE'.*18 이상이 아닙니다(읽은 값: '16')" "$CODEX_LOG")" = 1 ] \
-    || fail "2c: [$codex_line] Node 16 인데 major 경고가 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
-  install_with_codex_lines "$codex_line" "CODEX_APP_SERVER_NODE_BIN='$BLIND_NODE'"
-  [ "$(grep -c "^\[WARN\] Node.js 실행 파일 '$BLIND_NODE'.*18 이상이 아닙니다(읽은 값: '없음')" "$CODEX_LOG")" = 1 ] \
-    || fail "2c: [$codex_line] Node 버전을 못 읽는데 major 경고가 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
+install_with_codex_lines 'export CODEX_BACKEND=legacy_exec'
+! grep -q 'CODEX_BACKEND 가 설정되지 않았습니다' "$CODEX_LOG" && ! grep -q '^\[WARN\] config.sh 를 읽은 결과 CODEX_BACKEND' "$CODEX_LOG" \
+  || fail "2c: export legacy_exec 를 잘못 판정함: $(cat "$CODEX_LOG")"
+MISSING_NODE="$SCRATCH/no-such-node-bin"
+for codex_line in 'CODEX_BACKEND="app_server"' 'CODEX_BACKEND="legacy_exec"'; do
+  for node_line in "CODEX_APP_SERVER_NODE_BIN='$MISSING_NODE'" 'CODEX_APP_SERVER_NODE_BIN="${CODEX_APP_SERVER_NODE_BIN:-node}"               # Node.js 18+ 실행 파일' \
+                   "export CODEX_APP_SERVER_NODE_BIN=$NODE_PROBE_DIR/node" "  CODEX_APP_SERVER_NODE_BIN=node"; do
+    install_with_codex_lines "$codex_line" "$node_line"
+    [ "$(grep -cF "$NODE_NOTICE" "$CODEX_LOG")" = 1 ] || fail "2c: [$codex_line / $node_line] 남은 CODEX_APP_SERVER_NODE_BIN 안내가 정확히 한 번이 아님: $(cat "$CODEX_LOG")"
+  done
 done
-install_with_codex_lines 'CODEX_BACKEND="legacy_exec"' "CODEX_APP_SERVER_NODE_BIN='$FAKE_NODE'"
-! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: legacy_exec 이고 Node 가 있는데 경고함: $(cat "$CODEX_LOG")"
-install_with_codex_lines 'CODEX_BACKEND="app_server"' 'CODEX_APP_SERVER_NODE_BIN="${SMOKE_NODE_BIN:-'"$FAKE_NODE"'}"'
-! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: 사용자 지정 Node 경로가 있는데 경고함(기본 node 만 검사): $(cat "$CODEX_LOG")"
-# config.sh 가 PATH 를 바꾸고 Node 를 이름으로만 적어도, 판정은 설치기의 PATH 가 아니라 config.sh 를 평가한 프로세스의 PATH 로 한다
-NODE_PATH_DIR="$SCRATCH/config-path-bin"; mkdir -p "$NODE_PATH_DIR"; cp "$FAKE_NODE" "$NODE_PATH_DIR/smoke-config-path-node"
-install_with_codex_lines 'CODEX_BACKEND="app_server"' 'export PATH="'"$NODE_PATH_DIR"':$PATH"; CODEX_APP_SERVER_NODE_BIN="smoke-config-path-node"'
-! grep -q 'Node.js 실행 파일' "$CODEX_LOG" || fail "2c: config.sh 가 PATH 에 추가한 Node 를 설치기 PATH 로 찾다가 경고함: $(cat "$CODEX_LOG")"
-echo "[OK] 2c. Codex backend·Node 판정은 평가된 값 기준(작은따옴표·환경 변수 표현식·export·빈 값·legacy_exec·사용자 지정 Node 경로·config.sh 의 PATH 변경), 피처 계약 Node 검사는 backend 무관"
+install_with_codex_lines 'CODEX_BACKEND="app_server"' '# CODEX_APP_SERVER_NODE_BIN=node  (주석)'
+! grep -qF "$NODE_NOTICE" "$CODEX_LOG" || fail "2c: 주석 줄만 있는데 CODEX_APP_SERVER_NODE_BIN 안내함: $(cat "$CODEX_LOG")"
+echo "[OK] 2c. Codex backend 판정은 평가된 값 기준(작은따옴표·환경 변수 표현식·export·빈 값·legacy_exec), Node.js 요구·경고 없음·node 실행 0회, 남은 CODEX_APP_SERVER_NODE_BIN 줄은 설치를 막지 않고 안내 한 번(config.sh 보존)"
 # 호출 쪽 변수 격리: 다른 프로젝트(미끼)를 가리키는 경로 변수·살아 있는 CLAUDE_PID 를 둔 채, 미끼 프로젝트 안에서 설치기를 부른다
 cp "$SCRATCH/config.before-native-defs" "$TARGET_SKILL/config.sh"
 rm -rf "$TARGET/.claude/agents"
 NATIVE_DECOY="$SCRATCH/decoy-project"; git init -q "$NATIVE_DECOY"; mkdir -p "$NATIVE_DECOY/.claude/agents"
 (cd "$NATIVE_DECOY" && FEATURE_PROJECT_ROOT="$NATIVE_DECOY" FEATURE_ORIGIN_ROOT="$NATIVE_DECOY" FEATURE_NATIVE_AGENTS_DIR="$NATIVE_DECOY/.claude/agents" \
-  CLAUDE_PID="$$" CLAUDE_PROJECT_DIR="$NATIVE_DECOY" bash "$SOURCE_ROOT/install.sh" "$TARGET") > "$NATIVE_DEFS_LOG" 2>&1 || fail "2b: 미끼 환경 설치 실패: $(cat "$NATIVE_DEFS_LOG")"
+  CLAUDE_PID="$$" CLAUDE_PROJECT_DIR="$NATIVE_DECOY" bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET") > "$NATIVE_DEFS_LOG" 2>&1 || fail "2b: 미끼 환경 설치 실패: $(cat "$NATIVE_DEFS_LOG")"
 [ "$(native_defs_count "$TARGET/.claude/agents")" = "$expected_native_defs" ] && [ "$(native_defs_count "$NATIVE_DECOY/.claude/agents")" = 0 ] \
   || fail "2b: 호출 쪽 경로 변수를 따라 다른 프로젝트에 정의를 썼거나 대상에 쓰지 않음: $(cat "$NATIVE_DEFS_LOG")"
 ! grep -q '이 명령을 실행한 Claude Code 세션' "$NATIVE_DEFS_LOG" && ! grep -q '재시작이 필요 없다' "$NATIVE_DEFS_LOG" \
@@ -302,7 +311,7 @@ echo "[OK] 2b. native Agent 정의 — 설정 표기 4종·cwd 상대 설정은 
 # ---------- 3. 사용자 수정 보존 (+ .new 생성) ----------
 sed -i.sedbak 's/^TEST_CMD=.*/TEST_CMD="npm test"/' "$TARGET_SKILL/config.sh" && rm -f "$TARGET_SKILL/config.sh.sedbak"
 printf '# 프로젝트 커스텀 규칙\n' >> "$TARGET/.claude/hooks/core_rules.md"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" >/dev/null
 grep -q 'npm test' "$TARGET_SKILL/config.sh" || fail "수정 보존: config.sh 덮어써짐"
 grep -q '커스텀 규칙' "$TARGET/.claude/hooks/core_rules.md" || fail "수정 보존: core_rules.md 덮어써짐"
 [ -f "$TARGET_SKILL/config.sh.new" ] || fail "수정 보존: config.sh.new 미생성"
@@ -313,7 +322,7 @@ echo "[OK] 3. 사용자 수정 보존 + .new"
 # 사용자 설정은 그대로이며, 설정 줄을 대신 써 넣지 않는다(미설정 = 검사 생략). 새 스크립트·프롬프트는 설치되고 안내는 INFO 한 번뿐이다.
 cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.with-fast-check"
 grep -v '^FAST_CHECK_' "$SCRATCH/config.with-fast-check" > "$TARGET_SKILL/config.sh"
-legacy_output="$(bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1)" || fail "빠른 검사 설정 줄이 없는 기존 config 에서 설치가 실패함: $legacy_output"
+legacy_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1)" || fail "빠른 검사 설정 줄이 없는 기존 config 에서 설치가 실패함: $legacy_output"
 grep -q 'npm test' "$TARGET_SKILL/config.sh" || fail "빠른 검사 미설정 config: 사용자 설정(TEST_CMD)이 보존되지 않음"
 grep -q '^FAST_CHECK_' "$TARGET_SKILL/config.sh" && fail "빠른 검사 미설정 config: 설치가 사용자 config 에 설정 줄을 써 넣음"
 grep -q '^FAST_CHECK_CMD=""$' "$TARGET_SKILL/config.sh.new" || fail "config.sh.new 에 FAST_CHECK_CMD 기본값(빈 값 = 미설정)이 없음"
@@ -322,7 +331,7 @@ grep -q "\[INFO\] 선택 기능 '프로젝트 빠른 검사' 미설정" <<< "$le
 grep -q '\[FAIL\]' <<< "$legacy_output" && fail "빠른 검사 미설정 config 를 혼합 설치로 오판함"
 # Unit 정적 검사·위험도별 추가 검증도 같다: 설정 줄이 없는 기존 config.sh 는 병합 없이 업데이트되고(혼합 설치 아님), 설정 줄을 대신 써 넣지 않으며, 새 스크립트는 설치된다.
 grep -v '^UNIT_CHECK_\|^RISK_VERIFY_' "$SCRATCH/config.with-fast-check" > "$TARGET_SKILL/config.sh"
-gates_output="$(bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1)" || fail "검증 게이트 설정 줄이 없는 기존 config 에서 설치가 실패함: $gates_output"
+gates_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1)" || fail "검증 게이트 설정 줄이 없는 기존 config 에서 설치가 실패함: $gates_output"
 grep -q '^UNIT_CHECK_\|^RISK_VERIFY_' "$TARGET_SKILL/config.sh" && fail "검증 게이트 미설정 config: 설치가 사용자 config 에 설정 줄을 써 넣음"
 grep -q '^UNIT_CHECK_CMD=""$' "$TARGET_SKILL/config.sh.new" && grep -q '^RISK_VERIFY_CMD=""$' "$TARGET_SKILL/config.sh.new" || fail "config.sh.new 에 UNIT_CHECK_CMD/RISK_VERIFY_CMD 기본값(빈 값 = 미설정)이 없음"
 [ -x "$TARGET_SKILL/scripts/post-run-report.sh" ] && grep -q '^unit_check_run()' "$TARGET_SKILL/scripts/fast-check.sh" && grep -q '^risk_verify_run()' "$TARGET_SKILL/scripts/fast-check.sh" \
@@ -330,7 +339,7 @@ grep -q '^UNIT_CHECK_CMD=""$' "$TARGET_SKILL/config.sh.new" && grep -q '^RISK_VE
 grep -q "\[INFO\] 선택 기능 'Unit 정적 검사'·'위험도별 추가 검증' 미설정" <<< "$gates_output" || fail "검증 게이트 미설정 안내(INFO)가 없음"
 grep -q '\[FAIL\]' <<< "$gates_output" && fail "검증 게이트 미설정 config 를 혼합 설치로 오판함"
 cp "$SCRATCH/config.with-fast-check" "$TARGET_SKILL/config.sh"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" 2>&1 | grep -q "프로젝트 빠른 검사' 미설정\|'위험도별 추가 검증' 미설정" && fail "설정 줄이 있는 config 인데 미설정 안내가 나옴"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1 | grep -q "프로젝트 빠른 검사' 미설정\|'위험도별 추가 검증' 미설정" && fail "설정 줄이 있는 config 인데 미설정 안내가 나옴"
 echo "[OK] 3a. 빠른 검사 설정 줄 없는 기존 config — 병합 없이 업데이트·사용자 설정 보존·설정 줄 미삽입·INFO 안내"
 
 # ---------- 3b. 역할별 모델/effort + 선택 conventions 규칙 병합 ----------
@@ -422,7 +431,7 @@ compact_many_out="$(run_compact_hook "$TARGET" '{"session_id":"orch-1","source":
 for i in $(seq 2 26); do git -C "$TARGET" worktree remove --force "$SCRATCH/target-feature-wt$i" >/dev/null 2>&1; git -C "$TARGET" branch -q -D "feature/wt$i" >/dev/null 2>&1 || true; done
 git -C "$TARGET" worktree remove --force "$COMPACT_WT" >/dev/null 2>&1; git -C "$TARGET" branch -q -D feature/wt1 >/dev/null 2>&1 || true
 # conventions.md 부재: 스킬 복구 지침만, conventions 블록 없음, exit 0
-NOCONV_TARGET="$SCRATCH/noconv"; git init -q "$NOCONV_TARGET"; bash "$SOURCE_ROOT/install.sh" "$NOCONV_TARGET" >/dev/null
+NOCONV_TARGET="$SCRATCH/noconv"; git init -q "$NOCONV_TARGET"; bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$NOCONV_TARGET" >/dev/null
 noconv_out="$(run_compact_hook "$NOCONV_TARGET" '{"session_id":"x","source":"compact"}')" || fail "압축 복구 훅: conventions.md 부재에서 non-zero 종료"
 grep -q 'references/' <<< "$noconv_out" || fail "압축 복구 훅: conventions.md 부재에서 스킬 복구 지침이 없음"
 grep -q 'PROJECT CONVENTIONS\|conventions:' <<< "$noconv_out" && fail "압축 복구 훅: conventions.md 가 없는데 conventions 안내가 출력됨"
@@ -495,7 +504,7 @@ echo "[OK] 3b. 역할별 모델/effort + 역할→CLI 라우팅 + 선택 convent
 # ---------- 4. 비호환 구버전 config(구 헬퍼 본문이 섞임) → 활성 코드 교체 전 중단 ----------
 printf 'TEST_CMD="npm test"\nLINT_CMD="true"\nrender_prompt() { :; }\n' > "$TARGET_SKILL/config.sh"
 printf 'sentinel\n' > "$TARGET_SKILL/scripts/.pre-update-sentinel"
-if bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null 2>&1; then
+if bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" >/dev/null 2>&1; then
   fail "비호환 config: 중단 없이 성공함"
 fi
 [ -f "$TARGET_SKILL/scripts/.pre-update-sentinel" ] || fail "비호환 config: 중단 전에 활성 코드가 교체됨"
@@ -508,7 +517,7 @@ for stale_edit in 'render_prompt() { :; }' 'FEATURE_RUNTIME_CONTRACT_VERSION=3' 
   { sed -e 's/^WORKER_MODEL=.*/WORKER_MODEL="my-custom-worker-model"/' -e 's/^TEST_CMD=.*/TEST_CMD="npm test"/' "$SRC_SKILL/config.sh"; printf '%s\n' "$stale_edit"; } > "$TARGET_SKILL/config.sh"
   rm -f "$TARGET_SKILL/config.sh.new"
   printf 'sentinel\n' > "$TARGET_SKILL/scripts/.pre-update-sentinel"
-  if bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/mixed.log" 2>&1; then fail "혼합 버전($stale_edit): 옛 본문 config 인데 중단 없이 설치됨"; fi
+  if bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/mixed.log" 2>&1; then fail "혼합 버전($stale_edit): 옛 본문 config 인데 중단 없이 설치됨"; fi
   grep -q '혼합 설치 방지' "$SCRATCH/mixed.log" || fail "혼합 버전($stale_edit): 중단 사유가 버전 불일치가 아님: $(cat "$SCRATCH/mixed.log")"
   [ -f "$TARGET_SKILL/scripts/.pre-update-sentinel" ] || fail "혼합 버전($stale_edit): 중단 전에 활성 코드가 교체됨"
   ls "$TARGET_SKILL"/.install-stage-* >/dev/null 2>&1 && fail "혼합 버전($stale_edit): 스테이징 잔여물 남음"
@@ -517,7 +526,7 @@ for stale_edit in 'render_prompt() { :; }' 'FEATURE_RUNTIME_CONTRACT_VERSION=3' 
 done
 # 병합(새 본문 + 기존 사용자 설정) 뒤에는 설치되고 사용자 설정이 유지된다
 sed -e 's/^WORKER_MODEL=.*/WORKER_MODEL="my-custom-worker-model"/' -e 's/^TEST_CMD=.*/TEST_CMD="npm test"/' "$TARGET_SKILL/config.sh.new" > "$TARGET_SKILL/config.sh"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/mixed.log" 2>&1 || fail "혼합 버전: 병합 뒤 설치 실패: $(cat "$SCRATCH/mixed.log")"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/mixed.log" 2>&1 || fail "혼합 버전: 병합 뒤 설치 실패: $(cat "$SCRATCH/mixed.log")"
 [ ! -f "$TARGET_SKILL/scripts/.pre-update-sentinel" ] && grep -q '^WORKER_MODEL="my-custom-worker-model"' "$TARGET_SKILL/config.sh" || fail "혼합 버전: 병합 뒤 스킬 코드가 갱신되지 않았거나 사용자 설정이 바뀜"
 # 러너도 같은 표식을 대조한다(설치를 거치지 않고 스크립트만 복사한 혼합 상태)
 grep -q 'REQUIRED_RUNTIME_CONTRACT_VERSION=' "$TARGET_SKILL/scripts/feature-run.sh" \
@@ -533,7 +542,7 @@ cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.settings-only"   # 뒤 추가 사�
 cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-backend-old"
 rm -f "$TARGET_SKILL/config.sh.new"
 printf 'sentinel\n' > "$TARGET_SKILL/scripts/.pre-update-sentinel"
-if bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/nobackend.log" 2>&1; then fail "backend 줄 없는 구 설정: 중단 없이 설치됨"; fi
+if bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/nobackend.log" 2>&1; then fail "backend 줄 없는 구 설정: 중단 없이 설치됨"; fi
 [ -f "$TARGET_SKILL/scripts/.pre-update-sentinel" ] || fail "backend 줄 없는 구 설정: 중단 전에 활성 코드가 교체됨"
 ls "$TARGET_SKILL"/.install-stage-* >/dev/null 2>&1 && fail "backend 줄 없는 구 설정: 스테이징 잔여물 남음"
 cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-backend-old" || fail "backend 줄 없는 구 설정: 거부했는데 config.sh 가 바뀜"
@@ -546,7 +555,7 @@ grep -qF "$TARGET_SKILL/config.sh.pre-runtime-split" "$SCRATCH/nobackend.log" &&
 # 방법 (ii): 위반 줄(함수 정의)만 지운다 — backend 줄은 새로 넣지 않는다
 grep -vxF 'render_prompt() { :; }' "$SCRATCH/config.no-backend-old" > "$SCRATCH/config.no-backend-migrated"
 cp "$SCRATCH/config.no-backend-migrated" "$TARGET_SKILL/config.sh"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/nobackend2.log" 2>&1 || fail "backend 줄 없는 구 설정: 이관 뒤 설치 실패: $(cat "$SCRATCH/nobackend2.log")"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/nobackend2.log" 2>&1 || fail "backend 줄 없는 구 설정: 이관 뒤 설치 실패: $(cat "$SCRATCH/nobackend2.log")"
 cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-backend-migrated" || fail "backend 줄 없는 구 설정: 이관 뒤 설치가 config.sh 를 바꿈"
 migrated_load="$(env -u SMOKE_TEST_CMD bash -c 'source "$1"; printf "%s|%s|%s" "$(role_backend WORKER)" "$(role_backend REVIEWER)" "$TEST_CMD"' _ "$TARGET_LOADER")"
 [ "$migrated_load" = "claude_native|codex_app_server|npm test" ] || fail "backend 줄 없는 구 설정: 이관 뒤 기본값(native·app_server)·환경 변수 표현식이 맞지 않음 ($migrated_load)"
@@ -557,24 +566,24 @@ echo "[OK] 4a-2. backend 줄 없는 구 설정 → 거부·.new 는 소스 템�
 
 # ---------- 4d. 분리 이후 업데이트 — 런타임·버전 상수만 바뀐 소스는 config.sh 병합 없이 런타임만 갱신 ----------
 UPDATE_SOURCE="$SCRATCH/update-source"
-cp -R "$SOURCE_ROOT" "$UPDATE_SOURCE"
+source_copy "$SOURCE_ROOT" "$UPDATE_SOURCE"
 printf '\n# UPDATE-MODULE-SENTINEL\n' >> "$UPDATE_SOURCE/.claude/skills/feature/scripts/lib/telemetry.sh"
 sed -i.sedbak "s/^REVIEWER_CONTRACT_VERSION=$REVIEWER_CONTRACT/REVIEWER_CONTRACT_VERSION=$((REVIEWER_CONTRACT + 1))/" "$UPDATE_SOURCE/.claude/skills/feature/scripts/lib/runtime.sh" \
   && rm -f "$UPDATE_SOURCE/.claude/skills/feature/scripts/lib/runtime.sh.sedbak"
 grep -q "^REVIEWER_CONTRACT_VERSION=$((REVIEWER_CONTRACT + 1))" "$UPDATE_SOURCE/.claude/skills/feature/scripts/lib/runtime.sh" || fail "분리 이후 업데이트: 픽스처(계약 버전 +1) 준비 실패"
-bash "$UPDATE_SOURCE/install.sh" "$TARGET" > "$SCRATCH/update.log" 2>&1 || fail "분리 이후 업데이트: 설치 실패: $(cat "$SCRATCH/update.log")"
+bash "$UPDATE_SOURCE/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/update.log" 2>&1 || fail "분리 이후 업데이트: 설치 실패: $(cat "$SCRATCH/update.log")"
 grep -q 'UPDATE-MODULE-SENTINEL' "$TARGET_SKILL/scripts/lib/telemetry.sh" && grep -q "^REVIEWER_CONTRACT_VERSION=$((REVIEWER_CONTRACT + 1))" "$TARGET_SKILL/scripts/lib/runtime.sh" \
   || fail "분리 이후 업데이트: 대상 런타임 모듈이 갱신되지 않음"
 cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.settings-only" || fail "분리 이후 업데이트: config.sh 가 바뀜"
 grep -qF "[WARN] 기존 파일 보존: $TARGET_SKILL/config.sh" "$SCRATCH/update.log" && fail "분리 이후 업데이트: config.sh 에 대해 병합 경고(WARN)를 냄"
 grep -qF "[INFO] 기존 설정 보존: $TARGET_SKILL/config.sh" "$SCRATCH/update.log" || fail "분리 이후 업데이트: config.sh 보존 안내(INFO)가 없음"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" >/dev/null 2>&1 || fail "분리 이후 업데이트: 원래 소스로 재설치 실패"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" >/dev/null 2>&1 || fail "분리 이후 업데이트: 원래 소스로 재설치 실패"
 grep -q 'UPDATE-MODULE-SENTINEL' "$TARGET_SKILL/scripts/lib/telemetry.sh" && fail "분리 이후 업데이트: 원래 소스로 되돌리지 못함"
 echo "[OK] 4d. 분리 이후 업데이트 — 런타임 모듈 갱신·config.sh 바이트 보존·병합 경고 없음(INFO)"
 
 # ---------- 4e. 설정이 덜 채워진 설정 전용 config → 설치는 성공, 로더의 종전 가드가 사용 시점에 거부 ----------
 printf 'TEST_CMD="npm test"\nLINT_CMD="true"\n' > "$TARGET_SKILL/config.sh"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/partial-config.log" 2>&1 || fail "덜 채운 설정 전용 config: 설치 실패: $(cat "$SCRATCH/partial-config.log")"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/partial-config.log" 2>&1 || fail "덜 채운 설정 전용 config: 설치 실패: $(cat "$SCRATCH/partial-config.log")"
 set +e
 bash -c 'source "$1"' _ "$TARGET_LOADER" > "$SCRATCH/partial-load.log" 2>&1
 partial_rc=$?
@@ -592,7 +601,7 @@ echo "[OK] 4e. 덜 채운 설정 전용 config — 설치 성공·로더 가드 
 { grep -v '^TEST_CMD=\|^LINT_CMD=' "$SRC_SKILL/config.sh"
   printf "TEST_CMD='\nrun_checks() {\n    ./gradlew test\n}\nrun_checks\n'\nLINT_CMD=\"true\"\nmy_project_helper() { :; }\n"; } > "$TARGET_SKILL/config.sh"
 cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.multiline"
-bash "$SOURCE_ROOT/install.sh" "$TARGET" > "$SCRATCH/multiline.log" 2>&1 || fail "여러 줄 설정 문자열 config: 업데이트가 거부됨: $(cat "$SCRATCH/multiline.log")"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" > "$SCRATCH/multiline.log" 2>&1 || fail "여러 줄 설정 문자열 config: 업데이트가 거부됨: $(cat "$SCRATCH/multiline.log")"
 cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.multiline" || fail "여러 줄 설정 문자열 config: 업데이트가 config.sh 를 바꿈"
 grep -qF "[INFO] 기존 설정 보존: $TARGET_SKILL/config.sh" "$SCRATCH/multiline.log" || fail "여러 줄 설정 문자열 config: 보존 안내(INFO)가 없음"
 multiline_got="$(bash -c 'source "$1"; printf "%s|%s" "$TEST_CMD" "$(declare -F my_project_helper)"' _ "$TARGET_LOADER" 2>&1)" || fail "여러 줄 설정 문자열 config: 로더가 거부함: $multiline_got"
@@ -603,44 +612,97 @@ printf 'TEST_CMD="npm test"\nLINT_CMD="true"\nrender_prompt() { :; }\n' > "$TARG
 
 # ---------- 4b. 세 번째 항목(schemas) 복사 실패 → 앞 항목도 기존 상태 유지 ----------
 BROKEN_SOURCE="$SCRATCH/broken-source"
-cp -R "$SOURCE_ROOT" "$BROKEN_SOURCE"
+source_copy "$SOURCE_ROOT" "$BROKEN_SOURCE"
 printf '\n<!-- BROKEN-SOURCE-SENTINEL -->\n' >> "$BROKEN_SOURCE/.claude/skills/feature/SKILL.md"
 rm -rf "$BROKEN_SOURCE/.claude/skills/feature/schemas"
 PARTIAL_TARGET="$SCRATCH/partial"
 git init -q "$PARTIAL_TARGET"
-bash "$SOURCE_ROOT/install.sh" "$PARTIAL_TARGET" >/dev/null
-if bash "$BROKEN_SOURCE/install.sh" "$PARTIAL_TARGET" >/dev/null 2>&1; then
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$PARTIAL_TARGET" >/dev/null
+if bash "$BROKEN_SOURCE/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$PARTIAL_TARGET" >/dev/null 2>&1; then
   fail "복사 실패: schemas 없는 소스인데 성공함"
 fi
 grep -q 'BROKEN-SOURCE-SENTINEL' "$PARTIAL_TARGET/.claude/skills/feature/SKILL.md" \
   && fail "복사 실패: 뒤 항목 실패에도 앞 항목(SKILL.md)이 교체됨"
 ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 \
   && fail "복사 실패: 스테이징 잔여물 남음"
-# vendored TOON codec 의 sha256 이 VENDOR.json 과 다르면 교체 전에 [FAIL] — 기존 설치(SKILL.md·codec)는 그대로다
-VENDOR_BROKEN="$SCRATCH/vendor-broken-source"
-cp -R "$SOURCE_ROOT" "$VENDOR_BROKEN"
-printf '\n<!-- VENDOR-BROKEN-SENTINEL -->\n' >> "$VENDOR_BROKEN/.claude/skills/feature/SKILL.md"
-printf '// tampered\n' >> "$VENDOR_BROKEN/.claude/skills/feature/scripts/vendor/toon/toon.mjs"
-if bash "$VENDOR_BROKEN/install.sh" "$PARTIAL_TARGET" > "$SCRATCH/vendor-broken.log" 2>&1; then
-  fail "vendor 무결성: toon.mjs sha256 이 VENDOR.json 과 다른 소스인데 설치가 성공함"
-fi
-grep -q '^\[FAIL\] vendored TOON codec 무결성 불일치: scripts/vendor/toon/toon.mjs' "$SCRATCH/vendor-broken.log" || fail "vendor 무결성: 불일치 파일이 [FAIL] 로 보고되지 않음: $(cat "$SCRATCH/vendor-broken.log")"
-grep -q 'VENDOR-BROKEN-SENTINEL' "$PARTIAL_TARGET/.claude/skills/feature/SKILL.md" && fail "vendor 무결성: 실패했는데 SKILL.md 가 교체됨"
-cmp -s "$SOURCE_ROOT/.claude/skills/feature/scripts/vendor/toon/toon.mjs" "$PARTIAL_TARGET/.claude/skills/feature/scripts/vendor/toon/toon.mjs" \
-  || fail "vendor 무결성: 실패했는데 기존 설치의 codec 이 바뀜"
-ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 && fail "vendor 무결성: 스테이징 잔여물 남음"
-echo "[OK] 4b. 항목 일부 복사 실패·vendored codec sha 불일치 시 전체 무손상"
+# 설치기는 scripts/vendor/ 를 읽지 않는다 — 대체 안내 한 줄로 비운 vendor 파일을 바꿔도 설치는 성공하고, codec 무결성은 런타임 검증(4g)이 본다
+VENDOR_NOTE="$SCRATCH/vendor-note-source"
+source_copy "$SOURCE_ROOT" "$VENDOR_NOTE"
+printf '// tampered\n' >> "$VENDOR_NOTE/.claude/skills/feature/scripts/vendor/toon/toon.mjs"
+bash "$VENDOR_NOTE/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$PARTIAL_TARGET" > "$SCRATCH/vendor-note.log" 2>&1 \
+  || fail "vendor 미사용: scripts/vendor/toon/toon.mjs 만 다른 소스인데 설치가 실패함: $(cat "$SCRATCH/vendor-note.log")"
+grep -qi 'vendor' "$SCRATCH/vendor-note.log" && fail "vendor 미사용: 설치 출력이 vendored codec 을 언급함: $(cat "$SCRATCH/vendor-note.log")"
+ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 && fail "vendor 미사용: 스테이징 잔여물 남음"
+echo "[OK] 4b. 항목 일부 복사 실패 시 전체 무손상, 설치기는 scripts/vendor/ 를 읽지 않는다"
+
+# ---------- 4g. Rust 런타임(bin/) — --runtime-dir·cargo 빌드 성공 / cargo 없음·빌드 실패·스테이징 검증 실패·변조된 런타임은 기존 설치·config.sh·.agent-work 무손상 ----------
+RT_TARGET="$SCRATCH/runtime-target"; RT_SKILL="$RT_TARGET/.claude/skills/feature"
+git init -q "$RT_TARGET"
+rt_verify() { ( source "$SRC_SKILL/scripts/lib/runtime-artifact.sh"; runtime_artifact_verify "$1" || { echo "$RUNTIME_ARTIFACT_DETAIL" >&2; exit 1; } ); }
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$RT_TARGET" > "$SCRATCH/rt-dir.log" 2>&1 || fail "4g: --runtime-dir 설치 실패: $(cat "$SCRATCH/rt-dir.log")"
+for rt_file in feature-contract feature-codex-app-server runtime-manifest.json; do
+  cmp -s "$FEATURE_SMOKE_RUNTIME_DIR/$rt_file" "$RT_SKILL/bin/$rt_file" || fail "4g: --runtime-dir 설치의 bin/$rt_file 이 받은 런타임과 다름"
+done
+rt_verify "$RT_SKILL/bin" || fail "4g: --runtime-dir 로 설치한 bin/ 이 검증을 통과하지 못함"
+grep -q '^\[OK\] 스킬 코드 갱신: .*bin/)' "$SCRATCH/rt-dir.log" || fail "4g: --runtime-dir 설치의 교체 줄에 bin/ 이 없음"
+# 실제 cargo 빌드 경로: 소스 rust/ 를 cargo build --locked --release 로 빌드해 manifest 를 만들고 같은 검증을 거친다
+command -v cargo >/dev/null 2>&1 || fail "4g: cargo 없음 — 실제 빌드 경로 사례에는 Rust toolchain 이 PATH 에 필요하다"
+bash "$SOURCE_ROOT/install.sh" "$RT_TARGET" > "$SCRATCH/rt-cargo.log" 2>&1 || fail "4g: cargo 빌드 설치 실패: $(cat "$SCRATCH/rt-cargo.log")"
+rt_verify "$RT_SKILL/bin" || fail "4g: cargo 빌드로 설치한 bin/ 이 검증을 통과하지 못함"
+jq -e --arg lock "$(grep -A3 '^name = "toon-format"$' "$SOURCE_ROOT/rust/Cargo.lock" | sed -n 's/^checksum = "\(.*\)"$/\1/p')" \
+  '.codec.crate == "toon-format" and .codec.version == "0.7.0" and .codec.license == "MIT" and .codec.checksum == $lock and (.rustc | startswith("rustc "))' \
+  "$RT_SKILL/bin/runtime-manifest.json" >/dev/null || fail "4g: cargo 빌드 manifest 의 codec·rustc 기록 불일치: $(cat "$RT_SKILL/bin/runtime-manifest.json")"
+# 실패 사례의 전제: 사용자 설정·진행 중 산출물이 있는 기존 설치. 실패마다 스킬 파일·config.sh·.agent-work 가 바이트 단위로 그대로여야 한다
+sed -i.sedbak 's/^TEST_CMD=.*/TEST_CMD="npm test"/' "$RT_SKILL/config.sh" && rm -f "$RT_SKILL/config.sh.sedbak"
+mkdir -p "$RT_TARGET/.agent-work/reviews" && printf 'in-progress\n' > "$RT_TARGET/.agent-work/reviews/keep.txt"
+rt_snapshot() { (cd "$RT_TARGET" && find .claude .agent-work -type f -exec shasum -a 256 {} + | LC_ALL=C sort); }
+rt_snapshot > "$SCRATCH/rt-before.sha"
+rt_expect_fail() { # 라벨 기대-문구 실행-명령... — 설치가 실패하고 성공 문구 없이 기존 설치를 그대로 두어야 한다
+  local label="$1" want="$2" rc=0; shift 2
+  "$@" > "$SCRATCH/rt-fail.log" 2>&1 || rc=$?
+  [ "$rc" != 0 ] || fail "4g($label): 설치가 성공함"
+  grep -qF -- "$want" "$SCRATCH/rt-fail.log" || fail "4g($label): '$want' 안내가 없음: $(cat "$SCRATCH/rt-fail.log")"
+  ! grep -q '^\[OK\] 스킬 코드 갱신\|^\[완료' "$SCRATCH/rt-fail.log" || fail "4g($label): 실패했는데 성공 문구를 냄"
+  rt_snapshot | cmp -s - "$SCRATCH/rt-before.sha" || fail "4g($label): 실패했는데 스킬 파일·config.sh·.agent-work 가 바뀜"
+  ! ls "$RT_SKILL"/.install-stage-* >/dev/null 2>&1 || fail "4g($label): 스테이징 잔여물 남음"
+}
+# cargo 없는 PATH: cargo 가 든 디렉터리는 cargo 만 뺀 링크 디렉터리로 바꾼다(git·jq 등은 그대로 찾는다)
+RT_NOCARGO="$SCRATCH/rt-nocargo-bin"; mkdir -p "$RT_NOCARGO"; rt_path=""
+IFS=: read -r -a rt_dirs <<< "$PATH"
+for rt_dir in "${rt_dirs[@]}"; do
+  if [ -e "$rt_dir/cargo" ]; then
+    for rt_file in "$rt_dir"/*; do [ "${rt_file##*/}" = cargo ] || ln -sf "$rt_file" "$RT_NOCARGO/${rt_file##*/}"; done
+  else rt_path="$rt_path:$rt_dir"; fi
+done
+rt_expect_fail "cargo 없음" "[FAIL] cargo 없음" env PATH="$RT_NOCARGO$rt_path" bash "$SOURCE_ROOT/install.sh" "$RT_TARGET"
+# 빌드 실패: cargo build 가 실패한다
+RT_FAKE="$SCRATCH/rt-fake-bin"; mkdir -p "$RT_FAKE"
+printf '#!/usr/bin/env bash\necho "fake cargo: build error" >&2\nexit 101\n' > "$RT_FAKE/cargo"; chmod +x "$RT_FAKE/cargo"
+rt_expect_fail "빌드 실패" "[FAIL] 런타임 빌드 실패" env PATH="$RT_FAKE:$PATH" bash "$SOURCE_ROOT/install.sh" "$RT_TARGET"
+# 스테이징 검증 실패: 빌드는 끝났지만 rustc 가 다른 OS/arch 를 보고한다 → manifest target 이 호스트와 달라 교체 전에 멈춘다(소스 rust/target 은 쓰지 않는다)
+case "$(uname -m)" in arm64|aarch64) rt_other=x86_64-unknown-linux-gnu;; *) rt_other=aarch64-apple-darwin;; esac
+printf '#!/usr/bin/env bash\ncase "$1" in metadata) printf "%%s\\n" "{\\"packages\\":[{\\"name\\":\\"toon-format\\",\\"version\\":\\"0.7.0\\",\\"license\\":\\"MIT\\"}]}";; esac\nexit 0\n' > "$RT_FAKE/cargo"
+printf '#!/usr/bin/env bash\ncase "$1" in -vV) echo "host: %s";; *) echo "rustc 0.0.0 (fake)";; esac\n' "$rt_other" > "$RT_FAKE/rustc"; chmod +x "$RT_FAKE/rustc"
+rt_expect_fail "스테이징 검증 실패" "[FAIL] 런타임 검증 실패(RUNTIME_ARTIFACT_INVALID): target:" env PATH="$RT_FAKE:$PATH" bash "$SOURCE_ROOT/install.sh" "$RT_TARGET"
+# --runtime-dir 의 바이너리 한 바이트 변조 / manifest 변조(abi)
+RT_BAD="$SCRATCH/rt-bad-binary"; mkdir -p "$RT_BAD" && cp -p "$FEATURE_SMOKE_RUNTIME_DIR"/* "$RT_BAD/"
+printf 'X' | dd of="$RT_BAD/feature-contract" bs=1 seek=100 conv=notrunc 2>/dev/null
+rt_expect_fail "변조된 바이너리" "RUNTIME_ARTIFACT_INVALID): sha256:" bash "$SOURCE_ROOT/install.sh" --runtime-dir "$RT_BAD" "$RT_TARGET"
+RT_BADM="$SCRATCH/rt-bad-manifest"; mkdir -p "$RT_BADM" && cp -p "$FEATURE_SMOKE_RUNTIME_DIR"/* "$RT_BADM/"
+jq '.abi = 2' "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json" > "$RT_BADM/runtime-manifest.json"
+rt_expect_fail "변조된 manifest" "RUNTIME_ARTIFACT_INVALID): abi:" bash "$SOURCE_ROOT/install.sh" --runtime-dir "$RT_BADM" "$RT_TARGET"
+echo "[OK] 4g. Rust 런타임 — --runtime-dir·cargo 빌드 설치 / cargo 없음·빌드 실패·스테이징 검증 실패·변조 런타임은 기존 설치·config.sh·.agent-work 무손상"
 
 # ---------- 4c. 참조 문서(references/) — 구버전 설치 업데이트 / 소스 누락 시 실패 / 러너의 시작 거부 ----------
 # (a) references/ 가 없던 구버전 설치(긴 단일 SKILL.md)의 업데이트: references/ 가 새로 배포되고 SKILL.md 가 진입 문서로 교체된다. 사용자 설정은 보존.
 REF_TARGET="$SCRATCH/ref-update"
 git init -q "$REF_TARGET"
-bash "$SOURCE_ROOT/install.sh" "$REF_TARGET" >/dev/null
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REF_TARGET" >/dev/null
 REF_SKILL="$REF_TARGET/.claude/skills/feature"
 rm -rf "$REF_SKILL/references"; printf '# 구버전 단일 문서 OLD-SKILL-SENTINEL\n' > "$REF_SKILL/SKILL.md"
 sed -i.sedbak 's/^TEST_CMD=.*/TEST_CMD="npm test"/' "$REF_SKILL/config.sh" && rm -f "$REF_SKILL/config.sh.sedbak"
 printf '# 프로젝트 커스텀 규칙\n' >> "$REF_TARGET/.claude/hooks/core_rules.md"
-bash "$SOURCE_ROOT/install.sh" "$REF_TARGET" > "$SCRATCH/ref-update.log" 2>&1 || fail "references 업데이트: 구버전 설치 업데이트 실패: $(cat "$SCRATCH/ref-update.log")"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REF_TARGET" > "$SCRATCH/ref-update.log" 2>&1 || fail "references 업데이트: 구버전 설치 업데이트 실패: $(cat "$SCRATCH/ref-update.log")"
 for ref in $refs_in_skill; do
   cmp -s "$SRC_SKILL/references/$ref" "$REF_SKILL/references/$ref" || fail "references 업데이트: 구버전 설치에 references/$ref 가 배포되지 않음"
 done
@@ -648,14 +710,14 @@ grep -q 'OLD-SKILL-SENTINEL' "$REF_SKILL/SKILL.md" && fail "references 업데이
 grep -q 'npm test' "$REF_SKILL/config.sh" && grep -q '커스텀 규칙' "$REF_TARGET/.claude/hooks/core_rules.md" || fail "references 업데이트: 사용자 설정(config.sh·core_rules.md)이 보존되지 않음"
 # 설치된 references/ 에 남은 낡은 파일은 교체로 사라진다(디렉터리 단위 교체 — 옛 버전 문서가 섞여 남지 않는다)
 printf 'stale\n' > "$REF_SKILL/references/stale-old.md"
-bash "$SOURCE_ROOT/install.sh" "$REF_TARGET" >/dev/null 2>&1 || fail "references 업데이트: 재설치 실패"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REF_TARGET" >/dev/null 2>&1 || fail "references 업데이트: 재설치 실패"
 [ ! -e "$REF_SKILL/references/stale-old.md" ] || fail "references 업데이트: 옛 참조 문서가 섞여 남음"
 # (b) 소스에 참조 문서 하나가 없으면: 설치 실패, 성공 메시지 없음, 기존 설치 무손상(SKILL.md·references 그대로)
 REF_BROKEN="$SCRATCH/ref-broken-source"
-cp -R "$SOURCE_ROOT" "$REF_BROKEN"
+source_copy "$SOURCE_ROOT" "$REF_BROKEN"
 printf '\n<!-- REF-BROKEN-SENTINEL -->\n' >> "$REF_BROKEN/.claude/skills/feature/SKILL.md"
 rm -f "$REF_BROKEN/.claude/skills/feature/references/exit-states-resume.md"
-if bash "$REF_BROKEN/install.sh" "$REF_TARGET" > "$SCRATCH/ref-broken.log" 2>&1; then fail "references 누락: 참조 문서가 빠진 소스인데 설치가 성공함"; fi
+if bash "$REF_BROKEN/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REF_TARGET" > "$SCRATCH/ref-broken.log" 2>&1; then fail "references 누락: 참조 문서가 빠진 소스인데 설치가 성공함"; fi
 grep -q 'references/exit-states-resume.md' "$SCRATCH/ref-broken.log" || fail "references 누락: 누락된 문서 이름이 보고되지 않음: $(cat "$SCRATCH/ref-broken.log")"
 grep -q '\[완료' "$SCRATCH/ref-broken.log" && fail "references 누락: 실패했는데 성공 메시지를 출력함"
 grep -q 'REF-BROKEN-SENTINEL' "$REF_SKILL/SKILL.md" && fail "references 누락: 실패했는데 SKILL.md 가 교체됨"
@@ -663,10 +725,10 @@ grep -q 'REF-BROKEN-SENTINEL' "$REF_SKILL/SKILL.md" && fail "references 누락: 
 ls "$REF_SKILL"/.install-stage-* >/dev/null 2>&1 && fail "references 누락: 스테이징 잔여물 남음"
 # references/ 디렉터리 전체가 없는 소스·빈 참조 문서도 같은 실패
 rm -rf "$REF_BROKEN/.claude/skills/feature/references"
-if bash "$REF_BROKEN/install.sh" "$REF_TARGET" > "$SCRATCH/ref-broken2.log" 2>&1; then fail "references 누락: references/ 없는 소스인데 설치가 성공함"; fi
+if bash "$REF_BROKEN/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REF_TARGET" > "$SCRATCH/ref-broken2.log" 2>&1; then fail "references 누락: references/ 없는 소스인데 설치가 성공함"; fi
 grep -q '\[완료' "$SCRATCH/ref-broken2.log" && fail "references 누락: references/ 없는 소스에서 성공 메시지를 출력함"
 cp -R "$SRC_SKILL/references" "$REF_BROKEN/.claude/skills/feature/references"; : > "$REF_BROKEN/.claude/skills/feature/references/impl-docs.md"
-if bash "$REF_BROKEN/install.sh" "$REF_TARGET" > "$SCRATCH/ref-broken3.log" 2>&1; then fail "references 누락: 빈 참조 문서인데 설치가 성공함"; fi
+if bash "$REF_BROKEN/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REF_TARGET" > "$SCRATCH/ref-broken3.log" 2>&1; then fail "references 누락: 빈 참조 문서인데 설치가 성공함"; fi
 grep -q 'references/impl-docs.md' "$SCRATCH/ref-broken3.log" || fail "references 누락: 빈 참조 문서가 보고되지 않음"
 # (c) 설치 뒤 참조 문서가 사라진 대상: 러너가 어떤 단계도 시작하지 않고 exit 1 로 누락을 드러낸다(부트스트랩·finalize 포함, .agent-work 미생성)
 sed -i.sedbak 's/^LINT_CMD=.*/LINT_CMD="true"/' "$REF_SKILL/config.sh" && rm -f "$REF_SKILL/config.sh.sedbak"
@@ -690,7 +752,7 @@ git init -q "$WRONG_EVENT_TARGET"
 mkdir -p "$WRONG_EVENT_TARGET/.claude"
 jq -n '{hooks: {UserPromptSubmit: [{hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/hooks/pre_bash_guard.sh"}]}]}}' \
   > "$WRONG_EVENT_TARGET/.claude/settings.json"
-wrong_event_output="$(bash "$SOURCE_ROOT/install.sh" "$WRONG_EVENT_TARGET")"
+wrong_event_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$WRONG_EVENT_TARGET")"
 grep -q 'PreToolUse 에 pre_bash_guard.sh 미등록' <<< "$wrong_event_output" \
   || fail "훅 이벤트 검사: 잘못된 이벤트 등록을 설치됨으로 오판"
 echo "[OK] 5. 훅 이벤트 단위 검사"
@@ -701,7 +763,7 @@ git init -q "$FAKE_COMMAND_TARGET"
 mkdir -p "$FAKE_COMMAND_TARGET/.claude"
 jq -n '{hooks: {PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "echo disabled pre_bash_guard.sh"}]}]}}' \
   > "$FAKE_COMMAND_TARGET/.claude/settings.json"
-fake_command_output="$(bash "$SOURCE_ROOT/install.sh" "$FAKE_COMMAND_TARGET")"
+fake_command_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$FAKE_COMMAND_TARGET")"
 grep -q 'PreToolUse 에 pre_bash_guard.sh 미등록' <<< "$fake_command_output" \
   || fail "훅 command 검사: 비활성 문자열(echo disabled ...)을 설치됨으로 오판"
 echo "[OK] 5b. 가짜 command 문자열 미등록 판정"
@@ -712,7 +774,7 @@ git init -q "$LEGACY_HOOK_TARGET"
 mkdir -p "$LEGACY_HOOK_TARGET/.claude"
 jq -n '{hooks: {UserPromptSubmit: [{hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/hooks/inject_core_rules.sh"}]}]}}' \
   > "$LEGACY_HOOK_TARGET/.claude/settings.json"
-legacy_hook_output="$(bash "$SOURCE_ROOT/install.sh" "$LEGACY_HOOK_TARGET")"
+legacy_hook_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$LEGACY_HOOK_TARGET")"
 grep -q '레거시 inject_core_rules.sh' <<< "$legacy_hook_output" \
   || fail "훅 마이그레이션: 레거시 core rules 주입 훅 교체 경고 누락"
 grep -q 'inject_conventions.sh로 교체' <<< "$legacy_hook_output" \
@@ -725,7 +787,7 @@ git init -q "$LEGACY_CONV_TARGET"
 mkdir -p "$LEGACY_CONV_TARGET/.claude/hooks"
 printf '%s\n' '#!/bin/bash' 'CONVENTIONS_FILE="$CLAUDE_PROJECT_DIR/conventions.md"' '[ -f "$CONVENTIONS_FILE" ] && cat "$CONVENTIONS_FILE"' 'exit 0' \
   > "$LEGACY_CONV_TARGET/.claude/hooks/inject_conventions.sh"
-legacy_conv_output="$(bash "$SOURCE_ROOT/install.sh" "$LEGACY_CONV_TARGET")"
+legacy_conv_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$LEGACY_CONV_TARGET")"
 grep -q 'inject_conventions.sh 가 구버전(매 턴 주입)' <<< "$legacy_conv_output" || fail "훅 마이그레이션: 구버전 conventions 훅 경고 누락"
 [ -f "$LEGACY_CONV_TARGET/.claude/hooks/inject_conventions.sh.new" ] || fail "훅 마이그레이션: inject_conventions.sh.new 미생성"
 grep -q 'FEATURE_ROLE_CHILD' "$LEGACY_CONV_TARGET/.claude/hooks/inject_conventions.sh.new" || fail "훅 마이그레이션: .new 가 새 훅이 아님"
@@ -739,7 +801,7 @@ git init -q "$COMPACT_HOOK_TARGET"
 mkdir -p "$COMPACT_HOOK_TARGET/.claude"
 jq 'del(.hooks.SessionStart)' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
 cp "$COMPACT_HOOK_TARGET/.claude/settings.json" "$SCRATCH/compact-settings.before"
-compact_hook_output="$(bash "$SOURCE_ROOT/install.sh" "$COMPACT_HOOK_TARGET")"
+compact_hook_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET")"
 grep -q 'SessionStart 에 compact_recovery.sh 미등록' <<< "$compact_hook_output" || fail "SessionStart 훅 검사: 미등록 상태를 조용히 정상으로 보고함"
 grep -q '"matcher": "compact"' <<< "$compact_hook_output" || fail "SessionStart 훅 검사: 추가할 항목(matcher compact)이 안내되지 않음"
 grep -q '수동 병합 필요' <<< "$compact_hook_output" || fail "SessionStart 훅 검사: 수동 병합 필요로 마무리되지 않음"
@@ -747,21 +809,21 @@ grep -q 'UserPromptSubmit 에\|PreToolUse 에' <<< "$compact_hook_output" && fai
 cmp -s "$COMPACT_HOOK_TARGET/.claude/settings.json" "$SCRATCH/compact-settings.before" || fail "SessionStart 훅 검사: 기존 settings.json 을 수정함"
 [ -x "$COMPACT_HOOK_TARGET/.claude/hooks/compact_recovery.sh" ] || fail "SessionStart 훅 검사: 훅 스크립트가 설치되지 않음"
 cp "$SOURCE_ROOT/.claude/settings.json" "$COMPACT_HOOK_TARGET/.claude/settings.json"
-bash "$SOURCE_ROOT/install.sh" "$COMPACT_HOOK_TARGET" | grep -q 'WARN' && fail "SessionStart 훅 검사: 등록돼 있는데 WARN 발생"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET" | grep -q 'WARN' && fail "SessionStart 훅 검사: 등록돼 있는데 WARN 발생"
 # command 는 같지만 matcher 가 compact 가 아니면(startup 등) 압축 뒤에 실행되지 않는다 — 등록으로 인정하지 않는다
 jq '.hooks.SessionStart[0].matcher = "startup"' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
 cp "$COMPACT_HOOK_TARGET/.claude/settings.json" "$SCRATCH/compact-settings.before"
-wrong_matcher_output="$(bash "$SOURCE_ROOT/install.sh" "$COMPACT_HOOK_TARGET")"
+wrong_matcher_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET")"
 grep -q 'SessionStart 에 compact_recovery.sh 가 있지만 matcher 가 "compact" 가 아닙니다' <<< "$wrong_matcher_output" || fail "SessionStart 훅 검사: matcher=startup 등록을 정상으로 판정함"
 grep -q '"matcher": "compact"' <<< "$wrong_matcher_output" && grep -q '수동 병합 필요' <<< "$wrong_matcher_output" || fail "SessionStart 훅 검사: 잘못된 matcher 에 올바른 항목·수동 병합 안내가 없음"
 cmp -s "$COMPACT_HOOK_TARGET/.claude/settings.json" "$SCRATCH/compact-settings.before" || fail "SessionStart 훅 검사: 잘못된 matcher 의 settings.json 을 수정함"
 # matcher 가 없는 SessionStart 등록도 같다(모든 source 에서 실행 — 훅이 스스로 걸러 내지만 의도한 등록이 아니다)
 jq 'del(.hooks.SessionStart[0].matcher)' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
-no_matcher_output="$(bash "$SOURCE_ROOT/install.sh" "$COMPACT_HOOK_TARGET")"
+no_matcher_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET")"
 grep -q 'matcher 가 "compact" 가 아닙니다' <<< "$no_matcher_output" || fail "SessionStart 훅 검사: matcher 없는 등록을 정상으로 판정함"
 # compact 를 포함한 대안 목록 matcher 는 등록으로 인정한다
 jq '.hooks.SessionStart[0].matcher = "resume|compact"' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
-bash "$SOURCE_ROOT/install.sh" "$COMPACT_HOOK_TARGET" | grep -q 'WARN' && fail "SessionStart 훅 검사: compact 를 포함한 matcher 인데 WARN 발생"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET" | grep -q 'WARN' && fail "SessionStart 훅 검사: compact 를 포함한 matcher 인데 WARN 발생"
 echo "[OK] 5e. SessionStart(compact) 훅 미등록·잘못된 matcher 안내 + settings.json 불변"
 
 # ---------- 6. .gitignore 중복 방지 ----------
@@ -770,7 +832,7 @@ duplicate_count="$(grep -c '^\.agent-work/$' "$TARGET/.gitignore")"
 NO_NEWLINE_TARGET="$SCRATCH/no-newline-gitignore"
 git init -q "$NO_NEWLINE_TARGET"
 printf 'docs/' > "$NO_NEWLINE_TARGET/.gitignore"
-bash "$SOURCE_ROOT/install.sh" "$NO_NEWLINE_TARGET" >/dev/null
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$NO_NEWLINE_TARGET" >/dev/null
 [ "$(sed -n '1p' "$NO_NEWLINE_TARGET/.gitignore")" = 'docs/' ] || fail ".gitignore: 기존 마지막 줄이 변경됨"
 [ "$(sed -n '2p' "$NO_NEWLINE_TARGET/.gitignore")" = '.agent-work/' ] || fail ".gitignore: 줄바꿈 없이 항목이 이어 붙음"
 echo "[OK] 6. .gitignore 중복·줄바꿈 보존"
@@ -809,7 +871,7 @@ echo "[OK] 7. 삭제 가드 (pre_bash_guard / worker_guard)"
 LOG_TARGET="$SCRATCH/logging"
 LOG_SKILL="$LOG_TARGET/.claude/skills/feature"
 git init -q "$LOG_TARGET"
-bash "$SOURCE_ROOT/install.sh" "$LOG_TARGET" >/dev/null
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$LOG_TARGET" >/dev/null
 sed -i.sedbak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s/^CLAUDE_BIN=.*/CLAUDE_BIN="true"/' "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
 sed -i.sedbak 's/^CODEX_BACKEND=.*/CODEX_BACKEND="legacy_exec"/; s/^CODEX_BIN=.*/CODEX_BIN="true"/' "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
 sed -i.sedbak 's/^TEST_CMD=.*/TEST_CMD="true"/' "$LOG_SKILL/config.sh" && rm -f "$LOG_SKILL/config.sh.sedbak"
@@ -1107,7 +1169,7 @@ REVIEW_TARGET="$SCRATCH/review"
 REVIEW_SKILL="$REVIEW_TARGET/.claude/skills/feature"
 REVIEW_SIDE="$SCRATCH/review.side"; mkdir -p "$REVIEW_SIDE"
 git init -q "$REVIEW_TARGET"
-bash "$SOURCE_ROOT/install.sh" "$REVIEW_TARGET" >/dev/null
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$REVIEW_TARGET" >/dev/null
 chmod -x "$REVIEW_TARGET/feature-live"
 # 가짜 claude: FAKE_REVIEW 파일을 structured_output 으로 감싸 출력 (카운터·픽스처는 저장소 밖 — 지문 보호)
 printf '%s\n' \
@@ -1290,7 +1352,7 @@ grep -q 'claude 실행 실패' "$REVIEW_SIDE/run-stagefail.log" && fail "index �
 (cd "$REVIEW_TARGET" && git restore --staged src/b.txt)
 # 11c-2 워커: 가짜 codex 가 git add 후 (a) 정상 JSON + exit 0, (b) exit 7. 둘 다 러너가 index 변경으로 중단하고 복구하지 않는다
 WIDX_TARGET="$SCRATCH/worker-index"; WIDX_SKILL="$WIDX_TARGET/.claude/skills/feature"; WIDX_SIDE="$SCRATCH/worker-index.side"; mkdir -p "$WIDX_SIDE"
-git init -q "$WIDX_TARGET"; bash "$SOURCE_ROOT/install.sh" "$WIDX_TARGET" >/dev/null; chmod -x "$WIDX_TARGET/feature-live"
+git init -q "$WIDX_TARGET"; bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$WIDX_TARGET" >/dev/null; chmod -x "$WIDX_TARGET/feature-live"
 mkdir -p "$WIDX_TARGET/src" "$WIDX_TARGET/.agent-work/reviews"
 printf 'base\n' > "$WIDX_TARGET/src/w.txt"
 (cd "$WIDX_TARGET" && git add -A && git -c user.email=t@t -c user.name=t commit -qm base)
@@ -1332,7 +1394,7 @@ echo "[OK] 11c. index 변경 + CLI 실패 → index 변경 우선 보고 (수정
 # exact files 범위(src/w.txt)만 쓰므로 범위 밖 파일·기준선 변경은 승인 지문에 잡히지 않는다. 가드가 없으면 두 번째 실행에서
 # 테스트만 통과하면 run_worker·리뷰 루프를 거치지 않고 DONE 이 된다.
 VFIX_TARGET="$SCRATCH/verify-fix"; VFIX_SKILL="$VFIX_TARGET/.claude/skills/feature"; VFIX_SIDE="$SCRATCH/verify-fix.side"; mkdir -p "$VFIX_SIDE"
-git init -q "$VFIX_TARGET"; bash "$SOURCE_ROOT/install.sh" "$VFIX_TARGET" >/dev/null; chmod -x "$VFIX_TARGET/feature-live"
+git init -q "$VFIX_TARGET"; bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$VFIX_TARGET" >/dev/null; chmod -x "$VFIX_TARGET/feature-live"
 mkdir -p "$VFIX_TARGET/src" "$VFIX_TARGET/.agent-work/reviews"
 printf 'base\n' > "$VFIX_TARGET/src/w.txt"; printf 'other\n' > "$VFIX_TARGET/src/other.txt"
 (cd "$VFIX_TARGET" && git add -A && git -c user.email=t@t -c user.name=t commit -qm base)
@@ -1399,7 +1461,7 @@ echo "[OK] 11d. verify worker-fix 기준선 변조 → 미복구 재진입은 �
 
 # ---------- 12. 유료 회귀 승인 게이트 (실제 LLM 호출 없음) ----------
 GATE_SOURCE="$SCRATCH/gate-source"
-cp -R "$SOURCE_ROOT" "$GATE_SOURCE"
+source_copy "$SOURCE_ROOT" "$GATE_SOURCE"
 : > "$GATE_SOURCE/tests/regression.config.sh"   # 저장소의 회귀 전용 설정이 아래 CHANGE_ME 정지를 덮어 실제 호출로 넘어가지 않게 비워 고정한다
 rm -f "$GATE_SOURCE/.claude/ALLOW_REAL_LLM_REGRESSION"
 for script in reviewer-regression.sh validator-regression.sh; do
@@ -1576,7 +1638,7 @@ for phrase in '행동하기 전에 그 파일을 Read 로 읽고' '파일이 없
               'DESIGN_MISSING' 'IMPL_DOCS_MISSING' 'ASK_USER' 'DEADLOCK' 'MAX_ROUNDS' 'UNDECIDED' 'REVIEW_DOC_GAP' 'UNIT' 'DONE' '--finalize' 'USER_RESOLVED' 'ENV_ERROR' \
               '--contract-draft' 'contract-draft.toon' 'decisions.jsonl' 'contract-state.json' 'Concise English' 'request.amendments' \
               'CONTRACT_DRAFT_INVALID' 'CONTRACT_INVALID' 'DECISION_JOURNAL_INVALID' 'CONTRACT_TAMPERED' 'DECISION_JOURNAL_TAMPERED' 'REQUEST_SOURCE_CHANGED' \
-              'LEGACY_FEATURE_CONTRACT' 'DESIGNER_CANDIDATE_REJECTED' 'UNIT_TEST_COMMAND_INVALID' 'NODE_UNAVAILABLE' 'CONTRACT_CODEC_INTEGRITY'; do
+              'LEGACY_FEATURE_CONTRACT' 'DESIGNER_CANDIDATE_REJECTED' 'UNIT_TEST_COMMAND_INVALID' 'RUNTIME_ARTIFACT_INVALID'; do
   grep -Fq -- "$phrase" "$ENTRY" || fail "SKILL.md 진입 문서에 필수 항목 누락: '$phrase'"
 done
 # (d) 러너가 내는 모든 NEED_USER/NEED_DOCS reason 이 참조 문서에 설명돼 있다(요약 편집으로 종료 사유가 문서에서 사라지지 않게)
@@ -1618,7 +1680,7 @@ long_lines="$(LC_ALL=C awk -v max="$MAX_DOC_LINE_BYTES" 'length($0) > max { prin
 heading_count() { # file marker — 펜스 밖 ##·### 제목 중 marker 를 담은 줄 수
   awk -v m="$2" '/^[ \t]*(```|~~~)/ { f = !f; next } !f && /^###? / && index($0, m) { n++ } END { print n + 0 }' "$1"
 }
-for r in $runner_reasons ASK_USER DEADLOCK MAX_ROUNDS ENV_ERROR DESIGNER_CANDIDATE_REJECTED NODE_UNAVAILABLE CONTRACT_CODEC_INTEGRITY; do
+for r in $runner_reasons ASK_USER DEADLOCK MAX_ROUNDS ENV_ERROR DESIGNER_CANDIDATE_REJECTED RUNTIME_ARTIFACT_INVALID; do
   grep -q "^### .*\`$r\`" "$REFS/exit-states-resume.md" || fail "참조 문서 계약: exit-states-resume.md 에 '$r' 절 제목이 없음"
   [ "$(heading_count "$REFS/exit-states-resume.md" "\`$r\`")" = 1 ] || fail "참조 문서 계약: exit-states-resume.md 에서 '$r' 를 담은 ##·### 제목이 정확히 하나가 아님(러너가 절 범위를 못 정한다)"
 done
@@ -1639,13 +1701,13 @@ for r in SCOPE_MISSING DECISION_SCOPE_REQUIRED DECISION_UNITS_INVALID; do
   ! grep -rqF -- "$r" "$SRC_SKILL/scripts" "$ENTRY" || fail "없앤 사유 '$r' 가 러너 스크립트·SKILL.md 에 남음"
   [ "$(heading_count "$REFS/exit-states-resume.md" "\`$r\`")" = 0 ] || fail "없앤 사유 '$r' 의 절이 exit-states-resume.md 에 남음"
 done
-# (i) 버전 상수와 스키마 schema_version 이 같다(검증자·리뷰어 출력 스키마, 계약 스키마 ↔ feature-contract.mjs version)
+# (i) 버전 상수와 스키마 schema_version 이 같다(검증자·리뷰어 출력 스키마, 계약 스키마 ↔ 계약 명령 bin/feature-contract version)
 [ "$(jq -c '.properties.schema_version.enum' "$SRC_SKILL/schemas/spec-review.schema.json")" = "[$VALIDATOR_CONTRACT]" ] \
   || fail "버전: spec-review.schema.json schema_version enum 이 VALIDATOR_CONTRACT_VERSION($VALIDATOR_CONTRACT)과 다름"
 [ "$(jq -c '.properties.schema_version.enum' "$SRC_SKILL/schemas/impl-review.schema.json")" = "[$REVIEWER_CONTRACT]" ] \
   || fail "버전: impl-review.schema.json schema_version enum 이 REVIEWER_CONTRACT_VERSION($REVIEWER_CONTRACT)과 다름"
-[ "$(jq -r '.properties.schema_version.const' "$SRC_SKILL/schemas/feature-contract.schema.json")" = "$("${CODEX_APP_SERVER_NODE_BIN:-node}" "$SRC_SKILL/scripts/feature-contract.mjs" version | jq -r '.schema_version')" ] \
-  || fail "버전: feature-contract.schema.json schema_version 이 feature-contract.mjs version 과 다름"
+[ "$(jq -r '.properties.schema_version.const' "$SRC_SKILL/schemas/feature-contract.schema.json")" = "$("$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" version | jq -r '.schema_version')" ] \
+  || fail "버전: feature-contract.schema.json schema_version 이 bin/feature-contract version 과 다름"
 # (j) 구 Markdown 계약 파일명(request.md·design.md·implementation.md·approach.md·decisions.md)이 스킬 스크립트에서 사라졌다(코드·주석 모두).
 #     허용 목록: legacy 감지 목록 1곳(lib/contract/feature-contract.sh 의 contract_legacy_detected) · scripts/lib/runtime.sh 머리의 계약 버전 이력 주석.
 runtime_history_end="$(grep -n '^FEATURE_RUNTIME_CONTRACT_VERSION=' "$SRC_SKILL/scripts/lib/runtime.sh" | cut -d: -f1)"

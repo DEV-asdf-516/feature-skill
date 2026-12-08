@@ -20,7 +20,8 @@
 #   E. R18 : 세대 교체 — 유효한 worker-handoff.json 뒤에는 NEW Agent 요청, 재실행 pass 가 handoff 의 source tree 대조에 걸리지 않음. handoff 변조 → WORKER_SESSION_MISMATCH(새 Agent 없음).
 #   F. R17 : 원장이 다른 메인 세션에 결속 → WORKER_SESSION_MISMATCH, 요청 미발행.
 #   G. R27 : backend 필드 없는(= claude -p 로 시작한) 저널 → WORKER_SESSION_MISMATCH, 묵시적 마이그레이션 없음.
-#   H. 워커 실행 중 정본(그 unit closure 레코드)·사용자 결정 원장 변경 → NATIVE_STALE_REQUEST(입력 지문 대조 — 재실행 pass 는 프롬프트를 다시 조립하지 않는다).
+#   H. 워커 실행 중 정본(그 unit closure 레코드)·사용자 결정 원장 변경 → impl 합의 무효이므로 NATIVE_PENDING_CONTRACT_STALE(재합의 게이트 우회 없음, 결과 미수용).
+#      합의 입력이 아닌 변경(검사 설정 등)은 K·L 이 수용 직전 입력 지문 대조(NATIVE_STALE_REQUEST)로 본다.
 #   I. 워커 요청 대기 중 WORKER_MODEL 을 codex 모델로 변경 → NATIVE_PENDING_BACKEND_CHANGED, CLI 0회, 설정 원복 시 같은 요청 수용.
 #   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 400000·바로 아래 값은 유지)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치·반복 시 중복 교체 없음/완료 직후 중단/외부 tree 변경/완료 tree 증거 없음/저널 대체/부모 세션 변경/계약 변경/원장 상세 불일치)·정상 완료 경계의 원장 불일치·다른 메인 세션의 재실행 pass·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
 #   M. 구현 후 미결정(UNDECIDED) → 체크포인트 정리 뒤 검증자·디자이너 0회로 같은 Agent RESUME(규칙·문맥 full), 결과 수용 → DONE.
@@ -28,6 +29,7 @@
 # check-fix·review-gap 호출 지점의 native 재실행 pass 는 tests/smoke-native-pipeline.sh 가 실행한다.
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-worker-$$"

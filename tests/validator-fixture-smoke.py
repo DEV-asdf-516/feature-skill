@@ -2,6 +2,7 @@
 """Paid calls 없이 fixture 입력과 gate/full 일대일 비교를 검증한다."""
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,17 +10,17 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'tests/validator-cases'
-MJS = ROOT / '.claude/skills/feature/scripts/feature-contract.mjs'
+FC_BIN = Path(os.environ.get('FEATURE_SMOKE_RUNTIME_DIR') or ROOT / '.claude/skills/feature/bin') / 'feature-contract'   # 스테이징된 Rust 런타임(tests/run-smokes.sh)
 FEATURE_ID = 'validator-case'   # tests/validator-regression.sh 의 VALIDATOR_FEATURE_ID
 
 
 def decode(path):
-    return json.loads(subprocess.run(['node', str(MJS), 'decode', str(path)], capture_output=True, text=True, check=True).stdout)
+    return json.loads(subprocess.run([str(FC_BIN), 'decode', str(path)], capture_output=True, text=True, check=True).stdout)
 
 
 def contract_check(case, path, stage):
     """사례 디렉터리를 worktree 로 보고 계약 검사기를 돌린다(근거 줄 범위·verbatim·TRACE 포함). 진단이 없으면 빈 문자열."""
-    run = subprocess.run(['node', str(MJS), 'check', '--stage', stage, '--feature-id', FEATURE_ID, '--worktree', str(case),
+    run = subprocess.run([str(FC_BIN), 'check', '--stage', stage, '--feature-id', FEATURE_ID, '--worktree', str(case),
                           '--request-txt', str(case / 'input/request.txt'), '--journal', str(case / 'input/decisions.jsonl'), '/dev/stdin'],
                          input=json.dumps(decode(path)), capture_output=True, text=True)
     return '' if run.returncode == 0 else run.stdout + run.stderr
@@ -214,7 +215,7 @@ def main():
                 assert (aw / rel).is_file(), (case, rel)
             contract = decode(aw / 'contract.toon')
             assert contract['feature_id'] == fid and contract['stage'] == 'IMPL' and len(contract['units']) == 1, case
-            run = subprocess.run(['node', str(MJS), 'check', '--stage', 'IMPL', '--feature-id', fid, '--worktree', str(case / 'base'),
+            run = subprocess.run([str(FC_BIN), 'check', '--stage', 'IMPL', '--feature-id', fid, '--worktree', str(case / 'base'),
                                   '--request-txt', str(aw / 'request.txt'), '--journal', str(aw / 'decisions.jsonl'), '/dev/stdin'],
                                  input=json.dumps(contract), capture_output=True, text=True)
             assert run.returncode == 0, (case, run.stdout + run.stderr)

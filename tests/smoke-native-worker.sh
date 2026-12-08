@@ -64,7 +64,7 @@ run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "A: verify worker-fix 수�
 jq -e '(.by_unit | .["01-intake"].invocations == 1 and .["02-drop"].invocations == 1 and .["03-reassign"].invocations == 1)
   and .by_worker_generation["1"].invocations == 4 and has("cache_write") and (.by_worker_generation["1"] | has("cache_write") and has("context_peak_max") and has("num_turns_unobserved_invocations"))' \
   .agent-work/usage-summary.json >/dev/null || fail "A: usage-summary.json 의 by_unit·by_worker_generation·cache_write 가 맞지 않음: $(jq -c '{by_unit, by_worker_generation}' .agent-work/usage-summary.json)"
-jq -e '.version == 3 and (.worker_sessions.generations | length == 1 and .[0].generation == 1 and .[0].invocations == 4)
+jq -e '.version == 4 and (.worker_sessions.generations | length == 1 and .[0].generation == 1 and .[0].invocations == 4)
   and ([.worker_sessions.units[].unit_id] == ["01-intake","02-drop","03-reassign"]) and .worker_sessions.rotations == []' .agent-work/post-run-report.json >/dev/null \
   || fail "A: post-run-report.json 의 버전·worker_sessions 가 맞지 않음: $(jq -c '{version, worker_sessions}' .agent-work/post-run-report.json)"
 # 세대 묶음은 native 워커 행뿐이라 api_requests 는 그 묶음의 num_turns 그대로다. 수용된 워커 호출 4건은 accepted 로 분류된다
@@ -265,8 +265,8 @@ g3_ev() { jq -n '[$ARGS.positional[] | capture("^(?<path>.+):L(?<a>[0-9]+)-L(?<b
 jq --argjson e1 "$(g3_ev docs/ref.txt:L1-L3 docs/ref.txt:L20-L22 docs/ref.txt:L30-L31 docs/ref.txt:L32-L33)" \
    --argjson e2 "$(g3_ev docs/ref.txt:L20-L22 docs/ref.txt:L10-L12 docs/ref.txt:L32-L33 src/u02.txt:L1-L1)" --argjson e3 "$(g3_ev docs/ref.txt:L1-L3)" \
    '.approach.decisions[0].evidence = $e1 | .approach.decisions[1].evidence = $e2 | .approach.decisions[2].evidence = $e3' "$TMP/contract.before-g3" > "$TMP/contract.g3.json"
-contract_accept_file "$TMP/contract.g3.json"
-reset_tree; consensus_pass
+reset_tree; contract_accept_file "$TMP/contract.g3.json"
+consensus_pass
 refs_of() { grep -o '^--- [^ ]* \[cited' "$1" | sed 's/^--- //; s/ \[cited$//' | paste -sd' ' -; }   # payload 에 본문이 실린 블록 key(순서대로)
 omits_of() { sed -n '/^\[BLOCKS ALREADY DELIVERED IN THIS SESSION/,/^$/p' "$1" | grep '^- ' | sed 's/^- //; s/ (sha [0-9a-f]*)$//' | paste -sd' ' -; }
 reset_tree; touch "$MOCK_STATE/fail-test-01" "$MOCK_STATE/fail-test-02"

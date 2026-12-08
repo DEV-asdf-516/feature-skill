@@ -9,7 +9,7 @@
 # 사례:
 #   1. 결함 재현: 완료 unit 2개 + 리뷰 DEADLOCK. 옛 경로(원장에 scope=impl USER_DECISION)는 impl 지문·unit 영향 확정을 바꾼다(사본에서 확인 + 새 게이트의 사전 차단).
 #      새 경로(FIX)는 design/impl 지문·consensus 체크포인트·done.json 불변, 검증자·디자이너·워커 0회, 수정자부터 → 리뷰 APPROVE → verify → DONE
-#   2. 복수 결정: DISPUTE 만 → 수정자 0회, 리뷰어가 근거를 받아 재판정. FIX+DISPUTE → 수정자는 FIX 이슈만. DISPUTE 가 기각돼 다시 막히면 새 에스컬레이션 ID,
+#   2. 복수 결정: DISPUTE 만 → 수정자 0회, 리뷰어가 근거를 받아 재판정. FIX+DISPUTE → 수정자는 FIX 이슈만. DISPUTE 가 기각돼 다시 막히면 새 에스컬레이션 ID(R37: 이전 결정·반복 blocker·누적 호출 이력),
 #      이전 답 재전송 거부, 실제 APPROVE 없이 DONE 금지
 #   3. 응답 검증: 무응답·일부 답·잘못된 ID/attempt/digest/feature·중복·schema 위반·플레이스홀더·STOP → 모델 0회, 대기·체크포인트·원장 불변
 #   4. 실제 계약 변경: 대기 중 USER_DECISION 추가 → FIX 거부(사전 차단). CONTRACT_CHANGE → 계약 그대로면 0회 대기, 바꾸면 기존 impl 재합의·영향 확정
@@ -17,6 +17,11 @@
 #      수정자가 리뷰 결정 원장을 건드림 → TAMPERED(되돌리기 전 0회)
 #   6. 승인: 결정으로 얻은 APPROVE 는 contract-impact·impl_approval_current 에서 유효, 원장의 판정 이력(DISPOSITION) 추가로 깨지지 않는다
 #   12. G3: 수정자가 계약 정본을 고치면 CONTRACT_TAMPERED(원복 없음), 수정자 판정은 라운드별 disposition 파일 → 원장 DISPOSITION(role FIXER)
+#   13. ACCEPT_CURRENT(goal 71 R38~R40): 섞인 답 거부, 수용 뒤 모델 없는 최종 검사(실패·코드 변경은 수정 턴 없이 중단), 통과 → USER_ACCEPTED_UNAPPROVED(DONE·승인 지문 아님), 종료 뒤 재호출 0·상태 불변,
+#       사후 보고서 outcome 이 리뷰 미승인·검사·사용자 수용·반영 상태를 나눠 적음(§15.4 — 반영 뒤 재실행이 apply_status 갱신)
+#   14. --apply-unapproved(goal 71 R41·R42·R44·R45): 정상 finalize·재승인 거부, 수용 뒤 바뀐 worktree 거부, 읽기 전용 계획, 검사 안 한 병합 결과는 그 tree 지정 결정 뒤에만 반영, 원본 다른 세션 변경·실제 index·HEAD 보존, 재적용 없음
+#   15. 미승인 반영 충돌(goal 71 R43): 계획에 충돌 경로, 지정 없는 반영·잘못된 지정 거부, --resolve-conflict <경로>=feature|source 로 만든 결과 tree 를 --accept-merge 로 결정한 뒤에만 반영
+#   16. 확정 전 수용(검사 실패)에서 --new-review-attempt → 수용을 닫고 새 리뷰 / 원본이 그대로면 --accept-merge 없이 반영(SAME_AS_VERIFIED_TREE)
 # 계약 fixture: unit 01-intake(IMP-001, src/u01.txt) · 02-store(IMP-002, src/u02.txt) — tests/contract-fixture.sh
 # =============================================================
 set -u
@@ -219,7 +224,7 @@ to_deadlock 1
 jq -e '.version==2 and .next_step=="WAITING_USER" and .reason=="DEADLOCK" and .attempt==1 and .round==2 and ([.issues[].id]==["R-01","R-02"])
   and (.escalation_id|startswith("rev-esc-a01-r02-")) and .review_sha256!="" and .snapshot.contract.impl_pass_fingerprint!="" and .resolution==null' \
   .agent-work/review-escalation-resume.json >/dev/null || fail "1: 대기 기록 불일치: $(cat .agent-work/review-escalation-resume.json)"
-jq -e '.resolutions | map(.action) == ["FIX|DISPUTE|CONTRACT_CHANGE|STOP","FIX|DISPUTE|CONTRACT_CHANGE|STOP"]' .agent-work/review-resolution.template.json >/dev/null || fail "1: 템플릿 불일치"
+jq -e '.resolutions | map(.action) == ["FIX|DISPUTE|CONTRACT_CHANGE|STOP|ACCEPT_CURRENT","FIX|DISPUTE|CONTRACT_CHANGE|STOP|ACCEPT_CURRENT"]' .agent-work/review-resolution.template.json >/dev/null || fail "1: 템플릿 불일치"
 jq -r '.detail' .agent-work/run-state.json | grep -q -- '--review-resolution' || fail "1: detail 에 입력 명령이 없음"
 jq -r '.detail' .agent-work/run-state.json | grep -q '원장(decisions.jsonl)에 쓰지 않는다' || fail "1: detail 이 원장 기록을 막지 않음"
 grep -q 'exit-states-resume.md:L[0-9]*-L[0-9]* (### `REVIEW_ESCALATION`' "$TMP/run.log" || fail "1: [SKILL REFERENCE] 가 REVIEW_ESCALATION 절을 가리키지 않음: $(grep 'SKILL REFERENCE' "$TMP/run.log")"
@@ -286,7 +291,7 @@ invalid() { # label file expected-substring
   [ "$(snap | shasum -a 256)" = "$S0" ] || fail "3($1): 대기 기록·체크포인트·원장이 바뀜"
 }
 cp .agent-work/review-resolution.template.json "$TMP/t.json"
-invalid placeholder "$TMP/t.json" 'action 은 FIX|DISPUTE|CONTRACT_CHANGE|STOP 중 하나'
+invalid placeholder "$TMP/t.json" 'action 은 FIX|DISPUTE|CONTRACT_CHANGE|STOP|ACCEPT_CURRENT 중 하나'
 answer_file "$TMP/b.json" R-01=FIX R-02=FIX
 jq '.resolutions |= .[:1]' "$TMP/b.json" > "$TMP/x.json"; invalid partial "$TMP/x.json" '답 없는 issue: R-02'
 jq '.escalation_id="rev-esc-a01-r02-deadbeef"' "$TMP/b.json" > "$TMP/x.json"; invalid wrong-id "$TMP/x.json" '이전·다른 에스컬레이션의 답'
@@ -406,6 +411,13 @@ grep -q 'the fixer ACCEPT/REJECT record = none (the fixer was not called in the 
 NEW_ID="$(esc .escalation_id)"
 [ "$NEW_ID" != "$OLD_ID" ] && [ "$(esc .next_step)" = WAITING_USER ] && [ "$(esc .attempt)" = 2 ] || fail "2: 다시 막혔는데 새 에스컬레이션이 아님 ($OLD_ID → $NEW_ID)"
 [ -f ".agent-work/reviews/review-escalations/$OLD_ID.json" ] || fail "2: 이전 에스컬레이션 기록이 보존되지 않음"
+# R37: 결정 뒤에도 같은 지적이 다시 막으면 이력으로 이어 보인다(진단 — 자동 병합·기각 없음, issue 는 그대로)
+jq -e --arg old "$OLD_ID" '.history.ordinal == 2 and ([.history.previous[].escalation_id] == [$old]) and .history.previous[0].outcome == "DISPUTE"
+  and ([.history.repeated[] | "\(.id)<\(.previous_issue_id):\(.previous_action)"] == ["R-01<R-01:DISPUTE","R-02<R-02:DISPUTE"]) and (.history.since_first.model_calls | type == "number")
+  and ([.issues[].id] == ["R-01","R-02"])' .agent-work/review-escalation-resume.json >/dev/null \
+  || fail "2(R37): 반복 blocker 이력이 없거나 틀림: $(jq -c .history .agent-work/review-escalation-resume.json)"
+jq -r .detail .agent-work/run-state.json | grep -q '\[이력\] 이 피처의 2번째 구현 리뷰 에스컬레이션' && jq -r .detail .agent-work/run-state.json | grep -q 'R-01 ← '"$OLD_ID"' 의 R-01(그때 DISPUTE)' \
+  || fail "2(R37): detail 에 반복 이력이 없음: $(jq -r .detail .agent-work/run-state.json | grep -o '\[이력\].*' | head -c 300)"
 [ "$(status)" != DONE ] || fail "2: 실제 APPROVE 없이 DONE"
 rc="$(run_runner --review-resolution "$TMP/d.json")"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_RESOLUTION_INVALID ] || fail "2: 이전 결정 재전송이 거부되지 않음"; no_models "2(재전송)"
 BEFORE="$(contract_state)"
@@ -593,5 +605,219 @@ rc="$(run_runner --review-resolution "$TMP/r12.json")"
 jq -s -e '[.[] | select(.type=="DISPOSITION" and .attempt=="2")] | length == 0' .agent-work/decisions.jsonl >/dev/null || fail "12: 정본을 변조한 수정자 호출의 판정이 원장에 붙음"
 for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "12: .agent-work/$f.md 가 생김"; done
 pass "12: 수정자가 계약 정본을 고치면 G3 CONTRACT_TAMPERED(원복 없음, 판정 미반영)"
+
+# ===== 사례 13(goal 71 R38·R39·R40): ACCEPT_CURRENT — 리뷰 승인 없이 지금 코드를 수용(DONE 아님), 모델 없는 최종 검사, 종료 뒤 재호출 0 =====
+to_deadlock 13
+S13="$(snap | shasum -a 256)"
+fp_state() { [ -f .agent-work/approved.fingerprint ] && shasum -a 256 < .agent-work/approved.fingerprint || echo none; }
+FP13="$(fp_state)"
+# (a) 다른 행동과 섞인 ACCEPT_CURRENT 는 거부 — 일부 issue 만 위험을 받아들이는 수용은 없다
+answer_file "$TMP/m13.json" R-01=ACCEPT_CURRENT R-02=FIX
+rc="$(run_runner --review-resolution "$TMP/m13.json")"
+[ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_RESOLUTION_INVALID ] && jq -r .detail .agent-work/run-state.json | grep -qF 'ACCEPT_CURRENT 는 모든 issue 에 함께' \
+  || fail "13(a): 섞인 ACCEPT_CURRENT 가 거부되지 않음 ($rc/$(reason))"
+no_models "13(a)"; [ "$(snap | shasum -a 256)" = "$S13" ] || fail "13(a): 거부했는데 대기 기록·원장이 바뀜"
+# (b) 수용 뒤 검사 실패 → 수정 턴 없이 멈춤(워커·수정자·리뷰어 0회), 수용 기록 없음
+cp "$CFG" "$TMP/cfg.13"
+sed -i.bak "s|^TEST_CMD=.*|TEST_CMD=\"echo full-test >> $TMP/calls.log; exit 1\"|" "$CFG" && rm -f "$CFG.bak"
+answer_file "$TMP/a13.json" R-01=ACCEPT_CURRENT R-02=ACCEPT_CURRENT
+rc="$(run_runner --review-resolution "$TMP/a13.json")"
+[ "$rc" -eq 2 ] && [ "$(reason)" = USER_ACCEPTANCE_VERIFY_FAILED ] && [ "$(calls)" = full-test ] && [ "$(esc .next_step)" = ACCEPTED ] && [ ! -e .agent-work/user-acceptance.json ] \
+  || { tail -5 "$TMP/run.log"; fail "13(b): 수용 뒤 검사 실패가 수정 턴 없는 중단이 아님 ($rc/$(reason), 호출 $(calls), 상태 $(esc .next_step))"; }
+jq -e '.outcome == "ACCEPT_CURRENT"' <(tail -1 .agent-work/review-resolutions.jsonl) >/dev/null || fail "13(b): 원장에 ACCEPT_CURRENT 결정이 남지 않음"
+# (b2) 검사 실패 뒤 같은 결정 파일 재제출 → DUPLICATE 로 받아 검사만 다시 돈다(원장 줄 추가 없음)
+L13="$(wc -l < .agent-work/review-resolutions.jsonl)"
+rc="$(run_runner --review-resolution "$TMP/a13.json")"
+[ "$rc" -eq 2 ] && [ "$(reason)" = USER_ACCEPTANCE_VERIFY_FAILED ] && [ "$(calls)" = full-test ] && grep -q '이미 수용한 같은 답' "$TMP/run.log" && [ "$(wc -l < .agent-work/review-resolutions.jsonl)" = "$L13" ] \
+  || { tail -5 "$TMP/run.log"; fail "13(b2): 검사 실패 뒤 같은 결정 재제출이 검사 재실행으로 이어지지 않음 ($rc/$(reason), 호출 $(calls))"; }
+# (c) 검사 실패 상태에서 코드가 바뀌면 수용한 코드가 아니다 — 모델·검사 0회로 STALE
+cp src/u02.txt "$TMP/u02.13"; echo "edited after acceptance" >> src/u02.txt
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = USER_ACCEPTANCE_STALE ] || fail "13(c): 수용 뒤 코드 변경이 STALE 로 멈추지 않음 ($rc/$(reason))"; no_models "13(c)"
+cp "$TMP/u02.13" src/u02.txt
+# (d) 환경을 고친 뒤 재실행 → 검사만(full-test·full-lint) 돌고 USER_ACCEPTED_UNAPPROVED, 승인 지문·리뷰 체크포인트는 만들지 않는다
+cp "$TMP/cfg.13" "$CFG"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = USER_ACCEPTED_UNAPPROVED ] && [ "$(calls)" = "full-test|full-lint" ] || { tail -8 "$TMP/run.log"; fail "13(d): 검사만 돌고 USER_ACCEPTED_UNAPPROVED 가 아님 ($rc/$(status), 호출 $(calls))"; }
+[ "$(fp_state)" = "$FP13" ] && [ "$(jq -r .next_step .agent-work/review-impl.json)" != APPROVE ] || fail "13(d): 수용이 승인 지문·리뷰 APPROVE 를 만들거나 바꿈"
+jq -e --arg id "$(esc .escalation_id)" '.escalation_id == $id and .review_status == "NOT_APPROVED" and .user_acceptance == "ACCEPT_CURRENT" and .verification.status == "PASS"
+  and .verification.unit_checks == "NOT_RERUN" and ([.unresolved_issues[].id] == ["R-01","R-02"]) and .apply_status == "NOT_APPLIED"' .agent-work/user-acceptance.json >/dev/null \
+  || fail "13(d): 수용 기록 불일치: $(cat .agent-work/user-acceptance.json)"
+jq -r .detail .agent-work/run-state.json | grep -q 'DONE 아님' || fail "13(d): 종료 detail 이 DONE 과 구분되지 않음"
+grep -q 'SKILL REFERENCE\] USER_ACCEPTED_UNAPPROVED' "$TMP/run.log" || fail "13(d): 종료 참조 안내가 없음"
+# §15.4: 사후 보고서가 리뷰·검증·수용·반영을 나눠 적는다(DONE·승인됨이라고 쓰지 않는다)
+jq -e '.version == 4 and .status == "USER_ACCEPTED_UNAPPROVED" and .outcome.review_status == "NOT_APPROVED" and .outcome.verification_status == "PASS"
+  and .outcome.user_acceptance == "ACCEPT_CURRENT" and .outcome.apply_status == "NOT_APPLIED" and ([.outcome.unresolved_issues[].id] == ["R-01","R-02"])
+  and .outcome.summary == "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 미반영"' .agent-work/post-run-report.json >/dev/null \
+  || fail "13(d): 사후 보고서가 수용 종료를 구분하지 않음: $(jq -c '{version,status,outcome}' .agent-work/post-run-report.json 2>/dev/null)"
+# (e) 종료 뒤: 옵션 없는 재실행·재승인·새 리뷰 시도·결정 재제출 모두 모델 0회, 상태 바이트 불변
+done13() { cat .agent-work/run-state.json .agent-work/user-acceptance.json .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/review-impl.json | shasum -a 256; }
+D13="$(done13)"
+rc="$(run_runner)"; [ "$rc" -eq 0 ] && grep -q '사용자 수용으로 끝난 피처(DONE 아님)' "$TMP/run.log" || fail "13(e): 옵션 없는 재실행이 종료 상태를 보고하지 않음 ($rc)"; no_models "13(e) 재실행"
+for opt in --new-review-attempt; do   # --reapprove 는 --feature 모드 전용 — 사례 14
+  rc="$(run_runner $opt)"; [ "$rc" -eq 1 ] && grep -q 'USER_ACCEPTED_UNAPPROVED' "$TMP/run.log" || fail "13(e): $opt 가 거부되지 않음 ($rc)"; no_models "13(e) $opt"
+done
+rc="$(run_runner --review-resolution "$TMP/a13.json")"; [ "$rc" -eq 1 ] || fail "13(e): 수용 뒤 결정 재제출이 거부되지 않음 ($rc)"; no_models "13(e) 재제출"
+[ "$(done13)" = "$D13" ] || fail "13(e): 종료 뒤 호출이 상태를 바꿈"
+# (f) 종료 뒤 코드가 바뀌면 경고만(상태 불변, 모델 0회) — 반영은 거부된다(사례 14)
+echo "edited after end" >> src/u02.txt
+rc="$(run_runner)"; [ "$rc" -eq 0 ] && grep -q '\[WARN\] 사용자 수용 기록이 지금 상태와 맞지 않는다' "$TMP/run.log" && [ "$(done13)" = "$D13" ] || fail "13(f): 종료 뒤 변경 경고가 없거나 상태가 바뀜"
+no_models "13(f)"; cp "$TMP/u02.13" src/u02.txt
+pass "13: ACCEPT_CURRENT — 섞인 답 거부, 수용 뒤 검사 실패·코드 변경은 수정 턴 없이 멈춤, 통과하면 USER_ACCEPTED_UNAPPROVED(승인 지문·APPROVE 없음), 종료 뒤 재실행·새 리뷰 시도·재제출 모델 0회·상태 불변"
+
+# ===== 사례 14(goal 71 R39·R41·R42·R44·R45): --apply-unapproved — 정상 finalize 엔진의 미승인 모드(계획·병합 결과 결정·반영·재실행) =====
+N=$((N + 1)); [ ! -d .agent-work ] || mv .agent-work "$TMP/old-work-$N"; mkdir -p "$TMP/old-state-$N"; mv "$MOCK_STATE"/* "$TMP/old-state-$N/" 2>/dev/null
+git checkout -q -- src
+F14=f14; WT14="$TMP/repo-feature-$F14"
+rc="$(run_runner --feature "$F14")"; [ "$rc" -eq 3 ] && [ -d "$WT14" ] || { tail -5 "$TMP/run.log"; fail "14: 피처 worktree 부트스트랩 실패 ($rc)"; }
+CONTRACT_FEATURE_ID="$F14" contract_fixture_json "$F14" IMPL "01-intake:src/u01.txt:$TMP/bin/test-unit" "02-store:src/u02.txt:$TMP/bin/test-unit" \
+  | jq '.units |= [to_entries[] | .value.targeted_test.argv += [(.key + 1 | tostring | "0" + .)] | .value]' > "$TMP/contract14.json" \
+  && contract_fixture_write "$WT14" "$TMP/contract14.json" \
+  && ( cd "$WT14" && source "$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh" && contract_draft_accept "$F14" 1 ) >/dev/null 2>&1 || fail "14: 피처 계약 수용 실패"
+reviews "ISSUES R-01 R-02" "ISSUES R-01 R-02"
+rc="$(run_runner --feature "$F14")"
+[ "$rc" -eq 2 ] && [ "$(jq -r .reason "$WT14/.agent-work/run-state.json")" = REVIEW_ESCALATION ] || { tail -8 "$TMP/run.log"; fail "14: 피처 worktree 리뷰 교착이 아님 ($rc)"; }
+( cd "$WT14" && answer_file "$TMP/a14.json" R-01=ACCEPT_CURRENT R-02=ACCEPT_CURRENT )
+rc="$(run_runner --feature "$F14" --review-resolution "$TMP/a14.json")"
+[ "$rc" -eq 0 ] && [ "$(jq -r .status "$WT14/.agent-work/run-state.json")" = USER_ACCEPTED_UNAPPROVED ] && [ "$(calls)" = "full-test|full-lint" ] \
+  || { tail -8 "$TMP/run.log"; fail "14: 피처 worktree 의 수용이 USER_ACCEPTED_UNAPPROVED 가 아님 ($rc, 호출 $(calls))"; }
+# 원본에 다른 세션의 변경: 피처가 건드리지 않은 파일의 staged 수정 + untracked 파일
+echo "other session staged" > src/other.txt && git add src/other.txt && echo "other session untracked" > notes.txt
+raw14() { shasum -a 256 "$(git rev-parse --git-path index)" | awk '{print $1}'; }
+src14() { ( source "$LOADER"; snapshot_worktree_tree ); }
+archives14() { ls -1d .agent-work/archive/worktree/"$F14"/*/ 2>/dev/null | wc -l | tr -d ' '; }
+IDX14="$(raw14)"; HEAD14="$(git rev-parse HEAD)"; O14="$(src14)"
+# (a) 정상 finalize·재승인은 미승인 결과를 받지 않는다(원본 불변)
+rc="$(run_runner --feature "$F14" --finalize)"; [ "$rc" -eq 1 ] && grep -q -- '--apply-unapproved --plan' "$TMP/run.log" || fail "14(a): 정상 finalize 가 미승인 결과를 거부하지 않음 ($rc)"
+rc="$(run_runner --feature "$F14" --reapprove)"; [ "$rc" -eq 1 ] && grep -q 'USER_ACCEPTED_UNAPPROVED' "$TMP/run.log" || fail "14(a): --reapprove 가 거부되지 않음 ($rc)"
+no_models "14(a)"; [ "$(src14)" = "$O14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 0 ] || fail "14(a): 거부했는데 원본·index·archive 가 바뀜"
+# (b) 수용 뒤 worktree 가 바뀌면 계획부터 거부
+cp "$WT14/src/u02.txt" "$TMP/u02.14"; echo "late edit" >> "$WT14/src/u02.txt"
+rc="$(run_runner --feature "$F14" --apply-unapproved --plan)"; [ "$rc" -eq 1 ] && grep -q '사용자 수용 기록이 지금 worktree 와 맞지 않음' "$TMP/run.log" || fail "14(b): 수용 뒤 바뀐 worktree 를 거부하지 않음 ($rc)"
+cp "$TMP/u02.14" "$WT14/src/u02.txt"
+# (b2) 처리 중인 native 요청이 남아 있으면 거부(R45)
+mkdir -p "$WT14/.agent-work/native-agent/requests"; printf '{"state":"DISPATCHED"}\n' > "$WT14/.agent-work/native-agent/requests/r14.json"
+printf '{"request_path":"%s"}\n' "$WT14/.agent-work/native-agent/requests/r14.json" > "$WT14/.agent-work/native-agent/pending.json"
+rc="$(run_runner --feature "$F14" --apply-unapproved --plan)"; [ "$rc" -eq 1 ] && grep -q '처리 중인 native 요청이 있다' "$TMP/run.log" || fail "14(b2): 처리 중인 native 요청을 거부하지 않음 ($rc)"
+mv "$WT14/.agent-work/native-agent" "$TMP/native-agent.14"
+# (b3) 같은 lifecycle 의 정상 finalize 기록(APPLIED)이 있어도 미승인 계획은 그 정리(worktree·브랜치 삭제)를 하지 않는다
+FAKE14=".agent-work/archive/worktree/$F14/99999999-fake"; mkdir -p "$FAKE14"
+jq -n --arg c "$(jq -r .created_at "$WT14/.agent-work/feature.json")" --arg t "$(cd "$WT14" && source "$LOADER" && snapshot_worktree_tree)" --arg wt "$WT14" --arg src "$PWD" \
+  '{status:"APPLIED", bootstrap_created_at:$c, feature_tree:$t, worktree:$wt, source_root:$src}' > "$FAKE14/finalize.json"
+rc="$(run_runner --feature "$F14" --apply-unapproved --plan)"
+[ "$rc" -eq 1 ] && grep -q '미승인 반영은 그 정리를 하지 않는다' "$TMP/run.log" && [ -d "$WT14" ] && git rev-parse --verify -q "refs/heads/feature/$F14" >/dev/null \
+  || { cat "$TMP/run.log"; fail "14(b3): 미승인 계획이 정상 finalize 정리를 실행함 ($rc)"; }
+mv "$FAKE14" "$TMP/fake-record.14"
+# (b4) 수용 확인과 F 계산 사이에 worktree 가 바뀌면(확인 통과를 흉내 낸 단위 재현) F 를 수용 tree 와 직접 대조해 거부
+echo "race edit" >> "$WT14/src/u02.txt"
+out14="$( source "$LOADER"; source "$TMP/repo/.claude/skills/feature/scripts/feature-worktree.sh"; user_acceptance_current() { :; }
+  FINALIZE_MODE=unapproved; FINALIZE_PLAN_ONLY=1; feature_worktree_finalize "$F14" 2>&1 )" && rc=0 || rc=$?
+[ "$rc" -eq 1 ] && grep -q '수용·검사한 tree' <<< "$out14" || { printf '%s\n' "$out14"; fail "14(b4): 검사 뒤 바뀐 피처 tree 를 F 로 받음 ($rc)"; }
+cp "$TMP/u02.14" "$WT14/src/u02.txt"
+# (c) 계획: 읽기 전용 — 병합 결과가 검사한 F 와 다름을 보이고 아무것도 쓰지 않는다
+rc="$(run_runner --feature "$F14" --apply-unapproved --plan)"
+[ "$rc" -eq 0 ] && grep -q 'apply-unapproved PLAN' "$TMP/run.log" && grep -q 'F 와 다르다' "$TMP/run.log" && grep -q 'src/u01.txt' "$TMP/run.log" \
+  || { cat "$TMP/run.log"; fail "14(c): 계획 출력이 없거나 병합 결과 차이를 보이지 않음 ($rc)"; }
+MERGE14="$(sed -n 's/^  병합 결과 R \([0-9a-f]*\) .*/\1/p' "$TMP/run.log")"; [ -n "$MERGE14" ] || fail "14(c): 계획에 merge tree 가 없음"
+[ "$(src14)" = "$O14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 0 ] || fail "14(c): 계획이 원본·index·archive 를 바꿈"
+# (d) 병합 결과에 대한 사용자 결정 없이 반영 → APPLY_MERGE_UNVERIFIED(2), 아무것도 쓰지 않음 / 다른 tree 를 지정해도 같음
+rc="$(run_runner --feature "$F14" --apply-unapproved)"; [ "$rc" -eq 2 ] && grep -q 'APPLY_MERGE_UNVERIFIED' "$TMP/run.log" || fail "14(d): 검사 안 한 병합 결과를 결정 없이 반영하려 함 ($rc)"
+rc="$(run_runner --feature "$F14" --apply-unapproved --accept-merge "$O14")"; [ "$rc" -eq 2 ] && grep -q '지금 병합 결과가 아니다' "$TMP/run.log" || fail "14(d): 다른 tree 를 지정한 결정이 거부되지 않음 ($rc)"
+[ "$(src14)" = "$O14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 0 ] || fail "14(d): 거부했는데 원본·index·archive 가 바뀜"
+# (e) 그 merge tree 를 지정한 반영 → APPLIED_UNAPPROVED: 원본에 피처 변경 + 다른 세션 변경 보존, 실제 index·HEAD 불변, worktree·브랜치 보존, 커밋 없음
+rc="$(run_runner --feature "$F14" --apply-unapproved --accept-merge "$MERGE14")"
+[ "$rc" -eq 0 ] && grep -q 'APPLIED_UNAPPROVED' "$TMP/run.log" || { cat "$TMP/run.log"; fail "14(e): 미승인 반영 실패 ($rc)"; }
+[ "$(src14)" = "$MERGE14" ] && grep -q 'fixed R-01,R-02' src/u01.txt && [ "$(cat src/other.txt)" = "other session staged" ] && [ -f notes.txt ] \
+  || fail "14(e): 반영 결과가 merge tree 와 다르거나 다른 세션 변경이 사라짐"
+[ "$(raw14)" = "$IDX14" ] && [ "$(git rev-parse HEAD)" = "$HEAD14" ] && git diff --cached --name-only | grep -qx src/other.txt || fail "14(e): 실제 index·HEAD 가 바뀌었거나 staged 변경이 사라짐"
+[ -d "$WT14" ] && git rev-parse --verify -q "refs/heads/feature/$F14" >/dev/null || fail "14(e): worktree·브랜치를 정리함(기본은 보존)"
+rec14="$(ls -1d .agent-work/archive/worktree/"$F14"/*/finalize.json | tail -1)"
+jq -e --arg m "$MERGE14" '.status == "APPLIED_UNAPPROVED" and .approval == "USER_ACCEPTED_UNAPPROVED" and .acceptance.merge_verification == "NOT_RUN_USER_ACCEPTED_MERGE"
+  and .acceptance.review_status == "NOT_APPROVED" and (.acceptance.unresolved_issue_ids == ["R-01","R-02"]) and .merge_tree == $m and .finalized_at == null' "$rec14" >/dev/null \
+  || fail "14(e): 반영 기록이 미승인·사용자 수용·병합 결과 미검증을 구분하지 않음: $(jq -c '{status,approval,acceptance}' "$rec14")"
+jq -e '.apply_status == "APPLIED_UNAPPROVED"' "$WT14/.agent-work/user-acceptance.json" >/dev/null || fail "14(e): 수용 기록에 반영 상태가 없음"
+[ ! -e "$WT14/.agent-work/approved.fingerprint" ] || fail "14(e): 미승인 경로가 승인 지문을 만듦"
+no_models "14(e)"
+# (f) 재실행: 같은 delta 를 다시 적용하지 않는다 / 정상 finalize 는 여전히 거부
+AFTER14="$(src14)"
+rc="$(run_runner --feature "$F14" --apply-unapproved --accept-merge "$MERGE14")"; [ "$rc" -eq 0 ] && grep -q 'already applied' "$TMP/run.log" || fail "14(f): 재실행이 already applied 가 아님 ($rc)"
+rc="$(run_runner --feature "$F14" --finalize)"; [ "$rc" -eq 1 ] || fail "14(f): 미승인 반영 뒤 정상 finalize 가 거부되지 않음 ($rc)"
+rc="$(run_runner --feature "$F14")"; [ "$rc" -eq 0 ] && grep -q '사용자 수용으로 끝난 피처' "$TMP/run.log" || fail "14(f): 옵션 없는 재실행이 종료 상태가 아님 ($rc)"
+jq -e '.outcome.apply_status == "APPLIED_UNAPPROVED" and .outcome.summary == "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 반영 완료" and (.outcome.apply_record | type) == "string"' "$WT14/.agent-work/post-run-report.json" >/dev/null \
+  || fail "14(f): 반영 뒤 재실행이 사후 보고서의 반영 상태를 갱신하지 않음: $(jq -c .outcome "$WT14/.agent-work/post-run-report.json" 2>/dev/null)"
+[ "$(src14)" = "$AFTER14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 1 ] || fail "14(f): 재실행이 원본·index 를 바꾸거나 archive 를 더 만듦"
+no_models "14(f)"
+pass "14: --apply-unapproved — 정상 finalize·재승인 거부, 바뀐 worktree 거부, 읽기 전용 계획, 검사 안 한 병합 결과는 그 tree 를 지정한 결정 뒤에만 반영(APPLIED_UNAPPROVED, 다른 세션 staged·untracked·실제 index·HEAD 보존, worktree 보존, 승인 지문 없음), 재실행 재적용 없음, 모델 0회"
+
+# ===== 사례 15(goal 71 R43): 미승인 반영의 명시적 충돌 해결 — 충돌 경로 전부를 사용자가 고른 쪽으로, 결과 tree 결정 뒤에만 반영 =====
+F15=f15; WT15="$TMP/repo-feature-$F15"
+rc="$(run_runner --feature "$F15")"; [ "$rc" -eq 3 ] && [ -d "$WT15" ] || { tail -5 "$TMP/run.log"; fail "15: 피처 worktree 부트스트랩 실패 ($rc)"; }
+CONTRACT_FEATURE_ID="$F15" contract_fixture_json "$F15" IMPL "01-intake:src/u01.txt:$TMP/bin/test-unit" "02-store:src/u02.txt:$TMP/bin/test-unit" \
+  | jq '.units |= [to_entries[] | .value.targeted_test.argv += [(.key + 1 | tostring | "0" + .)] | .value]' > "$TMP/contract15.json" \
+  && contract_fixture_write "$WT15" "$TMP/contract15.json" \
+  && ( cd "$WT15" && source "$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh" && contract_draft_accept "$F15" 1 ) >/dev/null 2>&1 || fail "15: 피처 계약 수용 실패"
+reviews "ISSUES R-01" "ISSUES R-01"
+rc="$(run_runner --feature "$F15")"; [ "$rc" -eq 2 ] && [ "$(jq -r .reason "$WT15/.agent-work/run-state.json")" = REVIEW_ESCALATION ] || fail "15: 교착이 아님 ($rc)"
+( cd "$WT15" && answer_file "$TMP/a15.json" R-01=ACCEPT_CURRENT )
+rc="$(run_runner --feature "$F15" --review-resolution "$TMP/a15.json")"; [ "$(jq -r .status "$WT15/.agent-work/run-state.json")" = USER_ACCEPTED_UNAPPROVED ] || fail "15: 수용 실패 ($rc)"
+# 원본이 피처와 같은 자리(파일 끝)를 바꾼다 + 피처와 무관한 untracked 파일
+echo "origin edit at end" >> src/u01.txt; echo "origin notes" > notes15.txt
+IDX15="$(raw14)"; O15="$(src14)"; arch15() { ls -1d .agent-work/archive/worktree/"$F15"/*/ 2>/dev/null | wc -l | tr -d ' '; }
+rc="$(run_runner --feature "$F15" --apply-unapproved --plan)"
+[ "$rc" -eq 0 ] && grep -q '병합: 충돌' "$TMP/run.log" && grep -q '    src/u01.txt' "$TMP/run.log" || { cat "$TMP/run.log"; fail "15: 계획이 충돌 경로를 보이지 않음 ($rc)"; }
+rc="$(run_runner --feature "$F15" --apply-unapproved)"; [ "$rc" -eq 2 ] && grep -q 'APPLY_CONFLICT' "$TMP/run.log" || fail "15: 충돌을 해결 지정 없이 반영하려 함 ($rc)"
+rc="$(run_runner --feature "$F15" --apply-unapproved --plan --resolve-conflict src/u02.txt=feature)"; [ "$rc" -eq 1 ] && grep -q '충돌 경로가 아님' "$TMP/run.log" && grep -q '지정 안 한 충돌 src/u01.txt' "$TMP/run.log" \
+  || fail "15: 충돌 아닌 경로·누락 지정이 거부되지 않음 ($rc)"
+rc="$(run_runner --feature "$F15" --apply-unapproved --plan --resolve-conflict src/u01.txt=both)"; [ "$rc" -eq 1 ] || fail "15: 알 수 없는 쪽(both)이 거부되지 않음 ($rc)"
+[ "$(src14)" = "$O15" ] && [ "$(raw14)" = "$IDX15" ] && [ "$(arch15)" = 0 ] || fail "15: 거부·계획이 원본·index·archive 를 바꿈"
+rc="$(run_runner --feature "$F15" --apply-unapproved --plan --resolve-conflict src/u01.txt=feature)"
+R15="$(sed -n 's/^  병합 결과 R \([0-9a-f]*\) .*/\1/p' "$TMP/run.log")"
+[ "$rc" -eq 0 ] && [ -n "$R15" ] && grep -q '충돌 해결(사용자 지정): src/u01.txt=feature' "$TMP/run.log" && grep -q 'F 와 다르다' "$TMP/run.log" || { cat "$TMP/run.log"; fail "15: 해결 지정 계획이 결과 tree 를 보이지 않음 ($rc)"; }
+rc="$(run_runner --feature "$F15" --apply-unapproved --resolve-conflict src/u01.txt=feature)"; [ "$rc" -eq 2 ] && grep -q 'APPLY_MERGE_UNVERIFIED' "$TMP/run.log" || fail "15: 해결 결과 tree 결정 없이 반영됨 ($rc)"
+rc="$(run_runner --feature "$F15" --apply-unapproved --resolve-conflict src/u01.txt=feature --accept-merge "$R15")"
+[ "$rc" -eq 0 ] && [ "$(src14)" = "$R15" ] && cmp -s src/u01.txt "$WT15/src/u01.txt" && [ "$(cat notes15.txt)" = "origin notes" ] && [ "$(raw14)" = "$IDX15" ] \
+  || { cat "$TMP/run.log"; fail "15: 지정한 해결 결과가 반영되지 않았거나 원본의 다른 변경·index 가 바뀜 ($rc)"; }
+rec15="$(ls -1d .agent-work/archive/worktree/"$F15"/*/finalize.json | tail -1)"
+jq -e '.status == "APPLIED_UNAPPROVED" and (.acceptance.conflict_resolutions | map("\(.path)=\(.side)")) == ["src/u01.txt=feature"] and .acceptance.merge_verification == "NOT_RUN_USER_ACCEPTED_MERGE"' "$rec15" >/dev/null \
+  || fail "15: 반영 기록에 충돌 해결 결정이 없음: $(jq -c .acceptance "$rec15")"
+no_models "15"
+pass "15: 미승인 반영 충돌 — 계획이 충돌 경로를 보이고, 지정 없는 반영·충돌 아닌 경로·누락·알 수 없는 쪽 거부, 지정한 쪽으로 만든 결과 tree 를 결정한 뒤에만 반영(원본 다른 변경·index 보존, 기록에 해결 결정), 모델 0회"
+
+# ===== 사례 16: 확정 전 수용의 명시적 새 리뷰 / 원본이 그대로인 기본 반영 경로 =====
+# (a) 수용 뒤 검사 실패로 멈춘 상태(확정 전)에서 --new-review-attempt 는 수용을 닫고(SUPERSEDED) 새 attempt 리뷰로 간다 — 조용히 무시되지 않는다
+N=$((N + 1)); [ ! -d .agent-work ] || mv .agent-work "$TMP/old-work-$N"; mkdir -p "$TMP/old-state-$N"; mv "$MOCK_STATE"/* "$TMP/old-state-$N/" 2>/dev/null
+to_deadlock 16
+cp "$CFG" "$TMP/cfg.16"; sed -i.bak "s|^TEST_CMD=.*|TEST_CMD=\"echo full-test >> $TMP/calls.log; exit 1\"|" "$CFG" && rm -f "$CFG.bak"
+answer_file "$TMP/a16.json" R-01=ACCEPT_CURRENT R-02=ACCEPT_CURRENT
+rc="$(run_runner --review-resolution "$TMP/a16.json")"; [ "$rc" -eq 2 ] && [ "$(reason)" = USER_ACCEPTANCE_VERIFY_FAILED ] || fail "16(a): 전제 — 수용 뒤 검사 실패가 아님 ($rc/$(reason))"
+cp "$TMP/cfg.16" "$CFG"; reviews APPROVE
+rc="$(run_runner --new-review-attempt)"
+[ "$(esc .next_step)" = SUPERSEDED ] && [ "$(esc .superseded_from)" = ACCEPTED ] && [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ ! -e .agent-work/user-acceptance.json ] \
+  && printf '%s' "$(calls)" | grep -q '^reviewer r1' || { tail -6 "$TMP/run.log"; fail "16(a): 확정 전 수용에서 새 리뷰 시도가 수용을 닫고 새 리뷰로 가지 않음 ($rc/$(status), $(esc .next_step), 호출 $(calls))"; }
+# (b) 원본이 피처 시작 때 그대로면 병합 결과 = 검사한 tree — --accept-merge 없이 반영되고 기록은 SAME_AS_VERIFIED_TREE
+N=$((N + 1)); mv .agent-work "$TMP/old-work-$N"; mkdir -p "$TMP/old-state-$N"; mv "$MOCK_STATE"/* "$TMP/old-state-$N/" 2>/dev/null
+F16=f16; WT16="$TMP/repo-feature-$F16"
+rc="$(run_runner --feature "$F16")"; [ "$rc" -eq 3 ] && [ -d "$WT16" ] || fail "16(b): 부트스트랩 실패 ($rc)"
+CONTRACT_FEATURE_ID="$F16" contract_fixture_json "$F16" IMPL "01-intake:src/u01.txt:$TMP/bin/test-unit" "02-store:src/u02.txt:$TMP/bin/test-unit" \
+  | jq '.units |= [to_entries[] | .value.targeted_test.argv += [(.key + 1 | tostring | "0" + .)] | .value]' > "$TMP/contract16.json" \
+  && contract_fixture_write "$WT16" "$TMP/contract16.json" \
+  && ( cd "$WT16" && source "$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh" && contract_draft_accept "$F16" 1 ) >/dev/null 2>&1 || fail "16(b): 계약 수용 실패"
+reviews "ISSUES R-01" "ISSUES R-01"
+rc="$(run_runner --feature "$F16")"; [ "$rc" -eq 2 ] || fail "16(b): 교착이 아님 ($rc)"
+( cd "$WT16" && answer_file "$TMP/b16.json" R-01=ACCEPT_CURRENT )
+rc="$(run_runner --feature "$F16" --review-resolution "$TMP/b16.json")"; [ "$(jq -r .status "$WT16/.agent-work/run-state.json")" = USER_ACCEPTED_UNAPPROVED ] || fail "16(b): 수용 실패 ($rc)"
+IDX16="$(raw14)"
+rc="$(run_runner --feature "$F16" --apply-unapproved --plan)"; [ "$rc" -eq 0 ] && grep -q 'F 와 같다(검사한 코드 그대로 반영)' "$TMP/run.log" || { cat "$TMP/run.log"; fail "16(b): 계획이 R = F 를 보이지 않음 ($rc)"; }
+rc="$(FEATURE_FINALIZE_DEBUG_AT=applied FEATURE_FINALIZE_DEBUG_HOOK='kill -KILL $$' run_runner --feature "$F16" --apply-unapproved)"
+rec16="$(ls -1d .agent-work/archive/worktree/"$F16"/*/finalize.json 2>/dev/null | tail -1)"
+[ "$rc" -ne 0 ] && [ -n "$rec16" ] && [ "$(jq -r .status "$rec16")" = APPLYING ] || { cat "$TMP/run.log"; fail "16(b): 반영 뒤 기록 전 중단 준비 실패 ($rc)"; }
+O16="$(src14)"; rec16_sum="$(shasum "$rec16")"
+rc="$(run_runner --feature "$F16" --apply-unapproved --plan)"
+[ "$rc" -eq 0 ] && grep -q '기록만 잇는다' "$TMP/run.log" && [ "$(shasum "$rec16")" = "$rec16_sum" ] && [ "$(src14)" = "$O16" ] && [ "$(raw14)" = "$IDX16" ] && [ -d "$WT16" ] \
+  || { cat "$TMP/run.log"; fail "16(b): 반영 도중 끊긴 기록의 --plan 이 원본·기록을 바꿨거나 복구 계획을 보이지 않음 ($rc)"; }
+rc="$(run_runner --feature "$F16" --apply-unapproved)"
+[ "$rc" -eq 0 ] && [ -n "$rec16" ] && jq -e '.status == "APPLIED_UNAPPROVED" and .acceptance.merge_verification == "SAME_AS_VERIFIED_TREE"' "$rec16" >/dev/null \
+  && [ "$(src14)" = "$(jq -r .feature_tree "$rec16")" ] && [ "$(raw14)" = "$IDX16" ] || { cat "$TMP/run.log"; fail "16(b): 원본이 그대로인 기본 반영이 SAME_AS_VERIFIED_TREE 로 끝나지 않음 ($rc)"; }
+no_models "16(b)"
+pass "16: 확정 전 수용에서 --new-review-attempt 는 수용을 닫고 새 리뷰로(SUPERSEDED←ACCEPTED, 승인 뒤 DONE) / 원본이 그대로면 --accept-merge 없이 반영(SAME_AS_VERIFIED_TREE, index 불변, 모델 0회)"
 
 echo "[SMOKE PASS] smoke-review-resolution 전부 통과"

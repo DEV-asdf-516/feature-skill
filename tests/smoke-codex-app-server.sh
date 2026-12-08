@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # 스모크: Codex App Server backend — 하네스가 직접 띄운 `codex app-server`(stdio JSON-RPC)로 Codex 역할을 실행한다
-# 파일 경로: tests/smoke-codex-app-server.sh   (실제 LLM 호출 없음 — 독립 프로세스 가짜 서버 tests/fake-codex-app-server.mjs, 임시 저장소)
+# 파일 경로: tests/smoke-codex-app-server.sh   (실제 LLM 호출 없음 — 런타임은 스테이징된 Rust 실행 파일, 독립 프로세스 가짜 서버 tests/fake-codex-app-server.mjs, 임시 저장소)
 # 사용법: bash tests/smoke-codex-app-server.sh
 #
 # 불변식:
@@ -16,18 +16,22 @@
 #   T 완료 분기 / B 세션·backend 변경 / I 격리·설치 / U 사용량 / L 리뷰 루프·합의 루프 통합(불명 편집 결과는 다음 리뷰어·검증자로 가지 않는다) / X 단독 명령(상대·절대·심볼릭 링크 경로, worktree 루트)
 #   A thread 보관(호출 끝 archive·재개 전 unarchive — 표시 정리라 판정 불변, 불명은 보관하지 않음)
 #   W 최종 메시지 공백 폭주 감시(감지 → turn/interrupt, 결과 불수용, 재전송 없음)
+#   V 사전 검사 캐시와 런타임 실행 파일의 결속(SHA-256·ABI — JS 시절·다른 실행 파일의 캐시는 다시 만든다)
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-appserver-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/side" "$TMP/state"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
-command -v node >/dev/null 2>&1 || fail "node 가 없다 — Codex App Server backend 스모크는 Node.js 18+ 가 필요하다"
+command -v node >/dev/null 2>&1 || fail "node 가 없다 — 이 스모크의 가짜 App Server(tests/fake-codex-app-server.mjs)는 Node.js 18+ 로 돈다(런타임은 Rust 실행 파일이다)"
+source "$PROJECT_SRC/tests/runtime-fixture.sh"   # run-smokes 가 스테이징한 Rust 런타임 — 스킬 사본의 bin/ 으로 복사하고, I2 의 install.sh 에 --runtime-dir 로 넘긴다
 unset CODEX_APP_GUARD_REVIEWED_SHA256   # 사용자 환경에 등록된 가드 지문이 사례(배포본 지문 하나만 통과)를 흐리지 않게 한다
 
 mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+runtime_artifact_copy "$FEATURE_SMOKE_RUNTIME_DIR" "$TMP/repo/.claude/skills/feature/bin" || fail "런타임 복사 실패: $RUNTIME_ARTIFACT_DETAIL"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 LOADER="$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh"
@@ -103,6 +107,18 @@ expect_fail() { # 사례이름 로그파일 기대문자열... (직전 명령이
   local name="$1" logf="$2"; shift 2
   local s; for s in "$@"; do grep -q -- "$s" "$logf" || { cat "$logf"; fail "$name: 로그에 '$s' 없음"; }; done
 }
+
+# Rust 런타임 실행 파일 바꿔치기(G3·V1) — 스킬 사본의 bin/ 만 바꾸고 사례 끝에 되돌린다. 스텁은 --runtime-info 만 주어진 JSON 으로 답하고 나머지 명령은 원래 실행 파일로 넘긴다.
+RTBIN=".claude/skills/feature/bin"
+cp "$RTBIN/feature-codex-app-server" "$TMP/rt-fcas.real" && cp "$RTBIN/runtime-manifest.json" "$TMP/rt-manifest.keep" || fail "런타임 보관 실패"
+rt_info() { "$TMP/rt-fcas.real" --runtime-info; }
+rt_sha() { ( source "$LOADER"; sha256_stdin < "$RTBIN/feature-codex-app-server" ); }
+rt_stub() { # runtime-info JSON — 스텁을 쓰고 manifest 의 SHA-256·크기를 스텁에 맞춘다(실행 파일 검증은 통과한다)
+  { printf '#!/usr/bin/env bash\n'; printf '[ "$1" != --runtime-info ] || { printf "%%s\\n" %q; exit 0; }\n' "$1"; printf 'exec %q "$@"\n' "$TMP/rt-fcas.real"; } > "$RTBIN/feature-codex-app-server"
+  chmod +x "$RTBIN/feature-codex-app-server"
+  jq --arg s "$(rt_sha)" --argjson n "$(wc -c < "$RTBIN/feature-codex-app-server" | tr -d ' ')" '.binaries["feature-codex-app-server"] |= (.sha256 = $s | .size = $n)' "$TMP/rt-manifest.keep" > "$RTBIN/runtime-manifest.json"
+}
+rt_restore() { cp "$TMP/rt-fcas.real" "$RTBIN/feature-codex-app-server" && cp "$TMP/rt-manifest.keep" "$RTBIN/runtime-manifest.json" || fail "런타임 복원 실패"; }
 
 # ===== H1: 핸드셰이크 — initialize → initialized → thread/start → turn/start, 결과 수신 =====
 reset_case
@@ -328,6 +344,18 @@ expect_fail C5 "$TMP/c5w.log" CODEX_TURN_RESULT_UNCONSUMED
 [ "$(turns)" -eq 2 ] || fail "C5: 편집 역할 재실행이 turn 을 보냈다"
 pass "C5: 미소비 완료 결과 — 읽기 전용+같은 입력만 새 turn 없이 수용(usage 1행), 다른 입력·편집 역할은 CODEX_TURN_RESULT_UNCONSUMED"
 
+# ===== C5L: 로그를 마감하지 못한 완료 결과(log_state≠closed·log_failure)는 같은 입력이어도 재사용하지 않는다 — 정상 종결 기록은 log_state=closed =====
+for v in open failed; do
+  reset_case
+  ( source "$LOADER"; codex_app_invoke REVIEWER readonly c5l smoke-c5l "$SCHEMA" "$TMP/side/c5l.json" "prompt" ) >/dev/null 2>&1 || fail "C5L($v): 준비 실패"
+  [ "$(state_of c5l)" = RESULT_READY ] && [ "$(jq -r '.log_state' "$(rec c5l)")" = closed ] || fail "C5L($v): 정상 종결 기록의 log_state 가 closed 가 아님: $(jq -c '{state, log_state}' "$(rec c5l)")"
+  if [ "$v" = open ]; then jq '.log_state = "open"' "$(rec c5l)" > t; else jq '.log_failure = {detail: "events log write failed: injected", at: "2026-01-01T00:00:00.000Z"}' "$(rec c5l)" > t; fi && mv t "$(rec c5l)"
+  ro_call c5l "$TMP/side/c5l.json" > "$TMP/c5l.log" 2>&1 && fail "C5L($v): 로그가 마감되지 않은 결과를 재사용했다"
+  expect_fail "C5L($v)" "$TMP/c5l.log" CODEX_TURN_RESULT_UNCONSUMED
+  [ "$(turns)" -eq 1 ] && [ ! -f "$TMP/side/c5l.json" ] || fail "C5L($v): 새 turn 을 보냈거나 결과를 넘겼다"
+done
+pass "C5L: 정상 종결 기록은 log_state=closed, 로그 미마감(open)·로그 실패(log_failure) 기록의 완료 결과는 같은 입력이어도 재사용하지 않고 CODEX_TURN_RESULT_UNCONSUMED(새 turn 0)"
+
 # ===== C6: 수용되지 않은 재개 응답 위에 같은 thread 로 다시 보내지 않는다(읽기 전용) =====
 reset_case
 ro_call c6 "$TMP/side/c6a.json" >/dev/null 2>&1 && accept REVIEWER c6 || fail "C6: 준비 실패"
@@ -474,20 +502,20 @@ pass "I1: 작업 루트마다(복사본·git worktree) 세션·호출 기록·th
 
 # ===== I2: 설치 — 새 설치는 app_server, 기존 config.sh 는 보존(줄이 없어도 app_server), 혼합 버전은 사전 거부 =====
 INST="$TMP/install-target"; mkdir -p "$INST" && git -C "$INST" init -q
-bash "$PROJECT_SRC/install.sh" "$INST" > "$TMP/i2.log" 2>&1 || { tail -20 "$TMP/i2.log"; fail "I2: 새 설치 실패"; }
+bash "$PROJECT_SRC/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$INST" > "$TMP/i2.log" 2>&1 || { tail -20 "$TMP/i2.log"; fail "I2: 새 설치 실패"; }
 ICFG="$INST/.claude/skills/feature/config.sh"
-grep -q '^CODEX_BACKEND="app_server"' "$ICFG" && [ -f "$INST/.claude/skills/feature/scripts/codex-app-server.sh" ] && [ -f "$INST/.claude/skills/feature/scripts/codex-app-server.mjs" ] \
+grep -q '^CODEX_BACKEND="app_server"' "$ICFG" && [ -f "$INST/.claude/skills/feature/scripts/codex-app-server.sh" ] && [ -x "$INST/.claude/skills/feature/bin/feature-codex-app-server" ] \
   || fail "I2: 새 설치의 기본 backend·런타임 파일 불일치"
 sed -i.bak '/^CODEX_BACKEND=/d; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$ICFG" && rm -f "$ICFG.bak"
 cp "$ICFG" "$TMP/i2-config.keep"
-bash "$PROJECT_SRC/install.sh" "$INST" > "$TMP/i2b.log" 2>&1 || { tail -20 "$TMP/i2b.log"; fail "I2: 재설치 실패"; }
+bash "$PROJECT_SRC/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$INST" > "$TMP/i2b.log" 2>&1 || { tail -20 "$TMP/i2b.log"; fail "I2: 재설치 실패"; }
 cmp -s "$ICFG" "$TMP/i2-config.keep" || fail "I2: 재설치가 기존 config.sh 를 바꿨다"
 grep -q 'CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server' "$TMP/i2b.log" && grep -qF 'CODEX_BACKEND="legacy_exec" 를 명시' "$TMP/i2b.log" || fail "I2: 기본값 app_server·legacy_exec 명시 안내가 없다"
 [ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: CODEX_BACKEND 줄이 없는 기존 설정이 기본값 app_server 로 라우팅되지 않음"
 [ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && CODEX_BACKEND="" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: 빈 CODEX_BACKEND 가 app_server 로 라우팅되지 않음"
 printf 'FEATURE_RUNTIME_CONTRACT_VERSION=2\n' >> "$ICFG"   # 구 설정: 런타임 소유 줄(분리 이전의 런타임 계약 표식)이 남은 config.sh
 cp "$ICFG" "$TMP/i2-config.old"
-bash "$PROJECT_SRC/install.sh" "$INST" > "$TMP/i2c.log" 2>&1 && fail "I2: 옛 config.sh 본문(런타임 계약 2) 위에 새 스크립트가 설치됨"
+bash "$PROJECT_SRC/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$INST" > "$TMP/i2c.log" 2>&1 && fail "I2: 옛 config.sh 본문(런타임 계약 2) 위에 새 스크립트가 설치됨"
 grep -q '혼합 설치 방지' "$TMP/i2c.log" && cmp -s "$ICFG" "$TMP/i2-config.old" || fail "I2: 혼합 설치 거부·config 보존이 아님"
 # 런타임 파일이 빠진 혼합 설치: Codex 역할 호출이 exec 로 대체되지 않고 명시적으로 실패한다
 reset_case
@@ -938,8 +966,6 @@ cp "$TMP/worker_guard.keep" .codex/hooks/worker_guard.sh
 shipped_sha="$(grep -E '^CODEX_APP_REQUIRED_HOOK_SHA256=' .claude/skills/feature/scripts/codex-app-server.sh | cut -d'"' -f2)"
 [ -n "$shipped_sha" ] && [ "$shipped_sha" = "$( source "$LOADER"; sha256_stdin < "$PROJECT_SRC/.codex/hooks/worker_guard.sh" )" ] \
   || fail "G3: 배포 가드(.codex/hooks/worker_guard.sh)의 sha256 이 codex-app-server.sh 의 CODEX_APP_REQUIRED_HOOK_SHA256($shipped_sha)과 다르다 — 가드를 고쳤으면 상수도 고친다"
-# 런타임에 가드를 실행하는 코드가 다시 들어오지 않았다(자식 프로세스는 codex app-server 하나뿐이다)
-! grep -q 'spawnSync\|execSync\|execFileSync' .claude/skills/feature/scripts/codex-app-server.mjs || fail "G3: 런타임에 동기 자식 프로세스 실행이 있다 — 게이트는 가드 스크립트를 실행하지 않는다"
 # 저장소가 배포하는 실제 가드는 요구 세대를 선언한다(게이트의 상수와 가드 파일이 어긋나지 않는다)
 grep -qx "$(grep -E '^CODEX_APP_REQUIRED_HOOK_CONTRACT=' .claude/skills/feature/scripts/codex-app-server.sh | cut -d'"' -f2)" "$PROJECT_SRC/.codex/hooks/worker_guard.sh" || fail "G3: 배포 가드(.codex/hooks/worker_guard.sh)가 게이트가 요구하는 계약 세대 줄을 선언하지 않는다"
 # 설치된 codex 에 hooks/list 가 없다 — 확인할 수단이 없으면 편집 역할은 실행하지 않고, 읽기 전용 역할은 그대로 돈다
@@ -952,16 +978,44 @@ rm -f "$PREFLIGHT_CACHE"
 reset_case
 ( source "$LOADER"; codex_app_required_hook_json() { return 1; }; run_edit_role WORKER g3 smoke-g3 "$TMP/side/g3.log" prompt "" "$WORKER_SCHEMA_FILE" "$TMP/side/g3-result.json" ) > "$TMP/g3.log" 2>&1; rc=$?
 [ "$rc" -eq 10 ] && [ "$(state_of g3)" = FAILED_BEFORE_SEND ] && [ "$(jq -r '.hook_gate.reason' "$(rec g3)")" = spec_missing ] && [ "$(spawns)" -eq 0 ] || { cat "$TMP/g3.log"; fail "G3: 사양 없는 기록이 게이트를 건너뛰었다(rc=$rc, spawn $(spawns))"; }
-# 게이트 없는 런타임과 섞인 설치 — 기록도 서버도 만들지 않는다
-reset_case; RT=".claude/skills/feature/scripts/codex-app-server.mjs"; cp "$RT" "$TMP/runtime.keep"
-sed -i.bak "s/^const HOOK_GATE_VERSION = '3';/const HOOK_GATE_VERSION = '2';/" "$RT" && rm -f "$RT.bak"
+# 게이트 없는 런타임과 섞인 설치 — 실행 파일 검증(manifest·SHA-256·kind·ABI·세대)은 통과하지만 --runtime-info 의 hook_gate 가 다르거나 없다. 기록도 서버도 만들지 않는다
+for variant in other:'.hook_gate = 2' missing:'del(.hook_gate)'; do
+  reset_case; rt_stub "$(rt_info | jq -c "${variant#*:}")"
+  g_call WORKER g3 > "$TMP/g3.log" 2>&1; g3rc=$?; g3rpc="$(grep -c '^rpc ' "$FAKE_LOG")"
+  ro_call g3ro2 "$TMP/side/g3ro2.json" > "$TMP/g3b.log" 2>&1; rorc=$?
+  rt_restore
+  [ "$g3rc" -ne 0 ] || fail "G3(${variant%%:*}): 게이트 세대가 다른 런타임으로 편집 역할이 실행됨"
+  expect_fail "G3(${variant%%:*})" "$TMP/g3.log" CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE '혼합 설치'
+  ! grep -q RUNTIME_ARTIFACT_INVALID "$TMP/g3.log" || fail "G3(${variant%%:*}): 훅 게이트 세대 불일치가 실행 파일 검증 실패로 보고됨"
+  [ ! -f "$(rec g3)" ] && [ "$g3rpc" -eq 0 ] && [ "$rorc" -eq 0 ] || { cat "$TMP/g3b.log"; fail "G3(${variant%%:*}): 편집 기록·RPC 가 생겼거나 읽기 전용 역할까지 막혔다(edit rpc $g3rpc, ro rc=$rorc)"; }
+done
+# manifest 와 SHA-256 이 다른 실행 파일 — 역할과 무관하게 사전 검사에서 RUNTIME_ARTIFACT_INVALID(sha256)로 멈춘다. 훅 게이트 판정까지 가지 않는다
+reset_case; jq '.binaries["feature-codex-app-server"].sha256 = ("0" * 64)' "$TMP/rt-manifest.keep" > "$RTBIN/runtime-manifest.json"
 g_call WORKER g3 > "$TMP/g3.log" 2>&1; g3rc=$?
-ro_call g3ro2 "$TMP/side/g3ro2.json" > "$TMP/g3b.log" 2>&1; rorc=$?
-cp "$TMP/runtime.keep" "$RT"
-[ "$g3rc" -ne 0 ] || fail "G3: 게이트 세대가 다른 런타임으로 편집 역할이 실행됨"
-expect_fail G3 "$TMP/g3.log" CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE '혼합 설치'
-[ ! -f "$(rec g3)" ] && [ "$rorc" -eq 0 ] || fail "G3: 혼합 설치에서 편집 기록이 생겼거나 읽기 전용 역할까지 막혔다(ro rc=$rorc)"
+rt_restore
+[ "$g3rc" -ne 0 ] || fail "G3: manifest 와 SHA-256 이 다른 런타임으로 편집 역할이 실행됨"
+expect_fail G3 "$TMP/g3.log" 'ENV_ERROR: RUNTIME_ARTIFACT_INVALID' 'sha256:' 'install.sh'
+! grep -q CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE "$TMP/g3.log" && [ ! -f "$(rec g3)" ] && [ "$(grep -c '^rpc ' "$FAKE_LOG")" -eq 0 ] || { cat "$TMP/g3.log"; fail "G3: SHA-256 불일치가 훅 게이트로 보고됐거나 기록·RPC 가 생겼다"; }
 pass "G3: thread 기준 미신뢰는 thread 뒤·turn 전에 중단, 스크립트 없음·옛 세대 가드·검토되지 않은 지문·hooks/list 없음·사양 없음은 서버 미기동(가드 스크립트 실행 0회), 등록한 지문의 가드는 통과, 게이트 없는 런타임은 호출 전 거부"
+
+# ===== V1: 사전 검사 캐시는 설치된 App Server 실행 파일(SHA-256·ABI)에 묶인다 — JS 런타임 시절 캐시·다른 실행 파일의 캐시는 다시 만들고, 같으면 재사용한다(모델 0회) =====
+reset_case
+jq -n --arg b "$TMP/bin/codex" '{record_version:1, preflight_version:3, ok:true, codex_bin:$b, codex_version:"codex-cli 9.9.9-fake", node_version:"v22.0.0", opt_out_notifications:[],
+  capabilities:{reconcile:true, token_usage:true, agents_policy_verify:true, hooks_list:true, compaction_notify:false}, agents_policy:null, checked_at:"2026-01-01T00:00:00+0000"}' > "$PREFLIGHT_CACHE"
+cli preflight > "$TMP/v1.out" 2> "$TMP/v1.err" || { cat "$TMP/v1.err"; fail "V1: JS 시절 캐시 위의 preflight 실패"; }
+real_sha="$(rt_sha)"
+jq -e --arg s "$real_sha" '.preflight_version == 4 and .runtime_sha256 == $s and .runtime_abi == 1 and (has("node_version") | not)' "$PREFLIGHT_CACHE" >/dev/null \
+  || fail "V1: JS 시절 캐시(preflight_version 3, node_version)가 다시 만들어지지 않음: $(cat "$PREFLIGHT_CACHE")"
+jq '.smoke_mark = 1' "$PREFLIGHT_CACHE" > "$TMP/v1.cache" && cp "$TMP/v1.cache" "$PREFLIGHT_CACHE"
+cli preflight > "$TMP/v1.out" 2> "$TMP/v1.err" || { cat "$TMP/v1.err"; fail "V1: 같은 실행 파일의 preflight 실패"; }
+jq -e '.smoke_mark == 1' "$PREFLIGHT_CACHE" >/dev/null || fail "V1: 같은 실행 파일(SHA-256·ABI 일치)의 캐시가 재사용되지 않음"
+rt_stub "$(rt_info)"; stub_sha="$(rt_sha)"
+cli preflight > "$TMP/v1.out" 2> "$TMP/v1.err"; rc=$?
+rt_restore
+[ "$rc" -eq 0 ] && [ "$stub_sha" != "$real_sha" ] && jq -e --arg s "$stub_sha" '.runtime_sha256 == $s and (has("smoke_mark") | not)' "$PREFLIGHT_CACHE" >/dev/null \
+  || { cat "$TMP/v1.err"; fail "V1: SHA-256 이 다른 실행 파일로 바뀌었는데 캐시가 다시 만들어지지 않음(rc=$rc): $(cat "$PREFLIGHT_CACHE")"; }
+[ "$(turns)" -eq 0 ] && [ "$(execs)" -eq 0 ] || fail "V1: preflight 가 turn 이나 codex exec 를 만들었다"
+pass "V1: 사전 검사 캐시 — JS 시절(node_version) 캐시와 다른 SHA-256 의 실행 파일 캐시는 다시 만들고, 같은 실행 파일이면 재사용(모델 0회)"
 
 # ===== G4: linked worktree — codex 는 훅 정의를 원본 저장소의 hooks.json 으로 돌려준다(그 경로는 허용), 무관한 hooks.json 은 불일치다 =====
 reset_case
@@ -1472,7 +1526,7 @@ reset_case
 CODEX_APP_SERVER_DENY_GRACE_SEC=1 FAKE_SCENARIO=approval_ignore_interrupt,approval_record_completed ro_call rc2 "$TMP/side/rc2.json" > "$TMP/rc2.log" 2>&1 && fail "RC2: 끝나지 않은 turn 이 성공"
 [ "$(state_of rc2)" = UNKNOWN ] && [ "$(code_of rc2)" = CODEX_APP_SERVER_REQUEST_DENIED_TIMEOUT ] || { cat "$TMP/rc2.log"; fail "RC2: 상태/코드 불일치: $(state_of rc2) $(code_of rc2)"; }
 cp "$(rec rc2)" "$TMP/rc2-full.json"
-jq 'del(.server_requests, .request_denial, .turn_interrupts) | .outcome.code = "CODEX_APP_SERVER_TURN_TIMEOUT"' "$TMP/rc2-full.json" > "$TMP/rc2-old.json" && cp "$TMP/rc2-old.json" "$(rec rc2)" || fail "RC2: 옛 기록 만들기 실패"
+jq 'del(.server_requests, .request_denial, .turn_interrupts, .log_state) | .outcome.code = "CODEX_APP_SERVER_TURN_TIMEOUT"' "$TMP/rc2-full.json" > "$TMP/rc2-old.json" && cp "$TMP/rc2-old.json" "$(rec rc2)" || fail "RC2: 옛 기록 만들기 실패"
 verdict="$(rc_verdict RC2 rc2)"
 [ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.denial_source')" = events_log ] \
   || fail "RC2: 저널 항목이 없는 기록에서 이벤트 로그의 서버 요청을 보지 않았다: $verdict"
@@ -1508,13 +1562,37 @@ jq --arg ev "$TMP/rc6-events.jsonl" '.events_log = $ev' "$TMP/rc2-old.json" > "$
 verdict="$(rc_verdict RC6 rc2)"
 [ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.denial_source')" = events_log ] \
   || fail "RC6: 손상된 줄과 함께 있는 서버 요청 줄을 거절 증거로 보지 않았다: $verdict"
+# RC8: RC7 과 같은 복구 가능 기록에 로그 무결성 실패(log_failure)가 있으면 서버 조회 없이 LOG_FAILED(기록·결과 불변, 새 turn 0)
+jq --arg ev "$TMP/rc3-events.jsonl" '.events_log = $ev | .log_failure = {detail: "events log write failed: injected", at: "2026-01-01T00:00:00.000Z"}' "$TMP/rc2-old.json" > "$TMP/rc8.json" && cp "$TMP/rc8.json" "$(rec rc2)" || fail "RC8: 기록 사본 만들기 실패"
+verdict="$(rc_verdict RC8 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = LOG_FAILED ] || fail "RC8: 로그 실패로 끝난 호출을 복구 대상으로 봤다: $verdict"
+# RC9: log_state 를 쓰는 런타임의 기록은 저널이 서버 요청을 모두 담으므로(거절 응답 전에 기록) 이벤트 로그 누락·손상만으로는 복구를 막지 않는다 —
+#      크래시로 로그가 마감되지 않은(log_state=open) 기록도 저널에 거절 흔적이 없으면 복구하고 log_state=recovered 로 남긴다(재사용 가능)
+jq --arg ev "$TMP/rc4-missing.jsonl" '.events_log = $ev | .log_state = "open"' "$TMP/rc2-old.json" > "$TMP/rc9.json" && cp "$TMP/rc9.json" "$(rec rc2)" || fail "RC9: 기록 사본 만들기 실패"
+verdict="$(cli reconcile rc2 2>"$TMP/rc9r.err")" || { cat "$TMP/rc9r.err"; fail "RC9: reconcile 실행 실패"; }
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = RECOVERED ] && [ "$(state_of rc2)" = RESULT_READY ] && [ "$(jq -r '.log_state' "$(rec rc2)")" = recovered ] && [ "$(turns)" -eq 1 ] \
+  || fail "RC9: 저널 근거 복구가 아니다: $verdict $(state_of rc2) $(jq -r '.log_state' "$(rec rc2)")"
+# RC10: 같은 새 형식 기록이라도 이벤트 로그에 서버 요청 줄(명시적 거절 증거)이 있으면 REQUEST_DENIED(이벤트 로그) — 로그 누락·손상만으로는 막지 않는다(RC9)
+jq --arg ev "$(jq -r '.events_log' "$TMP/rc2-full.json")" '.events_log = $ev | .log_state = "open"' "$TMP/rc2-old.json" > "$TMP/rc10.json" && cp "$TMP/rc10.json" "$(rec rc2)" || fail "RC10: 기록 사본 만들기 실패"
+verdict="$(rc_verdict RC10 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = REQUEST_DENIED ] && [ "$(printf '%s' "$verdict" | jq -r '.evidence.denial_source')" = events_log ] \
+  || fail "RC10: 새 형식 기록의 이벤트 로그에 있는 거절 증거를 무시했다: $verdict"
+# RC11: log_state=failed 자체가 로그 실패 증거 — log_failure 가 없어도 LOG_FAILED(기록·결과 불변)
+jq --arg ev "$TMP/rc3-events.jsonl" '.events_log = $ev | .log_state = "failed"' "$TMP/rc2-old.json" > "$TMP/rc11.json" && cp "$TMP/rc11.json" "$(rec rc2)" || fail "RC11: 기록 사본 만들기 실패"
+verdict="$(rc_verdict RC11 rc2)"
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = LOG_FAILED ] || fail "RC11: log_state=failed 기록을 복구 대상으로 봤다: $verdict"
+# RC12: 종결 전이 뒤 로그 마감 전에 런타임·러너가 함께 죽은 기록(RESULT_READY + log_state=open — 재사용도 거부된다)도 reconcile 대상 — 결속 검증을 통과하면 RECOVERED·log_state=recovered
+jq --arg ev "$TMP/rc3-events.jsonl" '.events_log = $ev | .state = "RESULT_READY" | .log_state = "open"' "$TMP/rc2-old.json" > "$TMP/rc12.json" && cp "$TMP/rc12.json" "$(rec rc2)" || fail "RC12: 기록 사본 만들기 실패"
+verdict="$(cli reconcile rc2 2>"$TMP/rc12r.err")" || { cat "$TMP/rc12r.err"; fail "RC12: reconcile 실행 실패"; }
+[ "$(printf '%s' "$verdict" | jq -r '.verdict')" = RECOVERED ] && [ "$(state_of rc2)" = RESULT_READY ] && [ "$(jq -r '.log_state' "$(rec rc2)")" = recovered ] && [ "$(turns)" -eq 1 ] \
+  || fail "RC12: 로그를 마감하지 못한 RESULT_READY 기록을 복구하지 않았다: $verdict $(state_of rc2) $(jq -r '.log_state' "$(rec rc2)")"
 # RC7: 옛 형식 기록 + 서버 요청 줄이 없는 온전한 이벤트 로그 = 거절 증거 없음 — 기존 정상 복구(RECOVERED)
 jq --arg ev "$TMP/rc3-events.jsonl" '.events_log = $ev' "$TMP/rc2-old.json" > "$TMP/rc7.json" && cp "$TMP/rc7.json" "$(rec rc2)" || fail "RC7: 기록 사본 만들기 실패"
 verdict="$(cli reconcile rc2 2>"$TMP/rc7r.err")" || { cat "$TMP/rc7r.err"; fail "RC7: reconcile 실행 실패"; }
 [ "$(printf '%s' "$verdict" | jq -r '.verdict')" = RECOVERED ] && [ "$(state_of rc2)" = RESULT_READY ] && [ "$(turns)" -eq 1 ] \
   || fail "RC7: 거절 증거가 없는 기록의 정상 복구 경로가 바뀌었다: $verdict $(state_of rc2)"
 [ "$(execs)" -eq 0 ] || fail "RC: codex exec 가 호출됨"
-pass "RC1~RC7: 거절 기록(turn ID 확정 전·후 강제 종료)이 있는 호출의 완료 turn 은 reconcile 이 REQUEST_DENIED(기록·결과 불변, 새 turn 0), server_requests 가 빠져도 request_denial·turn_interrupts·거절 종료 코드로 같은 판정, 저널에 거절 흔적이 없으면 이벤트 로그의 서버 요청 줄로 같은 판정(손상된 줄이 섞여도 요청 줄 우선), 로그를 못 읽거나 손상(빈 파일·실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄)이면 INSUFFICIENT_EVIDENCE, 온전한 로그에 요청이 없을 때만 종전 복구 — W9~W11 의 OUTPUT_DEGENERATE 판정은 위 W 절 그대로"
+pass "RC1~RC12: 로그 무결성 실패(log_failure · log_state=failed) 기록은 LOG_FAILED(기록·결과 불변), log_state 를 쓰는 런타임의 기록은 저널을 우선하고 이벤트 로그 누락·손상만으로는 막지 않아 로그 미마감(크래시)이어도 RECOVERED·log_state=recovered(RESULT_READY+open 포함), 그 로그에 서버 요청 줄이 있으면 REQUEST_DENIED, 거절 기록(turn ID 확정 전·후 강제 종료)이 있는 호출의 완료 turn 은 reconcile 이 REQUEST_DENIED(기록·결과 불변, 새 turn 0), server_requests 가 빠져도 request_denial·turn_interrupts·거절 종료 코드로 같은 판정, 저널에 거절 흔적이 없으면 이벤트 로그의 서버 요청 줄로 같은 판정(손상된 줄이 섞여도 요청 줄 우선), 로그를 못 읽거나 손상(빈 파일·실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄)이면 INSUFFICIENT_EVIDENCE, 온전한 로그에 요청이 없을 때만 종전 복구 — W9~W11 의 OUTPUT_DEGENERATE 판정은 위 W 절 그대로"
 for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====

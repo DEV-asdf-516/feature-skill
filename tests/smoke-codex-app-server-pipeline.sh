@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
-# 종단 스모크: Codex App Server + Claude native Agent 혼합 (모델 호출 0회 — 실제 feature-run.sh, 가짜 App Server, 훅 입력·Agent 전사 fixture)
+# 종단 스모크: Codex App Server + Claude native Agent 혼합 (모델 호출 0회 — 실제 feature-run.sh, Rust 런타임 bin/feature-codex-app-server, 가짜 App Server, 훅 입력·Agent 전사 fixture)
 # 파일 경로: tests/smoke-codex-app-server-pipeline.sh
 #
 # 역할 배치(기본 backend 그대로 — CODEX_BACKEND=app_server, CLAUDE_BACKEND=native):
@@ -15,6 +15,7 @@
 #       approach.md 는 블록 하나가 1MiB 를 넘는 참조를 인용한다 — 블록 JSON·프롬프트 렌더링·delivery 계측이 인자·환경 크기 한도에 걸리지 않고 끝까지 간다.
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-appserver-pipeline-$$"
@@ -22,7 +23,8 @@ mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/transcripts" "$TMP/state"
 fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/run.log" ] || tail -30 "$TMP/run.log" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'rm -rf "$TMP"' EXIT
-command -v node >/dev/null 2>&1 || fail "node 가 없다 — Codex App Server backend 스모크는 Node.js 18+ 가 필요하다"
+command -v node >/dev/null 2>&1 || fail "node 가 없다 — 이 스모크의 가짜 App Server(tests/fake-codex-app-server.mjs)는 Node.js 18+ 로 돈다(런타임은 Rust 실행 파일이다)"
+source "$PROJECT_SRC/tests/runtime-fixture.sh"   # run-smokes 가 스테이징한 Rust 런타임 — 스킬 사본의 bin/ 으로 복사한다
 unset CODEX_APP_GUARD_REVIEWED_SHA256   # 사용자 환경에 등록된 가드 지문이 사례(배포본 지문 하나만 통과)를 흐리지 않게 한다
 unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKER_SESSION_ROTATE_INPUT_TOKENS FAKE_SCENARIO FAKE_APP_EDIT_CMD
 # 메인 Claude Code 프로세스 pid — 이 세션 안에서 돌리면 물려받는다. 남겨 두면 방금 만든 임시 agent 정의가 그 프로세스보다 새것이라 러너의 등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED)가 멈춘다. 그 게이트는 tests/smoke-native-agent-definitions.sh 가 본다
@@ -30,6 +32,7 @@ unset CLAUDE_PID
 export CLAUDE_CODE_SESSION_ID="sess-main" FEATURE_LIVE_TEE=1
 
 mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+runtime_artifact_copy "$FEATURE_SMOKE_RUNTIME_DIR" "$TMP/repo/.claude/skills/feature/bin" || fail "런타임 복사 실패: $RUNTIME_ARTIFACT_DETAIL"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 cp "$PROJECT_SRC/.claude/hooks/feature_native_agent.sh" "$TMP/repo/.claude/hooks/" || fail "훅 복사 실패"
 HOOK="$TMP/repo/.claude/hooks/feature_native_agent.sh"

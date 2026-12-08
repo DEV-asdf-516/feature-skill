@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# =============================================================
+# .claude/skills/feature/scripts/lib/runtime-artifact.sh — Rust 런타임 실행 파일(bin/)의 경로·스테이징·manifest·검증
+# 바이너리 이름, bin/ 위치, runtime-manifest.json 형식, ABI·기능 세대 상수와 그 검증은 이 파일만 안다.
+# install.sh·tests/run-smokes.sh 는 소스 저장소의 이 파일을 source 한다(대상 런타임 없이). 정의만 있고 실행문은 상수 대입뿐이다.
+# 검증 실패는 반환 1 과 RUNTIME_ARTIFACT_DETAIL("<검사>: <내용>")이다. 검사는 manifest → 바이너리(존재·일반 파일·실행 권한·SHA-256·크기)
+#   → 대상 OS/arch → --runtime-info(kind·abi·generation) 순으로 하고 첫 실패에서 멈춘다 — 해시가 다른 바이너리는 실행하지 않는다.
+# 무결성은 manifest 대조와 실행 호환성 확인이다. 둘 다 바꿀 수 있는 공격자에 대한 보호(서명)는 아니다.
+# 통과한 내용은 bin/ 옆 .runtime-gen-<세대 id>/ 에 읽기 전용 사본으로 고정하고(bin/ 과 같은 깊이 — 바이너리가 ../schemas 등을 자기 위치 기준으로 찾는다), --runtime-info 와 이후 실행(runtime_bin)은 그 사본을 쓴다 —
+#   검증한 뒤 설치가 bin/ 을 바꿔도 이 프로세스는 검증한 바이트를 실행한다. 같은 내용이면 같은 사본을 다시 쓴다.
+# =============================================================
+FEATURE_RUNTIME_ABI=1
+FEATURE_RUNTIME_GENERATION=1
+FEATURE_RUNTIME_MANIFEST_VERSION=1
+FEATURE_RUNTIME_BINARIES="feature-contract feature-codex-app-server"
+FEATURE_RUNTIME_CODEC_CRATE="toon-format"
+
+runtime_bin() { # name → stdout: 이 프로세스에서 $FEATURE_SKILL_DIR/bin 검증이 통과했으면 그 세대 사본의 경로, 아니면 설치 경로(PATH 를 찾지 않는다)
+  if [ "${_RUNTIME_ARTIFACT_VERIFIED%%$'\n'*}" = "$FEATURE_SKILL_DIR/bin" ] && [ -n "${_RUNTIME_ARTIFACT_SNAPSHOT:-}" ]; then
+    printf '%s\n' "$_RUNTIME_ARTIFACT_SNAPSHOT/$1"
+  else
+    printf '%s\n' "$FEATURE_SKILL_DIR/bin/$1"
+  fi
+}
+
+runtime_artifact_sha() { # name → stdout: 마지막으로 통과한 검증이 본 그 실행 파일의 sha256(파일을 다시 읽지 않는다). 이 프로세스에서 $FEATURE_SKILL_DIR/bin 검증이 통과하지 않았으면 1
+  local want="$1" name generation
+  [ "${_RUNTIME_ARTIFACT_VERIFIED%%$'\n'*}" = "$FEATURE_SKILL_DIR/bin" ] || return 1
+  generation="${_RUNTIME_ARTIFACT_VERIFIED#*$'\n'}"
+  set -- $generation
+  shift
+  for name in $FEATURE_RUNTIME_BINARIES; do
+    [ "$name" != "$want" ] || { printf '%s\n' "$1"; return 0; }
+    shift
+  done
+  return 1
+}
+
+_runtime_artifact_sha256() { # file → stdout: hex
+  { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } < "$1" | awk '{print $1}'
+}
+
+_runtime_artifact_generation() { # dir → stdout: manifest 와 바이너리들(FEATURE_RUNTIME_BINARIES 순서)의 sha256. 하나라도 못 읽으면 1
+  local name sha out
+  for name in runtime-manifest.json $FEATURE_RUNTIME_BINARIES; do
+    [ -f "$1/$name" ] && [ ! -L "$1/$name" ] || return 1
+    sha="$(_runtime_artifact_sha256 "$1/$name")" && [ -n "$sha" ] || return 1
+    out="${out:+$out }$sha"
+  done
+  printf '%s\n' "$out"
+}
+
+_runtime_artifact_executables_ok() { # dir — 두 바이너리가 일반 파일이고 실행 권한이 있으면 0
+  local name
+  for name in $FEATURE_RUNTIME_BINARIES; do
+    [ -f "$1/$name" ] && [ ! -L "$1/$name" ] && [ -x "$1/$name" ] || return 1
+  done
+}
+
+_runtime_artifact_snapshot() { # dir generation → stdout: 그 내용의 읽기 전용 사본 디렉터리. 사본의 내용이 generation 과 다르면 1
+  local base id snap tmp name
+  base="$(dirname "$1")"
+  id="$(printf '%s' "$2" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -c1-16)"
+  snap="$base/.runtime-gen-$id"
+  if [ ! -d "$snap" ]; then
+    tmp="$(mktemp -d "$base/.runtime-gen-tmp.XXXXXX")" || return 1
+    for name in runtime-manifest.json $FEATURE_RUNTIME_BINARIES; do
+      cp "$1/$name" "$tmp/$name" || return 1
+    done
+    chmod 555 "$tmp"/feature-* && chmod 444 "$tmp/runtime-manifest.json" || return 1
+    mv "$tmp" "$snap" 2>/dev/null || [ -d "$snap" ] || return 1
+  fi
+  _runtime_artifact_executables_ok "$snap" && [ "$(_runtime_artifact_generation "$snap")" = "$2" ] || return 1
+  printf '%s\n' "$snap"
+}
+
+_runtime_artifact_host_matches() { # target-triple — 이 호스트의 OS/arch 용이면 0
+  local arch os
+  arch="$(command -p uname -m)"; os="$(command -p uname -s)"   # PATH 의 uname 스텁에 흔들리지 않게 시스템 uname 을 쓴다
+  [ "$arch" != arm64 ] || arch=aarch64
+  case "$os" in Darwin) os=apple-darwin;; Linux) os=linux;; esac
+  case "$1" in "$arch"-*"$os"*) return 0;; esac
+  return 1
+}
+
+runtime_artifact_stage_build() { # rust-dir dest-dir — cargo build --locked --release 가 끝난 workspace 의 두 바이너리를 복사하고 manifest 를 쓴다
+  local rust_dir="$1" dest="$2" name file rustc_version target lock codec_version codec_source codec_checksum codec_license binaries='{}'
+  rustc_version="$(cd "$rust_dir" && rustc -V)" && target="$(cd "$rust_dir" && rustc -vV | sed -n 's/^host: //p')" && [ -n "$target" ] \
+    || { RUNTIME_ARTIFACT_DETAIL="stage: rustc version/host unreadable in $rust_dir"; return 1; }
+  lock="$(awk -v crate="$FEATURE_RUNTIME_CODEC_CRATE" '
+    /^\[\[package\]\]/ { if (found) exit; name = "" }
+    /^name = / { name = $3; gsub(/"/, "", name) }
+    name == crate && /^(version|source|checksum) = / { v = $3; gsub(/"/, "", v); printf "%s\t", v; found = 1 }
+  ' "$rust_dir/Cargo.lock")"
+  IFS=$'\t' read -r codec_version codec_source codec_checksum <<< "$lock"
+  [ -n "$codec_version" ] && [ -n "$codec_source" ] && [ -n "$codec_checksum" ] \
+    || { RUNTIME_ARTIFACT_DETAIL="stage: $FEATURE_RUNTIME_CODEC_CRATE version/source/checksum not in $rust_dir/Cargo.lock"; return 1; }
+  codec_license="$(cd "$rust_dir" && cargo metadata --locked --format-version 1 --filter-platform "$target" \
+    | jq -r --arg n "$FEATURE_RUNTIME_CODEC_CRATE" --arg v "$codec_version" '[.packages[] | select(.name == $n and .version == $v) | .license][0] // empty')" \
+    && [ -n "$codec_license" ] || { RUNTIME_ARTIFACT_DETAIL="stage: $FEATURE_RUNTIME_CODEC_CRATE license unreadable from cargo metadata"; return 1; }
+  mkdir -p "$dest" || { RUNTIME_ARTIFACT_DETAIL="stage: cannot create $dest"; return 1; }
+  for name in $FEATURE_RUNTIME_BINARIES; do
+    file="$rust_dir/target/release/$name"
+    cp "$file" "$dest/$name" || { RUNTIME_ARTIFACT_DETAIL="stage: cannot copy $file"; return 1; }
+    binaries="$(jq -c --arg n "$name" --arg sha "$(_runtime_artifact_sha256 "$dest/$name")" --argjson size "$(wc -c < "$dest/$name" | tr -d ' ')" \
+      '.[$n] = {sha256: $sha, size: $size}' <<< "$binaries")" || { RUNTIME_ARTIFACT_DETAIL="stage: cannot hash $dest/$name"; return 1; }
+  done
+  jq -n --argjson mv "$FEATURE_RUNTIME_MANIFEST_VERSION" --argjson abi "$FEATURE_RUNTIME_ABI" --argjson gen "$FEATURE_RUNTIME_GENERATION" \
+    --arg rustc "$rustc_version" --arg target "$target" --argjson binaries "$binaries" \
+    --arg crate "$FEATURE_RUNTIME_CODEC_CRATE" --arg version "$codec_version" --arg license "$codec_license" --arg source "$codec_source" --arg checksum "$codec_checksum" \
+    '{manifest_version: $mv, abi: $abi, generation: $gen, rustc: $rustc, target: $target, binaries: $binaries,
+      codec: {crate: $crate, version: $version, license: $license, source: $source, checksum: $checksum}}' > "$dest/runtime-manifest.json.tmp" \
+    && mv -f "$dest/runtime-manifest.json.tmp" "$dest/runtime-manifest.json" || { RUNTIME_ARTIFACT_DETAIL="stage: cannot write $dest/runtime-manifest.json"; return 1; }
+}
+
+runtime_artifact_copy() { # runtime-dir dest-dir — 바이너리와 manifest 를 바꾸지 않고 복사한다(권한·내용 보정 없음)
+  local name
+  mkdir -p "$2" || { RUNTIME_ARTIFACT_DETAIL="copy: cannot create $2"; return 1; }
+  for name in $FEATURE_RUNTIME_BINARIES runtime-manifest.json; do
+    cp -p "$1/$name" "$2/$name" || { RUNTIME_ARTIFACT_DETAIL="copy: cannot copy $1/$name"; return 1; }
+  done
+}
+
+runtime_artifact_verify() { # bin-dir → 0 유효 | 1 무효(RUNTIME_ARTIFACT_DETAIL)
+  # 통과는 디렉터리 경로가 아니라 그때의 내용(manifest·바이너리 sha256)과 그 사본에 묶는다 — 같은 내용이고 실행 권한·사본이 온전하면 --runtime-info 실행을 건너뛴다
+  local dir="$1" manifest="$1/runtime-manifest.json" name file want got info target generation snap
+  generation="$(_runtime_artifact_generation "$dir")" || generation=""
+  if [ -n "$generation" ] && [ "${_RUNTIME_ARTIFACT_VERIFIED:-}" = "$dir"$'\n'"$generation" ] && _runtime_artifact_executables_ok "$dir" \
+     && [ "$(_runtime_artifact_snapshot "$dir" "$generation" 2>/dev/null)" = "${_RUNTIME_ARTIFACT_SNAPSHOT:-}" ]; then
+    return 0
+  fi
+  _RUNTIME_ARTIFACT_VERIFIED=""; _RUNTIME_ARTIFACT_SNAPSHOT=""
+  RUNTIME_ARTIFACT_DETAIL=""
+  jq -e '(.manifest_version | type) == "number" and (.abi | type) == "number" and (.generation | type) == "number"
+         and (.target | type) == "string" and (.binaries | type) == "object"' "$manifest" > /dev/null 2>&1 \
+    || { RUNTIME_ARTIFACT_DETAIL="manifest: $manifest missing or unparsable"; return 1; }
+  jq -e --arg crate "$FEATURE_RUNTIME_CODEC_CRATE" '(.rustc | type) == "string" and (.rustc | length) > 0 and (.codec | type) == "object"
+         and .codec.crate == $crate and ([.codec.version, .codec.license, .codec.source] | all(type == "string" and length > 0))
+         and (.codec.checksum | type) == "string" and (.codec.checksum | test("^[0-9a-f]{64}$"))' "$manifest" > /dev/null 2>&1 \
+    || { RUNTIME_ARTIFACT_DETAIL="manifest: $manifest lacks a valid rustc or codec provenance (crate, version, license, source, checksum)"; return 1; }
+  got="$(jq -r .manifest_version "$manifest")"
+  [ "$got" = "$FEATURE_RUNTIME_MANIFEST_VERSION" ] || { RUNTIME_ARTIFACT_DETAIL="manifest: manifest_version $got, expected $FEATURE_RUNTIME_MANIFEST_VERSION"; return 1; }
+  got="$(jq -r .abi "$manifest")"
+  [ "$got" = "$FEATURE_RUNTIME_ABI" ] || { RUNTIME_ARTIFACT_DETAIL="abi: manifest abi $got, expected $FEATURE_RUNTIME_ABI"; return 1; }
+  got="$(jq -r .generation "$manifest")"
+  [ "$got" = "$FEATURE_RUNTIME_GENERATION" ] || { RUNTIME_ARTIFACT_DETAIL="generation: manifest generation $got, expected $FEATURE_RUNTIME_GENERATION"; return 1; }
+  for name in $FEATURE_RUNTIME_BINARIES; do
+    file="$dir/$name"
+    [ -e "$file" ] || [ -L "$file" ] || { RUNTIME_ARTIFACT_DETAIL="presence: $file missing"; return 1; }
+    [ -f "$file" ] && [ ! -L "$file" ] || { RUNTIME_ARTIFACT_DETAIL="regular: $file is not a regular file"; return 1; }
+    [ -x "$file" ] || { RUNTIME_ARTIFACT_DETAIL="executable: $file is not executable"; return 1; }
+    want="$(jq -r --arg n "$name" '.binaries[$n].sha256 // ""' "$manifest")"; got="$(_runtime_artifact_sha256 "$file")"
+    [ -n "$want" ] && [ "$got" = "$want" ] || { RUNTIME_ARTIFACT_DETAIL="sha256: $file is ${got:-unreadable}, manifest ${want:-missing}"; return 1; }
+    want="$(jq -r --arg n "$name" '.binaries[$n].size // ""' "$manifest")"; got="$(wc -c < "$file" | tr -d ' ')"
+    [ "$got" = "$want" ] || { RUNTIME_ARTIFACT_DETAIL="size: $file is $got bytes, manifest ${want:-missing}"; return 1; }
+  done
+  target="$(jq -r .target "$manifest")"
+  _runtime_artifact_host_matches "$target" || { RUNTIME_ARTIFACT_DETAIL="target: built for $target, host is $(command -p uname -s) $(command -p uname -m)"; return 1; }
+  [ -n "$generation" ] && snap="$(_runtime_artifact_snapshot "$dir" "$generation")" \
+    || { RUNTIME_ARTIFACT_DETAIL="changed: $dir was replaced during verification or its verified copy $(dirname "$dir")/.runtime-gen-* is unusable"; return 1; }
+  for name in $FEATURE_RUNTIME_BINARIES; do
+    file="$snap/$name"
+    info="$("$file" --runtime-info < /dev/null 2>/dev/null)" && jq -e 'type == "object"' <<< "$info" > /dev/null 2>&1 \
+      || { RUNTIME_ARTIFACT_DETAIL="runtime-info: $file --runtime-info failed or printed no JSON object"; return 1; }
+    got="$(jq -r .kind <<< "$info")"
+    [ "$got" = "$name" ] || { RUNTIME_ARTIFACT_DETAIL="kind: $file reports kind $got"; return 1; }
+    got="$(jq -r .abi <<< "$info")"
+    [ "$got" = "$FEATURE_RUNTIME_ABI" ] || { RUNTIME_ARTIFACT_DETAIL="abi: $file reports abi $got, expected $FEATURE_RUNTIME_ABI"; return 1; }
+    got="$(jq -r .generation <<< "$info")"
+    [ "$got" = "$FEATURE_RUNTIME_GENERATION" ] || { RUNTIME_ARTIFACT_DETAIL="generation: $file reports generation $got, expected $FEATURE_RUNTIME_GENERATION"; return 1; }
+  done
+  _RUNTIME_ARTIFACT_VERIFIED="$dir"$'\n'"$generation"; _RUNTIME_ARTIFACT_SNAPSHOT="$snap"
+}

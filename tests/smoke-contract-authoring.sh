@@ -30,8 +30,8 @@ TMP="$(cd "$TMP" && pwd -P)"; WORK="$TMP/work"; SRC="$WORK/proj"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 source "$PROJECT_SRC/tests/contract-fixture.sh"
-MJS="$SKILL_SRC/scripts/feature-contract.mjs"
-fc() { "${CODEX_APP_SERVER_NODE_BIN:-node}" "$MJS" "$@"; }
+FC_BIN="$SKILL_SRC/bin/feature-contract"
+fc() { "$FC_BIN" "$@"; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | awk '{print $1}'; }
 
 cp -R "$SKILL_SRC" "$SRC/.claude/skills/feature" || fail "스킬 복사 실패"

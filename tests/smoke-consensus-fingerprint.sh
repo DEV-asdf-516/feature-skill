@@ -15,6 +15,8 @@
 #   G. worktree conventions.md 내용은 design·impl 합의 입력이다 — 생성·변경·삭제하면 이전 PASS 를 재사용하지 않는다(upstream 지문도 함께).
 #      러너 재실행은 design 부터 다시 검증하고, 재검증 검증자 프롬프트에는 바뀐 conventions 본문이 들어간다.
 #   H. checkpoint version 4(Markdown 지문) 파일은 재사용되지 않는다
+#   I. 지문 입력 생성(fingerprint-input·version)이 실패하면 지문을 내지 않고 PASS 도 무효다. 셸이 붙이는 버전 묶음은 fingerprint-input --with-versions 와 같은 바이트다
+#   J. (R23) 워커 진입 기준선이 있으면 근거 줄 범위를 읽는 모든 진입점(게이트·초안 수용·디자이너 candidate 수용)이 그 기준선을 쓴다. 손상된 기준선은 환경 오류
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +27,7 @@ fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT CLAUDE_PID
 source "$PROJECT_SRC/tests/contract-fixture.sh"
-FC() { node "$SKILL_SRC/scripts/feature-contract.mjs" "$@"; }
+FC() { "$SKILL_SRC/bin/feature-contract" "$@"; }
 
 # --- 임시 저장소: 스킬 복사 + CHANGE_ME 채움 ---
 mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
@@ -202,6 +204,47 @@ pass "G: conventions.md 생성·변경·삭제 → design·impl PASS 무효(되�
 jq '.version = 4' .agent-work/consensus-design.json > "$TMP/cp.json" && cp "$TMP/cp.json" .agent-work/consensus-design.json
 [ "$(current design)" = false ] || fail "H: checkpoint version 4 파일이 재사용됨"
 pass "H: CONSENSUS_CHECKPOINT_VERSION 4 체크포인트는 재사용되지 않음"
+
+# ===== 사례 I: 지문 입력 생성 실패는 해시가 아니다 / 버전 묶음 표현은 --with-versions 와 같은 바이트 =====
+fake_pass design
+[ "$(current design)" = true ] || fail "I: 전제 — design PASS 가 유효하지 않음"
+for broken in fingerprint-input version; do
+  out="$( source "$LOADER"; eval "feature_contract() { [ \"\$1\" != $broken ] || return 1; \"\$(runtime_bin feature-contract)\" \"\$@\"; }"; consensus_pass_fingerprint design 2>/dev/null )"; rc=$?
+  [ "$rc" != 0 ] && [ -z "$out" ] || fail "I: $broken 실패인데 지문이 나옴(rc $rc, '$out')"
+  ( source "$LOADER"; eval "feature_contract() { [ \"\$1\" != $broken ] || return 1; \"\$(runtime_bin feature-contract)\" \"\$@\"; }"; consensus_pass_current design ) 2>/dev/null \
+    && fail "I: $broken 실패인데 design PASS 가 유효로 판정됨"
+done
+( source "$LOADER"; contract_check_args; cmp -s <(contract_fingerprint_stream design-pass) <(feature_contract fingerprint-input --kind design-pass --with-versions "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE") ) \
+  || fail "I: 셸의 버전 묶음 표현이 fingerprint-input --with-versions 와 바이트가 다름"
+pass "I: 지문 입력(fingerprint-input·version) 실패 → 지문 없음·PASS 무효, 셸 버전 묶음 = --with-versions 바이트"
+
+# ===== 사례 J(R23): 워커 진입 기준선 — 근거 줄 범위를 읽는 모든 검사 진입점이 같은 기준선 tree 를 쓴다 =====
+printf 'e1\ne2\ne3\ne4\ne5\n' > docs/ev.txt
+git add docs/ev.txt && git -c user.email=smoke@test -c user.name=smoke commit -qm "evidence fixture" || fail "J: 픽스처 커밋 실패"
+# 앞 사례(D)의 워커 진입이 남긴 기준선은 docs/ev.txt 이전 tree 다 — 그 기준선에 없는 파일은 근거가 될 수 없으므로(피처가 만든 파일 취급) 인용 파일을 담은 tree 로 다시 정한다
+[ ! -f .agent-work/worker-baseline.tree ] || mv .agent-work/worker-baseline.tree "$TMP/j-baseline.prev"
+git rev-parse 'HEAD^{tree}' > .agent-work/worker-baseline.tree
+jq '.design.contracts[0].evidence = [{kind:"FACT", path:"docs/ev.txt", start_line:4, end_line:5, fact:"Lines four and five hold the widget answer."}]' .agent-work/feature-contract.json > "$TMP/j-next.json" \
+  && FC encode "$TMP/j-next.json" > .agent-work/contract-draft.toon && FC canon --sha .agent-work/feature-contract.json > .agent-work/contract-draft.base \
+  && contract_fixture_accept "$TMP/repo" smoke-fp 1 > "$TMP/j-seed.log" 2>&1 || fail "J: 픽스처 — 근거를 단 초안 수용 실패: $(tail -5 "$TMP/j-seed.log")"
+printf 'e1\n' > docs/ev.txt   # 워커가 인용 대상 파일을 줄였다 — 작업 트리에는 L4-L5 가 없다
+gate() { ( source "$LOADER"; contract_stage_gate "$1" smoke-fp > /dev/null 2>&1 ); echo $?; }
+cand_accept() { # candidate.toon → 종료 코드(0 수용 / 1 거부 / 2 환경 오류)
+  ( source "$LOADER"; contract_candidate_accept design smoke-fp "$1" "$(contract_file_sha "$CONTRACT_FILE")" "$TMP/no-dispositions.jsonl" 1 '[]' "$TMP/j-rejection.json" > /dev/null 2>&1 ); echo $?
+}
+[ "$(gate DESIGN)" = 0 ] && [ "$(gate IMPL)" = 0 ] || fail "J: 기준선으로 유효한 인용인데 러너·합의 루프 게이트가 거부(DESIGN $(gate DESIGN), IMPL $(gate IMPL))"
+FC encode .agent-work/feature-contract.json > .agent-work/contract-draft.toon && FC canon --sha .agent-work/feature-contract.json > .agent-work/contract-draft.base \
+  && contract_fixture_accept "$TMP/repo" smoke-fp 1 > "$TMP/j-draft.log" 2>&1 || fail "J: 같은 내용의 오케스트레이터 초안 수용이 기준선 인용을 거부: $(tail -3 "$TMP/j-draft.log")"
+FC encode .agent-work/feature-contract.json > "$TMP/j-same.toon"
+rc="$(cand_accept "$TMP/j-same.toon")"; [ "$rc" = 0 ] || fail "J: 디자이너 candidate 수용이 기준선 인용을 작업 트리로 읽어 거부 (rc $rc): $(jq -c '.diagnostics' "$TMP/j-rejection.json" 2>/dev/null)"
+jq '.design.contracts[0].evidence[0].end_line = 9' .agent-work/feature-contract.json > "$TMP/j-bad.json" && FC encode "$TMP/j-bad.json" > "$TMP/j-bad.toon"
+rc="$(cand_accept "$TMP/j-bad.toon")"
+[ "$rc" = 1 ] && jq -e 'any(.diagnostics[]; .rule == "EVIDENCE_LINE_RANGE")' "$TMP/j-rejection.json" >/dev/null || fail "J: 기준선에도 없는 줄 범위가 거부되지 않음 (rc $rc)"
+printf '%s\n' 0123456789abcdef0123456789abcdef01234567 > .agent-work/worker-baseline.tree
+[ "$(gate DESIGN)" = 2 ] && [ "$(cand_accept "$TMP/j-same.toon")" = 2 ] || fail "J: 손상된 기준선을 작업 트리로 대신 읽음(게이트 $(gate DESIGN))"
+mv .agent-work/worker-baseline.tree "$TMP/j-baseline.used"; printf 'e1\ne2\ne3\ne4\ne5\n' > docs/ev.txt
+[ ! -f "$TMP/j-baseline.prev" ] || mv "$TMP/j-baseline.prev" .agent-work/worker-baseline.tree
+pass "J(R23): 워커가 줄인 인용 파일 — 게이트(DESIGN·IMPL)·초안 수용·디자이너 candidate 수용이 같은 기준선으로 통과, 기준선에도 없는 줄 범위는 EVIDENCE_LINE_RANGE, 손상된 기준선은 환경 오류"
 
 rm -rf "$TMP"
 echo "[SMOKE OK] 계약 기반 합의 지문 스모크 전체 통과"

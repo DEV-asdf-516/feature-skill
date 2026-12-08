@@ -79,7 +79,7 @@ if ! require_designer_scope_guard_resolved; then
   exit 2
 fi
 # Round 2+ 입력용: 디자이너 호출 전 정본 스냅샷을 reviews/contract-snapshot-<t>-round-NN.json 에 남기고, 다음 라운드에 그 스냅샷과 현재 정본의
-# ID/필드 diff(reviews/contract-diff-<t>-round-NN.json, feature-contract.mjs diff)를 검증자에게 준다. revision_ref 는 그 diff 로 검사한다(refs).
+# ID/필드 diff(reviews/contract-diff-<t>-round-NN.json, feature-contract diff)를 검증자에게 준다. revision_ref 는 그 diff 로 검사한다(refs).
 # 검증자 출력 위반(스키마·조건부 입장·ref 실재)은 exit 1 — 재시도·checkpoint reset 없음.
 guard_tampered_stop() { # role before — 역할 호출 전후 정본 sha·원장(G3)이 다르면 원복 없이 멈춘다
   [ "$(contract_guard_snapshot)" != "$2" ] || return 0
@@ -97,10 +97,12 @@ guard_tampered_stop() { # role before — 역할 호출 전후 정본 sha·원�
 RESUME_STATE="$WORK_DIR/consensus-$TARGET.json"
 # 지문은 scripts/lib/contract/consensus.sh 의 세 종류(editable / upstream / pass)를 항상 함께 저장한다. 어떤 것이 달라졌느냐가 재개 지점을 정한다.
 save_consensus_checkpoint() { # round next_step review snapshot [candidate-base]
+  local fp_editable fp_upstream fp_input
+  fp_editable="$(consensus_editable_fingerprint "$TARGET")" && fp_upstream="$(consensus_upstream_fingerprint "$TARGET")" \
+    && fp_input="$(consensus_pass_fingerprint "$TARGET")" || return 1
   jq -n --arg target "$TARGET" --argjson version "$CONSENSUS_CHECKPOINT_VERSION" --argjson contract_version "$VALIDATOR_CONTRACT_VERSION" \
     --argjson round "$1" --arg next_step "$2" --arg review "${3:-}" --arg snapshot "${4:-}" --arg candidate_base "${5:-}" \
-    --arg editable "$(consensus_editable_fingerprint "$TARGET")" --arg upstream "$(consensus_upstream_fingerprint "$TARGET")" \
-    --arg input "$(consensus_pass_fingerprint "$TARGET")" --arg now "$(date '+%FT%T%z')" \
+    --arg editable "$fp_editable" --arg upstream "$fp_upstream" --arg input "$fp_input" --arg now "$(date '+%FT%T%z')" \
     '{version:$version, target:$target, contract_version:$contract_version, round:$round, next_step:$next_step,
       review:$review, snapshot:$snapshot, candidate_base:(if $candidate_base == "" then null else $candidate_base end), editable_fingerprint:$editable, upstream_fingerprint:$upstream,
       input_fingerprint:$input, updated_at:$now}' \
@@ -250,7 +252,7 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
 
   # ---------- 검증자 검토: 읽기 전용, 스키마 강제 JSON (CLI 는 VALIDATOR_MODEL 로 라우팅) ----------
   # 공통 계약(validator-review-*.md) 뒤에 프로필 오버레이를 붙인다. 오버레이는 envsubst 를 거치지 않는다(치환 변수 없음).
-  # 검증자 입력의 계약은 payload 한 번뿐이다(feature-contract.mjs payload): [FEATURE CONTRACT] TOON(design: request·design / impl: 전체), [REQUEST SOURCES] request.txt 원문 +
+  # 검증자 입력의 계약은 payload 한 번뿐이다(feature-contract payload): [FEATURE CONTRACT] TOON(design: request·design / impl: 전체), [REQUEST SOURCES] request.txt 원문 +
   # path SRC 목록, [USER DECISIONS] 이 target 의 scoped USER_DECISION(compact JSON lines — PASS/upstream 지문과 같은 scope 필터). 원장의 DISPOSITION 은 넘기지 않는다.
   validator_payload="$WORK_DIR/reviews/validator-payload-$TARGET-round-$tag.txt"
   contract_validator_payload "$TARGET" "$validator_payload" || { echo "[FAIL] 검증자 입력(payload) 생성 실패: $validator_payload" >&2; exit 1; }
@@ -265,7 +267,8 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # 라운드 간 상태는 위 prev_context 의 파일로만 넘긴다. 디자이너는 판정자가 아니라 문서 수정자이므로 stage 세션을 그대로 이어간다(아래).
   # native Agent 로 라우팅되면 이 호출은 요청을 발행하고 exit 42 로 나가거나(1차), 캡처된 결과를 물질화하고 돌아온다(재실행 pass).
   # NATIVE_INPUT_FP: 요청 발행 뒤 합의 문서·상위 입력이 바뀌었으면 낡은 판정이다(브리지가 불수용). 다른 backend 는 이 값을 쓰지 않는다.
-  NATIVE_INPUT_FP="$(consensus_editable_fingerprint "$TARGET")|$(consensus_upstream_fingerprint "$TARGET")"
+  fp_editable="$(consensus_editable_fingerprint "$TARGET")"; fp_upstream="$(consensus_upstream_fingerprint "$TARGET")"
+  NATIVE_INPUT_FP="$fp_editable|$fp_upstream"
   # G3: 호출 전 정본 sha·원장. native 재실행 pass 에서는 요청 발행 때 저장한 값을 쓴다.
   if native_resume_active VALIDATOR "$TARGET-validator-round-$tag"; then
     validator_guard_before="$(native_pre_get contract_guard_before)" || { echo "[FAIL] 검증자 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }

@@ -2,7 +2,7 @@
 
 `config.sh` 의 `CLAUDE_BACKEND="native"` 일 때, 모델 ID 가 `claude*` 인 역할은 `claude -p` 가 아니라 **이 대화형 세션의 네이티브 Agent** 로 실행된다. 역할이 아니라 모델이 정한다(`gpt-*`/`o*`/`codex*` 는 종전대로 codex CLI). Shell 은 Agent 도구를 직접 부를 수 없으므로 러너가 요청을 발행하고 **exit 42** 로 돌아온다. 이 문서는 그때 오케스트레이터가 하는 일의 전부다.
 
-구현: `scripts/native-agent-bridge.sh`(요청·검증·수용), `.claude/hooks/feature_native_agent.sh`(dispatch 검증·프롬프트 주입·실행 확인·원문 캡처), `agents/feature-<역할>.md`(정의 템플릿).
+구현: `scripts/native-agent-bridge.sh`(요청·검증·수용), `.claude/hooks/feature_native_agent.sh`(dispatch 검증·프롬프트 주입·실행 확인·원문 캡처), `scripts/native-continuation.sh`(결과 준비 뒤 자동 재개), `.claude/hooks/feature_native_wake.sh`·`feature_continuation_notice.sh`(재개 결과 전달), `agents/feature-<역할>.md`(정의 템플릿).
 
 ## 정상 왕복 — exit 42 `NATIVE_AGENT_REQUIRED`
 
@@ -12,11 +12,20 @@
 2. 요청 `state` 에 따라 **한 가지만** 한다.
    - `PREPARED` + `session_intent: NEW` → `Agent` 도구를 **정확히 한 번** 호출한다. `subagent_type` = 요청의 `agent_definition`, `prompt` = 요청의 `dispatch_line` **한 줄 그대로**.
    - `PREPARED` + `session_intent: RESUME` → `SendMessage` 도구를 **정확히 한 번** 호출한다. `to` = 요청의 `resume_agent_id`, `message` = `dispatch_line` 한 줄 그대로. 새 `Agent` 로 대신 열지 않는다.
-   - `DISPATCHING` → dispatch 를 시도했지만 실행이 확인되지 않았다(아래 "dispatch 상태"). **다시 호출하지 않는다** — 훅이 같은 요청의 두 번째 호출을 거부한다. 방금 호출이 background 로 시작됐으면 완료 알림을 기다린다. 도구 호출이 오류로 돌아왔으면 같은 명령을 재실행해 러너의 판정을 받는다.
-   - `DISPATCHED` → 실행이 확인됐다. 다시 호출하지 않고 그 Agent 의 완료 알림을 기다린다.
+   - `DISPATCHING` → dispatch 를 시도했지만 실행이 확인되지 않았다(아래 "dispatch 상태"). **다시 호출하지 않는다** — 훅이 같은 요청의 두 번째 호출을 거부한다. 도구 호출이 오류로 돌아왔으면 같은 명령을 재실행해 러너의 판정을 받는다.
+   - `DISPATCHED` → 실행이 확인됐다. 다시 호출하지 않는다.
    - `RESULT_READY` → 아무것도 호출하지 않는다.
-3. Agent 가 끝났다는 알림(또는 foreground 완료)을 받은 뒤 **같은 `feature-run.sh` 명령을 재실행**한다. Agent 호출이 "background 로 시작됨"으로 돌아오면 그것은 완료가 아니다 — 알림을 기다린다. 알림이 "is waiting on its own background work"(Agent 가 자기 백그라운드 명령을 기다리며 멈췄다 — 결과가 중간일 수 있다)이면 그것도 완료가 아니다 — 같은 Agent 가 이어서 처리하도록 같은 task-id 의 다음 알림을 기다린다. 그 사이 같은 명령을 재실행하는 것은 상태 확인일 뿐 새 모델 호출이 아니다 — 훅이 캡처를 보류해 두었으므로 요청은 `DISPATCHING`/`DISPATCHED` 그대로 exit 42 로 돌아오고, 그때 `Agent`/`SendMessage` 를 다시 보내지 않는다. 실제 완료 보고를 캡처한 `RESULT_READY` 만 러너가 기존 절차로 소비한다. 도구 호출 자체가 **오류·거부**로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않고 바로 같은 명령을 재실행한다 — 러너가 그 호출의 거부 여부를 판정한다(아래 "dispatch 상태").
-4. 다시 exit 42 면 1번부터 반복한다(다음 역할의 요청이다). 그 밖의 종료 코드는 SKILL.md 의 표대로 처리한다.
+3. 결과가 준비되면(`RESULT_READY`) **러너가 스스로 재개한다**(아래 "자동 재개"). 메인은 완료 알림·hand-back 을 기다려 재실행할 의무가 없다. 재개 결과는 `[FEATURE-CONTINUATION]` 알림으로 온다 — 다음 요청의 dispatch 안내(`NEXT_NATIVE`)면 2번을, 그 밖의 종료면 SKILL.md 의 표를 따른다. hand-back·완료 알림을 본 뒤 같은 명령을 직접 재실행해도 안전하다(상태 확인일 뿐 새 모델 호출이 아니다 — 캡처 전이면 같은 요청으로 exit 42, 감시자는 그대로 재사용되고, 결과는 한 번만 소비된다). hand-back 텍스트는 결과의 근거가 아니다 — 러너가 읽는 것은 훅이 캡처한 원문뿐이다. 도구 호출 자체가 **오류·거부**로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않고 바로 같은 명령을 재실행한다 — 러너가 그 호출의 거부 여부를 판정한다(아래 "dispatch 상태").
+4. 러너 출력에 `[주의] … 자동 재개 감시가 없는 실행` 이 있으면(`FEATURE_NATIVE_CONTINUATION=manual`·하위 루프 단독 실행) Agent 가 끝난 뒤 같은 `feature-run.sh` 명령을 재실행한다.
+
+### 자동 재개 — 결과 준비 뒤 재개는 런타임이 소유한다
+
+- 최상위 러너는 exit 42 로 나가기 전, dispatch 안내를 출력하기 **전에** 요청마다 감시자(`scripts/native-continuation.sh start`)를 띄우고 시작 확인을 받는다. 기록: `.agent-work/native-agent/continuation/<request_id>.json`(phase `STARTING → WAIT_NATIVE → RESUMING → TERMINAL|STOPPED`, heartbeat, 진단, 재개 결과), `.events.jsonl`(전이), `.runner.log`(재개한 러너 출력). 감시 기록은 감시자만 쓴다 — 훅의 전달 흔적은 `<id>.wake.json`·`<id>.notice.json`(세대별)에 따로 남는다. 원본 저장소 `.agent-work/native-continuations/` 의 기록 경로 색인은 감시자를 띄우기 전에, 기존 감시자를 재사용할 때도 쓴다(색인 실패 = 시작 실패, 색인 없는 감시자 없음).
+- 감시자는 요청 파일의 영속 state 만 본다(이벤트·알림이 아니다). 감시가 늦게 시작해 `RESULT_READY` 가 먼저 있어도 첫 확인에서 재개한다. `RESULT_READY` 를 보면 러너 락이 풀리기를 기다린 뒤 state 를 다시 확인하고, 같은 피처의 일반 재개 명령(`feature-run.sh [--feature <id>] [--branch <b>] [--worktree <절대 경로>]` — 처음 실행의 피처·브랜치·worktree 그대로, `--new`·`--finalize`·`--review-resolution` 등 의미를 바꾸는 옵션 없음, 인자는 기록의 JSON 배열)을 **한 번** 실행한다. 재개한 러너가 다시 exit 42 면 그 러너가 다음 요청의 감시자를 띄운다(`NEXT_NATIVE`). 같은 요청 그대로 42 면 반복하지 않고 `RESUME_NO_PROGRESS` 로 멈춘다.
+- 다른 실행(수동 재실행)이 먼저 소비하면 `CONSUMED_ELSEWHERE` 로 끝난다. 락 경합, 그리고 락을 잡은 직후 pending 이 재개 대상 요청(`RESULT_READY`)이 아닌 경우를 러너가 75 로 알리고(감시자가 띄운 실행만, 아무것도 하지 않음) 감시자가 state 를 다시 본다 — 동시 러너·이중 소비가 없다.
+- 유한 처리(기본값, 환경 변수로 조정, 모두 유한): 확인 주기 2s(`FEATURE_CONTINUATION_POLL_SEC`, 최대 5), 시작 확인 10s, `PREPARED`·`DISPATCHING` 이 60s 넘게 머물면 진단만 기록(`DISPATCH_NOT_STARTED`/`DISPATCH_UNCONFIRMED` — 재전송 없음), 캡처는 있는데 state 가 30s 넘게 오르지 않으면 `CAPTURE_STATE_INCONSISTENT` 로 멈춤(자동 수용 없음), 러너 락 대기 300s, native 대기 상한 3600s(`FEATURE_NATIVE_WAIT_MAX_SEC` → `NATIVE_WAIT_TIMEOUT` — Agent 실패로 보지 않고 요청 보존). 메인 Claude Code 프로세스(`CLAUDE_PID`)가 끝나면 `OWNER_SESSION_GONE`, `native-continuation.sh cancel --dir <native-agent> <id>` 면 `CANCELLED` — 세션 종료·취소를 진행 의사로 보지 않는다. 둘 다 대기 중·러너 락 대기 중·재개 러너를 띄우기 직전에 확인한다. 이미 뜬 재개 러너는 취소로 멈추지 않는다(cancel 이 pid 와 함께 알리고, 멈추려면 사용자 확인 뒤 그 프로세스를 직접 종료한다).
+- 전달: `PostToolUse(Agent|SendMessage)` 의 async·`asyncRewake` 훅(`feature_native_wake.sh`, timeout 4200)이 그 요청의 감시 결과를 기다렸다가 exit 2 로 메인 세션을 깨운다(재개 러너 출력 끝 40줄 포함). exit 2 는 전달 시도일 뿐 확인이 아니다 — 다음 사용자 입력·세션 시작 때 `feature_continuation_notice.sh` 가 세대마다 한 번 알린다(깨우기를 시도했으면 그 사실을 함께 적는다). 건너뛰는 것은 전달이 확인된 경우뿐이다: `NEXT_NATIVE` 이고 다음 요청이 `PREPARED` 를 벗어났다. 감시자가 사라진 경우(heartbeat 30s 정지 + 프로세스 없음 → `SUPERVISOR_LOST`)도 같은 훅이 알린다. 살아 있는 다른 메인 세션의 요청은 알리지 않는다.
+- 감시·전달은 모델을 부르지 않는다. 다음 요청의 `Agent`/`SendMessage` 는 여전히 메인 세션이 보낸다(Shell 이 대신하지 않는다).
 
 ### dispatch 상태 — `DISPATCHING` 은 실행의 증거가 아니다
 
@@ -41,6 +50,10 @@
 - 실패한 요청을 직접 대신 수행하지 않는다. 다른 Agent 종류·다른 모델·`claude -p` 로 대체하지 않는다.
 - `.agent-work/native-agent/` 아래 파일과 `.session-*.native.json` 을 손으로 고치거나 지우지 않는다.
 - feature 전용 Agent(`feature-designer|validator|worker|reviewer|fixer`)를 요청 없이 직접 부르지 않는다(훅이 거부한다).
+
+## exit 2 `NEED_USER` `NATIVE_CONTINUATION_UNAVAILABLE` — 자동 재개 감시자를 띄우지 못했다
+
+러너가 감시자 시작 확인을 받지 못했다(잘못된 시간 설정, 기록 쓰기 실패, 감시자 즉시 종료). **dispatch 안내를 출력하지 않았다** — 요청은 `PREPARED` 그대로이고 모델 호출은 없다. detail 의 원인(감시자 로그 `continuation/<id>.supervisor.log`)을 사용자에게 보고하고, 해소한 뒤 같은 명령을 재실행한다. 감시 없이 진행하려면 사용자 결정 뒤 `FEATURE_NATIVE_CONTINUATION=manual` 로 실행한다(그때는 Agent 가 끝난 뒤 메인이 재실행한다).
 
 ## agent 정의 사전 준비 — exit 2 `NEED_USER` `NATIVE_AGENT_RESTART_REQUIRED`
 
@@ -96,6 +109,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 
 - `SESSION_CLI_MISMATCH` / `WORKER_SESSION_MISMATCH`: 그 key 의 세션이 다른 backend(`claude -p`·codex·native)에 결속돼 있다. 진행 중인 피처는 시작한 backend 로 마친다 — 묵시적 마이그레이션은 없다. 워커는 피처 전체에서 Agent 하나를 `SendMessage` 로 재개하며(unit·test-fix·check-fix·review-gap·verify worker-fix 모두), 세대 교체는 검증된 `worker-handoff.json` 뒤에만 새 Agent 를 연다. 그 Agent 가 다른 메인 세션에 결속돼 있으면 `WORKER_SESSION_MISMATCH` 로 멈춘다.
 - `NATIVE_PARENT_SESSION_LOST`: 재개할 Agent 가 다른 메인 세션에 결속돼 있다(`/clear`·새 세션). 원래 세션을 재개(`claude --resume`)해 재실행하거나 사용자가 재시작 방식을 정한다. 새 Agent 를 조용히 만들지 않는다.
+- `NATIVE_PENDING_CONTRACT_STALE`: 처리되지 않은 native 워커 요청이 있는데 계약·원장·요청 출처가 바뀌어 design·impl 합의가 무효다. 요청은 그대로 두고 멈췄다(재합의 우회 없음). 대응은 `references/exit-states-resume.md` 의 같은 절이다.
 - `NATIVE_MODEL_OVERRIDE` / `NATIVE_EFFORT_OVERRIDE`: `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`·`CLAUDE_CODE_EFFORT_LEVEL` 이 정의의 모델·effort 를 덮는다. 해제하고 메인 세션을 다시 시작한다.
 - `NATIVE_AGENT_DEFINITION_CONFLICT`: `.claude/agents/feature-<역할>.md` 가 사용자 파일이다(관리 표식 없음). 러너는 덮어쓰지 않는다.
 - Agent 종류를 찾지 못함(`Agent type 'feature-…' not found`): 세션이 시작할 때 없던 정의다. 예방은 위 "agent 정의 사전 준비"가 맡는다. `CLAUDE_PID` 를 볼 수 있는 러너는 등록 증거가 없는 정의로 요청을 만들지 않는다. 그래서 이 오류는 주로 터미널 단독 실행이 발행한 요청이나 이 기능 이전에 발행된 요청에서 난다. 이 오류가 돌아오면 다시 보내지 말고 같은 러너 명령을 재실행해 요청 state 를 확인한다. 안내는 state 에 따라 다르다. 우리 PreToolUse 훅이 정상 등록돼 있으면 시도가 먼저 기록되므로 보통 `DISPATCHING` 쪽이다.
@@ -107,6 +121,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 ## 전제와 한계
 
 - 러너는 이 대화형 세션의 Bash 에서 실행한다. 터미널에서 단독 실행하면 요청만 발행하고 exit 42 로 끝난다 — 그 요청은 대화형 세션이 dispatch 해야 한다.
+- 자동 재개의 한계: 깨우기는 Claude Code 의 `asyncRewake`(exit 2 가 유휴 세션을 깨운다 — 2.1.337 문서 기준)에 기댄다. 연속 깨우기 상한(8회)·훅 timeout 강제는 Claude Code 의 동작이고, 실제 유휴 부모 세션 깨우기는 무과금 스모크로 증명하지 않았다(미검증). 새 훅은 세션 시작 때 등록되므로 설치 뒤 Claude Code 세션을 다시 시작해야 깨우기가 동작한다 — 그 전에는 다음 입력 알림만 남는다. 호스트·Claude 프로세스가 모두 끝난 상태에서 즉시 재개를 보장하지 않는다(`OWNER_SESSION_GONE` 으로 멈추고 요청을 보존한다).
 - Agent 의 작업 디렉터리는 이 세션의 cwd 다(피처 worktree 가 아닐 수 있다). payload 가 `worktree_root` 절대 경로와 "상대 경로는 worktree_root 기준" 을 전달하고, 범위 위반은 기존 Shell 게이트와 원본 저장소 상태 대조가 사후에 잡는다. 이 세션이 그 worktree 를 읽고 쓸 수 없으면(`--add-dir`/`/add-dir` 미설정) Agent 가 유효한 결과를 내지 못한다.
 - 비용: native subagent 는 비용을 보고하지 않는다. usage 행은 전사에서 관측한 토큰(`usage_observation_status: transcript` — 미관측이 아니다)을 담고, 금액은 그 토큰을 Claude API 표준 요금(`scripts/lib/telemetry.sh` 의 `claude_model_pricing`, `pricing_basis` 에 조회 날짜)으로 환산한 **추정치**(`cost_kind: estimated`)다 — 입력·캐시 읽기·캐시 쓰기(5분/1시간 TTL 별 단가)·출력. 구독 사용량이나 실제 청구액이 아니다(구독 한도는 그대로 소모된다).
 - 거부된 실행의 사용량: 출처 결속 검사(캡처·request id·프롬프트 해시·worktree·role/session·agent 종류·소유 세션·agent id)를 통과한 뒤 결과 수용 검사(관측 모델·effort, `NATIVE_STALE_REQUEST`, `NATIVE_READONLY_VIOLATION`)에서 거부되면, 요청을 `REJECTED` 로 표시하기 전에 그 실행의 usage 행을 `success: false`·`exit_code: 43`·`usage_error` 에 거부 코드로 남긴다. 관측 모델이 하나가 아니면 비용은 `unknown` 이다. 출처 결속에서 거부된 요청과 이미 `REJECTED` 인 요청의 재실행은 행을 쓰지 않는다. 같은 `invocation_id`·같은 `success` 의 행이 이미 같거나 더 완전한 관측으로 있으면 다시 쓰지 않는다.

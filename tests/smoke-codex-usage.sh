@@ -18,6 +18,7 @@
 #   I. DONE 보고 줄·usage-summary.json 이 usage_summary 와 같은 숫자, by_cli/by_model, 자식 호출 범위·메인 미관측, 섞인 backend 의 num_turns null·backend 별 합
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-codex-usage-$$"

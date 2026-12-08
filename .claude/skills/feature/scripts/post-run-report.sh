@@ -4,7 +4,9 @@
 # 파일 경로: .claude/skills/feature/scripts/post-run-report.sh   (source 전용 — feature-run.sh 가 로더·fast-check.sh 뒤에 읽는다)
 #
 # 산출물: $WORK_DIR/post-run-report.json 하나 —
-#   {version, status:"DONE", source_fingerprint, source_reapprovals, generated_at, reapprovals[], cost_summary, verification_summary, failure_analysis[], rule_candidates[]}
+#   {version, status:"DONE"|"USER_ACCEPTED_UNAPPROVED", outcome, source_fingerprint, source_reapprovals, source_acceptance, generated_at, reapprovals[], cost_summary, verification_summary, failure_analysis[], rule_candidates[]}
+#   outcome 은 리뷰 승인·검증·사용자 위험 수용·원본 반영을 서로 다른 사실로 나눈다(review_status / verification_status / user_acceptance / apply_status / unresolved_issues).
+#   USER_ACCEPTED_UNAPPROVED(리뷰 미승인 사용자 수용)의 보고서는 user-acceptance.json 을 읽는다 — DONE·승인됨이라고 쓰지 않는다.
 #
 # 이 파일이 하는 일과 하지 않는 일:
 #   - 읽기만 한다: usage.jsonl(+ scripts/lib/telemetry.sh usage_summary 의 같은 숫자), run-state.json, fast-check/·units/<id>/unit-check/·risk-verify/ 의 history.jsonl,
@@ -27,7 +29,7 @@
 # =============================================================
 
 POST_RUN_REPORT="$WORK_DIR/post-run-report.json"
-POST_RUN_REPORT_VERSION=3
+POST_RUN_REPORT_VERSION=4      # 4: status 에 USER_ACCEPTED_UNAPPROVED, outcome, source_acceptance
 
 _prr_jsonl() { # file... → JSON 객체로 읽히는 줄만 모은 배열. 읽지 못한 줄은 버리는 것이 아니라 _prr_corrupt 가 따로 센다(없는 파일 = 미관측)
   local f
@@ -65,14 +67,23 @@ _prr_rule_signatures() { # source history.jsonl... → [{source, unit_id, seq, l
 }
 
 post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약 출력, 이미 있으면 무출력), 실패하면 1(사유는 stderr)
-  local state="$WORK_DIR/run-state.json" fp="" rs=ABSENT done_at
-  jq -e '.status=="DONE"' "$state" >/dev/null 2>&1 || { echo "run-state.json 이 DONE 이 아니다 — 사후 분석은 DONE 뒤에만 만든다" >&2; return 1; }
+  local state="$WORK_DIR/run-state.json" fp="" rs=ABSENT ua=ABSENT ua_json=null status done_at
+  status="$(jq -r '.status // ""' "$state" 2>/dev/null)"
+  case "$status" in
+    DONE) ;;
+    USER_ACCEPTED_UNAPPROVED)
+      [ -f "$WORK_DIR/user-acceptance.json" ] || { echo "run-state.json 이 USER_ACCEPTED_UNAPPROVED 인데 user-acceptance.json 이 없다" >&2; return 1; }
+      ua="$(sha256_stdin < "$WORK_DIR/user-acceptance.json")" || return 1
+      ua_json="$(jq -c '.' "$WORK_DIR/user-acceptance.json")" || return 1;;
+    *) echo "run-state.json 이 DONE·USER_ACCEPTED_UNAPPROVED 가 아니다 — 사후 분석은 종료 뒤에만 만든다" >&2; return 1;;
+  esac
   [ ! -f "$WORK_DIR/approved.fingerprint" ] || fp="$(cat "$WORK_DIR/approved.fingerprint")" || return 1
   # 재승인 기록의 지문도 재사용 조건이다 — 재승인 중 수정자가 코드를 첫 승인 상태로 되돌리면 승인 지문이 옛 값과 같아져 재승인 비용·기록이 빠진 보고서가 재사용된다.
   # 필드가 없는 옛 보고서는 ABSENT 로 읽어, 재승인 기록이 없는 피처에서는 그대로 유효하다.
   [ ! -f "$WORK_DIR/reapprovals.jsonl" ] || rs="$(sha256_stdin < "$WORK_DIR/reapprovals.jsonl")" || return 1
-  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" \
-       '.version==$v and .status=="DONE" and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs' "$POST_RUN_REPORT" >/dev/null 2>&1; then
+  # 수용 기록(user-acceptance.json — 반영 뒤 apply_status 가 바뀐다)의 지문도 재사용 조건이다
+  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" \
+       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua' "$POST_RUN_REPORT" >/dev/null 2>&1; then
     return 0
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
@@ -125,7 +136,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
-    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
+    --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --arg run_status "$status" --arg ua "$ua" --argjson ua_json "$ua_json" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
     --argjson risk_on "$(risk_verify_configured && echo true || echo false)" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
@@ -172,11 +183,24 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
     | (($unit_checks + $fast + $risk) | map(select(.status=="ERROR"))) as $check_errors
     | ($hist | map(select(.status=="NEED_USER")) | group_by(.reason) | map({reason: .[0].reason, count: length})) as $need_user
     | {
-        version: $v, status: "DONE",
+        version: $v, status: $run_status,
+        outcome: (if $run_status == "DONE" then
+            {review_status: "APPROVED", verification_status: "PASS", user_acceptance: "NOT_APPLICABLE", apply_status: "NOT_APPLIED",
+             unresolved_issues: [], summary: "리뷰 승인 / 최종 검사 통과 / 원본 미반영(finalize 전)",
+             apply_status_note: "보고서는 DONE 시점에 만든다 — 원본 반영 결과는 finalize 출력과 <원본>/.agent-work/archive/worktree/<id>/*/finalize.json 이 기준이다"}
+          else
+            ($ua_json.apply_status // "NOT_APPLIED") as $ap
+            | {review_status: ($ua_json.review_status // "NOT_APPROVED"), verification_status: ($ua_json.verification.status // "UNKNOWN"),
+               verification: $ua_json.verification, user_acceptance: ($ua_json.user_acceptance // "ACCEPT_CURRENT"), apply_status: $ap,
+               apply_record: ($ua_json.apply_record // null), escalation_id: $ua_json.escalation_id,
+               unresolved_issues: [($ua_json.unresolved_issues // [])[] | {id, category, required_outcome, code_refs}],
+               summary: "검사 \(if ($ua_json.verification.status // "") == "PASS" then "통과" else ($ua_json.verification.status // "미확인") end) / 리뷰 미승인 / 사용자 예외 수용 / \(if $ap == "APPLIED_UNAPPROVED" then "원본 반영 완료" else "원본 미반영" end)"}
+          end),
         source_fingerprint: (if $fp == "" then null else $fp end),
         source_reapprovals: $rs,
+        source_acceptance: $ua,
         generated_at: (if $done_at == "" then null else $done_at end),
-        generated_at_note: "DONE 기록 시각(run-state.json) — 같은 입력으로 다시 만들어도 같은 값이다",
+        generated_at_note: "종료(DONE·USER_ACCEPTED_UNAPPROVED) 기록 시각(run-state.json) — 같은 입력으로 다시 만들어도 같은 값이다",
         record_integrity: {
           complete: (($corrupt | length) == 0), corrupt: $corrupt,
           note: (if ($corrupt | length) == 0 then "집계에 쓴 실행 기록(JSONL)의 모든 줄을 읽었다. 기록 자체가 없는 항목은 손상이 아니라 미관측이다(각 항목의 observed·runs 참고)"
@@ -327,7 +351,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
         ] | add | map(. + {auto_promote: false, cross_feature_repetition: "unverified — 이 Feature 의 기록만 사용했다"}))
       }' > "$POST_RUN_REPORT.tmp" || return 1
   mv "$POST_RUN_REPORT.tmp" "$POST_RUN_REPORT" || return 1
-  printf '사후 분석 보고서: %s — 실패 유형 %s종, 규칙 개선 후보 %s건(자동 승격·자동 수정 없음 — 개선은 사용자가 고른 별도 작업으로)%s' "$POST_RUN_REPORT" \
-    "$(jq '.failure_analysis | length' "$POST_RUN_REPORT")" "$(jq '.rule_candidates | length' "$POST_RUN_REPORT")" \
+  printf '사후 분석 보고서: %s — %s — 실패 유형 %s종, 규칙 개선 후보 %s건(자동 승격·자동 수정 없음 — 개선은 사용자가 고른 별도 작업으로)%s' "$POST_RUN_REPORT" \
+    "$(jq -r '.outcome.summary' "$POST_RUN_REPORT")" "$(jq '.failure_analysis | length' "$POST_RUN_REPORT")" "$(jq '.rule_candidates | length' "$POST_RUN_REPORT")" \
     "$(jq -r 'if .record_integrity.complete then "" else " — [주의] 읽을 수 없는 실행 기록 \(.record_integrity.corrupt | map(.corrupt_lines) | add)줄: 집계가 완전하지 않다(record_integrity)" end' "$POST_RUN_REPORT")"
 }

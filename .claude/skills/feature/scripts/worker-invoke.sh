@@ -75,7 +75,7 @@ worker_native_input_fingerprint() { # [unit-dir]
 # unit 워커가 UNDECIDED 로 멈춘 뒤 사용자 답이 원장에 붙고 러너가 체크포인트를 WORKER_PENDING 으로 수리했을 때,
 # 같은 unit 의 다음 워커 턴에만 "원 질문·선택지·답(원문) + 그 gap key 를 가진 DEC id"를 ${GAP_CONTEXT} 로 넣는다(설계 4.11 [RESOLVED GAPS]). 연결은 key 로만 한다 —
 # doc-gap-resume.json 의 gaps[].key(<unit-id>#<n>[@m]) 와 원장 USER_DECISION 의 link.key, 정본 DEC 의 resolved_gap_refs. 다른 unit 의 gap 은 넣지 않는다.
-# DEC id 는 이 unit 의 closure(feature-contract.mjs closure 출력 local.json)에서 읽는다.
+# DEC id 는 이 unit 의 closure(feature-contract closure 출력 local.json)에서 읽는다.
 # 정상 최초 호출(체크포인트 없음/다른 unit/미수리)에는 빈 문자열이다. 답이 없는 항목은 doc_gap_resolved_current 가 거르므로 여기 오지 않는다.
 # 부산물: unit-dir/resolved-gaps.json(이번 턴에 전달한 해결 항목 — RESOLVED_GAP_REPEATED 판정의 근거). 모델 호출 없음.
 unit_resolved_gaps_json() { # unit-id → JSON 배열([{key,tag,question,options,location,answer,decision,decs}]) 또는 빈 출력

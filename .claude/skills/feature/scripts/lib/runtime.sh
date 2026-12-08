@@ -30,7 +30,7 @@
 #     public 계약이 갈리면 ③(대안이 문서에 있음)·④·⑥("사용한다"·REUSE·지금 메서드로 구현 가능은 결정이 아님)·⑦ 이 성립한다. guided 오버레이 4단계 동기화.
 #     운영·중간 등급 모두 case-13 을 PASS 로 낸 회귀(2026-11-26·11-30)에 대한 대응. 새 category·스키마 필드·라운드 없음(schema_version 만 23).
 # 24: 계약 정본 전환 — 검증자는 [FEATURE CONTRACT] TOON·[REQUEST SOURCES]·[USER DECISIONS] 를 받고, ref 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며 러너가 실재·라운드 diff 를 검사한다.
-VALIDATOR_CONTRACT_VERSION=24
+VALIDATOR_CONTRACT_VERSION=25
 
 # --- 리뷰어 계약 버전 ---
 # 리뷰어 프롬프트·수정자 프롬프트·impl-review 스키마·impl-review-loop 의 연계 검사 중 하나라도 바뀌면 올린다.
@@ -50,7 +50,7 @@ VALIDATOR_CONTRACT_VERSION=24
 # 18: 리뷰어 입력 변경 — [REFERENCE CODE] 가 합친 블록·지문 형식이 되고, 같은 attempt 세션의 Round 2 이상은 이미 전달한 같은 지문의 블록을 생략 안내로 대신한다.
 # 19: 계약 정본 전환 — 리뷰어·수정자는 [FEATURE CONTRACT] TOON 을 받고(Markdown 경로 지시 없음), basis_refs 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며
 #     러너가 실재를 검사한다(refs --stage review). 수정자 판정은 decisions.md 가 아니라 라운드별 disposition 파일(fixer-dispositions-round-NN.jsonl)이다.
-REVIEWER_CONTRACT_VERSION=19
+REVIEWER_CONTRACT_VERSION=20
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을
@@ -63,7 +63,7 @@ REVIEWER_CONTRACT_VERSION=19
 # 4: DOC_GAP issue 의 code_refs 를 전부 검사(DOC_GAP_CODE_REF_PATH) — 줄 범위를 떼고 선행 "./" 만 정규화한 결과가 저장소 상대 파일 경로(plain_file_path)이고
 #    실제 파일(또는 이 피처가 만들 수 있는 경로)이어야 한다. 전에는 gap 기록(doc_gap_record_review)이 비정규 ref 만 조용히 버려, 일부만 비정규인 리뷰는
 #    남은 경로만으로 unit 에 연결되고(paths 가 있으므로 legacy 해석으로도 돌아가지 않는다) 빠진 파일의 unit 은 gap 해결로 인정받지 못했다.
-# 5: basis_refs 의 문법·실재 검사(BASIS_REF_UNRESOLVED — feature-contract.mjs refs --stage review).
+# 5: basis_refs 의 문법·실재 검사(BASIS_REF_UNRESOLVED — feature-contract refs --stage review).
 REVIEW_CHECKER_VERSION=5
 
 # --- 체크포인트 포맷 버전 ---
@@ -86,7 +86,7 @@ REVIEW_CHECKPOINT_VERSION=5
 # 아래 헬퍼의 동작·출력 형식·체크포인트 필드 가운데 scripts/·schemas/·prompts/ 가 의존하는 것을 바꾸면 이 값을 올린다.
 # 1: DOC_GAP 구조화 경로(undecided[].paths·gap paths)·legacy 위치 해석·WAITING_USER 수리 사전 검사(doc_gap_repair_preflight).
 # 2: 모델 기준 backend 라우팅(role_backend — claude_native / claude_cli / codex_cli)과 native Agent 인계(scripts/native-agent-bridge.sh, exit 42/43).
-# 3: Codex 모델의 backend 분기(role_backend — codex_app_server 추가, CODEX_BACKEND)와 Codex App Server 런타임(scripts/codex-app-server.sh · .mjs) 위임,
+# 3: Codex 모델의 backend 분기(role_backend — codex_app_server 추가, CODEX_BACKEND)와 Codex App Server 런타임(scripts/codex-app-server.sh 와 그 런타임) 위임,
 #    세션 원장의 backend 표식(.session-<key>.codex.json 의 backend — 없으면 legacy_exec)·SESSION_BACKEND_MISMATCH.
 # 4: 구현 리뷰 사용자 결정 모듈(state/review-resolution.sh — 대기 기록·결정 원장·attempt 연결), 승인 계약 문서 지문의 review-resolution 키(연결된 attempt 만),
 #    run_edit_role 의 리뷰 결정 기록 변조 가드, Round 2+ 리뷰어 입력의 수정자 판정 기록을 attempt·라운드별 파일(fixer-decisions-round-NN.md)로 전달.
@@ -94,7 +94,10 @@ REVIEW_CHECKPOINT_VERSION=5
 #    승인 지문(review_contract_docs_json approval)과 리뷰 입력 지문(review_input_json)은 프롬프트 바이트를 넣지 않으므로 진행 중인 승인·무효 출력 기록을 깨지 않는다.
 #    코드 변경으로 새로 열린 attempt 에 결정 이력 승계(review-resolution-carry.json — 참고 이력, 합의·unit 지문 밖).
 #    리뷰 입력·승인 지문의 review-resolution·review-resolution-carry·fixer_decisions_sha256 키는 해당 기록이 있을 때만 붙는다 — 그 기록이 없던 지문의 바이트는 종전과 같다.
-FEATURE_RUNTIME_CONTRACT_VERSION=4
+# 5: Rust 런타임 전환 — 계약 명령(feature_contract)이 설치된 bin/feature-contract 를 검증(scripts/lib/runtime-artifact.sh, bootstrap 의 런타임 모듈) 뒤 실행하고,
+#    러너 G0 의 Node·vendored codec 검사가 RUNTIME_ARTIFACT_INVALID 하나로 바뀌었다. Codex App Server 런타임도 bin/feature-codex-app-server 로 실행하고
+#    사전 검사가 같은 검증을 한다. 계약·지문 버전과 출력 바이트는 그대로다.
+FEATURE_RUNTIME_CONTRACT_VERSION=5
 
 # --- 저장소 상대 경로 공용 규칙 (jq 정의) ---
 # feature-scope / implementation-units 의 scope 경로, 워커 undecided[].paths, DOC_GAP 체크포인트의 paths 가 전부 이 정의를 쓴다(두 번째 경로 검사기를 만들지 않는다).
@@ -209,7 +212,7 @@ load_worker_skills() {
 
 # 계약 결정(DEC)의 evidence 가 가리키는 기존 코드 `path:L40-L68` 의 해당 줄 범위만 워커 프롬프트에 붙인다.
 # "가서 읽어라"는 codex 비대화형 실행에서 자주 무시되므로 러너가 결정론적으로 눈앞에 둔다.
-# 후보(feature-contract.mjs evidence): unit id 가 있으면 그 unit closure 의 DEC evidence, unit 밖 호출·리뷰어는 모든 DEC 의 evidence(계약 배열 순서, 같은 인용은 한 번).
+# 후보(feature-contract evidence): unit id 가 있으면 그 unit closure 의 DEC evidence, unit 밖 호출·리뷰어는 모든 DEC 의 evidence(계약 배열 순서, 같은 인용은 한 번).
 # 인용마다 REF_MAX_LINES 줄로 자르고 같은 경로의 겹치거나 맞닿은 범위를 한 블록으로 합친다. 본문은 앞의 REF_MAX_REFS 블록만 싣고 나머지는 목록으로 적는다.
 # 잘림·상한 초과·없는 파일·기준선(worker-baseline.tree) 대비 차이는 표시하고, 자르기 전 원문 전체는 $WORK_DIR/reference-code/<sha12>.txt 에 보관한다.
 REF_MAX_REFS="${REF_MAX_REFS:-8}"

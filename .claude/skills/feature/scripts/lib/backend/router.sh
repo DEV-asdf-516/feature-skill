@@ -73,12 +73,7 @@ require_role_bins() { # ROLE... [+ 공용 도구...] : 설정된 역할이 실�
   for item in "$@"; do
     case "$item" in
       DESIGNER|VALIDATOR|WORKER|REVIEWER|FIXER)
-        bin="$(role_bin "$item")" || return 1
-        # Codex App Server backend 는 codex 바이너리에 더해 Node.js 런타임이 필요하다(프로토콜 지원 여부는 호출 직전의 사전 검사가 본다)
-        if [ "$(role_backend "$item")" = codex_app_server ]; then
-          command -v "${CODEX_APP_SERVER_NODE_BIN:-node}" >/dev/null 2>&1 \
-            || { echo "[FAIL] '${CODEX_APP_SERVER_NODE_BIN:-node}' 미설치 (${item} — Codex App Server backend 는 Node.js 18+ 가 필요하다. codex exec 로 대체하지 않는다)" >&2; return 1; }
-        fi ;;
+        bin="$(role_bin "$item")" || return 1 ;;
       *) bin="$item" ;;
     esac
     [ -n "$bin" ] || continue   # native Agent 로 라우팅된 역할은 CLI 설치를 요구하지 않는다

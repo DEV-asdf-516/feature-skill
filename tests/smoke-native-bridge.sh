@@ -13,6 +13,7 @@
 # 워커(R15 R16 R18 과 워커 쪽 R17·R27)는 tests/smoke-native-worker.sh 가 실제 feature-run.sh 로 실행한다. native 조건의 R20·R22 와 리뷰 루프 종단은 tests/smoke-native-pipeline.sh, R21 은 codex 경로(tests/smoke-codex-resume.sh)
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-$$"

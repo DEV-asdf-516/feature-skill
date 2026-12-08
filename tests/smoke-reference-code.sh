@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # 스모크: 참조 코드 렌더링 — scripts/lib/runtime.sh 의 reference_blocks_json / reference_code_render / load_reference_code
-#         인용 후보는 계약 결정(DEC)의 evidence 다(feature-contract.mjs evidence — unit 이면 closure DEC, 없으면 모든 DEC)
+#         인용 후보는 계약 결정(DEC)의 evidence 다(feature-contract evidence — unit 이면 closure DEC, 없으면 모든 DEC)
 # 모델·러너 호출 0회 — 임시 git 저장소에 스킬 사본을 두고 로더를 source 해 함수만 부른다.
 # 사용법: bash tests/smoke-reference-code.sh   (어디서든 실행 가능)
 #

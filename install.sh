@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================
 # feature 파이프라인 설치/업데이트 스크립트
-# 사용법: ./install.sh [--allow-inflight] /path/to/target-project
+# 사용법: ./install.sh [--allow-inflight] [--runtime-dir <dir>] /path/to/target-project
+#   --runtime-dir: 이미 빌드된 런타임(두 실행 파일 + runtime-manifest.json)을 빌드 대신 쓴다 — 빌드만 건너뛰고 검증은 같다.
 #
 # 원칙:
 #  - 대상의 기존 settings.json / .codex/hooks.json 은 절대 수정하지 않는다.
@@ -9,21 +10,29 @@
 #  - config.sh 는 사용자 설정 전용이라 보존한다. 새 버전과 다르면 config.sh.new 를 참고용으로만 둔다(병합 불필요).
 #    그 밖의 프로젝트별 편집 파일(core_rules.md)은 보존하고, 새 버전과 다르면 <파일>.new 로 옆에 두고 병합을 안내한다.
 #  - 스킬 코드(scripts/ — 런타임 모듈 scripts/lib/ 포함, prompts/, schemas/, references/, SKILL.md, 훅 스크립트)는 갱신한다.
+#  - Rust 런타임(bin/)은 설치마다 소스 rust/ 를 `cargo build --locked --release` 로 한 번 빌드해(Rust toolchain 필요) 검증한 뒤 다른 항목과 함께 교체한다.
 # =============================================================
 set -euo pipefail
 
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_ROOT=""
 ALLOW_INFLIGHT=0
-for install_arg in "$@"; do
-  case "$install_arg" in
+RUNTIME_DIR=""
+INSTALL_USAGE="./install.sh [--allow-inflight] [--runtime-dir <dir>] /path/to/target-project"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --allow-inflight) ALLOW_INFLIGHT=1 ;;
-    -*) echo "[FAIL] 알 수 없는 옵션: $install_arg (사용법: ./install.sh [--allow-inflight] /path/to/target-project)" >&2; exit 1 ;;
-    *) [ -z "$TARGET_ROOT" ] || { echo "[FAIL] 대상 경로는 하나만 받는다" >&2; exit 1; }; TARGET_ROOT="$install_arg" ;;
+    --runtime-dir)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "[FAIL] --runtime-dir 뒤에 런타임 디렉터리가 필요하다 (사용법: $INSTALL_USAGE)" >&2; exit 1; }
+      [ -d "$2" ] || { echo "[FAIL] 런타임 디렉터리 없음: $2" >&2; exit 1; }
+      RUNTIME_DIR="$(cd "$2" && pwd)"; shift ;;
+    -*) echo "[FAIL] 알 수 없는 옵션: $1 (사용법: $INSTALL_USAGE)" >&2; exit 1 ;;
+    *) [ -z "$TARGET_ROOT" ] || { echo "[FAIL] 대상 경로는 하나만 받는다" >&2; exit 1; }; TARGET_ROOT="$1" ;;
   esac
+  shift
 done
 
-[ -n "$TARGET_ROOT" ] || { echo "사용법: ./install.sh [--allow-inflight] /path/to/target-project" >&2; exit 1; }
+[ -n "$TARGET_ROOT" ] || { echo "사용법: $INSTALL_USAGE" >&2; exit 1; }
 [ -d "$TARGET_ROOT" ] || { echo "[FAIL] 대상 디렉터리 없음: $TARGET_ROOT" >&2; exit 1; }
 TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
 git -C "$TARGET_ROOT" rev-parse --show-toplevel >/dev/null 2>&1 \
@@ -57,6 +66,11 @@ SOURCE_CONFIG_LAYOUT="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/config-lay
 [ -f "$SOURCE_CONFIG_LAYOUT" ] \
   || { echo "[FAIL] 소스 불완전: $SOURCE_CONFIG_LAYOUT 없음 — 소스 저장소를 온전히 받은 뒤 다시 실행하세요. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
 source "$SOURCE_CONFIG_LAYOUT"
+# 런타임 실행 파일의 스테이징·검증도 소스 저장소의 모듈로 한다(대상 런타임은 로드하지 않는다)
+SOURCE_RUNTIME_ARTIFACT="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime-artifact.sh"
+[ -f "$SOURCE_RUNTIME_ARTIFACT" ] \
+  || { echo "[FAIL] 소스 불완전: $SOURCE_RUNTIME_ARTIFACT 없음 — 소스 저장소를 온전히 받은 뒤 다시 실행하세요. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+source "$SOURCE_RUNTIME_ARTIFACT"
 if [ -f "$TARGET_CONFIG" ]; then
   layout_rc=0; layout_lines="$(feature_config_runtime_lines "$TARGET_CONFIG")" || layout_rc=$?
   case "$layout_rc" in
@@ -150,7 +164,7 @@ trap 'rm -rf "$TARGET_SKILL_DIR"/.install-stage-* 2>/dev/null' EXIT
 # references/ 는 SKILL.md 가 분기 직전에 읽으라고 가리키는 상세 지침이다 — SKILL.md 만 새 버전이고 references/ 가 없거나 일부만 있으면
 # 오케스트레이터가 요약만으로 진행하게 되므로 같은 스테이징 단위로 묶는다(구버전 설치의 업데이트에서는 references/ 가 새로 생긴다).
 # agents/ 는 native Agent 정의 템플릿이다(scripts/native-agent-bridge.sh 가 config.sh 의 모델·effort 로 렌더링해 .claude/agents/ 에 쓴다) — 브리지와 같은 스테이징 단위다.
-# templates/ 는 피처 계약 초안 템플릿(feature-contract.toon)이다. vendored TOON codec(scripts/vendor/toon/)은 scripts/ 와 함께 복사된다.
+# templates/ 는 피처 계약 초안 템플릿(feature-contract.toon)이다. TOON codec 은 런타임(bin/feature-contract)에 들어 있고 아래 런타임 검증이 그 무결성을 본다.
 SKILL_ENTRIES="SKILL.md prompts schemas scripts references agents templates"
 for skill_entry in $SKILL_ENTRIES; do
   stage_path="$TARGET_SKILL_DIR/.install-stage-$skill_entry"
@@ -172,24 +186,32 @@ if [ -n "$missing_references" ]; then
 fi
 [ -n "$(grep -oE 'references/[A-Za-z0-9._-]+\.md' "$TARGET_SKILL_DIR/.install-stage-SKILL.md")" ] \
   || { echo "[FAIL] 소스 SKILL.md 가 references/ 문서를 하나도 가리키지 않음 — 진입 문서와 참조 문서의 버전이 맞지 않는다. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
-# 교체 전 vendored TOON codec 무결성: 스테이징된 toon.mjs·LICENSE 의 sha256 이 VENDOR.json 과 같아야 한다(러너 G0 의 CONTRACT_CODEC_INTEGRITY 와 같은 기준).
-# 설치기는 러너 모듈을 로드하지 않으므로 같은 대조를 여기서 한다. 불일치면 교체하지 않는다.
-vendor_stage="$TARGET_SKILL_DIR/.install-stage-scripts/vendor/toon"
-for vendor_file in toon.mjs LICENSE; do
-  vendor_want="$(jq -r --arg f "$vendor_file" '.files[$f] // empty' "$vendor_stage/VENDOR.json" 2>/dev/null)" || vendor_want=""
-  vendor_got=""
-  [ ! -f "$vendor_stage/$vendor_file" ] || vendor_got="$({ if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } < "$vendor_stage/$vendor_file" | awk '{print $1}')"
-  [ -n "$vendor_want" ] && [ "$vendor_got" = "$vendor_want" ] || {
-    echo "[FAIL] vendored TOON codec 무결성 불일치: scripts/vendor/toon/$vendor_file sha256 '${vendor_got:-없음}' ≠ VENDOR.json '${vendor_want:-없음}' — 소스 저장소를 온전히 받은 뒤 다시 실행하세요. (활성 코드는 변경하지 않았음)" >&2
-    exit 1
-  }
-done
-for skill_entry in $SKILL_ENTRIES; do
+# 런타임(bin/): --runtime-dir 이면 그 런타임을 바꾸지 않고 복사하고, 아니면 소스 rust/ 를 이 설치에서 한 번 빌드해 manifest 와 함께 스테이징한다.
+# 어느 쪽이든 같은 검증(manifest·SHA-256·대상 OS/arch·--runtime-info)을 통과해야 교체한다. 실패하면 스테이징만 지우고(EXIT trap) 기존 설치는 그대로다.
+runtime_stage="$TARGET_SKILL_DIR/.install-stage-bin"
+if [ -n "$RUNTIME_DIR" ]; then
+  runtime_artifact_copy "$RUNTIME_DIR" "$runtime_stage" \
+    || { echo "[FAIL] 런타임 복사 실패: $RUNTIME_ARTIFACT_DETAIL — --runtime-dir 에 두 실행 파일과 runtime-manifest.json 이 있어야 한다. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+else
+  command -v cargo >/dev/null 2>&1 \
+    || { echo "[FAIL] cargo 없음 — 런타임을 빌드하려면 Rust toolchain(rustup — 버전은 rust/rust-toolchain.toml 이 고정)이 필요하다. 설치한 뒤 PATH 에 cargo 를 두거나(예: . \"\$HOME/.cargo/env\") 빌드된 런타임을 --runtime-dir 로 주세요. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+  (cd "$SOURCE_ROOT/rust" && cargo build --locked --release) >&2 \
+    || { echo "[FAIL] 런타임 빌드 실패(rust/ 에서 cargo build --locked --release — 위 출력 참고). (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+  runtime_artifact_stage_build "$SOURCE_ROOT/rust" "$runtime_stage" \
+    || { echo "[FAIL] 런타임 스테이징 실패: $RUNTIME_ARTIFACT_DETAIL (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+fi
+runtime_artifact_verify "$runtime_stage" \
+  || { echo "[FAIL] 런타임 검증 실패(RUNTIME_ARTIFACT_INVALID): $RUNTIME_ARTIFACT_DETAIL — 소스에서 install.sh 를 다시 실행해 빌드하세요. (활성 코드는 변경하지 않았음)" >&2; exit 1; }
+for skill_entry in $SKILL_ENTRIES bin; do
   rm -rf "$TARGET_SKILL_DIR/${skill_entry:?}"
   mv "$TARGET_SKILL_DIR/.install-stage-$skill_entry" "$TARGET_SKILL_DIR/$skill_entry"
 done
 chmod +x "$TARGET_SKILL_DIR/scripts/"*.sh
-echo "[OK] 스킬 코드 갱신: $TARGET_SKILL_DIR (SKILL.md, prompts/, schemas/, scripts/, references/, agents/, templates/)"
+echo "[OK] 스킬 코드 갱신: $TARGET_SKILL_DIR (SKILL.md, prompts/, schemas/, scripts/, references/, agents/, templates/, bin/)"
+# /feature-patch 는 별도 슬래시 스킬이다. 빌드 스크립트·템플릿은 위 feature 스킬(scripts/feature-patch.sh, templates/feature-patch.html)에 있고 여기는 진입 문서뿐이다.
+mkdir -p "$TARGET_ROOT/.claude/skills/feature-patch"
+cp "$SOURCE_ROOT/.claude/skills/feature-patch/SKILL.md" "$TARGET_ROOT/.claude/skills/feature-patch/SKILL.md"
+echo "[OK] 스킬 갱신: $TARGET_ROOT/.claude/skills/feature-patch/SKILL.md"
 # config.sh: 사용자 설정 전용(0단계 통과)이라 보존한다. 런타임은 위 scripts/(scripts/lib/)로 이미 갱신됐으므로 병합이 필요 없다 — manual_steps 로 세지 않는다.
 if [ ! -f "$TARGET_CONFIG" ]; then
   cp "$SOURCE_CONFIG" "$TARGET_CONFIG"
@@ -218,7 +240,9 @@ TARGET_CLAUDE_HOOKS="$TARGET_ROOT/.claude/hooks"
 mkdir -p "$TARGET_CLAUDE_HOOKS"
 # compact_recovery.sh: SessionStart(compact) — 컨텍스트 압축 직후 스킬 참조 문서·conventions 재확인 지침(inject_conventions.sh 의 세션당 1회 정책 보완)
 # feature_native_agent.sh: native Agent 인계의 dispatch 검증·프롬프트 주입(PreToolUse)·원문 결과 캡처(SubagentStop). CLAUDE_BACKEND=native 일 때 필수다.
-for hook_script in inject_conventions.sh pre_bash_guard.sh compact_recovery.sh feature_native_agent.sh; do
+# feature_native_wake.sh: native 결과 준비 뒤 자동 재개(scripts/native-continuation.sh)의 결과를 메인 세션에 전달(PostToolUse async+asyncRewake).
+# feature_continuation_notice.sh: 깨우기로 전달되지 못한 자동 재개 결과·사라진 감시자를 다음 입력·세션 시작 때 알림.
+for hook_script in inject_conventions.sh pre_bash_guard.sh compact_recovery.sh feature_native_agent.sh feature_native_wake.sh feature_continuation_notice.sh; do
   install_user_editable "$SOURCE_ROOT/.claude/hooks/$hook_script" "$TARGET_CLAUDE_HOOKS/$hook_script"
 done
 # 마이그레이션: 옛 inject_conventions.sh 는 매 UserPromptSubmit 마다 conventions.md 전체를 주입하고 파이프라인 child Claude 에도
@@ -229,7 +253,7 @@ if ! grep -q 'FEATURE_ROLE_CHILD' "$TARGET_CLAUDE_HOOKS/inject_conventions.sh"; 
   echo "       (커스터마이즈가 없다면 그대로 덮어써도 됩니다: 세션당 1회 주입 + FEATURE_ROLE_CHILD=1 이면 미주입)."
   manual_steps=1
 fi
-chmod +x "$TARGET_CLAUDE_HOOKS/compact_recovery.sh" "$TARGET_CLAUDE_HOOKS/feature_native_agent.sh"
+chmod +x "$TARGET_CLAUDE_HOOKS/compact_recovery.sh" "$TARGET_CLAUDE_HOOKS/feature_native_agent.sh" "$TARGET_CLAUDE_HOOKS/feature_native_wake.sh" "$TARGET_CLAUDE_HOOKS/feature_continuation_notice.sh"
 install_user_editable "$SOURCE_ROOT/.claude/hooks/core_rules.md" "$TARGET_CLAUDE_HOOKS/core_rules.md"
 
 # ---------- 3. .claude/settings.json — 없으면 복사, 있으면 검사만 ----------
@@ -249,7 +273,8 @@ else
   # SessionStart:compact_recovery.sh — 미등록이면 압축 뒤 복구 지침이 주입되지 않는다. 조용히 정상으로 보고하지 않고 추가할 항목을 출력한다.
   # feature_native_agent.sh 세 이벤트 — 하나라도 빠지면 native 요청이 dispatch 되지 않거나(PreToolUse) 실행이 확인되지 않거나(PostToolUse — DISPATCHING 에 머문다) 결과가 캡처되지 않는다(SubagentStop). 러너는 그 경우 CLI 로 대체하지 않고 대기·중단한다.
   for hook_entry in "UserPromptSubmit:inject_conventions.sh" "PreToolUse:pre_bash_guard.sh" "SessionStart:compact_recovery.sh" \
-      "PreToolUse:feature_native_agent.sh" "PostToolUse:feature_native_agent.sh" "SubagentStop:feature_native_agent.sh"; do
+      "PreToolUse:feature_native_agent.sh" "PostToolUse:feature_native_agent.sh" "SubagentStop:feature_native_agent.sh" \
+      "PostToolUse:feature_native_wake.sh" "UserPromptSubmit:feature_continuation_notice.sh" "SessionStart:feature_continuation_notice.sh"; do
     hook_event="${hook_entry%%:*}"; hook_script="${hook_entry#*:}"
     # 같은 이벤트에 훅이 여러 개일 수 있으므로 스크립트 이름으로 해당 항목 하나만 고른다(여러 줄 비교로 항상 실패하던 버그 수정).
     expected_command="$(jq -r --arg event "$hook_event" --arg script "/$hook_script" \
@@ -272,6 +297,12 @@ else
       manual_steps=1
     fi
   done
+  # 깨우기 훅은 async·asyncRewake 여야 한다 — 동기로 등록되면 dispatch 직후 PostToolUse 가 결과 대기 동안 메인 세션을 막는다. timeout 은 훅의 자체 상한(4000s)보다 길어야 한다.
+  if jq -e '[.hooks.PostToolUse[]?.hooks[]? | select(.type == "command" and (.command | endswith("/feature_native_wake.sh")))] | length > 0' "$TARGET_SETTINGS" >/dev/null \
+     && ! jq -e '[.hooks.PostToolUse[]?.hooks[]? | select(.type == "command" and (.command | endswith("/feature_native_wake.sh")) and .async == true and .asyncRewake == true and ((.timeout // 0) > 4000))] | length > 0' "$TARGET_SETTINGS" >/dev/null; then
+    echo "[WARN] $TARGET_SETTINGS 의 feature_native_wake.sh 등록에 \"async\": true, \"asyncRewake\": true, \"timeout\": 4200 이 없습니다 — 그대로 두면 dispatch 뒤 메인 세션이 막히거나 결과 알림이 끊깁니다. 소스 항목과 같게 고치세요."
+    manual_steps=1
+  fi
 fi
 
 # ---------- 3.5 native Agent 정의 (.claude/agents/feature-<역할>.md) ----------
@@ -316,41 +347,21 @@ fi
 # 빈 값 = 미설정 → app_server(legacy_exec 는 명시했을 때만). 진행 중인 피처의 세션은 backend 를 바꿔도 옮겨 가지 않고 SESSION_BACKEND_MISMATCH 로 멈춘다.
 # 판정 줄이 없으면 config.sh 를 읽기 전에 실패한 것이다 — 위 [WARN] 으로 이미 알렸고, 값을 추측하지 않는다.
 effective_codex_backend_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_BACKEND=/=/p')"
-effective_codex_node_line="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_BIN=/=/p')"
-# Node 존재 여부는 config.sh 를 평가한 prepare-agents 프로세스가 그 PATH·프로젝트 루트 기준으로 확인한 결과(1/0)만 받는다 — 설치기의 PATH 로 다시 찾지 않는다.
-effective_codex_node_found="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_FOUND=//p')"
-effective_codex_node_major="$(printf '%s\n' "$prepare_agents_out" | sed -n 's/^\[native-agents\] effective CODEX_APP_SERVER_NODE_MAJOR=//p')"
 if [ -n "$effective_codex_backend_line" ]; then
   effective_codex_backend="${effective_codex_backend_line#=}"
   if [ -z "$effective_codex_backend" ]; then
     echo "[INFO] $TARGET_SKILL_DIR/config.sh 를 읽은 결과 CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server 로 codex 모델을 'codex app-server' 로 실행합니다. 'codex exec' 가 필요하면 CODEX_BACKEND=\"legacy_exec\" 를 명시하세요(codex exec 로 시작한 진행 중 피처는 SESSION_BACKEND_MISMATCH 로 멈춥니다)."
-    echo "       'bash $TARGET_SKILL_DIR/scripts/codex-app-server.sh preflight' 로 설치된 codex·Node.js(18+)의 호환성을 확인하세요(모델 호출 0회)."
+    echo "       'bash $TARGET_SKILL_DIR/scripts/codex-app-server.sh preflight' 로 설치된 codex 의 호환성을 확인하세요(모델 호출 0회)."
     effective_codex_backend=app_server
   fi
   case "$effective_codex_backend" in
-    app_server)
-      effective_codex_node="${effective_codex_node_line#=}"
-      [ -n "$effective_codex_node" ] || effective_codex_node=node
-      [ "$effective_codex_node_found" = 1 ] \
-        || echo "[WARN] CODEX_BACKEND=app_server 인데 Node.js 실행 파일 '$effective_codex_node'(CODEX_APP_SERVER_NODE_BIN, 비면 node)를 찾을 수 없습니다 — Codex 역할 호출이 실행 전에 멈추고(codex exec 로 대체하지 않음), 러너도 시작 때 NODE_UNAVAILABLE 로 멈춥니다(피처 계약 명령에 Node.js 18+ 필요). Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요." ;;
-    legacy_exec) ;;
+    app_server|legacy_exec) ;;
     *) echo "[WARN] config.sh 를 읽은 결과 CODEX_BACKEND='$effective_codex_backend' — app_server 또는 legacy_exec 만 허용합니다. Codex 역할 호출이 실행 전에 멈춥니다."; manual_steps=1 ;;
   esac
-  # 피처 계약 명령(scripts/feature-contract.mjs)은 backend 와 무관하게 Node.js 18+ 가 필요하다 — 없으면 러너가 시작 때(G0) NODE_UNAVAILABLE 로 멈춘다
-  if [ "$effective_codex_backend" != app_server ] && [ "$effective_codex_node_found" != 1 ]; then
-    effective_codex_node="${effective_codex_node_line#=}"
-    echo "[WARN] Node.js 실행 파일 '${effective_codex_node:-node}'(CODEX_APP_SERVER_NODE_BIN, 비면 node)를 찾을 수 없습니다 — 피처 계약 명령에 Node.js 18+ 가 필요해 러너가 시작 때 NODE_UNAVAILABLE 로 멈춥니다. Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요."
-  fi
-  # 찾았어도 18 미만이거나 버전을 읽지 못하면 같다 — backend 와 무관하게 경고한다
-  if [ "$effective_codex_node_found" = 1 ]; then
-    case "$effective_codex_node_major" in
-      ''|*[!0-9]*) low_node=1;;
-      *) if [ "$effective_codex_node_major" -ge 18 ]; then low_node=0; else low_node=1; fi;;
-    esac
-    effective_codex_node="${effective_codex_node_line#=}"
-    [ "$low_node" = 0 ] \
-      || echo "[WARN] Node.js 실행 파일 '${effective_codex_node:-node}'(CODEX_APP_SERVER_NODE_BIN, 비면 node)의 major 버전이 18 이상이 아닙니다(읽은 값: '${effective_codex_node_major:-없음}') — 피처 계약 명령에 Node.js 18+ 가 필요해 러너가 시작 때 NODE_UNAVAILABLE 로 멈춥니다. Node.js 18+ 를 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고치세요."
-  fi
+fi
+# Node.js 런타임은 더 이상 쓰지 않는다 — 기존 config.sh 의 CODEX_APP_SERVER_NODE_BIN 줄은 읽지 않으므로 실행을 막지도 Node 를 돌리지도 않는다. 사용자 파일이라 고치지 않고 알리기만 한다.
+if grep -qE '^[[:space:]]*(export[[:space:]]+)?CODEX_APP_SERVER_NODE_BIN=' "$TARGET_SKILL_DIR/config.sh" 2>/dev/null; then
+  echo "[INFO] $TARGET_SKILL_DIR/config.sh 의 CODEX_APP_SERVER_NODE_BIN 은 더 이상 쓰이지 않습니다(Codex App Server 런타임이 설치된 bin/feature-codex-app-server 로 바뀌었습니다) — 그 줄은 지워도 됩니다."
 fi
 
 # ---------- 4. Codex 훅 ----------

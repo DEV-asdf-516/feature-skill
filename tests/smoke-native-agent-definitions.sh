@@ -3,7 +3,7 @@
 # native Agent 정의 사전 준비 · 등록 증거 게이트 스모크 (모델 호출 0회 — mock CLI, 가짜 "메인 Claude Code" 프로세스)
 # 실제 Claude Code 는 부르지 않는다. 메인 프로세스는 sleep 프로세스로 흉내 내고(CLAUDE_PID), 정의 파일의 수정 시각을 앞당겨
 # "그 프로세스가 시작할 때 이미 있던 정의"를 만든다(세션 재시작의 흉내).
-#   P1~P6  prepare-agents 단독 명령: native 역할만 쓴다 · 멱등 · 관리 표식 없는 파일 보존 · legacy_cli 무기록 · 설정 가드 예외의 범위 · 러너와 같은 정의(재기록 없음)
+#   P1~P6  prepare-agents 단독 명령: native 역할만 쓴다 · 멱등 · 관리 표식 없는 파일 보존(옛 표식은 관리 파일) · legacy_cli 무기록 · 설정 가드 예외의 범위 · 러너와 같은 정의(재기록 없음)
 #   G1~G6  요청 발행 직전 게이트(native_prepare): 등록 증거 있음 → 발행(42) / 프로세스보다 새 정의·이번 실행이 쓴 정의 → 요청 없이 43(NATIVE_AGENT_RESTART_REQUIRED) /
 #          CLAUDE_PID 없음·죽은 pid·형식 오류 → 판정하지 않고 종전대로 발행
 #   F1~F4  피처 시작 일괄 준비(native_definitions_preflight): 등록됨 → 통과 / 새로 쓴 정의 → 멈춤 / PREPARED 요청은 그 정의만 확인 / DISPATCHED 이후는 쓰지도 멈추지도 않음
@@ -13,6 +13,7 @@
 # Claude Code 의 실제 등록 동작(세션 도중 만든 정의의 감지 여부)은 이 스모크가 검증하지 않는다 — 게이트는 그 동작에 기대지 않는 대리 증거다.
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-defs-$$"
@@ -118,6 +119,15 @@ grep -q 'WORKER claude-opus-5-5 / effort medium → .*: unchanged$' "$TMP/last.l
 cp "$TMP/fixer.saved" "$AGENTS/feature-fixer.md"; prep
 [ "$RC" = 0 ] || fail "P3: 복구 뒤 rc=$RC"
 pass "P3: 관리 표식 없는 같은 이름의 파일은 덮어쓰지 않고 rc 1(나머지 역할은 계속 처리)"
+
+# 옛 설치본(표식 문구가 한국어이던 때)의 정의 — 공통 접두가 있으면 관리 파일로 보고 새 표식으로 다시 쓴다
+sed '2s|^# managed-by: feature-skill native-agent.*$|# managed-by: feature-skill native-agent — 직접 고치지 않는다(config.sh 의 모델·effort 로 러너가 다시 쓴다)|' "$TMP/fixer.saved" > "$AGENTS/feature-fixer.md"
+grep -q '직접 고치지 않는다' "$AGENTS/feature-fixer.md" || fail "P3b: 옛 표식 정의 준비 실패"
+prep
+[ "$RC" = 0 ] && cmp -s "$AGENTS/feature-fixer.md" "$TMP/fixer.saved" && grep -q 'FIXER claude-sonnet-5-5 / effort high → .*: updated$' "$TMP/last.log" \
+  || fail "P3b: 옛 한국어 표식 정의를 관리 파일로 다시 쓰지 않음(rc=$RC)"
+! grep -q NATIVE_AGENT_DEFINITION_CONFLICT "$TMP/last.log" || fail "P3b: 옛 표식 정의를 CONFLICT 로 거부했다"
+pass "P3b: 옛 한국어 표식 정의는 공통 접두로 관리 파일로 보고 새 표식으로 다시 쓴다(접두 없는 파일은 P3 대로 CONFLICT)"
 
 setcfg 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|'
 RC=0; FEATURE_NATIVE_AGENTS_DIR="$TMP/agents-legacy" bash "$BRIDGE" prepare-agents > "$TMP/last.log" 2>&1 || RC=$?

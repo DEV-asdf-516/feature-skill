@@ -9,7 +9,8 @@
 #   2. --also 파일 갱신 → RESUMED, 다시 정체 → STALL, .agent-work 파일 갱신 → RESUMED
 #   3. 감시 중 가짜 러너·자식이 살아 있음(감시자가 신호를 보내지 않음) → 가짜 러너 종료 → END·exit 0
 #   4. .agent-work 의 파일 목록·내용 불변(감시자가 쓰지 않음)
-#   5. 잠금 파일 없음 → 즉시 END·exit 0 / 잘못된 인자 → exit 2
+#   5. 시작 경쟁(R18): 러너 없음 → 시작 대기 뒤 START_TIMEOUT·exit 3 / 감시자 먼저 → pid 없는 락에서 END 없음 → RUNNER → END(run-state 상태) /
+#      pid 를 보기 전에 끝난 러너 → END(상태 포함) / 잘못된 인자 → exit 2
 # =============================================================
 set -u
 WATCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.claude/skills/feature/scripts/runner-watch.sh"
@@ -75,11 +76,33 @@ wait "$WATCHER"; rc=$?
 # 4. .agent-work 불변
 [ "$(snapshot)" = "$before" ] && ok ".agent-work 파일 목록·내용 불변" || fail "감시자가 .agent-work 를 바꿈"
 
-# 5. 잠금 없음 → 즉시 END / 잘못된 인자 → exit 2
-mkdir -p "$WORK/nolock/.agent-work"
-out="$(bash "$WATCH" "$WORK/nolock" --interval 1 2>&1)"; rc=$?
-[ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] END' && ok "잠금 없음 → END·exit 0" || fail "잠금 없음: rc=$rc out=$out"
-for args in "--stall-sec 0" "--stall-sec x" "--interval" "--bogus" ""; do
+# 5. 시작 경쟁(R18) — 러너를 한 번도 못 봤으면 즉시 END 하지 않는다
+# 5a. .agent-work·락이 끝내 생기지 않음 → 시작 대기 상한 뒤 START_TIMEOUT·exit 3 (조기 END·무한 대기 없음)
+mkdir -p "$WORK/nolock"
+t0="$(date +%s)"; out="$(bash "$WATCH" "$WORK/nolock" --interval 1 --startup-sec 2 2>&1)"; rc=$?
+[ "$rc" = 3 ] && printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] START_TIMEOUT' && ! printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] END' && [ $(( $(date +%s) - t0 )) -ge 2 ] \
+  && ok "러너 없음 → 시작 대기 뒤 START_TIMEOUT·exit 3" || fail "러너 없음: rc=$rc out=$out"
+# 5b. 감시자가 먼저 시작 → .agent-work·pid 없는 락(mkdir 직후) → pid 기록 → 러너 종료: 조기 END 없이 RUNNER 다음 END
+SR="$WORK/startrace"; mkdir -p "$SR"; OUT2="$WORK/out2.txt"
+bash "$WATCH" "$SR" --interval 1 --startup-sec 20 > "$OUT2" 2>&1 & W2=$!
+sleep 1.2; mkdir -p "$SR/.agent-work/.runner.lock"; printf '{"stage":"design","status":"RUNNING"}\n' > "$SR/.agent-work/run-state.json"
+sleep 2.2
+alive "$W2" && ! grep -q '^\[RUNNER-WATCH\] END' "$OUT2" && ok "pid 없는 락(시작 중)에서 END 없음" || fail "pid 기록 전에 감시자가 끝남: $(cat "$OUT2")"
+bash -c 'sleep 2' & R2=$!; printf '%s\n' "$R2" > "$SR/.agent-work/.runner.lock/pid"
+wait "$R2"; printf '{"stage":"design","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$SR/.agent-work/run-state.json"; mv "$SR/.agent-work/.runner.lock" "$WORK/lock.done"
+n=0; while alive "$W2" && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+wait "$W2"; rc=$?
+[ "$rc" = 0 ] && grep -q "^\[RUNNER-WATCH\] RUNNER .*pid=$R2" "$OUT2" && grep -q '^\[RUNNER-WATCH\] END .*status=NATIVE_AGENT_REQUIRED' "$OUT2" \
+  && ok "감시자 먼저 시작 → RUNNER → END(run-state 상태 포함)" || fail "시작 경쟁: rc=$rc $(cat "$OUT2")"
+# 5c. 감시가 pid 를 보기 전에 러너가 끝남(아주 빠른 exit 42) → 종료 상태를 잃지 않는 END
+FR="$WORK/fastrun"; mkdir -p "$FR"; OUT3="$WORK/out3.txt"
+bash "$WATCH" "$FR" --interval 1 --startup-sec 20 > "$OUT3" 2>&1 & W3=$!
+sleep 1.2; mkdir -p "$FR/.agent-work"; printf '{"stage":"review","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$FR/.agent-work/run-state.json"
+n=0; while alive "$W3" && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+wait "$W3"; rc=$?
+[ "$rc" = 0 ] && grep -q '^\[RUNNER-WATCH\] END .*pid 를 보기 전에 .*status=NATIVE_AGENT_REQUIRED' "$OUT3" && ok "pid 미확인 빠른 종료 → END(상태 포함)" || fail "빠른 종료: rc=$rc $(cat "$OUT3")"
+# 잘못된 인자 → exit 2
+for args in "--stall-sec 0" "--stall-sec x" "--interval" "--bogus" "--startup-sec 0" ""; do
   # shellcheck disable=SC2086
   bash "$WATCH" ${args:+"$ROOT"} $args > /dev/null 2>&1; rc=$?
   [ "$rc" = 2 ] || fail "잘못된 인자('$args') rc=$rc (2 기대)"

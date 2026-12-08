@@ -1,33 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================
-# .claude/skills/feature/scripts/lib/contract/feature-contract.sh — 계약 명령(scripts/feature-contract.mjs)의 bash 래퍼
-# scripts/lib/bootstrap.sh 가 source 한다 — 직접 실행하지 않는다. 함수 정의뿐이다(source 할 때 Node·vendor 를 검사하지 않는다).
-# Node 실행 파일은 ${CODEX_APP_SERVER_NODE_BIN:-node} 이다(설치 검사와 같은 변수 — 새 설정 키 없음). 18 이상이어야 한다.
+# .claude/skills/feature/scripts/lib/contract/feature-contract.sh — 계약 명령(설치된 Rust 실행 파일 bin/feature-contract)의 bash 래퍼
+# scripts/lib/bootstrap.sh 가 source 한다 — 직접 실행하지 않는다. 함수 정의뿐이다(source 할 때 런타임을 검사하지 않는다).
+# 실행 파일 경로·검증은 scripts/lib/runtime-artifact.sh(runtime_bin·runtime_artifact_verify)만 안다.
 # =============================================================
 
-feature_contract_node() { # → stdout: Node 실행 파일. 없거나 18 미만이면 stderr [FAIL] + 1
-  local bin="${CODEX_APP_SERVER_NODE_BIN:-node}" major
-  command -v "$bin" >/dev/null 2>&1 \
-    || { echo "[FAIL] Node.js 실행 파일 '$bin'(CODEX_APP_SERVER_NODE_BIN, 비면 node)을 찾을 수 없다 — 피처 계약 명령은 Node.js 18+ 가 필요하다" >&2; return 1; }
-  major="$("$bin" -p 'process.versions.node.split(".")[0]' 2>/dev/null)" \
-    || { echo "[FAIL] Node.js 실행 파일 '$bin' 의 버전을 읽을 수 없다" >&2; return 1; }
-  case "$major" in ''|*[!0-9]*) echo "[FAIL] Node.js 실행 파일 '$bin' 의 버전을 읽을 수 없다: '$major'" >&2; return 1;; esac
-  [ "$major" -ge 18 ] || { echo "[FAIL] Node.js 18+ 가 필요하다 — '$bin' 은 major $major" >&2; return 1; }
-  printf '%s\n' "$bin"
-}
-
-feature_contract_vendor_check() { # [vendor-dir] → 0 VENDOR.json 의 sha256 과 바이트 일치 / 1 불일치·누락(stderr [FAIL])
-  local dir="${1:-$FEATURE_SKILL_DIR/scripts/vendor/toon}" f want got
-  for f in toon.mjs LICENSE; do
-    want="$(jq -r --arg f "$f" '.files[$f] // empty' "$dir/VENDOR.json" 2>/dev/null)"
-    [ -n "$want" ] && [ -f "$dir/$f" ] || { echo "[FAIL] vendored TOON codec 이 불완전하다: $dir/$f 또는 VENDOR.json 의 sha256 없음 — install.sh 를 다시 실행하라" >&2; return 1; }
-    got="$(sha256_stdin < "$dir/$f")" || return 1
-    [ "$got" = "$want" ] || { echo "[FAIL] vendored TOON codec 이 바뀌었다: $dir/$f sha256 $got ≠ VENDOR.json $want — install.sh 를 다시 실행하라" >&2; return 1; }
-  done
-}
-
-feature_contract() { # <command> [args…] → feature-contract.mjs 의 stdout·stderr·종료 코드(0 성공 / 2 입력 거부 / 1 내부·환경 오류) 그대로
-  "${CODEX_APP_SERVER_NODE_BIN:-node}" "$FEATURE_SKILL_DIR/scripts/feature-contract.mjs" "$@"
+feature_contract() { # <command> [args…] → bin/feature-contract 의 stdout·stderr·종료 코드(0 성공 / 2 입력 거부 / 1 내부·환경 오류) 그대로. 런타임 검증 실패는 stderr + 1
+  runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" || { echo "[FAIL] RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — install.sh 를 다시 실행하라" >&2; return 1; }
+  "$(runtime_bin feature-contract)" "$@"
 }
 
 # ---------- 피처 산출물(정본·원장·state·초안) ----------
@@ -157,10 +137,19 @@ contract_check_args() { # 결과: CONTRACT_CHECK_ARGS(배열) — 있는 원장�
   [ ! -f "$CONTRACT_REQUEST_TXT" ] || CONTRACT_CHECK_ARGS+=(--request-txt "$CONTRACT_REQUEST_TXT")
 }
 
+# 워커 진입 뒤(worker-baseline.tree 가 있으면) 계약의 근거·argv 경로는 그 기준선 tree 로 읽는다 — 워커가 인용 대상 파일을 줄이거나 비워도 설계 근거는
+# 워커 진입 전 코드에 대한 사실이다. 모든 검사 진입점(러너 게이트·합의 루프 게이트·워커 진입 G2·오케스트레이터 초안 수용·디자이너 candidate 수용)이 이 함수 하나로 같은 규칙을 쓴다.
+# 기준선 파일이 있는데 tree 객체가 없으면(손상·다른 저장소) 검사를 하지 않고 환경 오류로 멈춘다 — 작업 트리로 대신 읽지 않는다.
+contract_baseline_args() { # [baseline-tree — 호출자가 이미 읽은 값] → CONTRACT_CHECK_ARGS 에 --baseline-tree 추가. 0 / 1 기준선 손상(stderr)
+  local base="${1:-}"
+  if [ -z "$base" ]; then base="$(read_worker_baseline_tree)" || return 1; fi
+  [ -z "$base" ] || CONTRACT_CHECK_ARGS+=(--baseline-tree "$base")
+}
+
 contract_stage_gate() { # DESIGN|IMPL feature-id [baseline-tree — 워커 진입 G2: 근거·argv 경로를 기준선 tree 로 본다(request 출처 경로는 작업 트리)] → 0 통과 / 1 차단 진단(CONTRACT_GATE_DETAIL) / 2 환경 오류
   local out rc
   contract_check_args
-  [ -z "${3:-}" ] || CONTRACT_CHECK_ARGS+=(--baseline-tree "$3")
+  contract_baseline_args "${3:-}" || return 2
   out="$(feature_contract check --stage "$1" --feature-id "$2" "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE")"; rc=$?
   case "$rc" in
     0) return 0;;
@@ -194,6 +183,7 @@ contract_draft_accept_in() { # feature-id design-accepted 임시-디렉터리 �
       stage="$(jq -r '.stage' "$tmp/candidate.json")" || return 2
       case "$stage" in IMPL) target=impl;; *) stage=DESIGN; target=design;; esac
       contract_check_args
+      contract_baseline_args || return 2
       [ -z "$cur" ] || CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE")
       feature_contract check --stage "$stage" --feature-id "$fid" "${CONTRACT_CHECK_ARGS[@]}" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac
@@ -233,13 +223,13 @@ contract_guard_snapshot() { # → "<정본 sha>|<원장 sha>" — 역할 호출 
 contract_fingerprint_stream() { # kind(fingerprint-input 의 --kind) → NUL 스트림 + 버전 묶음. conventions 스트림은 호출자가 붙인다
   if [ -f "$CONTRACT_FILE" ]; then
     contract_check_args
-    feature_contract fingerprint-input --kind "$1" --with-versions "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE" || return 1
+    feature_contract fingerprint-input --kind "$1" "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE" || return 1
   else
     printf 'feature-contract-v1:absent\0'
-    printf 'feature-contract-v1:versions\0'
-    feature_contract version | jq -c 'del(.toon)' | tr -d '\n' || return 1
-    printf '\0'
   fi
+  printf 'feature-contract-v1:versions\0'
+  feature_contract version | jq -c 'del(.toon)' | tr -d '\n' || return 1
+  printf '\0'
 }
 
 contract_validator_payload() { # design|impl out-file — [FEATURE CONTRACT]·[REQUEST SOURCES]·[USER DECISIONS] 세 블록(표지로 구분)
@@ -278,6 +268,7 @@ contract_candidate_accept_in() { # contract_candidate_accept 의 인자 + 임시
       stage="$(jq -r '.stage' "$tmp/candidate.json")" || return 2
       case "$stage" in IMPL) ;; *) stage=DESIGN;; esac
       contract_check_args
+      contract_baseline_args || return 2
       CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE")
       feature_contract check --stage "$stage" --feature-id "$fid" "${CONTRACT_CHECK_ARGS[@]}" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac
@@ -364,7 +355,7 @@ contract_review_refs() { # impl-review.json → 0 통과 / 2 REFS_UNRESOLVED 진
 }
 
 # ---------- unit 실행(design 4.9·4.10·4.12) — projection·closure·worker payload·evidence ----------
-contract_project() { # out-dir [scope-extensions.json] → feature-contract.mjs project 의 종료 코드(0 / 2 거부 — 진단은 stdout / 1 환경)
+contract_project() { # out-dir [scope-extensions.json] → feature-contract project 의 종료 코드(0 / 2 거부 — 진단은 stdout / 1 환경)
   feature_contract project --out "$1" ${2:+--scope-extensions "$2"} "$CONTRACT_FILE"
 }
 

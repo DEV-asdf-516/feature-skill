@@ -26,6 +26,7 @@
 #       journal 뒤 새 답 → INVALID / 따옴표·경로 표기가 다른 검사 스크립트 → 정책 입력 / mode 만 바뀐 외부 변경 → FOREIGN_CHANGE /
 #       unit targeted_test argv 가 실행하는 스크립트 → 정책 입력 / 기록·적용 뒤 정책 선언·gitignore → 이어 적용·소비 없이 INVALID /
 #       check-ignore 실패(심볼릭 링크 아래 경로) → ENV_ERROR
+#   S10. (goal 71 R25) 확장 적용 뒤 체크포인트 archive(명시 재시작) → projection·lock 불일치로 멈추고 사유가 빠진 승인 경로를 이름으로 보인다
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -535,6 +536,20 @@ rc="$(run_runner)"
   && grep -q 'check-ignore' .agent-work/run-state.json || { tail -15 "$TMP/run.log"; rm -f lnk; fail "S9i: check-ignore 실패 → ENV_ERROR(모델 0, 미적용) 기대, 실제 rc $rc/$(status)/$(reason)"; }
 rm -f lnk
 pass "S9i: check-ignore 가 0/1 이 아닌 종료(심볼릭 링크 아래 경로)면 판정 실패로 멈춤(ENV_ERROR, 모델 0, manifest·체크포인트 불변)"
+
+# ===== S10(goal 71 R25): 적용된 확장 뒤 명시 재시작(체크포인트 archive) — 확장 경로가 빠진 projection 은 lock 과 어긋나 멈추고, 사유가 빠진 승인 경로를 이름으로 보인다 =====
+to_waiting_02 S10
+answer_ext 02 '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
+write_request '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
+touch "$MOCK_STATE/undecided-03"
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(gap .unit_id)" = 03-tail ] || { tail -20 "$TMP/run.log"; fail "S10: 전제(확장 적용 뒤 unit 03 gap) 실패 — rc $rc/$(reason)"; }
+S10_M="$(manifests_sha)"
+mkdir -p .agent-work/archive/s10-restart && mv .agent-work/doc-gap-resume.json .agent-work/archive/s10-restart/   # 사용자 승인 뒤의 명시 재시작
+rc="$(run_runner)"
+case "$(reason)" in SCOPE_MANIFEST_CHANGED|UNITS_MANIFEST_CHANGED) ;; *) tail -20 "$TMP/run.log"; fail "S10: 확장 경로가 빠진 projection 이 lock 과의 불일치로 멈추지 않음 (rc $rc/$(reason))";; esac
+[ "$rc" -eq 2 ] && grep -q '\[원인 후보\]' "$TMP/run.log" && grep -q '02-drop:cfg/build.conf' "$TMP/run.log" && grep -q '03-tail:src/u03-extra.txt' "$TMP/run.log" \
+  && [ "$(manifests_sha)" = "$S10_M" ] && [ "$(calls worker)" = 0 ] || { tail -20 "$TMP/run.log"; fail "S10: 멈춤 사유가 빠진 승인 확장 경로를 보이지 않거나 manifest·워커가 바뀜"; }
+pass "S10(R25): 확장 적용 뒤 체크포인트 archive(명시 재시작) → projection·lock 불일치로 멈춤(manifest 불변, 워커 0), 사유의 [원인 후보] 가 빠진 승인 경로(unit:path)를 보임"
 
 rm -rf "$TMP"
 echo "[SMOKE OK] doc-gap scope extension"

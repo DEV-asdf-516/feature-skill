@@ -38,8 +38,10 @@ for change in contract journal; do
     contract) jq '.approach.decisions[0].contract = "Local naming changed after the request."' "$TMP/contract.before-h.json" > "$TMP/contract.h.json"; contract_accept_file "$TMP/contract.h.json";;
     journal) CONTRACT_FIXTURE_QUESTION='요청 뒤에 생긴 공통 결정?' contract_fixture_decision "$TMP/repo" UD-001 impl;;
   esac
-  run; [ "$RC" = 2 ] && [ "$(reason)" = NATIVE_RESULT_REJECTED ] && grep -q 'NATIVE_STALE_REQUEST' "$TMP/run.log" \
-    || fail "H/$change: 워커 실행 중 바뀐 계약의 결과가 수용됨 (rc $RC, $(status) / $(reason))"
+  # 두 변경 모두 impl 합의 입력이라 impl PASS 를 무효로 만든다 — 러너는 수용 직전 지문 대조(NATIVE_STALE_REQUEST)보다 앞에서, 남은 워커 요청 위로 stage 를 올리지 않고
+  # NATIVE_PENDING_CONTRACT_STALE 로 멈춘다(goal 71 R22). 수용 직전 대조는 그 뒤의 방어선이다(합의 루프 단독 실행 사례: smoke-native-pipeline P4).
+  run; [ "$RC" = 2 ] && [ "$(reason)" = NATIVE_PENDING_CONTRACT_STALE ] && [ "$(req_get '.state')" = RESULT_READY ] \
+    || fail "H/$change: 워커 실행 중 바뀐 계약 위에서 재합의 게이트를 건너뛰고 진행함 (rc $RC, $(status) / $(reason))"
   [ ! -e .agent-work/units/01-intake/done.json ] && [ ! -e .agent-work/.session-feature-worker.native.json ] && [ ! -s "$MOCK_LOG" ] && [ ! -s "$CLI_LOG" ] \
     || fail "H/$change: 불수용인데 unit 완료·세션 확정·테스트·CLI 호출이 생김"
   grep -q 'worker 01' src/u01.txt || fail "H/$change: 변경이 자동 원복됨"
@@ -47,7 +49,7 @@ for change in contract journal; do
 done
 reset_tree; contract_accept_file "$TMP/contract.before-h.json"; consensus_pass
 # 범위 안 소스 변경만 있는 정상 턴은 지문에 걸리지 않는다(A 가 확인). projection 손편집은 기존 UNITS_MANIFEST_CHANGED 게이트가 먼저 멈춘다.
-pass "H. 워커 실행 중 정본(closure 레코드)·사용자 결정 원장 변경 → NATIVE_STALE_REQUEST 불수용(자동 원복·재호출·세션 확정 없음)"
+pass "H. 워커 실행 중 정본(closure 레코드)·사용자 결정 원장 변경 → 재합의 게이트 앞에서 NATIVE_PENDING_CONTRACT_STALE(결과 미수용·자동 원복·재호출·세션 확정 없음)"
 
 # ================= I. 워커 요청 대기 중 backend 변경 =================
 reset_tree

@@ -4,19 +4,28 @@
 # 파일 경로: .claude/skills/feature/scripts/feature-run.sh
 # 사용법 (저장소 루트에서):
 #   feature-run.sh [--feature <id>] [--new [--archive-as <이름>]] [--branch <이름>] [--worktree <디렉터리>] [--new-review-attempt]
-#   feature-run.sh --feature <id> --finalize
+#   feature-run.sh --feature <id> --finalize [--accept-merge <merge tree>]
 #   feature-run.sh --feature <id> --reapprove
+#   feature-run.sh --feature <id> --finalize-diagnose [--archive-dir <archive 디렉터리>]
+#   feature-run.sh --feature <id> --apply-unapproved [--plan] [--resolve-conflict <경로>=feature|source ...] [--accept-merge <merge tree>]
 #   feature-run.sh [--feature <id>] --contract-impact
 #   feature-run.sh [--feature <id>] --contract-draft | --contract-show
 #   feature-run.sh [--feature <id>] --review-resolution <결정 JSON>
 #     --feature : 피처 전용 worktree 를 id 로 결정론적으로 확정(권장, scripts/feature-worktree.sh)
 #     --finalize: DONE 된 피처 worktree 의 결과(B→F delta)를 원본 working tree 에 커밋 없이 3-way 반영하고 worktree·브랜치를 정리.
 #                 사용자 승인 뒤에만 실행한다. 파이프라인 stage 가 아니며 DONE 의 의미를 바꾸지 않는다.
+#                 병합 결과 M 이 검사한 F 와 다르면(원본의 다른 변경과 합쳐짐) M 을 격리 사본에서 정상 verify 명령으로 모델 없이 검사한다 — 실패면 반영하지 않고,
+#                 검사를 못 돌렸으면(INCONCLUSIVE·TIMEOUT·위험도 판정 불가) --accept-merge <M> 으로 사용자가 정했을 때만 반영한다.
+#     --finalize-diagnose: 기존 반영 archive(정상·미승인·러너 밖 수동 반영)와 지금 원본을 읽기 전용으로 대조한다 — 피처 delta 경로마다 있음/없음/달라짐,
+#                 반영 이후 피처 밖에서 바뀐 경로, 판정(APPLIED_INTACT / FEATURE_DELTA_PRESENT / NOT_APPLIED / UNDETERMINED). 아무것도 쓰지 않고 다시 적용하지 않는다.
 #     --reapprove: DONE 뒤 worktree 범위 안 코드가 바뀌어 승인 지문이 무효인 피처를 기존 리뷰(새 attempt Round 1)·verify 로 재승인한다(유료 리뷰어 호출 —
 #                 사용자 승인 뒤에만). 모델 0회 사전 판정(반영된 finalize 기록·승인 지문·합의/구현 입력)을 지나면 .agent-work/reapprovals.jsonl 에 기록하고
 #                 review RUNNING 으로 전이한다. 기존 worktree 만 쓴다(없으면 만들지 않고 거부). --new / --finalize / --contract-impact / --new-review-attempt 와 함께 쓸 수 없다.
 #                 run-state 가 DONE 이 아니면 경고만 하고 일반 재개 규칙대로 진행한다.
-#     --review-resolution : 구현 리뷰 DEADLOCK/MAX_ROUNDS(REVIEW_ESCALATION) 대기에 대한 사용자 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP)을 러너가 검증해 원장에 수용하고
+#     --apply-unapproved: 사용자 수용(USER_ACCEPTED_UNAPPROVED — 리뷰 미승인)으로 끝난 피처를 finalize 엔진의 미승인 모드로 원본에 커밋 없이 반영한다(worktree 보존).
+#                 --resolve-conflict <경로>=feature|source (반복): 3-way 충돌 경로마다 사용자가 고른 쪽 내용으로 결과 tree 를 만든다(충돌 경로 전부를 지정해야 한다).
+#                 --plan 은 읽기 전용 계획, --accept-merge 는 병합 결과가 검사한 tree 와 다를 때 계획이 보인 그 tree 를 검사 없이 반영하겠다는 사용자 결정.
+#     --review-resolution : 구현 리뷰 DEADLOCK/MAX_ROUNDS(REVIEW_ESCALATION) 대기에 대한 사용자 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP/ACCEPT_CURRENT)을 러너가 검증해 원장에 수용하고
 #                 이어서 진행한다(scripts/lib/state/review-resolution.sh). 검증 실패·STOP 은 모델 0회로 대기 상태 그대로 멈춘다. --new / --finalize / --contract-impact /
 #                 --reapprove / --new-review-attempt 와 함께 쓸 수 없다.
 #     --contract-draft : 계약 정본을 TOON 으로 encode 해 .agent-work/contract-draft.toon 과 기준 sha(.base)에 쓴다(초안이 있으면 덮지 않는다). 수용은 다음 일반 실행.
@@ -107,7 +116,7 @@
 #                 RESOLVED_GAP_REPEATED(이미 사용자가 결정한 unit 미결정을 워커가 같은 질문으로 재반환 — 자동 재시도 없음) |
 #                 WORKER_SESSION_MISMATCH(세션 전제 불일치 — 자동 resume·자동 fresh 금지) | WORKER_SESSION_MISSING(이전 fresh-워커 실행의 묵시적 마이그레이션 금지))
 #   3 NEED_DOCS   오케스트레이터가 계약 초안을 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | CONTRACT_DRAFT_INVALID | CONTRACT_INVALID | DECISION_JOURNAL_INVALID)
-#   1 ENV_ERROR   환경·CLI 오류(NODE_UNAVAILABLE·CONTRACT_CODEC_INTEGRITY 포함)
+#   1 ENV_ERROR   환경·CLI 오류(RUNTIME_ARTIFACT_INVALID 포함)
 #   --reapprove : 사전 판정 거부·worktree 없음·인자 조합 거부는 exit 1(run-state·체크포인트·작업 트리·재승인 기록 불변 — status 는 DONE 그대로),
 #                 승인 지문이 이미 유효하면 exit 0(모델 호출 0회, run-state 불변). 재승인 기록 저장·review RUNNING 전이 실패도 exit 1(status DONE 그대로).
 #                 통과하면 위 상태 전이대로 review 부터 진행한다.
@@ -125,6 +134,12 @@ set -euo pipefail
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
 ROOT="$(git rev-parse --show-toplevel)"
+LAUNCH_ROOT="$ROOT"   # 이 실행을 띄운 저장소 루트 — native 자동 재개가 같은 위치에서 같은 피처를 다시 연다
+# 이 실행이 받은(러너가 아래에서 export 로 바꾸기 전의) 환경 — 자동 재개는 수동 재실행과 같은 환경으로 러너를 띄워야 한다(러너 사본의 FEATURE_PROJECT_ROOT 등).
+LAUNCH_ENV_JSON="$(jq -cn --arg pr "${FEATURE_PROJECT_ROOT-}" --arg prs "${FEATURE_PROJECT_ROOT+1}" --arg lt "${FEATURE_LIVE_TEE-}" --arg lts "${FEATURE_LIVE_TEE+1}" \
+  --arg dp "${FEATURE_NATIVE_DEFER_PRINT-}" --arg dps "${FEATURE_NATIVE_DEFER_PRINT+1}" --arg cf "${CONTRACT_FEATURE_ID-}" --arg cfs "${CONTRACT_FEATURE_ID+1}" \
+  '{FEATURE_PROJECT_ROOT:(if $prs=="1" then $pr else null end), FEATURE_LIVE_TEE:(if $lts=="1" then $lt else null end),
+    FEATURE_NATIVE_DEFER_PRINT:(if $dps=="1" then $dp else null end), CONTRACT_FEATURE_ID:(if $cfs=="1" then $cf else null end)}')"
 
 # ---------- [Added: GOAL-44] 참조 문서(references/) — SKILL.md 가 분기 직전에 읽으라고 가리키는 상세 지침 ----------
 # SKILL.md 는 압축 뒤에도 남는 짧은 진입 문서이고 상세 절차·계약 원문은 references/ 에 있다. 하나라도 없으면 오케스트레이터가 이전 세션 기억이나
@@ -149,7 +164,7 @@ skill_reference_for() { # status reason
     NEED_USER:WORKER_SESSION_*) echo "pipeline-contracts.md exit-states-resume.md";;
     NEED_USER:NATIVE_*|NATIVE_AGENT_REQUIRED:*) echo "native-agent.md";;
     NEED_USER:*) echo exit-states-resume.md;;
-    DONE:*|FINALIZE:*) echo done-finalize.md;;
+    DONE:*|FINALIZE:*|USER_ACCEPTED_UNAPPROVED:*|APPLY_UNAPPROVED:*) echo done-finalize.md;;
     # Codex 역할이 App Server backend 로 도는 설정이면 그 중단 코드(CODEX_TURN_* · CODEX_APP_SERVER_* · SESSION_BACKEND_MISMATCH)의 절차 문서도 함께 안내한다 —
     # 이 코드들은 하위 루프의 exit 1 로 올라와 ENV_ERROR 로 보인다. "원인 확인 후 재실행" 만으로는 불명 turn 의 확인·정리 절차를 알 수 없다.
     ENV_ERROR:*) if codex_app_server_configured; then echo "exit-states-resume.md codex-app-server.md"; else echo exit-states-resume.md; fi;;
@@ -205,6 +220,7 @@ conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 �
 
 # ---------- 인자 ----------
 NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""
+APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -216,6 +232,12 @@ while [ $# -gt 0 ]; do
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
     --reapprove) REAPPROVE=1;;
+    --apply-unapproved) APPLY_UNAPPROVED=1;;
+    --finalize-diagnose) FINALIZE_DIAGNOSE=1;;
+    --archive-dir) DIAGNOSE_ARCHIVE="${2:-}"; shift;;
+    --plan) APPLY_PLAN=1;;
+    --accept-merge) ACCEPT_MERGE="${2:-}"; shift;;
+    --resolve-conflict) RESOLVE_CONFLICTS="$RESOLVE_CONFLICTS${2:-}"$'\n'; shift;;
     --contract-draft|--contract-show)
       [ -z "$CONTRACT_READONLY" ] || { echo "[FAIL] --contract-draft 와 --contract-show 는 함께 쓸 수 없다" >&2; exit 1; }
       CONTRACT_READONLY="${1#--contract-}";;
@@ -227,12 +249,30 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# native 자동 재개 인자 — 수동 재실행과 같은 피처·브랜치·worktree 를 연다. worktree 는 지금 디렉터리 기준으로 고정한다(재개는 LAUNCH_ROOT 에서 뜬다).
+resume_worktree="$WORKTREE"
+[ -z "$resume_worktree" ] || [ "${resume_worktree#/}" != "$resume_worktree" ] || resume_worktree="$PWD/$resume_worktree"
+RESUME_ARGV_JSON="$(jq -cn --arg f "$FEATURE_ID" --arg b "$BRANCH" --arg w "$resume_worktree" \
+  '(if $f == "" then [] else ["--feature", $f] end) + (if $b == "" then [] else ["--branch", $b] end) + (if $w == "" then [] else ["--worktree", $w] end)')"
 
 # ---------- --reapprove: 인자 조합 검사 (worktree·로그·run-state 어느 것도 만들거나 바꾸기 전) ----------
 if [ "$REAPPROVE" = 1 ]; then
   [ -n "$FEATURE_ID" ] || { echo "[FAIL] --reapprove 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
   [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
     || { echo "[FAIL] --reapprove 는 --new / --finalize / --contract-impact / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
+fi
+
+# ---------- --apply-unapproved: 사용자 수용(USER_ACCEPTED_UNAPPROVED) 결과의 원본 반영 — 인자 조합 검사 ----------
+if [ "$APPLY_UNAPPROVED" = 1 ]; then
+  [ -n "$FEATURE_ID" ] || { echo "[FAIL] --apply-unapproved 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
+  [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$REAPPROVE" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] && [ -z "$REVIEW_RESOLUTION_INPUT" ] && [ -z "$CONTRACT_READONLY" ] \
+    || { echo "[FAIL] --apply-unapproved 는 --new / --finalize / --contract-impact / --reapprove / --new-review-attempt / --review-resolution / --contract-draft·show 와 함께 쓸 수 없다" >&2; exit 1; }
+  [ -z "$ACCEPT_MERGE" ] || printf '%s' "$ACCEPT_MERGE" | grep -qE '^[0-9a-f]{40,64}$' || { echo "[FAIL] --accept-merge 는 --plan 이 보여 준 merge tree 해시 전체여야 한다: '$ACCEPT_MERGE'" >&2; exit 1; }
+elif [ "$APPLY_PLAN" = 1 ] || [ -n "$RESOLVE_CONFLICTS" ]; then
+  echo "[FAIL] --plan·--resolve-conflict 는 --apply-unapproved 와 함께만 쓴다" >&2; exit 1
+elif [ -n "$ACCEPT_MERGE" ]; then
+  [ "$FINALIZE" = 1 ] || { echo "[FAIL] --accept-merge 는 --finalize 또는 --apply-unapproved 와 함께만 쓴다" >&2; exit 1; }
+  printf '%s' "$ACCEPT_MERGE" | grep -qE '^[0-9a-f]{40,64}$' || { echo "[FAIL] --accept-merge 는 finalize 가 보여 준 merge tree 해시 전체여야 한다: '$ACCEPT_MERGE'" >&2; exit 1; }
 fi
 
 if [ -n "$REVIEW_RESOLUTION_INPUT" ]; then
@@ -270,19 +310,48 @@ if [ -n "$CONTRACT_READONLY" ]; then
   exit 0
 fi
 
+# ---------- --feature <id> --finalize-diagnose: 기존 반영 archive 와 지금 원본의 읽기 전용 대조 (모델 0회, 쓰기 0) ----------
+if [ "$FINALIZE_DIAGNOSE" = 1 ]; then
+  [ -n "$FEATURE_ID" ] || { echo "[FAIL] --finalize-diagnose 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
+  [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$APPLY_UNAPPROVED" = 0 ] && [ "$REAPPROVE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] && [ -z "$REVIEW_RESOLUTION_INPUT" ] && [ -z "$CONTRACT_READONLY" ] \
+    || { echo "[FAIL] --finalize-diagnose 는 읽기 전용이다 — 다른 동작 옵션과 함께 쓸 수 없다" >&2; exit 1; }
+  source "$SKILL_DIR/scripts/feature-worktree.sh"
+  exec </dev/null
+  feature_finalize_diagnose "$FEATURE_ID" "$DIAGNOSE_ARCHIVE"; exit $?
+elif [ -n "$DIAGNOSE_ARCHIVE" ]; then
+  echo "[FAIL] --archive-dir 는 --finalize-diagnose 와 함께만 쓴다" >&2; exit 1
+fi
+
 # ---------- --feature <id> --finalize: DONE 된 피처 worktree 결과를 원본에 커밋 없이 반영하고 정리 (사용자 승인 뒤에만) ----------
 # 파이프라인 stage 가 아니다 — 부트스트랩·러너 락·live.log 어느 것도 거치지 않고, 기존 worktree 를 찾아(없으면 만들지 않음) 검증·archive·
 # B/O/F 3-way 반영·정리만 한다(scripts/feature-worktree.sh 의 finalize 절). 원본에서 실행한다. 종료 코드:
-#   0 FINALIZED(또는 already finalized)  2 FINALIZE_CONFLICT / APPLIED_CLEANUP_INCOMPLETE(사용자 확인)  1 거부·오류(원본·worktree 불변)
+#   0 FINALIZED(또는 already finalized)  2 FINALIZE_CONFLICT / FINALIZE_MERGE_FAILED·UNVERIFIED / APPLY_INCOMPLETE / APPLIED_CLEANUP_INCOMPLETE(사용자 확인)
+#   1 거부·오류(원본·worktree 불변)
 if [ "$FINALIZE" = 1 ]; then
   [ -n "$FEATURE_ID" ] || { echo "[FAIL] --finalize 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
   [ "$NEW" = 0 ] || { echo "[FAIL] --finalize 와 --new 는 함께 쓸 수 없다" >&2; exit 1; }
   source "$SKILL_DIR/scripts/feature-worktree.sh"
+  source "$SKILL_DIR/scripts/fast-check.sh"
   exec </dev/null
+  FINALIZE_ACCEPT_MERGE="$ACCEPT_MERGE"
   if feature_worktree_finalize "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then skill_reference_hint FINALIZE FINALIZED; exit 0; else rc=$?; fi
   case "$rc" in
     2) skill_reference_hint FINALIZE NEED_USER; exit 2;;
     *) echo "[FAIL] finalize 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨" >&2; skill_reference_hint FINALIZE REJECTED; exit 1;;
+  esac
+fi
+# 사용자 수용(리뷰 미승인) 결과의 반영: 정상 finalize 엔진(B/O/F 3-way·임시 index·archive)을 미승인 모드로 쓴다. DONE·approved.fingerprint 를 요구하지도 만들지도 않는다.
+#   --plan                 읽기 전용 계획(원본·index·worktree·archive 불변)
+#   --accept-merge <tree>  병합 결과가 검사한 F 와 다를 때, 계획이 보여 준 그 merge tree 를 검사 없이 반영하겠다는 사용자 결정
+# 종료 코드: 0 APPLIED_UNAPPROVED(또는 이미 반영)·계획 출력  2 충돌·병합 결과 미검증(사용자 결정 필요)  1 거부·오류(원본·worktree 불변)
+if [ "$APPLY_UNAPPROVED" = 1 ]; then
+  source "$SKILL_DIR/scripts/feature-worktree.sh"
+  exec </dev/null
+  FINALIZE_MODE=unapproved; FINALIZE_PLAN_ONLY="$APPLY_PLAN"; FINALIZE_ACCEPT_MERGE="$ACCEPT_MERGE"; FINALIZE_RESOLVE_CONFLICTS="$RESOLVE_CONFLICTS"
+  if feature_worktree_finalize "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then skill_reference_hint APPLY_UNAPPROVED "$( [ "$APPLY_PLAN" = 1 ] && echo PLAN || echo APPLIED_UNAPPROVED)"; exit 0; else rc=$?; fi
+  case "$rc" in
+    2) skill_reference_hint APPLY_UNAPPROVED NEED_USER; exit 2;;
+    *) echo "[FAIL] 미승인 반영 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨" >&2; skill_reference_hint APPLY_UNAPPROVED REJECTED; exit 1;;
   esac
 fi
 
@@ -396,8 +465,18 @@ claim_runner_lock() {
   mkdir "$RUNNER_LOCK_DIR" 2>/dev/null || return 1
   write_runner_lock_pid
 }
-claim_runner_lock || { echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중이거나 시작 중(pid $(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null || echo '기록 중')) — 같은 트리에서 러너를 두 번 돌리지 않는다. pid 없이 남은 락이 확실히 죽은 것이면 $RUNNER_LOCK_DIR 을 직접 지운다" >&2; exit 1; }
+# native 자동 재개(native-continuation.sh)가 띄운 실행은 락 경합을 75 로 알린다 — 감시자가 환경 오류(1)와 구별해 state 를 다시 보고 기다린다.
+claim_runner_lock || { echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중이거나 시작 중(pid $(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null || echo '기록 중')) — 같은 트리에서 러너를 두 번 돌리지 않는다. pid 없이 남은 락이 확실히 죽은 것이면 $RUNNER_LOCK_DIR 을 직접 지운다" >&2; [ -z "${FEATURE_CONTINUATION_PARENT:-}" ] || exit 75; exit 1; }
 release_runner_lock() { [ "$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$RUNNER_LOCK_DIR"; return 0; }
+# 자동 재개로 뜬 실행은 락을 잡은 뒤 재개 대상이 그대로인지 본다 — 감시자의 재개 직전 확인과 락 획득 사이에 다른 실행이 처리했으면 아무것도 하지 않고 75 로 돌려준다.
+if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then
+  cont_req="$(jq -r '.request_path // empty' "$WORK_DIR/native-agent/pending.json" 2>/dev/null || true)"
+  if [ "$(jq -r '.request_id // empty' "$WORK_DIR/native-agent/pending.json" 2>/dev/null || true)" != "$FEATURE_CONTINUATION_PARENT" ] \
+     || [ "$(jq -r '.state // empty' "$cont_req" 2>/dev/null || true)" != RESULT_READY ]; then
+    echo "[CONTINUATION] 락 획득 뒤 확인: pending 이 재개 대상 요청($FEATURE_CONTINUATION_PARENT, RESULT_READY)이 아니다 — 다른 실행이 처리했다. 아무것도 하지 않는다" >&2
+    release_runner_lock; exit 75
+  fi
+fi
 
 STATE="$WORK_DIR/run-state.json"
 WORKER_RESULT="$WORK_DIR/worker-result.json"
@@ -462,20 +541,48 @@ stop_need_docs() {
 # ---------- native Agent 인계 (scripts/native-agent-bridge.sh) ----------
 # exit 42 NATIVE_AGENT_REQUIRED: 실패도 사용자 질문도 아니다 — 메인 Claude Code 가 pending 요청을 dispatch(또는 완료 대기)한 뒤 같은 명령을 재실행한다.
 # 하위 루프(consensus/impl-review)가 42 로 끝났을 때와 이 프로세스 안의 호출(run_worker)이 요청을 발행했을 때 모두 여기로 온다 — ENV_ERROR·성공으로 바꾸지 않는다.
+# exit 42 전에 결과 준비 뒤의 재개 책임을 런타임 감시자(scripts/native-continuation.sh)에 넘긴다 — dispatch 안내보다 먼저.
+# 감시자를 띄우지 못하면 dispatch 안내 없이 멈춘다(요청은 PREPARED 그대로, 유료 dispatch 전). FEATURE_NATIVE_CONTINUATION=manual 은 명시적 수동 재실행 선택이다.
+NATIVE_CONTINUATION_STATUS=""
+native_continuation_arm() {
+  [ -z "$NATIVE_CONTINUATION_STATUS" ] || return 0
+  local req state rid out
+  case "${FEATURE_NATIVE_CONTINUATION:-auto}" in
+    auto) ;;
+    manual) NATIVE_CONTINUATION_STATUS=manual; return 0;;
+    *) env_error "FEATURE_NATIVE_CONTINUATION 은 auto 또는 manual 이어야 한다: '${FEATURE_NATIVE_CONTINUATION}'";;
+  esac
+  req="$(native_request_file)"; state="$(native_request_field '.state')"; rid="$(native_request_field '.request_id')"
+  case "$state" in PREPARED|DISPATCHING|DISPATCHED|RESULT_READY) ;; *) NATIVE_CONTINUATION_STATUS=not_applicable; return 0;; esac
+  # 자동 재개로 띄운 실행이 같은 요청 그대로 다시 42 면 새 감시자를 띄우지 않는다(같은 결과의 반복 재개 금지 — 감시자가 RESUME_NO_PROGRESS 로 남긴다).
+  if [ "${FEATURE_CONTINUATION_PARENT:-}" = "$rid" ]; then NATIVE_CONTINUATION_STATUS=no_progress; return 0; fi
+  if out="$(bash "$SKILL_DIR/scripts/native-continuation.sh" start --dir "$(native_dir)" --request "$req" --launch-root "$LAUNCH_ROOT" \
+        --runner "$SKILL_DIR/scripts/feature-run.sh" ${FEATURE_ID:+--feature "$FEATURE_ID"} --origin "$LAUNCH_ROOT" --launch-env "$LAUNCH_ENV_JSON" --resume-argv "$RESUME_ARGV_JSON" 2>&1)"; then
+    NATIVE_CONTINUATION_STATUS=armed
+    log "$out"
+    return 0
+  fi
+  NATIVE_CONTINUATION_STATUS=failed
+  NATIVE_DISPATCH_PRINTED=1
+  stop_need_user NATIVE_CONTINUATION_UNAVAILABLE "native 요청 $rid($state)의 자동 재개 감시자를 띄우지 못했다 — dispatch 하지 않는다(요청은 그대로, 모델 호출 0회): $out. 원인을 해소한 뒤 같은 feature-run 명령을 다시 실행한다. 감시 없이 수동 재실행으로 진행하려면 사용자 결정 뒤 FEATURE_NATIVE_CONTINUATION=manual 로 실행한다"
+}
 stop_native_required() {
   local req state range_ok=0
+  native_continuation_arm
   req="$(native_request_file)"; state="$(native_request_field '.state')"
   case "$state" in
     DISPATCHED|RESULT_READY) range_ok=1;;
     PREPARED) case "$(native_request_field '.agent_definition_written')" in ""|null) range_ok=1;; esac;;
   esac
   log "NATIVE_AGENT_REQUIRED (request $(native_request_field '.request_id'), $(native_request_field '.role'), state ${state:-?}): $req"
-  write_state "$STAGE" NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "native Agent 요청 $req — 메인 Claude Code 가 pending.json 의 dispatch 한 줄로 Agent/SendMessage 를 한 번 호출하고(DISPATCHING·DISPATCHED 면 다시 보내지 않고 완료 대기) 같은 명령을 재실행"
+  write_state "$STAGE" NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "native Agent 요청 $req — 메인 Claude Code 가 pending.json 의 dispatch 한 줄로 Agent/SendMessage 를 한 번 호출한다(DISPATCHING·DISPATCHED 면 다시 보내지 않는다). 재개: $( [ "$NATIVE_CONTINUATION_STATUS" = armed ] && echo "결과 준비 뒤 자동(감시자)" || echo "같은 명령 재실행(${NATIVE_CONTINUATION_STATUS:-감시 없음})")"
   [ -n "${NATIVE_DISPATCH_PRINTED:-}" ] || native_print_dispatch
   report_usage_on_exit
   skill_reference_hint NATIVE_AGENT_REQUIRED "" "$range_ok"
   exit 42
 }
+# 하위 루프는 dispatch 안내를 출력하지 않고 42 로 올린다 — 이 프로세스가 감시자를 띄운 뒤에 출력한다(감시 준비 전의 안내로 dispatch 되지 않게).
+export FEATURE_NATIVE_DEFER_PRINT=1
 # 브리지가 이 프로세스 안에서 요청을 발행·거부했을 때 부르는 콜백(하위 루프에는 정의되지 않는다 — 그쪽은 종료 코드로 올라온다).
 native_on_required() { NATIVE_DISPATCH_PRINTED=1; stop_native_required; }
 # NATIVE_AGENT_RESTART_REQUIRED 는 결과 불수용이 아니다 — 요청을 만들기 전(또는 PREPARED 요청을 dispatch 하기 전)에 agent 정의의 등록 증거가 없어 멈춘 것이다.
@@ -512,7 +619,7 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then write_state() { :; }; report_usage_on_exit()
 # stop_need_user·env_error·EXIT trap 으로 상태를 쓰는데, DONE 이 NEED_USER·ENV_ERROR 로 바뀌면 다음 옵션 없는 재실행이 유료 단계로 이어진다.
 # --new 는 산출물을 옮기고 상태를 새로 시작하므로 제외한다. 해제는 reapprove_start 의 review RUNNING 전이만 한다.
 STATE_WRITES_FROZEN=0
-if [ "$NEW" = 0 ] && jq -e '.status=="DONE"' "$STATE" >/dev/null 2>&1; then STATE_WRITES_FROZEN=1; fi
+if [ "$NEW" = 0 ] && jq -e '.status=="DONE" or .status=="USER_ACCEPTED_UNAPPROVED"' "$STATE" >/dev/null 2>&1; then STATE_WRITES_FROZEN=1; fi
 trap 'rc=$?; case $rc in 0|2|3|42) ;; *) on_unexpected_exit "$rc";; esac; release_runner_lock' EXIT
 [ -z "$FEATURE_ID" ] || log "피처 worktree: $ROOT (feature $FEATURE_ID, branch $BRANCH, $FEATURE_WORKTREE_MODE${FEATURE_SNAPSHOT_TREE:+, snapshot tree $FEATURE_SNAPSHOT_TREE}) — 문서·산출물은 $ROOT/$WORK_DIR"
 
@@ -537,7 +644,7 @@ source "$SKILL_DIR/scripts/contract-impact.sh"
 STAGE=preflight
 # 런타임 계약 표식: 이 스크립트가 전제하는 런타임 본문(scripts/lib/) 세대. 같은 scripts/ 의 scripts/lib/runtime.sh 값과 대조해 서로 다른 버전의 scripts/ 가 섞인 설치를
 # 모델 호출 전에 멈춘다. scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION 과 함께 올린다.
-REQUIRED_RUNTIME_CONTRACT_VERSION=4
+REQUIRED_RUNTIME_CONTRACT_VERSION=5
 [ "${FEATURE_RUNTIME_CONTRACT_VERSION:-}" = "$REQUIRED_RUNTIME_CONTRACT_VERSION" ] \
   || env_error "런타임 계약 표식(scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION=${FEATURE_RUNTIME_CONTRACT_VERSION:-없음})이 이 스크립트가 요구하는 값($REQUIRED_RUNTIME_CONTRACT_VERSION)과 다르다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행한 뒤 재실행"
 require_role_bins DESIGNER VALIDATOR WORKER REVIEWER FIXER jq uuidgen envsubst git || env_error "역할별 CLI 확인 실패"
@@ -557,10 +664,8 @@ declare -F native_definitions_preflight native_definition_gate >/dev/null \
 # (그 값은 native 요청의 스킬 지문에 들어가 진행 중 요청을 무효로 만든다) — 대신 이름으로 혼합 설치를 가린다.
 declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint >/dev/null \
   || env_error "scripts/lib/ 에 doc_gap_scope_extension_apply/doc_gap_scope_extension_hint 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
-# Codex App Server backend 런타임(연결부 + Node 런타임). 한쪽만 있거나 없으면 혼합 설치다 — Codex 역할을 codex exec 로 조용히 돌리지 않고 여기서 멈춘다.
-for f in codex-app-server.sh codex-app-server.mjs; do
-  [ -f "$SKILL_DIR/scripts/$f" ] || env_error "스크립트 없음: $f (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
-done
+# Codex App Server backend 연결부. 없으면 혼합 설치다 — Codex 역할을 codex exec 로 조용히 돌리지 않고 여기서 멈춘다(런타임 실행 파일은 아래 G0 의 runtime_artifact_verify 가 본다).
+[ -f "$SKILL_DIR/scripts/codex-app-server.sh" ] || env_error "스크립트 없음: codex-app-server.sh (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
 # Unit 정적 검사·위험도별 검증은 같은 파일의 엔진을 쓴다. scripts/ 만 옛 버전이면(헬퍼 없음) 설정된 검사를 조용히 건너뛰게 되므로 혼합 설치로 멈춘다.
 declare -F unit_check_run risk_verify_run unit_check_policy_missing_paths check_plan_prepare check_digest_path >/dev/null \
   || env_error "scripts/fast-check.sh 에 unit_check_run/risk_verify_run/unit_check_policy_missing_paths/check_plan_prepare/check_digest_path 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
@@ -595,6 +700,7 @@ done
 # '재실행하면 일어날 일'이 아니라 '문서 변경의 잠재적 영향'임을 구분해 알린다.
 if [ "$CONTRACT_IMPACT" = 1 ]; then
   contract_impact_report
+  contract_impact_draft_report
   exit 0
 fi
 
@@ -614,14 +720,13 @@ if [ "$NEW" = 1 ]; then
 fi
 
 # ---------- G0·G1: 계약 정본·원장·초안 (scripts/lib/contract/feature-contract.sh — 모델 호출 0회) ----------
-# 러너 락 뒤다 — 수용 쓰기가 동시 실행과 겹치지 않는다. 순서: Node·vendor → legacy 감지 → 수용 marker 복구 → 정본 sha → request.txt sha → 원장 ledger → 초안 수용.
+# 러너 락 뒤다 — 수용 쓰기가 동시 실행과 겹치지 않는다. 순서: Rust 런타임 검증 → legacy 감지 → 수용 marker 복구 → 정본 sha → request.txt sha → 원장 ledger → 초안 수용.
 CONTRACT_FEATURE_ID="${FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)}"
 export CONTRACT_FEATURE_ID   # 하위 합의 루프가 같은 id 로 게이트를 본다
 contract_feature_id_required() {
   [ -n "$CONTRACT_FEATURE_ID" ] || env_error "피처 id 를 알 수 없다 — 계약의 feature_id 를 대조하려면 --feature <id> 로 실행한다($WORK_DIR/feature.json 도 없다)"
 }
-feature_contract_node >/dev/null || env_error "NODE_UNAVAILABLE: 피처 계약 명령에 Node.js 18+ 가 필요하다(CODEX_APP_SERVER_NODE_BIN, 비면 node) — 설치하거나 config.sh 의 CODEX_APP_SERVER_NODE_BIN 을 고친 뒤 재실행"
-feature_contract_vendor_check >/dev/null || env_error "CONTRACT_CODEC_INTEGRITY: vendored TOON codec(scripts/vendor/toon/)의 sha256 이 VENDOR.json 과 다르다 — install.sh 를 다시 실행한 뒤 재실행"
+runtime_artifact_verify "$SKILL_DIR/bin" || env_error "RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — install.sh 를 다시 실행한 뒤 재실행"
 contract_legacy_detected && stop_need_user LEGACY_FEATURE_CONTRACT "$ROOT/$WORK_DIR 에 구 Markdown 계약 문서(contract_legacy_detected 의 감지 목록)가 있고 계약 정본($CONTRACT_FILE)·초안($CONTRACT_DRAFT)이 없다 — 이 런타임은 구 피처를 이어 가지 않는다(자동 변환·승계 없음). 이전 런타임으로 끝내거나, --new 로 산출물을 archive 하고 request.txt + contract-draft.toon 으로 새로 시작한다"
 contract_rc=0; contract_pending_recover || contract_rc=$?
 case "$contract_rc" in
@@ -827,6 +932,19 @@ if [ -f "$STATE" ]; then
       log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; post_run_report_ensure; skill_reference_hint DONE ""; exit 0
     fi
     reapprove_start; hinted=review
+  elif [ "$hinted_status" = USER_ACCEPTED_UNAPPROVED ]; then
+    # 사용자 수용으로 끝난 피처: 리뷰·수정·검사·모델을 다시 부르지 않는다. 리뷰 결정·재승인·새 리뷰 시도로 잇지 않는다(상태 불변).
+    if [ -n "$REVIEW_RESOLUTION_INPUT" ] || [ "$REAPPROVE" = 1 ] || [ "$NEW_REVIEW_ATTEMPT" = 1 ]; then
+      echo "[FAIL] 이 피처는 사용자 수용(USER_ACCEPTED_UNAPPROVED — 리뷰 미승인)으로 끝났다 — 리뷰 결정·재승인·새 리뷰 시도로 잇지 않는다(아무것도 바꾸지 않았다). 원본 반영은 --apply-unapproved --plan 으로 계획부터, 처음부터 다시 하려면 --new" >&2
+      exit 1
+    fi
+    if ua_why="$(user_acceptance_current)"; then
+      log "사용자 수용으로 끝난 피처(DONE 아님) — $(user_acceptance_summary). 모델·검사 재실행 없음. 원본 반영: feature-run.sh --feature ${FEATURE_ID:-<id>} --apply-unapproved --plan"
+    else
+      log "[WARN] 사용자 수용 기록이 지금 상태와 맞지 않는다: $ua_why — 이 상태로는 --apply-unapproved 가 거부된다. run-state 는 그대로(모델 0회)"
+    fi
+    post_run_report_ensure
+    skill_reference_hint USER_ACCEPTED_UNAPPROVED ""; exit 0
   elif [ "$REAPPROVE" = 1 ]; then
     reapprove_not_done_warn "$hinted_status"
   fi
@@ -844,6 +962,53 @@ require_baseline_guard_resolved \
 # 되돌리기 전에는 stage 와 무관하게 모델·테스트 호출 0회로 다시 멈춘다 — 같은 편집을 정상 반영된 작업 위에 반복하지 않는다.
 require_worker_outcome_guard_resolved \
   || stop_need_user WORKER_OUTCOME_UNCERTAIN "직전 워커 호출($(jq -r '.label' "$WORKER_OUTCOME_GUARD"))이 작업 트리를 바꿨지만 유효한 결과 JSON 없이 exit $(jq -r '.raw_exit_code' "$WORKER_OUTCOME_GUARD") 로 끝났고, 작업 트리가 호출 전 tree($(jq -r '.expected' "$WORKER_OUTCOME_GUARD"))로 복구되지 않음 — 변경 내용을 확인한 뒤 ① 호출 전 tree 로 명시적으로 되돌리고 재실행(워커 재호출) 하거나 ② 변경을 유지하려면 사용자가 직접 정리. 자동 원복·자동 재호출 없음 (stage $STAGE 재개 전 전역 검사)"
+# ---------- 사용자 수용(ACCEPT_CURRENT) 뒤 최종 검사 — 모델 호출 0회, 수정 턴 없음 ----------
+# 정상 verify 와 같은 명령·한도(RISK_VERIFY_CMD → TEST_CMD+LINT_CMD, VERIFY_TIMEOUT_SEC)로 에스컬레이션 당시 코드를 검사한다. 위반·실패·시간 초과·불명 종료는
+# 워커·수정자·리뷰어를 부르지 않고 멈춘다(재실행하면 검사부터 다시). 통과하면 tree 에 묶인 user-acceptance.json 을 쓰고 USER_ACCEPTED_UNAPPROVED(DONE 아님)로 끝낸다.
+# unit 정적 검사·targeted test 는 다시 돌리지 않는다(기록에 NOT_RERUN 으로 남긴다). approved.fingerprint·리뷰 체크포인트는 쓰지 않는다.
+user_acceptance_run() {
+  local drift tree_before tree_after rv_rc risk ua_log ua_limit ua_detail
+  drift="$(review_escalation_drift | paste -sd, -)"
+  [ -z "$drift" ] || stop_need_user USER_ACCEPTANCE_STALE "사용자가 에스컬레이션 $(review_escalation_field '.escalation_id') 에 ACCEPT_CURRENT 로 답한 뒤 전제가 바뀌었다: $drift — 수용한 코드·계약이 아니다. 바뀐 것을 되돌리고 재실행하거나, 처음부터 다시 하려면 --new. 수용을 다른 코드로 옮기지 않는다(모델 0회)"
+  tree_before="$(snapshot_worktree_tree)" || env_error "사용자 수용 검사 전 작업 트리 스냅샷 실패"
+  STAGE=verify
+  write_state verify RUNNING "" "사용자 수용(ACCEPT_CURRENT) 최종 검사 — 모델 0회, 수정 턴 없음"
+  rv_rc=0; risk_verify_run "user-acceptance ($(review_escalation_field '.escalation_id'))" || rv_rc=$?
+  case "$rv_rc" in
+    0) risk=PASS;;
+    10) risk=SKIPPED;;
+    20|30|40) stop_need_user USER_ACCEPTANCE_VERIFY_FAILED "사용자 수용 뒤 위험도별 추가 검증(${RISK_VERIFY_CMD:-})이 통과하지 않았다(rc $rv_rc, $CHECK_KIND: $CHECK_DETAIL) — 수용 경로는 수정 턴을 만들지 않는다(워커·수정자·리뷰어 0회). TEST_CMD 는 실행하지 않았다. 로그: $CHECK_LOG, 기록: $CHECK_RECORD. 원인을 해소하고 재실행하면 검사부터 다시 돈다. 코드를 고치면 수용한 코드가 아니게 된다(USER_ACCEPTANCE_STALE)";;
+    *) env_error "위험도별 추가 검증 헬퍼 실패(rc $rv_rc) — 검사 결과를 알 수 없으므로 수용을 확정하지 않는다";;
+  esac
+  ua_log="$WORK_DIR/reviews/acceptance-verify-$(date '+%Y%m%d-%H%M%S').log"; [ ! -e "$ua_log" ] || ua_log="${ua_log%.log}-$$.log"
+  ua_limit="${VERIFY_TIMEOUT_SEC:-3600}"
+  log "사용자 수용 최종 검사: $TEST_CMD → $LINT_CMD (합산 제한 ${ua_limit}s, 로그 $ua_log)"
+  set +e
+  bounded_group_run user-acceptance-verify "$ua_limit" 10 "${ua_log%.log}.timeout" "$ua_log" "$PWD" \
+    bash -c 'trap : TERM; bash -c "$1" && { echo "[$(date "+%F %T")] [feature-run] 린트: $2"; bash -c "$2"; }' verify "$TEST_CMD" "$LINT_CMD"
+  set -e
+  test_outcome_classify
+  tree_after="$(snapshot_worktree_tree)" || env_error "사용자 수용 검사 뒤 작업 트리 스냅샷 실패"
+  ua_detail="로그 $ua_log, 결과 $TEST_OUTCOME(exit $BOUNDED_EXIT_CODE${TEST_OUTCOME_CAUSE:+, 원인 $TEST_OUTCOME_CAUSE}), 한도 ${ua_limit}s"
+  [ "$tree_after" = "$tree_before" ] || stop_need_user USER_ACCEPTANCE_VERIFY_FAILED "사용자 수용 최종 검사가 작업 트리를 바꿨다(${tree_before:0:12} → ${tree_after:0:12}) — 검사한 코드와 수용한 코드가 같다고 할 수 없다. 변경은 되돌리지 않았다. 원인(자동 포맷·생성 파일)을 확인하고 정리한 뒤 재실행. $ua_detail"
+  [ "$TEST_OUTCOME" = PASS ] || stop_need_user USER_ACCEPTANCE_VERIFY_FAILED "사용자 수용 뒤 최종 검사(TEST_CMD+LINT_CMD)가 통과하지 않았다 — $ua_detail. 수용 경로는 수정 턴을 만들지 않는다(워커·수정자·리뷰어 0회). 환경 원인이면 해소하고 재실행(검사부터 다시). 코드를 고쳐야 하면 수용 대신 FIX 경로가 필요하다 — 이 피처를 처음부터 다시 하거나(--new) 사용자에게 결정을 받는다"
+  jq -n --argjson v "$USER_ACCEPTANCE_VERSION" --slurpfile e "$REVIEW_ESCALATION" --arg tree "$tree_after" --arg risk "$risk" \
+     --arg tl "$TEST_OUTCOME" --argjson rc "$BOUNDED_EXIT_CODE" --arg log "$ua_log" --arg test_cmd "$TEST_CMD" --arg lint_cmd "$LINT_CMD" --arg now "$(date '+%FT%T%z')" \
+    '$e[0] as $e | {version:$v, feature_id:$e.feature_id, escalation_id:$e.escalation_id, reason:$e.reason, attempt:$e.attempt, round:$e.round,
+      review:$e.review, review_sha256:$e.review_sha256, resolution_sha256:$e.resolution.resolution_sha256, resolution_seq:$e.resolution.seq,
+      review_status:"NOT_APPROVED", user_acceptance:"ACCEPT_CURRENT", unresolved_issues:$e.issues, tree:$tree, snapshot:$e.snapshot,
+      verification:{status:"PASS", risk_verify:$risk, test_lint:{status:$tl, exit_code:$rc, log:$log, test_cmd:$test_cmd, lint_cmd:$lint_cmd},
+        unit_checks:"NOT_RERUN", targeted_tests:"NOT_RERUN"},
+      apply_status:"NOT_APPLIED", recorded_at:$now}' > "$USER_ACCEPTANCE.tmp" && mv "$USER_ACCEPTANCE.tmp" "$USER_ACCEPTANCE" \
+    || env_error "사용자 수용 기록($USER_ACCEPTANCE) 저장 실패 — 수용을 확정하지 않는다"
+  STAGE=done
+  write_state done USER_ACCEPTED_UNAPPROVED "" "$(user_acceptance_summary). DONE 아님 — 리뷰 승인 없이 사용자가 지금 코드를 수용했다. 원본 반영은 사용자 지시 뒤 feature-run.sh --feature ${FEATURE_ID:-<id>} --apply-unapproved --plan 부터. 커밋은 사용자 지시 시에만"
+  report_usage_on_exit
+  log "USER_ACCEPTED_UNAPPROVED — $(user_acceptance_summary)"
+  post_run_report_ensure
+  skill_reference_hint USER_ACCEPTED_UNAPPROVED ""
+  exit 0
+}
 # ---------- 구현 리뷰 사용자 결정 (scripts/lib/state/review-resolution.sh) — 합의·unit 계약 판정보다 먼저, 모델 호출 0회 ----------
 # 리뷰 결정은 계약 결정이 아니다. 대기 중에 계약 입력이 바뀌었으면 아래의 합의·영향 확정 판정이 아니라 이 게이트가 먼저 이유와 선택지를 알린다.
 require_review_resolution_guard_resolved \
@@ -855,15 +1020,17 @@ if [ -n "$REVIEW_RESOLUTION_INPUT" ]; then
   case "$REVIEW_RESOLUTION_OUTCOME" in
     STOP) stop_need_user REVIEW_ESCALATION "사용자가 STOP(보류)으로 답했다 — 아무것도 기록하지 않았고 대기 상태 그대로다(모델 0회). $(review_escalation_detail)";;
     DUPLICATE) log "리뷰 결정 입력은 이미 수용한 같은 답이다($(review_escalation_field '.escalation_id'), 상태 $(review_escalation_step)) — 다시 소비하지 않고 현재 상태에서 이어 간다";;
-    *) log "리뷰 결정 수용: $(review_escalation_field '.escalation_id') → $REVIEW_RESOLUTION_OUTCOME (원장 $REVIEW_RESOLUTIONS #$(review_escalation_field '.resolution.seq'))";;
+    *) log "리뷰 결정 수용: $(review_escalation_field '.escalation_id') → $REVIEW_RESOLUTION_OUTCOME (원장 $REVIEW_RESOLUTIONS #$(review_escalation_field '.resolution.seq'))$( [ "$REVIEW_RESOLUTION_OUTCOME" != ACCEPT_CURRENT ] || printf ' — 리뷰 승인 없는 사용자 수용: 모델 없이 최종 검사만 돌린다')";;
   esac
 fi
-if [ "$NEW_REVIEW_ATTEMPT" = 1 ] && review_escalation_open; then
+# 수용(ACCEPTED)이 아직 확정되지 않았으면(검사 실패·수용 뒤 변경으로 멈춤) 명시적 새 리뷰 시도로 그 수용을 닫을 수 있다 — 확정된 수용은 위의 종료 상태 분기가 거부한다.
+if [ "$NEW_REVIEW_ATTEMPT" = 1 ] && { review_escalation_open || { [ "$(review_escalation_step)" = ACCEPTED ] && [ ! -f "$USER_ACCEPTANCE" ]; }; }; then
   log "명시적 새 리뷰 시도(--new-review-attempt) — 리뷰 결정 대기($(review_escalation_field '.escalation_id'), $(review_escalation_step))를 SUPERSEDED 로 닫고 새 attempt Round 1 부터 리뷰"
   review_escalation_supersede "explicit new review attempt (--new-review-attempt)" || env_error "review-escalation-resume.json 갱신 실패"
 fi
 case "$(review_escalation_step)" in
   WAITING_USER) stop_need_user REVIEW_ESCALATION "$(review_escalation_detail)";;
+  ACCEPTED) user_acceptance_run;;
   CONTRACT_CHANGE_PENDING)
     [ -n "$(review_escalation_drift contract)" ] \
       || stop_need_user REVIEW_CONTRACT_CHANGE_PENDING "사용자가 리뷰 에스컬레이션 $(review_escalation_field '.escalation_id') 에 CONTRACT_CHANGE 로 답했지만 계약 입력(정본·사용자 결정·conventions)이 그대로다 — 기존 계약 변경 절차(사용자 결정을 원장에 scope design|impl USER_DECISION 으로 붙이고 그 결정을 반영한 계약 초안(--contract-draft)을 수용)로 바꾼 뒤 재실행하면 기존 재합의·영향 확정 경로로 간다. 먼저 --contract-impact 로 영향 범위를 볼 수 있다. 결정 없이 새 리뷰를 원하면 --new-review-attempt. 모델 0회"
@@ -1014,6 +1181,11 @@ source "$SKILL_DIR/scripts/check-fix-resume.sh"
 # 다른 판정보다 먼저 같은 호출 지점으로 돌아가 결과를 받고, 호출 뒤의 원래 처리(확정·단계 전환)를 그대로 한다. 한도는 run-state 에서 읽은 값 그대로다(다시 올리지 않는다).
 # unit 안의 호출(worker / test-fix-NN)은 run_unit 이 같은 방식으로 처리한다. 결과가 아직 없으면 run_worker 가 같은 요청을 다시 제시하고 exit 42 로 나간다.
 if native_worker_pending; then
+  # 위의 판정이 합의 PASS 무효(design·impl 부터)로 내렸으면 남은 워커 요청 위로 stage 를 올리지 않는다 — 계약이 요청 발행 뒤 재합의가 필요하게 바뀌었다.
+  # 그대로 올리면 재합의 게이트를 건너뛰고 옛 계약의 요청을 다시 내거나 그 결과를 받는다. 요청은 어떤 state 든 그대로 둔다(자동 폐기·재전송·수용 없음).
+  case "$STAGE" in design|impl)
+    stop_need_user NATIVE_PENDING_CONTRACT_STALE "처리되지 않은 native 워커 요청($(native_pending_field '.request_id'), 호출 지점 '$(native_pending_field '.slot')', state $(native_request_field '.state'))이 있는데 $STAGE 합의 PASS 가 현재 계약·원장·요청 출처에 대해 유효하지 않다 — 요청 발행 뒤 재합의가 필요한 변경이 들어왔다. 그 요청을 dispatch·수용하지 않았고 재합의 검증자도 부르지 않았다(모델 호출 0회). 결정 원장은 append-only 라 되돌릴 수 없다. 새 계약으로 가려면 사용자 결정 뒤 그 요청을 discard 하고(dispatch 된 요청이면 Agent 가 멈췄는지와 작업 트리가 호출 전 tree 인지 먼저 확인) 재실행해 $STAGE 부터 다시 합의한다";;
+  esac
   nw_scope="$(native_worker_pending_scope)"; nw_tag="$(native_worker_pending_tag)"
   case "$nw_scope" in
     verify-fix)
@@ -1064,6 +1236,47 @@ consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자
     || log "$1 단계: 사용자 수리(USER_RESOLVED, $(user_escalation_field "$1" '.reason'), blocker $(user_escalation_field "$1" '[.issues[].id] | join(",")')) — 검증자 PASS 아님, $(user_escalation_file "$1")"
 }
 
+# ---------- 기준선 사전 검사(선택 — config.sh BASELINE_CHECK=1) — 첫 유료 호출 전, 모델 0회 ----------
+# 워커가 코드를 바꾸기 전의 tree 에서 TEST_CMD→LINT_CMD 를 정상 verify 와 같은 실행기·한도로 한 번 돌린다. 이미 실패하는 테스트·도구 누락·검사가 만드는 부산물을
+# 구현 실패와 섞이기 전에 드러내고, 유료 호출 전에 멈춘다. 결과는 tree 에 결속해 baseline-check.json 에 남기고, 같은 tree 의 PASS 기록이 있으면 다시 돌리지 않는다.
+# 작업 트리를 고치거나 되돌리지 않는다(부산물도 그대로 두고 경로만 보인다).
+baseline_check_run() {
+  local tree_before tree_after bc_log limit detail changed
+  tree_before="$(snapshot_worktree_tree)" || env_error "기준선 사전 검사 전 작업 트리 스냅샷 실패"
+  if [ -f "$WORK_DIR/baseline-check.json" ] && jq -e --arg t "$tree_before" --arg tc "$TEST_CMD" --arg lc "$LINT_CMD" \
+       '.status == "PASS" and .tree == $t and .test_cmd == $tc and .lint_cmd == $lc' "$WORK_DIR/baseline-check.json" >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "$WORK_DIR/baseline-check" || env_error "기준선 사전 검사 로그 디렉터리 생성 실패"
+  bc_log="$WORK_DIR/baseline-check/$(date '+%Y%m%d-%H%M%S').log"; [ ! -e "$bc_log" ] || bc_log="${bc_log%.log}-$$.log"
+  limit="${VERIFY_TIMEOUT_SEC:-3600}"
+  log "기준선 사전 검사(BASELINE_CHECK=1, 모델 0회): $TEST_CMD → $LINT_CMD (tree ${tree_before:0:12}, 한도 ${limit}s, 로그 $bc_log)"
+  set +e
+  bounded_group_run baseline-check "$limit" 10 "${bc_log%.log}.timeout" "$bc_log" "$PWD" \
+    bash -c 'trap : TERM; bash -c "$1" && { echo "[$(date "+%F %T")] [feature-run] 린트: $2"; bash -c "$2"; }' baseline "$TEST_CMD" "$LINT_CMD"
+  set -e
+  test_outcome_classify
+  tree_after="$(snapshot_worktree_tree)" || env_error "기준선 사전 검사 뒤 작업 트리 스냅샷 실패"
+  jq -n --arg tree "$tree_before" --arg after "$tree_after" --arg status "$TEST_OUTCOME" --arg cause "$TEST_OUTCOME_CAUSE" --argjson rc "$BOUNDED_EXIT_CODE" \
+     --arg log "$bc_log" --arg test_cmd "$TEST_CMD" --arg lint_cmd "$LINT_CMD" --argjson limit "$limit" --arg now "$(date '+%FT%T%z')" \
+    '{status:(if $after != $tree then "BYPRODUCT" else $status end), test_status:$status, cause:(if $cause == "" then null else $cause end), exit_code:$rc,
+      tree:$tree, tree_after:$after, log:$log, test_cmd:$test_cmd, lint_cmd:$lint_cmd, timeout_sec:$limit, checked_at:$now}' \
+    > "$WORK_DIR/baseline-check.json.tmp" && mv "$WORK_DIR/baseline-check.json.tmp" "$WORK_DIR/baseline-check.json" || env_error "기준선 사전 검사 기록 저장 실패"
+  detail="로그 $bc_log, 결과 $TEST_OUTCOME(exit $BOUNDED_EXIT_CODE${TEST_OUTCOME_CAUSE:+, 원인 $TEST_OUTCOME_CAUSE}), 한도 ${limit}s. 모델은 아직 한 번도 부르지 않았다"
+  if [ "$tree_after" != "$tree_before" ]; then
+    changed="$(git diff-tree -r --name-status --no-renames "$tree_before" "$tree_after" | head -20 | paste -sd';' -)"
+    stop_need_user BASELINE_CHECK_BYPRODUCT "기준선 사전 검사(TEST_CMD+LINT_CMD)가 작업 트리를 바꿨다(${tree_before:0:12} → ${tree_after:0:12}: $changed) — 검사 부산물이 gitignore 되지 않으면 워커 변경·범위 검사와 섞인다. 되돌리지 않았다. 부산물을 gitignore 하거나 검사가 쓰지 않게 고친 뒤 정리하고 재실행. $detail"
+  fi
+  case "$TEST_OUTCOME" in
+    PASS) log "기준선 사전 검사 PASS — 기록 $WORK_DIR/baseline-check.json"; return 0;;
+    FAIL) stop_need_user BASELINE_CHECK_FAILED "워커가 코드를 바꾸기 전의 기준선에서 이미 TEST_CMD/LINT_CMD 가 실패한다 — 이 상태로 진행하면 기존 실패가 구현 실패·수정 턴으로 섞인다. $detail. 기존 실패를 정리하거나(사용자 결정) 이 검사를 끄고(BASELINE_CHECK=0) 재실행";;
+    *) stop_need_user BASELINE_CHECK_INCONCLUSIVE "기준선 사전 검사를 끝까지 돌리지 못했다($TEST_OUTCOME) — 도구·의존성·설정 누락이나 시간 한도 같은 환경 문제로 보인다(피처 worktree 의 gitignore 입력은 복사되지 않는다). $detail. 환경을 고친 뒤 재실행";;
+  esac
+}
+
+if [ "${BASELINE_CHECK:-0}" = 1 ] && [ ! -f "$WORK_DIR/worker-baseline.tree" ]; then
+  case "$STAGE" in design|impl|worker) baseline_check_run;; esac
+fi
 # ---------- 상태 기계 ----------
 while :; do
   write_state "$STAGE" RUNNING "" ""
@@ -1127,7 +1340,8 @@ while :; do
       for projection_pair in "$FEATURE_SCOPE_FILE|$FEATURE_SCOPE_LOCK|SCOPE_MANIFEST_CHANGED" "$UNITS_MANIFEST_FILE|$UNITS_MANIFEST_LOCK|UNITS_MANIFEST_CHANGED"; do
         projection_file="${projection_pair%%|*}"; projection_lock="${projection_pair#*|}"; projection_reason="${projection_lock#*|}"; projection_lock="${projection_lock%|*}"
         ! cmp -s "$projection_dir/$(basename "$projection_file")" "$projection_file" || continue
-        [ ! -f "$projection_lock" ] || stop_need_user "$projection_reason" "$(basename "$projection_file") 가 지금 계약 정본의 projection 과 다르다 — 워커 진입 때 확정한 $(basename "$projection_lock") 뒤에 원본을 손으로 고쳤거나, 계약의 unit·IMP changes·targeted test 가 바뀌었다. 원본·lock 을 다시 쓰지 않았다. 의도한 범위·분할 변경이면 lock 을 지우고 재실행(impl 재합의 후 새 lock 확정 — spec 이 그대로인 unit 의 완료 체크포인트는 유지된다), 아니면 계약·원본을 lock 당시로 되돌린 뒤 재실행. 어느 쪽이 맞는지 파이프라인이 정하지 않는다"
+        projection_orphans="$(doc_gap_orphaned_extensions "$projection_dir/feature-scope.json")"
+        [ ! -f "$projection_lock" ] || stop_need_user "$projection_reason" "$(basename "$projection_file") 가 지금 계약 정본의 projection 과 다르다 — 워커 진입 때 확정한 $(basename "$projection_lock") 뒤에 원본을 손으로 고쳤거나, 계약의 unit·IMP changes·targeted test 가 바뀌었다. 원본·lock 을 다시 쓰지 않았다. 의도한 범위·분할 변경이면 lock 을 지우고 재실행(impl 재합의 후 새 lock 확정 — spec 이 그대로인 unit 의 완료 체크포인트는 유지된다), 아니면 계약·원본을 lock 당시로 되돌린 뒤 재실행. 어느 쪽이 맞는지 파이프라인이 정하지 않는다${projection_orphans:+. [원인 후보] 원장에 사용자가 승인한 DOC_GAP 범위 확장 경로가 지금 gap 체크포인트에도 정본 projection 에도 없다: $projection_orphans — doc-gap-resume.json 을 archive 로 옮긴 명시 재시작 뒤라면 그 경로는 체크포인트와 함께 빠졌다. 유지하려면 사용자 결정 뒤 그 경로를 남은 unit 전용 IMP 의 changes 로 옮긴 초안을 수용한다(references/pitfalls.md 의 DOC_GAP 재시작 항목)}"
         cp "$projection_dir/$(basename "$projection_file")" "$projection_file.tmp" && mv "$projection_file.tmp" "$projection_file" || env_error "projection 기록 실패: $projection_file"
         log "계약 projection 갱신: $projection_file"
       done

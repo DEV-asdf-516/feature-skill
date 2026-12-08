@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# =============================================================
+# 피처 patch 페이지 빌드 — /feature-patch 스킬이 부른다. 원본(main) working tree 에서 실행한다.
+# 사용법:
+#   feature-patch.sh --feature <id> [--summary <한 줄>]
+#   feature-patch.sh --list
+# patch 출처:
+#   피처 worktree 가 있으면 feature.json.bootstrap_tree(B) → 지금 worktree snapshot(F) 의 diff (finalize 전 · FINALIZE_CONFLICT 뒤)
+#   worktree 가 없으면 마지막 finalize archive 의 feature.patch (finalize 가 남긴 B→F 원문 그대로)
+#   finalize 와 같은 명령(diff-tree -r -p --binary --no-renames)으로 만든다.
+# 결과: <원본>/.agent-work/feature-patch/<id>/ 에 index.html, patch.txt, meta.json. 원본·worktree·index·브랜치는 읽기만 한다.
+# 게시(Artifact)는 하지 않는다 — 스킬이 이 폴더의 두 파일을 올린다.
+# =============================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/bootstrap.sh"
+source "$SCRIPT_DIR/feature-worktree.sh"
+
+USAGE="feature-patch.sh --feature <id> [--summary <한 줄>] | --list"
+id=""; summary=""; list=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --feature) [ "$#" -ge 2 ] || { echo "[FAIL] --feature 뒤에 id 가 필요하다 ($USAGE)" >&2; exit 1; }; id="$2"; shift ;;
+    --summary) [ "$#" -ge 2 ] || { echo "[FAIL] --summary 뒤에 문장이 필요하다 ($USAGE)" >&2; exit 1; }; summary="$2"; shift ;;
+    --list) list=1 ;;
+    *) echo "[FAIL] 알 수 없는 인자: $1 ($USAGE)" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+main_root="$(feature_main_root)"
+
+if [ "$list" = 1 ]; then
+  echo "[worktree] (finalize 전)"
+  git -C "$main_root" worktree list --porcelain | awk -v p="refs/heads/$FEATURE_BRANCH_PREFIX" 'index($0, "branch " p) == 1 { print "  " substr($0, length("branch " p) + 1) }'
+  echo "[archive] (finalize 기록)"
+  for rec in "$(feature_finalize_archive_dir "$main_root" "")"*/*/finalize.json; do
+    [ -f "$rec" ] || continue
+    printf '  %s\t%s\t%s\n' "$(jq -r .feature "$rec")" "$(basename "$(dirname "$rec")")" "$(jq -r .status "$rec")"
+  done
+  exit 0
+fi
+
+[ -n "$id" ] || { echo "[FAIL] --feature <id> 가 필요하다 ($USAGE)" >&2; exit 1; }
+
+out="$main_root/$WORK_DIR/feature-patch/$id"
+patch_tmp="$out/patch.txt.tmp"
+agent_work=""
+
+locate_rc=0; feature_worktree_locate_existing "$id" || locate_rc=$?
+case "$locate_rc" in
+  0)
+    base="$(jq -r '.bootstrap_tree // empty' "$FEATURE_META")"
+    [ -n "$base" ] || { echo "[FAIL] $FEATURE_META 에 bootstrap_tree 가 없다 — 기준선(B)을 추측하지 않는다" >&2; exit 1; }
+    feat="$(cd "$FEATURE_ROOT" && snapshot_worktree_tree)" || { echo "[FAIL] worktree snapshot 실패: $FEATURE_ROOT" >&2; exit 1; }
+    mkdir -p "$out"
+    git -C "$FEATURE_ROOT" diff-tree -r -p --binary --no-renames "$base" "$feat" > "$patch_tmp"
+    origin="피처 worktree $FEATURE_ROOT (finalize 전, 지금 상태)"
+    agent_work="$FEATURE_ROOT/$WORK_DIR"
+    ;;
+  2)
+    rec="$(feature_finalize_latest_record "$main_root" "$id")" \
+      || { echo "[FAIL] feature $id 의 worktree($FEATURE_WORKTREE_PATH)도 finalize 기록($(feature_finalize_archive_dir "$main_root" "$id"))도 없다" >&2; exit 1; }
+    archive="$(dirname "$rec")"
+    [ -s "$archive/feature.patch" ] || { echo "[FAIL] archive 에 feature.patch 가 없거나 비었다: $archive" >&2; exit 1; }
+    mkdir -p "$out"
+    cp "$archive/feature.patch" "$patch_tmp"
+    base="$(jq -r '.base_tree // empty' "$rec")"; feat="$(jq -r '.feature_tree // empty' "$rec")"
+    origin="finalize archive $(basename "$archive") ($(jq -r .status "$rec"))"
+    agent_work="$archive/agent-work"
+    ;;
+  *) exit 1 ;;
+esac
+
+[ -s "$patch_tmp" ] || { rm -f "$patch_tmp"; echo "[FAIL] feature $id 의 변경이 없다 (B=$base F=$feat)" >&2; exit 1; }
+mv "$patch_tmp" "$out/patch.txt"
+
+[ -n "$summary" ] || summary="feature $id 변경분"
+
+counts="$(awk '
+  /^diff --git / { files++; next }
+  /^\+\+\+ / || /^--- / { next }
+  /^\+/ { add++; next }
+  /^-/ { del++ }
+  END { printf "%d %d %d", files, add, del }' "$out/patch.txt")"
+read -r n_files n_add n_del <<< "$counts"
+bytes="$(wc -c < "$out/patch.txt" | tr -d ' ')"
+sha="$(sha256_stdin < "$out/patch.txt")"
+title="feature $id patch"
+
+jq -Rrs --arg title "$title" --arg sub "$summary" --arg files "$n_files" --arg add "$n_add" --arg del "$n_del" \
+   --arg base "${base:0:7}" --arg origin "$origin" --arg sha "$sha" --arg bytes "$bytes" '
+  gsub("__TITLE__"; $title | @html) | gsub("__SUB__"; $sub | @html) | gsub("__FILES__"; $files) | gsub("__ADD__"; $add)
+  | gsub("__DEL__"; $del) | gsub("__BASE__"; $base | @html) | gsub("__ORIGIN__"; $origin | @html) | gsub("__SHA__"; $sha) | gsub("__BYTES__"; $bytes)' \
+  "$FEATURE_SKILL_DIR/templates/feature-patch.html" > "$out/index.html"
+
+jq -n --arg feature "$id" --arg title "$title" --arg origin "$origin" --arg base "$base" --arg feat "$feat" --arg sha "$sha" \
+   --argjson bytes "$bytes" --argjson files "$n_files" --argjson add "$n_add" --argjson del "$n_del" --arg summary "$summary" \
+   --arg agent_work "$( [ -d "$agent_work" ] && printf '%s' "$agent_work" )" --arg out "$out" \
+  '{feature:$feature, title:$title, origin:$origin, base_tree:$base, feature_tree:$feat, sha256:$sha, bytes:$bytes,
+    files:$files, add:$add, del:$del, summary:$summary, agent_work:(if $agent_work == "" then null else $agent_work end), out_dir:$out}' > "$out/meta.json"
+
+cat "$out/meta.json"
+# 게시 전 확인용: 추가된 줄 가운데 비밀값처럼 보이는 줄(오탐 포함)
+secrets="$(grep -nE '^\+' "$out/patch.txt" | grep -iE '(api[_-]?key|secret|passw(or)?d|private[_-]?key|access[_-]?token|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,})' | head -40 || true)"
+if [ -n "$secrets" ]; then
+  echo "[secret candidates] patch.txt 줄 번호:"
+  printf '%s\n' "$secrets" | cut -c1-200
+else
+  echo "[secret candidates] 없음"
+fi

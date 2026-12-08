@@ -16,6 +16,7 @@
 # fixture 준비(임시 저장소·mock codex·sim_agent·전사 모양)는 tests/smoke-native-worker.sh·smoke-native-pipeline.sh 를 따른다. tests/run-smokes.sh 대상이 아니다.
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 # 블록 표식별 bytes: 표식 줄(줄 머리의 접두사)부터 다음 블록 표식 또는 템플릿 본문 시작 줄(영어 템플릿 첫 문장 "You are ") 직전까지.
 # 닫는 표식([/이름])은 앞 블록에 속하고, 다른 블록 표식은 어디에 있든(다른 블록 안쪽 포함) 새 블록의 시작이다. 같은 규칙을 양쪽에 적용한다.
 # 계약 TOON 블록([UNIT CONTRACT / [FEATURE CONTRACT → feature_contract)만 자기 닫는 표식에서 끝난다 — unit 템플릿에서는 본문 시작 줄 뒤에 와서 다음 표식까지 세면 본문이 섞인다.
@@ -188,9 +189,15 @@ EOS
     printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" > "$bin/test-$u"
     chmod +x "$bin/test-$u"
   done
-  if [ -f .claude/skills/feature/scripts/feature-contract.mjs ]; then
+  if [ -x .claude/skills/feature/bin/feature-contract ] || [ -f .claude/skills/feature/scripts/feature-contract.mjs ]; then
     # 계약 정본 런타임: 공용 fixture 의 3-unit IMPL 계약을 수용한다(projection 은 러너가 만든다). 참조 인용은 unit 별 DEC evidence 다
-    CONTRACT_FIXTURE_MJS="$repo/.claude/skills/feature/scripts/feature-contract.mjs"
+    # 초안 인코딩은 그 스킬의 계약 명령으로 한다 — Rust 런타임(bin/)이 있으면 그것, 없는 옛 기준 사본만 node 로 feature-contract.mjs 를 돌린다
+    if [ -x .claude/skills/feature/bin/feature-contract ]; then
+      CONTRACT_FIXTURE_BIN="$repo/.claude/skills/feature/bin/feature-contract"
+    else
+      printf '%s\n' '#!/usr/bin/env bash' "exec node \"$repo/.claude/skills/feature/scripts/feature-contract.mjs\" \"\$@\"" > "$bin/feature-contract-mjs"
+      chmod +x "$bin/feature-contract-mjs"; CONTRACT_FIXTURE_BIN="$bin/feature-contract-mjs"
+    fi
     source "$PROJECT_SRC/tests/contract-fixture.sh"
     REVIEW_BASIS_REF="contract:IMP-001"; FIXER_RECORD="echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}' >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl"
     printf '{"feature":"delivery-compare"}\n' > .agent-work/feature.json; export CONTRACT_FEATURE_ID=delivery-compare

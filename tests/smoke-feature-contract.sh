@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================
-# 스모크: 피처 계약 codec·canonical·스키마·검사기·diff·journal(scripts/feature-contract.mjs)과 bash 래퍼 — 모델 호출 0회, 임시 디렉터리만 쓴다
+# 스모크: 피처 계약 codec·canonical·스키마·검사기·diff·journal(설치된 Rust 실행 파일 bin/feature-contract)과 bash 래퍼 — 모델 호출 0회, 임시 디렉터리만 쓴다
 # 파일 경로: tests/smoke-feature-contract.sh
 # 사용법: bash tests/smoke-feature-contract.sh
 #
 # 사례:
-#   C1. conformance — tests/toon-conformance/ 의 공식 decode/encode fixture 전부가 vendored codec 으로 기대값과 같고, 에러 기대 사례는 에러다
+#   C1. conformance — tests/toon-conformance/ 의 공식 decode/encode fixture 전부는 cargo test(rust/crates/feature-contract/tests/toon_conformance.rs — run-smokes 가 스모크 전에 돌린다)가
+#       Rust codec 으로 직접 돌린다. 여기서는 스테이징된 런타임이 검증을 통과하고, manifest·--runtime-info 의 codec 이 Cargo.lock 이 고정한 toon-format(판·checksum)이며 version 의 toon 이 4.4.0 인지 본다
 #   C2. codec 거부 — 구조 결함(중복 key·길이·열 수·들여쓰기·탭·trailing·malformed)은 TOON_DECODE, 공식 구현이 통과시키는 입력
 #       (BOM·CR·NUL·비 UTF-8·빈 문서·비객체 root·범위 밖 정수)은 사전·사후 검사의 지정 코드, strict JSON(중복 key·뒤따르는 값·범위)과 알 수 없는 필드도 거부
 #   C3. 의미 보존 — 빈 문자열·빈 배열·빈 객체·null·생략 구별, "1"/"true" 와 수·boolean 구별, 특수 문자열 round-trip, 주석 제거, canonical 바이트·sha
@@ -15,7 +16,7 @@
 #   C6. 정상 사례 — DELEGATED·NON_GOAL·MANUAL AC·reuse 생략·같은 path 순차 수정·앞 unit 이 만드는 argv[0] 경로·기존 경로가 통과
 #   C7. diff — 레코드 추가·삭제·필드 수정·root 필드 수정이 정확한 {id, path, op}, 같은 계약은 []
 #   C8. journal — prefix 변경·러너 밖 DISPOSITION·중복 key 줄·scope 누락·중복 id·링크 형식·gap 링크의 scope=design·꺾쇠 플레이스홀더 거부(N/A 답은 통과), --view 필터
-#   C9. 래퍼 — vendor sha 확인(정상 0 / 1바이트 바꾼 사본 실패), Node 해석 실패(CODEX_APP_SERVER_NODE_BIN 이 없는 경로)
+#   C9. 래퍼 — 런타임 검증(정상 0 / 1바이트 바꾼 실행 파일·manifest 없음은 RUNTIME_ARTIFACT_INVALID 로 1), CODEX_APP_SERVER_NODE_BIN 이 없는 경로여도 무관, 명령 출력·종료 코드 전달
 #   C10. unit closure·워커 payload — 다른 unit 이 소유한 IMP(TST·DEC 가 참조)는 closure 와 payload 의 dependencies 에, basis_refs 의 UD 는 결속 결정으로 들어가고
 #        implementation·approach 에는 그 unit 이 소유한 IMP·DEC 만 남는다
 # =============================================================
@@ -23,14 +24,14 @@ set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIVE_TEE CLAUDE_PID
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SK="$PROJECT_SRC/.claude/skills/feature"
-MJS="$SK/scripts/feature-contract.mjs"
-NODE="${CODEX_APP_SERVER_NODE_BIN:-node}"
+source "$PROJECT_SRC/tests/runtime-fixture.sh"
+FC_BIN="$SK/bin/feature-contract"
 TMP="${TMPDIR:-/tmp}/feature-smoke-contract-$$"
 mkdir -p "$TMP"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'rm -rf "$TMP"' EXIT
-fc() { "$NODE" "$MJS" "$@"; }
+fc() { "$FC_BIN" "$@"; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | awk '{print $1}'; }
 
 # 실행 결과: $TMP/out(stdout), $TMP/err(stderr), 종료 코드는 stdout 으로
@@ -47,35 +48,15 @@ expect_ok() { # 이름 명령…
 }
 
 # ===== C1 =====
-cat > "$TMP/conformance.mjs" <<'EOF'
-import fs from 'fs';
-import path from 'path';
-const [codecPath, root] = process.argv.slice(2);
-const { decode, encode } = await import(codecPath);
-let total = 0, bad = 0;
-for (const category of ['decode', 'encode']) {
-  for (const file of fs.readdirSync(path.join(root, category)).sort()) {
-    const fixture = JSON.parse(fs.readFileSync(path.join(root, category, file), 'utf8'));
-    for (const t of fixture.tests) {
-      total++;
-      let ok;
-      try {
-        const got = category === 'decode' ? decode(t.input, t.options || {}) : encode(t.input, t.options || {});
-        ok = !t.shouldError && JSON.stringify(got) === JSON.stringify(t.expected);
-      } catch {
-        ok = t.shouldError === true;
-      }
-      if (!ok) { bad++; console.log(`FAIL ${category}/${file}: ${t.name}`); }
-    }
-  }
-}
-console.log(`${total} ${bad}`);
-EOF
-res="$("$NODE" "$TMP/conformance.mjs" "$SK/scripts/vendor/toon/toon.mjs" "$PROJECT_SRC/tests/toon-conformance/fixtures")" || fail "C1: conformance 실행 실패"
-total="$(printf '%s\n' "$res" | tail -1 | cut -d' ' -f1)"; bad="$(printf '%s\n' "$res" | tail -1 | cut -d' ' -f2)"
-[ "$bad" = 0 ] && [ "$total" -gt 0 ] || { printf '%s\n' "$res" >&2; fail "C1: conformance 실패 $bad / $total"; }
+lock_codec="$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { name = $3; gsub(/"/, "", name) } name == "toon-format" && /^(version|checksum) = / { v = $3; gsub(/"/, "", v); printf "%s ", v }' "$PROJECT_SRC/rust/Cargo.lock")"
+manifest_codec="$(jq -r '"\(.codec.version) \(.codec.checksum) "' "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json")"
+[ -n "$lock_codec" ] && [ "$lock_codec" = "$manifest_codec" ] && [ "$(jq -r .codec.crate "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json")" = toon-format ] \
+  || fail "C1: manifest 의 codec($manifest_codec)이 Cargo.lock 이 고정한 toon-format($lock_codec)과 다름"
+info="$("$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" --runtime-info)" || fail "C1: --runtime-info 실패"
+jq -e --arg v "${lock_codec%% *}" '.codec.crate == "toon-format" and .codec.version == $v and .toon == "4.4.0"' <<< "$info" >/dev/null || fail "C1: --runtime-info 의 codec 이 다름: $info"
+grep -q 'toon-conformance/fixtures' "$PROJECT_SRC/rust/crates/feature-contract/tests/toon_conformance.rs" || fail "C1: Rust conformance 시험이 공식 fixture 를 읽지 않음"
 [ "$(find "$PROJECT_SRC/tests/toon-conformance/fixtures" -name '*.json' | wc -l | tr -d ' ')" -gt 10 ] || fail "C1: conformance fixture 가 비었다"
-pass "C1: 공식 conformance fixture $total 사례(decode·encode·에러 기대 포함) 전부 통과"
+pass "C1: 공식 conformance fixture 는 cargo test 가 Rust codec 으로 돌리고, 설치 산출물의 codec 은 Cargo.lock 의 toon-format ${lock_codec%% *}(checksum 일치)·toon 4.4.0"
 
 # ===== C2 =====
 t() { printf "$2" > "$TMP/c2-$1.toon"; echo "$TMP/c2-$1.toon"; }
@@ -152,12 +133,12 @@ expect_ok "C4 템플릿 DESIGN 파생형" chk DESIGN template-example "$TMP/desi
 expect_rule "C4 실제 feature id" ID_FEATURE_MISMATCH chk IMPL feature_005 "$TMP/impl.json"
 jq '.stage = "DESIGN"' "$TMP/impl.json" > "$TMP/design-with-impl.json"
 expect_rule "C4 DESIGN 에 impl 절" SHAPE_STAGE_KEYS chk DESIGN template-example "$TMP/design-with-impl.json"
-SC="$TMP/skill-copy"; mkdir -p "$SC"; cp -R "$SK/scripts" "$SK/schemas" "$SC/"
+SC="$TMP/skill-copy"; mkdir -p "$SC"; cp -R "$SK/scripts" "$SK/schemas" "$SK/bin" "$SC/"
 jq '."$defs".text.minLength = 1' "$SK/schemas/feature-contract.schema.json" > "$SC/schemas/feature-contract.schema.json"
-rc="$(run "$NODE" "$SC/scripts/feature-contract.mjs" check --stage IMPL --feature-id template-example --worktree "$WT" --journal "$TMP/journal.jsonl" --request-txt "$TMP/request.txt" "$TMP/impl.json")"
+rc="$(run "$SC/bin/feature-contract" check --stage IMPL --feature-id template-example --worktree "$WT" --journal "$TMP/journal.jsonl" --request-txt "$TMP/request.txt" "$TMP/impl.json")"
 [ "$rc" = 1 ] && grep -q 'minLength' "$TMP/err" || { cat "$TMP/out" "$TMP/err" >&2; fail "C4: minLength 가 든 스키마 사본이 로드 실패(exit 1)하지 않음(rc $rc)"; }
 jq '.properties.units.oneOf = []' "$SK/schemas/feature-contract.schema.json" > "$SC/schemas/feature-contract.schema.json"
-rc="$(run "$NODE" "$SC/scripts/feature-contract.mjs" journal --view all "$TMP/journal.jsonl")"
+rc="$(run "$SC/bin/feature-contract" journal --view all "$TMP/journal.jsonl")"
 [ "$rc" = 1 ] && grep -q 'oneOf' "$TMP/err" || fail "C4: oneOf 가 든 스키마 사본이 로드 실패하지 않음(rc $rc)"
 pass "C4: 템플릿(IMPL)·DESIGN 파생형 통과, 실제 feature id → ID_FEATURE_MISMATCH, 미지원 키워드(minLength·oneOf) 스키마는 exit 1"
 
@@ -307,25 +288,22 @@ expect_rule "C8 빈 줄" JOURNAL_PARSE fc journal --view all "$TMP/j-blank.jsonl
 pass "C8: journal — prefix 변경·러너 밖 DISPOSITION·중복 key 줄·scope 누락·중복 id·링크 형식·gap 링크 scope=design·꺾쇠 플레이스홀더·빈 줄 거부(ESCALATION design·N/A 답 통과), --view all/design/impl 필터"
 
 # ===== C9 =====
-wrap() { # bash 코드 — runtime.sh(sha256_stdin)와 래퍼만 읽은 셸에서 실행
-  env -u CODEX_APP_SERVER_NODE_BIN FEATURE_SKILL_DIR="$SK" bash -c 'source "$1/scripts/lib/runtime.sh" && source "$1/scripts/lib/contract/feature-contract.sh" && eval "$2"' _ "$SK" "$1"
+wrap() { # 스킬 디렉터리 bash 코드 — runtime.sh(sha256_stdin)·runtime-artifact.sh 와 래퍼만 읽은 셸에서 실행. CODEX_APP_SERVER_NODE_BIN 은 없는 경로다(쓰이지 않아야 한다)
+  env CODEX_APP_SERVER_NODE_BIN="$TMP/no-such-node" FEATURE_SKILL_DIR="$1" bash -c 'source "$1/scripts/lib/runtime.sh" && source "$1/scripts/lib/runtime-artifact.sh" && source "$1/scripts/lib/contract/feature-contract.sh" && eval "$2"' _ "$1" "$2"
 }
-rc="$(run wrap 'feature_contract_vendor_check')"
-[ "$rc" = 0 ] || { cat "$TMP/err" >&2; fail "C9: 정상 vendor 의 sha 확인이 실패(rc $rc)"; }
-VC="$TMP/vendor-copy"; mkdir -p "$VC"; cp "$SK/scripts/vendor/toon/"* "$VC/"
-printf 'X' | dd of="$VC/toon.mjs" bs=1 seek=100 conv=notrunc 2>/dev/null
-cmp -s "$VC/toon.mjs" "$SK/scripts/vendor/toon/toon.mjs" && fail "C9: vendor 사본의 바이트를 바꾸지 못함"
-rc="$(run wrap "feature_contract_vendor_check '$VC'")"
-[ "$rc" = 1 ] && grep -q 'toon.mjs' "$TMP/err" || { cat "$TMP/err" >&2; fail "C9: 1바이트 바꾼 vendor 사본이 실패하지 않음(rc $rc)"; }
-rc="$(run wrap 'feature_contract_node')"
-[ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = node ] || { cat "$TMP/err" >&2; fail "C9: Node 해석이 실패(rc $rc)"; }
-rc="$(run env CODEX_APP_SERVER_NODE_BIN="$TMP/no-such-node" FEATURE_SKILL_DIR="$SK" bash -c 'source "$1/scripts/lib/contract/feature-contract.sh" && feature_contract_node' _ "$SK")"
-[ "$rc" = 1 ] && grep -q 'no-such-node' "$TMP/err" || { cat "$TMP/err" >&2; fail "C9: 없는 Node 경로에서 Node 해석이 실패를 돌려주지 않음(rc $rc)"; }
-rc="$(run wrap 'feature_contract version')"
-[ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = '{"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0"}' ] || fail "C9: 래퍼의 version 출력이 다름(rc $rc): $(cat "$TMP/out")"
-rc="$(run wrap "feature_contract canon '$TMP/dup.json'")"
-[ "$rc" = 2 ] || fail "C9: 래퍼가 입력 거부의 종료 코드 2 를 전달하지 않음(rc $rc)"
-pass "C9: 래퍼 — vendor sha 정상 0 / 1바이트 변경 사본 1, Node 해석 성공·없는 경로 실패, 명령 출력·종료 코드 전달"
+rc="$(run wrap "$SK" 'feature_contract version')"
+[ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = '{"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0"}' ] || { cat "$TMP/err" >&2; fail "C9: 래퍼의 version 출력이 다름(rc $rc): $(cat "$TMP/out")"; }
+rc="$(run wrap "$SK" "feature_contract canon '$TMP/dup.json'")"
+[ "$rc" = 2 ] && grep -q '"rule":"SHAPE_DUPLICATE_KEY"' "$TMP/out" || fail "C9: 래퍼가 입력 거부의 종료 코드 2·진단을 전달하지 않음(rc $rc)"
+SC9="$TMP/skill-c9"; mkdir -p "$SC9"; cp -R "$SK/scripts" "$SK/schemas" "$SK/bin" "$SC9/"
+printf 'X' | dd of="$SC9/bin/feature-contract" bs=1 seek=100 conv=notrunc 2>/dev/null
+cmp -s "$SC9/bin/feature-contract" "$SK/bin/feature-contract" && fail "C9: 실행 파일 사본의 바이트를 바꾸지 못함"
+rc="$(run wrap "$SC9" 'feature_contract version')"
+[ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -q 'RUNTIME_ARTIFACT_INVALID: sha256:' "$TMP/err" || { cat "$TMP/err" >&2; fail "C9: 1바이트 바꾼 실행 파일에서 RUNTIME_ARTIFACT_INVALID(sha256) 로 1 이 아님(rc $rc)"; }
+cp -p "$SK/bin/feature-contract" "$SC9/bin/feature-contract"; mv "$SC9/bin/runtime-manifest.json" "$SC9/bin/manifest.moved"
+rc="$(run wrap "$SC9" 'feature_contract version')"
+[ "$rc" = 1 ] && grep -q 'RUNTIME_ARTIFACT_INVALID: manifest:' "$TMP/err" || { cat "$TMP/err" >&2; fail "C9: manifest 없는 런타임에서 RUNTIME_ARTIFACT_INVALID(manifest) 로 1 이 아님(rc $rc)"; }
+pass "C9: 래퍼 — 검증된 런타임의 명령 출력·종료 코드 전달(없는 CODEX_APP_SERVER_NODE_BIN 무관), 1바이트 바꾼 실행 파일·manifest 없음은 RUNTIME_ARTIFACT_INVALID 로 1"
 
 # ===== C10 =====
 { cat "$TMP/journal.jsonl"; printf '%s\n' '{"type":"USER_DECISION","id":"UD-003","scope":"impl","question":"q3","answer":"a3","source":{"kind":"USER_MESSAGE"},"recorded_at":"t"}'; } > "$TMP/j-closure.jsonl"

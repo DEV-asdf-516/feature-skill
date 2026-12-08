@@ -5,7 +5,7 @@
 ## 사전 조건
 
 1. `config.sh`의 역할별 `*_MODEL`·`*_EFFORT`·`TEST_CMD`·`LINT_CMD`가 실제 환경과 일치. 빈 값이나 `CHANGE_ME`가 남으면 가드가 실행 거부. 이 interactive 오케스트레이터 세션(계약 초안 작성)의 모델은 `config.sh` 로 제어되지 않는다 — `DESIGN_REVISION_MODEL` 은 검증자가 BLOCK 한 계약 candidate 를 고치는 하위 실행(child DESIGNER)에만 쓰인다.
-2. `claude`, `codex`, `jq`, `uuidgen`, `envsubst` 설치·로그인. 피처 계약 명령(`scripts/feature-contract.mjs`)용 Node.js 18+ 는 backend 와 무관하게 필요하다(`CODEX_APP_SERVER_NODE_BIN`, 비면 `node` — 없으면 러너가 `NODE_UNAVAILABLE` 로 멈춘다).
+2. `claude`, `codex`, `jq`, `uuidgen`, `envsubst` 설치·로그인. 피처 계약 명령은 설치된 Rust 런타임(`bin/feature-contract` — `install.sh` 가 빌드·검증해 설치한다)이 backend 와 무관하게 맡는다(없거나 손상되면 러너가 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다).
 3. 저장소 루트에서 실행. `.agent-work/`는 `.gitignore`에 등록돼 있다.
 
 ## 계약 파일 — 무엇을 누가 쓰는가

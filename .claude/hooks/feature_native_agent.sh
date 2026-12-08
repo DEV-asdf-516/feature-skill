@@ -393,11 +393,11 @@ case "$event" in
       '.prompt as $m | if ($m|startswith($pre)) and ($m|endswith($suf)) then ($m|ltrimstr($pre)|rtrimstr($suf)) else $m end'; printf x)"; prompt="${prompt%x}"
     printf '%s' "$summary" | jq -e --arg pre "$RESUME_WRAP_PRE" --arg suf "$RESUME_WRAP_SUF" '(.prompt|startswith($pre)) and (.prompt|endswith($suf))' >/dev/null 2>&1 && wrapper=coordinator_message
     id="$(jq -r '.request_id' "$req")"; results="$(dirname "$(dirname "$req")")/results"
-    mkdir -p "$results" || exit 0
+    mkdir -p "$results" || { trace CAPTURE_WRITE_FAILED "$req"; exit 0; }
     msg="$results/$id.message.txt"; cap="$results/$id.capture.json"
     report_status=OK
     printf '%s' "$summary" | jq -e '.report != null and ((.report.text // "")|length) > 0' >/dev/null 2>&1 || report_status=NO_REPORT
-    if [ "$report_status" = OK ]; then printf '%s' "$summary" | jq -j '.report.text' > "$msg.$$.tmp" && mv "$msg.$$.tmp" "$msg" || exit 0; else msg=""; fi
+    if [ "$report_status" = OK ]; then printf '%s' "$summary" | jq -j '.report.text' > "$msg.$$.tmp" && mv "$msg.$$.tmp" "$msg" || { trace CAPTURE_WRITE_FAILED "$req"; exit 0; }; else msg=""; fi
     # 전사의 프롬프트는 payload 파일에서 마지막 개행이 빠진 형태일 수 있다 — 두 형태 모두 계산해 요청의 해시와 같은 쪽을 기록한다(다르면 원문 해시 그대로 → 러너가 불수용).
     want="$(jq -r '.dispatch_sha256' "$req")"
     observed="$(printf '%s' "$prompt" | sha256_of)"
@@ -410,8 +410,12 @@ case "$event" in
         dispatch_sha256_observed:$obs, prompt_wrapper:$wrap, prompt_record_is_meta:.prompt_is_meta, models_observed:.models, requested_models_observed:.requested_models, efforts_observed:.efforts,
         report_status:$st, report_source:(.report.source // null), message_path:(if $msg=="" then null else $msg end),
         last_stop_reason:.last_stop_reason, closing_text_ignored:($closing|length), usage:.usage, context_last_turn:(.context.tokens // null), context_last_turn_source:(.context.source // null),
-        context_peak:.context_peak, compaction_observed:.compacted, compaction_count:.compaction_count, compaction_pre_tokens:.compaction_pre_tokens, report_wait_tries:$tries, captured_from_state:$from, captured_at:$now}' > "$cap.$$.tmp" && mv "$cap.$$.tmp" "$cap" || exit 0
-    req_update "$req" '.state="RESULT_READY" | .result_ready_at=$now | .captured_from_state=$from' --arg now "$(now)" --arg from "$from_state" || true
+        context_peak:.context_peak, compaction_observed:.compacted, compaction_count:.compaction_count, compaction_pre_tokens:.compaction_pre_tokens, report_wait_tries:$tries, captured_from_state:$from, captured_at:$now}' > "$cap.$$.tmp" && mv "$cap.$$.tmp" "$cap" \
+      || { rm -f "$cap.$$.tmp" 2>/dev/null; req_unlock; trace CAPTURE_WRITE_FAILED "$req"; exit 0; }
+    # 상태 전이 실패를 캡처 성공으로 기록하지 않는다 — 캡처 파일만 있고 state 가 오르지 않은 요청은 자동 재개 감시자가 CAPTURE_STATE_INCONSISTENT 로 멈춘다(자동 수용 없음).
+    if ! req_update "$req" '.state="RESULT_READY" | .result_ready_at=$now | .captured_from_state=$from' --arg now "$(now)" --arg from "$from_state"; then
+      rm -f "$req.hook.$$.tmp" 2>/dev/null; req_unlock; trace CAPTURE_STATE_WRITE_FAILED "$req"; exit 0
+    fi
     req_unlock
     trace CAPTURED "$req"
     exit 0;;

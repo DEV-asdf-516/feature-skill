@@ -360,6 +360,13 @@ rc="$(run_runner)"; [ "$rc" -eq 2 ] || fail "H-3: 전제 실패"; answer_review_
 contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "H-3: 대기 중 gap key 를 가진 DEC 초안이 수용되지 않음"
 H3_SHA="$(shasum -a 256 .agent-work/feature-contract.json | cut -c1-64)"
 contract_fixture_edit "$TMP/repo" '.implementation.points[0].behavior = "New requirement."'
+# R26(goal 71): 오프라인 미리 검사 = --contract-impact 의 초안 기준 판정 — 실제 수용과 같은 함수·같은 입력(DOC_GAP base·gap key)이라 인자를 기억할 필요가 없다
+h3_draft="$(shasum -a 256 .agent-work/contract-draft.toon | cut -c1-64)"; h3_rej="$(shasum -a 256 .agent-work/contract-draft.rejection.json 2>/dev/null | cut -c1-64)"
+: > "$MOCK_LOG"; bash "$RUN" --contract-impact > "$TMP/h3-impact.log" 2>&1 || fail "H-3(R26): 미리 보기 실패"
+grep -q '초안 수용 거부' "$TMP/h3-impact.log" && grep -q 'OWNERSHIP_DOC_GAP' "$TMP/h3-impact.log" && [ ! -s "$MOCK_LOG" ] \
+  && [ "$(shasum -a 256 .agent-work/contract-draft.toon | cut -c1-64)" = "$h3_draft" ] && [ "$(shasum -a 256 .agent-work/feature-contract.json | cut -c1-64)" = "$H3_SHA" ] \
+  && [ "$(shasum -a 256 .agent-work/contract-draft.rejection.json 2>/dev/null | cut -c1-64)" = "$h3_rej" ] \
+  || { cat "$TMP/h3-impact.log"; fail "H-3(R26): 미리 보기가 실제 수용과 같은 OWNERSHIP_DOC_GAP 거부를 보고하지 않거나 초안·정본·거부 진단·모델을 건드림"; }
 rc="$(run_runner)"
 [ "$rc" -eq 3 ] && [ "$(reason)" = CONTRACT_DRAFT_INVALID ] && [ ! -s "$MOCK_LOG" ] && grep -q 'OWNERSHIP_DOC_GAP' .agent-work/contract-draft.rejection.json \
   && [ "$(shasum -a 256 .agent-work/feature-contract.json | cut -c1-64)" = "$H3_SHA" ] || { tail -5 "$TMP/run.log"; fail "H-3: 대기 중 DEC 밖 절 변경 초안이 거부되지 않음 ($rc/$(reason))"; }

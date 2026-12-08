@@ -55,20 +55,21 @@ consensus_conventions_stream() {
     printf 'conventions:present\0'; conventions_contract_content; printf '\0'
   else printf 'conventions:absent\0'; fi
 }
-# 합의 지문 세 종류(design 4.10): 계약 정본·원장에서 feature-contract.mjs fingerprint-input 이 라벨 붙인 canonical 입력을 내고,
+# 합의 지문 세 종류(design 4.10): 계약 정본·원장에서 feature-contract fingerprint-input 이 라벨 붙인 canonical 입력을 내고,
 # upstream·pass 에는 conventions 스트림(기준선 tree 예외 그대로)을 덧붙인다. stage·TOON 표현·projection·DISPOSITION 은 upstream·pass 에 들어가지 않는다.
 #   editable : 디자이너가 바꾸는 것(design: design 절 / impl: implementation·approach·units 절) + 원장 전체(disposition append 포함)
 #   upstream : 이 루프가 바꾸지 않는 입력(design: request 절·request.txt·SRC 파일·scope=design 결정 / impl: + design 절·scope=impl 결정)
 #   pass     : 합의된 입력 전체(upstream + 대상 절, request.txt sha 제외 — G0 가 따로 막는다)
-consensus_editable_fingerprint() { # design | impl
-  contract_fingerprint_stream "$1-editable" | sha256_stdin
+# 입력 스트림 생성이 실패하면 해시를 내지 않는다: 잘린 스트림의 해시가 기록·비교되면 다른 런타임에서 같은 입력의 지문이 어긋난다.
+contract_fingerprint_hash() { # kind with-conventions(0|1) → stdout sha256 / 실패면 stdout 비움 + stderr + 1
+  local h
+  h="$(set -o pipefail; { contract_fingerprint_stream "$1" && { [ "$2" = 0 ] || consensus_conventions_stream; }; } | sha256_stdin)" \
+    || { echo "[FAIL] FINGERPRINT_INPUT_FAILED: 계약 지문 입력($1)을 만들지 못했다" >&2; return 1; }
+  printf '%s\n' "$h"
 }
-consensus_upstream_fingerprint() { # design | impl
-  { contract_fingerprint_stream "$1-upstream"; consensus_conventions_stream; } | sha256_stdin
-}
-consensus_pass_fingerprint() { # design | impl
-  { contract_fingerprint_stream "$1-pass"; consensus_conventions_stream; } | sha256_stdin
-}
+consensus_editable_fingerprint() { contract_fingerprint_hash "$1-editable" 0; } # design | impl
+consensus_upstream_fingerprint() { contract_fingerprint_hash "$1-upstream" 1; } # design | impl
+consensus_pass_fingerprint() { contract_fingerprint_hash "$1-pass" 1; } # design | impl
 # 리뷰 JSON 내용 검증 — 체크포인트가 가리키는 파일이 존재한다는 것만으로 PASS/APPROVE 를 복원하지 않는다.
 valid_spec_pass_review() { # review.json
   [ -f "$1" ] && jq -e --argjson v "$VALIDATOR_CONTRACT_VERSION" \

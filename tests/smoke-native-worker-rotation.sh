@@ -376,7 +376,7 @@ SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "N-보
 run; expect_req 03-reassign worker RESUME "N-보고서/03"
 SIM_SIDE='echo "worker 03" >> src/u03.txt' sim_agent "$DONE_JSON" || fail "N-보고서: unit03 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "N-보고서: DONE 이 아님 (rc $RC, $(status) / $(reason))"
-jq -e '.version == 3 and ([.worker_sessions.generations[] | [.generation, .invocations]] == [[1,1],[2,2]]) and .worker_sessions.generations[0].context_peak_max == 850000
+jq -e '.version == 4 and ([.worker_sessions.generations[] | [.generation, .invocations]] == [[1,1],[2,2]]) and .worker_sessions.generations[0].context_peak_max == 850000
   and (.worker_sessions.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"])' .agent-work/post-run-report.json >/dev/null \
   || fail "N-보고서: worker_sessions 의 세대별 지표·교체 기록이 맞지 않음: $(jq -c '.worker_sessions' .agent-work/post-run-report.json)"
 pass "N-보고서. 교체가 있는 DONE → post-run-report worker_sessions 에 세대 1·2(호출 1·2건), 세대 1 peak 850000, rotations 1건"

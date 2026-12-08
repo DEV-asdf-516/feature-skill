@@ -3,7 +3,7 @@
 # .claude/skills/feature/scripts/lib/bootstrap.sh — feature 스킬의 단일 런타임 로더
 # 사용: source "<스킬>/scripts/lib/bootstrap.sh" (인자 없음, 실행 파일이 아니다).
 # 순서(고정): 경로 초기화 → 필수 모듈 검사 → config.sh 존재·소유권 판정(source 전) → config.sh(사용자 설정) →
-#   런타임 모듈(runtime → backend/session → backend/router → backend/legacy/claude-cli → backend/legacy/codex-cli → contract/scope → contract/unit →
+#   런타임 모듈(runtime → runtime-artifact → backend/session → backend/router → backend/legacy/claude-cli → backend/legacy/codex-cli → contract/scope → contract/unit →
 #   contract/consensus → contract/review → contract/feature-contract → state/escalation → state/doc-gap → state/review-resolution → telemetry) → 브리지·App Server 연결 → 설정 가드.
 # 부작용은 함수·변수 정의와 브리지·App Server source 뿐이다(파일·디렉터리 생성, cwd 변경, export, trap 없음).
 # 실패는 stderr 의 [FAIL] … + exit 1 이다 — source 한 셸이 끝난다(종전 config.sh 가드와 같은 실패 의미).
@@ -15,7 +15,7 @@
 # =============================================================
 FEATURE_SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROJECT_ROOT="${FEATURE_PROJECT_ROOT:-$(cd "$FEATURE_SKILL_DIR/../../.." && pwd)}"
-_feature_rt_mods="runtime.sh backend/session.sh backend/router.sh backend/legacy/claude-cli.sh backend/legacy/codex-cli.sh contract/scope.sh contract/unit.sh contract/consensus.sh contract/review.sh contract/feature-contract.sh state/escalation.sh state/doc-gap.sh state/review-resolution.sh telemetry.sh"
+_feature_rt_mods="runtime.sh runtime-artifact.sh backend/session.sh backend/router.sh backend/legacy/claude-cli.sh backend/legacy/codex-cli.sh contract/scope.sh contract/unit.sh contract/consensus.sh contract/review.sh contract/feature-contract.sh state/escalation.sh state/doc-gap.sh state/review-resolution.sh telemetry.sh"
 for _feature_rt_mod in config-layout.sh $_feature_rt_mods; do
   [ -f "$FEATURE_SKILL_DIR/scripts/lib/$_feature_rt_mod" ] || { echo "[FAIL] 필수 런타임 모듈 없음: $FEATURE_SKILL_DIR/scripts/lib/$_feature_rt_mod — scripts/ 가 불완전하다(부분·혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
 done

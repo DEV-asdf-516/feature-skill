@@ -923,7 +923,8 @@ function contractRecordsById(c) {
 
 // unit U 의 closure ID 집합: U 의 IMP·TST·dependency_refs 와 U 의 IMP 를 다루는 DEC 에서 출발해 레코드의 모든 참조(refsOf)를 끝까지 따라가고,
 // closure 의 REQ 를 대체·추가하는 AMD 와 그 참조를 더한다. 다른 unit 이 소유한 IMP·DEC 도 의존으로 들어온다(쓰기 범위는 projection 이 U 의 IMP 로만 정한다)
-function closureIds(c, u, byId = contractRecordsById(c)) {
+function closureIds(c, u) {
+  const byId = contractRecordsById(c);
   const own = new Set(u.implementation_refs);
   const ids = new Set();
   const queue = [...u.implementation_refs, ...u.test_refs, ...(u.dependency_refs || []),
@@ -961,13 +962,9 @@ function boundDecisionIds(u, records, journal) {
 
 function unitClosure(c, unitId, journal, conventions) {
   const u = unitOf(c, unitId);
-  const byId = contractRecordsById(c);
-  const boundByUnit = new Map(c.units.map((x) => {
-    const records = closureRecords(c, closureIds(c, x, byId));
-    return [x, { records, bound: boundDecisionIds(x, records, journal) }];
-  }));
-  const { records, bound } = boundByUnit.get(u);
-  const boundAnywhere = new Set([...boundByUnit.values()].flatMap((x) => [...x.bound]));
+  const records = closureRecords(c, closureIds(c, u));
+  const bound = boundDecisionIds(u, records, journal);
+  const boundAnywhere = new Set(c.units.flatMap((x) => [...boundDecisionIds(x, closureRecords(c, closureIds(c, x)), journal)]));
   const userDecisions = journal.filter((j) => j.type === 'USER_DECISION');
   return {
     local: { unit: u, records, decisions: userDecisions.filter((j) => bound.has(j.id)) },
@@ -1203,17 +1200,15 @@ function main(argv) {
   if (command === 'fingerprint-input' || command === 'payload') {
     const isFp = command === 'fingerprint-input';
     const usage = isFp
-      ? `fingerprint-input --kind ${Object.keys(FINGERPRINT_PARTS).join('|')} [--with-versions] --worktree <dir> [--journal <f>] [--request-txt <f>] <contract.json>`
+      ? `fingerprint-input --kind ${Object.keys(FINGERPRINT_PARTS).join('|')} --worktree <dir> [--journal <f>] [--request-txt <f>] <contract.json>`
       : 'payload --role validator-design|validator-impl --worktree <dir> [--journal <f>] [--request-txt <f>] <contract.json>';
-    const { opts, rest } = parseArgs(args, { kind: 'value', role: 'value', worktree: 'value', journal: 'value', 'request-txt': 'value', 'with-versions': 'flag' });
+    const { opts, rest } = parseArgs(args, { kind: 'value', role: 'value', worktree: 'value', journal: 'value', 'request-txt': 'value' });
     const file = onePath(rest, usage);
-    const valid = isFp ? has(FINGERPRINT_PARTS, opts.kind || '') : ['validator-design', 'validator-impl'].includes(opts.role) && !opts['with-versions'];
+    const valid = isFp ? has(FINGERPRINT_PARTS, opts.kind || '') : ['validator-design', 'validator-impl'].includes(opts.role);
     if (!valid || !opts.worktree) throw new EnvError(`usage: ${usage}`);
     const o = { worktree: opts.worktree, journal: opts.journal, requestTxt: opts['request-txt'] };
     const c = readContractJson(file);
-    if (!isFp) return validatorPayload(opts.role.slice(10), c, o);
-    const versions = opts['with-versions'] ? `feature-contract-v1:versions\0${JSON.stringify(VERSIONS)}\0` : '';
-    return fingerprintInput(opts.kind, c, o) + versions;
+    return isFp ? fingerprintInput(opts.kind, c, o) : validatorPayload(opts.role.slice(10), c, o);
   }
   if (command === 'refs') {
     const usage = 'refs --stage design|impl|review --worktree <dir> [--journal <f>] [--request-txt <f>] [--diff <diff.json>] <contract.json> <spec-review.json|impl-review.json>';

@@ -28,7 +28,13 @@
 #  20. archive 실패 → 원본·worktree·브랜치 불변, 복구 후 재실행 성공
 #  21. 원본 반영 뒤 브랜치 삭제 실패 → 반영 유지, APPLIED_CLEANUP_INCOMPLETE 기록(exit 2), 재실행은 정리만(delta 재적용 없음)
 #  22. 기준선(bootstrap_tree)을 모르는 이전 metadata → 추측 없이 거부 / version 1 의 mode new snapshot_tree 는 인정
-#  23. 러너 실행 중(worktree·원본) / DONE 아님 / 승인 지문 stale / worktree 안에서 실행 / --feature 없음 / worktree·기록 없음 / 검증 뒤 원본 변경 → 거부, 아무것도 바꾸지 않음
+#  23. 러너 실행 중(worktree·원본) / DONE 아님 / 승인 지문 stale / worktree 안에서 실행 / --feature 없음 / worktree·기록 없음 / 검증 뒤 원본 변경 → 거부, 아무것도 바꾸지 않음(stale 은 DONE 뒤 수정·승인 기록·실제 index 바이트 보존, 재승인 없음)
+#  24. 같은 기준 세 피처를 커밋 없이 차례로 finalize — 겹치지 않는 둘은 반영, 겹치는 셋째는 CONFLICT 로 원본·실제 index 바이트·HEAD·stash 보존. 모델 CLI 는 실패 스텁(전 구간 0회)
+#  25~28(goal 71 R44). APPLYING 뒤 원본 쓰기 전 중단 → 미반영 판정·ABANDONED 뒤 새로 / 반영 뒤 기록 전 중단 → 재적용 없이 기록만 잇기 / 일부 반영 → 남은 경로만,
+#      반영 전·후 어느 쪽도 아닌 경로 → APPLY_INCOMPLETE(원본·실제 index 불변) / 같은 delta 가 이미 원본에 있음 → 재적용 없음
+#  29~31(goal 71 R54). F 통과·M 실패(충돌 없는 결합 회귀) → FINALIZE_MERGE_FAILED, 검사는 격리 사본에서만 / 검사 불가 M → FINALIZE_MERGE_UNVERIFIED, --accept-merge <M> 뒤에만 반영 /
+#      M 검사 PASS → 반영·merge_verification 증거, 피처 worktree 의 gitignore 의존성은 symlink
+#  32(goal 71 R57). --finalize-diagnose — 반영 archive(정상·수동)와 지금 원본을 읽기 전용 대조(APPLIED_INTACT / FEATURE_DELTA_PRESENT / NOT_APPLIED / UNDETERMINED)
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -48,7 +54,10 @@ printf '{"hooks":{}}\n' > "$SRC/.claude/settings.json"
 mkdir -p "$SRC/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$SRC/.codex/hooks/worker_guard.sh"
 CFG="$SRC/.claude/skills/feature/config.sh"
 LOADER="$SRC/.claude/skills/feature/scripts/lib/bootstrap.sh"
-sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="true"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="true"|; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
+# 모델 CLI 는 실패하는 스텁이다 — 이 스모크는 모델을 부르지 않는다. 부르면 조용히 성공하지 않고 기록이 남는다(끝에서 0회 확인)
+MODEL_LOG="$TMP/model-calls.log"; : > "$MODEL_LOG"
+printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 97\n' "$MODEL_LOG" > "$TMP/model-must-not-run" && chmod +x "$TMP/model-must-not-run"
+sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="'"$TMP"'/model-must-not-run"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="'"$TMP"'/model-must-not-run"|; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
 RUN="$SRC/.claude/skills/feature/scripts/feature-run.sh"
 GIT="git -c user.email=smoke@test -c user.name=smoke"
 
@@ -124,7 +133,10 @@ pass "사례2: dirty tracked 수정/삭제·untracked·권한·symlink 가 새 w
 [ ! -e "$WT_B/.agent-work/junk.txt" ] || fail "사례3: 원본 .agent-work 내용이 복사됨"
 git ls-tree -r --name-only "$snap" | grep -q '^\.agent-work/' && fail "사례3: snapshot tree 에 .agent-work 가 들어 있음"
 git ls-tree -r --name-only "$snap" | grep -q '^ignored.log$' && fail "사례3: snapshot tree 에 ignored 파일이 들어 있음"
-pass "사례3: .agent-work 와 gitignore 파일은 snapshot 제외"
+grep -q '원본에는 있지만 피처 worktree 에는 없는 gitignore 대상' "$TMP/run-b.log" && grep -qx '  ignored.log' "$TMP/run-b.log" \
+  || { cat "$TMP/run-b.log"; fail "사례3: 빠진 gitignore 대상(ignored.log)을 유료 호출 전에 알리지 않음(R30)"; }
+grep -q '^  \.agent-work\|^  \.claude\|^  \.codex' "$TMP/run-b.log" && fail "사례3: 하네스 영역을 빠진 입력으로 보고함"
+pass "사례3: .agent-work 와 gitignore 파일은 snapshot 제외, 빠진 gitignore 대상은 복사 없이 경고(R30)"
 
 [ "$(git rev-parse HEAD)" = "$head_before" ] || fail "사례4: 원본 HEAD 가 바뀜"
 [ "$(git symbolic-ref HEAD)" = "$ref_before" ] || fail "사례4: 원본 브랜치가 바뀜"
@@ -314,7 +326,8 @@ run_finalize() { # id [extra args...] → exit, 로그 $TMP/fin-<id>.log
 }
 src_tree() { wt_tree "$SRC"; }
 cached_hash() { git diff --cached --binary | shasum -a 256 | awk '{print $1}'; }
-latest_record() { ls -1d "$SRC/.agent-work/archive/worktree/$1"/*/finalize.json 2>/dev/null | sort | tail -1; }
+raw_index() { shasum -a 256 "$(git rev-parse --git-path index)" | awk '{print $1}'; }   # 실제 index 파일 바이트(항목 해시가 못 보는 재기록까지)
+latest_record() { local d; d="$(ls -1d "$SRC/.agent-work/archive/worktree/$1"/*/finalize.json 2>/dev/null | sed 's|/finalize\.json$||' | sort | tail -1)"; [ -z "$d" ] || printf '%s/finalize.json\n' "$d"; }
 set_line() { # file line-no text
   awk -v n="$2" -v t="$3" 'NR==n{$0=t}1' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
 }
@@ -556,7 +569,12 @@ rc="$(run_feature f12)"; [ "$rc" = 3 ] || fail "사례23: f12 bootstrap 실패"
 WT_F12="$WORK/proj-feature-f12"; echo "f12" > "$WT_F12/src/a.txt"
 rc="$(run_finalize f12)"; reject "DONE 아님" 'DONE 이 아님'
 mark_done "$WT_F12"; echo "after approval" > "$WT_F12/src/b.txt"
+f12_state="$(cd "$WT_F12/.agent-work" && shasum approved.fingerprint run-state.json)"; raw_idx_before="$(raw_index)"
 rc="$(run_finalize f12)"; reject "승인 지문 stale" '승인 지문이 유효하지 않음'
+# R33: DONE 뒤 수정은 승인으로 바뀌지 않는다 — 수정·승인 지문·run-state 그대로, 재승인 산출물 없음, 실제 index 파일 바이트 그대로
+[ "$(cat "$WT_F12/src/b.txt")" = "after approval" ] && [ "$(cd "$WT_F12/.agent-work" && shasum approved.fingerprint run-state.json)" = "$f12_state" ] \
+  && [ ! -e "$WT_F12/.agent-work/reapprovals.jsonl" ] && ! ls "$WT_F12"/.agent-work/reviews/reapprove-*.patch >/dev/null 2>&1 && [ "$(raw_index)" = "$raw_idx_before" ] \
+  || fail "사례23(승인 지문 stale): 거부가 DONE 뒤 수정·승인 기록·실제 index 를 바꿨거나 재승인을 시작함"
 [ ! -e "$WORK/proj-feature-nope" ] || fail "사례23: 전제"
 rc="$(run_finalize nope)"; [ "$rc" = 1 ] && grep -q 'finalize 할 것이 없다' "$TMP/fin-nope.log" && [ ! -e "$WORK/proj-feature-nope" ] \
   || fail "사례23(worktree·기록 없음): 거부되지 않거나 worktree 를 만듦 (exit $rc)"
@@ -569,4 +587,218 @@ rc="$( (cd "$SRC" && FEATURE_FINALIZE_DEBUG_HOOK='echo "concurrent" >> src/c.txt
 rc="$(run_finalize f11)"; [ "$rc" = 0 ] && [ "$(cat src/a.txt)" = "f11" ] && [ ! -e "$WT_F11" ] || { cat "$TMP/fin-f11.log"; fail "사례23: 정상 finalize 실패 (exit $rc)"; }
 pass "사례23: 러너 실행 중·DONE 아님·승인 stale·잘못된 cwd/인자·기록 없음·검증 뒤 원본 변경 → 거부, 아무것도 바꾸지 않음"
 
+# ===== 사례 24(goal 71 R33): 같은 기준의 세 피처를 커밋 없이 차례로 finalize — 겹치지 않으면 둘 다 반영, 겹치는 세 번째는 FINALIZE_CONFLICT 로 아무것도 바꾸지 않음 =====
+commit_all "f11"
+for f in f13 f14 f15; do rc="$(run_feature $f)"; [ "$rc" = 3 ] || fail "사례24: $f bootstrap exit 3 기대, 실제 $rc"; done
+WT_F13="$WORK/proj-feature-f13"; WT_F14="$WORK/proj-feature-f14"; WT_F15="$WORK/proj-feature-f15"
+set_line "$WT_F13/src/long.txt" 1 "L01 by f13"; mark_done "$WT_F13"
+set_line "$WT_F14/src/long.txt" 12 "L12 by f14"; mark_done "$WT_F14"
+set_line "$WT_F15/src/long.txt" 1 "L01 by f15"; mark_done "$WT_F15"
+head_before="$(git rev-parse HEAD)"; stash_before="$(git stash list | wc -l | tr -d ' ')"
+rc="$(run_finalize f13)"; [ "$rc" = 0 ] || { cat "$TMP/fin-f13.log"; fail "사례24: f13 finalize 실패 (exit $rc)"; }
+rc="$(run_finalize f14)"; [ "$rc" = 0 ] || { cat "$TMP/fin-f14.log"; fail "사례24: 커밋 안 된 f13 반영 위의 f14 finalize 실패 (exit $rc)"; }
+[ "$(sed -n 1p src/long.txt)" = "L01 by f13" ] && [ "$(sed -n 12p src/long.txt)" = "L12 by f14" ] || fail "사례24: 겹치지 않는 두 피처가 모두 반영되지 않음"
+fp24="$(src_fp)"; idx24="$(index_hash)"; f15_tree="$(wt_tree "$WT_F15")"; raw24="$(raw_index)"
+rc="$(run_finalize f15)"; raw24_after="$(raw_index)"
+[ "$rc" = 2 ] && grep -q 'FINALIZE_CONFLICT' "$TMP/fin-f15.log" || { cat "$TMP/fin-f15.log"; fail "사례24: 앞 피처와 겹치는 f15 가 충돌로 멈추지 않음 (exit $rc)"; }
+[ "$raw24_after" = "$raw24" ] && [ "$(src_fp)" = "$fp24" ] && [ "$(index_hash)" = "$idx24" ] && [ "$(sed -n 1p src/long.txt)" = "L01 by f13" ] \
+  || fail "사례24: 충돌 finalize 가 원본(앞 피처 반영분)·실제 index 를 바꿈"
+[ -d "$WT_F15" ] && [ "$(wt_tree "$WT_F15")" = "$f15_tree" ] && git rev-parse --verify -q refs/heads/feature/f15 >/dev/null \
+  && [ "$(jq -r .status "$(latest_record f15)")" = CONFLICT ] || fail "사례24: 충돌 뒤 f15 worktree·브랜치·기록이 보존되지 않음"
+[ "$(git rev-parse HEAD)" = "$head_before" ] && [ "$(git stash list | wc -l | tr -d ' ')" = "$stash_before" ] || fail "사례24: finalize 가 커밋·stash 를 만듦"
+pass "사례24: 같은 기준 세 피처 — 커밋 없이 f13·f14 차례 반영, 겹치는 f15 는 CONFLICT(원본·실제 index 바이트·HEAD·stash·f15 보존, 자동 커밋 없음)"
+
+# ===== 사례 25(goal 71 R44): APPLYING 기록 뒤 원본 쓰기 전 중단 → 재실행은 원본을 대조해 미반영으로 판정하고 새로 진행 =====
+commit_all "f13 f14"
+run_finalize_killed() { # id stage hook → exit, 로그 $TMP/fin-<id>.log
+  (cd "$SRC" && FEATURE_FINALIZE_DEBUG_AT="$2" FEATURE_FINALIZE_DEBUG_HOOK="$3" bash "$RUN" --feature "$1" --finalize) > "$TMP/fin-$1.log" 2>&1; echo $?
+}
+record_count() { ls -1d "$SRC/.agent-work/archive/worktree/$1"/*/finalize.json 2>/dev/null | wc -l | tr -d ' '; }
+rc="$(run_feature f16)"; [ "$rc" = 3 ] || fail "사례25: bootstrap exit 3 기대, 실제 $rc"
+WT_F16="$WORK/proj-feature-f16"; echo "f16" > "$WT_F16/src/a.txt"; mark_done "$WT_F16"
+fp_before="$(src_fp)"
+rc="$(run_finalize_killed f16 applying 'kill -KILL $$')"
+[ "$rc" != 0 ] && [ "$(jq -r .status "$(latest_record f16)")" = APPLYING ] && [ "$(src_fp)" = "$fp_before" ] && [ -d "$WT_F16" ] \
+  || { cat "$TMP/fin-f16.log"; fail "사례25: 중단 뒤 APPLYING 기록·원본 불변·worktree 유지 기대 (exit $rc)"; }
+rec_killed="$(latest_record f16)"
+rc="$(run_finalize f16)"
+[ "$rc" = 0 ] && grep -q '처음부터 다시 진행' "$TMP/fin-f16.log" && [ "$(cat src/a.txt)" = "f16" ] && [ ! -e "$WT_F16" ] \
+  || { cat "$TMP/fin-f16.log"; fail "사례25: 재실행이 미반영 판정 뒤 새로 반영하지 않음 (exit $rc)"; }
+[ "$(jq -r .status "$rec_killed")" = ABANDONED ] && [ "$(jq -r .status "$(latest_record f16)")" = FINALIZED ] && [ "$(record_count f16)" = 2 ] \
+  || fail "사례25: 끊긴 기록 ABANDONED·새 기록 FINALIZED 기대"
+pass "사례25: APPLYING 뒤 원본 쓰기 전 중단 → 재실행이 원본 = 반영 전 tree 를 확인해 ABANDONED 로 닫고 새로 반영(한 번만)"
+
+# ===== 사례 26(R44): 원본 반영 뒤 기록 전 중단 → 재실행은 delta 를 다시 적용하지 않고 기록·정리만 잇는다 =====
+commit_all "f16"
+rc="$(run_feature f17)"; [ "$rc" = 3 ] || fail "사례26: bootstrap exit 3 기대, 실제 $rc"
+WT_F17="$WORK/proj-feature-f17"; echo "f17" > "$WT_F17/src/b.txt"; mark_done "$WT_F17"
+rc="$(run_finalize_killed f17 applied 'kill -KILL $$')"
+[ "$rc" != 0 ] && [ "$(cat src/b.txt)" = "f17" ] && [ "$(jq -r .status "$(latest_record f17)")" = APPLYING ] && [ -d "$WT_F17" ] \
+  || { cat "$TMP/fin-f17.log"; fail "사례26: 반영 뒤 중단 — 원본 반영·APPLYING 기록·worktree 유지 기대 (exit $rc)"; }
+fp_after="$(src_fp)"
+rc="$(run_finalize f17)"
+[ "$rc" = 0 ] && grep -q '끝까지 들어가 있다' "$TMP/fin-f17.log" && [ "$(src_fp)" = "$fp_after" ] && [ "$(cat src/b.txt)" = "f17" ] \
+  && [ "$(record_count f17)" = 1 ] && [ "$(jq -r .status "$(latest_record f17)")" = FINALIZED ] && [ ! -e "$WT_F17" ] \
+  || { cat "$TMP/fin-f17.log"; fail "사례26: 재실행이 재적용 없이 같은 기록을 FINALIZED 로 잇지 않음 (exit $rc)"; }
+pass "사례26: 반영 뒤 기록 전 중단 → 재실행이 원본 = merge tree 를 확인해 재적용·새 archive 없이 FINALIZED"
+
+# ===== 사례 27(R44): 일부만 반영된 채 중단 → 남은 경로만 반영 / 반영 전·후 어느 쪽도 아닌 내용 → APPLY_INCOMPLETE, 되돌리지 않음 =====
+commit_all "f17"
+rc="$(run_feature f18)"; [ "$rc" = 3 ] || fail "사례27: bootstrap exit 3 기대, 실제 $rc"
+WT_F18="$WORK/proj-feature-f18"; echo "f18a" > "$WT_F18/src/a.txt"; echo "f18c" > "$WT_F18/src/c.txt"; mark_done "$WT_F18"
+rc="$(run_finalize_killed f18 applying 'echo f18a > src/a.txt; kill -KILL $$')"
+[ "$rc" != 0 ] && [ "$(jq -r .status "$(latest_record f18)")" = APPLYING ] || { cat "$TMP/fin-f18.log"; fail "사례27: 일부 반영 중단 준비 실패 (exit $rc)"; }
+rc="$(run_finalize f18)"
+[ "$rc" = 0 ] && grep -q '일부만 들어갔다' "$TMP/fin-f18.log" && [ "$(cat src/a.txt)" = "f18a" ] && [ "$(cat src/c.txt)" = "f18c" ] \
+  && [ "$(record_count f18)" = 1 ] && [ "$(jq -r .status "$(latest_record f18)")" = FINALIZED ] \
+  || { cat "$TMP/fin-f18.log"; fail "사례27: 일부 반영 뒤 남은 경로만 반영하지 않음 (exit $rc)"; }
+commit_all "f18"
+rc="$(run_feature f19)"; [ "$rc" = 3 ] || fail "사례27: f19 bootstrap exit 3 기대, 실제 $rc"
+WT_F19="$WORK/proj-feature-f19"; echo "f19a" > "$WT_F19/src/a.txt"; echo "f19c" > "$WT_F19/src/c.txt"; mark_done "$WT_F19"
+rc="$(run_finalize_killed f19 applying 'echo foreign > src/a.txt; kill -KILL $$')"
+[ "$rc" != 0 ] || fail "사례27: f19 중단 준비 실패"
+fp_before="$(src_fp)"; raw_before="$(raw_index)"
+rc="$(run_finalize f19)"
+[ "$rc" = 2 ] && grep -q 'APPLY_INCOMPLETE' "$TMP/fin-f19.log" && [ "$(cat src/a.txt)" = foreign ] && [ "$(cat src/c.txt)" = "f18c" ] \
+  && [ "$(src_fp)" = "$fp_before" ] && [ "$(raw_index)" = "$raw_before" ] && [ -d "$WT_F19" ] \
+  && [ "$(jq -r .status "$(latest_record f19)")" = APPLY_INCOMPLETE ] && jq -e '.recovery.other | index("src/a.txt")' "$(latest_record f19)" >/dev/null \
+  || { cat "$TMP/fin-f19.log"; fail "사례27: 외부 내용이 섞인 원본에서 APPLY_INCOMPLETE 로 멈추지 않거나 원본을 바꿈 (exit $rc)"; }
+echo "f19a" > src/a.txt     # 사용자가 그 경로를 결과(R) 내용으로 정리
+rc="$(run_finalize f19)"
+[ "$rc" = 0 ] && [ "$(cat src/a.txt)" = "f19a" ] && [ "$(cat src/c.txt)" = "f19c" ] && [ "$(jq -r .status "$(latest_record f19)")" = FINALIZED ] \
+  || { cat "$TMP/fin-f19.log"; fail "사례27: 사용자 정리 뒤 남은 경로 반영 실패 (exit $rc)"; }
+pass "사례27: 일부 반영 → 남은 경로만 반영(중복 없음), 반영 전·후 어느 쪽도 아닌 경로 → APPLY_INCOMPLETE(원본·실제 index 불변), 정리 뒤 이어서 반영"
+
+# ===== 사례 28(R44): 원본에 같은 delta 가 이미 수동 반영됨 → 다시 적용하지 않음 =====
+commit_all "f19"
+rc="$(run_feature f20)"; [ "$rc" = 3 ] || fail "사례28: bootstrap exit 3 기대, 실제 $rc"
+WT_F20="$WORK/proj-feature-f20"; echo "f20" > "$WT_F20/src/b.txt"; mark_done "$WT_F20"
+echo "f20" > src/b.txt
+rc="$(run_finalize f20)"
+[ "$rc" = 0 ] && grep -q '반영할 변경 없음' "$TMP/fin-f20.log" && [ "$(cat src/b.txt)" = "f20" ] \
+  && [ "$(jq -r .merge_verification.status "$(latest_record f20)")" = NO_SOURCE_CHANGE ] \
+  || { cat "$TMP/fin-f20.log"; fail "사례28: 수동 반영된 같은 delta 에서 재적용 없이 끝나지 않음 (exit $rc)"; }
+pass "사례28: 같은 delta 가 이미 원본에 있음 → 병합 결과 = 원본, 재적용 없음"
+
+# ===== 사례 29(goal 71 R54): F 는 통과, 원본의 미커밋 변경과 합친 M 만 실패(텍스트 충돌 없음) → 반영하지 않음 =====
+commit_all "f20"
+cp "$CFG" "$TMP/cfg.saved"
+set_test_cmd() { cp "$TMP/cfg.saved" "$CFG"; printf 'TEST_CMD=%q\n' "$1" >> "$CFG"; }
+rc="$(run_feature f21)"; [ "$rc" = 3 ] || fail "사례29: bootstrap exit 3 기대, 실제 $rc"
+WT_F21="$WORK/proj-feature-f21"; echo "feat" > "$WT_F21/src/b.txt"; mark_done "$WT_F21"
+echo "opt" > src/a.txt      # 피처 진행 중 원본에 생긴 다른 세션의 미커밋 최적화
+set_test_cmd "pwd >> '$TMP/mv-cwd.log'; ! { grep -qx opt src/a.txt && grep -qx feat src/b.txt; }"
+(cd "$WT_F21" && ! { grep -qx opt src/a.txt && grep -qx feat src/b.txt; }) || fail "사례29: 전제 — F 자체는 검사를 통과해야 한다"
+: > "$TMP/mv-cwd.log"
+fp_before="$(src_fp)"; raw_before="$(raw_index)"; wt_before="$(wt_tree "$WT_F21")"
+rc="$(run_finalize f21)"
+[ "$rc" = 2 ] && grep -q 'FINALIZE_MERGE_FAILED' "$TMP/fin-f21.log" || { cat "$TMP/fin-f21.log"; fail "사례29: 결합 회귀에서 FINALIZE_MERGE_FAILED(exit 2) 기대, 실제 $rc"; }
+[ "$(src_fp)" = "$fp_before" ] && [ "$(raw_index)" = "$raw_before" ] && [ "$(cat src/a.txt)" = opt ] && [ "$(cat src/b.txt)" != feat ] \
+  || fail "사례29: 반영 거부인데 원본·실제 index 가 바뀜"
+[ -d "$WT_F21" ] && [ "$(wt_tree "$WT_F21")" = "$wt_before" ] && git rev-parse --verify -q refs/heads/feature/f21 >/dev/null && [ -z "$(latest_record f21)" ] \
+  || fail "사례29: worktree·브랜치가 바뀌었거나 archive 가 생김"
+mv_cwd="$(head -1 "$TMP/mv-cwd.log")"
+[ -n "$mv_cwd" ] && [ "$mv_cwd" != "$SRC" ] && [ "$mv_cwd" != "$WT_F21" ] || fail "사례29: 검사가 격리 사본이 아니라 원본/피처 worktree 에서 돌았음: '$mv_cwd'"
+[ ! -e "$mv_cwd" ] && ! git worktree list --porcelain | grep -q 'feature-merge-verify' || fail "사례29: 검사용 임시 worktree 가 남음"
+ls "$SRC"/.agent-work/merge-verify/*.log >/dev/null 2>&1 || fail "사례29: 병합 결과 검사 로그가 남지 않음"
+git show HEAD:src/a.txt > src/a.txt     # 사용자가 원본 쪽 상호작용을 정리 → M = F
+rc="$(run_finalize f21)"
+[ "$rc" = 0 ] && [ "$(cat src/b.txt)" = feat ] && [ "$(jq -r .merge_verification.status "$(latest_record f21)")" = SAME_AS_VERIFIED_TREE ] \
+  || { cat "$TMP/fin-f21.log"; fail "사례29: 정리 뒤 finalize 실패 (exit $rc)"; }
+pass "사례29: F 통과·M 실패(충돌 없는 결합 회귀) → FINALIZE_MERGE_FAILED, 검사는 격리 사본에서만, 원본·실제 index·worktree·브랜치 보존·archive 없음"
+
+# ===== 사례 30(R54): M 을 검사하지 못함 → 반영하지 않고, 사용자가 그 M 을 --accept-merge 로 정했을 때만 반영 =====
+commit_all "f21"
+rc="$(run_feature f22)"; [ "$rc" = 3 ] || fail "사례30: bootstrap exit 3 기대, 실제 $rc"
+WT_F22="$WORK/proj-feature-f22"; echo "f22" > "$WT_F22/src/b.txt"; mark_done "$WT_F22"
+echo "opt2" > src/a.txt
+set_test_cmd "exit 127"
+fp_before="$(src_fp)"
+rc="$(run_finalize f22)"
+[ "$rc" = 2 ] && grep -q 'FINALIZE_MERGE_UNVERIFIED' "$TMP/fin-f22.log" && [ "$(src_fp)" = "$fp_before" ] && [ -z "$(latest_record f22)" ] \
+  || { cat "$TMP/fin-f22.log"; fail "사례30: 검사 불가 M 에서 FINALIZE_MERGE_UNVERIFIED(exit 2)·원본 불변 기대 (exit $rc)"; }
+m22="$(grep -o 'accept-merge [0-9a-f]\{40,64\}' "$TMP/fin-f22.log" | tail -1 | awk '{print $2}')"; [ -n "$m22" ] || fail "사례30: 안내에 merge tree 해시가 없음"
+rc="$(run_finalize f22 --accept-merge 0000000000000000000000000000000000000000)"
+[ "$rc" = 2 ] && [ "$(src_fp)" = "$fp_before" ] || fail "사례30: 다른 tree 의 --accept-merge 로 반영됨 (exit $rc)"
+rc="$(run_finalize f22 --accept-merge "$m22")"
+[ "$rc" = 0 ] && [ "$(cat src/b.txt)" = f22 ] && [ "$(cat src/a.txt)" = opt2 ] \
+  && [ "$(jq -r '.merge_verification | "\(.status) \(.user_accepted_unverified)"' "$(latest_record f22)")" = "INCONCLUSIVE true" ] \
+  || { cat "$TMP/fin-f22.log"; fail "사례30: --accept-merge <M> 뒤 반영·기록 실패 (exit $rc)"; }
+rc="$( (cd "$SRC" && bash "$RUN" --feature f22 --accept-merge "$m22") > "$TMP/fin-f22.log" 2>&1; echo $?)"
+[ "$rc" = 1 ] && grep -q -- '--finalize 또는 --apply-unapproved' "$TMP/fin-f22.log" || fail "사례30: --finalize 없는 --accept-merge 가 거부되지 않음"
+pass "사례30: 검사 못 한 M → FINALIZE_MERGE_UNVERIFIED(아무것도 안 씀), 다른 해시 거부, 그 M 의 --accept-merge 뒤에만 반영(INCONCLUSIVE·사용자 수용 기록)"
+
+# ===== 사례 31(R54): M 검사 통과 — 피처 worktree 의 gitignore 의존성은 symlink 로 보인다(원본의 같은 이름 파일이 아니라) =====
+commit_all "f22"
+rc="$(run_feature f23)"; [ "$rc" = 3 ] || fail "사례31: bootstrap exit 3 기대, 실제 $rc"
+WT_F23="$WORK/proj-feature-f23"; echo "f23" > "$WT_F23/src/b.txt"; echo "dep" > "$WT_F23/ignored.log"; mark_done "$WT_F23"
+echo "srcdep" > ignored.log; echo "opt3" > src/a.txt
+set_test_cmd 'test "$(cat ignored.log)" = dep'
+rc="$(run_finalize f23)"
+[ "$rc" = 0 ] && [ "$(cat src/b.txt)" = f23 ] && [ "$(cat src/a.txt)" = opt3 ] && [ "$(cat ignored.log)" = srcdep ] \
+  && [ "$(jq -r '.merge_verification.status' "$(latest_record f23)")" = PASS ] \
+  && jq -e '.merge_verification.environment.ignored_inputs_symlinked_from_feature_worktree | index("ignored.log")' "$(latest_record f23)" >/dev/null \
+  || { cat "$TMP/fin-f23.log"; fail "사례31: M 검사 통과 뒤 반영·PASS 증거 기록 실패 (exit $rc)"; }
+cp "$TMP/cfg.saved" "$CFG"
+pass "사례31: M 검사 PASS → 반영, 증거(B/O/F/M·명령·symlink 한 의존성)를 finalize.json 에 결속"
+
+# ===== 사례 32(goal 71 R57): 기존 반영 archive(정상·수동)와 지금 원본의 읽기 전용 대조 — 아무것도 쓰지 않고 다시 적용하지 않는다 =====
+diagnose() { # id [args...] → exit, 로그 $TMP/diag-<id>.log
+  local id="$1"; shift
+  (cd "$SRC" && bash "$RUN" --feature "$id" --finalize-diagnose "$@") > "$TMP/diag-$id.log" 2>&1; echo $?
+}
+diag_guard() { # label — 진단 전후 원본·실제 index·archive 불변
+  [ "$(src_fp)" = "$fp_d" ] && [ "$(raw_index)" = "$raw_d" ] && [ "$(find "$SRC/.agent-work/archive" -type f | sort | shasum)" = "$arch_d" ] \
+    || fail "사례32($1): 진단이 원본·실제 index·archive 를 바꿈"
+}
+fp_d="$(src_fp)"; raw_d="$(raw_index)"; arch_d="$(find "$SRC/.agent-work/archive" -type f | sort | shasum)"
+rc="$(diagnose f23)"; [ "$rc" = 0 ] && grep -q '판정 APPLIED_INTACT' "$TMP/diag-f23.log" || { cat "$TMP/diag-f23.log"; fail "사례32: 반영 직후 APPLIED_INTACT 기대 (exit $rc)"; }
+diag_guard "intact"
+echo "later" >> src/c.txt     # 반영 뒤 다른 세션의 변경(피처 delta 밖)
+fp_d="$(src_fp)"; raw_d="$(raw_index)"
+rc="$(diagnose f23)"; [ "$rc" = 0 ] && grep -q '판정 FEATURE_DELTA_PRESENT' "$TMP/diag-f23.log" && grep -q '^    src/c.txt$' "$TMP/diag-f23.log" \
+  || { cat "$TMP/diag-f23.log"; fail "사례32: 반영 뒤 다른 변경 — FEATURE_DELTA_PRESENT·바뀐 경로 기대 (exit $rc)"; }
+diag_guard "later"
+git show HEAD:src/b.txt > src/b.txt; fp_d="$(src_fp)"; raw_d="$(raw_index)"   # 피처 delta 를 원본에서 되돌림(B 내용)
+rc="$(diagnose f23)"; [ "$rc" = 0 ] && grep -q '판정 NOT_APPLIED' "$TMP/diag-f23.log" && grep -q '없음: src/b.txt' "$TMP/diag-f23.log" \
+  || { cat "$TMP/diag-f23.log"; fail "사례32: 피처 delta 되돌림 — NOT_APPLIED 기대 (exit $rc)"; }
+diag_guard "reverted"
+echo "manual edit" > src/b.txt; fp_d="$(src_fp)"; raw_d="$(raw_index)"
+# 러너 밖 수동 반영 archive(finalize.json 없이 manifest.json 만 — rust-runtime 사례 형식)
+mdir="$SRC/.agent-work/archive/worktree/f23/29991231-000000-manual"; mkdir -p "$mdir"
+jq '{feature, base_tree, feature_tree, merge_tree, note:"manual"}' "$(latest_record f23)" > "$mdir/manifest.json"
+arch_d="$(find "$SRC/.agent-work/archive" -type f | sort | shasum)"
+rc="$(diagnose f23)"; [ "$rc" = 0 ] && grep -q '수동 archive' "$TMP/diag-f23.log" && grep -q '판정 UNDETERMINED' "$TMP/diag-f23.log" && grep -q '달라짐.*src/b.txt' "$TMP/diag-f23.log" \
+  || { cat "$TMP/diag-f23.log"; fail "사례32: 수동 archive·F 도 B 도 아닌 내용 — UNDETERMINED 기대 (exit $rc)"; }
+diag_guard "manual"
+rc="$(diagnose nope)"; [ "$rc" = 1 ] || fail "사례32: archive 없는 피처 진단이 실패하지 않음"
+echo "f23" > src/b.txt; git show HEAD:src/c.txt > src/c.txt
+pass "사례32: --finalize-diagnose — 반영 그대로·반영 뒤 다른 변경·되돌림·수동 archive 를 읽기 전용으로 구분(원본·실제 index·archive 불변, 재적용 없음)"
+
+# ===== 사례 33(R54): 원본이 gitignore 규칙을 지운 M 에서는 피처 worktree 의 그 ignored 입력을 검사 사본에 연결하지 않는다 =====
+rm -f ignored.log; commit_all "f23"
+rc="$(run_feature f24)"; [ "$rc" = 3 ] || fail "사례33: bootstrap exit 3 기대, 실제 $rc"
+WT_F24="$WORK/proj-feature-f24"; echo "f24" > "$WT_F24/src/b.txt"; echo "dep" > "$WT_F24/ignored.log"; mark_done "$WT_F24"
+grep -vx 'ignored.log' .gitignore > "$TMP/gitignore.new" && cp "$TMP/gitignore.new" .gitignore
+set_test_cmd 'test ! -e ignored.log'
+rc="$(run_finalize f24)"
+[ "$rc" = 0 ] && [ "$(cat src/b.txt)" = f24 ] && [ "$(jq -r '.merge_verification.status' "$(latest_record f24)")" = PASS ] \
+  && ! jq -e '.merge_verification.environment.ignored_inputs_symlinked_from_feature_worktree | index("ignored.log")' "$(latest_record f24)" >/dev/null \
+  || { cat "$TMP/fin-f24.log"; fail "사례33: M 에서 ignored 가 아닌 입력을 연결했거나 반영 실패 (exit $rc)"; }
+cp "$TMP/cfg.saved" "$CFG"; git show HEAD:.gitignore > .gitignore
+pass "사례33: M 의 gitignore 로 ignored 인 입력만 symlink — 원본이 지운 규칙의 피처 쪽 파일은 검사 사본에 들어가지 않음"
+
+# ===== 사례 34(R57): 한글 파일명 — 진단이 quote 된 경로로 대조하지 않는다 =====
+commit_all "f24"
+rc="$(run_feature f25)"; [ "$rc" = 3 ] || fail "사례34: bootstrap exit 3 기대, 실제 $rc"
+WT_F25="$WORK/proj-feature-f25"; echo "f25" > "$WT_F25/src/b.txt"; echo "설계" > "$WT_F25/src/설계.md"; mark_done "$WT_F25"
+rc="$(run_finalize f25)"; [ "$rc" = 0 ] && [ -f "src/설계.md" ] || { cat "$TMP/fin-f25.log"; fail "사례34: 한글 경로 반영 실패 (exit $rc)"; }
+rm -f "src/설계.md"
+rc="$(diagnose f25)"
+[ "$rc" = 0 ] && grep -q '판정 UNDETERMINED' "$TMP/diag-f25.log" && grep -q '없음: src/설계.md' "$TMP/diag-f25.log" \
+  || { cat "$TMP/diag-f25.log"; fail "사례34: 원본에서 빠진 한글 경로를 없음으로 진단하지 않음 (exit $rc)"; }
+echo "설계" > "src/설계.md"
+pass "사례34: --finalize-diagnose 가 한글 경로를 literal 로 대조(빠진 설계.md → 없음·UNDETERMINED)"
+
+[ ! -s "$MODEL_LOG" ] || fail "모델 CLI 가 호출됨(이 스모크는 0회여야 한다): $(cat "$MODEL_LOG")"
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"

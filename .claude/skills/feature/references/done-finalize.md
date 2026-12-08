@@ -13,7 +13,7 @@
 
 > 작업이 완료되었습니다. 피처 worktree 결과를 원래 작업공간에 커밋 없이 반영하고 worktree 를 정리할까요?
 
-- **승인** → `--finalize` 를 실행한다. 러너는 기존 worktree 만 찾고(없으면 만들지 않음) 검증(같은 저장소·브랜치 일치·러너 없음·`DONE`·승인 지문·기준선 B 존재·dirty submodule 없음) → archive → 원본에 무커밋 3-way 반영 → worktree/피처 브랜치 정리 순으로 진행하고, 결과를 보고한다. 종료 코드 0 = `FINALIZED`(또는 already finalized), 2 = `FINALIZE_CONFLICT` / `APPLIED_CLEANUP_INCOMPLETE`(사용자 확인 필요), 1 = 거부·오류(원본·worktree 불변).
+- **승인** → `--finalize` 를 실행한다. 러너는 기존 worktree 만 찾고(없으면 만들지 않음) 검증(같은 저장소·브랜치 일치·러너 없음·`DONE`·승인 지문·기준선 B 존재·dirty submodule 없음) → archive → 원본에 무커밋 3-way 반영 → worktree/피처 브랜치 정리 순으로 진행하고, 결과를 보고한다. 종료 코드 0 = `FINALIZED`(또는 already finalized), 2 = `FINALIZE_CONFLICT` / `FINALIZE_MERGE_FAILED` / `FINALIZE_MERGE_UNVERIFIED` / `APPLY_INCOMPLETE` / `APPLIED_CLEANUP_INCOMPLETE`(사용자 확인 필요), 1 = 거부·오류(원본·worktree 불변).
   ```bash
   bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize     # 원본 working tree 에서 실행 (수동 --worktree/--branch 를 썼다면 같은 인자)
   ```
@@ -21,11 +21,56 @@
   — B 에 있던 원본 dirty 변경은 중복 적용되지 않고, 피처 실행 중 원본에서 생긴 변경(O)은 보존되며, 같은 파일의 떨어진 hunk 는 자동 병합된다. 결과는 원본에 **working tree 변경으로만** 들어간다: commit·stash·branch 변경·checkout·reset 없음, 실제 index 는 읽지도 쓰지도 않으므로 staged 상태가 byte 그대로 남는다(임시 index 로 `read-tree O` → `read-tree -m -u O R`).
   적용 뒤 원본을 다시 snapshot 해 계산해 둔 merge tree 와 같은지 검증하고, 그 뒤에만 `git worktree remove` + `git branch -D`(정확히 피처 브랜치이고 다른 worktree 가 쓰지 않을 때) 를 한다. 결과 상태: 원래 브랜치 + 피처 코드가 working tree 에 반영 + 커밋 없음 + worktree/브랜치 제거.
   **여기서 피처 작업은 끝이다.** 커밋은 사용자가 따로 요청할 때만(강제 규칙).
+  finalize 결과 보고 끝에 "`/feature-patch <id>` 로 이 피처의 patch 페이지를 만들 수 있다" 한 줄을 덧붙인다. 스스로 실행하지 않는다.
   - archive: 반영·삭제보다 먼저 `<원본>/.agent-work/archive/worktree/<id>/<timestamp>/` 에 `manifest.json`(feature.json + B/O/F/merge tree), `feature.patch`(B→F, `--binary`), `finalize.json`(status·trees·`source_after_tree`·cleanup·충돌 목록), `agent-work/`(worktree 의 `.agent-work` 사본)를 남긴다. archive 실패 = finalize 중단(아무것도 바꾸지 않음).
   - `FINALIZE_CONFLICT`(exit 2): B/O/F 가 같은 부분을 바꿨다. 자동 해결·모델 위임 없음. 원본 내용·index·worktree·브랜치·archive 전부 그대로이고 충돌 경로는 로그와 `finalize.json.conflict_files` 에 있다. 사용자가 원본 쪽을 정리하거나 worktree 쪽을 고친 뒤(worktree 를 고쳤으면 사용자 승인 뒤 `feature-run.sh --feature <id> --reapprove` 로 재승인·verify — 아래 "DONE 이후 재승인") 같은 명령으로 재시도한다.
+  - **병합 결과 M 검사.** M 이 검사한 F 와 다르면(피처 진행 중 원본에 생긴 다른 미커밋 변경과 합쳐짐) 텍스트 충돌이 없어도 합친 코드는 아무도 검사하지 않은 코드다. 러너는 archive·반영 전에 M 을 원본 저장소의 임시 detached worktree(TMPDIR)에 풀고, 피처 worktree 의 gitignore 대상(의존성 등, 최상위 항목) 중 M 에서도 ignored 인 것만 symlink 로 걸고, 사본이 링크 밖에서 M 과 같은지 확인한 뒤(다르면 `INCONCLUSIVE`, cause `check_tree_mismatch` · 비교 자체가 실패하면 cause `check_tree_compare_failed`) 정상 verify 와 같은 명령·한도(`RISK_VERIFY_CMD` → `TEST_CMD`+`LINT_CMD`, `VERIFY_TIMEOUT_SEC`)로 모델 없이 검사한다. 원본·실제 index·피처 worktree 의 추적 파일은 쓰지 않는다. 결과는 `finalize.json.merge_verification`(B/O/F/M·명령·결과·로그 `.agent-work/merge-verify/*.log`·symlink 한 의존성)에 남는다. M = O(같은 delta 가 이미 원본에 있음)면 `NO_SOURCE_CHANGE`, M = F 면 `SAME_AS_VERIFIED_TREE` 이고 검사하지 않는다.
+    - `FINALIZE_MERGE_FAILED`(exit 2): M 이 검사에 실패했다. F 는 통과했으므로 원본의 다른 변경과 합쳐서 생긴 실패일 수 있다. 아무것도 쓰지 않는다(archive 없음). 우회 옵션은 없다. 실패 로그와 원본 쪽 미커밋 변경을 사용자에게 보이고, 사용자가 상호작용을 정리한 뒤(worktree 를 고쳤으면 `--reapprove`) 같은 명령으로 재시도한다.
+    - `FINALIZE_MERGE_UNVERIFIED`(exit 2): M 을 검사하지 못했다(INCONCLUSIVE·TIMEOUT·exit 126/127, 위험도 판정 불가, 검사가 사본을 바꿈). 아무것도 쓰지 않는다. 환경 원인을 해소해 재시도하거나, 사용자가 검사 없이 그 M 을 반영하기로 정하면 안내된 해시 그대로 `--finalize --accept-merge <M>` 으로 넘긴다. 그때도 검사는 다시 돌고, 실패(FAIL)면 여전히 막힌다. 반영되면 `merge_verification.user_accepted_unverified=true` 가 남는다. 원본이 그 사이 바뀌면 해시가 달라져 다시 거부된다.
+  - **반영 원장과 중단 복구.** `finalize.json.status` 는 `PENDING`(archive) → `APPLYING`(원본 쓰기 직전) → `APPLIED` → `FINALIZED` 순이다. `APPLYING`·`APPLY_INCOMPLETE` 기록이 남은 채 다시 실행하면, 피처 tree 가 기록과 같은지 확인한 뒤 지금 원본을 기록의 O(`source_before_tree`)·R(`merge_tree`)과 경로 단위로 대조한다.
+    - 원본 = R 이면 반영은 끝난 것이다. 재적용·새 archive 없이 같은 기록을 잇고 정리한다.
+    - 원본 = O 면 반영되지 않았다. 그 기록을 `ABANDONED` 로 닫고 새로 진행한다.
+    - O→R 경로가 모두 O 또는 R 내용이고 그 밖이 그대로면 일부만 들어간 것이다. 남은 경로만 반영한다.
+    - 그 밖이면(어느 쪽도 아닌 내용, 반영 대상 밖 변경) `APPLY_INCOMPLETE`(exit 2)로 멈춘다. 경로별 분류(`finalize.json.recovery`: applied/pending/other)를 사용자에게 보이고, 원본을 되돌리지 않는다. 사용자가 그 경로를 O 나 R 내용으로 정리하면 같은 명령이 이어서 반영한다.
+    - materialize 가 도중에 실패하거나 적용 결과가 R 이 아니어도 `APPLY_INCOMPLETE` 다. materialize 가 원본을 바꾸지 않고 거부되면 `FAILED`(exit 1)이고, 재실행은 처음부터다.
   - `APPLIED_CLEANUP_INCOMPLETE`(exit 2): 원본 반영과 검증은 끝났는데 worktree 제거나 브랜치 삭제가 실패했다. 반영은 되돌리지 않는다. 사유(`finalize.json.cleanup.error`)를 사용자에게 보고하고, 해소 뒤 같은 명령을 다시 실행하면 정리만 재시도한다(delta 재적용 없음).
   - 재실행 안전: 같은 lifecycle 의 `FINALIZED` 기록이 있으면 `already finalized` 로 끝나고(worktree 재생성·delta 재적용 없음), finalize 이후 원본이 바뀌었으면 `FINALIZE_STALE` 로 알린다. `bootstrap_tree` 가 없는 오래된 worktree(version 1 의 `new-from-branch`)는 기준선을 추측하지 않고 거부한다 — 그 결과는 사람이 옮긴다.
 - **거부·보류** → worktree·피처 브랜치·원본 모두 그대로 두고 종료한다. 사용자에게 worktree 경로와 브랜치만 다시 알려 준다.
+
+## 사용자 수용 (`USER_ACCEPTED_UNAPPROVED`) 과 미승인 반영 (`--apply-unapproved`)
+
+`USER_ACCEPTED_UNAPPROVED`(exit 0)는 DONE 이 아니다. 구현 리뷰 에스컬레이션에 사용자가 `ACCEPT_CURRENT` 로 답했고(`references/exit-states-resume.md` 의 `REVIEW_ESCALATION` 절), 러너가 모델 없이 최종 검사(`RISK_VERIFY_CMD` → `TEST_CMD`+`LINT_CMD`)를 통과시켰다는 뜻이다. 리뷰 승인·승인 지문은 없다.
+보고는 사실을 나눠서 한다: "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 미반영". `.agent-work/user-acceptance.json` 의 `unresolved_issues`(미해결 issue 전체)·`verification`(실행한 검사와 결과, unit 검사·targeted test 는 `NOT_RERUN`)을 그대로 전한다. DONE·FINALIZED·"승인됨"이라고 말하지 않는다.
+사후 보고서(`.agent-work/post-run-report.json`, `status: USER_ACCEPTED_UNAPPROVED`)의 `outcome` 이 같은 사실을 나눠 담는다(`references/pipeline-contracts.md` "DONE 뒤 사후 분석 보고서"). 옵션 없는 재실행은 모델·검사 0회로 같은 상태를 보고한다. `--review-resolution`·`--reapprove`·`--new-review-attempt`·`--finalize` 는 거부된다(상태 불변). 처음부터 다시 하려면 `--new` 다.
+
+원본 반영은 사용자가 따로 지시할 때만 한다. 정상 finalize 와 같은 엔진(B/O/F 3-way·임시 index·archive·적용 뒤 tree 검증)을 미승인 모드로 쓴다.
+
+```bash
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --apply-unapproved --plan                 # 읽기 전용 계획(원본·index·worktree·archive 불변. 반영 도중 끊긴 기록이 있으면 복구 상태와 남은 경로만 보인다)
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --apply-unapproved                        # 병합 결과 = 검사한 피처 tree 일 때 반영
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --apply-unapproved --accept-merge <tree>   # 병합 결과가 다를 때, 계획이 보인 그 tree 를 검사 없이 반영하기로 사용자가 정한 경우만
+```
+
+- 먼저 `--plan` 결과(원본 HEAD, B/O/F, 병합 결과 R, 바뀔 경로, R 이 검사한 F 와 같은지)를 사용자에게 보인다. 수용 기록이 지금 worktree·계약과 맞지 않으면 계획부터 거부된다(새 수용이 필요하다).
+- `APPLY_MERGE_UNVERIFIED`(exit 2): R 이 F 와 다르다 — 원본의 다른 변경과 합친 코드는 검사하지 않았다. 아무것도 쓰지 않는다. 사용자가 그 R 을 검사 없이 반영하기로 정하면 계획이 보인 해시 그대로 `--accept-merge` 로 넘긴다. 원본이 그 사이 바뀌면 해시가 달라져 다시 거부된다.
+- `APPLY_CONFLICT`(exit 2): B/O/F 충돌. 자동 해결하지 않고 아무것도 쓰지 않는다(archive 없음). 원본 쪽을 사용자가 정리한 뒤 다시 `--plan` 하거나, 충돌 경로마다 어느 쪽 내용을 쓸지 사용자가 정한다.
+  그 결정은 `--resolve-conflict <경로>=feature|source`(경로마다 한 번, 충돌 경로 전부)로 넘긴다. 러너가 그 결과 tree 를 만들어 계획에 해시로 보인다. 결과는 검사하지 않은 tree 이므로 반영은 같은 `--resolve-conflict` 에 `--accept-merge <그 해시>` 를 더해야 한다.
+  포괄적인 ours/theirs 는 없다. 충돌 아닌 경로·누락·중복 지정은 거부된다. 결정은 `finalize.json.acceptance.conflict_resolutions` 에 남는다.
+- 반영 성공(exit 0)은 `finalize.json` 의 `status` 가 `APPLIED_UNAPPROVED`, `approval` 이 `USER_ACCEPTED_UNAPPROVED` 이고 `acceptance` 에 결정 해시·미해결 issue·`merge_verification`(`SAME_AS_VERIFIED_TREE` / `NOT_RUN_USER_ACCEPTED_MERGE`)이 남는다. 커밋·stash·index 변경 없음. **worktree·브랜치·archive 는 보존한다**(정상 finalize 와 달리 정리하지 않는다 — 정리는 사용자가 따로 정한다).
+- 재실행: 같은 lifecycle 의 `APPLIED_UNAPPROVED` 기록이 있으면 `already applied` 로 끝나고 delta 를 다시 적용하지 않는다. 그 뒤의 정상 `--finalize` 도 거부된다. 이후 정상 승인을 얻으려면 사용자가 따로 정한 절차로 한다.
+- 커밋은 정상 경로와 같이 사용자 지시가 있을 때만 한다. `feature_finalized_source_current` 는 `APPLIED_UNAPPROVED` 기록도 대조하되 "리뷰 승인 없는 사용자 수용"이라고 알린다.
+
+## 기존 반영의 읽기 전용 진단 (`--finalize-diagnose`)
+
+쓰는 때: 이미 반영된(정상 finalize·미승인 반영·러너 밖 수동 반영) 피처가 지금 원본에 어떤 상태로 남아 있는지 확인해야 할 때다. 수동 archive(`finalize.json` 없이 `manifest.json` 만 있는 `<timestamp>-manual` 등)도 읽는다.
+
+```bash
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize-diagnose [--archive-dir <archive 디렉터리>]   # 기본은 가장 최근 archive
+```
+
+- 피처 delta(B→F)의 경로마다 지금 원본이 F 내용(있음)·B 내용(없음)·그 밖(달라짐 — 반영 뒤 수정·다른 세션·충돌 해결)인지, 기록된 반영 결과(merge tree) 이후 피처 delta 밖에서 바뀐 경로(다른 세션·후속 작업 — 피처 소유가 아님)를 나눠 보인다.
+- 판정: `APPLIED_INTACT`(원본 = 반영 결과) / `FEATURE_DELTA_PRESENT`(피처 delta 는 모두 있고 그 밖이 바뀜) / `NOT_APPLIED` / `UNDETERMINED`(섞임 — 사람이 확인).
+- 아무것도 쓰지 않는다: 원본 working tree·실제 index·worktree·archive 불변, 같은 delta 재적용 없음, 자동 원복 없음. archive 나 과거 F 의 검사 결과를 지금 원본의 검사 기록으로 옮기지 않는다 — 지금 원본의 검증은 따로 돌린다.
 
 ## DONE 이후 재승인 (`--reapprove`)
 
@@ -67,5 +112,5 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --reapprove    # 원본 w
   bash -c 'source <skill_dir>/scripts/lib/bootstrap.sh; source <skill_dir>/scripts/feature-worktree.sh; feature_finalized_source_current <id>'
   ```
 - **finalize 는 사용자 승인 없이는 실행하지 않는다.** `DONE` 뒤 오케스트레이터가 반드시 묻고, 승인 답이 있을 때만 `--feature <id> --finalize` 를 실행한다. 러너·훅·다른 에이전트가 자동으로 부르지 않는다.
-- **finalize 의 불변식.** 3-way(B/O/F) 충돌은 자동 해결하지 않는다(모델 위임 금지, `FINALIZE_CONFLICT` 로 반환). 원본 index 는 읽지도 쓰지도 않는다(임시 index 만). 원본에 commit·stash·checkout·reset 을 하지 않는다. archive 가 만들어지기 전에는 어떤 파괴적 정리도 하지 않고, finalize 가 실패하면 worktree·브랜치를 삭제하지 않는다. 적용 결과가 기대 merge tree 와 다르면 실패로 보고만 하고 자동 원복하지 않는다(사용자 변경을 추측해 지우지 않는다 — archive 의 patch/tree 로 사람이 복구).
+- **finalize 의 불변식.** 3-way(B/O/F) 충돌은 자동 해결하지 않는다(모델 위임 금지, `FINALIZE_CONFLICT` 로 반환). 검사한 F 와 다른 병합 결과 M 은 격리 사본에서 검사를 통과하거나 검사 불가 M 을 사용자가 `--accept-merge` 로 정했을 때만 반영한다. 원본 index 는 읽지도 쓰지도 않는다(임시 index 만). 원본에 commit·stash·checkout·reset 을 하지 않는다. archive 가 만들어지기 전에는 어떤 파괴적 정리도 하지 않고, finalize 가 실패하면 worktree·브랜치를 삭제하지 않는다. 적용 결과가 기대 merge tree 와 다르면 실패로 보고만 하고 자동 원복하지 않는다(사용자 변경을 추측해 지우지 않는다 — archive 의 patch/tree 로 사람이 복구).
 - 마지막 APPROVE 이후 코드가 조금이라도 바뀌면 재리뷰 없이 종료 금지 — 러너의 verify 단계가 지문으로 강제한다.

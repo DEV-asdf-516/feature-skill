@@ -36,6 +36,7 @@ NATIVE_EXIT_REJECTED=43
 NATIVE_REQUEST_VERSION=1
 NATIVE_SESSION_LEDGER_VERSION=1
 NATIVE_MANAGED_MARKER='# managed-by: feature-skill native-agent — do not edit by hand (the runner rewrites it from the model and effort in config.sh)'
+NATIVE_MANAGED_PREFIX='# managed-by: feature-skill native-agent'   # 관리 여부 판정 — 표식 문구가 바뀐 옛 설치본의 정의도 관리 파일로 본다
 
 native_dir() { printf '%s' "$PROJECT_ROOT/$WORK_DIR/native-agent"; }
 native_pending_file() { printf '%s' "$(native_dir)/pending.json"; }
@@ -156,7 +157,7 @@ native_definition_ensure() { # ROLE model effort
   native_definition_expected "$1" "$2" "$3" || return 1
   if [ "$NATIVE_DEF_CURRENT" != 1 ]; then
     if [ -f "$NATIVE_DEF_PATH" ]; then
-      grep -Fq "$NATIVE_MANAGED_MARKER" "$NATIVE_DEF_PATH" \
+      grep -Fq "$NATIVE_MANAGED_PREFIX" "$NATIVE_DEF_PATH" \
         || { echo "[FAIL] NATIVE_AGENT_DEFINITION_CONFLICT: $NATIVE_DEF_PATH 는 이 스킬이 관리하는 파일이 아니다(관리 표식 없음) — 덮어쓰지 않는다. 그 파일을 다른 이름으로 옮기거나 지운 뒤 재실행" >&2; return 1; }
       printf '%s\n' "$NATIVE_DEF_WANT" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
       NATIVE_DEF_WRITTEN=updated
@@ -542,6 +543,14 @@ native_dispatch_unconfirmed() {
 }
 
 # ---------- 종료 ----------
+# 결과 준비 뒤 다음 단계: 자동 재개 감시자가 있으면 메인은 재실행하지 않는다(완료 알림을 기다리는 것이 재개 조건이 아니다).
+native_after_dispatch_text() {
+  case "${NATIVE_CONTINUATION_STATUS:-}" in
+    armed) printf '%s' "결과가 준비되면(RESULT_READY) 러너가 자동으로 재개한다(감시자: $(native_dir)/continuation/$(native_request_field '.request_id').json). 메인은 완료 알림을 기다려 재실행할 의무가 없고, 재개 결과(다음 dispatch·NEED_USER·DONE 등)는 [FEATURE-CONTINUATION] 알림으로 온다. 같은 명령을 직접 재실행해도 안전하다(중복 재개·중복 dispatch 없음).";;
+    no_progress) printf '%s' "[주의] 이 실행은 자동 재개였는데 같은 요청에서 다시 멈췄다 — 감시자를 다시 띄우지 않는다. 사용자에게 이 출력과 요청 상태를 보고한다.";;
+    *) printf '%s' "자동 재개 감시가 없는 실행이다(${NATIVE_CONTINUATION_STATUS:-하위 루프·단독 실행}) — Agent 가 끝나면(완료 알림 또는 foreground 완료) 같은 명령을 재실행한다.";;
+  esac
+}
 native_print_dispatch() {
   local f; f="$(native_request_file)"
   # 하위 루프가 42 로 끝나 상위 러너가 다시 출력하는 경우에도 판정 근거가 비지 않게 한다.
@@ -560,7 +569,8 @@ native_print_dispatch() {
         else "  메인 Claude Code 가 할 일: SendMessage 도구를 정확히 한 번 호출한다 — to: \(.resume_agent_id) (이미 이 피처에 결속된 \(.agent_definition) Agent 의 재개), message 는 아래 한 줄 그대로.\n" end)
        + "    \(.dispatch_line)\n"
        + "  금지: model 인자·isolation 지정, 한 줄의 수정·요약, 다른 Agent 로의 대체, 같은 요청의 두 번째 호출. 프롬프트 본문은 PreToolUse 훅이 \(.prompt_path) 에서 넣는다.\n"
-       + "  Agent 가 끝났다는 알림(또는 foreground 완료)을 받은 뒤 같은 feature-run 명령을 재실행한다. 결과를 직접 옮겨 적거나 요약해 넘기지 않는다."
+       + $after
+       + "\n  결과를 직접 옮겨 적거나 요약해 넘기지 않는다."
        + "\n  도구 호출 자체가 오류·거부로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않는다 — 바로 같은 feature-run 명령을 재실행해 러너의 판정(거부 확인 / 실행 여부 불명)을 받는다."
        + (if .agent_definition_written != null and $defchecked == "" then
             "\n  [주의] agent 정의 파일(\(.agent_definition_path))을 이번 실행이 \(if .agent_definition_written=="created" then "새로 만들었다" else "고쳐 썼다" end) — 러너가 메인 Claude Code 프로세스(CLAUDE_PID)를 확인하지 못해 그 정의의 등록 여부를 보지 않았다. "
@@ -575,16 +585,18 @@ native_print_dispatch() {
           "이 요청은 이미 DISPATCHING 이다: 세션을 재시작한 뒤에도 같은 dispatch 를 다시 보내지 않는다. 모델이 실행됐는지(진행 중인 Agent·작업 트리 변경)를 사용자와 확인하고, 사용자 결정 뒤 discard 로만 정리한다(작업 트리가 호출 전 tree 와 같아야 하고, 거부가 확인되지 않았다는 경고가 붙는다). redispatch 는 거부 증거가 없어 거절된다. " +
           "discard 뒤 재실행하기 전에 Claude Code 세션을 다시 시작한다 — 정의는 이미 디스크에 있으므로 새 세션이 시작할 때 읽고, 러너는 요청을 만들기 전에 그 등록 증거를 확인한다(native-agent-bridge.sh prepare-agents 로 미리 준비할 수도 있다).\n"
         else "" end) +
-       "  다시 호출하지 않는다(훅이 같은 요청의 두 번째 dispatch 를 거부한다). 방금 호출이 background 로 시작됐으면 완료 알림을 기다린 뒤 같은 명령을 재실행한다.\n" +
+       "  다시 호출하지 않는다(훅이 같은 요청의 두 번째 dispatch 를 거부한다). " + $after + "\n" +
        "  도구 호출이 오류로 돌아왔거나 Agent 가 끝났는데도 이 상태면 그 사실과 위 근거를 사용자에게 보고한다(자동 재호출·자동 fresh 없음). 정리는 사용자 결정 뒤 discard 뿐이다."
      elif .state=="DISPATCHED" then
-       "  실행이 확인됐고(\(.dispatched_at // "?"), agent \(.dispatched_agent_id // "?")) 결과가 아직 캡처되지 않았다 — 다시 호출하지 않는다. Agent 완료 알림을 기다린 뒤 같은 명령을 재실행한다.\n" +
+       "  실행이 확인됐고(\(.dispatched_at // "?"), agent \(.dispatched_agent_id // "?")) 결과가 아직 캡처되지 않았다 — 다시 호출하지 않는다. " + $after + "\n" +
        "  Agent 가 끝났는데도 이 상태면 SubagentStop 훅(.claude/hooks/feature_native_agent.sh)이 등록돼 있는지 확인하고 사용자에게 보고한다(자동 재호출·자동 fresh 없음)."
-     else "  결과 캡처됨 — 같은 명령을 재실행하면 Shell 이 검증·수용한다." end) +
-    "\n  요청: \(.request_path)"' --arg evid "${NATIVE_EVID:-}" --arg evdetail "${NATIVE_EVID_DETAIL:-}" --arg evreason "${NATIVE_EVID_REASON:-}" --arg defchecked "$def_checked" "$f"
+     else "  결과 캡처됨 — " + $after end) +
+    "\n  요청: \(.request_path)"' --arg evid "${NATIVE_EVID:-}" --arg evdetail "${NATIVE_EVID_DETAIL:-}" --arg evreason "${NATIVE_EVID_REASON:-}" --arg defchecked "$def_checked" --arg after "$(native_after_dispatch_text)" "$f"
 }
 native_stop_required() {
-  native_print_dispatch
+  # 최상위 러너면 dispatch 안내 전에 자동 재개 감시자를 띄운다. 그 러너의 하위 루프면 안내를 상위 러너에 맡긴다(감시 준비 뒤 출력).
+  ! declare -F native_continuation_arm >/dev/null || native_continuation_arm
+  if declare -F native_on_required >/dev/null || [ -z "${FEATURE_NATIVE_DEFER_PRINT:-}" ]; then native_print_dispatch; fi
   ! declare -F native_on_required >/dev/null || native_on_required "$(native_request_field '.request_id')" "$(native_request_field '.state')"
   exit "$NATIVE_EXIT_REQUIRED"
 }
@@ -933,22 +945,13 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
   if [ "$1" = prepare-agents ]; then
     _abs="$_skill_dir/scripts/native-agent-bridge.sh"
     [ "$0" = "$_abs" ] || exec "${BASH:-bash}" "$_abs" "$@"
-    _prep_cwd="$PWD"
     FEATURE_CONFIG_QUERY_ONLY_PID=$$
     source "$_skill_dir/scripts/lib/bootstrap.sh"
     FEATURE_CONFIG_QUERY_ONLY_PID=""
     # 로더가 config.sh 를 읽은 뒤의 값(따옴표·export·환경 변수 표현식을 평가한 결과). install.sh 가 이 줄들로 판정한다 — 형식을 바꾸지 않는다
-    # (CLAUDE_BACKEND 빈 값 = 미설정 → native, CODEX_BACKEND 빈 값 = 미설정 → app_server, CODEX_APP_SERVER_NODE_BIN 빈 값 = node).
+    # (CLAUDE_BACKEND 빈 값 = 미설정 → native, CODEX_BACKEND 빈 값 = 미설정 → app_server).
     printf '[native-agents] effective CLAUDE_BACKEND=%s\n' "${CLAUDE_BACKEND:-}"
     printf '[native-agents] effective CODEX_BACKEND=%s\n' "${CODEX_BACKEND:-}"
-    printf '[native-agents] effective CODEX_APP_SERVER_NODE_BIN=%s\n' "${CODEX_APP_SERVER_NODE_BIN:-}"
-    # Node 실행 파일 조회도 config.sh 를 평가한 이 프로세스(PATH 변경 포함)에서, 실행한 디렉터리(프로젝트 루트) 기준으로 한다 — 설치기는 결과만 받는다.
-    if (cd "$_prep_cwd" && command -v "${CODEX_APP_SERVER_NODE_BIN:-node}" >/dev/null 2>&1); then _node_found=1; else _node_found=0; fi
-    printf '[native-agents] effective CODEX_APP_SERVER_NODE_FOUND=%s\n' "$_node_found"
-    # 찾은 실행 파일의 major(읽지 못하면 빈 값) — 설치기가 Node.js 18+ 를 판정한다. 같은 프로세스·같은 디렉터리 기준이다.
-    _node_major=""
-    if [ "$_node_found" = 1 ]; then _node_major="$(cd "$_prep_cwd" && "${CODEX_APP_SERVER_NODE_BIN:-node}" -p 'process.versions.node.split(".")[0]' 2>/dev/null)" || _node_major=""; fi
-    printf '[native-agents] effective CODEX_APP_SERVER_NODE_MAJOR=%s\n' "$_node_major"
     _rc=0; native_definitions_ensure_all || _rc=1
     echo "[native-agents] agent 정의 디렉터리: $(native_agents_dir) (CLAUDE_BACKEND=${CLAUDE_BACKEND:-native})"
     printf '%s' "$NATIVE_PREP_REPORT"

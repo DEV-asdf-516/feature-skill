@@ -48,7 +48,7 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 
 ## 실행
 
-사전 조건: `config.sh` 의 역할별 모델·effort·`TEST_CMD`·`LINT_CMD`(선택 검사는 `references/pipeline-contracts.md`), Node.js 18+(계약 명령, backend 무관), `claude`·`codex`·`jq`·`uuidgen`·`envsubst` 설치·로그인(native Agent 역할은 `feature_native_agent.sh` 훅 등록), 저장소 루트에서 실행.
+사전 조건: `config.sh` 의 역할별 모델·effort·`TEST_CMD`·`LINT_CMD`(선택 검사는 `references/pipeline-contracts.md`), Rust 런타임 bin/(install.sh 가 빌드), `claude`·`codex`·`jq`·`uuidgen`·`envsubst` 설치·로그인(native Agent 역할은 `feature_native_agent.sh` 훅 등록), 저장소 루트에서 실행.
 
 ```bash
 bash <skill_dir>/scripts/feature-run.sh --feature <id>                        # 처음이든 재실행이든 항상 이 형태
@@ -61,7 +61,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 
 
 - **worktree 기준.** 러너가 `--feature <id>` 로 전용 worktree(`<저장소 옆>/<repo>-feature-<id>`, branch `feature/<id>`)를 정한다. request.txt·초안·원장과 `.agent-work/` 는 전부 **그 worktree 안에서만** 다룬다(경로: 로그의 `피처 worktree:` 줄).
 - 흐름: `preflight → design 합의 → impl 합의 → worker(unit 직렬) → review → verify → done`. 재실행은 항상 같은 명령이고 재개 지점은 러너가 고른다.
-- 러너를 다른 명령·heredoc 과 한 줄로 묶지 않고, `feature-live` 를 직접 실행하지 않는다. 백그라운드 러너엔 `runner-watch.sh <worktree>` 를 함께 띄운다(STALL 은 실패 확정 아님). 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM, 같은 명령으로 재실행.
+- 러너를 다른 명령·heredoc 과 한 줄로 묶지 않고, `feature-live` 를 직접 실행하지 않는다. 정체 진단이 필요하면 `runner-watch.sh <worktree>` 를 함께 띄운다(STALL 은 실패 확정 아님). 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM, 같은 명령으로 재실행.
 
 ## 종료 상태별 다음 행동 (요약 — 행동 전 위 표의 파일을 읽는다)
 
@@ -74,12 +74,13 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 
 | 3 | `NEED_DOCS` `IMPL_DOCS_MISSING` | `--contract-draft` 초안에 구현 계약 작성 → 재실행 |
 | 3 | `NEED_DOCS` `CONTRACT_DRAFT_INVALID`/`CONTRACT_INVALID`/`DECISION_JOURNAL_INVALID` | 진단대로 초안·자기 새 원장 줄을 고침 → 재실행 |
 | 2 | `NEED_USER` `ASK_USER`/`DEADLOCK`/`MAX_ROUNDS`(합의) | 모든 blocker 를 그대로 전달 → `ESCALATION` link 답 append → 재실행 |
-| 2 | `NEED_USER` `REVIEW_ESCALATION` | 이슈마다 FIX/DISPUTE/CONTRACT_CHANGE/STOP 질문 → 템플릿 → `--review-resolution <파일>` |
+| 2 | `NEED_USER` `REVIEW_ESCALATION` | 이슈마다 FIX/DISPUTE/CONTRACT_CHANGE/STOP/ACCEPT_CURRENT 질문 → 템플릿 → `--review-resolution <파일>` |
 | 2 | `NEED_USER` `UNDECIDED`/`REVIEW_DOC_GAP` | 미결정을 그대로 전달 → link 답 append + approach DEC 최소 동기화 → 재실행 |
 | 2 | `NEED_USER` `CONTRACT_TAMPERED`/`DECISION_JOURNAL_TAMPERED`/`REQUEST_SOURCE_CHANGED`/`LEGACY_FEATURE_CONTRACT`/`DESIGNER_CANDIDATE_REJECTED`/`UNIT_TEST_COMMAND_INVALID` | 보고 후 사용자 결정. 자동 복구·원복 없음 |
 | 2 | `NEED_USER` 그 밖(`DOC_GAP_*`·`SCOPE_*`·`UNIT*`·`WORKER_*`·`REVIEW_OUTPUT_INVALID`·`*_CHECK_*`·`RISK_VERIFY_*` 등) | detail 을 보고하고 멈춘다. 되돌릴지·보존할지·재시작할지는 사용자가 정한다 |
-| 42 | `NATIVE_AGENT_REQUIRED` | 실패도 질문도 아니다. `references/native-agent.md` 대로 dispatch 한 줄을 `Agent`/`SendMessage` 에 **한 번** 넘기고, 완료 알림 뒤 같은 명령 재실행 |
-| 1 | `ENV_ERROR` | 원인 확인 후 재실행(`NODE_UNAVAILABLE`·`CONTRACT_CODEC_INTEGRITY` 포함). 진행 금지 |
-| `--finalize` 0/2/1 | `FINALIZED` / `FINALIZE_CONFLICT`·`APPLIED_CLEANUP_INCOMPLETE` / 거부 | 결과 보고. 충돌은 자동 해결하지 않고 사용자에게 |
+| 42 | `NATIVE_AGENT_REQUIRED` | 실패도 질문도 아니다. `references/native-agent.md` 대로 dispatch 한 줄을 `Agent`/`SendMessage` 에 **한 번** 넘긴다. 결과 뒤 재개는 러너 감시자가 하고 `[FEATURE-CONTINUATION]` 으로 알린다 |
+| 1 | `ENV_ERROR` | 원인 확인 후 재실행(`RUNTIME_ARTIFACT_INVALID` 포함). 진행 금지 |
+| 0 | `USER_ACCEPTED_UNAPPROVED` | DONE 아님(리뷰 미승인 수용). `references/done-finalize.md` |
+| `--finalize` 0/2/1 | `FINALIZED` / `FINALIZE_*`·`APPLY*_INCOMPLETE` / 거부 | 결과 보고. 자동 해결 없이 사용자에게(`references/done-finalize.md`) |
 
 정확한 답 형식, 재합의가 생략되는 조건, reason 별 복구 절차는 `references/exit-states-resume.md` 의 해당 절이 기준이다.

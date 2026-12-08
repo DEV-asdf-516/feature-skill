@@ -388,12 +388,14 @@ bounded_group_run() {
 }
 
 # test_outcome_classify — 직전 bounded_group_run 결과(BOUNDED_*)를 한 회차의 결과 하나로 정한다(targeted test·최종 verify 공용, 로그 문자열은 보지 않는다).
-# TEST_OUTCOME: PASS|FAIL|TIMEOUT|INCONCLUSIVE · TEST_OUTCOME_CAUSE: watchdog|exit_124|exit_125|signal|빈 값
+# TEST_OUTCOME: PASS|FAIL|TIMEOUT|INCONCLUSIVE · TEST_OUTCOME_CAUSE: watchdog|exit_124|exit_125|exit_126|exit_127|signal|빈 값
 test_outcome_classify() {
   TEST_OUTCOME_CAUSE=""
   if [ "$BOUNDED_TIMED_OUT" = 1 ] || [ "$BOUNDED_GROUP_CLEANUP" = left ]; then TEST_OUTCOME=TIMEOUT; TEST_OUTCOME_CAUSE=watchdog
   elif [ "$BOUNDED_EXIT_CODE" -eq 124 ]; then TEST_OUTCOME=TIMEOUT; TEST_OUTCOME_CAUSE=exit_124
   elif [ "$BOUNDED_EXIT_CODE" -eq 125 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE=exit_125
+  # 126·127 = 명령을 실행하지 못함(권한·미설치·경로) — 환경 문제다. 정적 검사 엔진의 COMMAND_NOT_RUNNABLE 과 같게, 코드 수정 턴으로 보내지 않는다
+  elif [ "$BOUNDED_EXIT_CODE" -eq 126 ] || [ "$BOUNDED_EXIT_CODE" -eq 127 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE="exit_$BOUNDED_EXIT_CODE"
   elif [ "$BOUNDED_EXIT_CODE" -ge 129 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE=signal
   elif [ "$BOUNDED_EXIT_CODE" -eq 0 ]; then TEST_OUTCOME=PASS
   else TEST_OUTCOME=FAIL

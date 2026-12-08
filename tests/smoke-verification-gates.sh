@@ -24,6 +24,8 @@
 #        첫 unit 이 만들 파일(그 unit 의 scope 안)만 유예하고, 만들어지지 않으면 그 unit 의 검사에서 멈춘다
 #   (U11f 보강) 수정자가 검사한 코드를 고치면 다음 리뷰어 호출 **전에** 검사만 다시 — 위반이면 두 번째 리뷰어를 부르지 않는다
 #   (U6 보강) 읽기 전용 위반 뒤 다른 파일을 더 고쳐도 차단 유지 / index 를 되돌리기 전의 재실행은 통과하지 못한다  (U8 보강) 재개가 앞선 targeted test 로그를 덮어쓰지 않는다
+# 기준선 사전 검사(선택):
+#   B1~B4. BASELINE_CHECK=1 — 워커 전 기준선 TEST_CMD→LINT_CMD. 실패·검사 불가·부산물 → 모델 0회 NEED_USER(부산물 보존), 통과 → 종전 흐름
 # 위험도별 추가 검증:
 #   R2. LOW → 추가 검사 없이 통과 / R3. HIGH → 프로젝트가 정한 추가 검사 실행 / R4. 위반이 남으면 TEST_CMD·DONE 차단, 재실행도 모델 0회(무한 재시도 없음)
 #   R5. 위반 → 기존 worker-fix → 리뷰어 재승인 → 재검증 → DONE / R6. UNKNOWN·결과 없음·needs_human 은 LOW 로 간주하지 않는다
@@ -38,6 +40,7 @@
 #   D15. native 요청 중 원본 저장소 변경 경고(native-agent/origin-changes.jsonl)는 failure_analysis 의 NATIVE_ORIGIN_CHANGED 로 집계된다
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 unset NTFY_TOPIC NTFY_TOKEN   # 사용자 셸의 알림 설정이 DONE 사례에서 실제 발송으로 이어지지 않게 한다(D 사례만 mock curl 로 명시 설정)
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
@@ -285,6 +288,33 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "$BASE_SEQ" ] || fail "U1: 설정 줄이 없는 기존 config.sh 에서 종전 흐름이 아님(exit $rc): $(seq_all)"
 cp "$TMP/config.keep" "$CFG"
 pass "U1: 미설정(빈 값·설정 줄 없는 기존 config) — 종전 흐름 그대로, '생략' 로그, 실행 기록 없음, 보고서는 SKIPPED"
+
+# ===================== 기준선 사전 검사(선택, goal 71 R30) =====================
+# ===== B1~B4: BASELINE_CHECK=1 — 워커 진입 전 기준선에서 TEST_CMD→LINT_CMD, 실패·검사 불가·부산물은 모델 0회로 멈춘다 =====
+reset_tree; cp "$CFG" "$TMP/config.baseline"; set_cfg BASELINE_CHECK 1
+rm -f .agent-work/baseline-check.json; flag fail-full-test
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = BASELINE_CHECK_FAILED ] && [ "$(llm)" -eq 0 ] && [ "$(seq_all)" = "full-test" ] \
+  || fail "B1: 기준선 실패에서 모델 0회 BASELINE_CHECK_FAILED 기대(exit $rc, $(reason), 호출 $(seq_all))"
+[ "$(jq -r .status .agent-work/baseline-check.json)" = FAIL ] || fail "B1: 기준선 검사 기록이 FAIL 이 아님"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(seq_all)" = "full-test|full-lint|$BASE_SEQ" ] \
+  || fail "B2: 기준선 통과 뒤 종전 흐름 기대(exit $rc, $(status), 호출 $(seq_all))"
+jq -e '.status == "PASS" and (.tree|type) == "string"' .agent-work/baseline-check.json >/dev/null || fail "B2: 기준선 PASS 기록 없음"
+reset_tree; rm -f .agent-work/baseline-check.json
+set_cfg LINT_CMD "echo generated > src/generated.txt"
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = BASELINE_CHECK_BYPRODUCT ] && [ "$(llm)" -eq 0 ] && [ "$(cat src/generated.txt)" = generated ] \
+  || fail "B3: 검사 부산물에서 모델 0회 BASELINE_CHECK_BYPRODUCT·부산물 보존 기대(exit $rc, $(reason))"
+rm -f src/generated.txt; cp "$TMP/config.baseline" "$CFG"; set_cfg BASELINE_CHECK 1; rm -f .agent-work/baseline-check.json
+set_cfg TEST_CMD "exit 127"
+b4_tree="$(source .claude/skills/feature/scripts/lib/bootstrap.sh && snapshot_worktree_tree)" || fail "B4: 전제 tree 계산 실패"
+jq -n --arg t "$b4_tree" '{status:"PASS", tree:$t, test_cmd:"old-test", lint_cmd:"old-lint"}' > .agent-work/baseline-check.json
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = BASELINE_CHECK_INCONCLUSIVE ] && [ "$(llm)" -eq 0 ] \
+  || fail "B4: 검사 불가(exit 127)에서 모델 0회 BASELINE_CHECK_INCONCLUSIVE 기대(exit $rc, $(reason))"
+cp "$TMP/config.baseline" "$CFG"; rm -f .agent-work/baseline-check.json .agent-work/baseline-check/*
+pass "B1~B4: BASELINE_CHECK=1 — 기준선 실패·검사 불가·부산물은 워커 전에 모델 0회로 멈추고(부산물 보존), 통과하면 종전 흐름, 기본값(0)은 실행 안 함(U1)"
 
 # ===================== 검사 설정 요약 · 필수 검사 =====================
 # ===== C1: 첫 모델 호출 전에 유효 설정 한 줄 — 미설정은 SKIPPED, 필수 없음 =====
@@ -774,7 +804,8 @@ NTFY_TOPIC=smoke-topic NTFY_CURL_BIN="$TMP/bin/curl-mock" bash "$RUN" > "$TMP/ru
 [ "$(calls ntfy)" -eq 1 ] || fail "D12: 완료 알림이 1회가 아님: $(calls ntfy)"
 REPORT=.agent-work/post-run-report.json
 [ -f "$REPORT" ] || fail "D1: DONE 뒤 보고서가 없음"
-jq -e --arg fp "$(cat .agent-work/approved.fingerprint)" '.version==3 and .status=="DONE" and .source_fingerprint==$fp and (.generated_at|type)=="string"
+jq -e --arg fp "$(cat .agent-work/approved.fingerprint)" '.version==4 and .status=="DONE" and .source_fingerprint==$fp and (.generated_at|type)=="string"
+  and .outcome.review_status=="APPROVED" and .outcome.user_acceptance=="NOT_APPLICABLE" and .source_acceptance=="ABSENT"
   and (.cost_summary|type)=="object" and (.verification_summary|type)=="object" and (.failure_analysis|type)=="array" and (.rule_candidates|type)=="array"' "$REPORT" >/dev/null \
   || fail "D1: 보고서 구조 불일치: $(jq -c 'keys' "$REPORT")"
 grep -q '사후 분석 보고서: .agent-work/post-run-report.json' "$TMP/run.log" || fail "D1: 로그에 보고서 경로가 없음"

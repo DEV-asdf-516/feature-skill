@@ -5,7 +5,8 @@
 #   bash tests/run-smokes.sh                 전부(tests/smoke-*.sh + install-smoke.sh + validator-fixture-smoke.py)
 #   bash tests/run-smokes.sh -j 4 native     이름에 'native' 가 들어간 것만, 동시에 4개
 # 각 스모크는 자기 임시 저장소를 쓰므로 서로 독립이다. 직렬로 약 20분 걸리는 것을 동시에 돌린다.
-# NTFY_TOPIC 은 미설정 사례를 깨므로 지우고 실행한다. 로그는 스모크별 파일로 남기고, 실패한 것은 끝 20줄을 보여 준다.
+# 스모크를 띄우기 전에 rust/ 를 한 번 검사·빌드해 Rust 런타임을 스테이징한다(cargo 필요 — 아래 'Rust 런타임' 절). 중첩 실행은 바깥 실행의 런타임을 쓴다.
+# 호출 쪽의 NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 지우고 실행한다(실제 알림·판정 오염 방지). 로그는 스모크별 파일로 남기고, 실패한 것은 끝 20줄을 보여 준다.
 # 스모크마다 SMOKE_TIMEOUT_SEC(초, 기본 1200) 한도를 두고, 넘은 스모크는 프로세스 그룹째 끝내 TIMEOUT 으로 적는다.
 # 끝낼 때(한도 초과·신호)는 그룹에 TERM 을 보내고 그룹이 빠지기를 CLEANUP_GRACE_TICKS(0.1초 단위, 감싸는 실행기가 물려준 정리 예산 — 없으면 50 = 5초)만큼 기다린 뒤 KILL 한다.
 # 스모크에는 그 절반(최소 1)을 CLEANUP_GRACE_TICKS 로 물려준다 — 스모크가 부른 중첩 실행기(이 실행기든 러너의 bounded_group_run 이든)가 바깥보다 먼저 자기 그룹을 정리하게 하는
@@ -57,12 +58,16 @@ run_one() { # test-path logs-dir timeout-sec grace-ticks
   name="$(basename "$1")"; log="$2/$name.log"; rec="$2/pgids/$name"; marker="$2/$name.timeout"; unowned="$2/$name.unowned"
   s="$(date +%s)"; child_grace=$(( $4 / 2 )); [ "$child_grace" -ge 1 ] || child_grace=1
   case "$t" in *.py) interp=python3;; esac
+  # 스모크가 물려받으면 실제 외부 호출·판정 오염이 되는 호출 쪽 변수를 지운다: 알림(NTFY_* 전부 — 주제·서버·토큰·curl 경로),
+  # 메인 Claude Code 세션(CLAUDE_PID), 모델·effort 강제. 필요한 스모크는 자기 값을 명시한다. (run_one 은 xargs 가 띄운 새 셸에서 돈다 — 여기서 계산한다)
+  local v unset_args=()
+  for v in $(compgen -v NTFY_) CLAUDE_PID CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL; do unset_args+=(-u "$v"); done
   # 스모크를 자기 프로세스 그룹(pgid = 스모크 pid)에서 띄운다 — 스모크가 남긴 자식까지 그룹 단위로 끝내기 위해서다(fast-check.sh 와 같은 방식).
   # 서브셸이 자기 pid 를 먼저 게시하고 정지 표식을 확인한 뒤에만 스모크로 exec 한다 — 표식이 있으면 아무것도 하지 않고 끝난다.
   # 게시에 실패하면 스모크를 실행하지 않고 게시 실패 표식만 남긴다(아래에서 결과 줄 없이 MISSING 으로 집계된다).
   case "$-" in *m*) monitor_was_on=1;; esac
   set -m
-  ( publish_self "$rec.group" || { : > "$unowned"; exit 1; }; [ ! -e "$2/stop" ] || exit 0; exec env -u NTFY_TOPIC CLEANUP_GRACE_TICKS="$child_grace" "$interp" "$t" ) > "$log" 2>&1 < /dev/null &
+  ( publish_self "$rec.group" || { : > "$unowned"; exit 1; }; [ ! -e "$2/stop" ] || exit 0; exec env "${unset_args[@]}" CLEANUP_GRACE_TICKS="$child_grace" "$interp" "$t" ) > "$log" 2>&1 < /dev/null &
   cmd_pid=$!
   [ "$monitor_was_on" = 1 ] || set +m
   # 감시자: 자기 pid 를 게시하고 표식을 확인한 뒤, 한도가 지나면 표식을 남기고 그룹에 TERM, 그룹이 빠지기를 유예(grace-ticks × 0.1초)만큼 기다린 뒤 KILL. 표준 입출력을 끊어 xargs·tee 파이프를 붙잡지 않는다.
@@ -174,6 +179,23 @@ trap 'on_signal 143' TERM
 
 tests="$(list "$@")"
 [ -n "$tests" ] || { echo "실행할 스모크가 없다(패턴: $*)" >&2; exit 1; }
+# Rust 런타임: 실행마다 한 번 rust/ 에서 fmt·clippy·test·release 빌드를 하고, install.sh 와 같은 스테이징·검증 코드로 소스 스킬의 bin/ 에 둔 뒤
+# FEATURE_SMOKE_RUNTIME_DIR 로 스모크에 넘긴다(스모크는 빌드하지 않고 tests/runtime-fixture.sh 로 이 런타임을 쓴다). 바깥 run-smokes 가 이미 넘겼으면 다시 빌드하지 않는다.
+# cargo·스테이징·검증이 실패하면 어떤 스모크도 시작하지 않고 exit 1.
+if [ -z "${FEATURE_SMOKE_RUNTIME_DIR:-}" ]; then
+  source "$ROOT/.claude/skills/feature/scripts/lib/runtime-artifact.sh" || exit 1
+  command -v cargo > /dev/null 2>&1 || { echo "cargo 없음 — Rust toolchain(rustup)을 설치하고 PATH 에 cargo 를 둔 뒤 다시 실행하라(예: . \"\$HOME/.cargo/env\"). 스모크를 실행하지 않는다" >&2; exit 1; }
+  for cargo_step in "fmt --all -- --check" "clippy --locked --all-targets -- -D warnings" "test --locked" "build --locked --release"; do
+    echo "rust/: cargo $cargo_step"
+    # shellcheck disable=SC2086 # 단계 문자열을 인자로 나눈다
+    (cd "$ROOT/rust" && cargo $cargo_step) > "$LOGS/cargo.log" 2>&1 \
+      || { cat "$LOGS/cargo.log"; echo "cargo $cargo_step 실패 — 스모크를 실행하지 않는다" >&2; exit 1; }
+  done
+  runtime_artifact_stage_build "$ROOT/rust" "$ROOT/.claude/skills/feature/bin" && runtime_artifact_verify "$ROOT/.claude/skills/feature/bin" \
+    || { echo "Rust 런타임 스테이징·검증 실패: $RUNTIME_ARTIFACT_DETAIL — 스모크를 실행하지 않는다" >&2; exit 1; }
+  FEATURE_SMOKE_RUNTIME_DIR="$ROOT/.claude/skills/feature/bin"
+  export FEATURE_SMOKE_RUNTIME_DIR
+fi
 # 알파벳 순으로 넘기면 오래 걸리는 스모크가 늦게 시작해 혼자 꼬리를 늘린다 — 직전 실행 시간이 긴 것부터(기록 없는 새 스모크는 맨 앞) 넘긴다
 TIMINGS="$ROOT/.agent-work/smoke-timings.tsv"
 tests="$(printf '%s\n' "$tests" | awk -v f="$TIMINGS" 'BEGIN { while ((getline l < f) > 0) { split(l, a, "\t"); t[a[1]] = a[2] } }

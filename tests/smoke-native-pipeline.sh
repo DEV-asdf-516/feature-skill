@@ -17,9 +17,11 @@
 #       정상 판정(ACCEPT/REJECT/DEFER)·판정 없음은 수용되고 원장에 DISPOSITION 으로 붙는다.
 # 계약 fixture: unit 01-core(IMP-001·DEC-001 — evidence src/a.txt:L1-L2, src/a.txt) — tests/contract-fixture.sh
 #   P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false) 과 기록의 Agent 불일치 → Round 2 참조 전문 / 전문 / 생략 / 전문, 전달 기록은 실제 Agent ID·압축 상태에 결속, 재실행 pass 수용.
+#   P9. R22(goal 71) — 워커 요청 PREPARED·RESULT_READY 위에 재합의가 필요한 결정 → NATIVE_PENDING_CONTRACT_STALE(요청 보존·재합의 우회 없음), 되돌리면 같은 요청이 이어짐.
 # R21(codex resume thread id·marker)은 이 변경이 건드리지 않는 codex 경로다 — tests/smoke-codex-resume.sh 가 그대로 본다.
 # =============================================================
 set -u
+export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-pipeline-$$"
@@ -449,5 +451,39 @@ run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P8: DONE 이 아님 (rc $R
   || fail "P8: 리뷰 결정이 합의 지문·unit 완료 기록을 바꿈"
 [ "$(role_reqs 'VALIDATOR|WORKER|DESIGNER')" = "$vw_before" ] && [ ! -s "$CLI_LOG" ] || fail "P8: 결정 뒤 검증자·디자이너·워커 요청 또는 CLI 호출이 생김"
 pass "P8. native 리뷰 교착 → --review-resolution FIX → 새 attempt 수정자(42, 결과 없는 재실행은 같은 요청), 수정자 Agent 의 원장 변조 불수용 → 복구 뒤 새 리뷰어 → DONE, 계약 불변"
+
+# ================= P9. R22 — 남은 native 워커 요청 위에서 재합의가 필요한 계약 변경 =================
+# 워커 요청이 RESULT_READY·PREPARED 인 채 design 결정(scope=design)이 원장에 붙으면 design PASS 가 무효다. 러너는 그 요청으로 stage 를 올리지 않고 멈춘다 —
+# 옛 계약의 요청을 다시 내거나 결과를 받지 않고, 재합의 검증자도 부르지 않는다(요청 state 보존, 재실행도 같은 사유). 원장은 append-only 라 되돌릴 수 없으므로
+# 정식 경로는 사용자 결정 뒤 discard → 재실행이고, 그때 design 부터 다시 합의한다.
+p9_stale() { # name want-state ud-id
+  contract_fixture_decision "$TMP/repo" "$3" design || fail "$1: 픽스처 결정 추가 실패"
+  local id n; id="$(req_get '.request_id')"; n="$(req_count)"
+  for pass_no in 1 2; do
+    : > "$CLI_LOG"; run
+    [ "$RC" = 2 ] && [ "$(reason)" = NATIVE_PENDING_CONTRACT_STALE ] || fail "$1(실행 $pass_no): 재합의가 필요한 변경 뒤 NATIVE_PENDING_CONTRACT_STALE 로 멈추지 않음 (rc $RC, $(status) / $(reason))"
+    [ "$(req_get '.request_id')" = "$id" ] && [ "$(req_get '.state')" = "$2" ] && [ "$(req_count)" = "$n" ] && [ ! -s "$CLI_LOG" ] \
+      || fail "$1(실행 $pass_no): 요청이 바뀌거나 새 요청·CLI 호출이 생김 ($(req_get '.request_id') $(req_get '.state'), 요청 $n→$(req_count)개)"
+    ! grep -q 'FEATURE-NATIVE-DISPATCH' "$TMP/run.log" || fail "$1: 무효 합의 위에서 dispatch 안내가 나옴"
+  done
+}
+p9_rediscuss() { # name — discard 뒤 재실행은 design 검증자부터
+  ( bash .claude/skills/feature/scripts/native-agent-bridge.sh discard "$(req_get '.request_id')" ) > "$TMP/discard.log" 2>&1 || { cat "$TMP/discard.log"; fail "$1: discard 실패"; }
+  run; expect_req VALIDATOR "|design-validator-round-01" NEW "$1/discard 뒤 재합의"
+}
+reset_pipeline_state
+run; expect_req WORKER "01-core|worker" NEW "P9/워커"
+SIM_SIDE='echo "worker line" >> src/a.txt' sim_agent "$DONE_JSON" || fail "P9: 워커 dispatch 실패"
+p9_stale "P9/RESULT_READY" RESULT_READY UD-900
+[ ! -f .agent-work/usage.jsonl ] || [ "$(jq -sr '[.[] | select(.role=="WORKER")] | length' .agent-work/usage.jsonl)" = 0 ] || fail "P9: 무효 합의 위에서 워커 결과가 소비됨"
+git checkout -q -- src   # 사용자 결정: 그 결과를 버린다 — discard 는 작업 트리가 호출 전 tree 일 때만 받는다
+p9_rediscuss "P9/RESULT_READY"
+sim_agent "$PASS_JSON" || fail "P9: design 재합의 dispatch 실패"
+run; expect_req VALIDATOR "|impl-validator-round-01" NEW "P9/impl 재합의"
+sim_agent "$PASS_JSON" || fail "P9: impl 재합의 dispatch 실패"
+run; expect_req WORKER "01-core|worker" NEW "P9/재합의 뒤 워커"
+p9_stale "P9/PREPARED" PREPARED UD-901
+p9_rediscuss "P9/PREPARED"
+pass "P9. R22 — 워커 요청 RESULT_READY·PREPARED 위의 design 결정 → NATIVE_PENDING_CONTRACT_STALE(요청·state 보존, 재실행도 같은 사유, dispatch·검증자·CLI·결과 소비 0), 사용자 discard 뒤 design 부터 재합의"
 
 echo "[SMOKE OK] native pipeline"

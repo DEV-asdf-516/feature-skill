@@ -14,7 +14,7 @@ Claude Code용 다중 에이전트 합의 파이프라인 스킬.
 
 | 값 | 실행 | 비고 |
 |---|---|---|
-| `native` (기본값) | 현재 대화형 메인 Claude Code 세션의 네이티브 Agent(`.claude/agents/feature-<역할>.md`) | `claude -p` 0회. Shell 이 요청을 발행하고 exit 42(`NATIVE_AGENT_REQUIRED`)로 돌아오면 메인이 dispatch 한 줄로 `Agent`/`SendMessage` 를 호출하고 같은 명령을 재실행한다. 훅(`feature_native_agent.sh`)이 전사에서 캡처한 원문만 Shell 이 검증·수용한다. 모델 이름과 어긋나는 `<ROLE>_CLI` 재정의는 오류다 |
+| `native` (기본값) | 현재 대화형 메인 Claude Code 세션의 네이티브 Agent(`.claude/agents/feature-<역할>.md`) | `claude -p` 0회. Shell 이 요청을 발행하고 exit 42(`NATIVE_AGENT_REQUIRED`)로 돌아오면 메인이 dispatch 한 줄로 `Agent`/`SendMessage` 를 호출한다. 결과가 준비되면 러너가 exit 42 전에 띄운 감시자(`scripts/native-continuation.sh`)가 같은 피처를 자동으로 재개하고, 결과는 `asyncRewake` 훅(`feature_native_wake.sh`)·다음 입력 알림(`feature_continuation_notice.sh`)이 메인에 전달한다. 훅(`feature_native_agent.sh`)이 전사에서 캡처한 원문만 Shell 이 검증·수용한다. 모델 이름과 어긋나는 `<ROLE>_CLI` 재정의는 오류다 |
 | `legacy_cli` | 종전의 `claude -p` | 이미 `claude -p` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀용 |
 
 - 현재 상태(2026-11-23): 다섯 역할 모두 native 인계가 연결돼 있고 mock 스모크 세 개를 통과한다 — `tests/smoke-native-bridge.sh`(브리지·훅 계약), `tests/smoke-native-worker.sh`(워커: unit 직렬·test-fix·verify worker-fix·세대 교체·결과 불확실), `tests/smoke-native-pipeline.sh`(설정은 다섯 역할 전부 native 지만 이 종단 시나리오가 실제로 호출하는 역할은 검증자·워커·리뷰어·수정자 넷이다 — 검증자가 PASS 하므로 디자이너 호출이 없다: 합의 → 워커 → check-fix → 리뷰어 → 수정자 → 종결 리뷰 → DONE, 리뷰 출력 계약 위반, 리뷰어 DOC_GAP → review-gap 워커, 수정자 실행 중 계약 정본·원장·리뷰 JSON 변경과 disposition 파일 위반의 불수용. native 디자이너는 `smoke-native-bridge.sh` 의 합의 루프 사례(BLOCK → 디자이너 → PASS)가 검증한다 — 다섯 역할을 한 번에 도는 단일 종단 사례는 없다). 기본값은 `native` 다(2026-11-23 전환). `claude -p` 어댑터를 검증하는 기존 스모크는 `CLAUDE_BACKEND="legacy_cli"` 를 명시해 고정한다. 이미 설치된 프로젝트의 `config.sh` 는 install 이 덮어쓰지 않으므로 그쪽 값이 그대로 유지된다. `CLAUDE_BACKEND` 줄이 없거나 빈 값이면 `native` 다(2026-12-01 변경 — 그전에는 `legacy_cli`). `legacy_cli` 는 명시했을 때만이다.
@@ -27,7 +27,7 @@ Claude Code용 다중 에이전트 합의 파이프라인 스킬.
 
 | 값 | 실행 | 비고 |
 |---|---|---|
-| `app_server` (기본값) | 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄워 thread/turn 을 관리한다(`scripts/codex-app-server.sh` + `codex-app-server.mjs`) | `codex exec` 0회. 로컬 codex 바이너리와 기존 codex 인증·설정을 그대로 쓰고 Node.js 18+ 가 추가로 필요하다(외부 패키지·daemon·네트워크 listener 없음). 실패해도 `codex exec` 로 자동 대체하지 않는다 |
+| `app_server` (기본값) | 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄워 thread/turn 을 관리한다(`scripts/codex-app-server.sh` + 설치된 Rust 실행 파일 `bin/feature-codex-app-server`) | `codex exec` 0회. 로컬 codex 바이너리와 기존 codex 인증·설정을 그대로 쓴다(Node.js·daemon·네트워크 listener 없음). 실패해도 `codex exec` 로 자동 대체하지 않는다 |
 | `legacy_exec` | 종전의 `codex exec` / `codex exec resume` | 이미 `codex exec` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀용. 명시했을 때만 쓰인다 — `CODEX_BACKEND` 줄이 없거나 빈 값이면 `app_server` 다(2026-12-01 변경) |
 
 - native Agent 와 달리 exit 42 가 없다 — Shell 이 자식 프로세스를 직접 띄우므로 Codex 역할 호출은 한 번의 러너 실행 안에서 끝난다. 호출 1회 = 프로세스 1개 = turn 1개이고, 이어지는 것은 codex 가 저장하는 thread 다(수용된 key 는 세션 원장의 thread id 로만 `thread/resume`).
@@ -119,12 +119,14 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 | 2 | `NEED_USER` | `TEST_RETRIES_EXHAUSTED` / `APPROVAL_STALE_REPEATED` / 범위·기준선(`SCOPE_*`, `FOREIGN_WORKTREE_CHANGE`) / 구현 단위(`UNITS_MANIFEST_CHANGED` / `UNIT_SCOPE_VIOLATION` / `UNIT_TEST_RETRIES_EXHAUSTED`) / `WORKER_OUTCOME_UNCERTAIN`(워커가 변경을 만든 뒤 유효 결과 없이 non-zero — 자동 재호출·원복 없음, 호출 전 tree 로 복구 후 재실행) / `DESIGNER_SCOPE_VIOLATION`(디자이너가 합의 문서 밖 source 를 변경 — 검증자로 넘기지 않고 fail-closed) |
 | 2 | `NEED_USER` | `FAST_CHECK_RETRIES_EXHAUSTED`(프로젝트 빠른 검사의 규칙 위반이 워커 자동 수정 한도 뒤에도 남음 — 리뷰어 0회, 직접 고친 뒤 재실행하면 검사부터) / `FAST_CHECK_ERROR`(검사 실행 오류: 도구 누락·타임아웃·해석 불가 종료 코드·읽기 전용 위반 — 자동 수정 없음). 아래 "프로젝트 빠른 검사" |
 | 2 | `NEED_USER` | `UNIT_CHECK_RETRIES_EXHAUSTED` / `UNIT_CHECK_ERROR` / `UNIT_CHECK_STALE_VIOLATION`(unit 별 정적 검사) · `RISK_VERIFY_RETRIES_EXHAUSTED` / `RISK_VERIFY_ERROR` / `RISK_VERIFY_NEEDS_USER`(리뷰 승인 뒤 위험도별 추가 검증 — 위험도 UNKNOWN·사람 확인 요구 포함). 아래 "검증 게이트" |
-| 2 | `NEED_USER` | `REVIEW_ESCALATION`(구현 리뷰 `DEADLOCK`/`MAX_ROUNDS` — 합의 단계 에스컬레이션과 다른 상태): 리뷰 결정은 계약 결정이 아니므로 원장 `decisions.jsonl` 에 쓰지 않는다. 러너가 남긴 `review-escalation-resume.json`·템플릿에 이슈마다 `FIX`/`DISPUTE`(근거 필수)/`CONTRACT_CHANGE`/`STOP` 을 적어 `--feature <id> --review-resolution <파일>` 로 넘기면 러너가 검증해 원장(`review-resolutions.jsonl`)에 수용하고, FIX 는 수정자부터·DISPUTE 만이면 리뷰어부터 새 attempt 로 잇는다 — 검증자·디자이너·완료 unit 워커 0회, 합의·unit 계약 지문 불변. `CONTRACT_CHANGE` 는 기존 재합의 경로. 잘못된 답·낡은 답·대기 중 source/계약 변경은 모델 0회로 거부(`REVIEW_RESOLUTION_INVALID`/`_STALE`/`REVIEW_CONTRACT_CHANGE_PENDING`/`REVIEW_RESOLUTION_TAMPERED`) |
+| 2 | `NEED_USER` | `REVIEW_ESCALATION`(구현 리뷰 `DEADLOCK`/`MAX_ROUNDS` — 합의 단계 에스컬레이션과 다른 상태): 리뷰 결정은 계약 결정이 아니므로 원장 `decisions.jsonl` 에 쓰지 않는다. 러너가 남긴 `review-escalation-resume.json`·템플릿에 이슈마다 `FIX`/`DISPUTE`(근거 필수)/`CONTRACT_CHANGE`/`STOP`/`ACCEPT_CURRENT`(리뷰 승인 없이 지금 코드 수용 — 전 이슈 함께) 를 적어 `--feature <id> --review-resolution <파일>` 로 넘기면 러너가 검증해 원장(`review-resolutions.jsonl`)에 수용하고, FIX 는 수정자부터·DISPUTE 만이면 리뷰어부터 새 attempt 로 잇는다 — 검증자·디자이너·완료 unit 워커 0회, 합의·unit 계약 지문 불변. `CONTRACT_CHANGE` 는 기존 재합의 경로. 잘못된 답·낡은 답·대기 중 source/계약 변경은 모델 0회로 거부(`REVIEW_RESOLUTION_INVALID`/`_STALE`/`REVIEW_CONTRACT_CHANGE_PENDING`/`REVIEW_RESOLUTION_TAMPERED`) |
 | 2 | `NEED_USER` | `REVIEW_OUTPUT_INVALID`: 리뷰어 출력이 계약(스키마 → 버전 → origin/`fix_ref` → verdict 일관성)에 어긋남 — 승인도 수정 요청도 아니고 수정자는 호출되지 않는다. 원본·진단·입력 지문은 `reviews/invalid-review.json`. 그대로 재실행하면 리뷰어 0회로 같은 진단, 새 리뷰는 `--new-review-attempt` 로만 |
 | 2 | `NEED_USER` | `UNIT_CONTRACT_IMPACT_REQUIRED`(전역 입력 변경·스냅샷 없는 과거 unit·해석 불가 references — `unit-contract-impact.json` 으로 영향 unit 확정. 확정 파일은 러너가 내준 `target_fingerprint`(판단 당시 계약 지문)를 들고, 확정 뒤 계약이 또 바뀌면 적용되지 않고 다시 멈춘다) / `UNIT_CONTRACT_STALE`(완료 확정·review/verify/DONE 진입 직전에 계약 변경이 드러남 — 재실행하면 stale unit 부터 변경 계약으로 다시 돈다) |
 | 1 | `ENV_ERROR` | CLI·환경 오류(결과 JSON 자체가 없는 CLI 실패 포함 — codex resume 이면 marker 가 남아 다음 실행도 모델 0회로 멈춘다) |
 
-`DONE` 뒤 별도 명령 `--feature <id> --finalize`(사용자 승인 뒤에만, 아래 "사용")의 종료 코드는 0 `FINALIZED`(또는 already finalized) / 2 `FINALIZE_CONFLICT`·`APPLIED_CLEANUP_INCOMPLETE`(사용자 확인) / 1 거부·오류(원본·worktree 불변) 다.
+`DONE` 뒤 별도 명령 `--feature <id> --finalize`(사용자 승인 뒤에만, 아래 "사용")의 종료 코드는 0 `FINALIZED`(또는 already finalized) / 2 `FINALIZE_CONFLICT`·`FINALIZE_MERGE_FAILED`·`FINALIZE_MERGE_UNVERIFIED`·`APPLY_INCOMPLETE`·`APPLIED_CLEANUP_INCOMPLETE`(사용자 확인) / 1 거부·오류(원본·worktree 불변) 다.
+`ACCEPT_CURRENT` 가 수용되면 러너가 모델 없이 최종 검사만 돌려 통과 시 exit 0 `USER_ACCEPTED_UNAPPROVED`(DONE 아님 — 리뷰 미승인·사용자 수용)로 끝나고, 실패·수용 뒤 변경은 수정 턴 없이 `USER_ACCEPTANCE_VERIFY_FAILED`/`USER_ACCEPTANCE_STALE` 이다. 원본 반영은 사용자 지시 뒤 `--feature <id> --apply-unapproved --plan` → `--apply-unapproved`(병합 결과가 검사한 tree 와 다르면 `--accept-merge <tree>`)이고 결과는 `APPLIED_UNAPPROVED`(worktree 보존). 절차는 `references/done-finalize.md` 의 "사용자 수용".
+
 `DONE` 뒤 worktree 를 고친 피처의 재승인 명령 `--feature <id> --reapprove`(사용자 승인 뒤에만, 유료 리뷰어 호출)는 사전 판정 거부·worktree 없음·인자 조합 위반이면 1(run-state DONE 불변), 승인 지문이 이미 유효하면 0(모델 호출 0회)이고, 판정을 통과하면 review 부터 위 표의 종료 코드로 끝난다. 절차는 `references/done-finalize.md` 의 "DONE 이후 재승인".
 
 재실행은 항상 같은 명령. 러너는 `run-state.json`(임시 파일 + `mv` 원자 교체)의 stage 힌트를 실제 산출물과 교차 확인해 재개 지점을 고른다. 대조하는 산출물은 합의 PASS 파일(또는 합의 에스컬레이션의 유효한 사용자 수리 `user-escalation-resume-<target>.json`), `worker-result.json` + `units/<id>/done.json`, `approved.fingerprint` 다.
@@ -203,6 +205,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
     │   ├── native-agent.md          # exit 42 NATIVE_AGENT_REQUIRED: native Agent dispatch 절차·중단 코드
     │   └── codex-app-server.md      # Codex App Server backend: 호출 기록 상태·중단 코드(CODEX_TURN_* 등)·status/reconcile/discard 수리 절차
     ├── config.sh                # 사용자 설정 전용(모델/effort/CLI·backend/라운드 한도/프로젝트 명령/경로/알림) — 설치·업데이트가 덮어쓰지 않는다
+    ├── bin/                     # Rust 런타임(git 무시 — install.sh 가 빌드·검증해 둔다): feature-contract(계약 명령) · feature-codex-app-server(Codex App Server 런타임) · runtime-manifest.json(SHA-256·대상·ABI·codec 출처)
     ├── prompts/                 # 역할별 페르소나 템플릿 (envsubst 변수 치환 — unit 워커·unit 테스트 수정·빠른 검사 위반 수정 포함)
     ├── schemas/                 # 검증자/리뷰어/워커 판정 JSON 스키마 + implementation-units
     └── scripts/
@@ -211,14 +214,13 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
         ├── check-fix-resume.sh  # 빠른 검사 수정 턴(check-fix) 재개 판정·수용 — feature-run.sh 가 source
         ├── unit-run.sh          # unit 실행·검증(run_unit — 워커 턴·Unit 정적 검사·targeted test·done.json) — feature-run.sh 가 source
         ├── feature-worktree.sh  # 피처 전용 worktree 부트스트랩(dirty 원본을 snapshot tree 로 materialize, 재실행 재사용) + finalize(B/O/F 3-way 무커밋 반영·archive·정리)
+        ├── feature-patch.sh     # /feature-patch 페이지 빌드(finalize 전 worktree B→F 또는 finalize archive 의 feature.patch → .agent-work/feature-patch/<id>/) — 게시는 스킬이 한다
         ├── consensus-loop.sh    # 문서 합의 루프 — `design` | `impl` 인자 겸용, blocker 근거·Round 2 연계 검사
         ├── impl-review-loop.sh  # 구현 리뷰 수렴 루프 — 리뷰어 게이트, issue 근거·Round 2 연계 검사, 교착 감지 (리뷰어 호출 직전 프로젝트 빠른 검사 게이트)
         ├── review-output.sh     # 리뷰어 출력 계약 검사·무효 출력(REVIEW_OUTPUT_INVALID) 기록 — impl-review-loop.sh 가 source
         ├── fast-check.sh        # 프로젝트 빠른 검사 연결(선택, FAST_CHECK_CMD) — worktree 루트 실행·타임아웃·결과 구분(통과/위반/실행 오류)·읽기 전용 확인·실행 기록. 같은 엔진으로 Unit 정적 검사(UNIT_CHECK_CMD)·위험도별 추가 검증(RISK_VERIFY_CMD)도 실행한다
         ├── check-plan.sh        # 검사 계획(check-plan.json) 사전 전달 — fast-check.sh 가 source
         ├── codex-app-server.sh  # Codex App Server backend 연결부(로더가 source) — 모델 0회 사전 검사·재전송 차단 게이트·호출 기록·세션 원장·사용량 행, 직접 실행하면 status/reconcile/discard/preflight
-        ├── codex-app-server.mjs # Codex App Server 런타임(Node.js 18+, 외부 패키지 없음) — `codex app-server` 자식 프로세스·JSON-RPC·이벤트 수집·상태 전이 기록
-        ├── feature-contract.mjs # 피처 계약 명령(TOON codec·canonical·스키마·검사·diff·소유권·projection·closure·payload·원장 검증) — bash 는 lib/contract/feature-contract.sh 래퍼로만 부른다. vendored codec 은 vendor/toon/
         ├── post-run-report.sh   # DONE 뒤 사후 분석 보고서(post-run-report.json) — 비용·검증·실패 회고·규칙 개선 후보. 기존 기록 집계만(모델 호출 0회), 실패해도 DONE 유지
         ├── worker-invoke.sh     # run_worker(워커 1회 호출 + 사후 게이트) — feature-run.sh 가 source. tests/worker-regression.sh 가 같은 경로로 실제 워커를 부른다
         ├── worker-session.sh    # Feature Worker 세션 관리(세션 계약 지문·저널·handoff 회전) — worker-invoke.sh 가 source
@@ -226,6 +228,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
             ├── bootstrap.sh     # 단일 로더 — 경로 초기화·필수 모듈 검사·config.sh 소유권 판정(source 전)·config.sh·모듈·브리지/App Server 연결·설정 가드
             ├── config-layout.sh # config.sh 소유권 판정(feature_config_runtime_lines) — 로더와 install.sh 가 같이 쓴다, 실행문 없음
             ├── runtime.sh       # 계약·포맷 버전 상수·JQ_PATH_DEFS·프롬프트/규칙 로더·tree 스냅샷·sha256/지문·JSON Schema 검사
+            ├── runtime-artifact.sh # Rust 런타임 실행 파일의 경로(설치 루트 기준 절대 경로, PATH 조회 없음)·스테이징·manifest·검증(RUNTIME_ARTIFACT_INVALID) — install.sh·run-smokes 도 같이 쓴다
             ├── backend/
             │   ├── session.sh   # 세션 정책·claude 세션 인자/확정·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 legacy/codex-cli.sh 로 위임)
             │   ├── router.sh    # 역할 → CLI/backend 라우팅·run_readonly_json_role/run_edit_role(backend 별 구현으로 위임만)
@@ -255,7 +258,13 @@ tests/
 ├── smoke-check-plan.sh          # 검사 계획 사전 전달·검사 진단 요약 회귀 — 미설정 무변화·Unit/빠른 검사 사전 안내·안내 문서 경로 검증·큰 로그 요약(8 KiB)·판정은 종료 코드·세션 연속성 (mock)
 ├── smoke-codex-app-server.sh    # Codex App Server backend 회귀 — 가짜 App Server 프로세스(fake-codex-app-server.mjs)로 프로토콜·재개 안전성·역할 정책·사용량, codex exec 0회 (mock)
 ├── smoke-codex-app-server-pipeline.sh # Codex App Server(검증자·워커·리뷰어) + native 수정자 혼합 종단 — 실제 feature-run.sh 로 DONE 까지 (mock)
-├── fake-codex-app-server.mjs    # 위 두 스모크가 CODEX_BIN 으로 쓰는 가짜 codex — app-server stdio JSONL, 시나리오별 실패 주입
+├── fake-codex-app-server.mjs    # 위 두 스모크가 CODEX_BIN 으로 쓰는 가짜 codex — app-server stdio JSONL, 시나리오별 실패 주입 (테스트 전용 Node.js 프로세스)
+├── smoke-node-free.sh           # node 없는 PATH 에서 계약 명령·러너 G0·--contract-draft/--contract-impact·codex-app-server.sh run/reconcile/hooks 를 native·legacy·app_server 설정으로 (mock)
+├── fake-codex-app-server.py     # 위 스모크의 가짜 codex(Python) — 사례에 필요한 메서드만
+├── smoke-runtime-upgrade.sh     # JS 런타임 시절의 피처·호출 기록을 Rust 런타임으로 재개 — 체크포인트 재사용·상태별 재개 규칙·업그레이드 전 native 요청은 NATIVE_STALE_REQUEST (mock)
+├── smoke-runtime-artifact.sh    # 런타임 실행 파일 검증(manifest·SHA-256·대상·runtime-info)·러너 G0 의 RUNTIME_ARTIFACT_INVALID
+├── smoke-contract-parity.sh     # 고정된 기준 JS(reference-js/, 운영 경로 밖) 대 Rust feature-contract 차등 시험
+├── smoke-app-server-parity.sh   # 고정된 기준 JS 대 Rust feature-codex-app-server 차등 시험(같은 가짜 서버 시나리오)
 ├── smoke-cli-exit-mismatch.sh   # CLI 종료코드 ≠ 의미적 완료 회귀 — 워커 유효 결과/불확실 변경(WORKER_OUTCOME_UNCERTAIN)/디자이너·수정자 변경 후 non-zero 는 다음 검증자·리뷰어로, 안전 게이트 우선, read-only 결과 재사용 (mock)
 ├── validator-cases.md           # 검증자 판정 감도 회귀 세트 설명
 ├── validator-cases/             # 고정 픽스처 39개 (문서·src·expected.json)
@@ -284,7 +293,10 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
 
 - [Claude Code](https://claude.com/claude-code) CLI (`claude`): 로그인 상태
 - OpenAI Codex CLI (`codex`): 로그인 상태. 기본 backend(`CODEX_BACKEND=app_server`)는 이 바이너리의 `codex app-server` 를 쓴다(`codex-app-server.sh preflight` 가 설치된 버전의 프로토콜 지원을 모델 호출 없이 확인한다)
-- Node.js 18 이상(`node`, `CODEX_APP_SERVER_NODE_BIN` 으로 바꿀 수 있다): 피처 계약 명령(`scripts/feature-contract.mjs` — TOON codec·검사기, backend 무관 필수 — 없으면 러너가 `NODE_UNAVAILABLE`, install 은 WARN)과 Codex App Server backend 의 런타임. npm 패키지는 쓰지 않는다(TOON codec 은 `scripts/vendor/toon/` 에 sha 고정으로 들어 있고, install 이 `VENDOR.json` 과 대조한다)
+- 설치할 때만: Rust toolchain(rustup·cargo — 버전은 `rust/rust-toolchain.toml` 이 고정). `install.sh` 가 소스의 `rust/` 를 `cargo build --locked --release` 로 한 번 빌드해 두 실행 파일(`feature-contract`·`feature-codex-app-server`)과 `runtime-manifest.json` 을 `.claude/skills/feature/bin/` 에 두고, 활성 파일을 바꾸기 전에 manifest·SHA-256·대상 OS/arch·`--runtime-info` 를 검증한다. 빌드된 런타임이 있으면 `./install.sh --runtime-dir <dir> <대상>` 으로 빌드만 건너뛴다(검증은 같다). 빌드·검증이 실패하면 기존 설치·`config.sh`·진행 중 산출물은 그대로다.
+- 파이프라인 실행에는 Rust·Cargo·Node.js·npm·네트워크가 필요 없다(native·legacy·app_server 모두). 실행 파일은 설치 루트 기준 절대 경로로 부르고 PATH 에서 찾지 않는다. 실행 파일이 없거나 바뀌었으면 러너·App Server 사전 검사가 모델 호출 전에 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다 — `install.sh` 를 다시 실행한다. 무결성 검사는 manifest 대조와 실행 호환성 확인이며 서명 수준의 보호가 아니다.
+- 플랫폼: 빌드와 스모크는 macOS arm64(aarch64-apple-darwin)에서만 실행했다. macOS x86_64·Linux x86_64/aarch64(WSL 포함)·Windows Git Bash 는 실행하지 않아 미검증이다. 다른 OS/arch 용으로 빌드된 실행 파일은 검증에서 거부된다(`target`).
+- 이전 설치의 `config.sh` 에 남은 `CODEX_APP_SERVER_NODE_BIN` 은 읽지 않는다(실행을 막지도 node 를 돌리지도 않는다). `install.sh` 가 한 번 안내하며, 그 줄은 지워도 된다.
 - `jq`, `uuidgen`, `envsubst`(gettext). macOS: `brew install jq gettext`
 - git 저장소 (브랜치 생성·diff 리뷰·훅 판정에 사용)
 
@@ -336,7 +348,7 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
    빈 값이나 `CHANGE_ME`가 남으면 config.sh 가드가 스크립트 실행을 거부한다(예외: 프로젝트 명령을 실행하지 않는 조회 전용 `codex-app-server.sh status|preflight|hooks` 는 `TEST_CMD`/`LINT_CMD` 의 `CHANGE_ME` 를 넘어간다).
    **기존 설치의 backend**: `install.sh` 는 기존 `config.sh` 를 덮어쓰지 않는다. `CLAUDE_BACKEND`·`CODEX_BACKEND` 줄이 없는 설정은 기본값 `native`·`app_server` 로 돈다(설치가 `[INFO]` 로 알린다).
    `claude -p`·`codex exec` 로 시작한 진행 중 피처는 자동으로 옮겨 가지 않고 `SESSION_CLI_MISMATCH`/`SESSION_BACKEND_MISMATCH` 로 멈춘다 — 그 피처를 마치려면 `legacy_cli`/`legacy_exec` 를 명시한다.
-   App Server 를 쓰기 전에 `bash .claude/skills/feature/scripts/codex-app-server.sh preflight` 로 codex·Node.js 호환성을 확인한다. 런타임 분리 이전의 `config.sh`(런타임 코드·버전 상수가 든 것) 위에는 새 스크립트가 설치되지 않는다 — 아래 "구 설치 이관".
+   App Server 를 쓰기 전에 `bash .claude/skills/feature/scripts/codex-app-server.sh preflight` 로 codex 호환성과 설치된 런타임 실행 파일을 확인한다. 런타임 분리 이전의 `config.sh`(런타임 코드·버전 상수가 든 것) 위에는 새 스크립트가 설치되지 않는다 — 아래 "구 설치 이관".
 3. (선택) 프로젝트별 보호가 필요하면 훅을 추가한다. 생성 코드·마이그레이션 편집 금지 같은 규칙은
    `.codex/hooks/worker_guard.sh` 와 claude `PreToolUse` 훅에 같은 패턴(경로 grep → exit 2)으로 넣는다.
 4. (선택) 저장소 루트에 `conventions.md`를 두면 모든 역할에 주입된다. 파일이 없으면 생략한다. `core_rules.md`는 워커에게만 별도로 주입된다.
@@ -393,7 +405,9 @@ bash .claude/skills/feature/scripts/feature-run.sh --feature 018 --reapprove   #
 bash .claude/skills/feature/scripts/feature-run.sh --feature 018 --contract-impact   # 미리 보기(모델 0회·run-state/체크포인트 불변·부트스트랩/게이트 복사 없음 — 파생물 .unit-contract/·live.log 만 쓴다): 지금 문서 상태로 재실행하면 다시 도는 합의·unit 과 고치면 안 되는 참조 절. DONE 이면 '잠재적 영향'으로 구분해 보고
 ```
 
-finalize 는 `HEAD` 대비 diff 를 붙이지 않는다. worktree 생성 시 원본의 dirty 상태까지 snapshot 했으므로 B = 생성 당시 tree(`feature.json.bootstrap_tree`), O = 지금 원본, F = 지금 worktree 로 둔다. `merge(B, O, F)` 를 `git merge-tree` 로 object 상에서만 계산한 뒤, 임시 index 로 원본 working tree 에만 materialize 한다. 원본 index(staged 상태)·branch·HEAD 는 그대로이고 commit·stash 도 없다. 반영 전에 `<원본>/.agent-work/archive/worktree/<id>/<timestamp>/`(manifest.json, feature.patch(B→F, binary 포함), finalize.json, agent-work/) 를 남긴다. 반영 결과를 다시 snapshot 해 기대 merge tree 와 같을 때만 `git worktree remove` + `git branch -D` 를 한다. 같은 hunk 충돌은 자동 해결하지 않고 `FINALIZE_CONFLICT`(exit 2) 로 전부 보존한 채 멈춘다. 정리만 실패하면 `APPLIED_CLEANUP_INCOMPLETE` 로 기록하고 재실행 시 정리만 재시도한다. 성공한 피처에 같은 명령을 다시 내리면 `already finalized` 로 끝난다(worktree 재생성·delta 재적용 없음). 커밋은 finalize 와 별개로 사용자가 따로 요청할 때만 하며, 그때는 `finalize.json.source_after_tree` 와 지금 원본 tree 가 같아야 한다(`feature_finalized_source_current <id>`).
+finalize 는 `HEAD` 대비 diff 를 붙이지 않는다. worktree 생성 시 원본의 dirty 상태까지 snapshot 했으므로 B = 생성 당시 tree(`feature.json.bootstrap_tree`), O = 지금 원본, F = 지금 worktree 로 둔다. `merge(B, O, F)` 를 `git merge-tree` 로 object 상에서만 계산한 뒤, 임시 index 로 원본 working tree 에만 materialize 한다. 원본 index(staged 상태)·branch·HEAD 는 그대로이고 commit·stash 도 없다. 반영 전에 `<원본>/.agent-work/archive/worktree/<id>/<timestamp>/`(manifest.json, feature.patch(B→F, binary 포함), finalize.json, agent-work/) 를 남긴다. 반영 결과를 다시 snapshot 해 기대 merge tree 와 같을 때만 `git worktree remove` + `git branch -D` 를 한다. 같은 hunk 충돌은 자동 해결하지 않고 `FINALIZE_CONFLICT`(exit 2) 로 전부 보존한 채 멈춘다. 병합 결과 M 이 검사한 F 와 다르면(원본의 다른 미커밋 변경과 합쳐짐) archive 전에 M 을 임시 detached worktree 에 풀어(피처 worktree 의 gitignore 의존성은 symlink) 정상 verify 명령으로 모델 없이 검사한다. 실패면 `FINALIZE_MERGE_FAILED`, 검사를 못 돌렸으면 `FINALIZE_MERGE_UNVERIFIED`(exit 2, 아무것도 쓰지 않음)이고, 후자는 사용자가 `--finalize --accept-merge <M>` 으로 정했을 때만 반영한다. 증거는 `finalize.json.merge_verification` 에 남는다. 반영은 `APPLYING` 기록 뒤에 하고, 그 기록이 남은 채 다시 실행하면 원본을 기록의 O·M 과 경로 단위로 대조해 반영 완료(기록만 잇기)·미반영(새로)·일부 반영(남은 경로만)·외부 변경(`APPLY_INCOMPLETE`, 되돌리지 않음)으로 나눈다. 정리만 실패하면 `APPLIED_CLEANUP_INCOMPLETE` 로 기록하고 재실행 시 정리만 재시도한다. 성공한 피처에 같은 명령을 다시 내리면 `already finalized` 로 끝난다(worktree 재생성·delta 재적용 없음). 커밋은 finalize 와 별개로 사용자가 따로 요청할 때만 하며, 그때는 `finalize.json.source_after_tree` 와 지금 원본 tree 가 같아야 한다(`feature_finalized_source_current <id>`).
+
+피처 변경분을 페이지로 보려면 원본 working tree 의 Claude Code 세션에서 `/feature-patch <id>` 를 부른다. `scripts/feature-patch.sh` 가 finalize 뒤에는 마지막 archive 의 `feature.patch`, finalize 전에는 피처 worktree 의 지금 상태(B→F)로 `.agent-work/feature-patch/<id>/`(index.html·patch.txt·meta.json)를 만들고, 스킬이 그 두 파일을 비공개 claude.ai Artifact 로 올린다(파일 목록·증감 막대·파일별 diff·복사). 다시 부르면 같은 URL 에 새 버전으로 올린다.
 
 진행 상황 관찰은 러너가 시작할 때 `feature-live` 창을 자동으로 연다(같은 worktree 에 이미 열려 있으면 lock 으로 감지해 다시 열지 않는다). 수동으로 열려면 별도 터미널에서 절대 경로로 실행한다(피처 worktree 에 `feature-live` 가 없으면 원본 저장소 루트의 파일을 worktree 로 `cd` 한 뒤 실행):
 
@@ -470,7 +484,9 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 위험도 판정 + 그 위험도의
 
 **테스트 실행 한도** — unit targeted test 는 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800), 최종 verify 는 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, TEST_CMD+LINT_CMD 합산) 안에서 자기 프로세스 그룹으로 돈다(환경 변수 우선, 양의 정수가 아니면 `ENV_ERROR`, 계약 지문 비포함). 한도를 넘기면 러너가 그룹을 끝내고 `TIMEOUT` 으로 본다. 테스트 명령의 종료 코드 계약: 124 = 하위 실행기의 시간 초과 → `UNIT_TEST_TIMEOUT`/`VERIFY_TIMEOUT`, 125 = 실행기가 결과를 확정하지 못함·129 이상 = 신호 종료 → `UNIT_TEST_INCONCLUSIVE`/`VERIFY_INCONCLUSIVE` — 모두 수정 턴 없이 `NEED_USER` 로 멈추고, 0 은 통과, 그 밖의 코드는 기존 수정 루프다. 이 저장소의 스모크 실행기 `tests/run-smokes.sh` 는 스모크마다 `SMOKE_TIMEOUT_SEC`(기본 1200) 한도를 두고 TIMEOUT(한도 초과·스모크 exit 124) 124 → 누락·결과 불명(스모크 exit 125·신호 종료)·설정 오류 125 → 실패 1 → 통과 0 으로 끝난다. 상세는 `references/pipeline-contracts.md` 의 "테스트 실행 한도".
 
-**무진행 감시** — 러너를 백그라운드로 띄울 때 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec 1200] [--also <경로>]` 를 함께 띄우면 `.agent-work` 가 한도 넘게 안 바뀔 때 `[RUNNER-WATCH] STALL`(러너·자손 CPU·경과 시간 포함)을 한 번 알리고, 신호는 보내지 않는다(STALL 은 실패 확정이 아니다 — 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM 하고 같은 명령으로 재실행).
+**기준선 사전 검사(선택)** — `BASELINE_CHECK=1`(기본 0)이면 첫 유료 호출 전(워커가 코드를 바꾸기 전)에 지금 tree 에서 TEST_CMD→LINT_CMD 를 `VERIFY_TIMEOUT_SEC` 한도로 한 번 돌린다. 기준선에서 이미 실패(`BASELINE_CHECK_FAILED`)·검사 불가(`BASELINE_CHECK_INCONCLUSIVE`)·검사가 작업 트리를 바꿈(`BASELINE_CHECK_BYPRODUCT`, 되돌리지 않음)이면 모델 0회로 멈춘다. 결과는 tree 에 결속해 `.agent-work/baseline-check.json` 에 남고, 같은 tree 의 PASS 가 있으면 다시 돌리지 않는다. 피처마다 전체 테스트가 한 바퀴 더 도는 비용이 있다.
+
+**무진행 감시** — 러너를 백그라운드로 띄울 때 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec 1200] [--also <경로>] [--startup-sec 60]` 를 함께 띄우면(러너보다 먼저 띄워도 된다 — 시작 대기 뒤 없으면 `START_TIMEOUT`) `.agent-work` 가 한도 넘게 안 바뀔 때 `[RUNNER-WATCH] STALL`(러너·자손 CPU·경과 시간 포함)을 한 번 알리고, 신호는 보내지 않는다(STALL 은 실패 확정이 아니다 — 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM 하고 같은 명령으로 재실행).
 
 **Unit 정적 검사** — unit 워커 턴 뒤 그 unit 이 바꾼 파일(`UNIT_CHECK_CHANGED_FILES`)을 대상으로 한 번 돈다. 위반은 targeted test 실패와 **같은 수정 턴 1회**로 함께 고친다(한도 `MAX_TEST_RETRIES` 공유 — 둘 다 실패해도 워커를 두 번 부르지 않는다). 실행 오류·읽기 전용 위반은 워커 없이 `UNIT_CHECK_ERROR`.
 
@@ -660,7 +676,7 @@ jq -s '{cost_usd: (map(.cost_usd // 0) | add), input_uncached: (map(.input_uncac
 ## 테스트
 
 ```bash
-bash tests/run-smokes.sh             # 무과금 스모크 전체를 병렬로(-j N, 이름 패턴 인자 가능). LLM 호출 없음
+bash tests/run-smokes.sh             # 무과금 스모크 전체를 병렬로(-j N, 이름 패턴 인자 가능). 시작할 때 rust/ 의 cargo fmt·clippy·test·release 빌드를 한 번 하고 런타임을 bin/ 에 스테이징한다(테스트에는 cargo 와, 가짜 App Server·기준 JS 용 node 가 필요하다). LLM 호출 없음
 bash tests/install-smoke.sh          # 설치·러너·훅 연결. LLM 호출 없음
 bash tests/smoke-runtime-loader.sh   # 런타임 로더: 설정 전용 config 로드·구 설정/모듈 누락 source 전 거부·가드 유지·단독 진입. LLM 호출 없음
 bash tests/smoke-foreign-change.sh   # 범위 밖 변경 원복 금지·범위 가드. LLM 호출 없음
@@ -678,11 +694,13 @@ bash tests/smoke-cli-exit-mismatch.sh     # 편집 역할이 변경을 만든 �
 bash tests/smoke-ntfy-notify.sh           # DONE 완료 ntfy 푸시 알림: 발송 1회·본문·타임아웃·미설정/HTTP 실패 무해·중복 방지·토큰 미노출·OS 분기 없음. LLM/실제 HTTP 호출 없음
 bash tests/smoke-codex-app-server.sh      # Codex App Server backend: 가짜 App Server 프로세스로 핸드셰이크·신규/재개·스키마·역할 정책(agents.enabled 누출 없음)·크래시 재개(추가 turn 0회)·완료 분기·backend 변경·격리·설치·사용량(누적값 차이·unknown). LLM 호출 없음
 bash tests/smoke-codex-app-server-pipeline.sh # Codex 검증자·워커·리뷰어(App Server) + native 수정자 혼합 종단(DONE), codex exec·claude CLI 0회. LLM 호출 없음
+bash tests/run-smokes.sh smoke-node-free       # node 없는 PATH 에서 운영 진입점 전부(Python 가짜 App Server). LLM 호출 없음
+bash tests/run-smokes.sh smoke-runtime-upgrade # JS 런타임 시절의 피처·호출 기록 재개. LLM 호출 없음
 bash tests/smoke-codex-resume.sh          # codex exec 어댑터(legacy_exec 고정): key 단위 세션·exec resume·marker·thread id 불일치. LLM 호출 없음
 bash tests/smoke-codex-usage.sh           # (legacy_exec 고정) codex usage/비용: turn 합산·가격표(astra 단문/장문, 캐시 쓰기 별도율·12h-only TTL 근거, 가정 기록)·깨진 줄/usage:{} → unknown(과소 집계 없음)·DONE 비용 보고 일치. LLM 호출 없음
 bash tests/smoke-worker-tool-policy.sh    # 워커 CLI 도구 제한: claude --disallowedTools + child 환경변수, codex -c agents.enabled=false(exec/resume), 다른 역할 불변. LLM 호출 없음
 bash tests/smoke-claude-result-events.sh  # claude stream-json result 이벤트 1개만 수용, 0/복수/깨짐 → 가드·원본 보존·재호출 0회·세션 미확정, 예기치 않은 종료에도 비용 보고 1회. LLM 호출 없음
-bash tests/smoke-review-resolution.sh # 구현 리뷰 DEADLOCK/MAX_ROUNDS 의 사용자 리뷰 결정(--review-resolution): 원장 계약 결정의 impl 지문·영향 확정 재현과 새 FIX 경로의 계약·unit 완료 기록 불변(검증자·디자이너·워커 0회), DISPUTE 만 → 수정자 0회·근거 전달·기각 시 새 에스컬레이션, FIX+DISPUTE → 수정자는 FIX 만, 무응답·일부·잘못된 ID/digest/feature·중복·schema 위반·STOP 의 모델 0회 거부, 대기 중 source·계약·원본 리뷰 변경, 수용 직후 중단, 수정자 실패 재개, 수정자의 원장 변조 차단, CONTRACT_CHANGE 의 기존 재합의 경로. LLM 호출 없음
+bash tests/smoke-review-resolution.sh # 구현 리뷰 DEADLOCK/MAX_ROUNDS 의 사용자 리뷰 결정(--review-resolution): 원장 계약 결정의 impl 지문·영향 확정 재현과 새 FIX 경로의 계약·unit 완료 기록 불변(검증자·디자이너·워커 0회), DISPUTE 만 → 수정자 0회·근거 전달·기각 시 새 에스컬레이션, FIX+DISPUTE → 수정자는 FIX 만, 무응답·일부·잘못된 ID/digest/feature·중복·schema 위반·STOP 의 모델 0회 거부, 대기 중 source·계약·원본 리뷰 변경, 수용 직후 중단, 수정자 실패 재개, 수정자의 원장 변조 차단, CONTRACT_CHANGE 의 기존 재합의 경로, ACCEPT_CURRENT(섞인 답 거부·모델 없는 최종 검사·USER_ACCEPTED_UNAPPROVED·종료 뒤 재호출 0)와 --apply-unapproved(계획·병합 결과 결정·미승인 반영·재적용 없음·실제 index 보존). LLM 호출 없음
 bash tests/smoke-review-output-contract.sh # 리뷰 출력 계약: fix_ref(수정 후 소스 경로·hunk 교차, 패치 파일 거부)·origin 별 필드, REVIEW_OUTPUT_INVALID 구조화 진단·재실행 리뷰어 0회·resume marker 보존·로컬 재검증·--new-attempt, 재검증 중 세션 확정 실패 재실행, 계약 문서 변경 시 저장 출력 미재사용, hunk 없는 변경의 fix_ref 거부, 검사기 버전 변경 시 승인 캐시 재검증, 스키마 전체 검사(필드 누락·enum·minItems), 계약 문서·conventions.md 변경 시 승인 캐시 미재사용. LLM 호출 없음
 bash tests/smoke-unit-contract.sh         # unit 유효 계약 스냅샷: 절 본문 변경 → stale·[UNIT TURN]/[CHANGED CONTRACT] diff, 테스트-only 재개 금지, 무관 unit 유지, 연쇄 stale, 전역 변경·해석 불가 references fail-closed, 영향 확정의 계약 지문 결속, 리뷰 DOC_GAP 예외의 unit·gap tag 절 한정, 연속 DOC_GAP 의 앞선 해결 기록(prior_gaps — 검증 근거 없는 기록 불인정)·tag 유일화, 범위 안 conventions.md 의 지문 고정과 최신본 전달, 결정 scope(최초 영향 단계). LLM 호출 없음
 bash tests/smoke-doc-gap-scope-extension.sh # unit 워커 gap 의 범위 확장(사용자가 확인한 파일만 projection 원본·lock 에 추가, 검증자·디자이너 0, [CHANGED CONTRACT] 전달, 무효·미승인·외부 변경·중복·중단 복구·후속 gap 승계). LLM 호출 없음
@@ -726,6 +744,8 @@ bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = �
 - **`NEED_DOCS` 출력에 conventions 본문이 없음**: 의도된 동작. 러너는 `DESIGN_MISSING`·`IMPL_DOCS_MISSING` 로 돌아올 때 본문을 출력하지 않고 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤에 문서가 놓이는 worktree 의 `conventions.md` 경로만 붙인다. 오케스트레이터는 문서 작성 직전에 그 파일을 Read 로 직접 읽고 대조한다(같은 본문을 두 번 받지 않는다). worktree 에 `conventions.md` 가 없으면 경로도 붙지 않는다.
 - **`[FINALIZE_CONFLICT]`**: 피처(B→F)와 원본(B→O)이 같은 부분을 바꿨다. 아무것도 반영되지 않았고 worktree·브랜치·index 도 그대로다. `finalize.json.conflict_files` 의 파일을 원본이나 worktree 에서 정리한 뒤(worktree 를 고쳤으면 `feature-run.sh --feature <id> --reapprove` 로 재승인) 같은 명령을 다시 낸다.
 - **`[FAIL] feature.json ... 에 finalize 기준선(bootstrap_tree)이 없다`**: 생성 시점 tree 를 알 수 없는 경우다. version 1 metadata 의 `new-from-branch` worktree 가 여기에 해당한다. 기준선을 추측하지 않으므로 결과를 사람이 직접 옮긴다(worktree·브랜치 유지).
+- **`[FINALIZE_MERGE_FAILED]` / `[FINALIZE_MERGE_UNVERIFIED]`**: 원본의 다른 변경과 합친 병합 결과 M 이 검사에 실패했거나 검사를 못 돌렸다. 아무것도 반영되지 않았다. 실패는 로그(`.agent-work/merge-verify/`)와 원본 쪽 변경을 보고 상호작용을 정리한 뒤 재시도한다. 검사 불가는 환경을 고치거나, 사용자가 그 M 을 검사 없이 반영하기로 정하면 안내된 `--accept-merge <M>` 을 붙인다.
+- **`[APPLY_INCOMPLETE]`**: 원본 반영이 도중에 끊긴 뒤 원본이 반영 전(O)도 결과(M)도 아닌 경로를 가진다. 자동 원복하지 않는다. `finalize.json.recovery` 의 경로를 O 나 M 내용으로 정리한 뒤 같은 명령을 다시 내면 남은 경로만 반영한다.
 - **`APPLIED_CLEANUP_INCOMPLETE`**: 원본 반영은 끝났고 되돌리지 않는다. `finalize.json.cleanup.error` 의 원인(브랜치가 다른 worktree 에 체크아웃, ref lock 등)을 해소하고 같은 명령을 다시 내면 정리만 재시도한다.
 
 ## Claude Code Agent Teams와의 차이

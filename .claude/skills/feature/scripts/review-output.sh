@@ -93,7 +93,7 @@ validate_review_output() { # review round prev_review prev_tree cur_tree → err
         + chk((.origin=="FIX_REGRESSION" or .origin=="NEWLY_EXPOSED_BY_FIX") and .fix_ref==""; "fix_ref"; ""; "FIX_REGRESSION/NEWLY_EXPOSED_BY_FIX 는 fix_ref 필수"; "INVALID_FIX_REF")
         end)
       )] | add // [])' "$review")" || return 1
-  # basis_refs: 계약 ref 문법(contract:<ID>[/필드] · source:<경로>:La-Lb · decision:<UD>)과 실재 — 정본 레코드·필드, 저장소 파일 줄 범위, scope=design·impl 사용자 결정(feature-contract.mjs refs --stage review)
+  # basis_refs: 계약 ref 문법(contract:<ID>[/필드] · source:<경로>:La-Lb · decision:<UD>)과 실재 — 정본 레코드·필드, 저장소 파일 줄 범위, scope=design·impl 사용자 결정(feature-contract refs --stage review)
   local refs_out refs_rc=0
   refs_out="$(contract_review_refs "$review")" || refs_rc=$?
   case "$refs_rc" in

@@ -81,14 +81,18 @@ gap 과 무관한 레코드는 이 경로에서 고치지 않는다. 재실행�
 구현 리뷰가 `DEADLOCK`(같은 이슈가 내용 변화 없이 2라운드 연속) 또는 `MAX_ROUNDS_EXCEEDED`(`MAX_IMPL_ROUNDS` 안에 승인 실패)로 멈췄다. **합의 단계의 `DEADLOCK`/`MAX_ROUNDS` 와 다른 상태다.**
 `link.kind=ESCALATION` 답이나 다른 USER_DECISION 을 `decisions.jsonl` 에 쓰지 않는다 — 그 줄은 계약 결정이라 impl 합의 지문을 바꾸고 완료 unit 의 영향 확정·재합의를 부른다.
 러너는 `review-escalation-resume.json`(WAITING_USER — 마지막 리뷰 경로·내용 해시·이슈 사본, 에스컬레이션 ID, 발생 시점의 source·index·합의 입력·리뷰 계약 문서·완료 unit 기록 지문)과 입력 템플릿 `review-resolution.template.json` 을 남긴다.
-답 없이 재실행하면 모델 0회로 같은 사유로 멈춘다(새 리뷰 attempt 를 열지 않는다). detail 의 이슈마다(id·required_outcome·코드 위치) 사용자에게 처리를 묻는다. 선택지는 넷이다.
+답 없이 재실행하면 모델 0회로 같은 사유로 멈춘다(새 리뷰 attempt 를 열지 않는다). detail 의 이슈마다(id·required_outcome·코드 위치) 사용자에게 처리를 묻는다. 선택지는 다섯이다.
 
 - `FIX`: 지적을 받아들이고 **현재 계약대로** 고친다. 수정자가 그 이슈의 required_outcome 만 고치며, 세부 방식은 현행 계약·conventions 안에서 수정자가 정한다.
 - `DISPUTE`: 지적이 현재 계약·코드·diff 에 비추어 틀렸다는 이의다. `evidence`(근거가 되는 현재 계약·코드 위치와 이유)가 필수다. 강제 승인·이슈 삭제가 아니다 — 새 리뷰어 세션이 근거를 받아 독립 재판정하고, 여전히 계약 위반이면 승인하지 않는다.
 - `CONTRACT_CHANGE`: 요구·외부 동작·material 구현 계약·범위를 실제로 바꾼다. 리뷰 결정으로 처리하지 않고 기존 계약 변경 절차(요구는 scope=design USER_DECISION + 초안의 `request.amendments`, 설계·구현 결정은 scope=design/impl USER_DECISION + `--contract-draft` 초안 반영)로 간다.
 - `STOP`: 보류. 아무것도 기록하지 않고 대기 상태 그대로다.
+- `ACCEPT_CURRENT`: 리뷰 승인 없이 **지금 코드를 수용하고 피처를 끝낸다.** 모든 issue 에 함께 답한다(섞으면 거부 — 일부만 받아들이려면 나머지를 FIX/DISPUTE 로 먼저 해결한다). 리뷰 APPROVE·DONE 이 아니다.
+  묻기 전에 사용자에게 미해결 issue 전체(id·required_outcome·코드 위치)와 그 위험, 리뷰 미승인이라는 사실, 원본 반영은 별도 결정이라는 것을 보인다. "리뷰를 그만하자"·STOP 은 수용이 아니다.
+  수용되면 러너가 모델 호출 없이 정상 verify 와 같은 검사(`RISK_VERIFY_CMD` → `TEST_CMD`+`LINT_CMD`, 한도 `VERIFY_TIMEOUT_SEC`)를 에스컬레이션 당시 코드로 돌린다. 통과하면 tree 에 묶인 `user-acceptance.json` 을 쓰고 exit 0 `USER_ACCEPTED_UNAPPROVED` 로 끝난다(`references/done-finalize.md` 의 "사용자 수용" 절).
+  실패·위반·시간 초과·검사가 작업 트리를 바꿈은 수정 턴 없이 `USER_ACCEPTANCE_VERIFY_FAILED`, 수용 뒤 코드·계약이 바뀌면 `USER_ACCEPTANCE_STALE` 이다. unit 정적 검사·targeted test 는 다시 돌리지 않고 기록에 `NOT_RERUN` 으로 남긴다.
 
-계약에 반하는 수정·면제는 FIX·DISPUTE 로 얻을 수 없다 — 원하면 CONTRACT_CHANGE 다. 선택적 `note` 는 비규범 메모다(수정자 입력에 참고로만 붙고 REQUIRED 를 바꾸지 않는다).
+리뷰어는 하네스가 통제하지 못하는 조건(커널 안에서 멈춘 write·외부 프로세스 등)의 절대 보장을 계약이 그 조건을 명시하고 코드가 깨는 통제 가능한 전제를 짚을 때만 FIX_CODE 로 낸다. 계약 자체가 불가능한 절대 보장이면 `DOC_GAP`(전제·기한 경계·초과 시 보고 결과를 묻는 질문)으로 낸다 — 그 답은 CONTRACT_CHANGE 경로다. 계약에 반하는 수정·면제는 FIX·DISPUTE 로 얻을 수 없다 — 원하면 CONTRACT_CHANGE 다. 선택적 `note` 는 비규범 메모다(수정자 입력에 참고로만 붙고 REQUIRED 를 바꾸지 않는다).
 절차: 템플릿을 복사해 이슈마다 `action`(DISPUTE 면 `evidence` 도)만 채운다. `escalation_id`·`review_sha256`·`attempt`·`round`·`feature_id` 는 러너가 발급한 값 그대로 둔다. 그 파일을 `feature-run.sh --feature <id> --review-resolution <파일>` 로 넘긴다.
 
 ```json
@@ -110,6 +114,13 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 대기 기록이 없는 과거 리뷰 중단 상태는 재실행이 종전대로 새 attempt Round 1 로 리뷰한다.
 
 결정으로 이어진 attempt 가 코드 변경(빠른 검사 위반 수정 턴·review-gap 워커·사람의 수정)으로 끝나 새 attempt 가 열리면, 러너는 그 결정을 새 attempt 에 참고 이력으로 승계한다(`reviews/impl-attempt-NN/review-resolution-carry.json`). 리뷰어는 FIX·DISPUTE 이력과 근거를 받되 지금의 코드·계약으로 독립 판정한다 — 이력은 판정 근거가 아니고 자동 적용되지 않는다. 이력은 계약 변경 여부와 무관하게 참고 자료로 승계한다 — 이력 보존과 결정의 유효성은 별개다. 결정 이후 계약 입력(합의 입력·사용자 결정·리뷰 계약 문서)이 바뀌었으면(DOC_GAP 답 등) 바뀐 항목을 승계 기록(`contract_changed`)에 남기고 `[WARN]` 으로 알리며, 리뷰어 입력에 "각 결정의 근거를 현재 계약으로 다시 검토하고 충돌하는 과거 결정은 적용하지 않는다" 경고를 붙인다. `--new-review-attempt` 는 승계하지 않는다. 승계 기록은 합의·unit 계약 지문에 들어가지 않고, 그 attempt 의 리뷰 입력·승인 지문에만 들어간다.
+
+### `USER_ACCEPTANCE_VERIFY_FAILED` / `USER_ACCEPTANCE_STALE` — exit 2 `NEED_USER`
+
+리뷰 에스컬레이션에 `ACCEPT_CURRENT` 로 답한 뒤의 모델 없는 최종 검사에서 멈췄다. 결정은 원장(`review-resolutions.jsonl`)에 남고 대기 기록은 `ACCEPTED` 다. 워커·수정자·리뷰어는 부르지 않았고 승인 지문·리뷰 체크포인트는 쓰지 않았다.
+
+- `USER_ACCEPTANCE_VERIFY_FAILED`: 위험도별 검증 위반·오류, `TEST_CMD`/`LINT_CMD` 실패·시간 초과·불명 종료, 또는 검사가 작업 트리를 바꿨다. 로그 경로는 detail 에 있다. 환경 원인(도구 미설치·의존성 누락)이면 해소하고 같은 명령으로 재실행한다 — 검사부터 다시 돈다. 코드를 고쳐야 하는 실패면 수용으로 끝낼 수 없다. 코드를 고치면 수용한 코드가 아니게 되므로(`USER_ACCEPTANCE_STALE`) 사용자에게 보고한다. 수용을 거두고 리뷰로 돌아가려면 사용자 확인 뒤 `--new-review-attempt`(수용을 SUPERSEDED 로 닫고 새 attempt Round 1 리뷰 — 유료), 처음부터면 `--new` 다. 검사를 통과해 확정된 수용(`USER_ACCEPTED_UNAPPROVED`)은 새 리뷰 시도로 닫지 않는다.
+- `USER_ACCEPTANCE_STALE`: 수용 뒤 피처 범위 코드·작업 트리·index·합의 입력·리뷰 계약 문서·완료 unit 기록이 바뀌었다. 수용을 다른 코드로 옮기지 않는다 — 바뀐 것을 되돌리고 재실행하거나 사용자에게 보고한다.
 
 ### `REVIEW_RESOLUTION_INVALID` / `REVIEW_RESOLUTION_STALE` / `REVIEW_CONTRACT_CHANGE_PENDING` / `REVIEW_RESOLUTION_TAMPERED` / `REVIEW_ESCALATION_CORRUPT` — exit 2 `NEED_USER`
 
@@ -171,11 +182,19 @@ unit 진입에서 targeted test `argv[0]` 을 실행할 수 없다 — worktree 
 
 로그(`reviews/verify-*.log`)와 상황을 정리해 사용자 보고 후 멈춘다
 
+### `BASELINE_CHECK_FAILED` / `BASELINE_CHECK_INCONCLUSIVE` / `BASELINE_CHECK_BYPRODUCT` — exit 2 `NEED_USER`
+
+`config.sh` 의 `BASELINE_CHECK=1`(기본 0)일 때만 난다. 워커가 코드를 바꾸기 전(첫 유료 호출 전 — design/impl 합의 또는 워커 진입 직전, `worker-baseline.tree` 없음) 지금 tree 에서 TEST_CMD→LINT_CMD 를 `VERIFY_TIMEOUT_SEC` 한도로 한 번 돌렸다. 모델은 한 번도 부르지 않았다.
+- `BASELINE_CHECK_FAILED` — 기준선에서 이미 실패한다. 진행하면 기존 실패가 구현 실패·수정 턴으로 섞인다. 기존 실패를 어떻게 할지(먼저 고침·이 검사 끄기) 사용자에게 묻는다.
+- `BASELINE_CHECK_INCONCLUSIVE` — 검사를 끝까지 못 돌렸다(timeout·exit 124~127·신호). 도구·의존성·설정 누락 같은 환경 문제다 — 피처 worktree 에는 gitignore 입력이 복사되지 않는다. 환경을 고친 뒤 재실행한다.
+- `BASELINE_CHECK_BYPRODUCT` — 검사가 작업 트리를 바꿨다(gitignore 안 된 생성물). 되돌리지 않았다. 부산물을 gitignore 하거나 검사가 쓰지 않게 고친 뒤 정리하고 재실행한다.
+기록은 `.agent-work/baseline-check.json`(tree·`TEST_CMD`·`LINT_CMD` 결속 — 셋이 같은 PASS 가 있으면 다시 돌리지 않음)과 `.agent-work/baseline-check/*.log` 다.
+
 ### `VERIFY_TIMEOUT` / `VERIFY_INCONCLUSIVE` — exit 2 `NEED_USER`
 
 리뷰 승인 뒤 최종 verify(TEST_CMD 다음 그 성공 뒤 LINT_CMD)가 코드 위반이 아닌 이유로 끝났다. 러너는 두 명령을 한 프로세스 그룹에서 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, 두 명령 합산) 한도로 돌린다. LINT_CMD 단계에서 일어났어도 같은 reason 이다.
 - `VERIFY_TIMEOUT` — 한도를 넘겨 감시자가 그룹을 끝냈거나(원인 `watchdog`), 명령이 exit 124 로 끝났다(하위 실행기의 시간 초과 — 원인 `exit_124`).
-- `VERIFY_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
+- `VERIFY_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`), exit 126·127(명령을 실행하지 못함: 권한·미설치·경로 — 원인 `exit_126`/`exit_127`, worktree 에 의존성·ignored 입력이 없는지 먼저 본다) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
 
 워커·리뷰어를 부르지 않았고 수정 한도(`test_retries`)도 차감하지 않았다. review 로 돌아가지 않았고 DONE 도 아니다.
 보고할 것: detail 의 로그 경로(`reviews/verify-*.log`)·한도·원인·종료 코드·그룹 정리 여부. 실행 기록은 `reviews/verify.history.jsonl` 의 `status`(`TIMEOUT`/`INCONCLUSIVE`)·`timeout_sec`·`cause`·`group_cleanup` 이다.
@@ -251,6 +270,7 @@ unit 완료 확정 직전 또는 review/verify/DONE 진입 직전에, 완료 체
 
 - 측정 결과·관찰·진행 메모: **계약 밖**의 별도 파일(`.agent-work/notes.md` — 어떤 지문에도 들어가지 않는다)에 적는다. 어느 unit 도 참조하지 않는 레코드에 적어도 unit 은 유지되지만, 합의 PASS 지문은 단계 계약 절 전체를 해시하므로 그 단계 검증자 재합의(유료 호출)가 돈다.
 - 고치기 전·고친 뒤 재실행 전: `feature-run.sh --feature <id> --contract-impact` 로 확인한다(모델·검사 명령 0회, run-state·체크포인트·합의 지문 불변 — 파일 시스템 전체가 불변인 것은 아니다: 계약 렌더링 파생물 `.agent-work/.unit-contract/` 를 갱신하고 `live.log` 에 출력을 덧붙이며 실행 동안 러너 락을 잡는다). 지금 정본·원장 상태로 재실행하면 어느 합의가 무효가 되고 어느 unit 이 다시 실행되는지(바뀐 레코드·되돌릴 원래 값·뒤 unit 사슬), 진행된 unit 의 closure 라 고치면 안 되는 레코드가 무엇인지 출력한다. 러너의 판정을 그대로 보여 줄 뿐 의미가 같은 변경인지는 판단하지 않는다. 기존 worktree 를 찾아 검증만 한다 — 부트스트랩하지 않고 누락된 안전 게이트 설정(`.codex`·`.claude/settings.json`·`.claude/hooks`)도 복사하지 않으며(`[주의]` 로 보고만), 실패해도 run-state 를 쓰지 않는다. run-state 가 이미 `DONE` 이면 일반 재실행은 합의·unit 을 다시 보지 않고 즉시 끝나므로, 출력의 `[DONE]` 줄대로 위 판정은 재실행 결과가 아니라 **문서 변경의 잠재적 영향**이다 — DONE 뒤 계약 변경은 재실행으로 구현에 반영되지 않는다(되돌리거나, 반영이 필요하면 사용자에게 알려 결정을 받는다).
+- 미수용 초안(`contract-draft.toon`)이 있으면 다음 일반 실행은 그 초안부터 수용한다. 출력은 정본 기준(`[초안 있음]` 표시)과 끝의 "■■ 미수용 초안 기준" 을 나눈다. 초안 기준은 실제 수용과 같은 함수·같은 입력(base·기준선 tree·DOC_GAP base·gap key·소유권)으로 임시 사본에서 계산한다 — 수용 거부면 그 사유(다음 실행의 `CONTRACT_DRAFT_INVALID` 와 같다)를, 수용되면 그 뒤의 합의·unit 판정을 보인다. 정본·초안·state·원장·거부 진단 파일은 바꾸지 않는다. 초안을 미리 검사하는 정식 경로가 이것이다.
 - 참조 레코드를 실수로 고쳤다: `--contract-draft` 초안에서 레코드를 원래 값으로 되돌려 수용하고 재실행 — 지문이 다시 맞아 완료 체크포인트가 그대로 쓰인다(워커 0회). 원래 값은 `units/<id>/contract/baseline/local.json`(전역 입력은 `global.json`)에 있다.
 - 구현 계약을 실제로 바꿔야 한다: 그 unit 과 뒤의 완료 unit 이 다시 실행된다. 고치기 **전에** 영향 unit·재실행 범위(`--contract-impact` 의 요약)를 사용자에게 알리고 결정을 받는다.
 - 영향을 판단할 수 없다: 임의로 '영향 없음'으로 두지 않는다 — 재실행 비용을 알리고 사용자가 정한다.
@@ -296,7 +316,7 @@ unit 의 `targeted_test` 가 `MAX_TEST_RETRIES` 회 수정 뒤에도 실패. `un
 
 unit 의 `targeted_test` 회차가 코드 위반이 아닌 이유로 끝났다. 러너는 테스트를 자기 프로세스 그룹에서 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800) 한도로 돌린다.
 - `UNIT_TEST_TIMEOUT` — 한도를 넘겨 감시자가 그룹을 끝냈거나(원인 `watchdog`), 테스트 명령이 exit 124 로 끝났다(하위 실행기의 시간 초과 — 원인 `exit_124`).
-- `UNIT_TEST_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
+- `UNIT_TEST_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`), exit 126·127(명령을 실행하지 못함: 권한·미설치·경로 — 원인 `exit_126`/`exit_127`, worktree 에 의존성·ignored 입력이 없는지 먼저 본다) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
 
 같은 회차에 Unit 정적 검사 위반이 있어도 이쪽이 우선한다. 워커·수정자를 부르지 않았고 수정 한도(`test_retries`)도 차감하지 않았다. done.json 은 쓰지 않았다.
 보고할 것: detail 의 로그 경로(`units/<id>/targeted-test-NN.log`)·한도·원인·종료 코드·그룹 정리 여부. 실행 기록은 `units/<id>/targeted-test.history.jsonl` 의 `status`(`TIMEOUT`/`INCONCLUSIVE`)·`timeout_sec`·`cause`·`group_cleanup` 이다.
@@ -377,15 +397,11 @@ detail 을 보고하고 사용자가 고르게 한다: ① `--new` 로 새로 �
 - 로그에 `CODEX_TURN_UNCERTAIN` · `CODEX_TURN_RESULT_UNCONSUMED` · `SESSION_RESUME_UNCERTAIN` · `SESSION_BACKEND_MISMATCH` · `CODEX_APP_SERVER_*` 가 있으면 Codex 역할 호출(App Server backend)이 멈춘 것이다.
   `references/codex-app-server.md` 를 읽고 그 절차를 따른다. 그대로 재실행해도 모델 호출 0회로 같은 사유가 나온다 — 호출 기록(`.session-<key>.codex-turn.json`)·세션 원장을 손으로 고치거나 지우지 않고,
   `codex-app-server.sh discard` 를 스스로 실행하지 않으며, `CODEX_BACKEND` 를 바꿔 우회하지 않는다. `status`/`reconcile`(조회 전용) 결과를 사용자에게 보고하고 결정을 받는다.
-- detail 이 아래 두 사유로 시작하면 그 절을 따른다.
+- detail 이 아래 사유로 시작하면 그 절을 따른다.
 
-### `NODE_UNAVAILABLE` — exit 1 (ENV_ERROR)
+### `RUNTIME_ARTIFACT_INVALID` — exit 1 (ENV_ERROR)
 
-피처 계약 명령(`scripts/feature-contract.mjs`)에 필요한 Node.js 18+ 를 찾지 못했다(`CODEX_APP_SERVER_NODE_BIN`, 비면 PATH 의 `node`). backend 와 무관하다. 러너 시작(G0)에서 멈추며 모델 0회다. 사용자에게 Node.js 18+ 설치나 config.sh 의 `CODEX_APP_SERVER_NODE_BIN` 수정을 요청한 뒤 재실행한다
-
-### `CONTRACT_CODEC_INTEGRITY` — exit 1 (ENV_ERROR)
-
-vendored TOON codec(`scripts/vendor/toon/` 의 `toon.mjs`·`LICENSE`)의 sha256 이 `VENDOR.json` 과 다르다. 러너 시작(G0)에서 멈추며 모델 0회다. 파일을 손으로 고치지 않고 소스 저장소에서 `install.sh` 를 다시 실행한 뒤 재실행한다
+설치된 Rust 런타임(`bin/` 의 `feature-contract`·`feature-codex-app-server`·`runtime-manifest.json`)이 검증을 통과하지 못했다. detail 의 `RUNTIME_ARTIFACT_INVALID:` 뒤 첫 낱말이 실패한 검사다(`manifest`·`presence`·`regular`·`executable`·`sha256`·`size`·`target`·`runtime-info`·`kind`·`abi`·`generation`). 러너 시작(G0)에서 멈추며 모델 0회다. 실행 파일·manifest 를 손으로 고치거나 지우지 않고, 소스 저장소에서 `install.sh` 를 다시 실행해 런타임을 빌드·설치한 뒤 재실행한다. Node.js 는 계약 명령에 쓰이지 않는다
 
 ## 재개 규칙 — 재개 지점 선택 · 지문 · 체크포인트
 
@@ -421,6 +437,14 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 
 - detail 의 정의 목록을 사용자에게 보여 주고 **Claude Code 세션 재시작(같은 대화 재개)** 을 요청한다. 재시작한 세션에서 같은 명령을 재실행한다. 재시작 없이 다시 돌리면 같은 사유로 멈춘다.
 - 정의 파일을 손으로 고치거나 수정 시각을 바꾸지 않는다. 다른 Agent·`claude -p`·backend 변경으로 대체하지도 않는다. 예방과 판정 근거는 `references/native-agent.md` 의 "agent 정의 사전 준비" 가 기준이다.
+
+### `NATIVE_CONTINUATION_UNAVAILABLE` — 결과 뒤 자동 재개 감시자를 띄우지 못했다
+
+러너가 exit 42 전에 띄우는 자동 재개 감시자(`scripts/native-continuation.sh`)가 시작 확인을 하지 않았다. dispatch 안내는 출력되지 않았고 요청은 `PREPARED` 그대로다(모델 호출 0회). detail 의 원인과 감시자 로그(`.agent-work/native-agent/continuation/<id>.supervisor.log`)를 사용자에게 보고하고, 해소한 뒤 같은 명령을 재실행한다. 감시 없이 진행하려면 사용자 결정 뒤 `FEATURE_NATIVE_CONTINUATION=manual` 로 실행한다(`references/native-agent.md` "자동 재개").
+
+### `NATIVE_PENDING_CONTRACT_STALE` — 남은 native 워커 요청 위에서 합의가 무효가 됐다
+
+native 워커 요청(unit 워커·verify worker-fix·check-fix·review-gap)이 처리되지 않은 채, 계약 정본·결정 원장·요청 출처가 바뀌어 design 또는 impl 합의 PASS 가 무효가 됐다. 러너는 그 요청을 dispatch·수용하지 않고, 재합의 검증자도 부르지 않았다(모델 호출 0회, 요청 state 그대로). 재합의 게이트를 건너뛰고 옛 계약으로 만든 요청을 이어 가지 않기 위해서다. 결정 원장은 append-only 라 되돌릴 수 없다(지우면 `DECISION_JOURNAL_TAMPERED`). 새 계약으로 가려면 사용자 결정 뒤 그 요청을 `discard` 한다 — `PREPARED` 는 바로, `DISPATCHING` 이후면 Agent 가 멈췄는지와 작업 트리가 호출 전 tree 인지 먼저 확인한다(`references/native-agent.md`). 그다음 재실행하면 무효가 된 단계부터 다시 합의한다. 요청을 자동으로 버리거나 바뀐 계약을 옛 요청에 덮어쓰지 않는다.
 
 ### `NATIVE_RESULT_REJECTED` — native Agent 결과 불수용
 

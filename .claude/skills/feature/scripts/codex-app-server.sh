@@ -4,7 +4,7 @@
 # 파일 경로: .claude/skills/feature/scripts/codex-app-server.sh
 #
 # Codex 모델 역할(gpt-*/o*/codex*)을 `codex exec` 대신 하네스가 직접 띄운 `codex app-server`(stdio JSON-RPC)로 실행한다.
-# 프로토콜 전송·이벤트 수집은 scripts/codex-app-server.mjs(Node.js 18+, 외부 패키지 없음)가 하고, 이 파일은
+# 프로토콜 전송·이벤트 수집은 설치된 Rust 실행 파일 bin/feature-codex-app-server 가 하고, 이 파일은
 #   · 모델 0회 사전 검사(설치된 codex 의 프로토콜 스키마에서 필요한 메서드·필드 확인)
 #   · 호출 전 기록(turn record)과 재전송 차단 게이트
 #   · 세션 원장(.session-<key>.codex.json, backend=app_server) 스테이징·확정
@@ -43,21 +43,20 @@
 
 CODEX_APP_LEDGER_VERSION=2
 CODEX_APP_RECORD_VERSION=1
-CODEX_APP_PREFLIGHT_VERSION=3   # 사전 검사 캐시의 형식·판정 기준. 올리면 예전 캐시(하위 Agent 금지 검증 능력·hooks/list 지원 여부 미기록 포함)를 다시 만든다
-CODEX_APP_NODE_MIN_MAJOR=18
+CODEX_APP_PREFLIGHT_VERSION=4   # 사전 검사 캐시의 형식·판정 기준. 올리면 예전 캐시(하위 Agent 금지 검증 능력·hooks/list 지원 여부 미기록, JS 런타임의 node_version 캐시 포함)를 다시 만든다
 # 워커 자식 프로세스에만 붙이는 설정 덮어쓰기(-c). 사용자 전역 설정(~/.codex/config.toml)은 읽기만 하고 바꾸지 않는다.
 #   agents.enabled=false            하위 Agent 도구 금지
 #   features.multi_agent_v2=false   켜져 있으면 agents.enabled=false 를 무시하는 경로 — 이 프로세스에서만 끈다
 #   features.multi_agent=false      V1 fallback 경로
 # 전달만으로 믿지 않는다: 런타임이 같은 프로세스에서 유효 설정(config/read)과 기능 상태(experimentalFeature/list)를 읽어
-# 셋 모두 false 인 것을 확인한 뒤에만 turn/start 를 보낸다(scripts/codex-app-server.mjs verifyAgentsPolicy). 확인하지 못하면 모델 호출 전에 멈춘다.
+# 셋 모두 false 인 것을 확인한 뒤에만 turn/start 를 보낸다(런타임의 verifyAgentsPolicy). 확인하지 못하면 모델 호출 전에 멈춘다.
 CODEX_APP_WORKER_POLICY_OVERRIDES="agents.enabled=false features.multi_agent_v2=false features.multi_agent=false"
 # 편집 역할(워커·수정자·디자이너)의 필수 훅 — 작업 보호(커밋·푸시·index 조작·삭제 차단)를 맡는 프로젝트 훅이다. 읽기 전용 역할에는 적용하지 않는다.
 # 파일이 있다는 것만으로는 훅이 돈다고 볼 수 없다: codex 는 신뢰하지 않은 프로젝트의 훅을 로드하지 않고, 프로젝트를 신뢰했어도 검토되지 않은 훅 정의는 돌리지 않는다.
 # 그래서 런타임이 그 호출의 app-server 프로세스에서 hooks/list 를 읽어 등록·활성·신뢰 상태를 확인한 뒤에만 turn/start 를 보낸다
-# (scripts/codex-app-server.mjs verifyRequiredHook — thread 를 만들기 전과 thread 를 연 뒤). 확인하지 못하면 FAILED_BEFORE_SEND(모델 0회)다.
+# (런타임의 verifyRequiredHook — thread 를 만들기 전과 thread 를 연 뒤). 확인하지 못하면 FAILED_BEFORE_SEND(모델 0회)다.
 # 하네스는 판정만 한다: ~/.codex/config.toml 수정·trust 승인·훅 우회 옵션은 쓰지 않는다. 신뢰 설정은 사용자가 관리한다.
-CODEX_APP_HOOK_GATE_VERSION=3                             # 런타임의 HOOK_GATE_VERSION 과 같아야 한다(게이트 없는 런타임과 섞인 설치를 호출 전에 가린다)
+CODEX_APP_HOOK_GATE_VERSION=3                             # 런타임 --runtime-info 의 hook_gate 와 같아야 한다(게이트 없는 런타임과 섞인 설치를 호출 전에 가린다)
 CODEX_APP_REQUIRED_HOOK_EVENT="preToolUse"
 CODEX_APP_REQUIRED_HOOK_SCRIPT=".codex/hooks/worker_guard.sh"
 CODEX_APP_REQUIRED_HOOK_SOURCE=".codex/hooks.json"
@@ -75,8 +74,7 @@ CODEX_APP_REQUIRED_HOOK_SHA256="5a125676316fe4a1fb0c86f02403e09e5c67bad602f19e80
 # 대량 델타 알림은 결과가 아니다 — 서버가 지원하는 것만 골라 수신을 끈다(사전 검사가 스키마와 교집합을 낸다).
 CODEX_APP_OPT_OUT_CANDIDATES="item/agentMessage/delta item/plan/delta item/reasoning/summaryTextDelta item/reasoning/summaryPartAdded item/reasoning/textDelta item/commandExecution/outputDelta item/fileChange/outputDelta item/fileChange/patchUpdated turn/diff/updated"
 
-codex_app_node_bin() { printf '%s' "${CODEX_APP_SERVER_NODE_BIN:-node}"; }
-codex_app_runtime() { printf '%s' "$FEATURE_SKILL_DIR/scripts/codex-app-server.mjs"; }
+codex_app_runtime() { runtime_bin feature-codex-app-server; }
 codex_app_turn_record() { printf '%s' "$WORK_DIR/.session-$1.codex-turn.json"; }
 codex_app_archive_dir() { printf '%s' "$WORK_DIR/codex-app-server/$1"; }
 codex_app_preflight_cache() { printf '%s' "$WORK_DIR/.codex-app-server-preflight.json"; }
@@ -111,26 +109,25 @@ codex_app_watchdog_spec() {
 
 # ---------- 사전 검사 (모델 0회) ----------
 # 설치된 codex 가 내는 프로토콜 스키마에서 이 런타임이 쓰는 메서드·필드를 확인한다. 특정 버전의 필드를 가정하지 않고, 없으면 실행 전에 멈춘다(무스키마·exec 대체 없음).
-# 결과는 codex 버전 문자열에 묶어 $WORK_DIR 에 캐시한다(같은 버전이면 스키마를 다시 만들지 않는다).
-CODEX_APP_PREFLIGHT_DONE=""
+# 결과는 codex 버전 문자열과 설치된 런타임 실행 파일(SHA-256·ABI)에 묶어 $WORK_DIR 에 캐시한다(모두 같으면 스키마를 다시 만들지 않는다).
+# 런타임 실행 파일 검증(runtime_artifact_verify)은 캐시 조회 전에 매 호출 한다 — 실패는 역할과 무관하게 RUNTIME_ARTIFACT_INVALID 다.
+# 한 프로세스 안의 재사용(CODEX_APP_PREFLIGHT_DONE)은 그 판정을 낸 런타임 세대(CODEX_APP_PREFLIGHT_SHA)에 묶는다 — 런타임 검증은 재사용 전에 매번 하고, 세대가 바뀌면 사전 검사를 다시 한다.
+CODEX_APP_PREFLIGHT_DONE=""; CODEX_APP_PREFLIGHT_SHA=""
 codex_app_preflight() {
-  local node codex_version cache tmp methods notes missing="" m f opt="" has_reconcile=true has_usage=true has_policy=true has_hooks=true has_compaction=false
-  [ -z "$CODEX_APP_PREFLIGHT_DONE" ] || return "$CODEX_APP_PREFLIGHT_DONE"
-  CODEX_APP_PREFLIGHT_DONE=1
-  node="$(codex_app_node_bin)"
-  command -v "$node" >/dev/null 2>&1 \
-    || { echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_NODE_MISSING — '$node' 를 찾을 수 없다. Codex App Server backend 는 Node.js ${CODEX_APP_NODE_MIN_MAJOR}+ 가 필요하다(config.sh CODEX_APP_SERVER_NODE_BIN). codex exec 로 대체하지 않는다." >&2; return 1; }
-  "$node" -e "process.exit(Number(process.versions.node.split('.')[0]) >= $CODEX_APP_NODE_MIN_MAJOR ? 0 : 1)" 2>/dev/null \
-    || { echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_NODE_TOO_OLD — $("$node" --version 2>/dev/null) 는 지원하지 않는다(Node.js ${CODEX_APP_NODE_MIN_MAJOR}+ 필요)." >&2; return 1; }
-  [ -f "$(codex_app_runtime)" ] \
-    || { echo "[FAIL] ENV_ERROR: Codex App Server 런타임 없음: $(codex_app_runtime) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; return 1; }
+  local runtime_sha codex_version cache tmp methods notes missing="" m f opt="" has_reconcile=true has_usage=true has_policy=true has_hooks=true has_compaction=false
+  runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" \
+    || { echo "[FAIL] ENV_ERROR: RUNTIME_ARTIFACT_INVALID — $RUNTIME_ARTIFACT_DETAIL — install.sh 를 다시 실행하라. codex exec 로 대체하지 않는다." >&2; return 1; }
+  runtime_sha="$(runtime_artifact_sha feature-codex-app-server)" || return 1
+  [ -z "$CODEX_APP_PREFLIGHT_DONE" ] || [ "$CODEX_APP_PREFLIGHT_SHA" != "$runtime_sha" ] || return "$CODEX_APP_PREFLIGHT_DONE"
+  CODEX_APP_PREFLIGHT_DONE=1; CODEX_APP_PREFLIGHT_SHA="$runtime_sha"
   command -v "$CODEX_BIN" >/dev/null 2>&1 || { echo "[FAIL] ENV_ERROR: '$CODEX_BIN' 미설치 — Codex App Server backend 는 로컬 codex 바이너리(\`codex app-server\`)를 그대로 쓴다." >&2; return 1; }
   codex_version="$("$CODEX_BIN" --version 2>/dev/null | head -1)"
   [ -n "$codex_version" ] || { echo "[FAIL] ENV_ERROR: '$CODEX_BIN --version' 이 버전을 내지 않는다 — 프로토콜 호환성을 확인할 수 없다." >&2; return 1; }
   cache="$(codex_app_preflight_cache)"
   mkdir -p "$WORK_DIR" || return 1
   if [ -f "$cache" ] && jq -e --arg b "$CODEX_BIN" --arg v "$codex_version" --argjson rv "$CODEX_APP_RECORD_VERSION" --argjson pv "$CODEX_APP_PREFLIGHT_VERSION" \
-      '.record_version==$rv and .preflight_version==$pv and .codex_bin==$b and .codex_version==$v and .ok==true' "$cache" >/dev/null 2>&1; then
+      --arg rs "$runtime_sha" --argjson ra "$FEATURE_RUNTIME_ABI" \
+      '.record_version==$rv and .preflight_version==$pv and .codex_bin==$b and .codex_version==$v and .runtime_sha256==$rs and .runtime_abi==$ra and .ok==true' "$cache" >/dev/null 2>&1; then
     CODEX_APP_PREFLIGHT_DONE=0; return 0
   fi
   "$CODEX_BIN" app-server --help >/dev/null 2>&1 \
@@ -164,9 +161,9 @@ codex_app_preflight() {
     echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_PROTOCOL_UNSUPPORTED — 설치된 codex($codex_version)의 app-server 프로토콜에 이 런타임이 요구하는 항목이 없다:$missing. 스키마 없는 실행이나 codex exec 로 대체하지 않는다 — codex 를 업그레이드하라." >&2
     return 1
   fi
-  jq -n --argjson rv "$CODEX_APP_RECORD_VERSION" --argjson pv "$CODEX_APP_PREFLIGHT_VERSION" --argjson policy "$has_policy" --argjson hooks "$has_hooks" --argjson compaction "$has_compaction" --arg b "$CODEX_BIN" --arg v "$codex_version" --arg nv "$("$node" --version 2>/dev/null)" --arg opt "$opt" \
+  jq -n --argjson rv "$CODEX_APP_RECORD_VERSION" --argjson pv "$CODEX_APP_PREFLIGHT_VERSION" --argjson policy "$has_policy" --argjson hooks "$has_hooks" --argjson compaction "$has_compaction" --arg b "$CODEX_BIN" --arg v "$codex_version" --arg rs "$runtime_sha" --argjson ra "$FEATURE_RUNTIME_ABI" --arg opt "$opt" \
     --argjson rec "$has_reconcile" --argjson usage "$has_usage" --arg now "$(date '+%FT%T%z')" \
-    '{record_version:$rv, preflight_version:$pv, ok:true, codex_bin:$b, codex_version:$v, node_version:$nv, opt_out_notifications:($opt | split(" ") | map(select(length>0))),
+    '{record_version:$rv, preflight_version:$pv, ok:true, codex_bin:$b, codex_version:$v, runtime_sha256:$rs, runtime_abi:$ra, opt_out_notifications:($opt | split(" ") | map(select(length>0))),
       capabilities:{reconcile:$rec, token_usage:$usage, agents_policy_verify:$policy, hooks_list:$hooks, compaction_notify:$compaction}, agents_policy:null, checked_at:$now}' > "$cache.tmp" && mv "$cache.tmp" "$cache" || return 1
   [ "$has_usage" = true ] || echo "[WARN] 설치된 codex($codex_version)는 thread/tokenUsage/updated 알림이 없다 — 사용량은 unknown 으로 기록된다(0 이 아니다)." >&2
   CODEX_APP_PREFLIGHT_DONE=0
@@ -248,9 +245,13 @@ codex_app_hook_gate_help() { # record
 
 # ---------- 기록 갱신 (Shell 쪽 전이: CONSUMED / ACCEPTED / DISCARDED) ----------
 codex_app_record_field() { jq -r "$2" "$1" 2>/dev/null; } # record jq-filter
-codex_app_set_state() { # record state [jq-추가식]
-  local extra="${3:-.}"
-  jq --arg s "$2" --arg now "$(date -u '+%FT%TZ')" "(.state=\$s | .updated_at=\$now | .history += [{state:\$s, at:\$now}]) | $extra" "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+codex_app_set_state() { # record state [jq-추가식 [소유 invocation_id]]
+  # 네 번째 인자(빈 문자열 포함)를 주면 기록의 invocation_id 가 그것과 같을 때만 고친다 — 비교와 재작성이 같은 읽기 위에서 이뤄지고 반영은 이름 변경 한 번이다(런타임 Journal 과 같은 소유 규칙).
+  # 다른 호출의 기록이면 아무것도 쓰지 않고 3 을 돌려준다.
+  local extra="${3:-.}" check=false
+  [ "$#" -lt 4 ] || check=true
+  jq --arg s "$2" --arg now "$(date -u '+%FT%TZ')" --argjson check "$check" --arg owner "${4:-}" \
+    'if $check and (.invocation_id // "") != $owner then ("ownership lost\n" | halt_error(3)) else (((.state=$s | .updated_at=$now | .history += [{state:$s, at:$now}]) | '"$extra"')) end' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
 }
 codex_app_archive_record() { # key record → 보관 경로로 옮긴다(삭제하지 않는다)
   local dir inv dest; dir="$(codex_app_archive_dir "$1")"; inv="$(codex_app_record_field "$2" '.invocation_id // "unknown"')"
@@ -309,12 +310,19 @@ codex_app_snapshot_index() { # → index 지문 / 실패 1 (compute_index_finger
   printf '%s' "$i"
 }
 
-# 완료 결과를 남긴 기록(RESULT_READY)을 이번 호출의 결과로 써도 되는가 — 읽기 전용 역할이고 입력 지문(역할·모델·effort·sandbox·root·prompt·schema·thread)이 같고 결과 파일이 기록한 지문과 같을 때만.
+# 그 호출의 로그가 결과를 받아들일 수 있는 상태인가 — log_failure 가 없고, log_state 가 closed(런타임이 로그를 마감) 또는 recovered(reconcile 이 저널 근거로 복구)일 때.
+# log_state 가 없는 기록(그 필드를 쓰기 전 런타임의 기록)은 종전대로 본다.
+codex_app_logs_settled() { # record
+  jq -e '((has("log_state") | not) or .log_state == "closed" or .log_state == "recovered") and ((.log_failure // null) == null)' "$1" >/dev/null 2>&1
+}
+
+# 완료 결과를 남긴 기록(RESULT_READY)을 이번 호출의 결과로 써도 되는가 — 읽기 전용 역할이고 입력 지문(역할·모델·effort·sandbox·root·prompt·schema·thread)이 같고 결과 파일이 기록한 지문과 같고 로그가 마감됐을 때만.
 codex_app_result_reusable() { # record role model effort sandbox prompt_sha schema_sha mode thread
   local f
   jq -e --arg role "$2" --arg model "$3" --arg effort "$4" --arg sandbox "$5" --arg root "$PROJECT_ROOT" --arg ps "$6" --arg ss "$7" --arg mode "$8" --arg tid "$9" \
     '.role==$role and .role_kind=="readonly" and .model==$model and .effort==$effort and .sandbox==$sandbox and .project_root==$root
      and .prompt_sha256==$ps and .schema_sha256==$ss and .mode==$mode and ($mode=="new" or .thread_id==$tid)' "$1" >/dev/null 2>&1 || return 1
+  codex_app_logs_settled "$1" || return 1
   f="$(codex_app_record_field "$1" '.result_tmp')"
   [ -s "$f" ] && [ "$(sha256_stdin < "$f")" = "$(codex_app_record_field "$1" '.final_message.sha256')" ]
 }
@@ -488,7 +496,7 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
 # App Server 의 thread/tokenUsage/updated 는 thread 누적값이다 — 런타임이 '이 호출의 turn' 이벤트만 골라 (마지막 누적 − 기준 누적)으로 낸 값만 쓴다.
 # 기준이 없거나 이벤트가 손상·누락됐으면 토큰·비용은 null(unknown)이다. 0 으로 적지 않고, codex exec 이벤트 파서(log_codex_usage)에 넣지도 않는다.
 # context_last_turn(마지막 모델 요청의 입력 = 컨텍스트 점유)은 비용 판정과 따로 관측된 대로 남긴다.
-codex_app_log_usage() { # record node_rc
+codex_app_log_usage() { # record runtime_rc
   local rec="$1" rc="$2" inv label role model u status err est='{"estimated_cost_usd":null,"long_context_turns":null,"assumptions":null}' basis='null' rates turns
   inv="$(codex_app_record_field "$rec" '.invocation_id')"; label="$(codex_app_record_field "$rec" '.label')"
   role="$(codex_app_record_field "$rec" '.role')"; model="$(codex_app_record_field "$rec" '.model')"
@@ -537,12 +545,12 @@ codex_app_log_usage() { # record node_rc
 # 반환 0 = 호출 기록이 종결 상태에 도달했다(성공이라는 뜻이 아니다 — CODEX_APP_STATE 를 본다). 반환 1 = 호출 전에 멈췄다(모델 0회).
 # 전역 출력: CODEX_APP_STATE CODEX_APP_RC(런타임 종료 코드) CODEX_APP_CODE(결과 코드) CODEX_APP_RESULT_TMP
 codex_app_invoke() { # ROLE kind key label schema base prompt
-  local role="$1" rec rc=0
+  local role="$1" rec rc=0 fix=0
   CODEX_APP_STATE=""; CODEX_APP_RC=1; CODEX_APP_CODE=""; CODEX_APP_RESULT_TMP=""; CODEX_APP_INV=""; CODEX_APP_GATE_CODE=""
   codex_app_preflight || { CODEX_APP_GATE_CODE=CODEX_APP_SERVER_PREFLIGHT_FAILED; return 1; }
   if [ "$role" = WORKER ]; then codex_app_agents_policy_check || { CODEX_APP_GATE_CODE=CODEX_APP_SERVER_AGENTS_POLICY_UNSUPPORTED; return 1; }; fi
-  # 편집 역할: 런타임이 필수 훅 게이트를 가진 세대인지 먼저 본다. 게이트 없는 런타임은 기록의 required_hook 을 읽지 않고 그대로 turn 을 보낸다(조용한 통과).
-  if [ "$2" = edit ] && ! grep -q "^const HOOK_GATE_VERSION = '$CODEX_APP_HOOK_GATE_VERSION';" "$(codex_app_runtime)" 2>/dev/null; then
+  # 편집 역할: 검증을 통과한 런타임이 필수 훅 게이트를 가진 세대인지 --runtime-info 로 본다. 게이트 없는 런타임은 기록의 required_hook 을 읽지 않고 그대로 turn 을 보낸다(조용한 통과).
+  if [ "$2" = edit ] && [ "$("$(codex_app_runtime)" --runtime-info < /dev/null 2>/dev/null | jq -r '.hook_gate // ""' 2>/dev/null)" != "$CODEX_APP_HOOK_GATE_VERSION" ]; then
     CODEX_APP_GATE_CODE=CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE
     echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE — 런타임($(codex_app_runtime))이 필수 훅 게이트(세대 $CODEX_APP_HOOK_GATE_VERSION)를 갖고 있지 않다. scripts/ 가 서로 다른 버전이다(혼합 설치) — 훅 확인 없이 편집 역할($role)을 실행하지 않는다. install.sh 를 다시 실행하라." >&2
     return 1
@@ -552,12 +560,24 @@ codex_app_invoke() { # ROLE kind key label schema base prompt
   if [ "$CODEX_APP_REUSE" = 1 ]; then
     rc=0
   else
-    "$(codex_app_node_bin)" "$(codex_app_runtime)" run "$rec" || rc=$?
+    "$(codex_app_runtime)" run "$rec" || rc=$?
   fi
   CODEX_APP_RC="$rc"
   CODEX_APP_STATE="$(codex_app_record_field "$rec" '.state // ""')"
   CODEX_APP_CODE="$(codex_app_record_field "$rec" '.outcome.code // ""')"
   CODEX_APP_RESULT_TMP="$(codex_app_record_field "$rec" '.result_tmp // ""')"
+  # RESULT_READY 인데 0 이 아닌 코드로 끝났거나 로그가 마감되지 않았다(codex_app_logs_settled) = 종결 뒤 로그 실패를 기록에 반영하지 못했다 — 결과를 받아들이지 않고 불명으로 둔다.
+  # 기록이 이 호출의 것일 때만 UNKNOWN 으로 고친다 — 소유 비교와 재작성은 codex_app_set_state 안에서 같은 읽기 위에 한 번에 이뤄지고(다른 호출이 이어받았으면 3 으로 아무것도 쓰지 않는다),
+  # 고치는 쓰기가 실패하면 이 호출의 결과 파일을 옆으로 옮기고(이름 변경 — 삭제 아님), 그것도 안 되면 읽기 권한을 막아(chmod 000 — 내용은 그대로) 이어지는 호출의 결과 재사용(codex_app_result_reusable)과
+  # 세션 수용(codex_app_session_accept 의 결과 파일 존재 검사)이 성립하지 않게 한다 — 기록은 RESULT_READY 로 남아도 재사용·수용되지 않고 CODEX_TURN_RESULT_UNCONSUMED 로 멈춘다.
+  if [ "$CODEX_APP_STATE" = RESULT_READY ] && { [ "$rc" != 0 ] || ! codex_app_logs_settled "$rec"; }; then
+    codex_app_set_state "$rec" UNKNOWN '.outcome={code:"CODEX_APP_SERVER_INTERNAL_ERROR", detail:"런타임이 RESULT_READY 기록의 로그를 마감하지 못했거나 0 이 아닌 코드로 끝났다 — 결과를 받아들이지 않는다"}' "$CODEX_APP_INV" 2>/dev/null || fix=$?
+    if [ "$fix" != 0 ] && [ "$fix" != 3 ] && [ -e "$CODEX_APP_RESULT_TMP" ]; then
+      mv "$CODEX_APP_RESULT_TMP" "$CODEX_APP_RESULT_TMP.unaccepted" 2>/dev/null || chmod 000 "$CODEX_APP_RESULT_TMP" 2>/dev/null \
+        || echo "[FAIL] codex app-server 종결 뒤 로그 실패를 기록에 반영하지 못했고 결과 파일도 막지 못했다 — 다음 호출이 이 결과를 재사용하지 않도록 직접 치운다(이름 변경 또는 권한 제거): $CODEX_APP_RESULT_TMP ($rec)" >&2
+    fi
+    CODEX_APP_STATE=UNKNOWN; CODEX_APP_CODE=CODEX_APP_SERVER_INTERNAL_ERROR
+  fi
   # 런타임이 기록을 닫지 못하고 죽었으면(SIGKILL 등) 기록은 진행 중 상태로 남는다 — 그 자체가 불명이고 다음 실행이 같은 판정으로 멈춘다.
   codex_app_log_usage "$rec" "$rc" || echo "[WARN] codex app-server 사용량 행 기록 실패: $rec" >&2
   return 0
@@ -722,7 +742,7 @@ codex_app_cli_reconcile() { # key
   codex_app_preflight || return 1
   jq -e '.capabilities.reconcile==true' "$(codex_app_preflight_cache)" >/dev/null 2>&1 \
     || { echo "[FAIL] 설치된 codex 의 app-server 가 thread/read · thread/turns/list · thread/items/list 를 모두 지원하지 않는다 — 조회로 확인할 수 없다. status 로 원본 로그를 직접 확인하라." >&2; return 1; }
-  "$(codex_app_node_bin)" "$(codex_app_runtime)" reconcile "$rec"
+  "$(codex_app_runtime)" reconcile "$rec"
 }
 codex_app_cli_discard() { # key
   local rec st; rec="$(codex_app_turn_record "$1")"
@@ -742,7 +762,7 @@ codex_app_cli_hooks() {
   spec="$(mktemp "${TMPDIR:-/tmp}/feature-codex-hooks-XXXXXX")" || return 1
   jq -n --arg root "$PROJECT_ROOT" --arg bin "$CODEX_BIN" --argjson rh "$(codex_app_required_hook_json)" --argjson rpc "$rpc_ms" \
     '{project_root:$root, codex_bin:$bin, required_hook:$rh, rpc_ms:$rpc}' > "$spec" || return 1
-  out="$("$(codex_app_node_bin)" "$(codex_app_runtime)" hooks "$spec")" || rc=$?
+  out="$("$(codex_app_runtime)" hooks "$spec")" || rc=$?
   : > "$spec"
   [ -n "$out" ] || { echo "[FAIL] 필수 훅 판정을 얻지 못했다(런타임 종료 $rc)" >&2; return 1; }
   printf '%s\n' "$out" | jq -r '

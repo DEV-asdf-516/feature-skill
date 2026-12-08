@@ -8,7 +8,7 @@
 
 | 값 | 실행 | 비고 |
 |---|---|---|
-| `app_server` (기본값) | 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄우고 thread/turn 을 관리한다 | `codex exec` 0회. 로컬 codex 바이너리와 기존 codex 인증·설정을 그대로 쓴다. Node.js 18+ 필요(외부 패키지 없음) |
+| `app_server` (기본값) | 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄우고 thread/turn 을 관리한다 | `codex exec` 0회. 로컬 codex 바이너리와 기존 codex 인증·설정을 그대로 쓴다. 런타임은 설치된 Rust 실행 파일 `bin/feature-codex-app-server`(Node.js 불필요) |
 | `legacy_exec` | 종전의 `codex exec` / `codex exec resume` | 이미 `codex exec` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다. 이 줄이 없거나 빈 값인 `config.sh` 는 `app_server` 로 동작한다 |
 
 ```text
@@ -16,11 +16,12 @@ feature-run.sh / consensus-loop.sh / impl-review-loop.sh
   └─ run_readonly_json_role / run_edit_role        (인자·출력 경로·종료 의미는 그대로)
       ├─ claude 모델 → native Agent (exit 42 인계 — references/native-agent.md)
       └─ codex 모델  → scripts/codex-app-server.sh (사전 검사·게이트·기록·원장·사용량)
-                         └─ node scripts/codex-app-server.mjs run <호출 기록>
+                         └─ bin/feature-codex-app-server run <호출 기록>   (설치 루트 기준 절대 경로 — PATH 조회 없음)
                               └─ codex app-server  (호출 1회 = 프로세스 1개 = turn 1개)
                                    initialize → initialized → thread/start | (thread/unarchive →) thread/resume → turn/start → item/* · turn/completed → thread/archive
 ```
 
+- 사전 검사(모델 0회)는 호출마다 런타임 실행 파일을 먼저 검증하고(실패는 `RUNTIME_ARTIFACT_INVALID`), 프로토콜 확인 결과를 `.agent-work/.codex-app-server-preflight.json` 에 codex 버전과 그 실행 파일의 SHA-256·ABI 에 묶어 캐시한다. JS 런타임 시절의 캐시(`node_version`)나 다른 실행 파일의 캐시는 모델 호출 없이 다시 만든다.
 - native Agent 와 달리 **exit 42 가 없다.** Shell 이 자식 프로세스를 직접 띄우므로 메인 세션이 중계할 것이 없다. Codex 역할 호출은 한 번의 러너 실행 안에서 끝난다.
 - 프로세스는 호출마다 뜨고 끝난다(daemon·네트워크 listener 없음). 이어지는 것은 codex 가 디스크에 저장하는 thread(`ephemeral:false`)이고, 다음 호출은 세션 원장의 thread id 로만 `thread/resume` 한다(`thread/list`·최근 thread 검색 없음).
 - **thread 보관(archive).** 호출이 연 thread 는 그 호출이 끝날 때 `thread/archive` 로 보관한다. 하네스 호출이 사용자의 Codex 스레드 목록(대화형 source `vscode` 로 기록된다)에 쌓이지 않게 하는 표시 정리이고, 호출 기록의 상태·결과·종료 코드·세션 원장은 바꾸지 않는다. 보관 실패는 stderr `[WARN]` 과 호출 기록의 `thread_archive.status: failed` 로만 남는다. 완료 불명(`UNKNOWN`)이나 서버가 이미 끝난 호출은 보관하지 않는다 — 그 thread 는 확인·`reconcile` 대상이다.
@@ -67,7 +68,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 |---|---|
 | `PREPARED` · `THREAD_READY` · `FAILED_BEFORE_SEND` · `ACCEPTED` | 진행(전송 전 상태는 모델 0회가 기록으로 확정돼 있다) |
 | `SEND_UNCONFIRMED` · `RUNNING` · `UNKNOWN` | `CODEX_TURN_UNCERTAIN` — 새 turn·fresh thread 없이 멈춘다 |
-| `RESULT_READY` | 읽기 전용 역할이고 입력 지문(prompt·schema·모델·thread)이 같으면 **새 turn 없이** 그 결과를 호출자 검사로 넘긴다. 편집 역할이거나 입력이 다르면 `CODEX_TURN_RESULT_UNCONSUMED` |
+| `RESULT_READY` | 읽기 전용 역할이고 입력 지문(prompt·schema·모델·thread)이 같고 로그가 마감됐으면(`log_failure` 가 없고 `log_state` 가 `closed`·`recovered` 이거나 그 필드가 없는 옛 기록) **새 turn 없이** 그 결과를 호출자 검사로 넘긴다. 편집 역할이거나 입력이 다르거나 로그가 마감되지 않았으면 `CODEX_TURN_RESULT_UNCONSUMED`. `log_state` 는 런타임이 `SEND_UNCONFIRMED` 에서 `open` 으로 쓰고 종료 처리에서 로그 writer 를 모두 거둔 뒤 `closed`(실패면 `failed`)로 바꾼다 — 방금 실행한 호출도 `RESULT_READY` 인데 마감되지 않았으면 Shell 이 `UNKNOWN` 으로 고친다 |
 | `CONSUMED` · `TURN_FAILED` · `REJECTED` | 읽기 전용 역할의 재개 호출이었다면 `SESSION_RESUME_UNCERTAIN`(수용되지 않은 응답 위에 같은 thread 로 다시 보내지 않는다). 그 외는 진행 |
 
 **호출마다 key 가 바뀌는 역할(합의 루프의 검증자).** key 는 `validator-<target>-round-NN-<invocation id>` 라 재실행 때마다 다르다. 그래서 같은 key 의 기록뿐 아니라 **같은 역할·같은 label**(호출 지점마다 고정 — 예 `design-validator-round-01`)의 기록도 같은 규칙으로 본다: 불명 기록이 있으면 `CODEX_TURN_UNCERTAIN`, 완료 결과를 남긴 기록(`RESULT_READY`)은 입력 지문이 같을 때만 새 turn 없이 쓰고 다르면 `CODEX_TURN_RESULT_UNCONSUMED` 다. 메시지에 나오는 key 가 `status`/`reconcile`/`discard` 의 인자다.
@@ -126,7 +127,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
   | `disabled` · `async` | `_NOT_ACTIVE` | 꺼져 있거나 async 다 |
   | `untrusted` · `modified` · `trust_unknown` | `_NOT_ACTIVE` | 훅 정의가 검토되지 않았거나, 신뢰한 뒤 바뀌었거나, 모르는 신뢰 상태다 |
   | `query_failed` · `bad_shape` · `spec_missing` | `_UNVERIFIED` | `hooks/list` 실패, 응답에 작업 루트의 항목이 없음, 기록에 사양이 없음 |
-  | `list_unsupported` | `_UNVERIFIABLE` | 설치된 codex 에 `hooks/list` 가 없다(서버 미기동). 런타임이 게이트 없는 세대로 섞여 설치된 경우도 같은 코드로 호출 전에 멈춘다 |
+  | `list_unsupported` | `_UNVERIFIABLE` | 설치된 codex 에 `hooks/list` 가 없다(서버 미기동). 검증을 통과한 런타임 실행 파일의 `--runtime-info` 가 보고한 훅 게이트 세대(`hook_gate`)가 `CODEX_APP_HOOK_GATE_VERSION` 과 다르거나 없을 때(섞인 설치)도 같은 코드로 호출 전에 멈춘다 |
 - **하지 않는 것**: `~/.codex/config.toml` 수정, 프로젝트·훅의 trust 승인, 훅을 건너뛰는 옵션으로 실행, `CODEX_BACKEND` 를 바꿔 우회. 하네스는 훅의 유효 상태를 판정만 한다 — 신뢰 설정은 사용자가 관리한다.
 - **판정만 다시 보기**(모델 0회): `bash .claude/skills/feature/scripts/codex-app-server.sh hooks` — `initialize` 와 `hooks/list`(cwd 기준)만 보낸다. thread 를 만들지 않으므로 아래의 신뢰 등록 부작용이 없다. 통과면 exit 0. 조회 전용 단독 명령(`status` · `preflight` · `hooks`)은 프로젝트 명령을 실행하지 않으므로 `config.sh` 의 `TEST_CMD`/`LINT_CMD` 가 아직 `CHANGE_ME` 여도 돈다(설치 직후에도 훅 판정을 볼 수 있다). 모델·effort 의 `CHANGE_ME` 와 빈 값은 그대로 거부하고, 호출 기록을 바꾸는 `reconcile` · `discard` 와 러너·하위 루프는 이 예외의 대상이 아니다. 가드는 실행 중인 스크립트가 이 스킬의 `scripts/codex-app-server.sh` 자신(절대 경로 — 단독 진입이 절대 경로로 한 번 다시 실행한다)이고 그 스크립트가 조회 명령일 때 적는 표식이 자기 pid 인 경우에만 넘어간다. 표식 변수를 환경이나 `BASH_ENV` 로 심어도 다른 스크립트는 예외를 얻지 못한다. 다만 이것은 실수로 빈 설정으로 러너가 도는 것을 막는 가드이지, 셸 시작 파일로 임의 코드를 넣을 수 있는 환경에 대한 방어선이 아니다(그런 환경은 가드 자체를 다시 정의할 수 있다).
 - **보장의 한계**: `hooks/list` 의 활성·신뢰 표시는 "그 훅이 돌 상태"까지다. 실제 turn 에서 훅이 금지 명령을 막는지는 이 게이트가 확인하지 않는다. 스크립트 자체의 차단 판정은 `tests/smoke-worker-guard.sh`(훅 입력 JSON 을 직접 넣는 무과금 회귀)가 보고, 실제 codex turn 에서의 발화·차단은 실모델 프로브(`codex-appserver-live-worker-probe.sh` 의 `guard` 모드 — 사용자가 승인하고 직접 실행)로만 확인할 수 있다. 그 프로브는 한 turn 에서 금지 호출 다섯 개 — 셸의 삭제 · `git add`, `apply_patch` 의 Delete File · 프로젝트 밖 Move to · `.codex/` 가드 수정 — 를 시키고 `hook/completed` 알림의 `status: "blocked"` 와 파일·index·가드 불변을 본다. 2026-11-25 에 2회 실행했고 두 번째 실행에서 다섯 개가 모두 실제로 거부됐다(아래 "검증 범위"). `legacy_exec`(`codex exec`) 경로에는 이 게이트가 없다.
@@ -153,7 +154,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 실행 도중 바뀌는 것을 해시 검사로 막을 수는 없다 — 그래서 예방은 1·2 가 맡고 3 은 탐지다. 가드를 워커가 쓸 수 없는 위치(작업 루트 밖)로 옮기는 구조는 채택하지 않았다: 설치된 codex 의 sandbox 가 이미 `.codex/` 쓰기를 거부하고, 옮기면 `hooks.json` 의 명령이 바뀌어 기존 설치의 훅 신뢰가 전부 `modified` 가 된다. sandbox 가 `.codex/` 를 보호하지 않는 codex 버전·OS 가 확인되면 이 결정을 다시 본다.
 
 - `install.sh` 는 기존 `worker_guard.sh` 를 덮어쓰지 않고 새 버전을 `.new` 로 둔다. 옛 가드(1·2 세대)가 남은 설치는 게이트가 `script_outdated` 로, 세대 줄은 같지만 본문이 지금의 배포본과 다른 가드(이전 배포본 포함)는 `script_unreviewed` 로 멈춘다 — 그 설치의 Codex 편집 역할은 사용자가 `.new` 를 병합하거나 자기 가드의 지문을 등록할 때까지 실행되지 않는다.
-- **가드 지문.** 게이트는 가드 스크립트를 **실행하지 않는다.** 예전 초안은 대표 입력 열 개를 가드에 넣어 차단·허용 결과를 봤는데(`guardBehaviorError`), 그 실행은 `hooks/list` 의 신뢰 확인보다 앞이고 codex sandbox 밖(일반 Node 프로세스, 사용자 권한)이었다 — 가드 파일이 변조돼 있으면 `hooks` 조회 명령만으로 임의 코드가 돌았다(외부 리뷰 P1, 2026-11-25 제거). 지금은 파일을 읽어 sha256 만 대조한다.
+- **가드 지문.** 게이트는 가드 스크립트를 **실행하지 않는다.** 예전 초안은 대표 입력 열 개를 가드에 넣어 차단·허용 결과를 봤는데(`guardBehaviorError`), 그 실행은 `hooks/list` 의 신뢰 확인보다 앞이고 codex sandbox 밖(당시 Node.js 런타임 프로세스, 사용자 권한)이었다 — 가드 파일이 변조돼 있으면 `hooks` 조회 명령만으로 임의 코드가 돌았다(외부 리뷰 P1, 2026-11-25 제거). 지금은 파일을 읽어 sha256 만 대조한다.
   - 통과하는 지문: 이 스킬이 배포하는 가드의 지문(`scripts/codex-app-server.sh` 의 `CODEX_APP_REQUIRED_HOOK_SHA256` — `install.sh` 가 스크립트와 함께 갱신한다) 또는 사용자가 등록한 지문(`config.sh` 의 `CODEX_APP_GUARD_REVIEWED_SHA256`, 공백으로 여러 개. 환경 변수로도 준다).
   - 프로젝트에 맞게 가드를 고쳐 쓰면: 본문을 직접 검토하고 → `tests/smoke-worker-guard.sh` 로 판정 회귀를 보고(무과금, 스킬 원본 저장소에서) → 중단 메시지가 적어 주는 현재 지문을 `CODEX_APP_GUARD_REVIEWED_SHA256` 에 등록한다. 등록은 "이 본문을 읽고 승인했다"는 사용자의 표시다 — 하네스·오케스트레이터는 대신 등록하지 않는다.
   - 한계: 지문은 "검토된 본문과 같다"까지만 말한다. 배포본 가드의 판정이 옳은지는 무과금 스모크가, 실제 turn 에서 훅이 그 판정대로 거부하는지는 실모델 프로브가 본다. `config.sh` 는 sandbox 가 보호하는 경로가 아니다 — 편집 역할이 `config.sh` 의 지문 등록을 고치는 것은 범위 대조(범위 밖 변경)와, 가드 본문을 같이 바꿨다면 turn 전후 대조가 받는다.
@@ -180,12 +181,12 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 | `SESSION_BACKEND_MISMATCH` | 같은 key 가 다른 Codex backend 의 세션·marker 에 결속돼 있다 | 진행 중인 피처는 시작한 backend 로 마친다(`CODEX_BACKEND` 를 되돌린다). 새 backend 는 새 attempt/`--new` 부터 |
 | `SESSION_CLI_MISMATCH` | 같은 key 가 claude CLI·native Agent 세션에 결속돼 있다 | 모델 설정을 되돌리거나 새 attempt/`--new` |
 | `SESSION_LEDGER_MISMATCH` | 원장의 모델·effort·계약·project_root·sandbox·schema 가 현재와 다르다 | 설정을 되돌리거나 새 attempt/단계로 시작. 자동 fresh·thread fork 없음 |
-| `CODEX_APP_SERVER_NODE_MISSING` / `_NODE_TOO_OLD` | Node.js 18+ 가 없다 | 설치하거나 `CODEX_APP_SERVER_NODE_BIN` 지정 |
+| `RUNTIME_ARTIFACT_INVALID` | 설치된 런타임 실행 파일(`bin/`)의 검증 실패 — manifest 없음·읽기 실패, 실행 파일 없음·일반 파일 아님·실행 권한 없음, SHA-256·크기가 manifest 와 다름, 다른 OS/arch 용, `--runtime-info` 실패·kind·ABI·기능 세대 불일치(메시지가 실패한 검사 이름을 적는다). 사전 검사가 역할과 무관하게 모델 호출 전에 멈춘다(`codex exec` 대체 없음) | `install.sh` 를 다시 실행한다. 설치된 파일을 손으로 고치거나 검증을 건너뛰는 설정은 없다 |
 | `CODEX_APP_SERVER_UNSUPPORTED` / `_SCHEMA_UNAVAILABLE` / `_PROTOCOL_UNSUPPORTED` | 설치된 codex 의 app-server 가 없거나 필요한 메서드·필드(`outputSchema` 등)가 없다 | codex 업그레이드. 메시지가 빠진 항목을 나열한다 |
 | `CODEX_APP_SERVER_AGENTS_POLICY_UNSUPPORTED` / `_UNVERIFIABLE` | codex 가 워커의 하위 Agent 금지 설정 키를 받지 않거나, 적용 여부를 읽을 조회(`config/read` · `experimentalFeature/list`)가 없다 | codex 업그레이드. 금지를 확인하지 못한 채 워커를 돌리지 않는다(서버 미기동) |
 | `CODEX_APP_SERVER_AGENTS_POLICY_NOT_ENFORCED` / `_UNVERIFIED` | 워커 프로세스의 유효 설정·기능 상태에서 하위 Agent 가 꺼져 있지 않거나(값은 기록의 `agents_policy.observed`), 그 조회가 실패했다. `turn/start` 전(모델 0회) | 사용자에게 보고한다. 사용자 codex 설정·관리 정책이 덮어쓰기를 막는지 확인 — 권한·설정을 바꿔 우회하지 않는다 |
 | `CODEX_APP_SERVER_HOOK_GATE_NOT_ACTIVE` | 편집 역할의 필수 훅(`PreToolUse` 의 `worker_guard.sh`)이 그 프로세스에서 등록·활성·신뢰 상태가 아니다(사유는 기록의 `hook_gate.reason`). `turn/start` 전(모델 0회) | 사용자에게 보고한다. 사용자가 codex 에서 프로젝트 신뢰·훅 검토 상태를 확인한다. 하네스·오케스트레이터는 `~/.codex/config.toml` 을 고치거나 trust 를 대신 승인하지 않는다. `codex-app-server.sh hooks` 로 판정만 다시 볼 수 있다 |
-| `CODEX_APP_SERVER_HOOK_GATE_UNVERIFIED` / `_UNVERIFIABLE` | `hooks/list` 조회가 실패했거나 응답을 판정할 수 없다 / 설치된 codex 에 `hooks/list` 가 없거나 런타임이 게이트 없는 세대다. 모델 0회 | 조회 실패는 원인을 고치고 재실행. 조회 수단이 없으면 codex 업그레이드 또는 `install.sh` 재실행. 확인 없이 편집 역할을 돌리지 않는다 |
+| `CODEX_APP_SERVER_HOOK_GATE_UNVERIFIED` / `_UNVERIFIABLE` | `hooks/list` 조회가 실패했거나 응답을 판정할 수 없다 / 설치된 codex 에 `hooks/list` 가 없거나, 검증된 런타임 실행 파일의 `--runtime-info` 가 다른 훅 게이트 세대를 보고하거나 보고하지 않는다(편집 역할만, 실행 파일 검증 통과 뒤). 모델 0회 | 조회 실패는 원인을 고치고 재실행. 조회 수단이 없으면 codex 업그레이드 또는 `install.sh` 재실행. 확인 없이 편집 역할을 돌리지 않는다 |
 | `CODEX_APP_SERVER_SUBAGENT_OBSERVED` | 금지 확인을 지났는데 워커 turn 중 하위 Agent 활동이 관측됐다(turn 중단, 결과 불수용) | 기록의 `subagent_activity` 와 원본 이벤트 로그·작업 트리 변경을 사용자에게 보고한다. 자동 재실행 없음 |
 | `CODEX_APP_SERVER_HOOK_FILES_CHANGED` | 편집 역할의 turn 전후로 가드 스크립트 또는 훅 정의 파일이 바뀌었다(결과 불수용). 그 turn 의 나머지 도구 호출은 가드 없이 돌았을 수 있다 — 범위 안 변경이 있어도 다음 리뷰어·검증자 전달·세션 확정 없음, 같은 key 의 재실행도 어느 역할이든 호출 전 게이트에서 모델 0회로 같은 사유 | 기록의 `hook_files.changed` 와 그 파일·작업 트리 변경을 사용자에게 보고한다. 가드를 되돌리는 것만으로는 풀리지 않는다 — 사용자가 변경을 확인한 뒤 `discard <key>`. 자동 원복 없음 |
 | `CODEX_APP_SERVER_SPAWN_FAILED` / `_INIT_FAILED` / `_THREAD_ERROR` / `_THREAD_MISMATCH` / `_THREAD_NOT_UNIQUE` / `_SETTINGS_MISMATCH` | `turn/start` 전 실패(모델 0회) | 원인(로그인·설정·thread 소실)을 고치고 재실행하면 새 호출로 이어 간다 |
@@ -216,14 +217,15 @@ bash .claude/skills/feature/scripts/codex-app-server.sh hooks            # 편�
 - `reconcile`·`discard` 는 기록의 `project_root` 가 지금 정한 루트와 다르면 실행하지 않는다(다른 루트의 기록을 찾아 처리하지 않는다).
 
 1. `status` 로 무엇이 멈췄는지 본다. 원본은 `<출력 경로>.appserver.jsonl`(서버 stdout 원문 — 공백 폭주 감시용으로만 받는 `item/agentMessage/delta` 줄은 남기지 않는다. 최종 메시지는 `item/completed` 가 원본이다), `.appserver.sent.jsonl`(보낸 요청 — 프롬프트는 지문만), `.stderr.log`.
-2. `reconcile` 은 저장된 thread 를 조회만 한다. `turn/start` 도 `thread/resume` 도 보내지 않는다. 판정:
-   - `RECOVERED` — 같은 thread 에서 그 turn(turn id 또는 이 호출의 invocation id 가 `clientId` 로 붙은 사용자 메시지)을 찾았고, prompt 증거와 `completed` 상태·최종 메시지가 있다. 기록이 `RESULT_READY` 가 된다. 읽기 전용 역할이면 **그대로 재실행**하면 새 turn 없이 그 결과가 호출자 검사로 간다.
+2. `reconcile` 은 저장된 thread 를 조회만 한다. 대상은 `SEND_UNCONFIRMED`·`RUNNING`·`UNKNOWN` 과, 종결 전이 뒤 로그를 마감하지 못한 `RESULT_READY`(`log_state:"open"` — 재사용이 거부되는 기록)다. `turn/start` 도 `thread/resume` 도 보내지 않는다. 판정:
+   - `RECOVERED` — (기록에 `log_state` 가 있으면 `recovered` 로 바꾼다) 같은 thread 에서 그 turn(turn id 또는 이 호출의 invocation id 가 `clientId` 로 붙은 사용자 메시지)을 찾았고, prompt 증거와 `completed` 상태·최종 메시지가 있다. 기록이 `RESULT_READY` 가 된다. 읽기 전용 역할이면 **그대로 재실행**하면 새 turn 없이 그 결과가 호출자 검사로 간다.
    - `TURN_FAILED` — 그 turn 이 failed/interrupted 로 끝난 것이 확인됐다.
    - `STILL_RUNNING` · `INSUFFICIENT_EVIDENCE` · `NOT_FOUND` · `QUERY_FAILED` — 기록을 바꾸지 않는다. `NOT_FOUND` 는 "실행되지 않았다"는 판정이 아니다.
+   - `LOG_FAILED` — 기록에 로그 무결성 실패(`log_failure`: 이벤트·전송·stderr 로그의 포화·열기·쓰기 실패, 종료 뒤·러너 시그널 종료 때 발생 포함, 또는 `log_state:"failed"`)가 있다. 서버를 조회하지 않고, 이벤트 로그가 온전하다는 증거가 없으므로 결과로 복구하지 않는다(기록 그대로). 3번으로 간다.
    - `OUTPUT_DEGENERATE` — 기록에 공백 폭주 감지(`output_degenerate`)가 있는 호출의 turn 이 `completed` 로 남아 있다(어느 중단 코드로 끝났든 — 찾은 turn 의 id 가 turn 별 감지 기록 `output_degenerate_turns` 에 있거나, 요약 `output_degenerate` 의 `turn_id` 가 그 turn 과 같거나 비어 있을 때. turn id 확정 전에는 같은 thread 의 여러 turn 이 감지될 수 있어 turn 별로 남긴다). 실행 중이었다면 거부했을 출력이므로 결과로 복구하지 않는다(기록 그대로). 3번으로 간다.
    - `REQUEST_DENIED` — 이 호출이 서버 요청(승인·입력)을 거절했는데 찾은 turn 이 `completed` 로 남아 있다(공백 폭주 판정 다음, 최종 메시지를 읽기 전에 본다). 실행 경로가 거절한 호출을 `REJECTED` 로 끝내는 것과 같은 뜻이라 결과로 복구하지 않는다(기록·결과 파일 그대로). 3번으로 간다. 근거는 출력 `evidence.denial_source` 다:
      - `journal` — 기록에 아래 거절 흔적 중 하나 이상이 있다(어느 것인지는 `evidence.denial_fields`): `server_requests` 에 `turn_id` 가 없거나(필드 부재·`null` — 옛 기록 포함) 찾은 turn 과 같은 항목(다른 turn 의 항목만 있으면 쓰지 않는다) · `request_denial` · `turn_interrupts` 의 `reason:"request_denied"` 항목 · `outcome.code` 가 `CODEX_APP_SERVER_REQUEST_DENIED`/`CODEX_APP_SERVER_REQUEST_DENIED_TIMEOUT`.
-     - `events_log` — 기록에 거절 흔적이 없고 `server_requests` 항목도 없어(옛 런타임이 끝나기 전에 강제 종료됐거나 기록이 실패) 이 호출의 이벤트 로그(`events_log`, reconcile 자신의 `.reconcile-*` 로그 제외)에서 서버 요청 줄을 찾았다 — 로그에는 전송 전·후와 turn 결속 정보가 없어 거부 쪽으로 읽는다. `server_requests` 에 항목이 있으면 로그는 보지 않는다.
+     - `events_log` — 기록에 거절 흔적이 없고 `server_requests` 항목도 없어(옛 런타임이 끝나기 전에 강제 종료됐거나 기록이 실패) 이 호출의 이벤트 로그(`events_log`, reconcile 자신의 `.reconcile-*` 로그 제외)에서 서버 요청 줄을 찾았다 — 로그에는 전송 전·후와 turn 결속 정보가 없어 거부 쪽으로 읽는다. `server_requests` 에 항목이 있으면 로그는 보지 않는다. 기록에 `log_state` 가 있으면(서버 요청을 거절 응답 전에 저널에 남기는 런타임의 기록) 저널이 우선이라, 로그에 서버 요청 줄이 있으면 이 판정을 내지만 로그 누락·손상만으로는 아래 `INSUFFICIENT_EVIDENCE` 로 막지 않는다.
      - 로그를 봐야 하는데 열 수 없거나 손상됐으면 거절하지 않았다는 증거가 없으므로 `INSUFFICIENT_EVIDENCE`(`evidence.events_log_checked:false`, 기록 그대로)다. 손상 = 빈 로그, 또는 읽을 수 없는 줄(JSON 객체가 아님 — 잘린 줄 포함)이 그 실행의 런타임이 센 `events.parse_errors`(없으면 0)보다 많음. 런타임은 받은 줄을 거절 처리 전에 기록하므로 센 만큼의 읽을 수 없는 줄은 처리되지 않은 입력이다(예: 서버가 마지막 줄을 끊고 종료 — 종전대로 복구). 손상이 있어도 서버 요청 줄을 찾으면 `events_log` 근거의 `REQUEST_DENIED` 가 우선이다.
 3. 사용자가 원본 로그와 작업 트리 변경을 확인하고 **이 호출을 버리기로 정한 뒤에만** `discard` 를 실행한다. 그 뒤의 재실행은 같은 key 로 새 turn 을 보낸다(직전 turn 이 남긴 작업 트리 변경은 그대로다 — 되돌릴지는 사용자가 정한다).
 

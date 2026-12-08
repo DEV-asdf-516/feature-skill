@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Feature contract (canonical JSON)",
-  "description": "Single source of truth for a feature contract. Authored as TOON, stored as canonical JSON. Relations, paths, evidence and stage rules are checked by feature-contract.mjs check.",
+  "description": "Single source of truth for a feature contract. Authored as TOON, stored as canonical JSON. Relations, paths, evidence and stage rules are checked by the feature-contract binary check.",
   "type": "object",
   "required": ["schema_version", "feature_id", "stage", "request", "design"],
   "additionalProperties": false,

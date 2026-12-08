@@ -31,11 +31,11 @@ user_escalation_step() { # target → next_step (파일 없음·포맷 버전/ta
   [ -f "$f" ] && jq -r --argjson v "$USER_ESCALATION_VERSION" --arg t "$1" 'if .version==$v and .target==$t then .next_step else "" end' "$f" 2>/dev/null || printf ''
 }
 _user_escalation_frozen_hash() { # target → 대기 중 바뀌면 안 되는 입력의 해시
-  { contract_fingerprint_stream "escalation-frozen-$1"; consensus_conventions_stream; } | sha256_stdin
+  contract_fingerprint_hash "escalation-frozen-$1" 1
 }
 # 그 단계 절만의 해시(원장 제외) — ASK_USER 결정이 계약에 반영됐는지(발생 시점과 달라졌는지) 확인하는 용도.
 _user_escalation_stage_docs_hash() { # target
-  contract_fingerprint_stream "stage-docs-$1" | sha256_stdin
+  contract_fingerprint_hash "stage-docs-$1" 0
 }
 _user_escalation_journal_prefix_sha() { # n → 원장 앞 n 줄(각 줄 끝 개행 포함)의 sha256
   if [ -f "$DECISIONS_JOURNAL" ]; then head -n "$1" "$DECISIONS_JOURNAL" | sha256_stdin; else printf '' | sha256_stdin; fi
@@ -44,10 +44,13 @@ _user_escalation_journal_prefix_sha() { # n → 원장 앞 n 줄(각 줄 끝 개
 user_escalation_record() { # target reason review round
   local f n; f="$(user_escalation_file "$1")"; n="$(contract_journal_lines)"
   [ -f "$3" ] && jq -e '(.blocking_issues|length)>0' "$3" >/dev/null 2>&1 || return 1
+  local fp_editable fp_upstream fp_input fp_frozen fp_stage
+  fp_editable="$(consensus_editable_fingerprint "$1")" && fp_upstream="$(consensus_upstream_fingerprint "$1")" && fp_input="$(consensus_pass_fingerprint "$1")" \
+    && fp_frozen="$(_user_escalation_frozen_hash "$1")" && fp_stage="$(_user_escalation_stage_docs_hash "$1")" || return 1
   jq -n --argjson v "$USER_ESCALATION_VERSION" --arg target "$1" --arg reason "$2" --arg review "$3" --arg round "$4" --slurpfile r "$3" \
     --arg sha "$(sha256_stdin < "$3")" --argjson cv "$VALIDATOR_CONTRACT_VERSION" --argjson ckv "$CONSENSUS_CHECKPOINT_VERSION" \
-    --arg editable "$(consensus_editable_fingerprint "$1")" --arg upstream "$(consensus_upstream_fingerprint "$1")" --arg input "$(consensus_pass_fingerprint "$1")" \
-    --arg frozen "$(_user_escalation_frozen_hash "$1")" --arg stage "$(_user_escalation_stage_docs_hash "$1")" --arg dl "$n" --arg dh "$(_user_escalation_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" \
+    --arg editable "$fp_editable" --arg upstream "$fp_upstream" --arg input "$fp_input" \
+    --arg frozen "$fp_frozen" --arg stage "$fp_stage" --arg dl "$n" --arg dh "$(_user_escalation_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" \
     '{version:$v, target:$target, reason:$reason, next_step:"WAITING_USER", review:$review, review_sha256:$sha, round:($round|tonumber),
       contract_version:$cv, checkpoint_version:$ckv,
       issues:[$r[0].blocking_issues[] | {id, tag:("escalation=" + .id), action, category, evidence_type,
@@ -114,7 +117,9 @@ user_escalation_accept() { # target
   while IFS= read -r id; do
     answers="$(jq -c --arg id "$id" --argjson rec "$(user_escalation_answer_line "$1" "$id")" '. + [{id:$id, decision:$rec.id}]' <<< "$answers")" || return 1
   done < <(user_escalation_field "$1" '.issues[].id')
-  jq --argjson answers "$answers" --arg fp "$(consensus_pass_fingerprint "$1")" --arg editable "$(consensus_editable_fingerprint "$1")" --arg now "$(date '+%FT%T%z')" \
+  local fp_input fp_editable
+  fp_input="$(consensus_pass_fingerprint "$1")" && fp_editable="$(consensus_editable_fingerprint "$1")" || return 1
+  jq --argjson answers "$answers" --arg fp "$fp_input" --arg editable "$fp_editable" --arg now "$(date '+%FT%T%z')" \
     '.next_step="USER_RESOLVED" | .answers=$answers | .resolved_input_fingerprint=$fp | .resolved_editable_fingerprint=$editable | .resolved_at=$now | .updated_at=$now' \
     "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 }

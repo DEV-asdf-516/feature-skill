@@ -2,7 +2,7 @@
 # =============================================================
 # 스모크 공용 계약 fixture 작성기 — source 전용(실행하지 않는다). 모델 호출 0회.
 # 초안 파일(request.txt·contract-draft.toon·.base)과 원장 줄만 쓴다 — 정본(feature-contract.json)은 쓰지 않는다(수용은 러너의 G1 이 한다).
-# 출력 초안은 scripts/feature-contract.mjs check 를 통과한다.
+# 출력 초안은 계약 명령(bin/feature-contract) check 를 통과한다. 초안 인코딩은 스테이징된 Rust 런타임(CONTRACT_FIXTURE_BIN)이 한다.
 #
 #   contract_fixture_design <worktree> <feature-id> [unit-spec…]
 #       request.txt 와 stage DESIGN 초안. unit-spec 을 주면 그 수만큼 DES·AC 를 만든다(같은 spec 의 IMPL 초안과 design 절이 같다). 없으면 1개.
@@ -20,7 +20,7 @@
 #   CONTRACT_FIXTURE_SCOPE_EXTENSION='[{"unit":…,"paths":[…]}]' 이면 contract_fixture_decision 이 scope_extension 을 단다.
 # 정본이 이미 있으면 초안과 함께 그 sha 를 contract-draft.base 에 쓴다.
 # =============================================================
-CONTRACT_FIXTURE_MJS="${CONTRACT_FIXTURE_MJS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.claude/skills/feature/scripts/feature-contract.mjs}"
+CONTRACT_FIXTURE_BIN="${CONTRACT_FIXTURE_BIN:-${FEATURE_SMOKE_RUNTIME_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.claude/skills/feature/bin}/feature-contract}"
 CONTRACT_FIXTURE_REQUEST='Build the widget feature. The widget must answer within one second.'
 
 contract_fixture_json() { # feature-id stage(DESIGN|IMPL) [unit-spec…] → 계약 JSON(stdout)
@@ -60,7 +60,7 @@ contract_fixture_write() { # worktree contract-json-file — request.txt(없을 
   local aw="$1/.agent-work"
   mkdir -p "$aw" || return 1
   [ -f "$aw/request.txt" ] || printf '%s\n' "$CONTRACT_FIXTURE_REQUEST" > "$aw/request.txt" || return 1
-  "${CODEX_APP_SERVER_NODE_BIN:-node}" "$CONTRACT_FIXTURE_MJS" encode "$2" > "$aw/contract-draft.toon" || return 1
+  "$CONTRACT_FIXTURE_BIN" encode "$2" > "$aw/contract-draft.toon" || return 1
   if [ -f "$aw/feature-contract.json" ]; then
     { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } < "$aw/feature-contract.json" | awk '{print $1}' > "$aw/contract-draft.base"
   fi

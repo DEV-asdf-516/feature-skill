@@ -1,0 +1,31 @@
+---
+name: feature-patch
+description: feature 파이프라인이 만든 피처 하나의 변경분(B→F patch)을 파일 목록·증감 막대·파일별 diff·복사 버튼이 있는 비공개 claude.ai 페이지(Artifact)로 올린다. finalize 뒤에는 archive 의 feature.patch, finalize 전에는 피처 worktree 의 지금 상태를 쓴다. 사용자가 /feature-patch 를 부르거나 "피처 patch 페이지", "patch 아티팩트" 를 요청할 때만 쓴다. feature 러너·finalize 가 자동으로 부르지 않는다.
+argument-hint: "[feature-id] [--summary <한 줄>]"
+---
+
+# feature-patch
+
+피처 하나의 patch 를 페이지로 만든다. 페이지는 `index.html` 과 `patch.txt` 두 파일이고, 페이지가 `patch.txt` 를 읽어 파일 목록·증감·diff 를 그린다. 빌드는 `.claude/skills/feature/scripts/feature-patch.sh` 가 하고, 이 스킬은 실행·확인·게시만 한다.
+커밋·finalize·worktree 정리는 하지 않는다. 원본·worktree·index·브랜치는 읽기만 한다.
+
+## 절차
+
+1. **원본(main) working tree 에서** 실행한다(피처 worktree 안이어도 main root 를 찾아 같은 결과가 나온다).
+   - 인자에 id 가 없으면 `bash .claude/skills/feature/scripts/feature-patch.sh --list` 로 후보(finalize 전 worktree·archive 기록)를 보고, 이번 대화에서 다룬 피처가 하나로 정해지면 그것을 쓰고 아니면 AskUserQuestion 으로 묻는다.
+2. 빌드: `bash .claude/skills/feature/scripts/feature-patch.sh --feature <id>` (사용자가 준 `--summary` 는 그대로 넘긴다)
+   - 출처: 피처 worktree 가 있으면 그 지금 상태(B→지금 F), 없으면 마지막 finalize archive 의 `feature.patch`. 출력 JSON 의 `origin` 이 어느 쪽인지 말한다.
+   - 결과 폴더 `out_dir` = `<원본>/.agent-work/feature-patch/<id>/` (`index.html`, `patch.txt`, `meta.json`).
+   - 부제는 `--summary` 가 없으면 `feature <id> 변경분` 이다. 출력의 `agent_work` 폴더에서 `feature-contract.json` 의 `request.requirements`(없는 옛 피처는 그 폴더의 옛 설계 문서)를 읽고 피처가 무엇을 바꿨는지 한 문장으로 요약해 `--summary "<문장>"` 으로 한 번 더 실행한다. 사용자가 `--summary` 를 줬으면 이 단계는 건너뛴다.
+3. 게시 전 확인: `patch.txt` 를 끝까지 읽는다(게시 도구가 요구한다). 출력의 `[secret candidates]` 줄과 `.env*`·설정 파일 hunk 를 확인하고, 실제 키·토큰·비밀번호 값이 보이면 게시하지 않고 사용자에게 알린다.
+4. 게시(이번 세션에서 아직 안 읽었으면 Artifact `guide` 의 pages 주제를 먼저 읽는다):
+   - `out_dir/artifact.json` 이 없으면 새로 만든다: `publish_files`, `title` = 출력의 `title`, `icon: "code"`, files = `index.html`(as `index.html`), `patch.txt`(as `patch.txt`). 받은 slug·URL 을 `out_dir/artifact.json` 에 `{"slug": "...", "url": "..."}` 로 쓴다.
+   - 있으면 같은 URL 로 다시 올린다: `get_artifact` 로 live version·read 값을 받고 `list_files` 를 한 번 부른 뒤 `publish_files` 에 `slug`, `base_version`(read 가 owner 가 아니면 `shared_live` 도)과 같은 두 파일을 준다. slug 가 없어졌거나 거부되면 새로 만들고 `artifact.json` 을 바꾼다.
+5. 보고: URL, 출처(`origin`), 파일 수·추가·삭제 줄, 기준 tree. 페이지에는 적용 명령을 싣지 않는다.
+
+## 참고
+
+- patch 는 finalize 와 같은 명령(`git diff-tree -r -p --binary --no-renames B F`)으로 만든다. B 는 `feature.json.bootstrap_tree`(원본 dirty 상태까지 포함한 worktree 생성 시점 tree)라 원본의 기존 미커밋 변경은 patch 에 없다.
+- finalize 전 worktree 를 쓰면 승인 이후 바뀐 내용도 그대로 들어간다(지금 상태). finalize 뒤 archive 를 쓰면 finalize 시점 그대로다.
+- 같은 피처의 finalize 기록이 여럿이면 마지막(가장 최근 timestamp) 것을 쓴다.
+- 페이지 모양을 바꿀 때는 `.claude/skills/feature/templates/feature-patch.html` 을 고친다. 자리 표시자 `__TITLE__ __SUB__ __FILES__ __ADD__ __DEL__ __BASE__ __ORIGIN__ __SHA__ __BYTES__` 는 스크립트가 채운다(TITLE·SUB·BASE·ORIGIN 은 HTML escape).

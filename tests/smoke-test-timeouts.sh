@@ -8,7 +8,7 @@
 # 사례:
 #   T1. targeted test 멈춤(TARGETED_TEST_TIMEOUT_SEC=2) → exit 2 UNIT_TEST_TIMEOUT, 워커·수정자 추가 호출 0, test_retries 불변, done.json 없음, history TIMEOUT·watchdog
 #   T2. targeted test 가 exit 124(중첩 run-smokes 가 시간 초과로 끝남) → UNIT_TEST_TIMEOUT·exit_124
-#   T3. exit 125 → UNIT_TEST_INCONCLUSIVE·exit_125
+#   T3. exit 125 → UNIT_TEST_INCONCLUSIVE·exit_125 / T3b. 도구 미설치 exit 127 → UNIT_TEST_INCONCLUSIVE·exit_127(환경 문제 — 수정 턴 없음)
 #   T4. 테스트가 자기 자신을 KILL(신호 종료) → UNIT_TEST_INCONCLUSIVE·signal
 #   T5. 한도 초과 때 TERM 을 받고 exit 0 으로 끝나는 명령 → UNIT_TEST_TIMEOUT(PASS 아님)
 #   T6. 바깥 한도 초과 때 중첩 run-smokes 의 TERM 무시 자식이 남지 않음
@@ -23,13 +23,15 @@
 #   V1. TEST_CMD 멈춤(VERIFY_TIMEOUT_SEC=2) → VERIFY_TIMEOUT, 리뷰어·워커 추가 호출 0, test_retries 불변, stage 가 review 로 돌아가지 않음
 #   V6. V1 뒤 재실행 → 모델 재호출 없이 verify 부터 / V7. DONE 보고서의 final verify 집계: timeouts 1, failures 0
 #   V2. TEST_CMD 통과 뒤 LINT_CMD 멈춤 → VERIFY_TIMEOUT(합산 한도)
-#   V3. TEST_CMD exit 125 → VERIFY_INCONCLUSIVE
+#   V3. TEST_CMD exit 125 → VERIFY_INCONCLUSIVE / V3b. 도구 미설치 exit 127 → VERIFY_INCONCLUSIVE(worker-fix 없음)
 #   V4. 일반 FAIL → 기존 worker-fix 1회 → review
 #   V5. VERIFY_TIMEOUT_SEC=0 → ENV_ERROR, 모델 0회
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN TARGETED_TEST_TIMEOUT_SEC VERIFY_TIMEOUT_SEC SMOKE_TIMEOUT_SEC
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 중첩 run-smokes 사본(T2·T6)은 런타임을 빌드하지 않고 물려받는다 — 단독 실행도 run-smokes 아래와 같은 런타임을 쓴다
+source "$PROJECT_SRC/tests/runtime-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-test-timeouts-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
@@ -83,6 +85,7 @@ case "\$mode" in
   hang-ignore) trap '' TERM; ( trap '' TERM; exec sleep 600 ) & echo \$! > "\$MOCK_STATE/test-child.pid"; sleep 600;;
   exit124) exit 124;;
   exit125) exit 125;;
+  notfound) exec feature-smoke-missing-tool --run;;
   selfkill) kill -KILL \$\$;;
   term-exit0) trap 'exit 0' TERM; sleep 600 & wait \$!;;
   nested124) SMOKE_TIMEOUT_SEC=1 exec bash "$TMP/nested-hang/tests/run-smokes.sh";;
@@ -99,6 +102,7 @@ mode=pass; [ ! -f "$MOCK_STATE/verify-mode" ] || mode="$(cat "$MOCK_STATE/verify
 case "$mode" in
   hang) sleep 600;;
   exit125) exit 125;;
+  notfound) exec feature-smoke-missing-tool --run;;
   fail-once) printf pass > "$MOCK_STATE/verify-mode"; echo "full test failed"; exit 1;;
 esac
 exit 0
@@ -239,6 +243,13 @@ rc="$(run_runner)"
 stopped_at_test T3 UNIT_TEST_INCONCLUSIVE exit_125
 [ "$(hist_last .status)" = INCONCLUSIVE ] || fail "T3: 실행 기록 status 불일치"
 pass "T3: exit 125 → UNIT_TEST_INCONCLUSIVE(exit_125)"
+
+# ===== T3b(goal 71 R30): 테스트가 부르는 도구가 없음(exit 127) → 환경 문제 — 수정 턴 없이 UNIT_TEST_INCONCLUSIVE·exit_127 =====
+reset_tree; tmode notfound
+rc="$(run_runner)"
+stopped_at_test T3b UNIT_TEST_INCONCLUSIVE exit_127
+[ "$(hist_last .exit_code)" = 127 ] && [ "$(hist_last .status)" = INCONCLUSIVE ] || fail "T3b: 실행 기록 불일치: $(tail -1 .agent-work/units/01-a/targeted-test.history.jsonl)"
+pass "T3b: 도구 미설치(exit 127) → UNIT_TEST_INCONCLUSIVE(exit_127), 수정 턴·한도 차감 없음"
 
 # ===== T4: 신호 종료 → UNIT_TEST_INCONCLUSIVE·signal =====
 reset_tree; tmode selfkill
@@ -423,6 +434,11 @@ reset_tree; printf exit125 > "$MOCK_STATE/verify-mode"
 rc="$(run_runner)"
 vstop V3 VERIFY_INCONCLUSIVE exit_125 "worker|test-01|reviewer|full-test"
 pass "V3: TEST_CMD exit 125 → VERIFY_INCONCLUSIVE"
+# ===== V3b(goal 71 R30): TEST_CMD 가 부르는 도구가 없음(exit 127) → worker-fix 없이 VERIFY_INCONCLUSIVE·exit_127 =====
+reset_tree; printf notfound > "$MOCK_STATE/verify-mode"
+rc="$(run_runner)"
+vstop V3b VERIFY_INCONCLUSIVE exit_127 "worker|test-01|reviewer|full-test"
+pass "V3b: TEST_CMD 도구 미설치(exit 127) → VERIFY_INCONCLUSIVE, worker-fix·재리뷰 없음"
 # ===== V4: 일반 FAIL → 기존 worker-fix 1회 → review =====
 reset_tree; printf fail-once > "$MOCK_STATE/verify-mode"
 rc="$(run_runner)"

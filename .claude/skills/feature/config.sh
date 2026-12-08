@@ -56,14 +56,13 @@ CLAUDE_BACKEND="native"
 
 # --- Codex 모델의 실행 backend ---
 # 모델 ID 가 gpt-*/o*/codex* 인 역할을 무엇으로 실행할지. 역할이 아니라 모델이 정한다 — 다섯 역할 모두 같은 규칙이다.
-#   app_server  : 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄워 thread/turn 을 관리한다(scripts/codex-app-server.sh · .mjs).
-#                 로컬 codex 바이너리(CODEX_BIN)와 기존 codex 인증·설정을 그대로 쓰고, 추가로 Node.js 18+ 가 필요하다(외부 패키지·daemon·네트워크 listener 없음).
+#   app_server  : 하네스가 로컬 `codex app-server`(stdio JSON-RPC)를 자식 프로세스로 직접 띄워 thread/turn 을 관리한다(scripts/codex-app-server.sh · 설치된 bin/feature-codex-app-server).
+#                 로컬 codex 바이너리(CODEX_BIN)와 기존 codex 인증·설정을 그대로 쓴다(daemon·네트워크 listener 없음).
 #                 `codex exec` / `codex exec resume` 은 부르지 않는다. 실패해도 codex exec 로 자동 대체하지 않는다.
 #   legacy_exec : 종전의 `codex exec` / `codex exec resume`. 이미 codex exec 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다.
 # 기본값은 app_server 다. 이 줄이 없거나 빈 값이어도 app_server 로 동작한다 — legacy_exec 는 명시했을 때만이다(install 은 기존 config.sh 를 덮어쓰지 않는다).
 # 진행 중인 피처의 세션(.session-*)은 backend 를 바꿔도 자동으로 옮겨 가지 않는다 — SESSION_BACKEND_MISMATCH / WORKER_SESSION_MISMATCH 로 멈춘다.
 CODEX_BACKEND="app_server"
-CODEX_APP_SERVER_NODE_BIN="${CODEX_APP_SERVER_NODE_BIN:-node}"               # Node.js 18+ 실행 파일
 CODEX_APP_SERVER_RPC_TIMEOUT_SEC="${CODEX_APP_SERVER_RPC_TIMEOUT_SEC:-120}"   # initialize · thread/start · thread/resume · turn/start '응답' 대기 한도(초). turn/start 응답이 이 안에 없으면 불명(UNKNOWN)으로 멈춘다
 CODEX_APP_SERVER_TURN_TIMEOUT_SEC="${CODEX_APP_SERVER_TURN_TIMEOUT_SEC:-0}"   # turn 완료 대기 한도(초). 0 = 한도 없음(codex exec 와 같다). 넘으면 재전송 없이 불명(UNKNOWN)으로 멈춘다
 CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT="${CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT:-2000}"   # 최종 메시지가 공백 문자만 이만큼(자) 이어지면 turn 을 중단하고 결과를 쓰지 않는다(출력 폭주 감시, 재전송 없음). 0 = 끔
@@ -109,6 +108,7 @@ LINT_CMD="CHANGE_ME"
 # 스킬은 언어 독립이므로 자체 코드 검사를 갖지 않는다. 커버리지 % 임계치도 두지 않는다 — 숫자 채우기용 테스트를 유발한다.
 TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"   # unit targeted test 실행 1회당 한도(초, 양의 정수). 넘으면 테스트 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(UNIT_TEST_TIMEOUT)로 멈춘다
 VERIFY_TIMEOUT_SEC="${VERIFY_TIMEOUT_SEC:-3600}"   # 최종 verify(TEST_CMD + 그 성공 뒤 LINT_CMD 합산) 한도(초, 양의 정수). 넘으면 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(VERIFY_TIMEOUT)로 멈춘다
+BASELINE_CHECK="${BASELINE_CHECK:-0}"   # 1 이면 첫 유료 호출(합의 검증자) 전에 지금 tree 에서 TEST_CMD→LINT_CMD 를 한 번 돌려 환경 결함·기존 실패·검사 부산물을 구현 실패와 나눠 미리 멈춘다(VERIFY_TIMEOUT_SEC 한도, 워커 진입 전·같은 tree 에 PASS 기록이 없을 때만). 기본 0(끔)
 
 # --- 프로젝트 빠른 검사 (선택) ---
 # LLM 구현 리뷰어를 부르기 직전마다(첫 리뷰 전·수정자 뒤·재개·승인 재사용 전) 피처 worktree 루트에서 실행하는 결정론적 컨벤션 검사 명령.
