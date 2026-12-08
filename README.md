@@ -178,7 +178,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
   원장 기록된 앞부분이 바뀌면 `DECISION_JOURNAL_TAMPERED`, 잘못된 새 줄은 `DECISION_JOURNAL_INVALID` 로 LLM 호출 전에 멈춘다. 지문 의미가 바뀌면 `CONSENSUS_CHECKPOINT_VERSION` 을 올린다.
 - **워커 하위 Agent·백그라운드 차단(SH 강제)**: `run_edit_role` 이 `role=WORKER` 호출에만 claude `--disallowedTools "Agent,ScheduleWakeup"` + child 전용 환경변수(`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_DISABLE_AGENT_VIEW=1`), codex `exec`/`exec resume` 양쪽에 `-c 'agents.enabled=false'` 를 배열로 붙인다 — Codex App Server backend 에서는 그 워커 호출의 `codex app-server` 자식 프로세스 인자에만 `agents.enabled=false`·`features.multi_agent_v2=false`·`features.multi_agent=false` 가 들어가고(호출마다 프로세스가 따로라 다른 역할에 새지 않는다), 런타임이 그 프로세스의 유효 설정으로 적용을 확인하지 못하면 turn 을 보내지 않는다(`SendMessage` 는 막지 않음, 다른 역할·전역 codex 설정 불변, CLI 가 거부하면 그 호출은 실패 — 제한 없는 재실행 없음). claude 워커의 stream-json 은 `result` 이벤트가 정확히 하나일 때만 수용하고, 워커 세션 확정은 CLI rc 가 아니라 결과 검증(`worker_result_valid`) 뒤 `role_session_accept` 에서만 한다(무효 첫 턴의 대화는 잇지 않음). unit 미결정을 사용자가 해결하면 재개 프롬프트의 `[RESOLVED GAPS]` 에 ID·질문·답이 들어가고, 같은 ID·질문을 다시 내면 `RESOLVED_GAP_REPEATED` 로 멈춘다(자동 재시도 없음).
 - **커밋 통제**: 워커는 커밋·푸시 불가(claude 훅 + codex 훅 이중 차단). 커밋은 사용자가 요청했을 때만
-  오케스트레이터가 1회용 `ALLOW_COMMIT` 플래그를 만들고 수정자에게 위임한다.
+  오케스트레이터가 1회용 `ALLOW_COMMIT` 플래그를 만들고 수정자에게 위임한다. 푸시는 별도 지시와 `ALLOW_PUSH` 가 필요하고, 두 플래그는 이 프로젝트 저장소(피처 worktree 포함)의 커밋·푸시에만 쓰인다.
 - **토큰 절약**: 역할별 세션 재사용(claude `--session-id`/`--resume`, codex 는 원장의 thread id 로 `thread/resume` — legacy_exec 는 `exec resume`)으로 라운드 간 저장소 재탐색을 없애고
   프롬프트 캐시를 살린다. 사용량은 `usage.jsonl`에 CLI invocation 한 번당 행 1개로 기록한다(아래 "usage telemetry").
 - **역할별 규칙 전달**: 필수 `core_rules.md`는 워커에게만 주입하고 선택 `conventions.md`는 디자이너·검증자·워커·리뷰어·수정자 모두에게 주입.
@@ -193,7 +193,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 │   ├── core_rules.md            # 워커에게만 주입되는 필수 구현 규칙 (프로젝트에 맞게 수정)
 │   ├── inject_conventions.sh    # UserPromptSubmit: 선택적 프로젝트 규범을 세션당 1회 주입 (파이프라인 child 는 제외)
 │   ├── compact_recovery.sh      # SessionStart(compact): 컨텍스트 압축 직후 SKILL.md·references·conventions 재확인 지침(경로만, 본문 미주입 — child 는 제외)
-│   └── pre_bash_guard.sh        # 지시 없는 git commit/push 차단 (ALLOW_COMMIT 플래그)
+│   └── pre_bash_guard.sh        # 지시 없는 커밋(ALLOW_COMMIT)·푸시(ALLOW_PUSH)·삭제(ALLOW_DELETE)·원복(ALLOW_RESTORE) 차단, 커밋·푸시 대상 저장소 결속, pgrep -f/pkill -f 차단
 └── skills/feature/
     ├── SKILL.md                 # 진입 문서 — 필수 불변식·실행 명령·종료 상태 요약·"어느 참조 문서를 언제 읽는가" (압축 뒤에도 남도록 짧게 유지)
     ├── references/              # 상세 절차·계약 원문 — 해당 분기 직전에만 읽는다 (SKILL.md 가 시점을 지정, 러너가 [SKILL REFERENCE] 줄로 경로 안내 — 문서 작성 분기는 worktree conventions.md 경로도 같은 줄에)
@@ -248,6 +248,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 tests/
 ├── install-smoke.sh             # LLM 없이 git+jq 로 설치·러너·훅·리뷰 루프 연결 확인
 ├── smoke-runtime-loader.sh      # 런타임 로더 계약 — 설정 전용 config 로드·부작용 없음·구 설정(런타임 함수 정의·런타임 소유 대입) source 전 거부·오탐 없음(사용자 함수·여러 줄 문자열)·config/모듈 읽기 실패 거부·모듈 누락 거부·가드 유지·단독 진입 (LLM 호출 없음)
+├── smoke-bash-guard.sh          # 메인 세션 Bash 가드 회귀 — 커밋·푸시 개별 승인·복합 명령·다른 저장소 대상·대상 미확정·삭제 면제·원복·플래그 소모 시점 (LLM 호출 없음)
 ├── smoke-foreign-change.sh      # 범위 밖 변경 원복 금지·범위 가드 회귀 (mock claude)
 ├── smoke-feature-worktree.sh    # 피처 전용 worktree 부트스트랩·finalize 회귀 — dirty snapshot·격리·재실행 재사용·거부 조건·3-way 반영·충돌·archive·정리
 ├── smoke-reapprove.sh           # DONE 이후 재승인(--reapprove) 회귀 — 지문 유효·범위 안/밖 변경·finalize 기록·REQUEST_CHANGES·거부 시 run-state 불변·보고서 reapprovals (mock)
@@ -679,6 +680,7 @@ jq -s '{cost_usd: (map(.cost_usd // 0) | add), input_uncached: (map(.input_uncac
 bash tests/run-smokes.sh             # 무과금 스모크 전체를 병렬로(-j N, 이름 패턴 인자 가능). 시작할 때 rust/ 의 cargo fmt·clippy·test·release 빌드를 한 번 하고 런타임을 bin/ 에 스테이징한다(테스트에는 cargo 와, 가짜 App Server·기준 JS 용 node 가 필요하다). LLM 호출 없음
 bash tests/install-smoke.sh          # 설치·러너·훅 연결. LLM 호출 없음
 bash tests/smoke-runtime-loader.sh   # 런타임 로더: 설정 전용 config 로드·구 설정/모듈 누락 source 전 거부·가드 유지·단독 진입. LLM 호출 없음
+bash tests/smoke-bash-guard.sh       # 메인 세션 Bash 가드: 커밋·푸시 개별 승인·저장소 결속·삭제·원복·플래그 소모. LLM 호출 없음
 bash tests/smoke-foreign-change.sh   # 범위 밖 변경 원복 금지·범위 가드. LLM 호출 없음
 bash tests/smoke-feature-worktree.sh # 피처 전용 worktree 부트스트랩·격리·재실행 + finalize(3-way 반영·충돌·archive·정리·재실행). LLM 호출 없음
 bash tests/smoke-reapprove.sh        # DONE 이후 재승인: 지문 유효 시 0회·범위 안 변경 재리뷰 1회·범위 밖 경고·반영된 finalize 기록 거부·거부 시 run-state 불변·보고서 reapprovals. LLM 호출 없음

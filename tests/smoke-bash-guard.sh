@@ -2,7 +2,10 @@
 # =============================================================
 # tests/smoke-bash-guard.sh — .claude/hooks/pre_bash_guard.sh (메인 세션 Bash PreToolUse 가드) 회귀
 # 훅은 등록된 대로 파일을 직접 실행한다(shebang 의 /bin/bash — macOS 에서는 3.2).
-#   G1. 커밋·푸시: 플래그 없으면 차단, git 전역 옵션(-C·-c·--no-pager) 뒤 하위 명령도 같은 규칙, force push 는 플래그가 있어도 차단(플래그 보존)
+#   G1. 커밋·푸시: 커밋은 ALLOW_COMMIT, 푸시는 ALLOW_PUSH(함께면 둘 다), 없으면 차단. git 전역 옵션(-C·-c·--no-pager) 뒤 하위 명령도 같은 규칙, force push 는 플래그가 있어도 차단(플래그 보존)
+#   G7. 저장소 결속: 커밋·푸시가 든 명령은 '[cd 경로 &&] git … [&& git …]' 형태만 받는다(heredoc·따옴표 메시지는 형태 검사에서 제외).
+#       작업 경로(cwd)·맨 앞 cd·git -C(따옴표 공백 경로 포함)로 정한 대상이 프로젝트 저장소(같은 git common dir)가 아니면 차단.
+#       형태 밖(; || if 서브셸 pushd bash -c 다른 명령 연결)·변수 경로·--git-dir·GIT_DIR 은 확정할 수 없다며 차단
 #   G2. 삭제 면제: 명령 조각(; & && || | ( ) { } 백틱 $( )마다 rm/unlink 의 모든 대상이 .agent-work/·/tmp/·/private/tmp/ 아래이고 '..' 이 없을 때만. 섞인 대상·'..'·대상 없는 rm·git rm·find -delete 는 차단
 #   G3. 원복: git restore·checkout --·reset --hard·stash pop 차단(전역 옵션 포함)
 #   G4. 1회용 플래그: 통과한 명령만 소모한다. 뒤 규칙이 막은 명령은 앞 규칙의 플래그를 남긴다. 필요한 플래그가 모두 있으면 모두 소모
@@ -14,18 +17,21 @@ set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 G="$PROJECT_SRC/.claude/hooks/pre_bash_guard.sh"
 TMP="${TMPDIR:-/tmp}/feature-smoke-bash-guard-$$"
-mkdir -p "$TMP/p/.claude"
+mkdir -p "$TMP/p/.claude" "$TMP/other"
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 [ -x "$G" ] || fail "가드가 실행 파일이 아님: $G"
+q() { git -c user.name=smoke -c user.email=smoke@example.invalid "$@" >/dev/null 2>&1; }
+q -C "$TMP/p" init -q && q -C "$TMP/p" commit -q --allow-empty -m init && q -C "$TMP/p" worktree add -q "$TMP/p-wt" \
+  && q -C "$TMP/other" init -q || fail "임시 저장소 준비 실패"
 
-RC=0; ERR=""
-guard() { # flags cmd → RC, ERR, 남은 플래그는 left
+RC=0; ERR=""; GCWD="$TMP/p"
+guard() { # flags cmd → RC, ERR, 남은 플래그는 left. 작업 경로는 GCWD
   rm -f "$TMP"/p/.claude/ALLOW_*
   local f; for f in $1; do : > "$TMP/p/.claude/$f"; done
   RC=0
-  jq -n --arg c "$2" '{tool_input:{command:$c}}' | CLAUDE_PROJECT_DIR="$TMP/p" "$G" 2> "$TMP/err" || RC=$?
+  jq -n --arg c "$2" --arg d "$GCWD" '{cwd:$d, tool_input:{command:$c}}' | CLAUDE_PROJECT_DIR="$TMP/p" "$G" 2> "$TMP/err" || RC=$?
   ERR="$(cat "$TMP/err")"
 }
 left() { (cd "$TMP/p/.claude" && ls ALLOW_* 2>/dev/null | tr '\n' ' ' | sed 's/ $//'); }
@@ -44,7 +50,65 @@ expect "G1 git --no-pager push" 2 "" "git --no-pager push origin main"
 expect "G1 commit 플래그" 0 "ALLOW_COMMIT" "git -C . commit -m t" ""
 expect "G1 force push" 2 "ALLOW_COMMIT" "git push --force origin main" "ALLOW_COMMIT"
 expect "G1 무관한 git" 0 "" "git -C . status --short"
-pass "G1. 커밋·푸시 — 무플래그 차단, 전역 옵션 뒤 하위 명령 포함, force push 는 플래그 보존한 채 차단"
+expect "G1 push 는 커밋 승인으로 안 됨" 2 "ALLOW_COMMIT" "git push origin main" "ALLOW_COMMIT"
+expect "G1 push 플래그" 0 "ALLOW_PUSH ALLOW_COMMIT" "git push origin main" "ALLOW_COMMIT"
+expect "G1 commit 은 푸시 승인으로 안 됨" 2 "ALLOW_PUSH" "git commit -m t" "ALLOW_PUSH"
+expect "G1 복합: 커밋 승인만" 2 "ALLOW_COMMIT" "git commit -m t && git push origin main" "ALLOW_COMMIT"
+expect "G1 복합: 푸시 승인만" 2 "ALLOW_PUSH" "git commit -m t && git push origin main" "ALLOW_PUSH"
+expect "G1 복합: 둘 다" 0 "ALLOW_COMMIT ALLOW_PUSH" "git commit -m t && git push origin main" ""
+expect "G1 heredoc 메시지 커밋" 0 "ALLOW_COMMIT" "git commit -m \"\$(cat <<'EOF'
+fix: cd 처리
+
+Co-Authored-By: Smoke <smoke@example.invalid>
+EOF
+)\"" ""
+expect "G1 force push 는 두 플래그로도 차단" 2 "ALLOW_COMMIT ALLOW_PUSH" "git commit -m t && git push -f origin main" "ALLOW_COMMIT ALLOW_PUSH"
+pass "G1. 커밋·푸시 — 커밋은 ALLOW_COMMIT, 푸시는 ALLOW_PUSH, 함께면 둘 다. 무플래그 차단, 전역 옵션 뒤 하위 명령 포함, force push 는 플래그 보존한 채 차단"
+
+# ---------- G7 ----------
+O="$TMP/other"
+expect "G7 git -C 다른 저장소" 2 "ALLOW_COMMIT" "git -C $O commit -m t" "ALLOW_COMMIT"
+expect "G7 cd 다른 저장소" 2 "ALLOW_COMMIT" "cd $O && git commit -m t" "ALLOW_COMMIT"
+expect "G7 cd 다른 저장소 뒤 push" 2 "ALLOW_PUSH" "cd '$O'; git push origin main" "ALLOW_PUSH"
+expect "G7 상대 경로 -C" 2 "ALLOW_COMMIT" "git -C ../other commit -m t" "ALLOW_COMMIT"
+expect "G7 복합 중 한쪽만 다른 저장소" 2 "ALLOW_COMMIT ALLOW_PUSH" "git commit -m t && git -C $O push" "ALLOW_COMMIT ALLOW_PUSH"
+expect "G7 같은 저장소 worktree" 0 "ALLOW_COMMIT" "git -C $TMP/p-wt commit -m t" ""
+expect "G7 cd 뒤 -C 로 프로젝트" 0 "ALLOW_COMMIT" "cd $O && git -C $TMP/p commit -m t" ""
+expect "G7 git 끼리 && 연결" 0 "ALLOW_COMMIT" "git add -A && git -C $TMP/p-wt commit -m t" ""
+expect "G7 형태 밖: 커밋 뒤 cd" 2 "ALLOW_COMMIT" "git commit -m t && cd $O" "ALLOW_COMMIT"
+expect "G7 형태 밖: ; 연결" 2 "ALLOW_COMMIT" "git add -A; git commit -m t" "ALLOW_COMMIT"
+expect "G7 형태 밖: if then cd" 2 "ALLOW_COMMIT" "if [ -d $O ]; then cd $O; fi; git commit -m t" "ALLOW_COMMIT"
+expect "G7 형태 밖: 줄바꿈 뒤 cd" 2 "ALLOW_COMMIT" "cd $O
+git commit -m t" "ALLOW_COMMIT"
+GCWD="$O"
+expect "G7 작업 경로가 다른 저장소" 2 "ALLOW_COMMIT" "git commit -m t" "ALLOW_COMMIT"
+expect "G7 작업 경로가 달라도 -C 로 프로젝트" 0 "ALLOW_COMMIT" "git -C $TMP/p commit -m t" ""
+GCWD="$TMP/p"
+expect "G7 경로에 변수" 2 "ALLOW_COMMIT" "cd \"\$REPO\" && git commit -m t" "ALLOW_COMMIT"
+expect "G7 bash -c" 2 "ALLOW_COMMIT" "bash -c 'git commit -m t'" "ALLOW_COMMIT"
+expect "G7 --git-dir" 2 "ALLOW_COMMIT" "git --git-dir=$O/.git commit -m t" "ALLOW_COMMIT"
+expect "G7 GIT_DIR 환경" 2 "ALLOW_COMMIT" "GIT_DIR=$O/.git git commit -m t" "ALLOW_COMMIT"
+expect "G7 pushd" 2 "ALLOW_COMMIT" "pushd $O && git commit -m t" "ALLOW_COMMIT"
+mkdir -p "$O/sp ace" "$TMP/p/sub dir" && q -C "$O/sp ace" init -q || fail "공백 경로 저장소 준비 실패"
+expect "G7 조건부 cd(||)" 2 "ALLOW_COMMIT" "cd $O || true; git commit -m t" "ALLOW_COMMIT"
+expect "G7 조건부 cd(앞 조건)" 2 "ALLOW_COMMIT" "test -d $O && cd $O; git commit -m t" "ALLOW_COMMIT"
+expect "G7 따옴표 공백 경로 -C" 2 "ALLOW_COMMIT" "git -C \"$O/sp ace\" commit -m t" "ALLOW_COMMIT"
+expect "G7 홑따옴표 공백 경로 -C" 2 "ALLOW_COMMIT" "git -C '$O/sp ace' commit -m t" "ALLOW_COMMIT"
+expect "G7 공백 값 -c 뒤 -C" 2 "ALLOW_COMMIT" "git -c user.name=\"A B\" -C $O commit -m t" "ALLOW_COMMIT"
+expect "G7 공백 경로 cd" 2 "ALLOW_COMMIT" "cd \"$O/sp ace\" && git commit -m t" "ALLOW_COMMIT"
+expect "G7 프로젝트 공백 경로 -C" 0 "ALLOW_COMMIT" "git -C \"$TMP/p/sub dir\" commit -m t" ""
+expect "G7 프로젝트 공백 경로 cd" 0 "ALLOW_COMMIT" "cd '$TMP/p/sub dir' && git commit -m t" ""
+expect "G7 공백 값 -c" 0 "ALLOW_COMMIT" "git -c user.name=\"A B\" commit -m t" ""
+GCWD="$O"
+expect "G7 서브셸 cd" 2 "ALLOW_COMMIT" "(cd $TMP/p); git commit -m t" "ALLOW_COMMIT"
+expect "G7 서브셸 안 cd" 2 "ALLOW_COMMIT" "(cd $TMP/p && git commit -m t)" "ALLOW_COMMIT"
+expect "G7 실행 안 되는 cd" 2 "ALLOW_COMMIT" "true || cd $TMP/p; git commit -m t" "ALLOW_COMMIT"
+expect "G7 맨 앞 cd 로 프로젝트" 0 "ALLOW_COMMIT" "cd $TMP/p && git commit -m t" ""
+expect "G7 형태 밖: 조건부 cd 뒤 절대 -C" 2 "ALLOW_COMMIT" "cd $O || true; git -C $TMP/p commit -m t" "ALLOW_COMMIT"
+GCWD="$TMP/p"
+guard "ALLOW_COMMIT" "git -C $O commit -m t"; printf '%s' "$ERR" | grep -q '직접 실행할 명령을 안내' || fail "G7: 다른 저장소 차단 출력에 다음 행동이 없음: $ERR"
+guard "ALLOW_COMMIT" "bash -c 'git commit -m t'"; printf '%s' "$ERR" | grep -q '확정할 수 없습니다' || fail "G7: 미확정 차단 출력에 이유가 없음: $ERR"
+pass "G7. 저장소 결속 — '[cd 경로 &&] git … [&& git …]' 형태만 받아 작업 경로·맨 앞 cd·git -C 로 대상 저장소를 정하고, 프로젝트 저장소(같은 저장소의 worktree 포함)가 아니면 플래그를 남긴 채 차단. 형태 밖·확정 불가는 별도 실행 안내"
 
 # ---------- G2 ----------
 D='r''m'
@@ -80,12 +144,17 @@ pass "G3. 원복 — restore·checkout --·reset --hard·stash pop 차단(전역
 expect "G4 commit 통과 뒤 삭제 차단" 2 "ALLOW_COMMIT" "git commit -m x && $D src/a.txt" "ALLOW_COMMIT"
 expect "G4 commit 통과 뒤 원복 차단" 2 "ALLOW_COMMIT" "git commit -m x && git restore src/a.txt" "ALLOW_COMMIT"
 expect "G4 pgrep -f 차단" 2 "ALLOW_COMMIT" "git commit -m x; pgrep -f runner" "ALLOW_COMMIT"
-expect "G4 필요한 플래그 모두" 0 "ALLOW_COMMIT ALLOW_DELETE" "git commit -m x && $D src/a.txt" ""
+expect "G4 필요한 플래그 모두" 0 "ALLOW_COMMIT ALLOW_RESTORE" "git commit -m x && git restore src/a.txt" ""
+expect "G4 커밋과 삭제는 형태 밖" 2 "ALLOW_COMMIT ALLOW_DELETE" "git commit -m x && $D src/a.txt" "ALLOW_COMMIT ALLOW_DELETE"
 expect "G4 무관한 플래그 보존" 0 "ALLOW_COMMIT ALLOW_RESTORE" "git commit -m x" "ALLOW_RESTORE"
+expect "G4 push 통과 뒤 원복 차단" 2 "ALLOW_PUSH" "git push origin main && git restore src/a.txt" "ALLOW_PUSH"
+expect "G4 복합 커밋·푸시 뒤 삭제 차단" 2 "ALLOW_COMMIT ALLOW_PUSH" "git commit -m x && git push && $D src/a.txt" "ALLOW_COMMIT ALLOW_PUSH"
+expect "G4 다른 저장소 삭제 플래그도 보존" 2 "ALLOW_COMMIT ALLOW_DELETE" "$D src/a.txt; git -C $TMP/other commit -m x" "ALLOW_COMMIT ALLOW_DELETE"
 pass "G4. 1회용 플래그 — 막힌 명령은 앞 규칙의 플래그를 남기고, 통과한 명령은 쓴 플래그만 소모"
 
 # ---------- G5 ----------
 guard "" "git commit -m t"; printf '%s' "$ERR" | grep -q "touch .claude/ALLOW_COMMIT" || fail "G5: 커밋 차단 출력에 다음 행동이 없음: $ERR"
+guard "" "git push"; printf '%s' "$ERR" | grep -q "touch .claude/ALLOW_PUSH" || fail "G5: 푸시 차단 출력에 다음 행동이 없음: $ERR"
 guard "" "$D src/a.txt"; printf '%s' "$ERR" | grep -q "ALLOW_DELETE" && printf '%s' "$ERR" | grep -q '대상과 사유' || fail "G5: 삭제 차단 출력에 다음 행동이 없음: $ERR"
 guard "" "git restore a"; printf '%s' "$ERR" | grep -q "ALLOW_RESTORE" && printf '%s' "$ERR" | grep -q '되돌리지 말고' || fail "G5: 원복 차단 출력에 다음 행동이 없음: $ERR"
 pass "G5. 차단 출력이 이유와 다음 행동(플래그·보고)을 담는다"

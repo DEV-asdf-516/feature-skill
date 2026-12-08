@@ -1,28 +1,112 @@
 #!/bin/bash
 # PreToolUse 훅 (matcher: Bash)
 # "명시적 지시 전 커밋/푸시 금지"를 플래그 파일 방식으로 강제.
-# 사용자가 커밋을 지시하면 Claude가 먼저 touch .claude/ALLOW_COMMIT 후 커밋.
-# 플래그는 1회용 — 커밋 지시 없이 Claude가 임의 커밋하는 경로를 차단.
+# 사용자가 커밋을 지시하면 touch .claude/ALLOW_COMMIT, 푸시를 지시하면 touch .claude/ALLOW_PUSH 후 실행.
+# 플래그는 1회용이고 이 프로젝트 저장소(같은 저장소의 다른 worktree 포함)의 커밋·푸시에만 쓰인다.
 
 INPUT=$(cat)
 CMD=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
-FLAG="$CLAUDE_PROJECT_DIR/.claude/ALLOW_COMMIT"
-# git 전역 옵션(-C 경로, -c 키=값, --no-pager 등) 뒤의 하위 명령도 같은 규칙으로 본다.
-GIT='git([[:space:]]+(-[Cc][[:space:]]+[^[:space:]]+|--[a-z-]+(=[^[:space:]]+)?))*[[:space:]]+'
+CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
+[ -n "$CWD" ] || CWD="$PWD"
+# git 전역 옵션(-C 경로, -c 키=값, --no-pager 등) 뒤의 하위 명령도 같은 규칙으로 본다. 옵션 값은 따옴표 안 공백을 포함할 수 있다.
+ARG_RE='([^[:space:]"'"'"']|"[^"]*"|'"'"'[^'"'"']*'"'"')+'
+GIT='git([[:space:]]+(-[Cc][[:space:]]+'"$ARG_RE"'|--[a-z-]+(='"$ARG_RE"')?))*[[:space:]]+'
 # 플래그는 모든 규칙을 통과한 뒤에만 소모한다 — 뒤 규칙이 막은 명령이 앞 규칙의 플래그를 써 버리지 않는다.
 CONSUME=()
+# 명령 조각 경계: ; & && || | ( ) { } ` $( 줄바꿈
+split_segments() { printf '%s\n' "$CMD" | awk '{ gsub(/\$\(|\|\||&&|[;&|(){}`]/, "\n"); print }'; }
 
-if echo "$CMD" | grep -qE "${GIT}(commit|push)"; then
+# 같은 저장소의 worktree 는 git common dir 이 같다.
+repo_of() {
+  local d
+  d=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$d" ] && (cd "$d" 2>/dev/null && pwd -P)
+}
+resolve_dir() { # 기준 디렉터리(빈 값 = 모름), 인자 → 절대 경로. 셸 확장이 필요한 인자는 확정할 수 없다.
+  local a="$2"
+  case "$a" in \"*\"|\'*\') a="${a:1:${#a}-2}";; esac
+  case "$a" in ''|-|*[\"\'\$\`*?]*) return 1;; '~') a="$HOME";; '~/'*) a="$HOME/${a#\~/}";; '~'*) return 1;; esac
+  case "$a" in /*) printf '%s' "$a";; *) [ -n "$1" ] || return 1; printf '%s/%s' "$1" "$a";; esac
+}
+# 커밋·푸시가 든 명령이 지원하는 형태는 '[cd 경로 &&] git … [&& git …]' 뿐이다.
+# heredoc 본문과 따옴표 문자열(커밋 메시지)은 Q 로 바꾼 뒤 형태를 본다. 그 밖의 셸 문법은 해석하지 않고 거부한다.
+SHAPE_TOK='[^[:space:];&|()<>`$\\]+'
+SHAPE_RE='^[[:space:]]*(cd[[:blank:]]+'"$SHAPE_TOK"'[[:blank:]]*&&[[:space:]]*)?git([[:blank:]]+'"$SHAPE_TOK"')*([[:blank:]]*&&[[:space:]]*git([[:blank:]]+'"$SHAPE_TOK"')*)*[[:space:]]*$'
+plain_shape() {
+  printf '%s\n' "$CMD" | awk '
+    skip { t = $0; sub(/^[ \t]+/, "", t); if (t == delim) skip = 0; next }
+    { print
+      if (match($0, /<<-?[ \t]*["\047]?[A-Za-z_][A-Za-z0-9_]*["\047]?/)) {
+        delim = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*/, "", delim); gsub(/["\047]/, "", delim); skip = 1
+      } }' | awk 'BEGIN { RS = "\001" } { gsub(/"[^"]*"|\047[^\047]*\047/, "Q"); printf "%s", $0 }'
+}
+commit_target_repos() { # 커밋·푸시하는 git 의 저장소를 한 줄씩 낸다. 지원 형태가 아니거나 확정할 수 없으면 실패.
+  local seg dir="$CWD" gdir w i j n dq sq found="" plain
+  local -a words
+  ! echo "$CMD" | grep -qE 'GIT_DIR=|GIT_WORK_TREE=|--git-dir|--work-tree' || return 1
+  plain=$(plain_shape)
+  [[ "$plain" =~ $SHAPE_RE ]] || return 1
+  local lead_re='^[[:space:]]*cd[[:space:]]+(([^[:space:]"'"'"'&;|()]|"[^"]*"|'"'"'[^'"'"']*'"'"')+)[[:space:]]*&&'
+  if [[ "$CMD" =~ $lead_re ]]; then
+    dir=$(resolve_dir "$CWD" "${BASH_REMATCH[1]}") || return 1
+  fi
+  while IFS= read -r seg; do
+    set -f; read -ra words <<< "$seg"; set +f
+    [ "${words[0]:-}" = git ] || continue
+    n=${#words[@]}
+    echo "$seg" | grep -qE "${GIT}(commit|push)" || continue
+    found=1; gdir="$dir"; i=1
+    while [ "$i" -lt "$n" ]; do
+      w="${words[$i]}"
+      case "$w" in
+        -C|-c) # 값의 따옴표가 닫힐 때까지 다음 단어를 이어 붙인다
+          j=$((i + 1)); w="${words[$j]:-}"
+          while dq="${w//[^\"]/}"; sq="${w//[^\']/}"; [ $(( ${#dq} % 2 + ${#sq} % 2 )) -gt 0 ]; do
+            j=$((j + 1)); [ "$j" -lt "$n" ] || return 1; w="$w ${words[$j]}"
+          done
+          [ "${words[$i]}" = -c ] || gdir=$(resolve_dir "$gdir" "$w") || return 1
+          i=$((j + 1));;
+        -*) i=$((i + 1));;
+        *) break;;
+      esac
+    done
+    [ -n "$gdir" ] && repo_of "$gdir" || return 1
+  done < <(split_segments)
+  [ -n "$found" ]
+}
+
+NEED_COMMIT=""; NEED_PUSH=""
+! echo "$CMD" | grep -qE "${GIT}commit" || NEED_COMMIT=1
+! echo "$CMD" | grep -qE "${GIT}push" || NEED_PUSH=1
+if [ -n "$NEED_COMMIT$NEED_PUSH" ]; then
   # force push는 플래그와 무관하게 항상 차단 (운영 안전성)
   if echo "$CMD" | grep -qE 'push\s+.*(--force|-f\b)'; then
     echo "차단: force push는 허용되지 않습니다." >&2
     exit 2
   fi
-  if [ ! -f "$FLAG" ]; then
-    echo "차단: 사용자의 명시적 커밋/푸시 지시가 필요합니다. 지시를 받았다면 'touch .claude/ALLOW_COMMIT' 후 재시도하세요." >&2
+  PROJECT_REPO=$(repo_of "$CLAUDE_PROJECT_DIR")
+  if [ -z "$PROJECT_REPO" ] || ! TARGETS=$(commit_target_repos); then
+    echo "차단: 이 명령이 커밋·푸시하는 저장소를 확정할 수 없습니다. 커밋·푸시가 든 명령은 '[cd 경로 &&] git … [&& git …]' 형태만 받습니다(경로는 그대로 적고 변수·명령 치환·--git-dir·GIT_DIR 없이, 메시지는 따옴표나 \"\$(cat <<'EOF' … EOF)\"). 승인 플래그는 이 프로젝트 저장소($CLAUDE_PROJECT_DIR)의 커밋·푸시에만 쓰입니다. 이 저장소가 대상이면 그 형태의 단독 명령으로 다시 실행하고, 다른 저장소면 사용자에게 그 저장소에서 직접 실행할 명령을 안내하세요." >&2
     exit 2
   fi
-  CONSUME+=("$FLAG")
+  while IFS= read -r target; do
+    [ "$target" = "$PROJECT_REPO" ] && continue
+    echo "차단: 커밋·푸시 대상 저장소($target)가 승인 플래그의 저장소($PROJECT_REPO)와 다릅니다. 다른 저장소의 커밋·푸시에는 이 저장소의 승인을 쓰지 않습니다 — 사용자에게 그 저장소에서 직접 실행할 명령을 안내하세요." >&2
+    exit 2
+  done <<< "$TARGETS"
+  if [ -n "$NEED_COMMIT" ]; then
+    if [ ! -f "$CLAUDE_PROJECT_DIR/.claude/ALLOW_COMMIT" ]; then
+      echo "차단: 사용자의 명시적 커밋 지시가 필요합니다. 지시를 받았다면 'touch .claude/ALLOW_COMMIT' 후 재시도하세요(푸시는 별도 지시와 ALLOW_PUSH)." >&2
+      exit 2
+    fi
+    CONSUME+=("$CLAUDE_PROJECT_DIR/.claude/ALLOW_COMMIT")
+  fi
+  if [ -n "$NEED_PUSH" ]; then
+    if [ ! -f "$CLAUDE_PROJECT_DIR/.claude/ALLOW_PUSH" ]; then
+      echo "차단: 사용자의 명시적 푸시 지시가 필요합니다. 지시를 받았다면 'touch .claude/ALLOW_PUSH' 후 재시도하세요(커밋 승인은 푸시를 허용하지 않습니다)." >&2
+      exit 2
+    fi
+    CONSUME+=("$CLAUDE_PROJECT_DIR/.claude/ALLOW_PUSH")
+  fi
 fi
 
 # 파일 삭제 가드: rm/unlink/git rm/find -delete 차단 (.agent-work·임시 경로 제외).

@@ -4,16 +4,17 @@
 
 ## 1. 훅과 1회용 플래그
 
-- 1회용 플래그(`ALLOW_DELETE`·`ALLOW_RESTORE`·`ALLOW_REAL_LLM_REGRESSION`)는 사용자 지시를 직접 받은 오케스트레이터만 만든다. 플래그 생성과 그것을 쓰는 명령은 따로 실행한다.
+- 1회용 플래그(`ALLOW_COMMIT`·`ALLOW_PUSH`·`ALLOW_DELETE`·`ALLOW_RESTORE`·`ALLOW_REAL_LLM_REGRESSION`)는 사용자 지시를 직접 받은 오케스트레이터만 만든다. 플래그 생성과 그것을 쓰는 명령은 따로 실행한다.
 - 분류기가 플래그 생성이나 사용을 막으면 사용자 허락을 받은 뒤 한 번만 다시 시도한다. 다른 경로로 우회하지 않는다.
 - `pre_bash_guard.sh` 는 Bash 명령 문자열을 그대로 패턴 매칭한다. 삭제·원복·커밋 관련 문자열이 heredoc·주석·프롬프트 본문에 있어도 막힌다.
 - 그런 문자열이 든 스크립트나 프롬프트는 Write 도구로 파일에 쓰고 `bash 파일` 로 실행하며, 메모리·문서 글도 Bash 본문이 아니라 Edit·Write 로 쓴다. 문자열을 쪼개 패턴을 피하지 않는다(가드 우회로 거부된다).
 - 지울 기존 파일이 있으면 훅을 풀거나 러너를 멈추지 말고, 그 파일을 feature-scope 와 마지막 unit 범위에 넣어 워커가 "대체되어 지울 파일" 주석 한 줄로 비우게 한다. 삭제 명령은 finalize 뒤 사용자에게 준다.
-- 커밋을 수정자에게 위임할 때는 오케스트레이터 명령 문자열에 커밋 리터럴을 넣지 말고 "커밋한다"고 지시하며, "단계별 별도 Bash 호출·커밋은 단독 호출 1회·중괄호 확장 금지"를 명시한다. `--allowedTools` 는 가변 인자라 뒤 프롬프트를 삼키므로 그 뒤에 `--output-format text` 를 두고 `< /dev/null` 을 붙인다.
-- 저장소 밖 다른 저장소를 커밋하면 이 저장소 가드가 `.claude/ALLOW_COMMIT` 을 소모하지 않고 남으니, 지우는 명령을 사용자에게 준다.
+- 커밋 승인(`ALLOW_COMMIT`)은 푸시를 허용하지 않는다. 사용자가 푸시를 따로 지시했을 때만 `ALLOW_PUSH` 를 만들고, 한 명령에 둘이 있으면 두 플래그가 모두 있어야 통과하며 모든 가드 검사를 통과한 뒤에만 함께 소모된다.
+- 커밋을 수정자에게 위임하는 것은 러너 인계용 native 수정자가 아니라 오케스트레이터가 `claude -p` 로 따로 띄우는 세션이다. 위임할 때는 오케스트레이터 명령 문자열에 커밋 리터럴을 넣지 말고 "커밋한다"고 지시하며, "단계별 별도 Bash 호출·커밋은 단독 호출 1회·중괄호 확장 금지"를 명시한다. `--allowedTools` 는 가변 인자라 뒤 프롬프트를 삼키므로 그 뒤에 `--output-format text` 를 두고 `< /dev/null` 을 붙인다.
+- 커밋·푸시 플래그는 이 프로젝트 저장소(같은 git common dir — 피처 worktree 포함) 것이다. 커밋·푸시가 든 명령은 `[cd 경로 &&] git … [&& git …]` 형태만 받는다(메시지는 따옴표나 `"$(cat <<'EOF' … EOF)"`). 가드는 작업 경로·맨 앞 `cd`·`git -C` 로 대상 저장소를 정해 다르면 플래그를 남긴 채 막고, 형태 밖(`;`·`||`·`if`·서브셸·`pushd`·`bash -c`·다른 명령 연결)이나 변수·명령 치환이 든 경로·`--git-dir`·`GIT_DIR` 는 대상을 확정할 수 없다며 막는다. 셸 문법 해석을 넓히지 않는다. 다른 저장소의 커밋·푸시는 사용자에게 그 저장소에서 직접 실행할 명령을 주고, 이 저장소가 대상이면 경로를 그대로 적은 단독 명령으로 다시 실행한다. 막힌 뒤 남은 플래그는 지우는 명령을 사용자에게 준다.
 - 수정자가 범위 밖에 scratch 파일이나 `sed -i -E` 백업(`<파일>-E`)을 남기면 `SCOPE_VIOLATION` 이다. 본 파일과 diff 로 부산물인지 확인하고 삭제는 사용자에게 맡긴다. 원장 `decisions.jsonl` 은 러너가 수정자 disposition 을 DISPOSITION 으로 덧붙이므로 append 전에 다시 읽는다.
 - `SCOPE_VIOLATION`·`FOREIGN_WORKTREE_CHANGE` 는 자동 원복·stash·reset 으로 풀지 않는다. 변경이 누구 것인지 git 이 알려 주지 않으므로 사용자가 결정한다.
-- 가드 동작을 바꾸면 `tests/install-smoke.sh` 의 훅 항목으로 회귀를 확인한다.
+- 가드 동작을 바꾸면 `tests/smoke-bash-guard.sh`(커밋·푸시·저장소 결속·삭제·원복·플래그 소모)와 `tests/install-smoke.sh` 의 훅 항목(설치본의 삭제·대기 가드, codex `worker_guard.sh`)으로 회귀를 확인한다.
 
 ## 2. 설정과 설치
 
@@ -63,8 +64,8 @@
 - 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
 - 그렇게 더한 DEC 가 완료 unit closure 에 들어가면 그 unit 의 완료는 gap 해결 지문(`resolved_impl_fingerprint`)이 현재 impl 합의 지문과 같을 때만 유효하다(`unit_contract_drift_covered`). 그 뒤 impl 계약을 조금이라도 바꾸면(그 DEC 문구 손질 포함) 그 unit 이 stale, 뒤 unit 은 `UNIT_CHECKPOINT_CHAIN_STALE` 이다. 리뷰 gap DEC 는 다시 고칠 일 없는 문구로 쓰고, 그 뒤 리뷰 교착의 CONTRACT_CHANGE 는 그 unit 부터 재실행하는 비용으로 알린다.
 - 워커 gap 답을 기다리는 동안 사용자가 worktree 파일을 지우면(워커가 못 지우는 부산물 정리 포함) `DOC_GAP_SOURCE_CHANGED` 다. 변경을 유지하려면 사용자 승인 뒤 `doc-gap-resume.json` 을 archive 로 옮겨야 하고 impl 재합의가 한 번 돈다. 삭제가 답인 gap 은 질문할 때 이 비용을 함께 알린다.
-- PREPARED(미발송) native 워커 요청이 남은 채 재합의가 필요한 계약 변경을 수용시키면, 러너가 `native_worker_pending` 으로 stage 를 worker 로 덮어 재합의 없이 그 요청을 다시 낸다. 사용자 허락 뒤 그 요청을 bridge `discard` 하고 재실행한다.
-- `--contract-impact` 는 초안 수용 전에 돌아 놓아 둔 초안이 아니라 정본+원장으로 계산한다. 초안이 완료 unit 에 미치는 영향은 `feature-contract closure --unit <id>` 결과를 `units/<id>/contract/baseline/` 의 local·global 과 대조해 본다.
+- 처리되지 않은 native 워커 요청이 남은 채 재합의가 필요한 계약 변경을 수용시키면 러너는 `NATIVE_PENDING_CONTRACT_STALE` 로 멈춘다(요청 dispatch·재합의 0회). 계약 변경 전에 남은 요청이 있는지 보고, 멈췄으면 `exit-states-resume.md` 의 같은 절대로 사용자 결정 뒤 그 요청을 `discard` 하고 재실행한다.
+- `--contract-impact` 의 앞부분 판정은 정본+원장 기준이고, 놓아 둔 초안의 영향(완료 unit 재실행 포함)은 끝의 "미수용 초안 기준" 절이 보인다. 초안을 고친 뒤에는 그 절로 확인하고 closure 를 손으로 대조하지 않는다.
 - 새 결정은 아직 안 끝난 unit 이 소유한 IMP 에만 건다. 완료 unit closure 에는 DEC 참조 사슬로 다른 unit 의 IMP 까지 들어가 있어, 그 IMP 나 그것을 다루는 DEC 를 고치면 완료 unit 이 다시 돈다. 경로를 더해야 하면 남은 unit 전용 새 IMP 를 만든다.
 - 초안을 미리 검사할 때는 `feature-run.sh [--feature <id>] --contract-impact` 를 쓴다. 끝의 "미수용 초안 기준" 이 실제 수용과 같은 함수·같은 입력(기준선 tree·DOC_GAP base·gap key)으로 수용 여부와 영향을 보인다(정본·초안·state 불변, 모델 0회). `feature-contract check`·`ownership` 을 직접 부르면 그 입력을 빠뜨려 미리 검사와 수용의 판정이 갈린다.
 - gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 같은 문제로 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 명시 재시작(사용자 허락 뒤 `doc-gap-resume.json` archive 이동)을 하면 적용된 범위 확장 경로가 projection 에서 빠져 `SCOPE_MANIFEST_CHANGED` 로 멈추고, 사유의 `[원인 후보]` 가 빠진 경로를 보인다. 유지하려면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
@@ -77,7 +78,7 @@
 - 기준선 점검 때 `FEATURE_PROJECT_ROOT` 를 미끼 git 저장소로 export 해 미끼가 비어 있는지 본다.
 - 러너 사본이나 worktree 의 `UNIT_CHECK_CMD` 등 이 세션이 만든 검사 설정은 실행 전에 실제 변경 유형과 대조해 미리 맞춘다.
 - 러너 사본은 git 저장소가 아니라서 사본의 `native-agent-bridge.sh discard`·`redispatch` 가 worktree 를 찾지 못한다. 피처 worktree 루트에서 `FEATURE_PROJECT_ROOT=<피처 worktree>` 를 붙여 실행한다.
-- 워커 진입 뒤의 게이트(실행 시작 design·impl, 합의)와 초안 수용은 `worker-baseline.tree` 가 있으면 그 tree 로 근거 줄을 본다. 워커가 근거 파일을 비워도 `EVIDENCE_LINE_RANGE` 로 막히지 않아야 한다. 이 수정 전 러너 사본(e596faf 등)으로 도는 피처는 같은 결함이 있으니 그 사본의 `contract_stage_gate`·`contract_draft_accept_in` 에 같은 수정을 넣는다.
+- 워커 진입 뒤의 게이트(실행 시작 design·impl, 합의)와 초안 수용은 `worker-baseline.tree` 가 있으면 그 tree 로 근거 줄을 본다. 워커가 근거 파일을 비워도 `EVIDENCE_LINE_RANGE` 로 막히지 않아야 한다. 지금 코드로 만든 러너 사본에는 이 처리가 들어 있다. 그 전(Rust 런타임 이전, e596faf 등) 사본으로 이미 도는 피처만 같은 결함이 있고, 두 함수만 고쳐서는 부족하므로 진행 중 피처는 그 사본을 패치하지 말고 사용자에게 알린 뒤 새 사본으로 재개할지 정한다.
 
 ## 6. 스모크와 회귀 테스트
 
@@ -98,9 +99,9 @@
 - 백그라운드 작업 완료 알림을 내 답변에 직접 쓰지 않는다(위조 금지). native 결과 준비는 알림이 아니라 요청 state 가 정하고, 재개는 러너의 감시자가 한다(`references/native-agent.md` "자동 재개").
 - 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid` 가 없다.
 - 결과는 `summary.txt`·`*.status`·프로세스 목록 같은 1차 자료로만 판정한다.
-- 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f`·`pkill -f` 는 자기 셸 래퍼의 명령줄과 겹친다. 그래서 대기는 끝나지 않고 pkill 은 자기 셸을 죽인다. `pre_bash_guard.sh` 가 Bash 명령 안의 둘을 워커 호출까지 막는다.
+- 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f`·`pkill -f` 는 자기 셸 래퍼의 명령줄과 겹친다. 그래서 대기는 끝나지 않고 pkill 은 자기 셸을 죽인다. `pre_bash_guard.sh` 가 Claude 세션(오케스트레이터·native·claude 워커)의 Bash 명령 안의 `-f`·`--full` 형태를 막는다. codex 워커의 `worker_guard.sh` 에는 이 규칙이 없다.
 - native 워커가 끝나지 않는 백그라운드 명령을 남기면 Claude Code 는 그 Agent 의 다음 `SubagentHandback` 을 거부한다. 그러면 다음 요청에서 워커가 평문으로만 답하고 러너는 `NATIVE_REPORT_UNUSABLE`(ENV_ERROR)로 멈춘다. 워커 전사에서 종결 알림이 없는 백그라운드 task 를 찾는다. 부작용 없는 대기 루프면 TERM 으로 끊고, 그 Agent 의 finished 알림을 받은 뒤 같은 명령으로 재실행한다.
-- 러너를 백그라운드로 돌릴 때 정체 진단이 필요하면 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec N] [--also <경로>]` 를 Monitor/백그라운드로 함께 띄운다(진단 도구다 — native 자동 재개는 이것 없이 동작한다). `.agent-work`(archive 제외)와 `--also` 경로가 `--stall-sec`(기본 1200) 넘게 안 바뀌면 `[RUNNER-WATCH] STALL` 한 줄과 러너·자손의 CPU·경과 시간을 낸다. 진행이 다시 보이면 `RESUMED`, 러너가 끝나면(exit 42 포함) run-state 상태를 담은 `END` 를 내고 끝난다. 러너보다 먼저 띄워도 pid 기록 전에 끝나지 않는다(시작 대기 `--startup-sec`, 기본 60 → 없으면 `START_TIMEOUT` exit 3). 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다(`specs/codex-app-server-approval-hang/ISSUE.md`).
+- 러너를 백그라운드로 돌릴 때 정체 진단이 필요하면 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec N] [--also <경로>]` 를 Monitor/백그라운드로 함께 띄운다(진단 도구다 — native 자동 재개는 이것 없이 동작한다). `.agent-work`(archive 제외)와 `--also` 경로가 `--stall-sec`(기본 1200) 넘게 안 바뀌면 `[RUNNER-WATCH] STALL` 한 줄과 러너·자손의 CPU·경과 시간을 낸다. 진행이 다시 보이면 `RESUMED`, 러너가 끝나면(exit 42 포함) run-state 상태를 담은 `END` 를 내고 끝난다. 러너보다 먼저 띄워도 pid 기록 전에 끝나지 않는다(시작 대기 `--startup-sec`, 기본 60 → 없으면 `START_TIMEOUT` exit 3). 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다.
 - STALL 은 실패 확정이 아니다(긴 테스트일 수 있다). 감시자는 신호를 보내지 않으므로, STALL 출력의 프로세스 줄로 걸린 자식을 확인해 사용자에게 보고하고, 사용자가 중단을 정하면 러너와 그 자손 전체를 TERM 한 뒤 같은 명령으로 재실행한다. 걸린 테스트 프로세스만 죽이지 않는다 — 러너가 INCONCLUSIVE 로 멈춘다(수정 턴은 없지만 결과가 불명).
 - `SendMessage` 로 재개한 Agent 의 완료 알림은 쉬고 있는 세션을 깨우지 않고 다음 사용자 메시지에 붙어 올 수 있다(4시간대 공백 두 번 관찰). 그래서 결과 뒤 재개는 알림이 아니라 러너가 exit 42 전에 띄우는 감시자가 소유하고, 결과는 `asyncRewake` 훅과 다음 입력 알림이 전달한다. 이 경로가 멈추면 `[FEATURE-CONTINUATION]` 이 사유(`SUPERVISOR_LOST`·`NATIVE_WAIT_TIMEOUT` 등)를 알린다 — 대기 스크립트를 따로 띄우지 않는다.
 

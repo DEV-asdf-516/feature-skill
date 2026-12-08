@@ -105,7 +105,8 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --reapprove    # 원본 w
 
 ## 커밋·finalize 강제 규칙 (어길 수 없음)
 
-- 워커·리뷰어·수정자는 커밋·푸시 금지. 커밋은 사용자가 요청했을 때만 — **finalize 와 commit 은 별개다.** 두 상태를 구분한다: ① worktree 가 아직 있는 `DONE` — 오케스트레이터가 그 worktree 에서 `verify_approved_fingerprint`(config.sh)로 승인 지문을 재확인한 뒤 `touch .claude/ALLOW_COMMIT`(1회용 플래그) 후 `fixer` 세션에 별도 호출로 위임.
+- 워커·리뷰어·수정자는 커밋·푸시 금지. 커밋은 사용자가 요청했을 때만 — **finalize 와 commit 은 별개다.** 두 상태를 구분한다: ① worktree 가 아직 있는 `DONE` — 오케스트레이터가 그 worktree 에서 `verify_approved_fingerprint`(`scripts/lib/contract/review.sh`)로 승인 지문을 재확인한 뒤 `touch .claude/ALLOW_COMMIT`(1회용 플래그) 후 `fixer` 세션에 별도 호출로 위임(러너 인계용 native 수정자가 아니라 오케스트레이터가 따로 띄우는 CLI 호출 — `pitfalls.md` 1절).
+  푸시는 커밋 승인에 포함되지 않는다 — 사용자가 푸시를 따로 지시했을 때만 `touch .claude/ALLOW_PUSH` 를 만든다. 두 플래그 모두 이 프로젝트 저장소(같은 저장소의 피처 worktree 포함)의 커밋·푸시에만 쓰이고, 다른 저장소가 대상이면 가드가 막으니 사용자에게 그 저장소에서 직접 실행할 명령을 준다.
   ② `FINALIZED`(worktree 는 없고 결과가 원본 working tree 에 있음) — 승인 지문은 worktree 와 함께 사라졌으므로 대신 원본에서 `feature_finalized_source_current <id>`(feature-worktree.sh; archive `finalize.json.source_after_tree` 와 지금 원본 tree 대조)가 성공해야만 커밋을 허용한다.
   finalize 이후 사용자가 원본을 고쳤으면(`FINALIZE_STALE`) 승인된 상태 그대로가 아니므로 그 변경을 사용자에게 확인시킨 뒤 결정한다. 어느 경우든 커밋은 원본 working tree 에서, 사용자 지시 뒤에만.
   ```bash
