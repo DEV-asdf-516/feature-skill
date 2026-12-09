@@ -59,9 +59,13 @@ run_one() { # test-path logs-dir timeout-sec grace-ticks
   s="$(date +%s)"; child_grace=$(( $4 / 2 )); [ "$child_grace" -ge 1 ] || child_grace=1
   case "$t" in *.py) interp=python3;; esac
   # 스모크가 물려받으면 실제 외부 호출·판정 오염이 되는 호출 쪽 변수를 지운다: 알림(NTFY_* 전부 — 주제·서버·토큰·curl 경로),
-  # 메인 Claude Code 세션(CLAUDE_PID), 모델·effort 강제. 필요한 스모크는 자기 값을 명시한다. (run_one 은 xargs 가 띄운 새 셸에서 돈다 — 여기서 계산한다)
+  # 메인 Claude Code 세션(CLAUDE_PID·CLAUDE_CODE_SESSION_ID·CLAUDE_CONFIG_DIR — 실제 세션 전사를 결속하거나 읽지 않게), 모델·effort 강제. 필요한 스모크는 자기 값을 명시한다.
+  # native 자동 재개가 띄운 러너의 표식(FEATURE_CONTINUATION_PARENT·_GENERATION)과 러너 내부 변수(FEATURE_NATIVE_DEFER_PRINT·RUN_TAG 등)도 지운다 — 러너의 targeted test·verify 로 돈 스모크 안의 러너가 재개 실행 오인(75)·dispatch 미출력·태그 오염으로 끝나지 않게.
+  # (run_one 은 xargs 가 띄운 새 셸에서 돈다 — 여기서 계산한다)
   local v unset_args=()
-  for v in $(compgen -v NTFY_) CLAUDE_PID CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL; do unset_args+=(-u "$v"); done
+  for v in $(compgen -v NTFY_) CLAUDE_PID CLAUDE_CODE_SESSION_ID CLAUDE_CONFIG_DIR CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL \
+      FEATURE_CONTINUATION_PARENT FEATURE_CONTINUATION_GENERATION FEATURE_PROJECT_ROOT FEATURE_LIVE_TEE FEATURE_NATIVE_DEFER_PRINT FEATURE_ORIGIN_ROOT \
+      CONTRACT_FEATURE_ID RUN_TAG NATIVE_WORKER_SITE TEST_LOG WORKER_CALL_REASON; do unset_args+=(-u "$v"); done
   # 스모크를 자기 프로세스 그룹(pgid = 스모크 pid)에서 띄운다 — 스모크가 남긴 자식까지 그룹 단위로 끝내기 위해서다(fast-check.sh 와 같은 방식).
   # 서브셸이 자기 pid 를 먼저 게시하고 정지 표식을 확인한 뒤에만 스모크로 exec 한다 — 표식이 있으면 아무것도 하지 않고 끝난다.
   # 게시에 실패하면 스모크를 실행하지 않고 게시 실패 표식만 남긴다(아래에서 결과 줄 없이 MISSING 으로 집계된다).

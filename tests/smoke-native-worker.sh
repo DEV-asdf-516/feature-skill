@@ -15,6 +15,18 @@ grep -q '^\[UNIT CONTRACT\]$' "$(req_get '.prompt_path')" && grep -q '^  id: 01-
 [ "$(req_get '.state')" = PREPARED ] && [ -z "$(req_get '.agent_definition_written // ""')" ] || fail "A: unit01 요청이 정의를 쓰지 않은 PREPARED 가 아님"
 grep '^\[SKILL REFERENCE\] NATIVE_AGENT_REQUIRED' "$TMP/run.log" | grep -qE 'native-agent\.md:L[0-9]+-L[0-9]+ \(## 정상 왕복' \
   || fail "A: 정의를 쓰지 않은 PREPARED 요청의 안내에 정상 왕복 절 줄 범위가 없음: $(grep 'SKILL REFERENCE' "$TMP/run.log")"
+# 정상 PREPARED 의 참조 줄은 출력된 dispatch 를 그대로 수행하게 하고 native-agent.md 는 다른 state·경고·거부 때만 읽게 한다(반드시 읽기 문구 없음)
+ref_line="$(grep '^\[SKILL REFERENCE\] NATIVE_AGENT_REQUIRED' "$TMP/run.log")"
+printf '%s' "$ref_line" | grep -q '출력된 dispatch 를 그대로 한 번 수행한다 — 이 파일은 다른 state·경고·거부 때만 읽는다' && ! printf '%s' "$ref_line" | grep -q '반드시 읽는다' \
+  || fail "A: 정상 PREPARED 의 참조 줄이 조건부 읽기 문구가 아님: $ref_line"
+# 러너 출력의 마지막은 결과 블록 하나이고, exit 42 블록의 dispatch 안내는 [NATIVE_AGENT_REQUIRED] 안내와 바이트 단위로 같다
+[ "$(grep -c '^\[FEATURE-RESULT v1\] exit=42 status=NATIVE_AGENT_REQUIRED reason=PREPARED' "$TMP/run.log")" = 1 ] && [ "$(tail -1 "$TMP/run.log")" = '[/FEATURE-RESULT v1]' ] \
+  || fail "A: exit 42 실행의 마지막 출력이 결과 블록 하나가 아님: $(tail -12 "$TMP/run.log")"
+disp_print="$(sed -n '/^\[NATIVE_AGENT_REQUIRED\]/,/^  금지:/p' "$TMP/run.log" | sed 1d)"
+disp_block="$(sed -n '/^  dispatch:$/,/^  금지:/p' "$TMP/run.log" | sed 1d)"
+[ -n "$disp_print" ] && [ "$disp_print" = "$disp_block" ] && [ "$disp_block" = "$(bash .claude/skills/feature/scripts/native-envelope.sh dispatch "$(req_file)")" ] \
+  && jq -e '.exit_code == 42 and .status == "NATIVE_AGENT_REQUIRED" and (.dispatch | type) == "string" and (.skill_reference | length) == 1' .agent-work/last-result.json >/dev/null \
+  || fail "A: 결과 블록·last-result.json 의 dispatch 안내가 러너 출력과 다름: [$disp_print] vs [$disp_block]"
 # delivery.contract(USAGE v6): unit 턴은 [UNIT CONTRACT] TOON 블록 — bytes 는 payload 의 그 블록(끝 개행 제외)
 [ "$(req_get '.pre_state.delivery' | jq -c '.contract | [.format, .block, .bytes]')" \
   = "$(jq -nc --argjson b "$(printf '%s' "$(sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' "$(req_get '.prompt_path')")" | LC_ALL=C wc -c | tr -d ' ')" '["toon","unit",$b]')" ] \

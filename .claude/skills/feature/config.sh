@@ -96,6 +96,15 @@ WORKER_SESSION_ROTATE_CONTEXT_RATIO="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}
 # 모델 요청마다 다시 읽는 캐시 컨텍스트를 줄이는 값이다. 실측 최적값은 아니다 — README 의 비용 비교 실험으로 확인한다(2026-12-02 800000 → 400000).
 # 이 줄이 없는 기존 config.sh 에서도 400000 이다. 0 이상의 정수가 아니면 워커 호출 전에 env_error 로 멈춘다. claude CLI·codex 워커에는 적용하지 않는다.
 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}"
+# 세션 교체 정책: threshold(기본, 위 임계치·상한만 — 종전 동작) / cost. cost 는 위 규칙이 '유지'로 끝난 같은 경계에서 한 번 더,
+# 관측값만으로 같은 세션 유지의 반복 캐시 읽기 비용과 새 세션의 캐시 쓰기 비용을 비교한다(모델 호출 없음). 위 규칙이 교체하면 비용은 보지 않는다.
+#   교체 조건: R_min × (C − F_max − E_max) × 캐시 읽기 단가 > (F_max + E_max) × (캐시 쓰기 단가 − 캐시 읽기 단가) × (1 + 아래 여유)
+#   C = 현재 세대의 마지막 관측 컨텍스트, F = 세대들의 첫 요청 컨텍스트 범위, E = 세대별 첫 완료 unit 의 재탐색 증가분 범위, R = 남은 unit × 완료 unit 당 워커 호출 수 범위.
+#   단가는 관측 모델의 Claude 가격표(캐시 쓰기는 관측한 5분/1시간 분할)다. 값 하나라도 없으면(가격표에 없는 모델 포함) 임계치 결과(유지)를 그대로 둔다.
+#   모든 판정은 .agent-work/worker-rotation-decisions.jsonl 에 남는다. 이 세 설정은 워커 계약 지문에 들어가지 않는다(바꿔도 진행 중 세션이 끊기지 않는다).
+WORKER_SESSION_ROTATE_POLICY="${WORKER_SESSION_ROTATE_POLICY:-threshold}"
+WORKER_SESSION_ROTATE_COST_MARGIN="${WORKER_SESSION_ROTATE_COST_MARGIN:-0.5}"   # 최소 절감 여유(0 이상 소수) — 새 세션 비용에 (1 + 여유)를 곱한다
+WORKER_SESSION_ROTATE_MIN_CALLS="${WORKER_SESSION_ROTATE_MIN_CALLS:-3}"          # 반복 교체 방지 — 현재 세대의 워커 호출이 이 수(0 이상 정수) 이상일 때만 비용 교체
 
 # --- 산출물 디렉터리 (저장소 루트 기준 상대 경로) ---
 WORK_DIR=".agent-work"
@@ -168,6 +177,27 @@ RISK_VERIFY_TIMEOUT_SEC=600  # 제한 시간(초, 양의 정수). 넘으면 실�
 # 허용 값: UNIT_CHECK FAST_CHECK RISK_VERIFY (그 밖의 값은 오타로 보고 ENV_ERROR). 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 종전 그대로다.
 # TEST_CMD·LINT_CMD 는 원래 필수다(CHANGE_ME 면 시작하지 않는다). 예: REQUIRED_CHECKS="UNIT_CHECK FAST_CHECK"
 REQUIRED_CHECKS=""
+
+# --- 부모 오케스트레이터 조기 압축 후보 (선택) ---
+# 비교할 auto-compact window 후보(토큰, 정수 ≥ 100000 — 예: 100000 150000 200000 300000). 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 기본 동작 그대로다.
+# 이 값은 아무 설정도 바꾸지 않는다 — scripts/compact-policy.sh plan 이 검사할 후보이자 post-run-report 의 optimization_settings 기록일 뿐이다.
+# 실제 적용은 Claude Code 공식 경로(프로젝트 .claude/settings.local.json 의 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, 또는 세션의 /autocompact)로 사람이 한다.
+# 그 window 는 하위 에이전트에도 적용되고(부모 전용 아님), 실제 압축 시점·토큰 상한과 같지 않다. 확인: bash .claude/skills/feature/scripts/compact-policy.sh status
+ORCHESTRATOR_AUTO_COMPACT_WINDOW="${ORCHESTRATOR_AUTO_COMPACT_WINDOW:-}"
+
+# --- 비용 예산 (선택) ---
+# 러너가 통제하는 다음 '새' 유료 호출(legacy CLI 호출·native 요청 발행·App Server 새 turn) 직전과 native dispatch 직전(PreToolUse)에만 지출을 본다.
+# 넘으면 그 호출을 만들기 전에 NEED_USER COST_BUDGET_EXCEEDED 로 멈춘다(상태 보존). 이미 도는 역할·결과 소비·검사·체크포인트·진단·finalize 는 막지 않는다.
+# 단위: USD, API 표준 요금 환산 추정치(usage.jsonl 의 reported cost_usd + estimated_cost_usd + 부모 오케스트레이터 귀속 추정 — 실제 청구액·구독 사용량 아님).
+# 피처 지출은 재개·새 리뷰 attempt·워커 세대 교체로 초기화되지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
+# 이것은 admission control 이지 hard cap 이 아니다 — 진행 중인 자식 요청·부모 세션 요청은 예산을 넘을 수 있다. 넘어도 모델·effort 를 바꾸거나 세션을 새로 열지 않는다.
+# 모두 비어 있으면(또는 이 줄들이 없는 기존 config.sh 면) 검사하지 않는다(종전 동작). 형식이 틀리면 유료 호출 전에 ENV_ERROR 로 멈춘다.
+FEATURE_MAX_COST_USD=""     # 피처 누적 지출 상한(예: "20"). 도달하면 새 유료 호출 전에 멈춘다
+FEATURE_WARN_COST_USD=""    # 피처 누적 지출 경고 수준 — 경고 줄만 남기고 진행한다
+ROLE_MAX_COST_USD=""        # 역할별 상한, 공백 구분 ROLE=USD 쌍(ROLE: DESIGNER VALIDATOR WORKER REVIEWER FIXER). 예: "WORKER=10 REVIEWER=3"
+ROLE_WARN_COST_USD=""       # 역할별 경고 수준(같은 형식)
+# 비용을 모르는 부분(추정 불가 행·전사를 읽지 못한 부모 세션 — 0 달러로 세지 않는다)이 있을 때: warn = 경고하고 진행 / stop = NEED_USER COST_BUDGET_UNOBSERVED 로 멈춤
+COST_BUDGET_UNOBSERVED_POLICY="warn"
 
 # --- ntfy 완료 푸시 알림 (선택) ---
 # DONE(리뷰 승인 + 테스트·린트 통과, FINALIZED 아님) 기록 직후 1회 발송한다(scripts/notify-done.sh 의 notify_feature_done).

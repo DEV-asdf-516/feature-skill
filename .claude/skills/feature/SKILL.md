@@ -21,7 +21,7 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 | `NEED_DOCS`(`IMPL_DOCS_MISSING`·`CONTRACT_*`·`DECISION_JOURNAL_INVALID`) · 구현 계약 초안 작성·수정 전 | `references/impl-docs.md` + `references/phase0-design.md`(3번 conventions 대조·4번 material decision 확인·지목된 선례 확인) + worktree `conventions.md`(있는 경우) |
 | exit 2 `NEED_USER`(모든 reason) · exit 1 · 사용자 답을 기록하거나 초안을 고쳐 재실행하기 전 | `references/exit-states-resume.md` — 제목에 그 reason 이 든 절(`### … <reason> …`) 전체. 두 reason 이 한 절을 같이 쓰는 경우가 있다(`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`). `WORKER_SESSION_*` 는 그 절에 더해 `references/pipeline-contracts.md` 의 worker stage 절도 읽는다 |
 | exit 0 `DONE` · `--finalize` 실행 전과 결과 처리 · 커밋 요청 | `references/done-finalize.md` |
-| exit 42 `NATIVE_AGENT_REQUIRED` · `NATIVE_RESULT_REJECTED` · `NATIVE_*`/`SESSION_CLI_MISMATCH` 중단 | `references/native-agent.md` |
+| `NATIVE_RESULT_REJECTED` · `NATIVE_*`/`SESSION_CLI_MISMATCH` 중단 · exit 42 진단·경고·승인 | `references/native-agent.md` |
 | 로그에 `CODEX_TURN_*`·`CODEX_APP_SERVER_*` | `references/codex-app-server.md` |
 | worker 단계(unit·워커 세션), 역할 경계, 원장·결정 scope, 범위·projection·소유권, 계약 버전, 비용 보고, `WORKER_SESSION_*` | `references/pipeline-contracts.md` |
 
@@ -78,7 +78,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 
 | 2 | `NEED_USER` `UNDECIDED`/`REVIEW_DOC_GAP` | 미결정을 그대로 전달 → link 답 append + approach DEC 최소 동기화 → 재실행 |
 | 2 | `NEED_USER` `CONTRACT_TAMPERED`/`DECISION_JOURNAL_TAMPERED`/`REQUEST_SOURCE_CHANGED`/`LEGACY_FEATURE_CONTRACT`/`DESIGNER_CANDIDATE_REJECTED`/`UNIT_TEST_COMMAND_INVALID` | 보고 후 사용자 결정. 자동 복구·원복 없음 |
 | 2 | `NEED_USER` 그 밖(`DOC_GAP_*`·`SCOPE_*`·`UNIT*`·`WORKER_*`·`REVIEW_OUTPUT_INVALID`·`*_CHECK_*`·`RISK_VERIFY_*` 등) | detail 을 보고하고 멈춘다. 되돌릴지·보존할지·재시작할지는 사용자가 정한다 |
-| 42 | `NATIVE_AGENT_REQUIRED` | 실패도 질문도 아니다. `references/native-agent.md` 대로 dispatch 한 줄을 `Agent`/`SendMessage` 에 **한 번** 넘긴다. 결과 뒤 재개는 러너 감시자가 하고 `[FEATURE-CONTINUATION]` 으로 알린다 |
+| 42 | `NATIVE_AGENT_REQUIRED` | 실패도 질문도 아니다. 출력된 PREPARED dispatch 나 `NEXT_NATIVE` envelope 한 줄을 `Agent`/`SendMessage` 에 **한 번** 넘긴다. 다른 state 는 `references/native-agent.md`. 결과는 envelope 으로 온다 |
 | 1 | `ENV_ERROR` | 원인 확인 후 재실행(`RUNTIME_ARTIFACT_INVALID` 포함). 진행 금지 |
 | 0 | `USER_ACCEPTED_UNAPPROVED` | DONE 아님(리뷰 미승인 수용). `references/done-finalize.md` |
 | `--finalize` 0/2/1 | `FINALIZED` / `FINALIZE_*`·`APPLY*_INCOMPLETE` / 거부 | 결과 보고. 자동 해결 없이 사용자에게(`references/done-finalize.md`) |

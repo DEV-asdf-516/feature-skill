@@ -74,7 +74,7 @@
 
 - 스킬 저장소 자신을 /feature 로 고칠 때는 전역 설치본과 전역 config 를 바꾸지 않고 러너 사본(`../feature-skill-runner-<sha>`)으로 돌린다.
 - 러너 사본(git archive)에는 Rust 런타임(`.claude/skills/feature/bin/`, git 무시)이 없어 러너가 G0 에서 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다. 사본을 만든 뒤 사본의 `rust/` 에서 `cargo build --locked --release` 를 하고(cargo·rustc 가 PATH 에 있어야 한다) `bash -c 'source "$1/.claude/skills/feature/scripts/lib/runtime-artifact.sh" && runtime_artifact_stage_build "$1/rust" "$1/.claude/skills/feature/bin"' _ <사본>` 으로 스테이징한다. 이미 검증된 런타임(`tests/run-smokes.sh` 가 스테이징한 bin/)이 같은 소스에서 나왔으면 같은 방식으로 `runtime_artifact_copy <그 bin> <사본>/.claude/skills/feature/bin` 을 불러 복사해도 된다. 이 모듈은 bash 전용이다 — zsh 에서 직접 source 하면 실행 파일 목록이 나뉘지 않아 실패한다.
-- 러너 사본의 TEST 래퍼는 러너가 부르는 환경 그대로 시험한다. 래퍼에서 `FEATURE_PROJECT_ROOT` 와 `CLAUDE_PID` 를 unset 한다.
+- 러너 사본의 TEST 래퍼는 러너가 부르는 환경 그대로 시험한다. 래퍼에서 `FEATURE_PROJECT_ROOT` 와 `CLAUDE_PID` 를 unset 한다. 4101f03 까지의 사본은 native 자동 재개 러너가 호출 스택의 임시 대입(`RUN_TAG`·`NATIVE_WORKER_SITE`·`TEST_LOG`·`WORKER_CALL_REASON`)과 `FEATURE_NATIVE_DEFER_PRINT`·`FEATURE_LIVE_TEE`·`FEATURE_CONTINUATION_*` 를 verify 에 물려주므로 래퍼에서 그것도 unset 한다.
 - 기준선 점검 때 `FEATURE_PROJECT_ROOT` 를 미끼 git 저장소로 export 해 미끼가 비어 있는지 본다.
 - 러너 사본이나 worktree 의 `UNIT_CHECK_CMD` 등 이 세션이 만든 검사 설정은 실행 전에 실제 변경 유형과 대조해 미리 맞춘다.
 - 러너 사본은 git 저장소가 아니라서 사본의 `native-agent-bridge.sh discard`·`redispatch` 가 worktree 를 찾지 못한다. 피처 worktree 루트에서 `FEATURE_PROJECT_ROOT=<피처 worktree>` 를 붙여 실행한다.
@@ -85,6 +85,7 @@
 - 가짜 CLI 스모크는 임시 config 에서 `REVIEWER_CLI`·`FIXER_CLI`·`WORKER_CLI`·`VALIDATOR_CLI` 를 가짜 종류에 맞게 고정하고, 쓰지 않는 CLI 의 `*_BIN` 은 실패하는 스텁으로 막는다. 모델 이름이 바뀌어도 실호출이 되지 않게 한다.
 - 가짜 실행기는 `--tools`·`--sandbox` 같은 플래그가 아니라 스키마 키(`blocking_issues`·`issues`·`context_updates`·`unit_id`)로 역할을 판별한다.
 - native 경로를 타는 스모크는 `CLAUDE_PID` 를 unset 한다. 안 하면 세션 안에서 돌릴 때 방금 만든 임시 정의가 등록 증거 게이트에 걸린다.
+- Claude Code 전사·훅 입력을 흉내 내는 fixture 는 실제 전사에서 모양을 먼저 확인한다. 부모 전사는 같은 `message.id` 의 assistant 레코드마다 content 블록이 하나씩이고, 한 요청에 tool_use 가 여럿일 수 있다. 구현의 가정을 기대값으로 굳힌 fixture 는 결함을 정답으로 고정한다.
 - 스모크는 `NTFY_*` 환경을 물려받지 않게 한다. `tests/run-smokes.sh` 가 이미 제거하므로 새 스모크를 직접 돌릴 때도 같은 방식으로 실행한다.
 - 저장소 사본에서 회귀 스크립트를 돌리는 스모크는 `tests/regression.config.sh` 를 비워 고정한다. 회귀 설정 변경이 `CHANGE_ME` 거부나 가짜 CLI 고정을 우회하지 않는지 먼저 본다.
 - 유료 실모델 회귀는 사용자 승인 뒤 `ALLOW_REAL_LLM_REGRESSION` 으로만 돌린다. 프롬프트·스키마를 고친 뒤에는 회귀가 필요하다고 보고하고 명령만 알려 준다.
@@ -97,13 +98,14 @@
 ## 7. 백그라운드 작업과 알림
 
 - 백그라운드 작업 완료 알림을 내 답변에 직접 쓰지 않는다(위조 금지). native 결과 준비는 알림이 아니라 요청 state 가 정하고, 재개는 러너의 감시자가 한다(`references/native-agent.md` "자동 재개").
-- 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid` 가 없다.
+- 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid`·`timeout` 이 없다(러너를 `timeout` 으로 감싸면 exit 127 로 실행조차 안 된다).
 - 결과는 `summary.txt`·`*.status`·프로세스 목록 같은 1차 자료로만 판정한다.
 - 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f`·`pkill -f` 는 자기 셸 래퍼의 명령줄과 겹친다. 그래서 대기는 끝나지 않고 pkill 은 자기 셸을 죽인다. `pre_bash_guard.sh` 가 Claude 세션(오케스트레이터·native·claude 워커)의 Bash 명령 안의 `-f`·`--full` 형태를 막는다. codex 워커의 `worker_guard.sh` 에는 이 규칙이 없다.
 - native 워커가 끝나지 않는 백그라운드 명령을 남기면 Claude Code 는 그 Agent 의 다음 `SubagentHandback` 을 거부한다. 그러면 다음 요청에서 워커가 평문으로만 답하고 러너는 `NATIVE_REPORT_UNUSABLE`(ENV_ERROR)로 멈춘다. 워커 전사에서 종결 알림이 없는 백그라운드 task 를 찾는다. 부작용 없는 대기 루프면 TERM 으로 끊고, 그 Agent 의 finished 알림을 받은 뒤 같은 명령으로 재실행한다.
 - 러너를 백그라운드로 돌릴 때 정체 진단이 필요하면 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec N] [--also <경로>]` 를 Monitor/백그라운드로 함께 띄운다(진단 도구다 — native 자동 재개는 이것 없이 동작한다). `.agent-work`(archive 제외)와 `--also` 경로가 `--stall-sec`(기본 1200) 넘게 안 바뀌면 `[RUNNER-WATCH] STALL` 한 줄과 러너·자손의 CPU·경과 시간을 낸다. 진행이 다시 보이면 `RESUMED`, 러너가 끝나면(exit 42 포함) run-state 상태를 담은 `END` 를 내고 끝난다. 러너보다 먼저 띄워도 pid 기록 전에 끝나지 않는다(시작 대기 `--startup-sec`, 기본 60 → 없으면 `START_TIMEOUT` exit 3). 스모크 하나가 멈추면 러너는 끝나지 않아 알림이 오지 않는다.
 - STALL 은 실패 확정이 아니다(긴 테스트일 수 있다). 감시자는 신호를 보내지 않으므로, STALL 출력의 프로세스 줄로 걸린 자식을 확인해 사용자에게 보고하고, 사용자가 중단을 정하면 러너와 그 자손 전체를 TERM 한 뒤 같은 명령으로 재실행한다. 걸린 테스트 프로세스만 죽이지 않는다 — 러너가 INCONCLUSIVE 로 멈춘다(수정 턴은 없지만 결과가 불명).
-- `SendMessage` 로 재개한 Agent 의 완료 알림은 쉬고 있는 세션을 깨우지 않고 다음 사용자 메시지에 붙어 올 수 있다(4시간대 공백 두 번 관찰). 그래서 결과 뒤 재개는 알림이 아니라 러너가 exit 42 전에 띄우는 감시자가 소유하고, 결과는 `asyncRewake` 훅과 다음 입력 알림이 전달한다. 이 경로가 멈추면 `[FEATURE-CONTINUATION]` 이 사유(`SUPERVISOR_LOST`·`NATIVE_WAIT_TIMEOUT` 등)를 알린다 — 대기 스크립트를 따로 띄우지 않는다.
+- `SendMessage` 로 재개한 Agent 의 완료 알림은 쉬고 있는 세션을 깨우지 않고 다음 사용자 메시지에 붙어 올 수 있다(4시간대 공백 두 번 관찰). 그래서 결과 뒤 재개는 알림이 아니라 러너가 exit 42 전에 띄우는 감시자가 소유하고, 결과는 `asyncRewake` 훅과 다음 입력 알림이 전달한다. 이 경로가 멈추면 `[FEATURE-CONTINUATION]` 의 envelope(`[FEATURE-ENVELOPE v1]`)이 사유(`SUPERVISOR_LOST`·`NATIVE_WAIT_TIMEOUT` 등)와 진단 꼬리를 알린다 — 대기 스크립트를 따로 띄우지 않는다.
+- `FEATURE_NATIVE_CONTINUATION=manual` 은 이 감시자와 깨우기를 함께 끈다. 그때 Agent 완료 알림을 기다리면 사용자가 말을 걸 때까지 멈춘다(orch-cost 에서 2회). dispatch 와 같은 응답에서 요청 state 가 `RESULT_READY` 가 되면 같은 명령을 재실행하는 대기 스크립트를 Bash 백그라운드로 띄운다 — 백그라운드 Bash 의 종료는 세션을 다시 부른다.
 
 ## 8. 산출물 전달
 
@@ -126,7 +128,7 @@
 - 게이트를 만든 뒤 `bash -n` 으로 문법을 보고, 현재 코드에서 한 unit 게이트를 돌려 기대대로 실패하는지 확인한다.
 - 새 worktree 에는 gitignore 대상(의존성 폴더·가상환경·테스트 입력·`.env`·로컬 설정 파일)이 없다. 생성 직후 워커 전에 원본에서 복사하거나 설치한다(`git ls-files --others --ignored --exclude-standard` 목록 기준, Python 은 `uv sync`). 빠뜨리면 targeted_test 가 exit 127 이나 컨텍스트 실패로 죽어 워커가 `UNDECIDED` 로 멈추거나, 워커가 심볼릭 링크를 만들어 `SCOPE_VIOLATION` 이 된다. `UNIT_CHECK_CMD` 가 있으면 첫 unit 워커가 DONE 한 뒤 `UNIT_CHECK_ERROR`(UNEXPECTED_EXIT, 린터 모듈 없음)로 먼저 멈춘다 — 설치 뒤 재실행하면 워커 재호출 없이 검사부터 다시 돈다. 복사한 ignored 파일은 지문과 범위에 잡히지 않는다.
 - goal.md 에 "먼저 커밋한 뒤 시작"이 있어도 묻지 않고 snapshot 위에서 시작한다. 단 러너는 기준선 이후 diff 전체를 작업분으로 보므로 워커 진입 뒤 사용자가 다른 파일을 편집하면 `OUT_OF_SCOPE` 로 잡혀 수정자가 파일을 지울 수 있다. 편집 중임을 알게 되면 즉시 멈추고 사용자에게 알린다.
-- 워커는 `.claude/` 아래에 쓰지 못해 `UNDECIDED` 로 멈춘다. 그 경로의 산출물은 scope 에서 빼고 오케스트레이터가 원본에 두며, worktree 에 파일을 더하면 `DOC_GAP_SOURCE_CHANGED` 가 난다.
+- 워커의 `.claude/` 아래 쓰기는 권한 모드가 정한다(auto 모드는 분류기 판정 — orch-cost 의 native 워커·수정자가 `.claude/hooks/*`·`.claude/settings.json`·`.claude/skills/feature/**` 를 고쳤다). 거부되면 워커가 `UNDECIDED` 로 멈춘다. 그때 그 경로의 산출물은 scope 에서 빼고 오케스트레이터가 원본에 두며, worktree 에 파일을 더하면 `DOC_GAP_SOURCE_CHANGED` 가 난다.
 - verify 가 대량 실패하면 먼저 테스트 결과 파일의 root cause 를 본다. 환경 원인이면 러너와 그 자식 프로세스만 TERM 하고 같은 명령으로 재실행한다(재개는 자동).
 - 복구용 diff 는 `reviews/impl-attempt-NN/fix-diff-round-NN.patch` 이고 `git apply -R` 로 역적용한다. 워커가 남긴 범위 밖 변경은 되돌리지 말고 보고한다.
 - codex 검증 turn 이 `max_output_tokens` 로 `TURN_FAILED` 가 나면 final_answer 의 공백 퇴화를 의심한다. `codex-app-server.sh status` 와 jsonl 앞부분을 읽고, 깨지기 전에 쓴 이슈가 실제 문서 실수면 직접 확인해 고친 뒤 AskUserQuestion 허락을 받아 한 번만 재실행한다.

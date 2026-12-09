@@ -15,7 +15,7 @@
 #     native-agent/requests/*.json(native 행의 수용 분류 — state·acceptance·rejection),
 #     reapprovals.jsonl(DONE 이후 --reapprove 재승인 기록 — 행을 가공하지 않고 reapprovals 에 그대로 싣는다).
 #     그 파일들을 다시 쓰거나 지우지 않고, 프로덕션 코드·git index·계약 문서·승인 지문을 건드리지 않는다. 쓰는 파일은 보고서 하나뿐이다.
-#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
+#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)·source_parent_usage(collect 한 뒤의 부모 요약 + 이번 수집의 세션별 결과·실패 여부 지문 — 관측·결속·수집 결과가 없으면 ABSENT)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
 #     보고서를 치우고 다시 만들어도 같은 입력이면 같은 내용이 나온다(비용·이슈가 두 번 세어지지 않는다 — 매번 원본 기록에서 처음부터 집계한다).
 #   - 실패해도 DONE 을 바꾸지 않는다: 호출자(post_run_report_ensure)가 경고와 진단 파일만 남긴다.
 #   - 손상된 기록을 조용히 빼고 완전한 기록처럼 집계하지 않는다: JSON 객체로 읽을 수 없는 줄은 파일별로 세어 record_integrity 에 남기고(complete:false),
@@ -81,13 +81,31 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   # 재승인 기록의 지문도 재사용 조건이다 — 재승인 중 수정자가 코드를 첫 승인 상태로 되돌리면 승인 지문이 옛 값과 같아져 재승인 비용·기록이 빠진 보고서가 재사용된다.
   # 필드가 없는 옛 보고서는 ABSENT 로 읽어, 재승인 기록이 없는 피처에서는 그대로 유효하다.
   [ ! -f "$WORK_DIR/reapprovals.jsonl" ] || rs="$(sha256_stdin < "$WORK_DIR/reapprovals.jsonl")" || return 1
+  # 부모 오케스트레이터 원장(parent-usage.jsonl)을 재사용 판정보다 먼저 갱신하고(scripts/lib/parent-usage.sh — 전사 읽기 전용, 모델 0회) 그 원장으로 부모 요약을 만든다.
+  # 재사용 조건은 원장 바이트가 아니라 '현재 부모 관측'의 지문이다: 부모 요약(귀속·공유·창 안 미귀속 블록, 결속 세션의 미관측·재관측 불가 상태)과 이번 수집의 세션별 결과
+  # (관측/미관측·요청 수·재관측 못 한 행 수·파싱 통계, 수집 실패 여부) — 늦게 관측된 요청·결속 세션 변화뿐 아니라 원장 행이 그대로인 채 전사를 지금 읽지 못하는 경우도 반영한다.
+  # 관측도 결속도 수집 결과도 없으면 ABSENT(옛 보고서·부모 없는 피처와 같다). 수집 실패는 경고만 하고 보고서의 parent.collection 에 failed 로 남는다(0 이나 정상 관측이 아님).
+  local parent_fid parent_sum='null' pu=ABSENT pcol='null' collect_out
+  if declare -F parent_usage_collect >/dev/null; then
+    pcol='{"failed":true,"sessions":[]}'
+    if collect_out="$(parent_usage_collect "${ROOT:-$PWD}" 2>/dev/null)"; then
+      pcol="$(jq -c '{failed: false, sessions: [.sessions[]? | {session_id, status, requests, not_reobserved, unobserved_reason, parse_stats}]}' <<< "$collect_out" 2>/dev/null)" || pcol='{"failed":true,"sessions":[]}'
+    else
+      echo "[WARN] 부모 오케스트레이터 사용량 수집 실패(parent-usage.jsonl 미갱신) — 부모 비용은 미관측으로 남는다(0 달러 아님)" >&2
+    fi
+    parent_fid="$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)"
+    [ -z "$parent_fid" ] || parent_sum="$(parent_usage_summary "$WORK_DIR" "$parent_fid" 2>/dev/null)" || parent_sum='null'
+    [ -n "$parent_sum" ] || parent_sum='null'
+  fi
+  if jq -ne --argjson s "$parent_sum" --argjson c "$pcol" '($s != null and ($s.main_orchestrator != null or (($s.unobserved_sessions // []) | length) > 0)) or ($c != null and ($c.failed or ($c.sessions | length) > 0))' >/dev/null 2>&1; then
+    pu="$(jq -cnS --argjson s "$parent_sum" --argjson c "$pcol" '{summary: ($s | if . == null then null else del(.hook_deliveries) end), collection: $c}' | sha256_stdin)" || return 1
+  fi
   # 수용 기록(user-acceptance.json — 반영 뒤 apply_status 가 바뀐다)의 지문도 재사용 조건이다
-  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" \
-       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua' "$POST_RUN_REPORT" >/dev/null 2>&1; then
+  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" \
+       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu' "$POST_RUN_REPORT" >/dev/null 2>&1; then
     return 0
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
-
   local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes native_requests reapprovals
   local unit_hist=() test_hist=() native_request_files=() d
   for d in "$WORK_DIR"/units/*/; do
@@ -132,13 +150,35 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   [ ! -f "$WORK_DIR/cli-anomalies.jsonl" ] || anomalies="$(grep -c . "$WORK_DIR/cli-anomalies.jsonl" || true)"
   # worker_sessions 의 교체 기록: 저널(worker-session.json)의 rotations 를 그대로 옮긴다 — 저널이 없으면 빈 입력(/dev/null)을 읽어 [] 가 된다
   local journal="$WORK_DIR/worker-session.json"; [ -f "$journal" ] || journal=/dev/null
+  # 최적화 설정(비교 실험의 조건) — 이 러너 프로세스가 본 설정·환경 값을 그대로 적는다(빈 값 = 설정 없음 → null). 실행 중인 부모 세션의 값이라는 증거가 아니다.
+  # 보고서 생성은 claude CLI 를 실행하지 않는다(재승인 등 흐름의 CLI 호출 수를 바꾸지 않게 status 의 버전 조회는 CLAUDE_BIN=false 로 막는다).
+  # 그래서 설치 버전은 관측하지 않은 것으로 적는다(전사의 과거 세션 버전으로 대신하지 않는다) — 현재 설치 버전은 compact-policy.sh status 가 CLI 로 확인한다.
+  local opt_settings cp_status=null cp_text
+  if [ -f "${SKILL_DIR:-}/scripts/compact-policy.sh" ]; then
+    if cp_text="$(CLAUDE_BIN=false CLAUDE_PROJECT_DIR="${CLAUDE_PROJECT_DIR:-${LAUNCH_ROOT:-${ROOT:-$PWD}}}" bash "$SKILL_DIR/scripts/compact-policy.sh" status 2>/dev/null)" && [ -n "$cp_text" ]; then
+      cp_status="$(jq -nc --arg t "$cp_text" '{claude_version: "unobserved",
+        claude_version_reason: "보고서 생성은 claude CLI 를 실행하지 않아 설치 버전을 관측하지 않았다 — compact-policy.sh status 로 확인",
+        status_lines: ($t | split("\n") | map(select(startswith("claude 버전:") | not)))}')" || cp_status=null
+    fi
+  fi
+  opt_settings="$(jq -nc --argjson cps "$cp_status" --arg dm "${FEATURE_DELIVERY_MODE-}" --arg toc "${FEATURE_TOOL_OUTPUT_COMPACT-}" --arg rp "${WORKER_SESSION_ROTATE_POLICY-}" \
+    --arg fmax "${FEATURE_MAX_COST_USD-}" --arg fwarn "${FEATURE_WARN_COST_USD-}" --arg rmax "${ROLE_MAX_COST_USD-}" --arg rwarn "${ROLE_WARN_COST_USD-}" \
+    --arg up "${COST_BUDGET_UNOBSERVED_POLICY-}" --arg ocw "${ORCHESTRATOR_AUTO_COMPACT_WINDOW-}" --arg acw "${CLAUDE_CODE_AUTO_COMPACT_WINDOW-}" '
+    def v: if . == "" then null else . end;
+    {FEATURE_DELIVERY_MODE: ($dm | v), FEATURE_TOOL_OUTPUT_COMPACT: ($toc | v), WORKER_SESSION_ROTATE_POLICY: ($rp | v),
+     budget: {FEATURE_MAX_COST_USD: ($fmax | v), FEATURE_WARN_COST_USD: ($fwarn | v), ROLE_MAX_COST_USD: ($rmax | v), ROLE_WARN_COST_USD: ($rwarn | v),
+              COST_BUDGET_UNOBSERVED_POLICY: ($up | v)},
+     compaction: {ORCHESTRATOR_AUTO_COMPACT_WINDOW: ($ocw | v), CLAUDE_CODE_AUTO_COMPACT_WINDOW: ($acw | v),
+                  view: "러너 프로세스의 설정·환경 값 — 실행 중인 부모 세션에 적용된 값이라는 증거가 아니다",
+                  policy_status: ($cps // {status: "unobserved", reason: "compact-policy.sh status 를 실행하지 못했다(0 이나 미설정이 아니라 미관측)"})},
+     note: "null = 설정 없음(기본 동작). 이 값은 비교 조건 기록이고 효과·절감의 근거가 아니다"}')" || return 1
 
-  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
+  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg pu "$pu" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
     --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --arg run_status "$status" --arg ua "$ua" --argjson ua_json "$ua_json" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
-    --argjson risk_on "$(risk_verify_configured && echo true || echo false)" "$USAGE_JQ_DEFS"'
+    --argjson risk_on "$(risk_verify_configured && echo true || echo false)" --argjson parent "$parent_sum" --argjson pcol "$pcol" --argjson opt_settings "$opt_settings" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
     def cost(rows): {
       invocations: (rows | length),
@@ -199,6 +239,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
         source_fingerprint: (if $fp == "" then null else $fp end),
         source_reapprovals: $rs,
         source_acceptance: $ua,
+        source_parent_usage: $pu,
         generated_at: (if $done_at == "" then null else $done_at end),
         generated_at_note: "종료(DONE·USER_ACCEPTED_UNAPPROVED) 기록 시각(run-state.json) — 같은 입력으로 다시 만들어도 같은 값이다",
         record_integrity: {
@@ -256,8 +297,35 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
               fast_check_violations: ($fast | map(select(.status=="VIOLATION")) | length),
               risk_verify_violations: ($risk | map(select(.status=="VIOLATION")) | length)
             }
-          }
+          },
+          # 부모 오케스트레이터(parent-usage.jsonl — scripts/lib/parent-usage.sh parent_usage_summary). 자식 합계에 섞지 않는다.
+          parent: ((if $parent == null or $parent.status == "unobserved"
+                   then {status: "unobserved", unobserved_sessions: ($parent.unobserved_sessions // []),
+                         note: "이 피처에 귀속되는 부모 요청 행이 없다 — 0 달러가 아니라 미관측이다"}
+                   else $parent end) + {collection: $pcol}),
+          combined_known_cost_usd_estimate: ((($sum.combined_cost_usd_estimate // 0) + (if $parent == null or $parent.main_orchestrator == null then 0 else ($parent.main_orchestrator.attributed.total_estimated_cost_usd // $parent.main_orchestrator.attributed.estimated_cost_usd) end)) as $t
+            | if ($usage | length) == 0 and ($parent == null or $parent.main_orchestrator == null) then null else $t end),
+          combined_known_cost_note: "자식 combined 추정 + 부모 귀속(attributed) 추정(본 요청 + 보조 호출 추정 — 보조 호출 추정 불가 횟수는 not_included). 아래 값은 더하지 않았다(0 달러 아님) — API 표준 요금 환산 추정치이고 실제 청구액이 아니다",
+          not_included: {parent_shared: ($parent.main_orchestrator.shared // null), parent_unattributed_in_window: ($parent.main_orchestrator.unattributed_in_window // null),
+                         parent_unobserved_sessions: ($parent.unobserved_sessions // []), child_cost_unknown_invocations: ($sum.cost_unknown_invocations // 0),
+                         parent_cost_unknown_requests: ($parent.main_orchestrator.attributed.cost_unknown_requests // null),
+                         parent_auxiliary_cost_unknown_iterations: ($parent.main_orchestrator.attributed.auxiliary.cost_unknown_iterations // null),
+                         parent_auxiliary_estimated_cost_usd_in_combined: ($parent.main_orchestrator.attributed.auxiliary.estimated_cost_usd // null)},
+          # 역할 프롬프트 전달량(usage 행의 prompt_bytes·WORKER delivery — 측정만, 프롬프트·스키마·검사기·지문은 바꾸지 않는다). bytes 는 토큰이 아니다
+          role_prompt_delivery: ([$usage | group_by(.role // "legacy")[] | (.[0].role // "legacy") as $role
+            | ([.[] | .prompt_bytes | numbers]) as $pb
+            | {key: $role, value: ({invocations: length, prompt_bytes_total: ($pb | add // 0), prompt_bytes_mean: (if ($pb | length) == 0 then null else (($pb | add) / ($pb | length)) end),
+                prompt_bytes_unobserved: (length - ($pb | length))}
+               + (if $role == "WORKER" then
+                    (([.[] | .delivery | objects]) as $d
+                    | {delivery: {records: ($d | length),
+                                  rules: ($d | map(.rules.mode // "none") | group_by(.) | map({key: .[0], value: length}) | from_entries),
+                                  reference: ($d | map(.reference.mode // "none") | group_by(.) | map({key: .[0], value: length}) | from_entries),
+                                  reference_omitted_blocks: ($d | map(.reference.omitted | numbers) | add // 0),
+                                  context: ($d | map(.context.mode // "none") | group_by(.) | map({key: .[0], value: length}) | from_entries)}})
+                  else {} end))}] | from_entries)
         },
+        optimization_settings: $opt_settings,
         worker_sessions: {
           source: "usage_summary 의 by_worker_generation·by_unit(usage.jsonl 집계와 같은 숫자) + worker-session.json 의 rotations",
           generations: [($sum.by_worker_generation // {}) | to_entries[] | select(.key != "none")] | sort_by(.key | tonumber)

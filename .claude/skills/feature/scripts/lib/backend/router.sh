@@ -104,6 +104,7 @@ run_readonly_json_role() { # ROLE session_name usage_label schema_file out_json 
   if [ "$(role_backend "$role")" = codex_app_server ]; then
     codex_app_run_readonly "$role" "$session" "$label" "$schema" "$out" "$prompt" "$conv"; return $?
   fi
+  cost_budget_admit "$role" "$model" "$effort" "$label"   # 비용 예산(설정했을 때만): 넘으면 invocation 을 만들기 전에 멈춘다(scripts/lib/cost-budget.sh)
   inv="$(new_invocation_id)"; RUN_READONLY_INVOCATION_ID="$inv"
   case "$cli" in
     codex)  codex_cli_run_readonly "$role" "$session" "$label" "$schema" "$out" "$prompt" "$conv" "$model" "$effort" "$inv" ;;
@@ -183,6 +184,7 @@ run_edit_role() { # ROLE session_name usage_label raw_out prompt conventions sch
     review_resolution_edit_check "$rr_before" "$role $label"
     return "$rc"
   fi
+  cost_budget_admit "$role" "$model" "$effort" "$label"   # 비용 예산(설정했을 때만): 넘으면 invocation 을 만들기 전에 멈춘다
   inv="$(new_invocation_id)"; RUN_EDIT_ROLE_INVOCATION_ID="$inv"   # CLI 실행 전 preflight 실패(위 return 1)는 invocation 이 아니다
   case "$cli" in
     codex)  codex_cli_run_edit "$role" "$session" "$label" "$raw" "$prompt" "$conv" "$schema" "$out" "$model" "$effort" "$inv" ;;

@@ -16,6 +16,7 @@
 # 사용:
 #   start --dir <native-agent 디렉터리> --request <요청 파일> --launch-root <러너를 띄운 저장소 루트> --runner <feature-run.sh> [--feature <id>] [--origin <원본 루트>]
 #         [--launch-env <JSON {이름: 처음 실행이 받은 값|null}> — 재개 러너의 환경을 이 값으로 되돌린다]
+#         [--launch-env-names <JSON 문자열 배열> — 처음 실행이 받은 환경 변수 이름. 재개 러너에서는 이 밖의 이름을 지운다]
 #         [--resume-argv <JSON 문자열 배열> — 재개 러너 인자(처음 실행의 --feature·--branch·--worktree). 없으면 --feature 만]
 #   status --dir <native-agent 디렉터리> [request_id]
 #   cancel --dir <native-agent 디렉터리> <request_id>
@@ -94,12 +95,12 @@ delivery_hooks_check() { # origin
 
 # ---------- start ----------
 cmd_start() {
-  local dir="" req="" launch_root="" runner="" feature="" origin="" launch_env="{}" resume_argv=""
+  local dir="" req="" launch_root="" runner="" feature="" origin="" launch_env="{}" launch_env_names="" resume_argv=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --dir) dir="${2:-}"; shift;; --request) req="${2:-}"; shift;; --launch-root) launch_root="${2:-}"; shift;;
       --runner) runner="${2:-}"; shift;; --feature) feature="${2:-}"; shift;; --origin) origin="${2:-}"; shift;; --launch-env) launch_env="${2:-}"; shift;;
-      --resume-argv) resume_argv="${2:-}"; shift;;
+      --resume-argv) resume_argv="${2:-}"; shift;; --launch-env-names) launch_env_names="${2:-}"; shift;;
       *) usage_error "알 수 없는 인자 '$1'";;
     esac
     shift
@@ -108,6 +109,7 @@ cmd_start() {
   limits_check
   jq -e 'type == "object" and all(.[]; . == null or type == "string")' <<< "$launch_env" >/dev/null 2>&1 || usage_error "--launch-env 는 {이름: 문자열|null} JSON 이어야 한다"
   [ -z "$resume_argv" ] || jq -e 'type == "array" and all(.[]; type == "string")' <<< "$resume_argv" >/dev/null 2>&1 || usage_error "--resume-argv 는 문자열 JSON 배열이어야 한다"
+  [ -z "$launch_env_names" ] || jq -e 'type == "array" and all(.[]; type == "string")' <<< "$launch_env_names" >/dev/null 2>&1 || usage_error "--launch-env-names 는 문자열 JSON 배열이어야 한다"
   local rid cdir rec gen state argv pid lstart deadline
   rid="$(jq -r '.request_id // empty' "$req" 2>/dev/null)"; [ -n "$rid" ] || { echo "[CONTINUATION] 요청 id 를 읽지 못했다: $req" >&2; return 1; }
   state="$(jq -r '.state // empty' "$req" 2>/dev/null)"
@@ -133,11 +135,11 @@ cmd_start() {
   # 이전 세대 기록은 events 로 남기고 새로 쓴다(이전 세대의 결과를 이번 세대의 결과로 읽지 않는다)
   [ ! -f "$rec" ] || event "$rec" SUPERSEDED_GENERATION "$(jq -c '{generation, phase, outcome}' "$rec" 2>/dev/null || echo null)"
   jq -n --argjson v "$CONT_VERSION" --arg rid "$rid" --arg req "$req" --arg dir "$dir" --arg lr "$launch_root" --arg runner "$runner" --arg feature "$feature" \
-     --argjson argv "$argv" --argjson lenv "$launch_env" --arg gen "$gen" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" --arg cpid "${CLAUDE_PID:-}" \
+     --argjson argv "$argv" --argjson lenv "$launch_env" --argjson lnames "${launch_env_names:-null}" --arg gen "$gen" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" --arg cpid "${CLAUDE_PID:-}" \
      --arg clstart "$( [ -z "${CLAUDE_PID:-}" ] || proc_start "$CLAUDE_PID")" --arg now "$(now_iso)" --argjson e "$(now_epoch)" \
      --argjson poll "$POLL" --argjson dd "$DISPATCH_DIAG" --argjson cd "$CAPTURE_DIAG" --argjson lw "$LOCK_WAIT" --argjson wm "$WAIT_MAX" \
     '{version:$v, request_id:$rid, request_path:$req, native_dir:$dir, launch_root:$lr, runner:$runner, feature:(if $feature=="" then null else $feature end),
-      argv:$argv, launch_env:$lenv, generation:$gen, phase:"STARTING",
+      argv:$argv, launch_env:$lenv, launch_env_names:$lnames, generation:$gen, phase:"STARTING",
       owner:{session_id:(if $sid=="" then null else $sid end), claude_pid:(if $cpid=="" then null else $cpid end), claude_lstart:(if $clstart=="" then null else $clstart end)},
       limits:{poll_sec:$poll, dispatch_diag_sec:$dd, capture_diag_sec:$cd, lock_wait_sec:$lw, wait_max_sec:$wm},
       started_at:$now, started_epoch:$e, supervisor:null, observed:null, diagnostics:[], resume:null, outcome:null}' \
@@ -236,12 +238,13 @@ do_resume() { # req ndir
     # 인자는 기록의 JSON 배열에서 그대로 꺼낸다(eval 없음).
     local -a argv=()
     while IFS= read -r -d '' a; do argv+=("$a"); done < <(jq -j '.argv[] | . + "\u0000"' "$REC")
-    # 환경은 처음 실행이 받은 값으로 되돌린다(러너가 export 로 바꾼 FEATURE_PROJECT_ROOT 등 — 수동 재실행과 같은 조건). 없던 변수는 지운다.
-    local -a envargs=()
+    # 환경은 처음 실행이 받은 값으로 되돌린다(러너가 export 로 바꾼 FEATURE_PROJECT_ROOT 등 — 수동 재실행과 같은 조건). 없던 변수는 지운다(이름 목록 밖 — 감시자가 물려받은 호출 스택의 임시 대입 RUN_TAG 등).
+    local -a envargs=() unsetargs=()
     while IFS= read -r -d '' a; do envargs+=("$a"); done < <(jq -j '(.launch_env // {}) | to_entries | ([.[] | select(.value == null) | "-u\u0000" + .key + "\u0000"] + [.[] | select(.value != null) | .key + "=" + .value + "\u0000"]) | join("")' "$REC")   # env 는 -u 를 대입보다 앞에 받는다
+    while IFS= read -r a; do unsetargs+=(-u "$a"); done < <(compgen -e | jq -Rr --slurpfile r "$REC" '. as $n | $r[0] | select((.launch_env_names | type) == "array" and (.launch_env_names | any(. == $n) | not) and ((.launch_env // {}) | has($n) | not)) | $n')
     # abort_check 와 실행 사이에 기록·인자 조립이 있다 — exec 직전에 취소를 다시 본다(76 = 실행 전 취소, 러너가 쓰지 않는 코드).
     ( cd "$launch" && { [ "$(cat "${REC%.json}.cancel" 2>/dev/null)" != "$GEN" ] || exit 76; } \
-      && exec env ${envargs[@]+"${envargs[@]}"} FEATURE_CONTINUATION_PARENT="$rid" FEATURE_CONTINUATION_GENERATION="$GEN" bash "$runner" ${argv[@]+"${argv[@]}"} ) >> "$runlog" 2>&1 &
+      && exec env ${unsetargs[@]+"${unsetargs[@]}"} ${envargs[@]+"${envargs[@]}"} FEATURE_CONTINUATION_PARENT="$rid" FEATURE_CONTINUATION_GENERATION="$GEN" bash "$runner" ${argv[@]+"${argv[@]}"} ) >> "$runlog" 2>&1 &
     child=$!
     rec_set "$REC" '.resume.runner_pid=$p' --arg p "$child" || true
     while kill -0 "$child" 2>/dev/null; do heartbeat "$(jq -cn --arg p "$child" '{waiting:"resumed_runner", pid:$p}')"; sleep "$POLL"; done

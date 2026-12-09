@@ -207,6 +207,8 @@ for skill_entry in $SKILL_ENTRIES bin; do
   mv "$TARGET_SKILL_DIR/.install-stage-$skill_entry" "$TARGET_SKILL_DIR/$skill_entry"
 done
 chmod +x "$TARGET_SKILL_DIR/scripts/"*.sh
+# scripts/hooks/ 의 훅은 settings.json 이 command 로 직접 실행한다(bash 를 거치지 않는다) — 실행 권한이 있어야 한다.
+for skill_hook in "$TARGET_SKILL_DIR/scripts/hooks/"*.sh; do [ ! -f "$skill_hook" ] || chmod +x "$skill_hook"; done
 echo "[OK] 스킬 코드 갱신: $TARGET_SKILL_DIR (SKILL.md, prompts/, schemas/, scripts/, references/, agents/, templates/, bin/)"
 # /feature-patch 는 별도 슬래시 스킬이다. 빌드 스크립트·템플릿은 위 feature 스킬(scripts/feature-patch.sh, templates/feature-patch.html)에 있고 여기는 진입 문서뿐이다.
 mkdir -p "$TARGET_ROOT/.claude/skills/feature-patch"
@@ -271,24 +273,33 @@ else
   # 이벤트 + 실제 command 문자열이 소스와 정확히 일치해야 등록으로 인정
   # (contains 검사는 "echo disabled ...guard.sh" 같은 비활성 문자열도 통과시킨다)
   # SessionStart:compact_recovery.sh — 미등록이면 압축 뒤 복구 지침이 주입되지 않는다. 조용히 정상으로 보고하지 않고 추가할 항목을 출력한다.
+  # PreCompact:precompact.sh(스킬 경로 scripts/hooks/) — 미등록이면 압축 요약에 결속 피처의 상태 줄을 남기라는 지침이 들어가지 않는다(압축 뒤 복구는 SessionStart 가 그대로 한다).
+  # PostToolUse:tool-output.sh(matcher Bash, 스킬 경로 scripts/hooks/) — 미등록이면 러너 출력이 원문 그대로 모델에 전달된다(동작은 같고 표현 축약만 빠진다).
   # feature_native_agent.sh 세 이벤트 — 하나라도 빠지면 native 요청이 dispatch 되지 않거나(PreToolUse) 실행이 확인되지 않거나(PostToolUse — DISPATCHING 에 머문다) 결과가 캡처되지 않는다(SubagentStop). 러너는 그 경우 CLI 로 대체하지 않고 대기·중단한다.
   for hook_entry in "UserPromptSubmit:inject_conventions.sh" "PreToolUse:pre_bash_guard.sh" "SessionStart:compact_recovery.sh" \
       "PreToolUse:feature_native_agent.sh" "PostToolUse:feature_native_agent.sh" "SubagentStop:feature_native_agent.sh" \
-      "PostToolUse:feature_native_wake.sh" "UserPromptSubmit:feature_continuation_notice.sh" "SessionStart:feature_continuation_notice.sh"; do
+      "PostToolUse:feature_native_wake.sh" "UserPromptSubmit:feature_continuation_notice.sh" "SessionStart:feature_continuation_notice.sh" \
+      "PreCompact:precompact.sh" "PostToolUse:tool-output.sh"; do
     hook_event="${hook_entry%%:*}"; hook_script="${hook_entry#*:}"
     # 같은 이벤트에 훅이 여러 개일 수 있으므로 스크립트 이름으로 해당 항목 하나만 고른다(여러 줄 비교로 항상 실패하던 버그 수정).
     expected_command="$(jq -r --arg event "$hook_event" --arg script "/$hook_script" \
       '[.hooks[$event][].hooks[] | select(.type == "command" and (.command | endswith($script))) | .command][0]' "$SOURCE_ROOT/.claude/settings.json")"
     # 소스가 matcher 를 지정한 훅은 대상의 matcher 도 그 값을 포함해야 한다("a|b" 대안 목록 허용, 소스에 matcher 가 없으면 검사하지 않는다). command 만 보면 compact_recovery.sh 가
     # "matcher": "startup" 으로 잘못 등록돼도 정상으로 판정된다 — 그 훅은 압축 뒤에 실행되지 않는다.
-    expected_matcher="$(jq -r --arg event "$hook_event" --arg script "/$hook_script" \
-      '[.hooks[$event][] | select(any(.hooks[]; .type == "command" and (.command | endswith($script)))) | (.matcher // "")][0]' "$SOURCE_ROOT/.claude/settings.json")"
-    if ! jq -e --arg event "$hook_event" --arg cmd "$expected_command" --arg matcher "$expected_matcher" \
-        '[.hooks[$event][]? | select($matcher == "" or ((.matcher // "") | split("|") | index($matcher) != null)) | .hooks[]? | select(.type == "command" and .command == $cmd)] | length > 0' \
-        "$TARGET_SETTINGS" >/dev/null; then
+    # 같은 이벤트·스크립트가 matcher 별 항목 여럿이면(PreToolUse feature_native_agent.sh 의 Agent·SendMessage·SubagentHandback) matcher 마다 따로 본다 — 첫 항목만 보면 나머지가 빠진 설치본도 정상으로 판정된다.
+    missing_matchers=""
+    while IFS= read -r expected_matcher; do
+      jq -e --arg event "$hook_event" --arg cmd "$expected_command" --arg matcher "$expected_matcher" \
+          '[.hooks[$event][]? | select($matcher == "" or ((.matcher // "") | split("|") | index($matcher) != null)) | .hooks[]? | select(.type == "command" and .command == $cmd)] | length > 0' \
+          "$TARGET_SETTINGS" >/dev/null || missing_matchers="$missing_matchers$expected_matcher"$'\n'
+    done < <(jq -r --arg event "$hook_event" --arg script "/$hook_script" \
+      '[.hooks[$event][] | select(any(.hooks[]; .type == "command" and (.command | endswith($script)))) | (.matcher // "")] | unique[]' "$SOURCE_ROOT/.claude/settings.json")
+    if [ -n "$missing_matchers" ]; then
       if jq -e --arg event "$hook_event" --arg cmd "$expected_command" \
           '[.hooks[$event][]?.hooks[]? | select(.type == "command" and .command == $cmd)] | length > 0' "$TARGET_SETTINGS" >/dev/null; then
-        echo "[WARN] $TARGET_SETTINGS 의 $hook_event 에 $hook_script 가 있지만 matcher 가 \"$expected_matcher\" 가 아닙니다. 아래와 같은 matcher 로 고치세요:"
+        while IFS= read -r expected_matcher; do
+          echo "[WARN] $TARGET_SETTINGS 의 $hook_event 에 $hook_script 가 있지만 matcher \"$expected_matcher\" 로 실행되는 항목이 없습니다. 아래 항목과 같게 고치세요:"
+        done <<< "${missing_matchers%$'\n'}"
       else
         echo "[WARN] $TARGET_SETTINGS 의 $hook_event 에 $hook_script 미등록. 아래를 hooks 에 직접 추가하세요:"
       fi

@@ -24,6 +24,8 @@
 #   C14. --worktree(상대 경로)로 띄운 실행의 자동 재개는 같은 worktree 에서 뜬다(재개 인자 결속), 재개 러너는 락 뒤 요청을 대조한다.
 #   C15. 재개 직전 확인을 통과한 뒤·러너를 띄우기 전 취소 → 실행 직전 재검사로 러너를 띄우지 않는다(CANCELLED), cancel 은 보장 불가를 안내한다.
 #   C16. R28 — 설정 미지정 = auto, 전달 훅(깨우기·다음 입력 알림) 미등록이면 dispatch 전에 NATIVE_CONTINUATION_UNAVAILABLE, 등록 뒤 진행.
+#   C17. 전달 envelope — NEXT_NATIVE(NEW·RESUME)의 dispatch 안내는 러너 출력과 바이트 동일·로그 꼬리 없음(C1 에서 실측), 누락·중복 깨우기·처리됨·동시 피처(C08),
+#        종료 상태 보존(C09), 감시자 상실·대기 상한 envelope, FEATURE_DELIVERY_MODE=legacy 의 종전 문구.
 # 실제 Claude Code 의 asyncRewake 유휴 세션 깨우기는 이 fixture 로 증명하지 않는다(훅의 exit 2·stderr 계약까지만 본다).
 # =============================================================
 set -u
@@ -37,6 +39,8 @@ fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/run.log" ] || tail -25 "$TMP/r
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'cleanup_supervisors; rm -rf "$TMP"' EXIT
 unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKER_SESSION_ROTATE_INPUT_TOKENS
+# 이 스모크를 띄운 바깥 feature-run.sh 가 export 한 값(targeted test 로 돌 때)을 물려받지 않는다 — 결과가 띄운 러너에 따라 달라지지 않게
+unset FEATURE_NATIVE_DEFER_PRINT FEATURE_LIVE_TEE FEATURE_PROJECT_ROOT CONTRACT_FEATURE_ID
 # 메인 Claude Code 프로세스 pid — 이 세션 안에서 돌리면 물려받는다. 남겨 두면 방금 만든 임시 agent 정의가 그 프로세스보다 새것이라 러너의 등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED)가 멈춘다. 그 게이트는 tests/smoke-native-agent-definitions.sh 가 본다
 unset CLAUDE_PID
 export CLAUDE_CODE_SESSION_ID="sess-main" FEATURE_LIVE_TEE=1
@@ -225,6 +229,24 @@ jq -e '(.resume.started_epoch - .resume.observed_ready_epoch) <= 10 and .resume.
 wait "$wake_pid"; wrc=$?
 [ "$wrc" = 2 ] && grep -q 'NEXT_NATIVE' "$TMP/wake1.err" && grep -q 'FEATURE-NATIVE-DISPATCH .*impl\|FEATURE-NATIVE-DISPATCH' "$TMP/wake1.err" \
   || fail "C1: 깨우기 훅이 exit 2 + 다음 dispatch 를 전달하지 않음 (rc $wrc): $(head -5 "$TMP/wake1.err")"
+# C07: NEXT_NATIVE envelope — 헤더·다음 요청 값·도구 인자·dispatch 한 줄이 재개 러너의 exit 42 출력과 바이트 동일, 러너 로그 꼬리·native-agent.md 지시 없음
+check_next_envelope() { # rid text name tool
+  local r="$1" t runner_disp env_disp
+  t="$(printf '%s\n' "$2" | sed -n '/^\[FEATURE-ENVELOPE v1\]/,$p')"
+  runner_disp="$(sed -n '/^\[NATIVE_AGENT_REQUIRED\]/,/^  금지:/p' "$ND/continuation/$r.runner.log" | sed 1d)"
+  env_disp="$(printf '%s\n' "$t" | sed -n '/^  메인 Claude Code 가 할 일:/,/^  금지:/p')"
+  printf '%s\n' "$t" | head -1 | grep -qF "[FEATURE-ENVELOPE v1] id=$r:$(jq -r .generation "$(rec_of "$r")"):NEXT_NATIVE feature=$FID worktree=" \
+    && printf '%s' "$t" | grep -qF "다음 요청: $(rid_now) state PREPARED — role $(req_get .role) / model $(req_get .model) / effort $(req_get .effort) / intent $(req_get .session_intent) / owner session sess-main" \
+    && [ -n "$runner_disp" ] && [ "$env_disp" = "$runner_disp" ] && [ "$env_disp" = "$(bash .claude/skills/feature/scripts/native-envelope.sh dispatch "$(req_file)")" ] \
+    && printf '%s' "$env_disp" | grep -qF "$4 도구를 정확히 한 번 호출한다" && printf '%s\n' "$env_disp" | grep -qxF "    $(req_get .dispatch_line)" \
+    && ! printf '%s' "$t" | grep -q 'native-agent\.md\|\[feature-run\]\|러너 출력\|^\[SKILL REFERENCE\]' \
+    || fail "$3: NEXT_NATIVE envelope 이 러너 dispatch 안내와 다르거나 로그 꼬리·참조 문서 지시를 실음: $t"
+}
+check_next_envelope "$r1" "$(cat "$TMP/wake1.err")" "C1(C07/NEW 깨우기)" Agent
+notice_out="$(jq -n '{hook_event_name:"UserPromptSubmit", session_id:"sess-main"}' | CLAUDE_PROJECT_DIR="$TMP/repo" "$NOTICE")"
+[ "$(printf '%s\n' "$notice_out" | sed -n '/^\[FEATURE-ENVELOPE v1\]/,/^  기록:/p')" = "$(cat "$TMP/wake1.err")" ] && printf '%s' "$notice_out" | grep -q '깨우기 전달 시도됨' \
+  || fail "C1(C07/알림): 다음 입력 알림이 깨우기와 같은 envelope(시도 표시)이 아님: $notice_out // $(cat "$TMP/wake1.err")"
+check_next_envelope "$r1" "$notice_out" "C1(C07/NEW 알림)" Agent
 expect_req_auto() { # role slot intent name — 자동 재개가 만든 현재 pending
   [ "$(req_get '.slot')" = "$1|$2" ] && [ "$(req_get '.session_intent')" = "$3" ] && [ "$(req_get '.state')" = PREPARED ] \
     || fail "$4: 자동 재개 뒤 pending 이 기대와 다름: $(req_get '.slot') $(req_get '.session_intent') $(req_get '.state')"
@@ -247,6 +269,10 @@ SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했�
 wait_phase "$r5" "TERMINAL|STOPPED" "C1/수정자 뒤"; [ "$(outcome_of "$r5")" = NEXT_NATIVE ] || fail "C1(R15): 수정자 뒤 다음 리뷰 요청이 자동으로 발행되지 않음: $(jq -c '.outcome' "$(rec_of "$r5")")"
 expect_req_auto REVIEWER "|impl-review-a01-round-02" RESUME "C1/리뷰어 R2"
 [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "C1: 리뷰어 R2 가 같은 Agent 재개가 아님"
+"$WAKE" < <(post_payload "$r5") 2> "$TMP/wake5.err"; wrc=$?
+[ "$wrc" = 2 ] || fail "C1(C07/RESUME): 끝난 감시의 깨우기가 exit 2 가 아님 ($wrc)"
+check_next_envelope "$r5" "$(cat "$TMP/wake5.err")" "C1(C07/RESUME 깨우기)" SendMessage
+printf '%s' "$(cat "$TMP/wake5.err")" | grep -qF "to: $reviewer_agent " || fail "C1(C07/RESUME): SendMessage 대상이 결속된 리뷰어가 아님"
 # R16: SendMessage 재개 → hand-back 캡처 → 사용자 입력 0회로 결과 소비
 r6="$(rid_now)"; wait_phase "$r6" WAIT_NATIVE "C1/리뷰어 R2 감시"; note_supervisor "$r6"
 sim_agent "$APPROVE_JSON" || fail "C1: 리뷰어 R2 dispatch 실패"
@@ -351,8 +377,11 @@ kill -9 "$(jq -r '.supervisor.pid' "$(rec_of "$r")")"
 sleep 2.2
 FEATURE_WAKE_STALE_SEC=1 "$WAKE" < <(post_payload "$r") 2> "$TMP/wake-lost.err"; wrc=$?
 [ "$wrc" = 2 ] && grep -q '사라졌다' "$TMP/wake-lost.err" || fail "C6(R09): 깨우기 훅이 감시자 상실을 알리지 않음 (rc $wrc): $(cat "$TMP/wake-lost.err")"
+lost_id="id=$r:$(jq -r .generation "$(rec_of "$r")"):SUPERVISOR_LOST feature=$FID "
+head -1 "$TMP/wake-lost.err" | grep -qF "[FEATURE-ENVELOPE v1] $lost_id" && grep -qF '요청 state PREPARED' "$TMP/wake-lost.err" \
+  || fail "C6(R09): 깨우기의 감시자 상실이 SUPERVISOR_LOST envelope 이 아님: $(cat "$TMP/wake-lost.err")"
 notice_out="$(jq -n '{hook_event_name:"UserPromptSubmit", session_id:"sess-main"}' | FEATURE_CONTINUATION_STALE_SEC=1 CLAUDE_PROJECT_DIR="$TMP/repo" "$NOTICE")"
-printf '%s' "$notice_out" | grep -q '감시자가 사라졌다' || fail "C6(R09): 다음 입력 알림에 감시자 상실이 없음: $notice_out"
+printf '%s' "$notice_out" | grep -q '감시자가 사라졌다' && printf '%s' "$notice_out" | grep -qF "$lost_id" || fail "C6(R09): 다음 입력 알림에 감시자 상실 envelope 이 없음: $notice_out"
 [ "$(req_get '.state')" = PREPARED ] || fail "C6: 감시자 상실 뒤 요청이 바뀜"
 # R13 교차 세션·일반 Agent: 깨우지 않는다(무출력 exit 0)
 "$WAKE" < <(post_payload "$r" sess-other) > "$TMP/w.out" 2>&1; wrc=$?
@@ -391,22 +420,24 @@ expect_req_auto REVIEWER "|impl-review-a01-round-02" RESUME "C8/리뷰어 R2"
 pass "C8. R05 — 결과 준비 때 다른 러너가 락을 쥐면 재개 없이 대기(RESUMING/runner_lock), 락이 풀리면 1회 재개해 다음 요청 발행"
 
 # ================= C9. R27 — 재개 러너의 환경은 처음 실행이 받은 값이다(감시자를 띄운 러너가 export 로 바꾼 값이 아니다) =================
-jq -e --arg fid "$FID" '.launch_env | has("FEATURE_PROJECT_ROOT") and .FEATURE_PROJECT_ROOT == null and .CONTRACT_FEATURE_ID == $fid and .FEATURE_NATIVE_DEFER_PRINT == null' "$(rec_of "$r")" >/dev/null \
-  || fail "C9: 러너가 처음 받은 환경(FEATURE_PROJECT_ROOT 없음, 이 스모크가 export 한 CONTRACT_FEATURE_ID)을 기록하지 않음(C8 기록): $(jq -c '.launch_env' "$(rec_of "$r")" 2>&1)"
+jq -e --arg fid "$FID" '(.launch_env | has("FEATURE_PROJECT_ROOT") and .FEATURE_PROJECT_ROOT == null and .CONTRACT_FEATURE_ID == $fid and .FEATURE_NATIVE_DEFER_PRINT == null)
+    and (.launch_env_names | type == "array" and any(. == "PATH") and (any(. == "RUN_TAG" or . == "NATIVE_WORKER_SITE") | not))' "$(rec_of "$r")" >/dev/null \
+  || fail "C9: 러너가 처음 받은 환경(FEATURE_PROJECT_ROOT 없음, 이 스모크가 export 한 CONTRACT_FEATURE_ID, 호출 스택 임시 대입이 빠진 이름 목록)을 기록하지 않음(C8 기록): $(jq -c '{launch_env, names: (.launch_env_names | if type == "array" then map(select(test("^(PATH|RUN_TAG|NATIVE_WORKER_SITE)$"))) else . end)}' "$(rec_of "$r")" 2>&1)"
 to_reviewer_r1 C9
 sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "C9: 리뷰어 R1 dispatch 실패"
 run; expect_req FIXER "|impl-fix-a01-round-01" NEW "C9/수정자"
 SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했다." || fail "C9: 수정자 dispatch 실패"
 r="$(rid_now)"
 printf '%s\n' '#!/usr/bin/env bash' "env > \"$TMP/probe.env\"" 'exit 0' > "$TMP/probe-runner.sh"
-FEATURE_PROJECT_ROOT=/decoy/repo CONTRACT_FEATURE_ID=wrong-feature bash .claude/skills/feature/scripts/native-continuation.sh start --dir "$ND" --request "$(req_file)" \
-  --launch-root "$TMP/repo" --runner "$TMP/probe-runner.sh" --launch-env '{"FEATURE_PROJECT_ROOT":null,"CONTRACT_FEATURE_ID":"orig-feature"}' > "$TMP/start9.log" 2>&1 \
+names9="$(compgen -e | jq -Rsc 'split("\n") | map(select(. != ""))')"
+RUN_TAG=leaked-tag FEATURE_PROJECT_ROOT=/decoy/repo CONTRACT_FEATURE_ID=wrong-feature bash .claude/skills/feature/scripts/native-continuation.sh start --dir "$ND" --request "$(req_file)" \
+  --launch-root "$TMP/repo" --runner "$TMP/probe-runner.sh" --launch-env '{"FEATURE_PROJECT_ROOT":null,"CONTRACT_FEATURE_ID":"orig-feature"}' --launch-env-names "$names9" > "$TMP/start9.log" 2>&1 \
   || fail "C9: 감시자 시작 실패: $(cat "$TMP/start9.log")"
 note_supervisor "$r"
 wait_phase "$r" "TERMINAL|STOPPED" "C9/탐침 재개"
-! grep -q '^FEATURE_PROJECT_ROOT=' "$TMP/probe.env" && grep -qx 'CONTRACT_FEATURE_ID=orig-feature' "$TMP/probe.env" && grep -qx "FEATURE_CONTINUATION_PARENT=$r" "$TMP/probe.env" \
-  || fail "C9: 재개 러너가 처음 실행의 환경이 아니라 감시자를 띄운 프로세스의 값을 받음: $(grep -E '^(FEATURE_PROJECT_ROOT|CONTRACT_FEATURE_ID|FEATURE_CONTINUATION_PARENT)=' "$TMP/probe.env")"
-pass "C9. R27 — 재개 러너 환경 = 처음 실행이 받은 값(없던 FEATURE_PROJECT_ROOT 는 제거, 바뀐 CONTRACT_FEATURE_ID 는 원래 값), 미끼 루트 상속 없음"
+! grep -q '^FEATURE_PROJECT_ROOT=' "$TMP/probe.env" && ! grep -q '^RUN_TAG=' "$TMP/probe.env" && grep -qx 'CONTRACT_FEATURE_ID=orig-feature' "$TMP/probe.env" && grep -qx "FEATURE_CONTINUATION_PARENT=$r" "$TMP/probe.env" \
+  || fail "C9: 재개 러너가 처음 실행의 환경이 아니라 감시자를 띄운 프로세스의 값을 받음: $(grep -E '^(FEATURE_PROJECT_ROOT|RUN_TAG|CONTRACT_FEATURE_ID|FEATURE_CONTINUATION_PARENT)=' "$TMP/probe.env")"
+pass "C9. R27 — 재개 러너 환경 = 처음 실행이 받은 값(없던 FEATURE_PROJECT_ROOT·감시자 호출 스택의 RUN_TAG 는 제거, 바뀐 CONTRACT_FEATURE_ID 는 원래 값), 미끼 루트 상속 없음"
 
 # ================= C10·C11. 깨우기 시도 ≠ 전달 확인, 훅은 감시 기록을 쓰지 않는다 =================
 to_reviewer_r1 C10
@@ -541,6 +572,151 @@ r="$(rid_now)"
 wait_phase "$r" WAIT_NATIVE "C16/감시"; note_supervisor "$r"
 bash "$CONT" cancel --dir "$ND" "$r" >/dev/null; wait_phase "$r" STOPPED "C16/정리" 10
 pass "C16. R28 — FEATURE_NATIVE_CONTINUATION 미설정 = auto, 깨우기·알림 훅 미등록이면 NATIVE_CONTINUATION_UNAVAILABLE(dispatch 안내·감시·모델 호출 0), 등록 뒤 같은 명령으로 진행"
+
+# ================= C17. 전달 envelope — C07(정상 NEXT_NATIVE)·C08(누락·중복·처리됨·동시 피처)·C09(종료 상태 보존)·감시자 상실·대기 상한·legacy =================
+# 합성 감시 기록(모델·감시자 없음)을 원본 색인에 올리고 실제 훅(깨우기·다음 입력 알림)과 렌더러(scripts/native-envelope.sh — 기록의 runner 옆)를 돌린다.
+EV="$TMP/ev"; EVO="$EV/origin"; mkdir -p "$EVO/.agent-work/native-continuations"
+ENVELOPE_SH="$TMP/repo/.claude/skills/feature/scripts/native-envelope.sh"
+ev_feature() { # fid → 그 피처의 native-agent 디렉터리
+  local wd="$EV/wt-$1/.agent-work"; mkdir -p "$wd/native-agent/requests" "$wd/native-agent/continuation"
+  printf '{"feature":"%s"}\n' "$1" > "$wd/feature.json"; printf '%s' "$wd/native-agent"
+}
+ev_request() { # nd rid intent state [owner] [agent-definition-written] — pending 도 이 요청을 가리킨다
+  jq -n --arg nd "$1" --arg id "$2" --arg in "$3" --arg st "$4" --arg ow "${5:-}" --arg dw "${6:-}" \
+    '{request_id:$id, state:$st, role:"WORKER", model:"claude-opus-5-5", effort:"high", session_intent:$in, agent_definition:"feature-worker",
+      resume_agent_id:(if $in=="RESUME" then "agent-ev" else null end), request_path:($nd+"/requests/"+$id+".json"),
+      dispatch_line:("FEATURE-NATIVE-DISPATCH "+$nd+"/requests/"+$id+".json"), prompt_path:($nd+"/requests/"+$id+".prompt.txt"),
+      owner_session_id:(if $ow=="" then null else $ow end), agent_definition_written:(if $dw=="" then null else $dw end)}' > "$1/requests/$2.json"
+  jq -n --arg id "$2" --arg p "$1/requests/$2.json" '{request_id:$id, request_path:$p}' > "$1/pending.json"
+}
+ev_record() { # nd rid gen phase code detail [resume-json] — 기록을 쓰고 원본 색인에 올린다
+  jq -n --arg nd "$1" --arg id "$2" --arg g "$3" --arg ph "$4" --arg c "$5" --arg d "$6" --argjson res "${7:-null}" --arg runner "$TMP/repo/$RUN" \
+    '{version:1, request_id:$id, request_path:($nd+"/requests/"+$id+".json"), native_dir:$nd, runner:$runner, feature:null, generation:$g, phase:$ph,
+      owner:{session_id:"sess-main", claude_pid:null}, supervisor:{pid:null, heartbeat_epoch:0, heartbeat_at:"t0"}, resume:$res,
+      outcome:(if $c=="" then null else {code:$c, detail:$d} end)}' > "$1/continuation/$2.json"
+  printf '%s\n' "$1/continuation/$2.json" > "$EVO/.agent-work/native-continuations/$2.path"
+}
+ev_resume() { # nd rid rc next-rid finished-at
+  jq -nc --argjson rc "$2" --arg n "$4" --arg log "$1/continuation/$3.runner.log" --arg fin "$5" \
+    '{runner_rc:$rc, run_status:null, run_reason:null, next_request_id:(if $n=="" then null else $n end), runner_log:$log, finished_at:$fin, finished_epoch:1}'
+}
+ev_notice() { jq -n '{hook_event_name:"UserPromptSubmit", session_id:"sess-main"}' | CLAUDE_PROJECT_DIR="$EVO" "$NOTICE"; }
+ev_wake() { # request-file → 깨우기 훅 stderr (exit 코드는 EV_WRC)
+  EV_WRC=0
+  jq -n --arg line "$(jq -r '.dispatch_line' "$1")" --arg tool "$( [ "$(jq -r '.session_intent' "$1")" = RESUME ] && echo SendMessage || echo Agent)" \
+    '{hook_event_name:"PostToolUse", session_id:"sess-main", tool_name:$tool, tool_use_id:"toolu_ev", tool_input:{prompt:$line, message:$line}, tool_response:{}}' \
+    | "$WAKE" 2>&1 >/dev/null || EV_WRC=$?
+}
+block_of() { # text id-prefix → 그 envelope 한 덩어리(헤더부터 다음 헤더 전까지)
+  printf '%s\n' "$1" | awk -v p="[FEATURE-ENVELOPE v1] id=$2:" 'index($0, "[FEATURE-ENVELOPE v1] ") == 1 { on = (index($0, p) == 1) } on'
+}
+NOW_ISO="$(date '+%FT%T%z')"
+# --- C07·C08: 피처 A — NEXT_NATIVE(다음 요청 RESUME, PREPARED), 깨우기 기록 없음 ---
+NA="$(ev_feature fa)"
+ev_request "$NA" native-a2 RESUME PREPARED sess-main
+ev_record "$NA" native-a1 ga1 TERMINAL NEXT_NATIVE "다음 요청 native-a2" "$(ev_resume "$NA" 42 native-a1 native-a2 "$NOW_ISO")"
+printf '===== resume attempt 1 x =====\nlog-line-a\n' > "$NA/continuation/native-a1.runner.log"
+# --- C09: 피처마다 종료 결과 하나(run-state 갱신 시각 < 재개 종료 시각) ---
+FILLERS="$(seq 1 60 | sed 's/^/filler /')"
+ev_stop_feature() { # fid rid code run-status run-reason detail ref-line phase
+  local nd; nd="$(ev_feature "$1")"
+  ev_request "$nd" "$2" NEW RESULT_READY
+  jq -n --arg s "$4" --arg r "$5" --arg d "$6" '{version:1, stage:"x", status:$s, reason:(if $r=="" then null else $r end), detail:(if $d=="" then null else $d end), updated_at:"2000-01-01 00:00:00"}' \
+    > "$(dirname "$nd")/run-state.json"
+  printf '===== resume attempt 1 x =====\n%s\n%s\n' "$7" "$FILLERS" > "$nd/continuation/$2.runner.log"
+  ev_record "$nd" "$2" "g-$2" "${8:-TERMINAL}" "$3" "재개한 러너 종료: $3" "$(ev_resume "$nd" 2 "$2" "" "$NOW_ISO")"
+}
+Q_DETAIL="$(printf '질문: 어느 쪽으로 할까?\n  1) 유지한다 — 기존 동작\n  2) 바꾼다 — 새 동작\n위험: 되돌릴 수 없음')"
+REF_USER="[SKILL REFERENCE] NEED_USER(UNDECIDED) — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): /x/references/exit-states-resume.md || [CONVENTIONS] 설계·구현 문서를 쓰거나 고치기 전에 이 파일을 Read 도구로 처음부터 끝까지 직접 읽고 규칙별로 대조한다: /x/conventions.md"
+REF_DOCS="[SKILL REFERENCE] NEED_DOCS(IMPL_DOCS_MISSING) — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): /x/references/impl-docs.md || [CONVENTIONS] 직접 읽는다: /x/conventions.md"
+REF_ERR="[SKILL REFERENCE] ENV_ERROR — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): /x/references/exit-states-resume.md"
+ev_stop_feature fu native-u1 NEED_USER NEED_USER UNDECIDED "$Q_DETAIL" "$REF_USER"
+ev_stop_feature fd native-d1 NEED_DOCS NEED_DOCS IMPL_DOCS_MISSING "구현 문서가 없다" "$REF_DOCS"
+ev_stop_feature fe native-e1 RUNNER_ERROR ENV_ERROR ENV_ERROR "역할별 CLI 확인 실패" "$REF_ERR"
+ev_stop_feature f0 native-z1 RUNNER_EXIT_0 DONE "" "Phase 3 승인" "[SKILL REFERENCE] DONE — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): /x/references/done-finalize.md"
+NC="$(ev_feature fc)"; ev_request "$NC" native-c1 NEW PREPARED
+ev_record "$NC" native-c1 gc1 STOPPED CANCELLED "사용자 취소(cancel) — 재개하지 않는다"
+
+out="$(ev_notice)"
+# C08 누락된 깨우기: 다음 입력 알림이 envelope 을 한 번 보여 준다(시도 표시 없음), 다음 요청 dispatch 안내 포함
+a="$(block_of "$out" native-a1)"
+printf '%s\n' "$a" | head -1 | grep -qxF "[FEATURE-ENVELOPE v1] id=native-a1:ga1:NEXT_NATIVE feature=fa worktree=$EV/wt-fa" \
+  && [ "$(printf '%s\n' "$a" | sed -n '/^  메인 Claude Code 가 할 일:/,/^  금지:/p')" = "$(bash "$ENVELOPE_SH" dispatch "$NA/requests/native-a2.json")" ] \
+  && printf '%s' "$a" | grep -qF 'role WORKER / model claude-opus-5-5 / effort high / intent RESUME' && printf '%s' "$a" | grep -qF 'SendMessage 도구를 정확히 한 번 호출한다 — to: agent-ev' \
+  && ! printf '%s' "$a" | grep -q 'native-agent\.md\|log-line-a\|깨우기 전달 시도됨' \
+  || fail "C17(C07·C08): 깨우기 없는 NEXT_NATIVE 알림이 envelope·dispatch 안내가 아님: $a"
+# C08 동시 피처: envelope 은 피처마다 따로 — 다른 피처의 경로가 섞이지 않는다
+[ "$(printf '%s\n' "$out" | grep -c '^\[FEATURE-ENVELOPE v1\] ')" = 6 ] && ! printf '%s' "$a" | grep -q 'wt-fu\|wt-fd\|wt-fe\|wt-f0\|wt-fc' \
+  && ! block_of "$out" native-u1 | grep -q 'wt-fa' || fail "C17(C08): 피처별 envelope 이 6개가 아니거나 섞임: $out"
+# C09 NEED_USER: 상태·사유·여러 줄 detail(선택지·위험)·[SKILL REFERENCE]·[CONVENTIONS] 원문, 러너 로그 경로, 꼬리 없음
+u="$(block_of "$out" native-u1)"
+printf '%s\n' "$u" | grep -qxF '  run-state: NEED_USER (UNDECIDED)' && printf '%s\n' "$u" | grep -qxF "$REF_USER" \
+  && [ "$(printf '%s\n' "$u" | sed -n '/^  detail: /,/^위험:/p')" = "  detail: $Q_DETAIL" ] && printf '%s' "$u" | grep -qF "$EV/wt-fu/.agent-work/native-agent/continuation/native-u1.runner.log" \
+  && ! printf '%s' "$u" | grep -q 'filler' || fail "C17(C09): NEED_USER envelope 이 상태·detail·참조 줄을 원문으로 싣지 않거나 로그 꼬리를 실음: $u"
+d="$(block_of "$out" native-d1)"
+printf '%s\n' "$d" | grep -qxF '  run-state: NEED_DOCS (IMPL_DOCS_MISSING)' && printf '%s\n' "$d" | grep -qxF "$REF_DOCS" && printf '%s\n' "$d" | grep -qxF '  detail: 구현 문서가 없다' \
+  && ! printf '%s' "$d" | grep -q 'filler' || fail "C17(C09): NEED_DOCS envelope 이 다름: $d"
+e="$(block_of "$out" native-e1)"
+printf '%s\n' "$e" | grep -qxF '  run-state: ENV_ERROR (ENV_ERROR)' && printf '%s\n' "$e" | grep -qxF '  detail: 역할별 CLI 확인 실패' && printf '%s\n' "$e" | grep -qxF "$REF_ERR" \
+  && printf '%s\n' "$e" | grep -qx 'filler 21' && printf '%s\n' "$e" | grep -qx 'filler 60' && ! printf '%s\n' "$e" | grep -qx 'filler 20' \
+  || fail "C17(C09): RUNNER_ERROR(ENV_ERROR) envelope 에 상태·detail·참조 줄·진단 꼬리 40줄이 없음: $e"
+z="$(block_of "$out" native-z1)"
+printf '%s' "$z" | grep -qF 'finalize 여부를 묻는다' && printf '%s' "$z" | grep -qF 'finalize·커밋은 하지 않았다' && ! printf '%s' "$z" | grep -q 'filler' \
+  || fail "C17(C09): RUNNER_EXIT_0 envelope 이 finalize 질문이 아니거나 꼬리를 실음: $z"
+c="$(block_of "$out" native-c1)"
+printf '%s\n' "$c" | head -1 | grep -qF 'id=native-c1:gc1:CANCELLED feature=fc' && printf '%s' "$c" | grep -qF '사용자 취소(cancel)' && printf '%s' "$c" | grep -qF '재전송·원복하지 않는다' \
+  || fail "C17(C09): 취소 envelope 이 다름: $c"
+# 같은 id 는 다시 보여 주지 않는다
+[ -z "$(ev_notice)" ] || fail "C17(C08): 이미 보여 준 envelope 을 다시 알림: $(ev_notice)"
+# C08 중복 깨우기: 같은 envelope(id) — 깨우기는 전달 확인이 아니다. 알림 흔적을 이전 세대로 돌리면 다음 입력이 시도 표시와 함께 한 번 더 보여 준다
+ev_request "$NA" native-a1 NEW DISPATCHED sess-main; ev_request "$NA" native-a2 RESUME PREPARED sess-main
+w1="$(ev_wake "$NA/requests/native-a1.json"; echo "$EV_WRC")"; w2="$(ev_wake "$NA/requests/native-a1.json"; echo "$EV_WRC")"
+[ "$(printf '%s\n' "$w1" | tail -1)" = 2 ] && [ "$w1" = "$w2" ] && printf '%s\n' "$w1" | head -1 | grep -qF 'id=native-a1:ga1:NEXT_NATIVE feature=fa' \
+  && jq -e '.generation == "ga1" and .kind == "TERMINAL" and .delivered == "unconfirmed"' "$NA/continuation/native-a1.wake.json" >/dev/null \
+  || fail "C17(C08): 중복 깨우기가 같은 envelope·exit 2·미확인 흔적이 아님: $w1 // $w2"
+printf '{"generation":"older","kind":"TERMINAL"}\n' > "$NA/continuation/native-a1.notice.json"
+out="$(ev_notice)"
+[ "$(printf '%s\n' "$out" | grep -c '^\[FEATURE-ENVELOPE v1\] id=native-a1:ga1:NEXT_NATIVE ')" = 1 ] && printf '%s' "$out" | grep -q '깨우기 전달 시도됨' \
+  || fail "C17(C08): 미확인 깨우기 뒤 다음 입력 알림이 한 번이 아님: $out"
+# C08 처리됨: 다음 요청이 PREPARED 를 벗어났으면(dispatch 됨) 알림은 건너뛰고, 깨우기 envelope 은 dispatch 안내 없이 보내지 말라고 한다
+ev_request "$NA" native-a2 RESUME DISPATCHING sess-main
+printf '{"generation":"older","kind":"TERMINAL"}\n' > "$NA/continuation/native-a1.notice.json"
+printf '%s' "$(ev_notice)" | grep -q 'native-a1' && fail "C17(C08): dispatch 된 NEXT_NATIVE 를 다시 알림"
+w="$(ev_wake "$NA/requests/native-a1.json")"
+printf '%s' "$w" | grep -qF 'dispatch 하지 않는다' && printf '%s' "$w" | grep -qF 'state DISPATCHING' && ! printf '%s' "$w" | grep -q 'FEATURE-NATIVE-DISPATCH\|메인 Claude Code 가 할 일' \
+  && printf '%s' "$w" | grep -qF 'references/native-agent.md' || fail "C17(C08): PREPARED 가 아닌 다음 요청에 dispatch 를 보여 줌: $w"
+# 다른 세션 소유·agent 정의 경고도 dispatch 를 보여 주지 않는다
+ev_request "$NA" native-a2 RESUME PREPARED sess-other
+printf '%s' "$(ev_wake "$NA/requests/native-a1.json")" | grep -q 'FEATURE-NATIVE-DISPATCH' && fail "C17(C08): 다른 세션 소유 요청의 dispatch 를 보여 줌"
+ev_request "$NA" native-a2 RESUME PREPARED sess-main created
+printf '%s' "$(ev_wake "$NA/requests/native-a1.json")" | grep -q 'FEATURE-NATIVE-DISPATCH' && fail "C17(C08): agent 정의 경고가 있는 요청의 dispatch 를 보여 줌"
+# C08 나중 러너 실행: run-state 가 재개 종료 뒤 갱신됐으면 NEED_USER 결과는 처리된 것 — 알리지 않는다
+printf '{"generation":"older","kind":"TERMINAL"}\n' > "$EV/wt-fu/.agent-work/native-agent/continuation/native-u1.notice.json"
+jq '.updated_at = "2999-01-01 00:00:00"' "$EV/wt-fu/.agent-work/run-state.json" > "$TMP/rs.json" && mv "$TMP/rs.json" "$EV/wt-fu/.agent-work/run-state.json"
+printf '%s' "$(ev_notice)" | grep -q 'native-u1' && fail "C17(C08): 나중 러너 실행으로 처리된 NEED_USER 를 다시 알림"
+jq '.updated_at = "2000-01-01 00:00:00"' "$EV/wt-fu/.agent-work/run-state.json" > "$TMP/rs.json" && mv "$TMP/rs.json" "$EV/wt-fu/.agent-work/run-state.json"
+printf '%s' "$(ev_notice)" | grep -qF 'id=native-u1:g-native-u1:NEED_USER' || fail "C17(C08): 처리되지 않은 NEED_USER 가 알림에서 빠짐"
+# 감시자 상실(다음 입력)·대기 상한(깨우기): id 가 그 종류로 끝나고 관측 phase·요청 state 를 싣는다
+NL="$(ev_feature fl)"; ev_request "$NL" native-l1 NEW PREPARED sess-main
+ev_record "$NL" native-l1 gl1 WAIT_NATIVE "" ""
+out="$(FEATURE_CONTINUATION_STALE_SEC=1 ev_notice)"
+l="$(block_of "$out" native-l1)"
+printf '%s\n' "$l" | head -1 | grep -qF 'id=native-l1:gl1:SUPERVISOR_LOST feature=fl' && printf '%s' "$l" | grep -qF '관측 phase WAIT_NATIVE, 요청 state PREPARED' \
+  && printf '%s' "$l" | grep -qF '감시자가 사라졌다' || fail "C17: 다음 입력 알림의 감시자 상실이 envelope 이 아님: $out"
+jq --argjson e "$(date +%s)" --arg p "$$" '.supervisor = {pid:$p, heartbeat_epoch:$e, heartbeat_at:"now"}' "$NL/continuation/native-l1.json" > "$TMP/l1.json" && mv "$TMP/l1.json" "$NL/continuation/native-l1.json"
+w="$(FEATURE_WAKE_MAX_SEC=0 ev_wake "$NL/requests/native-l1.json"; echo "$EV_WRC")"
+printf '%s\n' "$w" | head -1 | grep -qF 'id=native-l1:gl1:WAKE_TIMEOUT feature=fl' && printf '%s' "$w" | grep -qF '관측 phase WAIT_NATIVE, 요청 state PREPARED' \
+  && printf '%s' "$w" | grep -qF '감시는 계속된다' && [ "$(printf '%s\n' "$w" | tail -1)" = 2 ] || fail "C17: 깨우기 대기 상한이 envelope 이 아님: $w"
+# legacy: 종전 문구 그대로(대기 상한 문구, 다음 입력 알림의 끝 문장, 깨우기의 러너 출력 끝 40줄)
+w="$(FEATURE_DELIVERY_MODE=legacy FEATURE_WAKE_MAX_SEC=0 ev_wake "$NL/requests/native-l1.json")"
+printf '%s' "$w" | grep -qF "0s 동안 자동 재개가 끝나지 않았다" && ! printf '%s' "$w" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 깨우기 대기 상한 문구가 종전과 다름: $w"
+w="$(FEATURE_DELIVERY_MODE=legacy ev_wake "$NA/requests/native-a1.json")"
+printf '%s' "$w" | grep -qF '재개 러너 출력(끝 40줄)' && printf '%s' "$w" | grep -qF 'log-line-a' && ! printf '%s' "$w" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 깨우기 결과 문구가 종전과 다름: $w"
+printf '{"generation":"older","kind":"TERMINAL"}\n' > "$EV/wt-fd/.agent-work/native-agent/continuation/native-d1.notice.json"
+out="$(FEATURE_DELIVERY_MODE=legacy ev_notice)"
+printf '%s' "$out" | grep -qF -- '- request native-d1 (feature 없음): TERMINAL NEED_DOCS' && printf '%s' "$out" | grep -qF '다음 행동은 각 기록과 러너 출력의 종료 상태를 따른다' \
+  && ! printf '%s' "$out" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 다음 입력 알림 문구가 종전과 다름: $out"
+pass "C17. 전달 envelope — C07 NEXT_NATIVE dispatch 안내 동일·로그 꼬리 없음, C08 누락·중복 깨우기·처리됨(dispatch·나중 실행)·세션/정의 경고·피처 분리, C09 상태·detail·참조 줄 원문·오류 꼬리·finalize 질문, 감시자 상실·대기 상한 envelope, legacy 종전 문구"
 
 sleep 0.5; [ "$(supervisors_alive)" = 0 ] || fail "끝난 사례의 감시자가 남아 있음(고아)"
 [ "$(cd "$TMP/repo/.claude" && ls ALLOW_* | tr '\n' ' ')" = "ALLOW_COMMIT ALLOW_RESTORE " ] && [ "$(cat "$TMP/repo/.claude/ALLOW_COMMIT" "$TMP/repo/.claude/ALLOW_RESTORE")" = "$(printf 'decoy\ndecoy')" ] \

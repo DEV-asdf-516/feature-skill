@@ -381,4 +381,98 @@ jq -e '.version == 4 and ([.worker_sessions.generations[] | [.generation, .invoc
   || fail "N-보고서: worker_sessions 의 세대별 지표·교체 기록이 맞지 않음: $(jq -c '.worker_sessions' .agent-work/post-run-report.json)"
 pass "N-보고서. 교체가 있는 DONE → post-run-report worker_sessions 에 세대 1·2(호출 1·2건), 세대 1 peak 850000, rotations 1건"
 
-echo "[SMOKE OK] native worker rotation (E2·N)"
+# ================= C14. 비용 기반 교체(WORKER_SESSION_ROTATE_POLICY=cost) =================
+# 임계치·상한은 걸리지 않게 두고(T 아주 큼·상한 끔) unit 01·02 를 같은 Agent 로 마친 뒤 unit 02 경계에서 비용 비교를 본다. 단가는 claude-opus-5-5(cache_read 0.2, 5분 쓰기 5).
+# 첫 요청 상태(저널·계약 지문)는 정책 설정 없이 만든 스냅숏을 쓴다 — 정책을 cost·threshold 로 바꿔 이어 돌려도 세션 전제 불일치가 나지 않아야 한다.
+C14_SPLIT='"speed":"standard","inference_geo":"global"'
+c14_u() { # cache_read cache_write [split 0=없음]
+  if [ "${3:-1}" = 1 ]; then printf '{"input_tokens":5,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s,"output_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":%s,"ephemeral_1h_input_tokens":0},%s}' "$1" "$2" "$2" "$C14_SPLIT"
+  else printf '{"input_tokens":5,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s,"output_tokens":50}' "$1" "$2"; fi
+}
+c14_two_units() { # unit01-마지막-usage unit02-마지막-usage [split 0=없음]   — 첫 요청은 둘 다 F = 5 + 1000 + 105 = 1110
+  unit01_requested "C14"
+  SIM_USAGE_1="$(c14_u 1000 105 "${3:-1}")" SIM_USAGE_2="$1" SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "C14: unit01 dispatch 실패"
+  run; expect_req 02-drop worker RESUME "C14/02"
+  SIM_USAGE_1="$(c14_u 1000 105 "${3:-1}")" SIM_USAGE_2="$2" SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "C14: unit02 dispatch 실패"
+  run
+}
+C14_DEC=.agent-work/worker-rotation-decisions.jsonl
+c14_at02() { jq -sc 'map(select(.inputs.at == "02-drop")) | last' "$C14_DEC"; }   # unit 02 경계의 판단 행
+export WORKER_SESSION_ROTATE_INPUT_TOKENS=999999999 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0 WORKER_SESSION_ROTATE_POLICY=cost WORKER_SESSION_ROTATE_MIN_CALLS=2
+# (교체) unit01 끝 1115 → E 5, unit02 끝 C 500015 → R_min 1 × (500015 − 1110 − 5) × 0.2 > (1110 + 5) × (5 − 0.2) × 1.5 → 다음 unit 부터 새 세션
+c14_two_units "$(c14_u 1100 10)" "$(c14_u 500000 10)"
+expect_req 03-reassign worker NEW "C14-교체"
+n_rotated "C14-교체"
+jq -e '.rotations | length == 1 and .[0].reasons == ["cost"] and .[0].next_unit == "03-reassign" and .[0].cost_decision.rotate == true
+  and .[0].cost_decision.inputs.C == 500015' .agent-work/worker-session.json >/dev/null || fail "C14-교체: rotations 기록이 비용 교체가 아님: $(jq -c '.rotations' .agent-work/worker-session.json)"
+# 경계 판단(완료 직후·다음 unit 시작 전 재평가)마다 한 행 — unit 01 경계는 모두 유지, unit 02 경계는 교체
+jq -se '(map(select(.inputs.at == "01-intake")) | length >= 1 and all(.policy == "cost" and .outcome == "keep" and (.reason | startswith("too_few_calls"))))
+  and (map(select(.inputs.at == "02-drop")) | length == 1)' "$C14_DEC" >/dev/null || fail "C14-교체: 경계별 판단 행이 다름: $(cat "$C14_DEC")"
+c14_at02 | jq -e '.policy == "cost" and .outcome == "rotate" and (.reason | startswith("cost")) and .inputs.C == 500015 and .inputs.p_read == 0.2 and ((.inputs.p_write - 5) | fabs) < 0.000001
+  and .ranges.F == {min:1110, max:1110} and .ranges.E == {min:5, max:5} and .ranges.R == {min:1, max:1} and .inputs.calls_in_generation == 2
+  and .keep_estimate > .rotate_estimate and (.assumptions | length) > 0' >/dev/null || fail "C14-교체: 판단 행의 입력·범위·추정이 다름: $(c14_at02)"
+n_row 01-intake | jq -e '.context_first_turn == 1110' >/dev/null || fail "C14-교체: usage 행에 context_first_turn(첫 본 모델 호출)이 없음: $(n_row 01-intake)"
+grep -qF '비용 비교(WORKER_SESSION_ROTATE_POLICY=cost, generation 1)' "$TMP/run.log" || fail "C14-교체: 교체 근거 로그가 비용 비교가 아님"
+c14_fp="$(jq -r '.contract_fingerprint' .agent-work/worker-session.json)"
+pass "C14-교체. 큰 C·작은 F·E → 비용 교체(rotations.reasons [cost] + cost_decision), 경계마다 판단 행(입력·F·E·R 범위·유지/교체 추정)"
+
+# (큰 재탐색 E) 같은 C·F, unit01 끝 499015 → E 497905 → 유지(C − F_max − E_max 가 작다)
+c14_two_units "$(c14_u 499000 10)" "$(c14_u 500000 10)"
+expect_req 03-reassign worker RESUME "C14-큰E"
+[ ! -e .agent-work/worker-handoff.json ] && c14_at02 | jq -e '.outcome == "keep" and (.reason | startswith("keep")) and .ranges.E.max == 497905 and .keep_estimate < .rotate_estimate' >/dev/null \
+  || fail "C14-큰E: 큰 재탐색에서 교체됐거나 판단 행이 다름: $(c14_at02)"
+pass "C14-큰E. 같은 C·F 라도 관측 재탐색 E 가 크면 유지(사유 keep)"
+
+# (호출 수 부족) 기본 WORKER_SESSION_ROTATE_MIN_CALLS 3 — 세대 호출 2건 → 유지
+WORKER_SESSION_ROTATE_MIN_CALLS=3 c14_two_units "$(c14_u 1100 10)" "$(c14_u 500000 10)"
+expect_req 03-reassign worker RESUME "C14-호출부족"
+[ ! -e .agent-work/worker-handoff.json ] && c14_at02 | jq -e '.outcome == "keep" and (.reason | startswith("too_few_calls"))' >/dev/null \
+  || fail "C14-호출부족: 호출 수가 적은데 교체됐거나 사유가 다름: $(c14_at02)"
+pass "C14-호출부족. 세대 호출 < MIN_CALLS → 유지(too_few_calls)"
+
+# (분할 없음) 캐시 쓰기 5분/1시간 분할이 없는 usage → 추정 행이 없어 p_write 를 모른다 → 유지(missing split)
+c14_two_units "$(c14_u 1100 10 0)" "$(c14_u 500000 10 0)" 0
+expect_req 03-reassign worker RESUME "C14-분할없음"
+[ ! -e .agent-work/worker-handoff.json ] && c14_at02 | jq -e '.outcome == "keep" and (.inputs.missing | index("split")) != null and .keep_estimate == null' >/dev/null \
+  || fail "C14-분할없음: 분할을 모르는데 교체됐거나 missing 이 다름: $(c14_at02)"
+pass "C14-분할없음. 캐시 쓰기 분할 미관측 → 임계치 결과(유지), missing [split]"
+
+# (정책 전환) 같은 입력을 threshold 로 → 유지, 판단 행 없음. 계약 지문은 전환 전후로 같고, 지문 계산은 정책 키를 읽지 않는다
+WORKER_SESSION_ROTATE_POLICY=threshold c14_two_units "$(c14_u 1100 10)" "$(c14_u 500000 10)"
+expect_req 03-reassign worker RESUME "C14-threshold"
+[ ! -e .agent-work/worker-handoff.json ] && [ ! -e "$C14_DEC" ] && [ "$(jq -r '.contract_fingerprint' .agent-work/worker-session.json)" = "$c14_fp" ] \
+  || fail "C14-threshold: threshold 정책에서 교체·판단 행이 생겼거나 계약 지문이 달라짐"
+! sed -n '/^worker_contract_fingerprint()/,/^}/p' "$TMP/repo/.claude/skills/feature/scripts/worker-session.sh" | grep -q 'ROTATE_' \
+  || fail "C14-threshold: worker_contract_fingerprint 가 교체 설정을 읽음"
+pass "C14-threshold. 정책 threshold → 종전 동작(유지·판단 행 없음), 정책 전환 전후 계약 지문 동일"
+
+# (임계치 우선) 비용 정책이어도 절대 상한이 먼저 걸리면 종전 교체 그대로, 비용 판단은 하지 않는다
+unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+SIM_USAGE_1="$N_BIG" n_unit01; run; expect_req 02-drop worker NEW "C14-임계치"
+n_rotated "C14-임계치"
+jq -e '.rotations[0].reasons == ["native_absolute_cap"] and (.rotations[0] | has("cost_decision") | not)' .agent-work/worker-session.json >/dev/null && [ ! -e "$C14_DEC" ] \
+  || fail "C14-임계치: 임계치 교체가 그대로가 아니거나 비용 판단이 돌았음: $(jq -c '.rotations' .agent-work/worker-session.json)"
+pass "C14-임계치. 고정 임계치·상한이 먼저 걸리면 종전 교체(rotations [native_absolute_cap]), 비용 판단 없음"
+
+# (가격표 없는 모델·F·E·R 누락) 판단 함수를 usage 픽스처로 직접 본다(모델 0회). unit a·b 완료, c 남음 — unit 목록·완료 판정만 픽스처 함수로 둔다
+c14_direct() { # usage.jsonl 내용 → 판단 JSON
+  local d="$TMP/c14-direct"; mkdir -p "$d"; printf '%s\n' "$1" > "$d/usage.jsonl"
+  ( cd "$TMP/repo" && source "$LOADER" && source "$TMP/repo/.claude/skills/feature/scripts/worker-session.sh" && WORK_DIR="$d" \
+    && unit_ids() { echo a b c; } && unit_done_valid() { [ "$1" != c ]; } && WORKER_SESSION_ROTATE_MIN_CALLS=1 worker_rotation_cost_decision b 1 )
+}
+c14_r() { # model unit context_first_turn context_last_turn
+  jq -nc --arg m "$1" --arg u "$2" --argjson f "$3" --argjson l "$4" '{role:"WORKER", backend:"claude_native", worker_generation:1, model:$m, unit_id:$u, invocation_id:("i-" + $u + ($l|tostring)),
+    context_first_turn:$f, context_last_turn:$l, input_uncached:5, cache_read:1000, cache_write:100, output:50, estimated_cost_usd:((5*4 + 1000*0.2 + 100*5 + 50*20) / 1000000)}'
+}
+r="$(c14_direct "$(c14_r claude-opus-5-5 a 1110 1115; c14_r claude-opus-5-5 b null 500015)")"
+jq -e '.rotate == true and .inputs.missing == []' <<< "$r" >/dev/null || fail "C14-직접: 기준 픽스처가 교체가 아님: $r"
+r="$(c14_direct "$(c14_r claude-unknown-1 a 1110 1115; c14_r claude-unknown-1 b null 500015)")"
+jq -e '.rotate == false and (.inputs.missing | index("price")) != null and .inputs.pricing_basis == null' <<< "$r" >/dev/null || fail "C14-직접: 가격표 없는 모델이 missing price 가 아님: $r"
+r="$(c14_direct "$(c14_r claude-opus-5-5 a null 1115; c14_r claude-opus-5-5 b null 500015)")"
+jq -e '.rotate == false and (.inputs.missing | index("F")) != null and (.inputs.missing | index("E")) != null' <<< "$r" >/dev/null || fail "C14-직접: F 누락이 missing F·E 가 아님: $r"
+r="$(c14_direct "$(c14_r claude-opus-5-5 x 1110 1115; c14_r claude-opus-5-5 y null 500015)")"
+jq -e '.rotate == false and (.inputs.missing | index("R")) != null and (.inputs.missing | index("E")) != null' <<< "$r" >/dev/null || fail "C14-직접: 완료 unit 호출이 없는데 missing R·E 가 아님: $r"
+unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_SESSION_ROTATE_POLICY WORKER_SESSION_ROTATE_MIN_CALLS
+pass "C14-직접. 가격표 없는 모델·F·E·R 누락 → 교체 안 함(missing 사유), 기준 픽스처는 교체"
+
+echo "[SMOKE OK] native worker rotation (E2·N·C14)"

@@ -446,6 +446,10 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
         echo "[STOP] CODEX_TURN_RECORD_INVALID: 호출 기록($rec)을 읽을 수 없거나 모르는 상태('$st')다 — 불명 상태로 보고 새 turn 을 보내지 않는다." >&2
         codex_app_uncertain_help "$key" "$rec"; return 1 ;;
     esac
+  fi
+  # 비용 예산(설정했을 때만): 재사용이 아닌 새 turn 직전 — 넘으면 직전 기록을 보관하지 않고 invocation·프롬프트·PREPARED 기록 없이 멈춘다(scripts/lib/cost-budget.sh)
+  cost_budget_admit "$role" "$model" "$effort" "$label"
+  if [ -f "$rec" ]; then
     # 사용량 기준(thread 누적값): 같은 thread 의 직전 호출이 마지막 누적값을 실제로 관측했을 때만 넘긴다. 없으면 이번 호출의 사용량은 unknown 이다.
     if [ "$CODEX_APP_MODE" = resume ]; then
       baseline="$(jq -c --arg tid "$CODEX_APP_THREAD" 'if .thread_id==$tid and (.usage.final_total|type)=="object" and (.usage.error==null) and (.state|IN("CONSUMED","ACCEPTED","TURN_FAILED","REJECTED"))

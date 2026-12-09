@@ -93,7 +93,7 @@ skill_reference_items() { # run-log
   local line
   line="$(grep '^\[SKILL REFERENCE\]' "$1" | tail -1)"
   [ -n "$line" ] || return 0
-  line="${line#*디스크에서 다시): }"; line="${line%% || \[CONVENTIONS\]*}"; line="${line%% — 줄 범위가 있는 항목은*}"
+  line="${line#*디스크에서 다시): }"; line="${line#*때만 읽는다: }"; line="${line%% || \[CONVENTIONS\]*}"; line="${line%% — 줄 범위가 있는 항목은*}"
   printf '%s\n' "${line//' , '/$'\n'}"
 }
 skill_reference_bytes() { # run-log — 항목별 대상 bytes 의 합(범위는 그 줄들, 경로만 있으면 파일 전체)

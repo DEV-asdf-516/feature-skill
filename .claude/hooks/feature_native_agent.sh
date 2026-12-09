@@ -90,6 +90,15 @@ Address this before completing your current task.'
 case "$event" in
   PreToolUse)
     tool="$(printf '%s' "$payload" | jq -r '.tool_name // ""')"
+    # 판정 역할의 보고는 러너가 수리 없이 엄격 파싱한다 — 깨진 JSON 은 Agent 종료 뒤엔 되돌릴 수 없으니 인계 시점에 거부해 같은 턴에 다시 보내게 한다.
+    if [ "$tool" = SubagentHandback ]; then
+      printf '%s' "$payload" | jq -e '(.agent_type // "") | test("^feature-(validator|worker|reviewer)$")' >/dev/null 2>&1 || exit 0
+      printf '%s' "$payload" | jq -e '(.tool_input.message | type) == "string"' >/dev/null 2>&1 || exit 0
+      printf '%s' "$payload" | jq -e '.tool_input.message | fromjson | type == "object"' >/dev/null 2>&1 && exit 0
+      trace HANDBACK_NOT_JSON_OBJECT "" "$(printf '%s' "$payload" | jq -c '.tool_input.message | {length: length, tail: .[-40:]}')"
+      jq -n '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:"feature-skill native bridge: the handback message is not exactly one JSON object (it does not parse). Call SubagentHandback again with the same report as one JSON object only: no surrounding text, no extra closing quotes or braces after the object."}}'
+      exit 0
+    fi
     case "$tool" in
       Agent) field=prompt;;
       SendMessage) field="$(printf '%s' "$payload" | jq -r 'if (.tool_input.message|type)=="string" then "message" elif (.tool_input.content|type)=="string" then "content" else "" end')";;
@@ -126,6 +135,28 @@ case "$event" in
     owner="$(jq -r '.owner_session_id // ""' "$req")"
     [ -n "$session_id" ] || deny "훅 입력에 session_id 가 없어 요청 소유 세션을 결속할 수 없다" "$req"
     [ -z "$owner" ] || [ "$owner" = "$session_id" ] || deny "이 요청은 다른 메인 세션($owner)의 것이다 — 선점하지 않는다" "$req"
+    # 사용자가 이 요청의 자동 이어가기를 취소했으면(이번 감시 세대의 .cancel, 또는 STOPPED/CANCELLED) 압축 복구·기억으로 보내는 dispatch 를 막는다.
+    # 감시자가 취소를 아직 반영하지 않았을 수 있어 기록의 phase 와 함께 .cancel 도 본다. 감시자가 멈춘 뒤 러너를 재실행하면 새 세대가 열려 다시 보낼 수 있다.
+    cont_rec="$(dirname "$(dirname "$req")")/continuation/$(jq -r '.request_id' "$req").json"
+    if [ -f "$cont_rec" ]; then
+      cont_gen="$(jq -r '.generation // ""' "$cont_rec" 2>/dev/null)"
+      if { [ -n "$cont_gen" ] && [ "$(cat "${cont_rec%.json}.cancel" 2>/dev/null)" = "$cont_gen" ]; } \
+         || jq -e '.phase == "STOPPED" and .outcome.code == "CANCELLED"' "$cont_rec" >/dev/null 2>&1; then
+        trace DISPATCH_AFTER_CANCEL_BLOCKED "$req" "$(jq -nc --arg g "$cont_gen" '{generation: $g}')"
+        deny "사용자가 이 요청의 자동 이어가기를 취소했다(감시 세대 ${cont_gen:-?}) — dispatch 하지 않는다. 사용자에게 보고하고, 사용자가 이어 가라고 하면 감시자가 멈춘 뒤 같은 feature-run 명령을 재실행한다(새 세대가 열리고 dispatch 안내가 다시 나온다). 요청은 PREPARED 그대로다" "$req"
+      fi
+    fi
+    # 비용 예산을 실은 요청만: 발행 뒤 지출이 늘었을 수 있으므로 dispatch 직전에 같은 예산으로 다시 판정한다(거부해도 요청은 PREPARED 그대로)
+    # 진행(exit 0)할 때 cost-budget.sh 는 stdout 에 아무것도 내지 않고 경고(경고 수준 도달·비용을 모르는 부분)만 stderr 에 낸다 — 2>&1 로 받아 버리지 않는다:
+    # 훅 흔적(hook-trace.jsonl)에 남기고 allow 의 사유에도 싣는다. 거부(exit 1)일 때는 같은 출력이 거부 사유다.
+    budget_warn=""
+    if jq -e '.cost_budget | type == "object"' "$req" >/dev/null 2>&1; then
+      budget_rc=0
+      budget_detail="$(bash "$(dirname "${BASH_SOURCE[0]}")/../skills/feature/scripts/cost-budget.sh" check "$req" 2>&1)" || budget_rc=$?
+      [ "$budget_rc" = 0 ] || deny "비용 예산 재검사 — ${budget_detail:-검사를 실행하지 못했다}. 요청은 PREPARED 그대로다" "$req"
+      budget_warn="$budget_detail"
+      [ -z "$budget_warn" ] || trace COST_BUDGET_WARN "$req" "$(jq -nc --arg w "$budget_warn" '{warnings: ($w | split("\n") | map(select(length > 0)))}')"
+    fi
     payload_file="$(jq -r '.prompt_path' "$req")"
     [ -f "$payload_file" ] && [ "$(sha256_of < "$payload_file")" = "$(jq -r '.dispatch_sha256' "$req")" ] || deny "payload 파일이 없거나 요청 발행 뒤 바뀌었다: $payload_file" "$req"
     if [ "$tool" = Agent ]; then
@@ -145,8 +176,8 @@ case "$event" in
       --arg now "$(now)" --arg tool "$tool" --arg tu "$tool_use_id" --arg sid "$session_id" --arg tp "$(printf '%s' "$payload" | jq -r '.transcript_path // ""')" \
       || deny "요청 상태 기록 실패" "$req"
     req_unlock
-    printf '%s' "$payload" | jq --arg f "$field" --rawfile p "$payload_file" \
-      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"allow", permissionDecisionReason:"feature-skill native request", updatedInput:(.tool_input + {($f): $p})}}'
+    printf '%s' "$payload" | jq --arg f "$field" --rawfile p "$payload_file" --arg bw "$budget_warn" \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"allow", permissionDecisionReason:("feature-skill native request" + (if $bw == "" then "" else " — 비용 예산 경고: " + ($bw | gsub("\n"; " | ")) end)), updatedInput:(.tool_input + {($f): $p})}}'
     exit 0;;
 
   PostToolUse)
@@ -316,6 +347,18 @@ case "$event" in
                         | if . == null or (.u|type) != "object" then null
                           elif ([.u.input_tokens, .u.cache_read_input_tokens, .u.cache_creation_input_tokens] | all(type=="number" and . >= 0)) | not then null
                           else {tokens:(.u.input_tokens + .u.cache_read_input_tokens + .u.cache_creation_input_tokens), source:.src} end),
+              # context_first_turn: 인계 프롬프트 뒤 첫 본 모델 호출의 컨텍스트 — 비용 기반 세션 교체(WORKER_SESSION_ROTATE_POLICY=cost)의 fresh 세션 시작 크기 F 다.
+              #   첫 요청(message.id 가 있는 첫 assistant 레코드의 id)의 마지막 레코드 usage 에서 첫 type message 항목(없거나 빈 iterations 면 usage 자체)을 쓴다.
+              #   세 입력 필드가 모두 0 이상의 숫자일 때만 값이 있고 아니면 null 이다(합계로 대신하지 않는다).
+              context_first_turn: (([$a[] | .message.id | select(type=="string" and length > 0)] | first) as $fid
+                        | if $fid == null then null else ([$a[] | select(.message.id == $fid)] | last | .message.usage) end
+                        | if type != "object" then null
+                          elif .iterations == null or .iterations == [] then .
+                          elif (.iterations|type) != "array" then null
+                          else ([.iterations[] | select(type=="object" and .type=="message")] | first) end
+                        | if type != "object" then null
+                          elif ([.input_tokens, .cache_read_input_tokens, .cache_creation_input_tokens] | all(type=="number" and . >= 0)) | not then null
+                          else .input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens end),
               # context_peak: 인계 이후 본 모델 호출 컨텍스트의 최대값 — 위 context(마지막 호출)와 따로 잰다. 요청(message.id)마다 마지막 레코드, id 없는 레코드는 하나씩.
               #   iterations 가 비어 있지 않은 배열이면 type message 항목 하나하나가 본 모델 호출(보조 모델 항목 제외), 없거나 빈 배열이면 요청 usage 자체, 배열이 아니면 기여 없음.
               #   세 입력 필드가 모두 0 이상의 숫자인 호출만 쓴다(누락을 0 으로 읽지 않는다). 호출·요청의 합은 쓰지 않는다. 쓸 수 있는 호출이 없으면 null.
@@ -409,7 +452,7 @@ case "$event" in
         transcript_session_ids:.session_ids, transcript_agent_ids:.agent_ids,
         dispatch_sha256_observed:$obs, prompt_wrapper:$wrap, prompt_record_is_meta:.prompt_is_meta, models_observed:.models, requested_models_observed:.requested_models, efforts_observed:.efforts,
         report_status:$st, report_source:(.report.source // null), message_path:(if $msg=="" then null else $msg end),
-        last_stop_reason:.last_stop_reason, closing_text_ignored:($closing|length), usage:.usage, context_last_turn:(.context.tokens // null), context_last_turn_source:(.context.source // null),
+        last_stop_reason:.last_stop_reason, closing_text_ignored:($closing|length), usage:.usage, context_last_turn:(.context.tokens // null), context_last_turn_source:(.context.source // null), context_first_turn:.context_first_turn,
         context_peak:.context_peak, compaction_observed:.compacted, compaction_count:.compaction_count, compaction_pre_tokens:.compaction_pre_tokens, report_wait_tries:$tries, captured_from_state:$from, captured_at:$now}' > "$cap.$$.tmp" && mv "$cap.$$.tmp" "$cap" \
       || { rm -f "$cap.$$.tmp" 2>/dev/null; req_unlock; trace CAPTURE_WRITE_FAILED "$req"; exit 0; }
     # 상태 전이 실패를 캡처 성공으로 기록하지 않는다 — 캡처 파일만 있고 state 가 오르지 않은 요청은 자동 재개 감시자가 CAPTURE_STATE_INCONSISTENT 로 멈춘다(자동 수용 없음).

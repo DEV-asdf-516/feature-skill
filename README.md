@@ -22,6 +22,7 @@ Claude Code용 다중 에이전트 합의 파이프라인 스킬.
 - dispatch 상태는 `PREPARED → DISPATCHING → DISPATCHED → RESULT_READY → CONSUMED` 다. PreToolUse 는 시도만 기록하고(`DISPATCHING`), 같은 `tool_use_id` 의 PostToolUse 가 실행 성공을 확인해야 `DISPATCHED` 가 된다. 다른 PreToolUse 훅이 호출을 거부하면 러너가 메인 전사에서 거부를 확인해 `NATIVE_DISPATCH_DENIED`(NEED_USER)로 올린다 — 재시도는 사용자 결정 뒤 `native-agent-bridge.sh redispatch <request_id>`(같은 요청), 정리는 `discard`. 실행 여부가 불명인 요청은 자동으로 다시 보내지 않는다.
 - agent 정의(`.claude/agents/feature-<역할>.md`)는 역할을 처음 부를 때가 아니라 미리 만든다. `install.sh` 가 설치 때 native 로 라우팅되는 역할 전부의 정의를 쓴다. `config.sh` 의 모델·effort 를 바꿨으면 Claude Code 세션을 열기 전에 `bash .claude/skills/feature/scripts/native-agent-bridge.sh prepare-agents` 를 실행한다. 러너는 피처 시작(유료 호출 전)과 요청 발행 직전에 정의를 다시 대조한다. 정의가 메인 Claude Code 프로세스(`CLAUDE_PID`)보다 나중에 쓰였으면 요청을 만들지 않고 `NEED_USER` `NATIVE_AGENT_RESTART_REQUIRED` 로 멈춘다. 그때는 세션을 다시 시작(같은 대화 재개)한 뒤 같은 명령을 재실행한다. 세션 도중 만든 정의로 dispatch 하면 `Agent type … not found` 로 돌아오고, 그 요청은 `DISPATCHING`(실행 여부 불명, `discard` 로만 정리)에 갇힌다. 이 판정은 수정 시각을 대조하는 대리 증거이고, Claude Code 의 등록 동작 자체는 검증하지 않았다.
 - 진행 중인 피처의 세션은 backend 를 바꿔도 자동으로 옮겨 가지 않는다(`SESSION_CLI_MISMATCH`). 절차와 중단 코드는 `.claude/skills/feature/references/native-agent.md`.
+- 결과 전달(`FEATURE_DELIVERY_MODE`, 환경 변수): `envelope`(기본)이면 깨우기·다음 입력 알림 훅이 `scripts/native-envelope.sh` 로 같은 감시 기록에서 같은 `[FEATURE-ENVELOPE v1]` envelope 을 만든다. `NEXT_NATIVE` 는 다음 요청이 `PREPARED` 이고 이 세션이 보낼 수 있을 때만 러너 exit 42 출력과 바이트 동일한 dispatch 안내 하나를 싣고 러너 로그 꼬리는 싣지 않는다. `NEED_USER`·`NEED_DOCS`·`RUNNER_EXIT_0` 은 run-state 의 상태·사유·detail 과 `[SKILL REFERENCE]` 줄을 원문으로, 오류·중단은 러너 출력 끝 `FEATURE_ENVELOPE_DIAG_LINES`(기본 40)줄을 붙인다. 이미 처리된 결과(다음 요청 dispatch 됨, 나중 러너 실행)는 다시 알리지 않는다. `legacy` 는 종전 문구(끝 40줄)다. 러너는 실행을 끝내는 모든 종료에서 마지막에 `[FEATURE-RESULT v1]` 블록(종료 코드·상태·사유·detail·참조 줄, exit 42 이고 `PREPARED` 면 dispatch 안내)을 출력하고 같은 필드를 `.agent-work/last-result.json` 에 쓴다(읽기 전용 모드·인자 오류 제외). Claude Code 자체의 작업 완료 알림은 프로젝트 훅으로 끌 수 없다.
 
 **Codex 모델의 실행 backend (`config.sh` `CODEX_BACKEND`).** `gpt-*`/`o*`/`codex*` 모델을 무엇으로 실행할지도 역할이 아니라 이 설정 하나가 정한다.
 
@@ -145,6 +146,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 - native Agent 워커: 그 unit·현재 세대·현재 Agent 의 **모든** 워커 호출 행의 `context_peak`(호출 안 본 모델 호출 컨텍스트의 최대값, 없으면 `context_last_turn`)을 본다. 어느 행이든 비율(창 크기를 알 때 — native 런타임은 노출하지 않는다)·고정 임계치(`WORKER_SESSION_ROTATE_INPUT_TOKENS`)·native 절대 상한(`WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`) 중 하나를 충족하면 다음 unit 부터 새 Agent 로 교체한다. 앞선 호출(예: test-fix 전 워커 턴)이 초과했다가 마지막 호출에서 줄어도 증거가 남는다. 관측값이 하나도 없으면 판단을 보류하고 세션을 유지하며, 마지막 unit 뒤에는 그 자리에서 교체하지 않는다(아래 후속 경계에서 다시 본다).
 - 후속 경계: 모든 unit 이 끝난 뒤 verify-fix·check-fix·review-gap 워커 호출 직전에 같은 기준을 다시 본다(native 는 마지막 unit 의 행과 unit 밖 행, claude CLI·codex 는 마지막 워커 호출 행). 그 지점의 기존 게이트가 결속한 tree(승인 지문·doc-gap 체크포인트·unit 완료·수정자·이전 수정 턴의 after tree)가 현재와 같을 때만 교체하고(`worker-handoff.json` version 2), 아니면 사유를 로그에 남기고 세션을 유지한다. 새 세대의 첫 후속 호출은 구현 문맥 전문을 받는다.
 - `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`: native 워커 전용 절대 상한, 기본 400000(교체는 unit 경계에서만 일어나므로 다음 unit 이 자랄 여유를 남기고 요청마다 다시 읽는 캐시 컨텍스트를 줄이는 값 — 실측 최적값은 아니고 아래 비용 비교 실험으로 확인한다). 0 은 이 상한만 끈다(고정 임계치·비율은 그대로, 전체 비활성은 `WORKER_SESSION_ROTATE_INPUT_TOKENS=0`). `config.sh` 에 이 줄이 없어도 400000 이고, 0 이상의 정수가 아니면 워커 호출 전에 `env_error` 로 멈춘다.
+- 비용 기반 교체(선택) — `WORKER_SESSION_ROTATE_POLICY`: `threshold`(기본, 위 규칙만 — 종전 동작) / `cost`. `cost` 는 위 규칙의 결과가 '유지'인 같은 경계(위 판단·재평가·후속 경계, 같은 게이트 뒤)에서만 관측값으로 한 번 더 비교한다(모델·LLM 호출 없음). 위 규칙이 교체하면 비용은 보지 않는다. C = 현재 세대의 마지막 컨텍스트, F = 세대들의 첫 요청 컨텍스트(native 행의 `context_first_turn`), E = 세대별 첫 완료 unit 의 재탐색 증가분, R = 남은 unit × 완료 unit 당 워커 호출 수, 단가 = 관측 모델의 Claude 가격표 캐시 읽기와 관측한 5분/1시간 분할의 캐시 쓰기 실효 단가. 새 세션은 상한(F_max + E_max), 남은 호출은 하한(R_min)으로 잡아 `R_min × (C − F_max − E_max) × 읽기 > (F_max + E_max) × (쓰기 − 읽기) × (1 + WORKER_SESSION_ROTATE_COST_MARGIN, 기본 0.5)` 이고 현재 세대 호출이 `WORKER_SESSION_ROTATE_MIN_CALLS`(기본 3) 이상일 때만 교체한다. 값이 하나라도 없으면(가격표에 없는 모델·분할 미관측·codex/CLI 워커처럼 세대·F 가 없는 행 포함) 유지한다. 판단마다 `.agent-work/worker-rotation-decisions.jsonl` 에 입력·범위·가정·유지/교체 추정·결과가 남고, 비용 교체는 rotations 에 `reasons: ["cost"]`·`cost_decision` 으로 기록된다. 실제 다음 세대 비용은 보고서의 `by_worker_generation` 으로 본다. 세 설정은 워커 계약 지문에 들어가지 않아 바꿔도 진행 중 세션이 끊기지 않고, 형식이 틀리면 워커 호출 전에 `env_error` 다. 추정은 예상이며 절감을 보장하지 않는다.
 - 경계 재평가: unit 완료(done.json)와 경계 판단 사이에 러너가 중단되면, 다음 unit 을 시작할 때(그 unit 에서 세션이 아직 쓰이지 않았을 때) 직전 unit 의 증거로 같은 판단을 다시 한다. 기존 세션 전제(계약 지문, 그리고 요청 발행과 같은 native 원장 검사 — 형식·모델·effort·project_root·agent 정의 해시·부모 세션)를 먼저 검증하고(원장을 은퇴시키는 교체 직전에도 같은 검사를 한다), 이관 기준 tree 는 직전 unit 완료 시점에 기록된 것(`units/<id>/done-tree.json`, 없으면 저널의 완료 기록)만 쓴다 — 둘 다 없으면 교체하지 않는다.
 - native 교체는 `worker-session.json` 의 `rotations` 배열에 기록된다(세대·unit·Agent·충족 사유·임계치·관측값·경계 종류·설정 출처 `thresholds_source`). claude CLI·codex 교체는 기록하지 않는다. 세 교체 설정의 출처(env/config/default)와 읽은 config.sh 경로는 교체 로그에도 남는다.
 - **워커 규칙 원문의 재전달 경계**: 같은 세션을 잇는 턴이라도 ① 러너 (재)실행 뒤 첫 워커 턴 ② 작업 단위가 바뀌는 턴(새 unit 의 첫 턴, unit → verify worker-fix / review-gap) ③ 직전 워커 호출의 이벤트 로그에서 컨텍스트 압축이 관측된 다음 턴에는 `core_rules.md` + 현재 worktree 의 `conventions.md` + `WORKER_SKILLS` 원문을 `[RULES RECHECK]` 블록으로 다시 싣는다(최초 턴의 블록을 모델 기억만으로 신뢰하지 않는다). 같은 unit 의 test-fix 반복 같은 그 밖의 턴은 짧은 필수 불변식 + 규칙 원문 경로만 받는다. handoff 뒤 fresh 세대는 종전대로 최초 턴 전문이다. 재전달은 프롬프트 본문일 뿐이다 — 세션·저널·handoff·계약 지문·Shell 게이트의 의미는 바뀌지 않고, 규칙이 바뀌었다는 이유로 fresh 세션을 만들지 않는다(규칙 변경은 기존 `WORKER_SESSION_MISMATCH`/`UNIT_CONTRACT_IMPACT_REQUIRED` 게이트가 그대로 멈춘다). 전달 범위는 `live.log` 의 `워커 규칙 전달 … full|short, N bytes` 줄로 확인한다.
@@ -192,7 +194,7 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
 ├── hooks/
 │   ├── core_rules.md            # 워커에게만 주입되는 필수 구현 규칙 (프로젝트에 맞게 수정)
 │   ├── inject_conventions.sh    # UserPromptSubmit: 선택적 프로젝트 규범을 세션당 1회 주입 (파이프라인 child 는 제외)
-│   ├── compact_recovery.sh      # SessionStart(compact): 컨텍스트 압축 직후 SKILL.md·references·conventions 재확인 지침(경로만, 본문 미주입 — child 는 제외)
+│   ├── compact_recovery.sh      # SessionStart(compact): 컨텍스트 압축 직후 복구 — 세션에 결속된 피처가 있으면 그 projection(scripts/feature-recovery.sh), 없으면 SKILL.md·references·conventions 재확인 지침(경로만, 본문 미주입 — child 는 제외)
 │   └── pre_bash_guard.sh        # 지시 없는 커밋(ALLOW_COMMIT)·푸시(ALLOW_PUSH)·삭제(ALLOW_DELETE)·원복(ALLOW_RESTORE) 차단, 커밋·푸시 대상 저장소 결속, pgrep -f/pkill -f 차단
 └── skills/feature/
     ├── SKILL.md                 # 진입 문서 — 필수 불변식·실행 명령·종료 상태 요약·"어느 참조 문서를 언제 읽는가" (압축 뒤에도 남도록 짧게 유지)
@@ -221,6 +223,10 @@ worker 이후는 항상 기존 그대로 review → verify 다. 모든 구현 �
         ├── fast-check.sh        # 프로젝트 빠른 검사 연결(선택, FAST_CHECK_CMD) — worktree 루트 실행·타임아웃·결과 구분(통과/위반/실행 오류)·읽기 전용 확인·실행 기록. 같은 엔진으로 Unit 정적 검사(UNIT_CHECK_CMD)·위험도별 추가 검증(RISK_VERIFY_CMD)도 실행한다
         ├── check-plan.sh        # 검사 계획(check-plan.json) 사전 전달 — fast-check.sh 가 source
         ├── codex-app-server.sh  # Codex App Server backend 연결부(로더가 source) — 모델 0회 사전 검사·재전송 차단 게이트·호출 기록·세션 원장·사용량 행, 직접 실행하면 status/reconcile/discard/preflight
+        ├── feature-recovery.sh  # 압축 복구 projection(읽기 전용) — 세션에 결속된 진행 중 피처의 run-state·pending native 요청·이어가기·다음 허용 행동·참조 줄. compact_recovery.sh·hooks/precompact.sh 가 부른다
+        ├── compact-policy.sh    # 조기 압축 설정 조회(status)·후보 검사(plan) — 읽기 전용, 설정을 쓰지 않는다
+        ├── hooks/tool-output.sh # PostToolUse(Bash) 훅: feature-run.sh foreground 출력의 모델 표현만 결과 블록·필수 줄·검증된 원문 경로로 바꾼다(조건 불충족이면 원출력)
+        ├── hooks/precompact.sh  # PreCompact 훅(설정 템플릿이 스킬 경로로 등록): 결속 피처의 상태 줄을 압축 요약에 남기라는 지침, 압축을 막지 않는다
         ├── post-run-report.sh   # DONE 뒤 사후 분석 보고서(post-run-report.json) — 비용·검증·실패 회고·규칙 개선 후보. 기존 기록 집계만(모델 호출 0회), 실패해도 DONE 유지
         ├── worker-invoke.sh     # run_worker(워커 1회 호출 + 사후 게이트) — feature-run.sh 가 source. tests/worker-regression.sh 가 같은 경로로 실제 워커를 부른다
         ├── worker-session.sh    # Feature Worker 세션 관리(세션 계약 지문·저널·handoff 회전) — worker-invoke.sh 가 source
@@ -320,6 +326,16 @@ conventions.md                   # 선택: 모든 역할에 추가 주입할 프
    긴 conventions 가 조용히 잘리지 않게 크기와 무관하게 다시 읽게 한다. 피처 worktree(`feature/*`)가 없으면 프로젝트 루트 파일 경로를, 있으면 worktree 사본
    경로(최대 20개)를 알려 준다(어느 피처가 진행 중인지는 훅이 고르지 않는다). `install.sh` 는 이 훅이 `SessionStart` 에 있어도 `matcher` 가 `compact` 가
    아니면 미등록으로 본다. 별도 `CLAUDE.md`/`AGENTS.md` 는 필요 없다.
+   압축된 세션(`session_id`)이 러너 시작 기록(`parent-sessions.jsonl`)·native 요청의 dispatch/소유 세션·이어가기 기록으로 피처에 결속돼 있으면, 이 훅은 위 일반 지침 대신
+   `scripts/feature-recovery.sh` 의 짧은 projection 을 낸다: 피처 id·worktree·run-state·pending native 요청·이어가기(살아 있는 감시자 여부)·다음 허용 행동·마지막
+   `[SKILL REFERENCE]` 줄·결정 원장·conventions 경로. PREPARED 는 dispatch 한 번, 살아 있는 감시자가 있으면 재실행·재dispatch 없이 대기, 감시자 없는 RESULT_READY 는
+   같은 러너 명령 한 번이다. 다만 사용자 취소(이번 감시 세대의 `.cancel`·`STOPPED/CANCELLED`)·부모 세션 종료(`OWNER_SESSION_GONE`)·다른 세션 소유 요청은
+   이보다 먼저 판정해 dispatch·재실행 없이 사용자에게 보고하고 묻게 한다(재실행은 새 감시 세대를 열어 취소를 푼다). 결속 피처가 여럿이면 모두 나열하고 사용자에게 확인하게 한다(임의로 고르지 않는다). projection 은 기록을 쓰지 않고 승인·합의·체크포인트를
+   만들지 않는다 — 압축 요약은 사용자 승인이 아니며, 판정은 러너 게이트가 한다. 계약 원문·테스트 로그·역할 결과는 싣지 않는다.
+   **PreCompact 훅**: `.claude/skills/feature/scripts/hooks/precompact.sh` 를 `PreCompact`(matcher 없음)로 등록한다(기본 `settings.json` 에 포함, 미등록이면
+   `install.sh` 가 `[WARN]` 과 항목을 출력). 결속 피처의 상태 줄을 압축 요약에 글자 그대로 남기라는 지침만 내고(10,000자 미만) 압축을 막지 않는다. PostCompact 는
+   결정 제어가 없어 쓰지 않는다 — 압축은 전사의 `compact_boundary` 로 관측한다. 실제 Claude Code 의 훅 전달 시점·요약 반영은 스모크(fixture)로 증명되지 않으므로
+   설치 버전에서 `/compact` 뒤 첫 응답의 주입 문맥으로 확인한다.
 2. `.claude/skills/feature/config.sh` 의 `CHANGE_ME` 를 채운다.
    ```bash
    DESIGN_REVISION_MODEL="<설계 수정 모델>"   # 검증자 BLOCK 뒤 합의 문서를 고치는 하위 실행(DESIGNER 역할). 오케스트레이터 세션의 모델은 여기서 제어하지 않는다
@@ -640,7 +656,15 @@ Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은
 - `usage_summary [usage.jsonl]` 은 전체와 `by_role`/`by_label`/`by_session` 그룹마다 `invocations`·`cost_usd`·`cache_read`·`num_turns`·`output`·`cache_read_per_turn`(cache_read 합 ÷ num_turns 합, num_turns 를 보고한 행만; 없으면 `null`)을 낸다. 어느 역할·호출·세션이 cache read 를 만드는지 보는 관측값이며 임계치·자동 세션 교체 같은 판단은 하지 않는다.
 - 같은 `invocation_id` 의 행(소비 기록 전 중단 뒤 재실행 등)은 하나로 묶어 관측이 가장 완전한 행(같으면 나중 행)만 세고, 묶여 빠진 행 수를 `duplicate_usage_rows` 로 낸다(`invocation_id` 없는 옛 행은 각각 따로). 사후 보고서도 같은 묶음을 쓴다.
 - `num_turns` 의 뜻은 backend 마다 다르다(claude -p 보고 turn / codex exec `turn.completed` 수 / App Server 호출당 1 / native API 요청 수). 묶음의 행이 한 backend 일 때만 `num_turns`·`cache_read_per_turn` 이 값이고 섞이면 `null` 이며, backend 별 뜻·합·호출 수는 `num_turns_by_backend` 에, 묶음의 backend 목록은 `backends` 에 있다.
-- 요약의 `scope` 는 `child_invocations`, `main_orchestrator.status` 는 `unobserved` 다 — 합계는 러너가 띄운 자식 호출뿐이고 피처 전체 비용이 아니다.
+- 요약의 `scope` 는 `child_invocations` 다 — 합계는 러너가 띄운 자식 호출뿐이고 피처 전체 비용이 아니다. `main_orchestrator` 는 부모 원장에 이 피처의 행이 없으면 `unobserved` 그대로다(아래).
+- **부모 오케스트레이터(대화형 메인 세션) 사용량** — `.agent-work/parent-usage.jsonl`(usage.jsonl 과 분리된 append-only 원장, 행 = 부모 API 요청 하나). 러너가 락을 잡을 때 `CLAUDE_CODE_SESSION_ID` 를 `parent-sessions.jsonl` 에 적고, native dispatch·이어가기 기록의 세션과 함께 그 세션 전사를 **읽기 전용**으로 읽는다(프록시·추가 모델 호출 없음). 요청마다 자기 증거(dispatch tool_use_id·`--feature <id>`·worktree 경로·봉투 헤더)로만 피처에 귀속하고 여러 피처면 `shared`, 없으면 `unattributed`(피처 창 안에서만 보고)로 둔다. 비용은 Claude 가격표 기준 **API 표준 요금 환산 추정치**(구독 청구액 아님)이고 근거가 없으면 `unknown`(0 달러 아님)이다. 메시지 본문·도구 입출력은 저장하지 않는다.
+  - 조회(모델·락·쓰기 없음): `bash .claude/skills/feature/scripts/feature-run.sh --feature <id> --cost-report [--json]`
+  - 수집·분석·비교: `bash .claude/skills/feature/scripts/parent-usage.sh collect <worktree>` / `analyze [--worktree <dir>]... <transcript.jsonl>...`(offline — 예상 효과, 쓰기 없음) / `compare <a.json> <b.json>`(post-run-report = measured, analyze = expected, 값 없음 = unobserved). DONE 보고서는 만들기 전에 collect 를 돈다.
+  - 실모델 비교는 같은 모델·effort·정책·계약·작업 snapshot·검사 환경에서 사용자 승인 뒤에만 한다 — 이 도구는 절감률을 계산하지 않는다. 한계: 압축 호출 자체의 비용·Claude Code 가 전사에 남기지 않는 전달(UserPromptSubmit 출력 등)은 미관측이다.
+- **비용 예산(선택)** — config.sh 의 `FEATURE_MAX_COST_USD`·`FEATURE_WARN_COST_USD`·`ROLE_MAX_COST_USD`·`ROLE_WARN_COST_USD`(역할은 `WORKER=10 REVIEWER=3` 같은 쌍)·`COST_BUDGET_UNOBSERVED_POLICY`(`warn` 기본 / `stop`). 모두 비어 있으면 검사하지 않는다(종전 동작). 단위는 USD **API 표준 요금 환산 추정치**다: 피처 지출 = `usage.jsonl`(중복 묶음 뒤) reported + estimated + 부모 오케스트레이터 귀속 추정(검사 때 `parent-usage.jsonl` 을 collect). 공유·창 안 미귀속·추정 불가 행·미관측 세션·이번 관측이 불완전한 부모 세션(원장에 행이 있어도 이번 수집이 전사를 읽지 못했거나·원장 요청이 지금 전사에 없거나·중간 줄이 손상됨)은 옆에 따로 보이고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
+  - 검사 지점은 러너가 통제하는 새 유료 호출 직전 네 곳(legacy CLI 호출·native 요청 발행·App Server 새 turn)과 native dispatch 직전의 PreToolUse 재검사(요청에 실린 예산으로)뿐이다. 넘으면 요청·turn 을 만들기 전에 `NEED_USER COST_BUDGET_EXCEEDED`(정책 `stop` 이고 모르는 비용이 있으면 `COST_BUDGET_UNOBSERVED`)로 멈추고, PreToolUse 는 거부만 하고 요청을 PREPARED 로 둔다(예산을 올리거나 지우고 재실행하면 러너가 그 요청의 예산 기록만 새 값으로 바꿔 다시 안내한다). 경고 수준은 `[WARN] COST_BUDGET` 줄만 남긴다. 형식이 틀린 값은 유료 호출 전 ENV_ERROR 다.
+  - 막지 않는 것: 이미 도는 역할·준비된 결과의 소비·체크포인트·진단·검사(테스트·린트·`--contract-impact`·`--cost-report`)·finalize. 예산 때문에 모델·effort 를 바꾸거나 새 세션·재전송·원복을 하지 않고, 재개·`--new-review-attempt`·워커 세대 교체로 누적 지출이 초기화되지 않는다.
+  - 한계: hard cap 이 아니라 통제 가능한 경계의 admission control 이다 — 진행 중인 자식 요청과 부모 세션 요청(러너 밖에서 과금)은 예산을 넘을 수 있다.
 - 같은 묶음 지표에 `cache_write`(null 은 0)·`num_turns_unobserved_invocations`(num_turns 가 null 인 행 수)·`context_peak_max`(숫자 `context_peak` 의 최대)·`context_compactions`(숫자 `context_compactions` 의 합)·`compaction_pre_tokens_max` 가 있다 — 뒤 셋은 해당 값이 하나도 없으면 0 이 아니라 `null` 이다. 묶음 `by_unit`(키 = `unit_id`, 없으면 `"none"`)·`by_worker_generation`(키 = `worker_generation` 의 문자열, 없으면 `"none"`)이 더 있다.
 - native Agent 행(`backend: claude_native`)의 컨텍스트 관측 필드: `context_peak`(그 호출 안 본 모델 호출 컨텍스트의 최대값 — `context_last_turn` 은 마지막 호출), `context_compacted`(자동 압축이 있었는가)·`context_compactions`(압축 횟수)·`compaction_pre_tokens`(압축 직전 토큰의 최대값), `context_window_source`(항상 `null` — native 런타임은 창 크기를 노출하지 않아 `context_window` 도 `null`). 비용 관측이 `partial` 이어도 이 값들은 따로 남는다. WORKER 행에만 `unit_id`(unit 밖 워커 호출은 `null`)·`worker_generation`(호출 시점 세션 세대)이 있다.
 
@@ -674,6 +698,32 @@ jq -s '{cost_usd: (map(.cost_usd // 0) | add), input_uncached: (map(.input_uncac
 - 판정 기준: Worker 비용만 줄고 Reviewer·Fixer 비용(또는 리뷰 이슈·수정 턴)이 늘면 절감으로 보지 않는다. 피처 전체(모든 역할) 추정 비용과 검증 결과를 함께 놓고 판단한다. 추정 비용은 API 표준 요금 환산이며 실제 청구액이 아니다.
 - 유료 실행: 실험은 실제 모델을 부르므로 사용자가 승인한 뒤에만 실행한다.
 
+### 부모 세션 조기 압축(선택)
+
+interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설정 경로다. 스킬은 설정을 바꾸지 않는다 — 기본값은 그대로이고 어느 값이 최적인지 정하지 않는다.
+
+- 후보: 현행 기본(설정 없음)·`100000`·`150000`·`200000`·`300000`. `config.sh` 의 `ORCHESTRATOR_AUTO_COMPACT_WINDOW` 에 비교할 후보 하나를 적어 둘 수 있다(비어 있으면 기본 동작, 적용하지 않고 기록·검사에만 쓴다).
+- 조회: `bash .claude/skills/feature/scripts/compact-policy.sh status` — claude 버전, 이 명령을 띄운 프로세스의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`·`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`·`DISABLE_AUTO_COMPACT`·`DISABLE_COMPACT`(실행 중인 세션의 값이라는 증거가 아니다), 프로젝트 `.claude/settings.json`·`.claude/settings.local.json`·사용자 settings 의 `autoCompactWindow`·`autoCompactEnabled`·`env`.
+- 검사: `bash .claude/skills/feature/scripts/compact-policy.sh plan [<tokens>|default] [--model <id>]` — 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-sonnet-5-5`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
+- 적용(사람이 직접, 공식 경로 중 하나): 프로젝트 `.claude/settings.local.json` 의 `{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<tokens>"}}`, 또는 세션에서 `/autocompact <tokens>`(사용자 모델별 설정에 저장 — 전역 변경). 지금 셸에 export 해도 이미 떠 있는 세션에는 적용되지 않는다.
+- 우선순위(문서화된 순서): `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 환경 변수 > `/autocompact` > `--autocompact` > `autoCompactWindow`. settings 의 `env` 블록은 세션 시작 때 환경 변수가 된다.
+- 범위·한계: window 는 하위 에이전트에도 적용된다(부모 전용 제어가 아니다). 설정한 window 는 실제 압축 시점이나 엄격한 토큰 상한이 아니다. 실행 중인 세션이 새 값을 쓰는지는 그 세션의 `/autocompact` 로 확인하고, 효과는 `parent-usage.sh` 보고의 압축 횟수·thrashing·압축 뒤 구간 비용으로 비교한다(실모델 비교는 사용자 승인 뒤).
+
+### 러너 출력 표현(tool-output 훅)
+
+러너는 매 종료의 마지막에 `[FEATURE-RESULT v1]` 블록(종료 코드·상태·사유·detail·`[SKILL REFERENCE]`/`[CONVENTIONS]` 줄·exit 42 의 dispatch·worktree·live.log 경로)을 낸다.
+`.claude/skills/feature/scripts/hooks/tool-output.sh` 를 `PostToolUse`(`"matcher": "Bash"`, 기존 PostToolUse 항목 뒤)로 등록하면(기본 `settings.json` 에 포함, 미등록이면 `install.sh` 가 `[WARN]` 과 항목을 출력)
+그 Bash 호출의 **모델이 보는 출력만** 짧게 바꾼다 — 명령 결과·파일·권한 승인·종료 상태·원장·native 결과 수용은 그대로다.
+
+- 바꾸는 조건(전부): 도구가 Bash, 명령이 `feature-run.sh` 실행, foreground(`run_in_background`·`backgroundTaskId` 없음), 응답이 Bash 출력 모양(`stdout`·`stderr` 문자열, `interrupted`·`isImage` false), stdout 의 결과 블록이 정확히 하나, 실행 증거(블록이 `<worktree>/.agent-work/last-result.json` 을 `native-envelope.sh result` 로 그린 것과 같고, 그 파일의 `session_id` 가 훅 입력의 세션이며, 러너가 내용에 적은 `finished_at` 과 `run-state.json` 의 `updated_at` 이 모두 훅 입력 `duration_ms` 로 구한 호출 시간 안이고(`updated_at` 은 초 단위라 1초 여유), 그 러너 실행이 다른 호출에 먼저 묶이지 않았음 — 파일 mtime 은 보지 않는다. `duration_ms` 가 없거나, `false && …` 처럼 건너뛴 구간·옛 로그의 블록·고쳐 쓴 옛 파일은 해당 없음),
+  출력을 낼 수 있는 파이프라인이 모두 러너 파이프라인(`cd`·`export` 같은 출력 없는 명령과 러너 파이프라인 안의 `| tail` 같은 필터만 허용 — `git status; 러너`·`러너 || echo …` 는 `MIXED_COMMAND`), 바꾼 표현이 원래 출력보다 작음(`NOT_SMALLER`),
+  stdout·stderr 전체를 `<worktree>/.agent-work/tool-output/<tool_use_id>.txt` 에 저장하고 다시 읽은 sha256 이 일치. 하나라도 어긋나면 아무것도 출력하지 않아 Claude 는 원래 출력을 받는다. Agent·SendMessage·다른 명령은 건드리지 않는다.
+- 바뀐 stdout: 결과 블록 + 블록 밖의 `[SKILL REFERENCE]`·`[CONVENTIONS]`·`[WARN]`·`[ERROR]`·`[FAIL]`·`[STOP]`·dispatch·`[주의]`·권한 거부 줄(원문 그대로) + 원문 경로·크기·sha256. stderr 는 `FEATURE_TOOL_OUTPUT_MAX_BYTES`(기본 4000) 이하면 그대로, 넘으면 같은 기준의 필수 줄(비용 예산 `[WARN] COST_BUDGET`·`[STOP]` 등, 원문 그대로) + 원문 경로 한 줄.
+  사용자 질문·선택지는 블록의 detail 과 run-state.json 에 그대로 있고, 그 밖의 진단이 필요하면 원문 파일을 읽는다.
+- 기록: 판정마다 `.agent-work/tool-output.jsonl` 한 행(`tool_use_id`·`session_id`·`original_bytes`·`delivered_bytes`·`approx_tokens`(bytes/4 근사)·`action` replaced|passthrough·`reason`·`raw_path`·`raw_sha256`) — 출력 본문은 싣지 않는다. 결과 블록을 읽기 전에 거른 호출의 행은 프로젝트 쪽 `.agent-work` 에 남는다.
+  줄어든 byte 는 표현 크기일 뿐 토큰·비용 절감이 아니다(원문 파일을 다시 읽으면 오히려 늘 수 있다 — 부모 사용량 보고로 비교한다).
+- 끄기: `FEATURE_TOOL_OUTPUT_COMPACT=0`(Claude Code 를 띄우는 환경에 둔다 — 원출력 그대로, 기록 없음). 실제 설치 버전의 `updatedToolOutput` 지원·Bash 응답 모양은 스모크(fixture)로 증명되지 않으므로 설치 버전에서 러너 호출 하나의 표시 결과로 확인한다.
+
 ## 테스트
 
 ```bash
@@ -690,6 +740,9 @@ bash tests/smoke-user-escalation-resume.sh # 합의 에스컬레이션(ASK_USER/
 bash tests/smoke-worker-regression.sh     # worker-regression 하네스: 가짜 워커 DONE/DOC_GAP 종료 코드·impl PASS provenance 전제·usage summary. LLM 호출 없음
 bash tests/smoke-fast-check.sh            # 프로젝트 빠른 검사 연결: 미설정 생략·첫 검사/수정자 뒤 위반 시 리뷰어 0회·수정→재검사→리뷰→TEST→LINT·한도 소진·실행 오류·타임아웃·읽기 전용 위반·worktree 실행·승인 오용 방지·혼합 설치·한글 경로·TERM 무시 자식 정리·수정 턴 중단 뒤 재실행·미결정 복구·확정 멱등. LLM 호출 없음
 bash tests/smoke-verification-gates.sh    # 검증 게이트: Unit 정적 검사·위험도별 추가 검증·DONE 사후 분석 보고서, mock LLM 호출 수 비교 출력. LLM 호출 없음
+bash tests/smoke-tool-output.sh           # 러너 출력 표현 훅: 유효한 foreground 출력만 결과 블록·필수 줄·검증된 원문 경로로 교체, interrupted·background·이미지·블록 0/2개·섞인 명령·원문보다 크지 않은 표현·Agent/SendMessage·저장 실패·sha 불일치는 원출력 + 진단 행, 한도 넘는 stderr 의 필수 줄 보존. LLM 호출 없음
+bash tests/smoke-compaction-recovery.sh   # 조기 압축 설정 조회·후보 검사(설정 불변), 압축 복구 projection(PREPARED·살아 있는 감시자·감시 기록 없는 RESULT_READY·lstart 불일치·두 피처·NEED_USER·결속 없음·child), PreCompact 지침, 압축 분석. LLM 호출 없음
+bash tests/smoke-parent-usage.sh          # 부모 오케스트레이터 사용량: 합성 전사의 귀속(피처·shared·창 안 미귀속·미관측 세션), 스트리밍·재개·잘린 줄 멱등 수집, 가격 estimated/unknown·보조 호출 분리, 목적·지표, --cost-report·analyze 쓰기 없음·compare 라벨, 본문 미저장. LLM 호출 없음
 bash tests/smoke-check-plan.sh            # 검사 계획 사전 전달·검사 진단 요약: 미설정 무변화, 워커 첫 턴 전 안내, 안내 문서 경로 검증, 10,000줄 로그 요약, 판정은 종료 코드. LLM 호출 없음
 bash tests/smoke-native-agent-definitions.sh # native agent 정의 사전 준비(prepare-agents·설치)·등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED — 요청 발행 전·유료 호출 전, PREPARED 만 확인(합의 루프 단독 실행 포함)·DISPATCHING 이후 불간섭). LLM 호출 없음
 bash tests/smoke-cli-exit-mismatch.sh     # 편집 역할이 변경을 만든 뒤 non-zero 로 끝나도 같은 편집을 반복하지 않음(WORKER_OUTCOME_UNCERTAIN·검증자/리뷰어 게이트). LLM 호출 없음

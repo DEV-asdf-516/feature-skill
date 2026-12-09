@@ -14,6 +14,9 @@
 #    · 피처 worktree(feature/* 브랜치)가 있으면 문서 작성 기준은 원본이 아니라 그 worktree 의 conventions.md(snapshot 사본, 피처가 고쳤을 수 있다)다.
 #      이 훅은 지금 세션이 어느 피처를 다루는지 알 수 없으므로 임의로 고르지 않고 후보 경로만 알려 준다.
 #    · 피처 worktree 가 없으면 프로젝트 루트의 conventions.md 경로를 알려 준다.
+#  - 이 세션(session_id)에 결속된 진행 중 피처가 있으면 위 일반 지침 대신 scripts/feature-recovery.sh compact 의 짧은 복구 문맥을 낸다:
+#    피처 id·worktree·run-state·pending native 요청·이어가기·다음 허용 행동·참조 줄(읽기 전용 projection — 판정은 러너 게이트). 여러 피처면 모두 나열하고
+#    사용자에게 확인하게 한다(임의로 고르지 않는다). 결속 피처가 없거나 그 스크립트가 없거나 실패하면 아래 일반 지침을 그대로 낸다.
 #  - 출력 전체는 10,000자보다 충분히 작게 유지한다(후보 worktree 목록은 MAX_WORKTREE_CANDIDATES 개까지만 나열).
 #
 # 주의:
@@ -23,14 +26,22 @@
 
 [ "${FEATURE_ROLE_CHILD:-}" = 1 ] && exit 0
 
-source_kind=""
-if [ ! -t 0 ]; then
-  source_kind="$(jq -r '.source // empty' 2>/dev/null || true)"
-fi
+payload=""
+[ -t 0 ] || payload="$(cat)"
+source_kind="$(printf '%s' "$payload" | jq -r '.source // empty' 2>/dev/null || true)"
 [ "$source_kind" = compact ] || exit 0
 
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
 SKILL_DIR="$PROJECT_DIR/.claude/skills/feature"
+
+session_id="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null || true)"
+if [ -n "$session_id" ] && [ -f "$SKILL_DIR/scripts/feature-recovery.sh" ]; then
+  recovery="$(bash "$SKILL_DIR/scripts/feature-recovery.sh" compact "$session_id" --project-dir "$PROJECT_DIR" 2>/dev/null)" || recovery=""
+  if [ -n "$recovery" ]; then
+    printf '%s\n' "$recovery"
+    exit 0
+  fi
+fi
 
 echo "[FEATURE SKILL — 컨텍스트 압축 직후 복구]"
 echo "방금 컨텍스트가 압축됐다. 압축 전에 읽은 규칙·절차 본문은 요약됐거나 사라졌을 수 있다 — 기억으로 진행하지 않는다."

@@ -390,6 +390,18 @@ detail 을 그대로 보고하고 멈춘다. 복구 방식은 사용자가 정�
 detail 을 보고하고 사용자가 고르게 한다: ① `--new` 로 새로 시작, ② 이어 돌리려면 사용자가 작업 디렉터리에 `worker-session.migrate` 마커 파일(정확한 경로는 detail 에 있다)을 만들고 재실행(마커는 1회 소비되고, 유효한 완료 체크포인트는 건너뛰고 첫 미완료 unit 부터 새 세션으로).
 마커는 사용자의 명시적 선택이므로 오케스트레이터가 묻지 않고 만들지 않는다. 계약 원문은 `pipeline-contracts.md` 의 "구현 단위 직렬 실행 (worker stage)" 절이다 — 이 reason 에서는 그 절도 함께 읽는다.
 
+### `COST_BUDGET_EXCEEDED` — exit 2 `NEED_USER`
+
+config.sh 의 `FEATURE_MAX_COST_USD` 또는 이번 역할의 `ROLE_MAX_COST_USD` 에 지출이 닿아, 러너가 다음 새 유료 호출(legacy CLI 호출·native 요청 발행·App Server 새 turn)을 만들기 전에 멈췄다 — 요청·turn 파일이 없고 상태·결과·누적 지출은 그대로다.
+detail 의 지출(종류별: 자식·부모 귀속, 옆에 공유·창 안 미귀속·추정 불가·미관측 세션)·예산·다음 호출(role·model·effort·label)을 그대로 보고하고 사용자 선택을 받는다: config.sh 의 예산을 올리고 같은 명령을 재실행하거나 여기서 멈춘다.
+금액은 API 표준 요금 환산 추정치이고, 진행 중인 자식 요청·부모 세션 요청은 예산을 넘을 수 있다(hard cap 아님). 모델·effort 를 낮추거나 `--new`·세션 교체·재전송으로 우회하지 않는다 — 재개·새 리뷰 attempt·세대 교체로 누적 지출은 줄지 않는다.
+native dispatch 직전(PreToolUse)의 재검사가 같은 사유로 거부하면 요청은 PREPARED 그대로다 — 요청 파일을 손으로 고치지 않고 거부 사유를 보고한다. 사용자가 config.sh 의 예산을 올리거나 지운 뒤 같은 명령을 재실행하면 러너가 그 PREPARED 요청의 예산 기록(cost_budget)만 새 값으로 바꿔 다시 안내하고, 재검사는 새 예산을 쓴다.
+
+### `COST_BUDGET_UNOBSERVED` — exit 2 `NEED_USER`
+
+`COST_BUDGET_UNOBSERVED_POLICY="stop"` 이고, 예산이 걸린 범위에 비용을 모르는 부분(추정 불가 usage 행·전사를 읽지 못한 부모 세션·원장에 행이 있어도 이번 수집이 온전히 읽지 못한 부모 세션(전사 사라짐·원장 요청이 지금 전사에 없음·중간 손상 줄)·부모 원장 수집 실패)이 있어 다음 새 유료 호출 전에 멈췄다. 모르는 비용을 0 달러로 세지 않기 때문이다.
+detail 을 보고하고 사용자가 고른다: 원인(가격표에 없는 모델·전사 경로)을 확인하거나, 정책을 `warn` 으로 바꿔 경고만 남기고 진행하거나, 멈춘다. 나머지 규칙은 `COST_BUDGET_EXCEEDED` 와 같다.
+
 ### `ENV_ERROR` — exit 1
 
 원인 확인 후 재실행. 진행 금지

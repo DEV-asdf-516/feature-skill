@@ -431,10 +431,25 @@ log_role_usage() { # cli role model label raw_or_log_path [exit_code] [invocatio
 # num_turns 가 하나도 없으면 null. 임계치·자동 판단은 두지 않는다(관측값만 제공).
 # 모든 지표는 usage_dedup 으로 묶은 행으로 낸다(duplicate_usage_rows = 묶여 빠진 행 수). num_turns 의 뜻은 backend 마다 달라
 # 묶음(전체·그룹)의 행이 한 backend 일 때만 num_turns·cache_read_per_turn 을 내고 섞이면 null 이다 — backend 별 합은 num_turns_by_backend.
-# scope 는 러너가 띄운 자식 호출뿐이고 메인 오케스트레이터 사용량은 관측하지 않는다(main_orchestrator.status = unobserved).
+# scope 는 러너가 띄운 자식 호출뿐이다. main_orchestrator 는 같은 디렉터리의 parent-usage.jsonl(부모 오케스트레이터 원장 — scripts/lib/parent-usage.sh)에
+# 이 피처(feature.json 의 feature)에 귀속되는 행이 있을 때만 parent_usage_summary 의 값으로 바뀌고, 없으면 지금의 unobserved 객체 그대로다. 전사는 파싱하지 않는다.
+# 부모 값은 자식 합계(invocations·비용·토큰)에 더하지 않는다.
 usage_summary() {
-  local f="${1:-$WORK_DIR/usage.jsonl}"
+  local f="${1:-$WORK_DIR/usage.jsonl}" s dir fid p
+  dir="$(dirname "$f")"
+  # 귀속 가능한 부모 행이 있으면 자식 행(usage.jsonl)이 없어도 부모 관측을 낸다 — 자식 행이 없을 때의 집계는 빈 입력(/dev/null)의 자식 집계다.
+  if [ -s "$dir/parent-usage.jsonl" ] && declare -F parent_usage_summary >/dev/null; then
+    fid="$(jq -r '.feature // empty' "$dir/feature.json" 2>/dev/null || true)"
+    if [ -n "$fid" ] && p="$(parent_usage_summary "$dir" "$fid" 2>/dev/null)" && [ "$(jq -r '.main_orchestrator != null' <<< "$p" 2>/dev/null)" = true ]; then
+      s="$(_usage_summary_child "$( [ -s "$f" ] && echo "$f" || echo /dev/null)")" || return 1
+      jq --argjson p "$p" '.main_orchestrator = $p.main_orchestrator' <<< "$s" && return 0
+    fi
+  fi
   [ -s "$f" ] || { echo '{}'; return 0; }
+  _usage_summary_child "$f"
+}
+_usage_summary_child() { # usage.jsonl → 자식 호출 집계(main_orchestrator 는 unobserved 객체)
+  local f="$1"
   jq -s "$USAGE_JQ_DEFS"'
     length as $raw_rows
     | usage_dedup
@@ -499,7 +514,9 @@ usage_cost_report_line() { # [usage.jsonl]
   [ "$s" != '{}' ] || return 0
   printf '%s' "$s" | jq -r '
     def money: if . == null then "n/a" else ("$" + (. * 10000 | round / 10000 | tostring)) end;
-    "비용(usage_summary, 자식 호출 \(.invocations)건 — 메인 오케스트레이터 미관측): Claude 보고 비용 \(.reported_cost_usd|money) (reported) / 추정 비용(codex·claude native) \(.estimated_cost_usd|money) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(.combined_cost_usd_estimate|money) (실제 청구액 아님) / 추정 불가 \(.cost_unknown_invocations)건(사용량 미관측 \(.usage_unobserved_invocations)건 — 0달러 아님)"
+    (if .main_orchestrator.status == "unobserved" then "메인 오케스트레이터 미관측"
+     else "메인 오케스트레이터 귀속 추정 \(.main_orchestrator.attributed.estimated_cost_usd|money)(요청 \(.main_orchestrator.attributed.requests)건, \(.main_orchestrator.status) — 자식 합계에 더하지 않음, 공유·미귀속 별도)" end) as $parent
+    | "비용(usage_summary, 자식 호출 \(.invocations)건 — \($parent)): Claude 보고 비용 \(.reported_cost_usd|money) (reported) / 추정 비용(codex·claude native) \(.estimated_cost_usd|money) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(.combined_cost_usd_estimate|money) (실제 청구액 아님) / 추정 불가 \(.cost_unknown_invocations)건(사용량 미관측 \(.usage_unobserved_invocations)건 — 0달러 아님)"
     + " — by_cli: " + ([ .by_cli | to_entries[] | "\(.key)=\(.value.invocations)건(reported \(.value.reported_cost_usd|money), estimated \(.value.estimated_cost_usd|money), unknown \(.value.cost_unknown_invocations))" ] | join(", "))
     + " — 중복 묶음 \(.duplicate_usage_rows)행 / 실패 \(.failed_invocations)건"'
 }

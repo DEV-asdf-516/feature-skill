@@ -8,6 +8,8 @@
 # exit 2 는 전달 시도일 뿐 확인이 아니다 — 다음 입력·세션 시작 때 feature_continuation_notice.sh 가 확인되지 않은 결과를 한 번 더 보여 준다.
 # 시간 상한: FEATURE_WAKE_MAX_SEC(기본 4000 — settings.json 의 timeout 보다 짧아야 한다), 확인 주기 FEATURE_WAKE_POLL_SEC(기본 2),
 # 감시자 상실 판정: heartbeat 가 FEATURE_WAKE_STALE_SEC(기본 30)초 넘게 멈췄고 감시자 프로세스가 없을 때.
+# 전달 표현: FEATURE_DELIVERY_MODE=envelope(기본)이면 결과·감시자 상실·대기 상한을 스킬의 scripts/native-envelope.sh render 가 만든 envelope 으로 낸다
+#   (NEXT_NATIVE 는 dispatch 행동 하나만 — 러너 로그 꼬리 없음). legacy 이거나 렌더러가 없거나 실패하면 종전 문구(러너 출력 끝 40줄 포함)를 낸다.
 # =============================================================
 set -u
 command -v jq >/dev/null 2>&1 || exit 0
@@ -36,6 +38,15 @@ fi
 POLL="${FEATURE_WAKE_POLL_SEC:-2}"; MAX="${FEATURE_WAKE_MAX_SEC:-4000}"
 start="$(date +%s)"
 wake_file="${rec%.json}.wake.json"
+envelope="$(dirname "$(jq -r '.runner // ""' "$rec" 2>/dev/null)")/native-envelope.sh"
+# envelope 모드에서 렌더링에 성공하면 그 출력을 stderr 로 내고 exit 2 — 실패하면 1 을 돌려 호출부가 종전 문구를 낸다
+envelope_say() { # [--kind K]
+  local out
+  [ "${FEATURE_DELIVERY_MODE:-envelope}" != legacy ] && [ -f "$envelope" ] || return 1
+  out="$(bash "$envelope" render "$rec" --session "$sid" "$@" 2>/dev/null)" && [ -n "$out" ] || return 1
+  printf '%s\n' "$out" >&2
+  exit 2
+}
 mark() {
   jq -n --arg now "$(date '+%FT%T%z')" --arg c "$1" --arg g "$(jq -r '.generation // ""' "$rec" 2>/dev/null)" \
     '{generation:$g, kind:$c, attempted_at:$now, delivered:"unconfirmed"}' > "$wake_file.$$" 2>/dev/null && mv "$wake_file.$$" "$wake_file" 2>/dev/null
@@ -46,6 +57,7 @@ while :; do
   case "$phase" in
     TERMINAL|STOPPED)
       mark "$phase"
+      envelope_say
       jq -r '"[FEATURE-CONTINUATION] request \(.request_id) → \(.phase) \(.outcome.code // "?"): \(.outcome.detail // "")"
         + (if .resume != null then "\n  재개 러너: exit \(.resume.runner_rc // "?") / run-state \(.resume.run_status // "?") \(.resume.run_reason // "")" else "" end)
         + (if .outcome.code == "NEXT_NATIVE" then "\n  다음 행동: 아래 러너 출력의 [NATIVE_AGENT_REQUIRED] 안내대로 dispatch 한 줄을 정확히 한 번 보낸다(러너 재실행 불필요)."
@@ -60,6 +72,7 @@ while :; do
       case "$hb" in ''|*[!0-9]*) hb=0;; esac
       if [ $(( $(date +%s) - hb )) -gt "${FEATURE_WAKE_STALE_SEC:-30}" ] && { [ -z "$spid" ] || ! kill -0 "$spid" 2>/dev/null; }; then
         mark SUPERVISOR_LOST
+        envelope_say --kind SUPERVISOR_LOST
         say "[FEATURE-CONTINUATION] request $rid — 자동 재개 감시자(pid ${spid:-?})가 heartbeat 없이 사라졌다(phase $phase). 요청 state: $(jq -r '.state' "$req"). 자동 재개되지 않는다 — 사용자에게 보고하고, 결과가 준비됐으면(RESULT_READY) 같은 feature-run 명령을 실행한다. 기록: $rec"
         exit 2
       fi;;
@@ -67,6 +80,7 @@ while :; do
   esac
   if [ $(( $(date +%s) - start )) -ge "$MAX" ]; then
     mark WAKE_TIMEOUT
+    envelope_say --kind WAKE_TIMEOUT
     say "[FEATURE-CONTINUATION] request $rid — ${MAX}s 동안 자동 재개가 끝나지 않았다(phase $phase, 요청 state $(jq -r '.state' "$req")). 감시는 계속된다 — 결과는 다음 입력 때 알린다. 기록: $rec"
     exit 2
   fi

@@ -38,10 +38,12 @@
 #   D13. 손상된 실행 기록(JSONL)은 조용히 빠지지 않는다 — record_integrity 와 해당 집계의 corrupt_records 로 드러난다(미관측과 구분)
 #   D14. usage.jsonl 이 손상돼도 보고서는 생성된다 — 읽힌 줄만의 하한값임을 밝히고(unreadable_usage_records·totals_are_lower_bound), 빠진 줄을 0 달러로 세지 않는다
 #   D15. native 요청 중 원본 저장소 변경 경고(native-agent/origin-changes.jsonl)는 failure_analysis 의 NATIVE_ORIGIN_CHANGED 로 집계된다
+#   D16. 부모 오케스트레이터 원장(parent-usage.jsonl) 없음 → main_orchestrator·기존 cost_summary 값 불변 + parent·optimization_settings·role_prompt_delivery / 있음 → 부모 블록, 자식 합계 불변
 # =============================================================
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 unset NTFY_TOPIC NTFY_TOKEN   # 사용자 셸의 알림 설정이 DONE 사례에서 실제 발송으로 이어지지 않게 한다(D 사례만 mock curl 로 명시 설정)
+unset CLAUDE_CODE_SESSION_ID CLAUDE_CONFIG_DIR   # 직접 실행해도 실제 Claude Code 세션을 결속하거나 그 전사를 읽지 않게 한다(D16 은 결속 없음이 전제)
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-verification-gates-$$"
@@ -951,6 +953,93 @@ rc="$(run_runner)"
 jq -e '.cost_summary.observed==null and .cost_summary.unreadable_usage_records==2 and .cost_summary.totals_are_lower_bound==true and (.cost_summary.cost_note | test("읽을 수 있는 줄이 없음"))' "$REPORT" >/dev/null \
   || fail "D14: 전부 손상된 usage 가 0 달러·기록 없음으로 보고됨: $(jq -c '.cost_summary | {observed, unreadable_usage_records, cost_note}' "$REPORT")"
 pass "D14: 손상된 usage.jsonl — 보고서 생성, 읽힌 줄만의 하한값 표시(unreadable_usage_records·totals_are_lower_bound), 전부 손상이면 비용 미관측(0 달러 아님)"
+
+# D16: 부모 오케스트레이터 블록(scripts/lib/parent-usage.sh) — 결속 세션·원장이 없으면 main_orchestrator 는 지금의 unobserved 객체 그대로이고
+#      기존 cost_summary 값은 변하지 않으며 parent(미관측)·optimization_settings·role_prompt_delivery 만 더해진다.
+#      원장(parent-usage.jsonl)에 이 피처의 행이 있으면 부모 블록이 채워지고 자식 합계는 그대로다(부모 비용을 자식 합계에 더하지 않는다).
+reset_tree
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "D16: DONE 기대(exit $rc, $(status)/$(reason))"
+[ ! -e .agent-work/parent-usage.jsonl ] && [ ! -e .agent-work/parent-sessions.jsonl ] || fail "D16: 결속 세션이 없는데 부모 원장·결속 기록이 생김"
+jq -e --slurpfile s .agent-work/usage-summary.json '.cost_summary as $c | $s[0] as $u
+  | $u.main_orchestrator == {status: "unobserved", reason: "대화형 메인 세션 전사는 다른 작업과 섞여 러너가 귀속할 수 없다 — 이 합계는 러너가 띄운 자식 호출만이다"}
+  and $c.main_orchestrator == $u.main_orchestrator and $c.scope == "child_invocations"
+  and $c.parent.status == "unobserved" and $c.combined_known_cost_usd_estimate == $c.observed.combined_cost_usd_estimate
+  and (.optimization_settings | type) == "object" and (.optimization_settings | has("FEATURE_DELIVERY_MODE") and has("budget") and has("compaction"))
+  and $c.role_prompt_delivery.WORKER.invocations == $c.by_role.WORKER.invocations and ($c.role_prompt_delivery.WORKER.prompt_bytes_total > 0)
+  and ($c.role_prompt_delivery.REVIEWER | has("prompt_bytes_mean"))' "$REPORT" >/dev/null \
+  || fail "D16: 원장 없는 보고서의 부모·설정·프롬프트 전달 블록 불일치: $(jq -c '.cost_summary | {main_orchestrator, parent, combined_known_cost_usd_estimate, role_prompt_delivery}' "$REPORT")"
+grep -q '자식 호출 [0-9]*건 — 메인 오케스트레이터 미관측' "$TMP/run.log" || fail "D16: 원장이 없는데 비용 줄의 메인 미관측 문구가 바뀜"
+cp "$REPORT" "$TMP/report.no-parent"
+reset_tree
+{ jq -nc --arg f "$FID" '{schema_version: 1, request_key: "sess-fixture:m1", session_id: "sess-fixture", message_id: "m1", request_index: 0, request_at: "2026-01-01T00:00:00Z",
+    observed_at: "2026-01-01T00:10:00Z", model: "claude-opus-5-5", input_uncached: 10, cache_read: 1000, cache_write: 0, output: 20, context_calls: [1010], context: 1010,
+    side_iterations: {count: 2, estimated_cost_usd: 0.00005, cost_unknown_iterations: 1}, cost_usd: null, estimated_cost_usd: 0.00064, cost_kind: "estimated",
+    usage_observation_status: "transcript", usage_error: null, attribution: {kind: "feature", feature_ids: [$f]}, purpose: "dispatch", stage: null, tool_calls: 1,
+    tool_counts: {dispatch: 1}, emitted_tool_use_ids: [], consumed_tool_use_ids: [], envelope_ids: [], large_context_short_output: false, compactions: [], reference_reads: [], usage_sha: "a"}'
+  jq -nc --arg f "$FID" '{schema_version: 1, request_key: "sess-fixture:m2", session_id: "sess-fixture", message_id: "m2", request_index: 1, request_at: "2026-01-01T00:01:00Z",
+    observed_at: "2026-01-01T00:10:00Z", model: "claude-opus-5-5", input_uncached: 10, cache_read: 1000, cache_write: 0, output: 20, context_calls: [1010], context: 1010,
+    side_iterations: {count: 0, estimated_cost_usd: 0, cost_unknown_iterations: 0}, cost_usd: null, estimated_cost_usd: 0.00064, cost_kind: "estimated",
+    usage_observation_status: "transcript", usage_error: null, attribution: {kind: "shared", feature_ids: [$f, "other-feature"]}, purpose: "exploration", stage: null, tool_calls: 1,
+    tool_counts: {exploration: 1}, emitted_tool_use_ids: [], consumed_tool_use_ids: [], envelope_ids: [], large_context_short_output: false, compactions: [], reference_reads: [], usage_sha: "b"}'
+} > .agent-work/parent-usage.jsonl
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "D16: 원장 있는 실행이 DONE 이 아님(exit $rc, $(status)/$(reason))"
+[ "$(grep -c . .agent-work/parent-usage.jsonl)" -eq 2 ] || fail "D16: 결속 세션이 없는데 수집이 원장에 행을 더함"
+jq -e --slurpfile n "$TMP/report.no-parent" --slurpfile s .agent-work/usage-summary.json '.cost_summary as $c | $n[0].cost_summary as $o
+  | $c.main_orchestrator.status == "observed" and $c.main_orchestrator == $s[0].main_orchestrator
+  and $c.main_orchestrator.attributed.requests == 1 and ($c.main_orchestrator.attributed.estimated_cost_usd * 1000000 | round) == 640
+  and $c.main_orchestrator.shared.requests == 1 and $c.main_orchestrator.unobserved_sessions.sessions == 0
+  and $c.parent.status == "observed" and $c.parent.metrics.requests == 2 and $c.parent.metrics.dispatches == 1
+  and $c.observed == $o.observed and $c.by_role == $o.by_role and $c.model_invocations_total == $o.model_invocations_total
+  and $s[0].invocations == $o.observed.invocations
+  and (($c.combined_known_cost_usd_estimate - $c.observed.combined_cost_usd_estimate) * 1000000 | round) == 690
+  and $c.not_included.parent_shared.requests == 1 and $c.not_included.parent_auxiliary_cost_unknown_iterations == 1
+  and (.optimization_settings.compaction.policy_status | type) == "object" and (.optimization_settings.compaction.policy_status | has("claude_version") and has("status_lines") and (.claude_version == "unobserved") and (.status_lines | length) > 0)
+  and (.source_parent_usage | test("^[0-9a-f]{64}$"))' "$REPORT" >/dev/null \
+  || fail "D16: 원장 있는 보고서의 부모 블록·자식 합계 불일치: $(jq -c '.cost_summary | {main_orchestrator, parent: (.parent | {status, metrics: (.metrics | {requests, dispatches})}), combined_known_cost_usd_estimate, observed}' "$REPORT")"
+grep -q '메인 오케스트레이터 귀속 추정 \$0.0006(요청 1건, observed' "$TMP/run.log" || fail "D16: 비용 줄에 부모 귀속 추정이 없음: $(grep '비용(usage_summary' "$TMP/run.log")"
+# 이미 만든 보고서를 재사용해도 부모 관측은 현재 원장 기준이다 — 원장이 그대로면 보고서를 다시 쓰지 않고, 늦게 관측된 부모 요청(새 행)이 생기면 다시 만든다
+cp "$REPORT" "$TMP/report.parent-1"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && cmp -s "$REPORT" "$TMP/report.parent-1" || fail "D16: 원장이 그대로인데 보고서가 다시 만들어짐(exit $rc)"
+jq -nc --arg f "$FID" '{schema_version: 1, request_key: "sess-fixture:m3", session_id: "sess-fixture", message_id: "m3", request_index: 2, request_at: "2026-01-01T00:02:00Z",
+    observed_at: "2026-01-01T00:20:00Z", model: "claude-opus-5-5", input_uncached: 10, cache_read: 1000, cache_write: 0, output: 20, context_calls: [1010], context: 1010,
+    side_iterations: {count: 0, estimated_cost_usd: 0, cost_unknown_iterations: 0}, cost_usd: null, estimated_cost_usd: 0.00064, cost_kind: "estimated",
+    usage_observation_status: "transcript", usage_error: null, attribution: {kind: "feature", feature_ids: [$f]}, purpose: "dispatch", stage: null, tool_calls: 1,
+    tool_counts: {dispatch: 1}, emitted_tool_use_ids: [], consumed_tool_use_ids: [], envelope_ids: [], large_context_short_output: false, compactions: [], reference_reads: [], usage_sha: "c"}' >> .agent-work/parent-usage.jsonl
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && jq -e '.cost_summary.main_orchestrator.attributed.requests == 2 and .source_parent_usage != null' "$REPORT" >/dev/null \
+  && [ "$(jq -r '.source_parent_usage' "$REPORT")" != "$(jq -r '.source_parent_usage' "$TMP/report.parent-1")" ] \
+  || fail "D16: 늦게 관측된 부모 요청이 이미 만든 보고서에 반영되지 않음(exit $rc): $(jq -c '.cost_summary.main_orchestrator.attributed' "$REPORT")"
+# 원장 행이 늘지 않아도 결속 세션이 바뀌면(전사 없는 새 세션이 결속됨 → 미관측) 재사용하지 않고 현재 부모 요약으로 다시 만든다
+cp "$REPORT" "$TMP/report.parent-2"
+jq -nc '{session_id: "sess-unseen-d16", claude_pid: 1, kind: "run", started_at: "2026-01-01T00:30:00Z"}' >> .agent-work/parent-sessions.jsonl
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(grep -c . .agent-work/parent-usage.jsonl)" -eq 3 ] \
+  && jq -e '.cost_summary.parent.unobserved_sessions | map(.session_id) | index("sess-unseen-d16") != null' "$REPORT" >/dev/null \
+  && [ "$(jq -r '.source_parent_usage' "$REPORT")" != "$(jq -r '.source_parent_usage' "$TMP/report.parent-2")" ] \
+  || fail "D16: 행이 늘지 않는 결속 세션 변화(미관측 세션 추가)가 이미 만든 보고서에 반영되지 않음(exit $rc): $(jq -c '.cost_summary.parent.unobserved_sessions' "$REPORT")"
+# 원장 행과 전사 경로가 그대로여도, 이전에 관측한 결속 전사를 지금 읽지(파싱하지) 못하면 재사용하지 않고 보고서에 재관측 못 한 세션으로 남긴다
+mkdir -p "$TMP/cc-d16/projects/p"
+jq -nc '{type: "assistant", isSidechain: false, timestamp: "2026-01-01T00:40:00Z", requestId: "r-t1", version: "9.9.9",
+  message: {id: "m-t1", model: "claude-opus-5-5", role: "assistant", content: [{type: "text", text: "x"}],
+  usage: {input_tokens: 1, cache_read_input_tokens: 10, cache_creation_input_tokens: 0, output_tokens: 2}}}' > "$TMP/cc-d16/projects/p/sess-d16-t.jsonl"
+jq -nc '{session_id: "sess-d16-t", claude_pid: 1, kind: "run", started_at: "2026-01-01T00:40:00Z"}' >> .agent-work/parent-sessions.jsonl
+export CLAUDE_CONFIG_DIR="$TMP/cc-d16"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && jq -e '.cost_summary.parent.collection.sessions | map(select(.session_id == "sess-d16-t" and .status == "observed" and .not_reobserved == 0)) | length == 1' "$REPORT" >/dev/null \
+  || { unset CLAUDE_CONFIG_DIR; fail "D16: 읽을 수 있는 결속 전사가 보고서 parent.collection 에 관측으로 남지 않음(exit $rc)"; }
+cp "$REPORT" "$TMP/report.parent-3"; ledger_sum="$(shasum -a 256 < .agent-work/parent-usage.jsonl)"
+printf 'not json at all\n{"truncated":\n' > "$TMP/cc-d16/projects/p/sess-d16-t.jsonl"
+rc="$(run_runner)"
+unset CLAUDE_CONFIG_DIR
+[ "$rc" -eq 0 ] && [ "$(shasum -a 256 < .agent-work/parent-usage.jsonl)" = "$ledger_sum" ] \
+  && jq -e '.cost_summary.parent.collection.sessions | map(select(.session_id == "sess-d16-t" and .not_reobserved == 1)) | length == 1' "$REPORT" >/dev/null \
+  && [ "$(jq -r '.source_parent_usage' "$REPORT")" != "$(jq -r '.source_parent_usage' "$TMP/report.parent-3")" ] \
+  || fail "D16: 원장이 그대로인 채 결속 전사를 읽지 못하게 된 변화가 이미 만든 보고서에 반영되지 않음(exit $rc): $(jq -c '.cost_summary.parent.collection' "$REPORT")"
+rm -f .agent-work/parent-usage.jsonl .agent-work/parent-sessions.jsonl
+pass "D16: 부모 원장 없음 → main_orchestrator 는 기존 unobserved 객체·기존 cost_summary 값 그대로 + parent·optimization_settings·role_prompt_delivery / 원장 있음 → 귀속·공유 분리, 자식 합계 불변, combined_known = 자식 + 부모 귀속"
 
 # ===== LLM 호출 수 비교(mock 실측 — 워커·리뷰어·수정자 호출) =====
 echo "[SMOKE INFO] LLM 호출 수(2 unit 피처, mock 실측): 미설정 기준 $LLM_BASE / Unit 검사 통과 $LLM_UNIT_CLEAN / Unit 검사 위반 1건 $LLM_UNIT_VIOLATION / 검사 위반+테스트 실패 동시 $LLM_UNIT_BOTH (수정 턴 1회) / 위험도 LOW 통과 $LLM_RISK_LOW / 위험도 검증 위반 수정 $LLM_RISK_FIX (worker-fix 1 + 재승인 리뷰 1)"

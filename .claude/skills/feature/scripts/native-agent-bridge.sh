@@ -562,13 +562,14 @@ native_print_dispatch() {
     def_path="$(jq -r '.agent_definition_path // ""' "$f" 2>/dev/null)"
     if [ -n "$def_path" ] && [ -f "$def_path" ] && def_started="$(native_claude_started_at)" && native_definition_registered "$def_path" "" "$def_started"; then def_checked=1; fi
   fi
+  # PREPARED 의 도구·인자·dispatch 한 줄·금지 줄은 자동 재개 envelope 과 같은 렌더러가 만든다(바이트 동일)
+  local dispatch=""
+  if [ "$(jq -r '.state' "$f" 2>/dev/null)" = PREPARED ]; then
+    dispatch="$(bash "$(native_skill_dir)/scripts/native-envelope.sh" dispatch "$f")" || dispatch="  [ERROR] dispatch 안내를 만들지 못했다(scripts/native-envelope.sh) — dispatch 한 줄은 $f 의 dispatch_line 이다"
+  fi
   jq -r '"[NATIVE_AGENT_REQUIRED] request \(.request_id) — \(.role) / \(.model) / effort \(.effort) / state \(.state)\n" +
     (if .state=="PREPARED" then
-       (if .session_intent=="NEW"
-        then "  메인 Claude Code 가 할 일: Agent 도구를 정확히 한 번 호출한다 — subagent_type: \(.agent_definition), description: \"feature \(.role|ascii_downcase) \(.request_id)\", prompt 는 아래 한 줄 그대로.\n"
-        else "  메인 Claude Code 가 할 일: SendMessage 도구를 정확히 한 번 호출한다 — to: \(.resume_agent_id) (이미 이 피처에 결속된 \(.agent_definition) Agent 의 재개), message 는 아래 한 줄 그대로.\n" end)
-       + "    \(.dispatch_line)\n"
-       + "  금지: model 인자·isolation 지정, 한 줄의 수정·요약, 다른 Agent 로의 대체, 같은 요청의 두 번째 호출. 프롬프트 본문은 PreToolUse 훅이 \(.prompt_path) 에서 넣는다.\n"
+       $dispatch + "\n"
        + $after
        + "\n  결과를 직접 옮겨 적거나 요약해 넘기지 않는다."
        + "\n  도구 호출 자체가 오류·거부로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않는다 — 바로 같은 feature-run 명령을 재실행해 러너의 판정(거부 확인 / 실행 여부 불명)을 받는다."
@@ -591,7 +592,7 @@ native_print_dispatch() {
        "  실행이 확인됐고(\(.dispatched_at // "?"), agent \(.dispatched_agent_id // "?")) 결과가 아직 캡처되지 않았다 — 다시 호출하지 않는다. " + $after + "\n" +
        "  Agent 가 끝났는데도 이 상태면 SubagentStop 훅(.claude/hooks/feature_native_agent.sh)이 등록돼 있는지 확인하고 사용자에게 보고한다(자동 재호출·자동 fresh 없음)."
      else "  결과 캡처됨 — " + $after end) +
-    "\n  요청: \(.request_path)"' --arg evid "${NATIVE_EVID:-}" --arg evdetail "${NATIVE_EVID_DETAIL:-}" --arg evreason "${NATIVE_EVID_REASON:-}" --arg defchecked "$def_checked" --arg after "$(native_after_dispatch_text)" "$f"
+    "\n  요청: \(.request_path)"' --arg evid "${NATIVE_EVID:-}" --arg evdetail "${NATIVE_EVID_DETAIL:-}" --arg evreason "${NATIVE_EVID_REASON:-}" --arg defchecked "$def_checked" --arg dispatch "$dispatch" --arg after "$(native_after_dispatch_text)" "$f"
 }
 native_stop_required() {
   # 최상위 러너면 dispatch 안내 전에 자동 재개 감시자를 띄운다. 그 러너의 하위 루프면 안내를 상위 러너에 맡긴다(감시 준비 뒤 출력).
@@ -665,9 +666,11 @@ $schema_json
 # ---------- PREPARE ----------
 native_prepare() { # mode ROLE session label prompt conv schema
   local mode="$1" role="$2" session="$3" label="$4" prompt="$5" conv="$6" schema="$7"
-  local model effort id dir req payload_file role_payload pre_tree origin_snap pre_state
+  local model effort id dir req payload_file role_payload pre_tree origin_snap pre_state cost_budget
   model="$(role_model "$role")"; effort="$(role_effort "$role")"
   native_env_precheck "$model" "$effort" || return 1
+  # 비용 예산을 설정했으면 그 예산을 요청에 싣는다 — PreToolUse 훅이 dispatch 직전에 같은 예산으로 다시 판정한다(없으면 요청 모양 그대로)
+  cost_budget="$(cost_budget_request_json)" || return 1
   native_definition_ensure "$role" "$model" "$effort" || return 1
   # 이 세션이 그 정의를 등록했다는 증거가 없으면 요청을 만들지 않고 멈춘다(exit 43 → NEED_USER NATIVE_AGENT_RESTART_REQUIRED). 요청이 없으니 DISPATCHING 에 갇힐 호출도 없다.
   native_definition_gate "$NATIVE_DEF_PATH" "$NATIVE_DEF_WRITTEN"
@@ -697,14 +700,15 @@ native_prepare() { # mode ROLE session label prompt conv schema
     --arg slot "$(native_slot "$role" "$label")" --arg label "$label" --arg ppath "$payload_file" --arg psha "$(printf '%s' "$role_payload" | sha256_stdin)" \
     --arg dsha "$(native_sha256_file "$payload_file")" --arg schema "$schema" --arg ssha "$([ -z "$schema" ] || native_sha256_file "$schema")" \
     --arg skill "$(native_skill_fingerprint)" --arg infp "${NATIVE_INPUT_FP:-}" --arg pre "$pre_tree" --argjson osnap "$origin_snap" \
-    --arg owner "${CLAUDE_CODE_SESSION_ID:-}" --arg req "$req" --argjson prestate "$pre_state" --arg now "$(date '+%FT%T%z')" \
+    --arg owner "${CLAUDE_CODE_SESSION_ID:-}" --arg req "$req" --argjson prestate "$pre_state" --argjson cb "$cost_budget" --arg now "$(date '+%FT%T%z')" \
     '{version:$v, request_id:$id, state:"PREPARED", feature_id:$feature, worktree_root:$root, origin_root:$origin, role:$role, mode:$mode,
       backend:"claude_native", model:$model, effort:$effort, agent_definition:$agent, agent_definition_path:$defpath, agent_definition_sha256:$defsha, agent_definition_written:(if $defw=="" then null else $defw end),
       session_key:$session, session_intent:$intent, resume_agent_id:(if $resume=="" then null else $resume end), slot:$slot, label:$label,
       request_path:$req, prompt_path:$ppath, prompt_sha256:$psha, dispatch_sha256:$dsha, dispatch_line:("FEATURE-NATIVE-DISPATCH " + $req),
       schema_path:(if $schema=="" then null else $schema end), schema_sha256:(if $ssha=="" then null else $ssha end),
       skill_fingerprint:$skill, input_fingerprint:$infp, pre_tree:$pre, origin_snapshot:$osnap,
-      owner_session_id:(if $owner=="" then null else $owner end), pre_state:$prestate, created_at:$now}' | native_write_json "$req" || return 1
+      owner_session_id:(if $owner=="" then null else $owner end), pre_state:$prestate, created_at:$now}
+     + (if $cb == null then {} else {cost_budget:$cb} end)' | native_write_json "$req" || return 1
   # 요청 파일이 먼저, pending 포인터가 나중 — 포인터가 가리키는 요청은 항상 완전하다.
   jq -n --arg id "$id" --arg req "$req" --arg slot "$(native_slot "$role" "$label")" --arg role "$role" --arg now "$(date '+%FT%T%z')" \
     '{version:1, request_id:$id, request_path:$req, slot:$slot, role:$role, created_at:$now}' | native_write_json "$(native_pending_file)" || return 1
@@ -780,7 +784,7 @@ native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown
   #   context_last_turn 은 이 판정과 따로 간다: 훅이 마지막 본 모델 호출의 usage 만으로 검증해 잰 값(capture.context_last_turn_source 가 있다)은
   #   비용 관측이 partial 이어도 그대로 남긴다 — 워커 세션 교체 판단의 실측값이라, 비용을 모른다고 같이 버리면 교체가 멈춘다. 출처는 context_source 에 적는다.
   #   출처 표식이 없는 캡처(옛 훅 — 누락 필드를 0 으로 읽어 계산했다)의 값은 판정이 transcript 일 때만 쓴다.
-  #   context_peak·압축 관측(context_compacted·context_compactions·compaction_pre_tokens)도 판정과 무관하게 캡처 값을 옮긴다(타입이 맞지 않거나 없는 옛 캡처는 null).
+  #   context_peak·context_first_turn(첫 본 모델 호출 — 비용 기반 세션 교체의 F)·압축 관측(context_compacted·context_compactions·compaction_pre_tokens)도 판정과 무관하게 캡처 값을 옮긴다(타입이 맞지 않거나 없는 옛 캡처는 null).
   #   context_window·context_window_source 는 null — native 런타임은 창 크기를 노출하지 않는다.
   #   WORKER 행만: run_worker 가 run_edit_role 직전에 정하고 직후에 지우는 NATIVE_USAGE_UNIT_ID(unit 밖 호출은 빈 값 → null)·NATIVE_USAGE_WORKER_GENERATION(저널 세대)을
   #   unit_id·worker_generation 으로 적는다. 세대가 비었으면(저널을 읽지 못함) 두 키를 넣지 않는다. 다른 역할의 행에는 두 키가 없다.
@@ -813,6 +817,7 @@ native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown
         input_effective: (if $u.input_tokens == null then null else ($u.input_tokens + $u.cache_read_input_tokens + $u.cache_creation_input_tokens) end),
         input_per_turn: null, context_last_turn: $ctx.tokens, context_source: $ctx.source, context_window: null, context_window_source: null, tokens_total: null,
         context_peak: (if ($c.context_peak | type) == "number" then $c.context_peak else null end),
+        context_first_turn: (if ($c.context_first_turn | type) == "number" then $c.context_first_turn else null end),
         context_compacted: (if ($c.compaction_observed | type) == "boolean" then $c.compaction_observed else null end),
         context_compactions: (if ($c.compaction_count | type) == "number" then $c.compaction_count else null end),
         compaction_pre_tokens: (if ($c.compaction_pre_tokens | type) == "number" then $c.compaction_pre_tokens else null end),
@@ -842,16 +847,23 @@ native_consume() {
 NATIVE_LAST_REQUEST_ID=""
 native_role_call() { # mode ROLE session label prompt conv schema out raw
   local mode="$1" role="$2" session="$3" label="$4" prompt="$5" conv="$6" schema="$7" out="$8" raw="$9"
-  local state cap msg inv status rc=0
+  local state cap msg inv status cost_budget rc=0
   native_pending_guard "$role" "$label"
   if ! native_pending_present; then
+    cost_budget_admit "$role" "$(role_model "$role")" "$(role_effort "$role")" "$label"   # 비용 예산(설정했을 때만): 넘으면 요청을 만들기 전에 멈춘다
     native_prepare "$mode" "$role" "$session" "$label" "$prompt" "$conv" "$schema" || return 1
     native_stop_required
   fi
   state="$(native_request_field '.state')"
   case "$state" in
     # PREPARED 를 다시 안내하기 전에 그 정의의 등록 증거를 본다(합의·리뷰 루프 단독 실행 포함 — 요청 state 는 바꾸지 않는다).
-    PREPARED) native_prepared_request_gate; native_stop_required;;
+    # 다시 안내할 때 요청의 cost_budget 만 지금 config.sh 예산으로 바꾼다(예산이 없으면 필드를 지운다) — 게이트 호출이 아니고 다른 필드·state 는 그대로다.
+    # 그래서 예산을 올리거나 지우고 재실행하면 PreToolUse 재검사가 새 예산을 쓴다.
+    PREPARED) native_prepared_request_gate
+      cost_budget_validate   # 금액이 없어도 틀린 정책 값이면 dispatch 전에 ENV_ERROR(설정 검증만 — admission 아님)
+      cost_budget="$(cost_budget_request_json)" || return 1
+      native_request_set 'if .state == "PREPARED" then (if $cb == null then del(.cost_budget) else .cost_budget = $cb end) else . end' --argjson cb "$cost_budget" || return 1
+      native_stop_required;;
     DISPATCHED) native_stop_required;;
     DISPATCHING) native_dispatch_unconfirmed;;
     REJECTED) native_reject "$(native_request_field '.rejection.code')" "$(native_request_field '.rejection.detail') (이전 실행에서 이미 불수용 — 재검증하지 않는다)";;

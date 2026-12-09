@@ -125,6 +125,15 @@ done
 [ -x "$TARGET/.claude/hooks/compact_recovery.sh" ] || fail "신규 설치: 압축 복구 훅(compact_recovery.sh) 누락/실행권한 없음"
 jq -e '[.hooks.SessionStart[]? | select(.matcher == "compact") | .hooks[]? | select(.type == "command" and (.command | endswith("/.claude/hooks/compact_recovery.sh")))] | length == 1' \
   "$TARGET/.claude/settings.json" >/dev/null || fail "신규 설치: settings.json 에 SessionStart(compact) → compact_recovery.sh 미등록"
+# PreCompact 훅은 스킬 경로(scripts/hooks/)에 있고 settings.json 이 command 로 직접 실행한다 — 실행 권한이 있어야 한다. matcher 없음(수동·자동 압축 모두).
+[ -x "$TARGET_SKILL/scripts/hooks/precompact.sh" ] || fail "신규 설치: PreCompact 훅(scripts/hooks/precompact.sh) 누락/실행권한 없음"
+jq -e '[.hooks.PreCompact[]? | select(has("matcher") | not) | .hooks[]? | select(.type == "command" and .command == "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/precompact.sh")] | length == 1' \
+  "$TARGET/.claude/settings.json" >/dev/null || fail "신규 설치: settings.json 에 PreCompact → scripts/hooks/precompact.sh 미등록"
+# 러너 출력 표현 훅(PostToolUse matcher Bash)은 기존 PostToolUse 항목(Agent·SendMessage 의 native·깨우기 훅) 뒤에 마지막 항목으로 붙는다.
+[ -x "$TARGET_SKILL/scripts/hooks/tool-output.sh" ] || fail "신규 설치: tool-output 훅(scripts/hooks/tool-output.sh) 누락/실행권한 없음"
+jq -e '(.hooks.PostToolUse | length) == 5 and (.hooks.PostToolUse[0:4] | map(.matcher) == ["Agent", "SendMessage", "Agent", "SendMessage"])
+  and (.hooks.PostToolUse[4] == {matcher: "Bash", hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/tool-output.sh"}]})' \
+  "$TARGET/.claude/settings.json" >/dev/null || fail "신규 설치: settings.json 의 PostToolUse 마지막 항목이 Bash → scripts/hooks/tool-output.sh 가 아님"
 # CHANGE_ME 가드를 지나려면 값을 채운 스킬 사본의 로더를 쓴다 (대상 설정 파일은 건드리지 않는다)
 NEW_COPY_LOADER="$(filled_skill_copy "$TARGET_SKILL" "$SCRATCH/new-install-copy/feature")"
 worker_rules="$(FEATURE_PROJECT_ROOT="$TARGET" bash -c 'source "$1"; load_worker_rules' _ "$NEW_COPY_LOADER")" || fail "신규 설치: load_worker_rules 실패"
@@ -814,17 +823,60 @@ bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMP
 jq '.hooks.SessionStart[0].matcher = "startup"' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
 cp "$COMPACT_HOOK_TARGET/.claude/settings.json" "$SCRATCH/compact-settings.before"
 wrong_matcher_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET")"
-grep -q 'SessionStart 에 compact_recovery.sh 가 있지만 matcher 가 "compact" 가 아닙니다' <<< "$wrong_matcher_output" || fail "SessionStart 훅 검사: matcher=startup 등록을 정상으로 판정함"
+grep -q 'SessionStart 에 compact_recovery.sh 가 있지만 matcher "compact" 로 실행되는 항목이 없습니다' <<< "$wrong_matcher_output" || fail "SessionStart 훅 검사: matcher=startup 등록을 정상으로 판정함"
 grep -q '"matcher": "compact"' <<< "$wrong_matcher_output" && grep -q '수동 병합 필요' <<< "$wrong_matcher_output" || fail "SessionStart 훅 검사: 잘못된 matcher 에 올바른 항목·수동 병합 안내가 없음"
 cmp -s "$COMPACT_HOOK_TARGET/.claude/settings.json" "$SCRATCH/compact-settings.before" || fail "SessionStart 훅 검사: 잘못된 matcher 의 settings.json 을 수정함"
 # matcher 가 없는 SessionStart 등록도 같다(모든 source 에서 실행 — 훅이 스스로 걸러 내지만 의도한 등록이 아니다)
 jq 'del(.hooks.SessionStart[0].matcher)' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
 no_matcher_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET")"
-grep -q 'matcher 가 "compact" 가 아닙니다' <<< "$no_matcher_output" || fail "SessionStart 훅 검사: matcher 없는 등록을 정상으로 판정함"
+grep -q 'matcher "compact" 로 실행되는 항목이 없습니다' <<< "$no_matcher_output" || fail "SessionStart 훅 검사: matcher 없는 등록을 정상으로 판정함"
 # compact 를 포함한 대안 목록 matcher 는 등록으로 인정한다
 jq '.hooks.SessionStart[0].matcher = "resume|compact"' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
 bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET" | grep -q 'WARN' && fail "SessionStart 훅 검사: compact 를 포함한 matcher 인데 WARN 발생"
-echo "[OK] 5e. SessionStart(compact) 훅 미등록·잘못된 matcher 안내 + settings.json 불변"
+# 같은 이벤트·스크립트의 matcher 별 항목은 각각 본다 — PreToolUse feature_native_agent.sh 의 SubagentHandback 항목만 빠진 설치본도 안내한다
+jq '.hooks.PreToolUse |= map(select(.matcher != "SubagentHandback"))' "$SOURCE_ROOT/.claude/settings.json" > "$COMPACT_HOOK_TARGET/.claude/settings.json"
+handback_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$COMPACT_HOOK_TARGET")"
+grep -q 'PreToolUse 에 feature_native_agent.sh 가 있지만 matcher "SubagentHandback" 로 실행되는 항목이 없습니다' <<< "$handback_output" || fail "PreToolUse 훅 검사: SubagentHandback matcher 누락을 정상으로 판정함"
+grep -q 'matcher "Agent"\|matcher "SendMessage"' <<< "$handback_output" && fail "PreToolUse 훅 검사: 등록된 Agent·SendMessage matcher 까지 누락으로 보고함"
+grep -q '"matcher": "SubagentHandback"' <<< "$handback_output" && grep -q '수동 병합 필요' <<< "$handback_output" || fail "PreToolUse 훅 검사: 누락된 matcher 에 올바른 항목·수동 병합 안내가 없음"
+echo "[OK] 5e. SessionStart(compact) 훅 미등록·잘못된 matcher 안내, matcher 별 항목 누락 안내 + settings.json 불변"
+
+# ---------- 5f. 기존 settings.json 에 PreCompact 훅 미등록 → 추가 안내(덮어쓰지 않음), settings.json·config.sh 불변 ----------
+PRECOMPACT_TARGET="$SCRATCH/precompact-hook"
+git init -q "$PRECOMPACT_TARGET"
+mkdir -p "$PRECOMPACT_TARGET/.claude"
+jq 'del(.hooks.PreCompact)' "$SOURCE_ROOT/.claude/settings.json" > "$PRECOMPACT_TARGET/.claude/settings.json"
+cp "$PRECOMPACT_TARGET/.claude/settings.json" "$SCRATCH/precompact-settings.before"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$PRECOMPACT_TARGET" > /dev/null || fail "PreCompact 훅 검사: 첫 설치 실패"
+cp "$PRECOMPACT_TARGET/.claude/skills/feature/config.sh" "$SCRATCH/precompact-config.before"
+precompact_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$PRECOMPACT_TARGET")"
+grep -q 'PreCompact 에 precompact.sh 미등록' <<< "$precompact_output" || fail "PreCompact 훅 검사: 미등록 상태를 조용히 정상으로 보고함"
+grep -qF '"command": "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/precompact.sh"' <<< "$precompact_output" || fail "PreCompact 훅 검사: 추가할 항목이 안내되지 않음"
+grep -q '수동 병합 필요' <<< "$precompact_output" || fail "PreCompact 훅 검사: 수동 병합 필요로 마무리되지 않음"
+grep -q 'SessionStart 에\|UserPromptSubmit 에\|PreToolUse 에' <<< "$precompact_output" && fail "PreCompact 훅 검사: 등록된 다른 훅까지 미등록으로 보고함"
+cmp -s "$PRECOMPACT_TARGET/.claude/settings.json" "$SCRATCH/precompact-settings.before" || fail "PreCompact 훅 검사: 기존 settings.json 을 수정함"
+cmp -s "$PRECOMPACT_TARGET/.claude/skills/feature/config.sh" "$SCRATCH/precompact-config.before" || fail "PreCompact 훅 검사: 기존 config.sh 를 수정함"
+[ -x "$PRECOMPACT_TARGET/.claude/skills/feature/scripts/hooks/precompact.sh" ] || fail "PreCompact 훅 검사: 훅 스크립트가 설치되지 않음/실행권한 없음"
+echo "[OK] 5f. PreCompact 훅 미등록 안내 + settings.json·config.sh 불변"
+
+# ---------- 5g. 기존 settings.json 에 PostToolUse(Bash) tool-output 훅 미등록 → 추가 안내(덮어쓰지 않음), settings.json·config.sh 불변 ----------
+TOOL_OUTPUT_TARGET="$SCRATCH/tool-output-hook"
+git init -q "$TOOL_OUTPUT_TARGET"
+mkdir -p "$TOOL_OUTPUT_TARGET/.claude"
+jq '.hooks.PostToolUse |= map(select(.matcher != "Bash"))' "$SOURCE_ROOT/.claude/settings.json" > "$TOOL_OUTPUT_TARGET/.claude/settings.json"
+cp "$TOOL_OUTPUT_TARGET/.claude/settings.json" "$SCRATCH/tool-output-settings.before"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TOOL_OUTPUT_TARGET" > /dev/null || fail "tool-output 훅 검사: 첫 설치 실패"
+cp "$TOOL_OUTPUT_TARGET/.claude/skills/feature/config.sh" "$SCRATCH/tool-output-config.before"
+tool_output_hook_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TOOL_OUTPUT_TARGET")"
+grep -q 'PostToolUse 에 tool-output.sh 미등록' <<< "$tool_output_hook_output" || fail "tool-output 훅 검사: 미등록 상태를 조용히 정상으로 보고함"
+grep -qF '"command": "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/tool-output.sh"' <<< "$tool_output_hook_output" && grep -qF '"matcher": "Bash"' <<< "$tool_output_hook_output" \
+  || fail "tool-output 훅 검사: 추가할 항목(matcher Bash)이 안내되지 않음"
+grep -q '수동 병합 필요' <<< "$tool_output_hook_output" || fail "tool-output 훅 검사: 수동 병합 필요로 마무리되지 않음"
+grep -q 'feature_native_agent.sh 미등록\|feature_native_wake.sh 미등록\|PreCompact 에' <<< "$tool_output_hook_output" && fail "tool-output 훅 검사: 등록된 다른 훅까지 미등록으로 보고함"
+cmp -s "$TOOL_OUTPUT_TARGET/.claude/settings.json" "$SCRATCH/tool-output-settings.before" || fail "tool-output 훅 검사: 기존 settings.json 을 수정함"
+cmp -s "$TOOL_OUTPUT_TARGET/.claude/skills/feature/config.sh" "$SCRATCH/tool-output-config.before" || fail "tool-output 훅 검사: 기존 config.sh 를 수정함"
+[ -x "$TOOL_OUTPUT_TARGET/.claude/skills/feature/scripts/hooks/tool-output.sh" ] || fail "tool-output 훅 검사: 훅 스크립트가 설치되지 않음/실행권한 없음"
+echo "[OK] 5g. PostToolUse(Bash) tool-output 훅 미등록 안내 + settings.json·config.sh 불변"
 
 # ---------- 6. .gitignore 중복 방지 ----------
 duplicate_count="$(grep -c '^\.agent-work/$' "$TARGET/.gitignore")"

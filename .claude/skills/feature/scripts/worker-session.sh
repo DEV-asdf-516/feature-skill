@@ -104,6 +104,7 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
   local journal="$WORK_DIR/worker-session.json" sid_file="$WORK_DIR/.session-$FEATURE_WORKER_SESSION"
   local handoff="$WORK_DIR/worker-handoff.json"
   local threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" observed next="" u old_gen new_gen fp settings_json=""
+  local WORKER_ROTATION_COST_DECISION=""   # worker_rotation_cost_gate 가 채운다(동적 범위) — 비용 교체일 때만 값이 있다
   case "$threshold" in ''|*[!0-9]*) env_error "WORKER_SESSION_ROTATE_INPUT_TOKENS 가 정수가 아님: '$threshold'";; esac
   [ "$threshold" -gt 0 ] || return 0
   local cli ledger nledger; cli="$(role_cli WORKER)" || return 0
@@ -129,12 +130,19 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
       [ "$mode" = recheck ] || log "[WARN] 세션 교체 판단 보류 — unit $1 generation $gen 의 native 워커 호출 $(printf '%s' "$ev" | jq -r '.rows')건에서 유효한 컨텍스트 관측이 없다(임의 추정 없이 세션 유지)"
       return 0
     fi
-    [ "$(printf '%s' "$ev" | jq -r '.hit')" = true ] || return 0
-    basis="$(printf '%s' "$ev" | jq -r --arg u "$1" --arg g "$gen" --arg r "$ratio" --arg t "$threshold" --arg c "$cap" '
-      "context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit " + $u + " generation " + $g + " 호출 " + (.rows | tostring) + "건) " + (.trigger.tokens | tostring) + "tok ≥ "
-      + (.trigger as $tr | [$tr.reasons[] | if . == "ratio" then "비율 " + $r + "(창 " + ($tr.context_window | tostring) + "tok)"
-                                             elif . == "fixed_threshold" then "고정 임계치 " + $t + "tok(창 크기 관측 불가 — 비율 미적용)"
-                                             else "native 절대 상한 " + $c + "tok" end] | join(" · "))')"
+    if [ "$(printf '%s' "$ev" | jq -r '.hit')" = true ]; then
+      basis="$(printf '%s' "$ev" | jq -r --arg u "$1" --arg g "$gen" --arg r "$ratio" --arg t "$threshold" --arg c "$cap" '
+        "context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit " + $u + " generation " + $g + " 호출 " + (.rows | tostring) + "건) " + (.trigger.tokens | tostring) + "tok ≥ "
+        + (.trigger as $tr | [$tr.reasons[] | if . == "ratio" then "비율 " + $r + "(창 " + ($tr.context_window | tostring) + "tok)"
+                                               elif . == "fixed_threshold" then "고정 임계치 " + $t + "tok(창 크기 관측 불가 — 비율 미적용)"
+                                               else "native 절대 상한 " + $c + "tok" end] | join(" · "))')"
+    else
+      # 임계치 결과 = 유지. 비용 정책이면 같은 경계에서 비용 비교를 한 번 더 한다 — 교체가 아니면 유지 그대로다
+      worker_rotation_cost_gate "${site:-$1}" "$gen" || return 0
+      ev="$(printf '%s' "$ev" | jq -c --argjson d "$WORKER_ROTATION_COST_DECISION" \
+        '.trigger = {tokens:$d.inputs.C, label:null, reasons:["cost"], context_window:null, context_window_source:null}')" || env_error "세션 교체 판단: 비용 교체 근거 구성 실패"
+      basis="$(worker_rotation_cost_basis)"
+    fi
     hit=1
   else
     # 이 unit 에서 이 프로세스가 실제로 부른 마지막 워커 호출의 행만 본다 — 재개(워커 미호출)나 label 부재면 이전 unit 값을 재사용하지 않고 유지
@@ -173,7 +181,11 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
       [ "$observed" -ge "$threshold" ] && hit=1
     fi
   fi
-  [ "$hit" -eq 1 ] || return 0
+  if [ "$hit" -ne 1 ]; then
+    # claude CLI·codex 의 임계치 결과 = 유지. 비용 정책이면 같은 경계에서 비용 비교를 한 번 더 한다
+    worker_rotation_cost_gate "${site:-$1}" "$(jq -r '.generation // 1' "$journal")" || return 0
+    basis="$(worker_rotation_cost_basis)"
+  fi
   if [ "$mode" = followup ]; then next="$site"
   else for u in $(unit_ids); do unit_done_valid "$u" || { next="$u"; break; }; done
   fi
@@ -198,10 +210,11 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     # 교체 기록(저널 rotations 항목) — 아래 저널 세대 갱신과 같은 쓰기로 붙는다. claude CLI·codex 는 entry 가 null 이라 저널 결과가 기존과 같다
     entry="$(printf '%s' "$ev" | jq -c --argjson from "$old_gen" --argjson to "$new_gen" --arg last "$1" --arg next "$next" --arg a "$agent" \
       --argjson t "$threshold" --arg r "$ratio" --argjson c "$cap" --arg now "$(date '+%FT%T%z')" --arg mode "$mode" \
-      --argjson src "${settings_json:-null}" '
+      --argjson src "${settings_json:-null}" --argjson cost "${WORKER_ROTATION_COST_DECISION:-null}" '
       {from_generation:$from, to_generation:$to, last_completed_unit:$last, next_unit:$next, agent_id:$a, reasons:.trigger.reasons,
        boundary:(if $mode == "followup" then "followup" else "unit" end)}
       + (if $mode == "followup" then {next_site:$next} else {} end)
+      + (if $cost == null then {} else {cost_decision:$cost} end)
       + {thresholds:{rotate_input_tokens:$t, context_ratio:($r | tonumber), native_max_context_tokens:$c}, thresholds_source:$src,
        observed:{context_peak:.peak.tokens, context_peak_label:.peak.label, context_last_turn:.last.context_last_turn,
                  context_window:.trigger.context_window, context_window_source:.trigger.context_window_source,
@@ -237,6 +250,91 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
       " [설정 " + ([.settings | to_entries[] | select(.value.value != null) | "\(.key)=\(.value.value)(\(.value.source))"] | join(" ")) + ", config \(.config_file)]"' 2>/dev/null)" || settings_note=""
   fi
   log "Feature Worker 세션 교체 예약: $basis — generation $new_gen, $from_where fresh $cli 세션(계약 문서·context 색인 재주입)$settings_note"
+}
+
+# ---------- 비용 기반 교체(WORKER_SESSION_ROTATE_POLICY=cost) — 모델·LLM 호출 없음 ----------
+# 정책 설정 형식 검사: 워커 호출 전 게이트(ensure_feature_worker_session)와 판단 시점(native 재실행 pass 는 호출 전 게이트를 거치지 않는다)에서 부른다.
+worker_rotation_policy_check() {
+  case "${WORKER_SESSION_ROTATE_POLICY:-threshold}" in threshold|cost) ;; *) env_error "WORKER_SESSION_ROTATE_POLICY 는 threshold 또는 cost 여야 한다: '${WORKER_SESSION_ROTATE_POLICY}'";; esac
+  case "${WORKER_SESSION_ROTATE_COST_MARGIN:-0.5}" in ''|*[!0-9.]*|.|*.*.*) env_error "WORKER_SESSION_ROTATE_COST_MARGIN 가 0 이상의 소수가 아님: '${WORKER_SESSION_ROTATE_COST_MARGIN}'";; esac
+  case "${WORKER_SESSION_ROTATE_MIN_CALLS:-3}" in ''|*[!0-9]*) env_error "WORKER_SESSION_ROTATE_MIN_CALLS 가 0 이상의 정수가 아님: '${WORKER_SESSION_ROTATE_MIN_CALLS}'";; esac
+}
+# worker_rotation_cost_decision <unit-or-site> <generation> → stdout JSON {rotate, reason, inputs, ranges, assumptions, keep_estimate, rotate_estimate}
+#   usage.jsonl 의 native WORKER 행(usage_dedup, 거부 실행 exit 43 제외, worker_generation 이 있는 행)만 읽는다. 파일을 쓰지 않는다.
+#   C       = 이 세대의 마지막 context_last_turn
+#   F       = 세대마다 첫 행의 context_first_turn(첫 요청 컨텍스트) — 현재 세대 포함 범위
+#   E       = 세대마다 첫 완료 unit 의 마지막 행 context_last_turn − 그 세대의 F(그 unit 자체 작업도 재탐색으로 센다 — 유지 쪽으로만 치우친다)
+#   R       = 남은 unit 수 × 완료 unit 당 워커 호출 수(최소·최대)
+#   p_read  = 관측 모델의 가격표 cache_read, p_write = 이 세대 추정 행들의 캐시 쓰기 실효 단가(추정 비용에서 입력·캐시 읽기·출력 몫을 뺀 값 ÷ 캐시 쓰기 토큰 —
+#             훅이 5분/1시간 분할로 추정한 값이므로 관측한 분할의 가중 단가와 같다). 단가는 USD / 1M tokens.
+#   교체 = 빠진 값이 없고, 이 세대 호출 ≥ WORKER_SESSION_ROTATE_MIN_CALLS 이고, R_min × (C − F_max − E_max) × p_read > (F_max + E_max) × (p_write − p_read) × (1 + 여유).
+worker_rotation_cost_decision() {
+  local f="$WORK_DIR/usage.jsonl" u done_units='[]' remaining=0 model price='null'
+  for u in $(unit_ids); do
+    if unit_done_valid "$u"; then done_units="$(jq -c --arg u "$u" '. + [$u]' <<< "$done_units")" || return 1
+    else remaining=$((remaining + 1)); fi
+  done
+  model="$( { [ ! -f "$f" ] || jq -R 'fromjson? | objects' "$f"; } \
+    | jq -rs --argjson g "$2" '[.[] | select(.role=="WORKER" and .backend=="claude_native" and .worker_generation==$g) | .model | strings] | last // ""')" || return 1
+  [ -z "$model" ] || price="$(claude_model_pricing "$model")" || price='null'
+  { [ ! -f "$f" ] || jq -R 'fromjson? | objects' "$f"; } | jq -cs --arg at "$1" --argjson g "$2" --argjson done "$done_units" --argjson rem "$remaining" \
+    --argjson p "$price" --arg model "$model" --arg margin "${WORKER_SESSION_ROTATE_COST_MARGIN:-0.5}" --arg min_calls "${WORKER_SESSION_ROTATE_MIN_CALLS:-3}" \
+    --arg basis "${CLAUDE_PRICING_BASIS:-}" "$USAGE_JQ_DEFS"'
+    def rng: if length == 0 then null else {min: min, max: max} end;
+    ($margin | tonumber) as $m | ($min_calls | tonumber) as $mc |
+    (usage_dedup | map(select(.role == "WORKER" and .backend == "claude_native" and (.exit_code // 0) != 43 and (.worker_generation | type) == "number"))) as $w
+    | ($w | map(select(.worker_generation == $g))) as $cur
+    | ([$cur[] | .context_last_turn | numbers] | last) as $C
+    | ($w | group_by(.worker_generation)) as $gens
+    | [$gens[] | .[0].context_first_turn | numbers] as $Fs
+    | [$gens[] | . as $rows | (.[0].context_first_turn | numbers) as $f
+        | ([$rows[] | .unit_id | select(. as $x | $done | any(. == $x))] | first) as $u1 | select($u1 != null)
+        | ([$rows[] | select(.unit_id == $u1) | .context_last_turn | numbers] | last) as $l | select($l != null)
+        | $l - $f] as $Es
+    | [$done[] as $d | [$w[] | select(.unit_id == $d)] | length | select(. > 0)] as $calls
+    | (if ($calls | length) == 0 then null else {min: ($rem * ($calls | min)), max: ($rem * ($calls | max))} end) as $R
+    | [$cur[] | select((.estimated_cost_usd | type) == "number" and (.cache_write | type) == "number" and .cache_write > 0
+                       and (.input_uncached | type) == "number" and (.cache_read | type) == "number" and (.output | type) == "number")] as $sp
+    | (if $p == null or ($sp | length) == 0 then null
+       else (($sp | map(.estimated_cost_usd * 1000000 - .input_uncached * $p.input - .cache_read * $p.cache_read - .output * $p.output) | add)
+             / ($sp | map(.cache_write) | add)) end) as $pw
+    | ($Fs | rng) as $F | ($Es | rng) as $E | ($cur | length) as $n
+    | [if $p == null then "price" else empty end, if $pw == null then "split" else empty end, if $F == null then "F" else empty end,
+       if $E == null then "E" else empty end, if $R == null then "R" else empty end, if $C == null then "C" else empty end] as $missing
+    | (if ($missing | length) > 0 then null else $R.min * ($C - $F.max - $E.max) * $p.cache_read / 1000000 end) as $keep
+    | (if ($missing | length) > 0 then null else ($F.max + $E.max) * ($pw - $p.cache_read) * (1 + $m) / 1000000 end) as $rot
+    | {rotate: (($missing | length) == 0 and $n >= $mc and $keep > $rot),
+       reason: (if ($missing | length) > 0 then "missing(" + ($missing | join(",")) + ") — 임계치 결과(유지)를 그대로 둔다"
+                elif $n < $mc then "too_few_calls — 세대 \($g) 의 워커 호출 \($n)건 < WORKER_SESSION_ROTATE_MIN_CALLS \($mc)"
+                elif $keep > $rot then "cost — 유지 예상 비용이 새 세션 예상 비용(여유 포함)보다 크다"
+                else "keep — 새 세션 예상 비용(여유 포함)이 유지 예상 비용 이상이다" end),
+       inputs: {at: $at, generation: $g, model: (if $model == "" then null else $model end), C: $C, remaining_units: $rem, completed_units: ($done | length),
+                calls_in_generation: $n, p_read: $p.cache_read, p_write: $pw, margin: $m, min_calls: $mc,
+                pricing_basis: (if $p == null then null else $basis end), missing: $missing},
+       ranges: {F: $F, E: $E, R: $R, calls_per_completed_unit: ($calls | rng)},
+       assumptions: ["새 세션 비용은 상한(F_max + E_max)의 캐시 쓰기, 남은 호출은 하한(R_min)으로 잡는다 — 단일 점추정이 아니라 교체를 어렵게 하는 쪽",
+                     "E 는 첫 완료 unit 의 자체 작업까지 재탐색으로 센다(유지 쪽으로만 치우친다)",
+                     "단가는 API 표준 요금 환산(USD / 1M tokens) — 구독 청구액 아님",
+                     "추정치는 관측값으로 계산한 예상이며 실제 다음 세대 비용은 보고서의 worker_generation 별 비용으로 확인한다"],
+       keep_estimate: $keep, rotate_estimate: $rot}'
+}
+# 비용 정책의 경계 판단 한 번: 정책이 cost 일 때만 판단하고 그 결과를 <WORK_DIR>/worker-rotation-decisions.jsonl 에 한 줄 남긴다.
+# 반환 0 = 교체(WORKER_ROTATION_COST_DECISION 에 판단 JSON — 호출자의 동적 범위 변수) / 1 = 유지(정책 threshold 포함).
+worker_rotation_cost_gate() { # unit-or-site generation
+  local d
+  worker_rotation_policy_check
+  [ "${WORKER_SESSION_ROTATE_POLICY:-threshold}" = cost ] || return 1
+  d="$(worker_rotation_cost_decision "$1" "$2")" && [ -n "$d" ] || env_error "세션 교체 비용 판단 실패(usage.jsonl·가격표 읽기)"
+  jq -c --arg now "$(date '+%FT%T%z')" \
+    '{policy: "cost", policy_reason: "WORKER_SESSION_ROTATE_POLICY=cost — 임계치 규칙의 결과가 유지인 경계", outcome: (if .rotate then "rotate" else "keep" end), recorded_at: $now} + .' \
+    <<< "$d" >> "$WORK_DIR/worker-rotation-decisions.jsonl" || env_error "worker-rotation-decisions.jsonl 기록 실패"
+  if [ "$(jq -r '.rotate' <<< "$d")" = true ]; then WORKER_ROTATION_COST_DECISION="$d"; return 0; fi
+  log "비용 기반 세션 교체 판단: 유지 — $(jq -r '.reason' <<< "$d") (기록 $WORK_DIR/worker-rotation-decisions.jsonl)"
+  return 1
+}
+worker_rotation_cost_basis() { # 교체 로그 문구
+  jq -r '"비용 비교(WORKER_SESSION_ROTATE_POLICY=cost, generation \(.inputs.generation)) — 유지 예상 $\(.keep_estimate) > 새 세션 예상 $\(.rotate_estimate)(여유 \(.inputs.margin) 포함, C \(.inputs.C)tok · F \(.ranges.F.min)-\(.ranges.F.max) · E \(.ranges.E.min)-\(.ranges.E.max) · R \(.ranges.R.min)-\(.ranges.R.max))"' \
+    <<< "$WORKER_ROTATION_COST_DECISION"
 }
 
 # native 워커 원장 게이트(모델 0회·읽기 전용): 요청 발행(native_session_begin)과 같은 원장 검사(native_session_ledger_check)를 Feature Worker 세션 전제 확인과
@@ -417,6 +515,7 @@ ensure_feature_worker_session() {
       ''|*[!0-9]*) env_error "WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS 가 정수가 아님: '${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}'";;
     esac
   fi
+  worker_rotation_policy_check   # 교체 정책 설정 형식(모든 backend) — 워커 호출 전에 모델 0회로 멈춘다. 계약 지문에는 들어가지 않는다
   model="$(role_model WORKER)"; effort="$(role_effort WORKER)"
   fp="$(worker_contract_fingerprint)" || env_error "워커 세션 계약 지문 계산 실패 — 워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패"
   if [ ! -f "$journal" ]; then

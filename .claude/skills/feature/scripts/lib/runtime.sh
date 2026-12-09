@@ -217,9 +217,9 @@ load_worker_skills() {
 # 잘림·상한 초과·없는 파일·기준선(worker-baseline.tree) 대비 차이는 표시하고, 자르기 전 원문 전체는 $WORK_DIR/reference-code/<sha12>.txt 에 보관한다.
 REF_MAX_REFS="${REF_MAX_REFS:-8}"
 REF_MAX_LINES="${REF_MAX_LINES:-100}"
-# targeted test 실행 환경에서 빼는 하네스 내부 변수(러너가 export 하는 것 — 설계 4.9). 그 밖의 환경(PATH 등)은 그대로 물려준다.
+# targeted test 실행 환경에서 빼는 하네스 내부 변수(러너가 export 하거나 호출 스택에서 임시로 넘기는 것, native 자동 재개 표식 — 설계 4.9). 그 밖의 환경(PATH 등)은 그대로 물려준다.
 # CLEANUP_GRACE_TICKS 는 넣지 않는다 — bounded_group_run 이 자식에게 정리 예산으로 일부러 넘기는 값이다.
-TARGETED_TEST_UNSET_ENV="FEATURE_PROJECT_ROOT FEATURE_LIVE_TEE FEATURE_ORIGIN_ROOT CLAUDE_PID CONTRACT_FEATURE_ID"
+TARGETED_TEST_UNSET_ENV="FEATURE_PROJECT_ROOT FEATURE_LIVE_TEE FEATURE_NATIVE_DEFER_PRINT FEATURE_ORIGIN_ROOT CLAUDE_PID CONTRACT_FEATURE_ID FEATURE_CONTINUATION_PARENT FEATURE_CONTINUATION_GENERATION RUN_TAG NATIVE_WORKER_SITE TEST_LOG WORKER_CALL_REASON"
 reference_mark_of() { # baseline-tree path from to body → baseline-differs | not-in-baseline | 빈 값(같음·기준선 없음)
   [ -n "$1" ] || return 0
   git cat-file -e "$1:$2" 2>/dev/null || { printf not-in-baseline; return 0; }

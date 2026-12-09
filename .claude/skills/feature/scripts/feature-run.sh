@@ -10,6 +10,9 @@
 #   feature-run.sh --feature <id> --apply-unapproved [--plan] [--resolve-conflict <경로>=feature|source ...] [--accept-merge <merge tree>]
 #   feature-run.sh [--feature <id>] --contract-impact
 #   feature-run.sh [--feature <id>] --contract-draft | --contract-show
+#   feature-run.sh --feature <id> --cost-report [--json]
+#     --cost-report: 읽기 전용 비용 조회(모델·훅·러너 락·파일 쓰기 0) — 자식 호출(usage_summary)과 부모 오케스트레이터(결속 세션 전사를 메모리에서 다시 읽은 값,
+#                 scripts/lib/parent-usage.sh)를 출력한다. --json 이면 JSON 하나. 실행 중에도 쓸 수 있다(원장 parent-usage.jsonl 은 갱신하지 않는다).
 #   feature-run.sh [--feature <id>] --review-resolution <결정 JSON>
 #     --feature : 피처 전용 worktree 를 id 로 결정론적으로 확정(권장, scripts/feature-worktree.sh)
 #     --finalize: DONE 된 피처 worktree 의 결과(B→F delta)를 원본 working tree 에 커밋 없이 3-way 반영하고 worktree·브랜치를 정리.
@@ -135,7 +138,8 @@ SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
 ROOT="$(git rev-parse --show-toplevel)"
 LAUNCH_ROOT="$ROOT"   # 이 실행을 띄운 저장소 루트 — native 자동 재개가 같은 위치에서 같은 피처를 다시 연다
-# 이 실행이 받은(러너가 아래에서 export 로 바꾸기 전의) 환경 — 자동 재개는 수동 재실행과 같은 환경으로 러너를 띄워야 한다(러너 사본의 FEATURE_PROJECT_ROOT 등).
+# 이 실행이 받은(러너가 아래에서 export 로 바꾸기 전의) 환경 — 자동 재개는 수동 재실행과 같은 환경으로 러너를 띄워야 한다(러너 사본의 FEATURE_PROJECT_ROOT 등, 호출 스택의 임시 대입 RUN_TAG 등은 이름 목록 밖이라 지운다).
+LAUNCH_ENV_NAMES_JSON="$(compgen -e | jq -Rsc 'split("\n") | map(select(. != ""))')"
 LAUNCH_ENV_JSON="$(jq -cn --arg pr "${FEATURE_PROJECT_ROOT-}" --arg prs "${FEATURE_PROJECT_ROOT+1}" --arg lt "${FEATURE_LIVE_TEE-}" --arg lts "${FEATURE_LIVE_TEE+1}" \
   --arg dp "${FEATURE_NATIVE_DEFER_PRINT-}" --arg dps "${FEATURE_NATIVE_DEFER_PRINT+1}" --arg cf "${CONTRACT_FEATURE_ID-}" --arg cfs "${CONTRACT_FEATURE_ID+1}" \
   '{FEATURE_PROJECT_ROOT:(if $prs=="1" then $pr else null end), FEATURE_LIVE_TEE:(if $lts=="1" then $lt else null end),
@@ -186,8 +190,12 @@ skill_reference_section() { # file marker — "<from>\t<to>\t<제목 줄>"(펜�
     END { if (n != 1) exit 1; printf "%d\t%d\t%s\n", from, (to ? to : NR), head }
   ' "$1"
 }
-skill_reference_hint() { # status reason [native-range-ok] — 한 줄 출력(없으면 무출력)
-  local names name marker range from to head item items="" ranged=""
+# 세 번째 인자(native-agent.md 절 범위): 0 범위 없음, 1 절 범위, 2 정상 PREPARED — 절 범위 + 출력된 dispatch 를 그대로 수행하고 파일은 다른 state·경고·거부 때만 읽는다는 문구.
+# 출력한 줄은 FEATURE_LAST_REFERENCE 에 남는다 — 종료 결과 블록(feature_result_block)이 같은 줄을 싣는다.
+FEATURE_LAST_REFERENCE=""
+skill_reference_hint() { # status reason [native-range 0|1|2] — 한 줄 출력(없으면 무출력)
+  local names name marker range from to head item items="" ranged="" lead
+  FEATURE_LAST_REFERENCE=""
   names="$(skill_reference_for "$1" "${2:-}")"
   [ -n "$names" ] || return 0
   for name in $names; do
@@ -195,7 +203,7 @@ skill_reference_hint() { # status reason [native-range-ok] — 한 줄 출력(�
       NEED_USER:exit-states-resume.md|NEED_USER:native-agent.md) marker="\`${2:-}\`";;
       ENV_ERROR:exit-states-resume.md) marker='`ENV_ERROR`';;
       NEED_USER:pipeline-contracts.md) marker='(worker stage)';;
-      NATIVE_AGENT_REQUIRED:native-agent.md) if [ "${3:-0}" = 1 ]; then marker='`NATIVE_AGENT_REQUIRED`'; else marker=""; fi;;
+      NATIVE_AGENT_REQUIRED:native-agent.md) if [ "${3:-0}" != 0 ]; then marker='`NATIVE_AGENT_REQUIRED`'; else marker=""; fi;;
       *) marker="";;
     esac
     item="$SKILL_DIR/references/$name"
@@ -206,7 +214,10 @@ skill_reference_hint() { # status reason [native-range-ok] — 한 줄 출력(�
     fi
     items="$items${items:+ , }$item"
   done
-  echo "[SKILL REFERENCE] $1${2:+($2)} — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): $items$ranged$(conventions_read_hint "$1")"
+  lead="다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시)"
+  [ "$1:${3:-0}" != NATIVE_AGENT_REQUIRED:2 ] || lead="위에 출력된 dispatch 를 그대로 한 번 수행한다 — 이 파일은 다른 state·경고·거부 때만 읽는다"
+  FEATURE_LAST_REFERENCE="[SKILL REFERENCE] $1${2:+($2)} — $lead: $items$ranged$(conventions_read_hint "$1")"
+  echo "$FEATURE_LAST_REFERENCE"
 }
 # 문서를 쓰거나 고칠 수 있는 반환(NEED_DOCS 전부, NEED_USER 의 문서 동기화)에는 worktree conventions.md 의 경로를 같은 줄에 싣는다.
 # 러너는 conventions.md 본문을 출력하지 않는다 — 오케스트레이터는 러너를 백그라운드 로그로 돌리거나 출력을 head/grep 으로 줄여 읽고
@@ -217,10 +228,39 @@ conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 �
   [ -n "${CONVENTIONS_FILE:-}" ] && [ -f "$CONVENTIONS_FILE" ] || return 0
   printf ' || [CONVENTIONS] 설계·구현 문서를 쓰거나 고치기 전에 이 파일을 Read 도구로 처음부터 끝까지 직접 읽고 규칙별로 대조한다(세션 기억·이전에 읽은 내용·절 번호 나열로 대신하지 않는다): %s' "$CONVENTIONS_FILE"
 }
+# 실행을 끝내는 모든 종료(env_error·stop_need_*·exit 42·DONE·사용자 수용·finalize·미승인 반영·재승인 거부·예기치 않은 종료)의 마지막 출력:
+# [FEATURE-RESULT v1] 블록(scripts/native-envelope.sh result)과 같은 필드의 <WORK_DIR>/last-result.json. 한 실행에 한 번만 낸다.
+# dispatch 블록은 exit 42 이고 요청이 PREPARED 일 때만 싣는다. 읽기 전용 모드·인자 오류는 부르지 않는다(--apply-unapproved --plan 은 블록만 내고 last-result.json 을 쓰지 않는다). 실패해도 종료 코드·상태는 바꾸지 않는다.
+FEATURE_RESULT_PRINTED=""
+feature_result_block() { # exit_code status reason detail
+  [ -z "$FEATURE_RESULT_PRINTED" ] || return 0
+  FEATURE_RESULT_PRINTED=1
+  local req="" dispatch="" warn=false wt live json
+  if [ "$1" = 42 ] && declare -F native_request_file >/dev/null; then
+    req="$(native_request_file 2>/dev/null)" || req=""
+    if [ -n "$req" ] && [ "$(jq -r '.state' "$req" 2>/dev/null)" = PREPARED ]; then
+      dispatch="$(bash "$SKILL_DIR/scripts/native-envelope.sh" dispatch "$req" 2>/dev/null)" || dispatch=""
+      [ -z "$(jq -r '.agent_definition_written // empty' "$req" 2>/dev/null)" ] || warn=true
+    fi
+  fi
+  # 선언하는 worktree 와 last-result.json 저장 위치는 같다. 피처 worktree 가 아직 있으면 그 worktree, finalize 정리로 사라졌으면 finalize 를 실행한 원본(archive 가 있는 곳).
+  wt="${FEATURE_ROOT:-}"; [ -n "$wt" ] && [ -d "$wt/$WORK_DIR" ] || wt="$(pwd -P)"
+  live="$wt/$WORK_DIR/live.log"; [ -f "$live" ] || live=""
+  json="$(jq -n --argjson rc "$1" --arg s "${2:-}" --arg r "${3:-}" --arg d "${4:-}" --arg wt "$wt" --arg live "$live" --arg ref "$FEATURE_LAST_REFERENCE" \
+      --arg disp "$dispatch" --argjson warn "$warn" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" \
+    '{version:1, finished_at:now, session_id:(if $sid=="" then null else $sid end), exit_code:$rc, status:$s, reason:(if $r=="" then null else $r end), detail:(if $d=="" then null else $d end), worktree:$wt,
+      live_log:(if $live=="" then null else $live end), skill_reference:(if $ref=="" then [] else [$ref] end),
+      dispatch:(if $disp=="" then null else $disp end), dispatch_warning:$warn}')" || return 0
+  # 읽기 전용 계획(--apply-unapproved --plan)은 블록을 출력만 한다 — 영속 상태(last-result.json)를 바꾸지 않는다
+  if [ -d "$wt/$WORK_DIR" ] && [ "${FEATURE_RESULT_NO_PERSIST:-0}" != 1 ]; then
+    { printf '%s\n' "$json" > "$wt/$WORK_DIR/last-result.json.tmp" && mv "$wt/$WORK_DIR/last-result.json.tmp" "$wt/$WORK_DIR/last-result.json"; } 2>/dev/null || true
+  fi
+  printf '%s\n' "$json" | bash "$SKILL_DIR/scripts/native-envelope.sh" result /dev/stdin || true
+}
 
 # ---------- 인자 ----------
 NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""
-APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""
+APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""; COST_REPORT=0; COST_REPORT_JSON=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -231,6 +271,8 @@ while [ $# -gt 0 ]; do
     --finalize) FINALIZE=1;;
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
+    --cost-report) COST_REPORT=1;;
+    --json) COST_REPORT_JSON=1;;
     --reapprove) REAPPROVE=1;;
     --apply-unapproved) APPLY_UNAPPROVED=1;;
     --finalize-diagnose) FINALIZE_DIAGNOSE=1;;
@@ -310,6 +352,21 @@ if [ -n "$CONTRACT_READONLY" ]; then
   exit 0
 fi
 
+# ---------- --feature <id> --cost-report: 읽기 전용 비용 조회 (모델·훅 0회, 러너 락·run-state·원장·바인딩 기록 없음) ----------
+# --contract-show 처럼 기존 worktree 만 찾는다(부트스트랩·live.log·mkdir 없음). 계산은 scripts/lib/parent-usage.sh parent_usage_cost_report 가 한다.
+if [ "$COST_REPORT" = 1 ]; then
+  [ -n "$FEATURE_ID" ] || { echo "[FAIL] --cost-report 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
+  [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$APPLY_UNAPPROVED" = 0 ] && [ "$REAPPROVE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
+    && [ -z "$REVIEW_RESOLUTION_INPUT" ] && [ -z "$CONTRACT_READONLY" ] && [ "$FINALIZE_DIAGNOSE" = 0 ] \
+    || { echo "[FAIL] --cost-report 는 읽기 전용이다 — 다른 동작 옵션과 함께 쓸 수 없다" >&2; exit 1; }
+  source "$SKILL_DIR/scripts/feature-worktree.sh"
+  feature_worktree_locate_readonly "$FEATURE_ID" "$BRANCH" "$WORKTREE" || { echo "[FAIL] --cost-report: 기존 피처 worktree 를 확인하지 못함 (--feature $FEATURE_ID)" >&2; exit 1; }
+  cd "$FEATURE_ROOT"
+  parent_usage_cost_report "$FEATURE_ROOT" "$FEATURE_ID" "$COST_REPORT_JSON"; exit $?
+elif [ "$COST_REPORT_JSON" = 1 ]; then
+  echo "[FAIL] --json 은 --cost-report 와 함께만 쓴다" >&2; exit 1
+fi
+
 # ---------- --feature <id> --finalize-diagnose: 기존 반영 archive 와 지금 원본의 읽기 전용 대조 (모델 0회, 쓰기 0) ----------
 if [ "$FINALIZE_DIAGNOSE" = 1 ]; then
   [ -n "$FEATURE_ID" ] || { echo "[FAIL] --finalize-diagnose 는 --feature <id> 와 함께 쓴다" >&2; exit 1; }
@@ -334,10 +391,11 @@ if [ "$FINALIZE" = 1 ]; then
   source "$SKILL_DIR/scripts/fast-check.sh"
   exec </dev/null
   FINALIZE_ACCEPT_MERGE="$ACCEPT_MERGE"
-  if feature_worktree_finalize "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then skill_reference_hint FINALIZE FINALIZED; exit 0; else rc=$?; fi
+  if feature_worktree_finalize "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then skill_reference_hint FINALIZE FINALIZED; feature_result_block 0 FINALIZE FINALIZED ""; exit 0; else rc=$?; fi
   case "$rc" in
-    2) skill_reference_hint FINALIZE NEED_USER; exit 2;;
-    *) echo "[FAIL] finalize 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨" >&2; skill_reference_hint FINALIZE REJECTED; exit 1;;
+    2) skill_reference_hint FINALIZE NEED_USER; feature_result_block 2 FINALIZE NEED_USER ""; exit 2;;
+    *) echo "[FAIL] finalize 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨" >&2; skill_reference_hint FINALIZE REJECTED
+       feature_result_block 1 FINALIZE REJECTED "finalize 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨"; exit 1;;
   esac
 fi
 # 사용자 수용(리뷰 미승인) 결과의 반영: 정상 finalize 엔진(B/O/F 3-way·임시 index·archive)을 미승인 모드로 쓴다. DONE·approved.fingerprint 를 요구하지도 만들지도 않는다.
@@ -348,10 +406,13 @@ if [ "$APPLY_UNAPPROVED" = 1 ]; then
   source "$SKILL_DIR/scripts/feature-worktree.sh"
   exec </dev/null
   FINALIZE_MODE=unapproved; FINALIZE_PLAN_ONLY="$APPLY_PLAN"; FINALIZE_ACCEPT_MERGE="$ACCEPT_MERGE"; FINALIZE_RESOLVE_CONFLICTS="$RESOLVE_CONFLICTS"
-  if feature_worktree_finalize "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then skill_reference_hint APPLY_UNAPPROVED "$( [ "$APPLY_PLAN" = 1 ] && echo PLAN || echo APPLIED_UNAPPROVED)"; exit 0; else rc=$?; fi
+  FEATURE_RESULT_NO_PERSIST="$APPLY_PLAN"
+  apply_reason="$( [ "$APPLY_PLAN" = 1 ] && echo PLAN || echo APPLIED_UNAPPROVED)"
+  if feature_worktree_finalize "$FEATURE_ID" "$BRANCH" "$WORKTREE"; then skill_reference_hint APPLY_UNAPPROVED "$apply_reason"; feature_result_block 0 APPLY_UNAPPROVED "$apply_reason" ""; exit 0; else rc=$?; fi
   case "$rc" in
-    2) skill_reference_hint APPLY_UNAPPROVED NEED_USER; exit 2;;
-    *) echo "[FAIL] 미승인 반영 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨" >&2; skill_reference_hint APPLY_UNAPPROVED REJECTED; exit 1;;
+    2) skill_reference_hint APPLY_UNAPPROVED NEED_USER; feature_result_block 2 APPLY_UNAPPROVED NEED_USER ""; exit 2;;
+    *) echo "[FAIL] 미승인 반영 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨" >&2; skill_reference_hint APPLY_UNAPPROVED REJECTED
+       feature_result_block 1 APPLY_UNAPPROVED REJECTED "미승인 반영 실패 (--feature $FEATURE_ID) — 원본·worktree 는 위 사유대로 보존됨"; exit 1;;
   esac
 fi
 
@@ -384,7 +445,8 @@ if [ -n "$FEATURE_ID" ]; then
     case "$locate_rc" in
       0) ;;
       2) echo "[FAIL] 재승인 거부 — 피처 worktree 가 없다($FEATURE_WORKTREE_PATH). finalize 로 정리됐거나 시작하지 않은 피처다 — 새 worktree 를 만들지 않는다" >&2
-         skill_reference_hint DONE REAPPROVE_REJECTED; exit 1;;
+         skill_reference_hint DONE REAPPROVE_REJECTED
+         feature_result_block 1 DONE REAPPROVE_REJECTED "피처 worktree 가 없다($FEATURE_WORKTREE_PATH) — 새 worktree 를 만들지 않는다"; exit 1;;
       *) exit 1;;
     esac
   fi
@@ -468,6 +530,15 @@ claim_runner_lock() {
 # native 자동 재개(native-continuation.sh)가 띄운 실행은 락 경합을 75 로 알린다 — 감시자가 환경 오류(1)와 구별해 state 를 다시 보고 기다린다.
 claim_runner_lock || { echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중이거나 시작 중(pid $(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null || echo '기록 중')) — 같은 트리에서 러너를 두 번 돌리지 않는다. pid 없이 남은 락이 확실히 죽은 것이면 $RUNNER_LOCK_DIR 을 직접 지운다" >&2; [ -z "${FEATURE_CONTINUATION_PARENT:-}" ] || exit 75; exit 1; }
 release_runner_lock() { [ "$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$RUNNER_LOCK_DIR"; return 0; }
+# 부모 세션 결속 기록(parent-sessions.jsonl — 부모 오케스트레이터 사용량 귀속의 근거, scripts/lib/parent-usage.sh 가 읽는다). 락을 잡은 실행마다 한 줄, 읽기 전용 미리 보기는 제외.
+# 세션 id 는 이 실행을 띄운 Claude Code 세션의 환경 값이다 — 없으면 기록하지 않는다. 기록 실패는 경고만(실행을 막지 않는다).
+if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$CONTRACT_IMPACT" = 0 ]; then
+  jq -nc --arg sid "$CLAUDE_CODE_SESSION_ID" --arg pid "${CLAUDE_PID:-}" --arg cp "${FEATURE_CONTINUATION_PARENT:-}" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+    --arg kind "$(if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then echo continuation; elif [ "$NEW" = 1 ]; then echo new; elif [ "$NEW_REVIEW_ATTEMPT" = 1 ]; then echo new-review-attempt; elif [ "$FINALIZE" = 1 ]; then echo finalize; else echo run; fi)" \
+    '{session_id: $sid, claude_pid: (if $pid == "" then null else $pid end), kind: $kind,
+      continuation_parent_request_id: (if $cp == "" then null else $cp end), started_at: $at}' >> "$WORK_DIR/parent-sessions.jsonl" \
+    || echo "[WARN] 부모 세션 결속 기록 실패($WORK_DIR/parent-sessions.jsonl) — 이 실행의 부모 사용량 귀속 근거가 빠진다" >&2
+fi
 # 자동 재개로 뜬 실행은 락을 잡은 뒤 재개 대상이 그대로인지 본다 — 감시자의 재개 직전 확인과 락 획득 사이에 다른 실행이 처리했으면 아무것도 하지 않고 75 로 돌려준다.
 if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then
   cont_req="$(jq -r '.request_path // empty' "$WORK_DIR/native-agent/pending.json" 2>/dev/null || true)"
@@ -529,6 +600,7 @@ stop_need_user() { # reason detail
   write_state "$STAGE" NEED_USER "$1" "$2"
   report_usage_on_exit
   skill_reference_hint NEED_USER "$1"
+  feature_result_block 2 NEED_USER "$1" "$2"
   exit 2
 }
 stop_need_docs() {
@@ -536,6 +608,7 @@ stop_need_docs() {
   write_state "$STAGE" NEED_DOCS "$1" "$2"
   report_usage_on_exit
   skill_reference_hint NEED_DOCS "$1"
+  feature_result_block 3 NEED_DOCS "$1" "$2"
   exit 3
 }
 # ---------- native Agent 인계 (scripts/native-agent-bridge.sh) ----------
@@ -557,7 +630,7 @@ native_continuation_arm() {
   # 자동 재개로 띄운 실행이 같은 요청 그대로 다시 42 면 새 감시자를 띄우지 않는다(같은 결과의 반복 재개 금지 — 감시자가 RESUME_NO_PROGRESS 로 남긴다).
   if [ "${FEATURE_CONTINUATION_PARENT:-}" = "$rid" ]; then NATIVE_CONTINUATION_STATUS=no_progress; return 0; fi
   if out="$(bash "$SKILL_DIR/scripts/native-continuation.sh" start --dir "$(native_dir)" --request "$req" --launch-root "$LAUNCH_ROOT" \
-        --runner "$SKILL_DIR/scripts/feature-run.sh" ${FEATURE_ID:+--feature "$FEATURE_ID"} --origin "$LAUNCH_ROOT" --launch-env "$LAUNCH_ENV_JSON" --resume-argv "$RESUME_ARGV_JSON" 2>&1)"; then
+        --runner "$SKILL_DIR/scripts/feature-run.sh" ${FEATURE_ID:+--feature "$FEATURE_ID"} --origin "$LAUNCH_ROOT" --launch-env "$LAUNCH_ENV_JSON" --launch-env-names "$LAUNCH_ENV_NAMES_JSON" --resume-argv "$RESUME_ARGV_JSON" 2>&1)"; then
     NATIVE_CONTINUATION_STATUS=armed
     log "$out"
     return 0
@@ -567,18 +640,20 @@ native_continuation_arm() {
   stop_need_user NATIVE_CONTINUATION_UNAVAILABLE "native 요청 $rid($state)의 자동 재개 감시자를 띄우지 못했다 — dispatch 하지 않는다(요청은 그대로, 모델 호출 0회): $out. 원인을 해소한 뒤 같은 feature-run 명령을 다시 실행한다. 감시 없이 수동 재실행으로 진행하려면 사용자 결정 뒤 FEATURE_NATIVE_CONTINUATION=manual 로 실행한다"
 }
 stop_native_required() {
-  local req state range_ok=0
+  local req state range_ok=0 detail
   native_continuation_arm
   req="$(native_request_file)"; state="$(native_request_field '.state')"
   case "$state" in
     DISPATCHED|RESULT_READY) range_ok=1;;
-    PREPARED) case "$(native_request_field '.agent_definition_written')" in ""|null) range_ok=1;; esac;;
+    PREPARED) case "$(native_request_field '.agent_definition_written')" in ""|null) range_ok=2;; esac;;
   esac
   log "NATIVE_AGENT_REQUIRED (request $(native_request_field '.request_id'), $(native_request_field '.role'), state ${state:-?}): $req"
-  write_state "$STAGE" NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "native Agent 요청 $req — 메인 Claude Code 가 pending.json 의 dispatch 한 줄로 Agent/SendMessage 를 한 번 호출한다(DISPATCHING·DISPATCHED 면 다시 보내지 않는다). 재개: $( [ "$NATIVE_CONTINUATION_STATUS" = armed ] && echo "결과 준비 뒤 자동(감시자)" || echo "같은 명령 재실행(${NATIVE_CONTINUATION_STATUS:-감시 없음})")"
+  detail="native Agent 요청 $req — 메인 Claude Code 가 pending.json 의 dispatch 한 줄로 Agent/SendMessage 를 한 번 호출한다(DISPATCHING·DISPATCHED 면 다시 보내지 않는다). 재개: $( [ "$NATIVE_CONTINUATION_STATUS" = armed ] && echo "결과 준비 뒤 자동(감시자)" || echo "같은 명령 재실행(${NATIVE_CONTINUATION_STATUS:-감시 없음})")"
+  write_state "$STAGE" NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "$detail"
   [ -n "${NATIVE_DISPATCH_PRINTED:-}" ] || native_print_dispatch
   report_usage_on_exit
   skill_reference_hint NATIVE_AGENT_REQUIRED "" "$range_ok"
+  feature_result_block 42 NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "$detail"
   exit 42
 }
 # 하위 루프는 dispatch 안내를 출력하지 않고 42 로 올린다 — 이 프로세스가 감시자를 띄운 뒤에 출력한다(감시 준비 전의 안내로 dispatch 되지 않게).
@@ -591,11 +666,18 @@ native_on_rejected() {
   [ "$1" != NATIVE_AGENT_RESTART_REQUIRED ] || stop_need_user NATIVE_AGENT_RESTART_REQUIRED "$2"
   stop_need_user NATIVE_RESULT_REJECTED "native Agent 결과 불수용 — $1: $2. 자동 재호출·자동 원복·자동 fresh 없음. 요청·캡처: $WORK_DIR/native-agent/ (pending.json, requests/, results/). 그대로 재실행하면 모델 호출 0회로 같은 사유로 멈춘다"
 }
-# 하위 루프의 종료 코드 42/43 을 그대로 올린다(모든 stage 의 case 가 먼저 부른다).
+# 하위 루프의 종료 코드 42/43/44 를 그대로 올린다(모든 stage 의 case 가 먼저 부른다).
+# 44 = 하위 루프가 새 유료 호출 직전에 비용 예산으로 멈췄다(scripts/lib/cost-budget.sh) — 그 기록(cost-budget-stop.json)의 사유로 이 프로세스가 같은 멈춤을 한다.
 native_propagate_rc() { # rc
+  local stop
   case "$1" in
     42) stop_native_required;;
     43) native_on_rejected "$(cut -d: -f1 "$WORK_DIR/native-agent/last-rejection.txt" 2>/dev/null || echo NATIVE_RESULT_REJECTED)" "$(cut -d: -f2- "$WORK_DIR/native-agent/last-rejection.txt" 2>/dev/null | sed 's/^ //')";;
+    44) stop="$WORK_DIR/cost-budget-stop.json"
+        jq -e '(.reason | type) == "string" and (.detail | type) == "string"' "$stop" >/dev/null 2>&1 \
+          || env_error "하위 루프가 비용 예산 멈춤(exit 44)으로 끝났지만 그 기록($stop)을 읽지 못했다"
+        [ "$(jq -r '.status' "$stop")" != ENV_ERROR ] || env_error "$(jq -r '.detail' "$stop")"
+        stop_need_user "$(jq -r '.reason' "$stop")" "$(jq -r '.detail' "$stop")";;
   esac
 }
 env_error() {
@@ -603,18 +685,22 @@ env_error() {
   write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "$*"
   report_usage_on_exit
   skill_reference_hint ENV_ERROR ""
+  feature_result_block 1 ENV_ERROR ENV_ERROR "$*"
   exit 1
 }
 # [Modified: 리뷰 3] 예기치 않은 종료(set -e·시그널 등 명시적 종료 함수를 거치지 않은 경로)에도 비용 보고를 남긴다. 명시적 경로(DONE/stop_need_user/
 # stop_need_docs/env_error)는 이미 report_usage_on_exit 를 불렀고 상태를 기록했으므로, 여기서는 상태가 아직 ENV_ERROR 가 아닐 때만 1회 보고한다(이중 출력 없음).
+# 결과 블록은 명시적 종료가 이미 냈으면 다시 내지 않는다. 동결된(DONE·사용자 수용) 실행의 exit 1 은 재승인 거부·인자 조합 거부다 — 상태를 쓰지 않으므로 블록도 내지 않는다.
 on_unexpected_exit() { # rc
-  jq -e '.status=="ENV_ERROR"' "$STATE" >/dev/null 2>&1 && return 0
-  write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "예기치 않은 종료 (exit $1)"
-  [ -z "${WORK_DIR:-}" ] || report_usage_on_exit
+  if ! jq -e '.status=="ENV_ERROR"' "$STATE" >/dev/null 2>&1; then
+    write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "예기치 않은 종료 (exit $1)"
+    [ -z "${WORK_DIR:-}" ] || report_usage_on_exit
+  fi
+  [ "${STATE_WRITES_FROZEN:-0}" = 1 ] || feature_result_block "$1" ENV_ERROR ENV_ERROR "예기치 않은 종료 (exit $1)"
 }
 # 미리 보기는 어느 종료 경로(preflight 의 env_error·예기치 않은 종료 포함)에서도 run-state·usage-summary 를 쓰지 않는다 —
 # 조회가 DONE 을 ENV_ERROR 로 덮으면 다음 일반 재실행이 DONE 조기 종료를 지나쳐 다시 돈다. 사유는 로그·종료 코드로만 남는다.
-if [ "$CONTRACT_IMPACT" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; fi
+if [ "$CONTRACT_IMPACT" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; feature_result_block() { :; }; fi
 # DONE 피처의 재실행(옵션 없음·--reapprove)은 run-state·usage-summary 를 쓰지 않는다. DONE 분기 앞의 기존 중단점(결정 태그 검사·환경 오류)도
 # stop_need_user·env_error·EXIT trap 으로 상태를 쓰는데, DONE 이 NEED_USER·ENV_ERROR 로 바뀌면 다음 옵션 없는 재실행이 유료 단계로 이어진다.
 # --new 는 산출물을 옮기고 상태를 새로 시작하므로 제외한다. 해제는 reapprove_start 의 review RUNNING 전이만 한다.
@@ -822,6 +908,7 @@ done_approval_fingerprint_warn() {
 reapprove_reject() { # 사유 다음-행동
   echo "[FAIL] 재승인 거부 — $1. $2" >&2
   skill_reference_hint DONE REAPPROVE_REJECTED
+  feature_result_block 1 DONE REAPPROVE_REJECTED "$1. $2"
   exit 1
 }
 reapprove_not_done_warn() { # status
@@ -866,6 +953,7 @@ reapprove_start() {
   if [ "$prev_fp" = "$cur_fp" ]; then
     echo "[reapprove] 승인 지문 유효 — 재승인할 범위 안 변경이 없다(모델 호출 0회)"
     skill_reference_hint DONE ""
+    feature_result_block 0 DONE "" "승인 지문 유효 — 재승인할 범위 안 변경이 없다"
     exit 0
   fi
   # 판정 함수 가운데 all_units_done(.unit-contract 재렌더링)·두 가드(통과 시 비활성화)는 파일을 쓴다 — 거부 전에는 아무것도 쓰이지 않게 사본 위에서만 판정한다.
@@ -929,7 +1017,7 @@ if [ -f "$STATE" ]; then
   if [ "$hinted_status" = DONE ]; then
     [ -z "$REVIEW_RESOLUTION_INPUT" ] || { echo "[FAIL] --review-resolution: 이 피처는 이미 DONE 이다 — 대기 중인 리뷰 결정이 없다(아무것도 바꾸지 않았다)" >&2; exit 1; }
     if [ "$REAPPROVE" = 0 ]; then
-      log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; post_run_report_ensure; skill_reference_hint DONE ""; exit 0
+      log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; post_run_report_ensure; skill_reference_hint DONE ""; feature_result_block 0 DONE "" "이미 DONE"; exit 0
     fi
     reapprove_start; hinted=review
   elif [ "$hinted_status" = USER_ACCEPTED_UNAPPROVED ]; then
@@ -944,7 +1032,7 @@ if [ -f "$STATE" ]; then
       log "[WARN] 사용자 수용 기록이 지금 상태와 맞지 않는다: $ua_why — 이 상태로는 --apply-unapproved 가 거부된다. run-state 는 그대로(모델 0회)"
     fi
     post_run_report_ensure
-    skill_reference_hint USER_ACCEPTED_UNAPPROVED ""; exit 0
+    skill_reference_hint USER_ACCEPTED_UNAPPROVED ""; feature_result_block 0 USER_ACCEPTED_UNAPPROVED "" ""; exit 0
   elif [ "$REAPPROVE" = 1 ]; then
     reapprove_not_done_warn "$hinted_status"
   fi
@@ -1007,6 +1095,7 @@ user_acceptance_run() {
   log "USER_ACCEPTED_UNAPPROVED — $(user_acceptance_summary)"
   post_run_report_ensure
   skill_reference_hint USER_ACCEPTED_UNAPPROVED ""
+  feature_result_block 0 USER_ACCEPTED_UNAPPROVED "" "$ua_detail"
   exit 0
 }
 # ---------- 구현 리뷰 사용자 결정 (scripts/lib/state/review-resolution.sh) — 합의·unit 계약 판정보다 먼저, 모델 호출 0회 ----------
@@ -1733,6 +1822,7 @@ while :; do
       post_run_report_ensure   # DONE 기록 뒤의 회고(모델 호출 0회) — 실패해도 경고만 남기고 DONE(exit 0)은 그대로다
       log "DONE"
       skill_reference_hint DONE ""
+      feature_result_block 0 DONE "" ""
       exit 0;;
 
     *) env_error "알 수 없는 stage: $STAGE";;

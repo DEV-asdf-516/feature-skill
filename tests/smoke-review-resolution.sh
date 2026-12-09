@@ -692,6 +692,9 @@ rc="$(run_runner --feature "$F14" --reapprove)"; [ "$rc" -eq 1 ] && grep -q 'USE
 no_models "14(a)"; [ "$(src14)" = "$O14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 0 ] || fail "14(a): 거부했는데 원본·index·archive 가 바뀜"
 # (b) 수용 뒤 worktree 가 바뀌면 계획부터 거부
 cp "$WT14/src/u02.txt" "$TMP/u02.14"; echo "late edit" >> "$WT14/src/u02.txt"
+# 계획(--plan)은 어떤 종료(0·1)에서도 결과 블록을 출력만 하고 last-result.json 을 쓰지 않는다 — 피처 worktree 와 원본(pwd 대체 위치) 모두
+lr14() { local f; for f in "$WT14/.agent-work/last-result.json" "$PWD/.agent-work/last-result.json"; do if [ -f "$f" ]; then shasum -a 256 "$f"; else echo "none $f"; fi; done; }
+LR14="$(lr14)"
 rc="$(run_runner --feature "$F14" --apply-unapproved --plan)"; [ "$rc" -eq 1 ] && grep -q '사용자 수용 기록이 지금 worktree 와 맞지 않음' "$TMP/run.log" || fail "14(b): 수용 뒤 바뀐 worktree 를 거부하지 않음 ($rc)"
 cp "$TMP/u02.14" "$WT14/src/u02.txt"
 # (b2) 처리 중인 native 요청이 남아 있으면 거부(R45)
@@ -719,6 +722,8 @@ rc="$(run_runner --feature "$F14" --apply-unapproved --plan)"
   || { cat "$TMP/run.log"; fail "14(c): 계획 출력이 없거나 병합 결과 차이를 보이지 않음 ($rc)"; }
 MERGE14="$(sed -n 's/^  병합 결과 R \([0-9a-f]*\) .*/\1/p' "$TMP/run.log")"; [ -n "$MERGE14" ] || fail "14(c): 계획에 merge tree 가 없음"
 [ "$(src14)" = "$O14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 0 ] || fail "14(c): 계획이 원본·index·archive 를 바꿈"
+grep -qF '[FEATURE-RESULT v1] exit=0 status=APPLY_UNAPPROVED reason=PLAN' "$TMP/run.log" && [ "$(lr14)" = "$LR14" ] \
+  || fail "14(c): 계획이 결과 블록을 내지 않거나 last-result.json 을 썼음(읽기 전용 위반): $(lr14) / 전: $LR14"
 # (d) 병합 결과에 대한 사용자 결정 없이 반영 → APPLY_MERGE_UNVERIFIED(2), 아무것도 쓰지 않음 / 다른 tree 를 지정해도 같음
 rc="$(run_runner --feature "$F14" --apply-unapproved)"; [ "$rc" -eq 2 ] && grep -q 'APPLY_MERGE_UNVERIFIED' "$TMP/run.log" || fail "14(d): 검사 안 한 병합 결과를 결정 없이 반영하려 함 ($rc)"
 rc="$(run_runner --feature "$F14" --apply-unapproved --accept-merge "$O14")"; [ "$rc" -eq 2 ] && grep -q '지금 병합 결과가 아니다' "$TMP/run.log" || fail "14(d): 다른 tree 를 지정한 결정이 거부되지 않음 ($rc)"
