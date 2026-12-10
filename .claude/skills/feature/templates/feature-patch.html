@@ -9,6 +9,7 @@
 :root{color-scheme:light dark;--bg:light-dark(#ffffff,#16181c);--ink:light-dark(#16181c,#e8eaee);--mute:light-dark(#5c636e,#9aa1ad);--line:light-dark(#e3e6ea,#2c3038);--card:light-dark(#f6f7f9,#1d2026);--add:light-dark(#1a7f37,#4ac26b);--del:light-dark(#cf222e,#ff7b72);--addbg:light-dark(#e6f6ea,#12261a);--delbg:light-dark(#fdecee,#2d1517);--acc:light-dark(#0b5d63,#5cc5cc)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans KR",system-ui,sans-serif;overflow-x:clip}
 .band{padding:clamp(24px,4vw,48px) max(5vw,16px);max-width:1100px;margin:0 auto}
 h1{font-size:clamp(28px,5vw,40px);line-height:1.05;margin:0 0 8px;text-wrap:balance}
@@ -56,6 +57,7 @@ summary::-webkit-details-marker{display:none}
   </div>
   <div class="bar">
     <button class="primary" id="copy-all" type="button">patch 전체 복사</button>
+    <button id="download" type="button" data-filename="__DOWNLOAD__" hidden>patch 파일 다운로드</button>
     <a class="btn" href="patch.txt">원문 열기 (patch.txt)</a>
   </div>
   <p class="status" id="status" role="status">patch 를 불러오는 중…</p>
@@ -68,10 +70,27 @@ summary::-webkit-details-marker{display:none}
   const status = document.getElementById('status');
   const filesEl = document.getElementById('files');
   let raw = '';
+  let patchBlob = null;
   const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const copy = async (text, label) => {
     try { await navigator.clipboard.writeText(text); status.textContent = label + ' 복사됨'; }
     catch (e) { status.textContent = '복사가 막혔다 — 원문 열기에서 직접 선택해 복사한다'; }
+  };
+  const downloadButton = document.getElementById('download');
+  const enableDownload = async () => {
+    const downloads = window.claude ? await window.claude.use('downloads') : null;
+    if (!downloads) return;
+    downloadButton.addEventListener('click', async () => {
+      try {
+        await downloads.save({filename: downloadButton.dataset.filename, data: patchBlob});
+        status.textContent = downloadButton.dataset.filename + ' 저장을 시작했다';
+      } catch (e) {
+        if (e.code === 'declined') { status.textContent = '다운로드를 취소했다'; return; }
+        if (e.code === 'rate_limited') { status.textContent = '다운로드 확인 창이 이미 열려 있거나 요청이 잦다 — 잠시 뒤 다시 누른다'; return; }
+        status.textContent = '다운로드가 막혔다(' + e.code + ') — patch 전체 복사나 원문 열기를 쓴다';
+      }
+    });
+    downloadButton.hidden = false;
   };
   const split = txt => {
     const parts = txt.split(/^(?=diff --git )/m).filter(p => p.startsWith('diff --git '));
@@ -111,7 +130,9 @@ summary::-webkit-details-marker{display:none}
     });
   };
   document.getElementById('copy-all').addEventListener('click', () => raw ? copy(raw, 'patch 전체') : (status.textContent = '아직 불러오는 중이다'));
-  fetch('patch.txt').then(r => { if (!r.ok) throw new Error(r.status); return r.text(); }).then(txt => {
+  fetch('patch.txt').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(buf => {
+    patchBlob = new Blob([buf]);
+    const txt = new TextDecoder().decode(buf);
     raw = txt;
     const list = split(txt);
     const add = list.reduce((s, f) => s + f.add, 0), del = list.reduce((s, f) => s + f.del, 0);
@@ -120,6 +141,7 @@ summary::-webkit-details-marker{display:none}
     document.getElementById('m-del').textContent = '−' + del;
     render(list);
     status.textContent = `불러옴 — ${list.length}개 파일. 파일을 누르면 diff 가 펼쳐진다`;
+    enableDownload().catch(() => {});
   }).catch(e => { status.textContent = 'patch.txt 를 불러오지 못했다(' + e.message + ') — 원문 열기를 쓴다'; });
 }
 </script>

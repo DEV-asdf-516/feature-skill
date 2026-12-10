@@ -90,9 +90,10 @@ sha="$(sha256_stdin < "$out/patch.txt")"
 title="feature $id patch"
 
 jq -Rrs --arg title "$title" --arg sub "$summary" --arg files "$n_files" --arg add "$n_add" --arg del "$n_del" \
-   --arg base "${base:0:7}" --arg origin "$origin" --arg sha "$sha" --arg bytes "$bytes" '
+   --arg base "${base:0:7}" --arg origin "$origin" --arg sha "$sha" --arg bytes "$bytes" --arg download "feature-$id.patch.txt" '
   gsub("__TITLE__"; $title | @html) | gsub("__SUB__"; $sub | @html) | gsub("__FILES__"; $files) | gsub("__ADD__"; $add)
-  | gsub("__DEL__"; $del) | gsub("__BASE__"; $base | @html) | gsub("__ORIGIN__"; $origin | @html) | gsub("__SHA__"; $sha) | gsub("__BYTES__"; $bytes)' \
+  | gsub("__DEL__"; $del) | gsub("__BASE__"; $base | @html) | gsub("__ORIGIN__"; $origin | @html) | gsub("__SHA__"; $sha) | gsub("__BYTES__"; $bytes)
+  | gsub("__DOWNLOAD__"; $download | @html)' \
   "$FEATURE_SKILL_DIR/templates/feature-patch.html" > "$out/index.html"
 
 jq -n --arg feature "$id" --arg title "$title" --arg origin "$origin" --arg base "$base" --arg feat "$feat" --arg sha "$sha" \
