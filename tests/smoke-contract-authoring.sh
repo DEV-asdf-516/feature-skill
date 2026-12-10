@@ -24,7 +24,7 @@
 #   B3. change_refs·DELEGATED 소유 규칙과 decision-spread·closure / B4. 초안·미리 보기·디자이너 candidate·저장된 계약 게이트의 같은 진단
 #   B5. 구현 계약을 쓰는 반환의 [SKILL REFERENCE] 줄에 계약 작성 계획(contract-plan.json) 경로·요약(design_pass·B4 의 plan_line), 만들 수 없으면 unavailable
 #   B6. impl 합의 에스컬레이션(ASK_USER·DEADLOCK·MAX_ROUNDS)의 참조 줄에 계획이 있고 design 합의 에스컬레이션에는 없다
-#   F1~F4. 프로젝트 계약 preflight(CONTRACT_PREFLIGHT_CMD): 생성 파일 커버리지·API 시그니처·주석 규칙 위반 거부, 실행 오류·읽기 전용 위반, PASS·UNKNOWN 수용과 기록, 재사용 조건·게이트 누락
+#   F1~F4. 프로젝트 계약 preflight(CONTRACT_PREFLIGHT_CMD): 생성 파일 커버리지·API 시그니처·주석 규칙 위반 거부, 실행 오류·읽기 전용 위반, PASS·UNKNOWN 수용과 기록, 직전 기록 재사용 없음·게이트 누락
 #   F5. 디자이너 candidate 의 preflight 실행 오류를 러너가 NEED_USER 로 전하고, 고친 뒤 디자이너 0회로 수용
 #   V1. 첫 버전 1 초안·버전 내려가기 거부 / V2. 버전 1 design PASS 재사용 / V3. 버전 1 IMPL 의 초안·완료 unit·열린 gap 이어가기
 # =============================================================
@@ -676,21 +676,22 @@ expect2 "F3 설계 초안" 3 IMPL_DOCS_MISSING
 [ "$(ran)" = 0 ] && grep -q '\[contract-preflight\] 생략(SKIPPED): stage DESIGN' "$TMP/run.log" && [ ! -e "$AW/contract-preflight" ] || fail "F3: 설계 초안에서 preflight 가 실행됨"
 pass "F3: 생성 파일이 정상 검사 대상이면 그대로 수용(제외 없음), UNKNOWN 은 수용하되 기록·로그에 UNKNOWN, 설계 초안은 SKIPPED — 수용마다 1회, 모델 호출 수 종전 그대로"
 
-# F4. 재사용 조건과 게이트 누락 — 게이트 직접 호출
+# F4. 재사용 없음과 게이트 누락 — 게이트 직접 호출
 gate() { ( cd "$WT" && source "$LOADER2" && source "$P2/.claude/skills/feature/scripts/fast-check.sh" && eval "${2:-:}" && contract_preflight_gate IMPL "$1" "$TMP/gate.diags" ) > "$TMP/gate.log" 2>&1; echo $?; }
 reruns() { # 이름 기대-반환 기대-실행-수 candidate [설정 대입]
   local rc; : > "$PF/calls"; : > "$TMP/gate.diags"; rc="$(gate "$4" "${5:-}")"; [ "$rc" = "$2" ] && [ "$(ran)" = "$3" ] || { cat "$TMP/gate.log" >&2; fail "F4 $1: 반환 $2·실행 $3회 기대, 실제 $rc·$(ran)"; }
 }
 fc canon "$TMP/pf.json" > "$TMP/c1.json"; jq '.units[0].goal = "Another goal."' "$TMP/pf.json" > "$TMP/case.json"; fc canon "$TMP/case.json" > "$TMP/c2.json"
-mode unknown; reruns '첫 실행' 0 1 "$TMP/c1.json"; reruns '같은 입력' 0 0 "$TMP/c1.json"
-grep -q '재실행하지 않음.*UNKNOWN' "$TMP/gate.log" && grep -q '| UNKNOWN NEEDS_CODE' "$TMP/gate.log" || fail "F4: 다시 쓴 UNKNOWN 기록이 UNKNOWN 으로 보이지 않음"
+mode unknown; reruns '첫 실행' 0 1 "$TMP/c1.json"; reruns '같은 입력' 0 1 "$TMP/c1.json"
+# 하네스가 볼 수 없는 입력(작업 트리 밖의 도구)이 바뀌어도 직전 통과로 넘어가지 않는다
+mode ok; reruns '외부 입력 변경 전' 0 1 "$TMP/c1.json"; mode signature; reruns '외부 입력 변경' 1 1 "$TMP/c1.json"; mode unknown
 reruns '후보 변경' 0 1 "$TMP/c2.json"; reruns '제한 시간 변경' 0 1 "$TMP/c2.json" 'CONTRACT_PREFLIGHT_TIMEOUT_SEC=61'
 reruns '계획 변경' 0 1 "$TMP/c2.json" 'CONTRACT_PREFLIGHT_TIMEOUT_SEC=61; LINT_POLICY_PATHS=config'
 echo more >> "$WT/src/a.txt"; reruns '작업 트리 변경' 0 1 "$TMP/c2.json" 'CONTRACT_PREFLIGHT_TIMEOUT_SEC=61; LINT_POLICY_PATHS=config'
 echo signature > "$PF/mode"; reruns '명령 변경' 1 1 "$TMP/c2.json" 'CONTRACT_PREFLIGHT_CMD="$CONTRACT_PREFLIGHT_CMD # v2"'; reruns '위반은 다시 실행' 1 1 "$TMP/c2.json" 'CONTRACT_PREFLIGHT_CMD="$CONTRACT_PREFLIGHT_CMD # v2"'
 step() { ( cd "$WT" && source "$LOADER2" && CONTRACT_PREFLIGHT_CMD="$1" && contract_preflight_step IMPL "$TMP/c1.json" "$TMP/gate.diags" ) > "$TMP/gate.log" 2>&1; echo $?; }
 [ "$(step ' ')" = 0 ] && [ "$(step true)" = 2 ] && grep -q '검사 없이 수용하지 않는다' "$TMP/gate.log" || fail "F4: 게이트 없는 실행이 미설정=생략·설정=환경 오류가 아님"
-pass "F4: PASS·UNKNOWN 기록은 후보·작업 트리·명령·제한 시간·계획이 모두 같을 때만 재사용, 위반은 다시 실행, 설정됐는데 게이트가 없으면 환경 오류"
+pass "F4: 직전 기록이 PASS·UNKNOWN 이고 추적되는 입력이 모두 같아도 다시 실행(외부 도구만 바뀐 위반을 잡는다), 설정됐는데 게이트가 없으면 환경 오류"
 
 # F5. 디자이너 candidate 의 실행 오류 — 러너 경유
 pf_ready pfc; mode revised; : > "$MOCK_STATE/block"

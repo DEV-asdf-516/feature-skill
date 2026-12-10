@@ -261,7 +261,7 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 `CONTRACT_PREFLIGHT_CMD` 는 구현 **계약**을 검사하는 프로젝트 명령이다. 하네스가 알 수 없는 것(생성 파일이 활성 검사마다 어떻게 처리되는지, 가정한 API·타입이 실제와 맞는지 등)을 프로젝트가 필요한 만큼만 검사한다. 하네스는 아래 봉투만 해석하고 언어·라이브러리·린터 규칙을 갖지 않으며, 어떤 파일도 스스로 검사에서 제외하지 않는다.
 
 - **언제.** stage IMPL 후보(오케스트레이터 초안·디자이너 candidate)가 구조·소유권 검사를 모두 통과한 뒤, 수용 직전에 한 번. 워커 진입 게이트·unit 검사·리뷰·최종 검증에서는 돌지 않는다. `--contract-impact` 는 실행하지 않고 `NOT RUN`(미설정이면 `SKIPPED`)으로 보인다.
-- **재사용.** 직전 기록이 PASS·UNKNOWN 이고 후보·작업 트리·index·기준 tree·명령·제한 시간·계획 지문이 모두 같을 때만 다시 실행하지 않는다.
+- **재사용 없음.** 수용할 때마다 다시 실행한다. 명령이 읽는 gitignore 된 의존성과 외부 도구 버전은 지문에 담을 수 없어서, 추적되는 입력이 같아도 직전 통과를 다시 쓰지 않는다.
 - **입력.** worktree 루트에서 실행하고 환경 변수를 준다: `CONTRACT_PREFLIGHT_CONTRACT`(후보 계약 canonical JSON) · `CONTRACT_PREFLIGHT_BASE_TREE`(`operation` 판정의 기준 git tree) · `CONTRACT_PREFLIGHT_PLAN`(계약 작성 계획) · `CONTRACT_PREFLIGHT_ROOT` · `CONTRACT_PREFLIGHT_RESULT`(결과를 쓸 경로).
 - **결과.** `{"version":1,"items":[{"status":"PASS|FAIL|UNKNOWN","code":"…","message":"…","record_id":"DEC-003","path":"src/x","check":"FAST_CHECK_CMD"}]}`. `record_id`·`path`·`check` 는 선택이고, FAIL·UNKNOWN 항목은 `record_id` 나 `path` 가 있어야 한다. `items` 는 비어도 된다.
 - **읽기 전용.** 제한 시간은 `CONTRACT_PREFLIGHT_TIMEOUT_SEC`. 실행 전후의 작업 트리와 index 를 비교하며, 바뀌어도 원복하지 않고 이전 내용으로 돌아오기 전에는 다시 실행하지 않는다. 임시 산출물은 작업 트리 밖에 둔다.
@@ -281,10 +281,11 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 절차는 `references/exit-states-resume.md` 의 "사용자 답 기록" 이다. 여기는 입력과 기록의 계약이다.
 
 - **입력 JSON.** `version`(1) · `feature_id` · `event` · `answers[]`. 모르는 필드는 거부한다.
-  `event`: `kind` `DOC_GAP`(워커·리뷰 gap) 또는 `ESCALATION`(합의 blocker, `target` `design`|`impl` 필수), `fingerprint` 는 질문과 함께 출력된 값.
+  `event`: `kind` `DOC_GAP`(워커·리뷰 gap) 또는 `ESCALATION`(합의 blocker, `target` `design`|`impl` 필수), `fingerprint` 는 질문과 함께 출력된 값(그 대기 하나의 식별자 — 체크포인트를 만들 때 발급한 `event_id`·피처 worktree·기록 시각·발생 위치·계약 입력·질문·선택지에 결속된다. 같은 계약으로 `--new` 를 시작해도 값이 달라 이전 입력은 거부된다. 범위 확장 요청의 `gap_impl_fingerprint` 와 다른 값이다).
   `answers[]`: `key` · `answer`(사용자의 실제 답) · 선택 `source_kind`(기본 `ASK_USER_QUESTION`, 사용자가 메시지로 답했으면 `USER_MESSAGE`) · `scope_extension`(unit 워커 gap 에서 사용자가 승인한 `[{unit, paths}]`) · `replaces`(그 key 에 이미 다른 답이 있을 때 그 UD id).
 - **러너가 채우는 것.** `question`·`options` 는 체크포인트 원문 그대로, `scope` 는 gap 이면 `impl`·에스컬레이션이면 `target`, `link`·`id`·`recorded_at` 도 러너가 정한다. 질문에 경로나 설명을 끼워 넣지 않는다.
 - **범위 확장.** `scope_extension` 은 `doc-gap-scope-extension.json` 의 `unit_files` 와 unit 별 경로 집합으로 같아야 한다. 한쪽만 있거나 다르면 두 목록을 보이고 거부한다. 기록이 확장을 적용하지는 않는다.
+- **source 불변.** `DOC_GAP` 은 작업 트리가 gap 발생 시점과 같을 때만 기록한다(일반 실행의 `DOC_GAP_SOURCE_CHANGED` 와 같은 검사).
 - **원자성.** 러너 락을 잡고, 입력 전체가 맞을 때만 모든 답을 한 번의 rename 으로 원장에 넣는다. 같은 답의 재전송은 추가하지 않고, 다른 답은 `replaces` 가 현재 UD id 와 같을 때만 새 줄로 더한다(마지막 답이 유효하다).
 - **하지 않는 것.** 모델 호출, 초안 수용, 합의 통과, gap 해결, `run-state.json`·`last-result.json`·체크포인트 변경. 러너에 질문이 없는 새 결정과 `REVIEW_ESCALATION`(`--review-resolution`)은 받지 않는다.
 

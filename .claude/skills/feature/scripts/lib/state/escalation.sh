@@ -44,14 +44,15 @@ _user_escalation_journal_prefix_sha() { # n → 원장 앞 n 줄(각 줄 끝 개
 user_escalation_record() { # target reason review round
   local f n; f="$(user_escalation_file "$1")"; n="$(contract_journal_lines)"
   [ -f "$3" ] && jq -e '(.blocking_issues|length)>0' "$3" >/dev/null 2>&1 || return 1
-  local fp_editable fp_upstream fp_input fp_frozen fp_stage
+  local fp_editable fp_upstream fp_input fp_frozen fp_stage event_id
+  event_id="$(new_invocation_id)" && [ -n "$event_id" ] || return 1
   fp_editable="$(consensus_editable_fingerprint "$1")" && fp_upstream="$(consensus_upstream_fingerprint "$1")" && fp_input="$(consensus_pass_fingerprint "$1")" \
     && fp_frozen="$(_user_escalation_frozen_hash "$1")" && fp_stage="$(_user_escalation_stage_docs_hash "$1")" || return 1
   jq -n --argjson v "$USER_ESCALATION_VERSION" --arg target "$1" --arg reason "$2" --arg review "$3" --arg round "$4" --slurpfile r "$3" \
     --arg sha "$(sha256_stdin < "$3")" --argjson cv "$VALIDATOR_CONTRACT_VERSION" --argjson ckv "$CONSENSUS_CHECKPOINT_VERSION" \
     --arg editable "$fp_editable" --arg upstream "$fp_upstream" --arg input "$fp_input" \
-    --arg frozen "$fp_frozen" --arg stage "$fp_stage" --arg dl "$n" --arg dh "$(_user_escalation_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" \
-    '{version:$v, target:$target, reason:$reason, next_step:"WAITING_USER", review:$review, review_sha256:$sha, round:($round|tonumber),
+    --arg eid "$event_id" --arg frozen "$fp_frozen" --arg stage "$fp_stage" --arg dl "$n" --arg dh "$(_user_escalation_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" \
+    '{version:$v, event_id:$eid, target:$target, reason:$reason, next_step:"WAITING_USER", review:$review, review_sha256:$sha, round:($round|tonumber),
       contract_version:$cv, checkpoint_version:$ckv,
       issues:[$r[0].blocking_issues[] | {id, tag:("escalation=" + .id), action, category, evidence_type,
         question:(if .user_question != "" then .user_question else .minimum_contract_needed end), options, basis_refs, conflict_refs, code_refs,

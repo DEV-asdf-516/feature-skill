@@ -195,9 +195,14 @@ wait_phase() { # rid regex name [timeout-sec]
   done
 }
 SUP_PIDS_FILE="$TMP/supervisor-pids"; : > "$SUP_PIDS_FILE"
-note_supervisor() { jq -r '.supervisor.pid // empty' "$(rec_of "$1")" >> "$SUP_PIDS_FILE" 2>/dev/null || true; }
-cleanup_supervisors() { local p; while IFS= read -r p; do [ -z "$p" ] || kill "$p" 2>/dev/null; done < "$SUP_PIDS_FILE" 2>/dev/null; return 0; }
-supervisors_alive() { local p n=0; while IFS= read -r p; do [ -z "$p" ] || ! kill -0 "$p" 2>/dev/null || n=$((n + 1)); done < "$SUP_PIDS_FILE"; echo "$n"; }
+# pid 는 감시자가 끝난 뒤 다른 프로세스가 다시 쓸 수 있다 — 시작 시각까지 같을 때만 그 감시자로 본다
+note_supervisor() { jq -r '.supervisor | select(.pid != null and (.lstart // "") != "") | "\(.pid) \(.lstart)"' "$(rec_of "$1")" >> "$SUP_PIDS_FILE" 2>/dev/null || true; }
+same_supervisor() { [ -n "$1" ] && [ -n "$2" ] && [ "$(ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//')" = "$2" ]; } # pid lstart
+cleanup_supervisors() { local p l; while read -r p l; do ! same_supervisor "$p" "$l" || kill "$p" 2>/dev/null; done < "$SUP_PIDS_FILE" 2>/dev/null; return 0; }
+supervisors_alive() { local p l n=0; while read -r p l; do ! same_supervisor "$p" "$l" || n=$((n + 1)); done < "$SUP_PIDS_FILE"; echo "$n"; }
+printf '%s %s\n' "$$" 'Thu Jan  1 00:00:00 1970' > "$SUP_PIDS_FILE"; cleanup_supervisors
+[ "$(supervisors_alive)" = 0 ] || fail "감시자 정리: 같은 pid 를 다시 쓰는 다른 프로세스를 감시자로 봄"
+: > "$SUP_PIDS_FILE"
 post_payload() { # rid → 그 요청의 dispatch 를 실행한 PostToolUse 페이로드(깨우기 훅 입력)
   local r; r="$ND/requests/$1.json"
   jq -n --arg tool "$( [ "$(jq -r '.session_intent' "$r")" = RESUME ] && echo SendMessage || echo Agent)" --arg line "$(jq -r '.dispatch_line' "$r")" --arg sid "${2:-sess-main}" \
@@ -373,7 +378,9 @@ kill "$fake_claude"; wait "$fake_claude" 2>/dev/null
 wait_phase "$r" STOPPED "C6/세션 종료" 10; [ "$(outcome_of "$r")" = OWNER_SESSION_GONE ] || fail "C6(R14): 세션 종료 뒤 감시가 OWNER_SESSION_GONE 이 아님: $(outcome_of "$r")"
 # R09 감시자 상실: SIGKILL(정리 기회 없음) → 깨우기 훅·다음 입력 알림이 SUPERVISOR_LOST 를 알린다
 RUN_MODE=auto run; wait_phase "$r" WAIT_NATIVE "C6/상실 전"; note_supervisor "$r"
-kill -9 "$(jq -r '.supervisor.pid' "$(rec_of "$r")")"
+read -r sup_pid sup_lstart <<< "$(tail -n 1 "$SUP_PIDS_FILE")"
+[ "$sup_pid" = "$(jq -r '.supervisor.pid' "$(rec_of "$r")")" ] && same_supervisor "$sup_pid" "$sup_lstart" || fail "C6/상실 전: 끝낼 프로세스(pid $sup_pid)가 기록된 감시자가 아님"
+kill -9 "$sup_pid"
 sleep 2.2
 FEATURE_WAKE_STALE_SEC=1 "$WAKE" < <(post_payload "$r") 2> "$TMP/wake-lost.err"; wrc=$?
 [ "$wrc" = 2 ] && grep -q '사라졌다' "$TMP/wake-lost.err" || fail "C6(R09): 깨우기 훅이 감시자 상실을 알리지 않음 (rc $wrc): $(cat "$TMP/wake-lost.err")"

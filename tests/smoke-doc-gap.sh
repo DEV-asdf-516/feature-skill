@@ -179,12 +179,13 @@ plan_line() { # 이름 — gap 반환의 [SKILL REFERENCE] 줄에 계약 작성 
     && jq -e '.kind == "contract-plan" and .binding.contract_stage == "IMPL"' .agent-work/contract-plan.json >/dev/null || { tail -5 "$TMP/run.log"; fail "$1: gap 반환의 참조 줄에 계약 작성 계획이 없음"; }
 }
 
+event_fp() { bash -c "source $LOADER; _decision_record_event DOC_GAP" | jq -r .fingerprint; } # 지금 대기의 이벤트 식별자
 guide_once() { # 이름 event-kind key 답 — detail 의 기록 명령·입력이 정확히 한 번이고 손으로 원장 줄을 붙이라는 지시가 없다. 답(<답>)을 채운 입력을 $TMP/guide.json 에 남긴다
   local d; d="$(jq -r .detail .agent-work/run-state.json)"
   [ "$(grep -oF -- '--record-decision <입력 파일>' <<< "$d" | grep -c .)" = 1 ] && [ "$(grep -oF '입력: {"version":1' <<< "$d" | grep -c .)" = 1 ] || fail "$1: detail 의 기록 명령·입력이 한 번이 아님: $d"
   ! grep -qE 'USER_DECISION ?\(scope|한 줄로 붙이|"type":"USER_DECISION"' "$TMP/run.log" .agent-work/run-state.json || fail "$1: 손으로 원장 줄을 붙이라는 지시가 남음"
   sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' <<< "$d" | jq -c --arg a "$4" '.answers[].answer = $a' > "$TMP/guide.json"
-  jq -e --arg k "$2" --arg key "$3" --arg fp "$(jq -r .gap_impl_fingerprint .agent-work/doc-gap-resume.json)" '.event == {kind:$k, fingerprint:$fp} and [.answers[].key] == [$key]' "$TMP/guide.json" >/dev/null || fail "$1: 채운 입력이 다름: $(cat "$TMP/guide.json")"
+  jq -e --arg k "$2" --arg key "$3" --arg fp "$(event_fp)" '.event == {kind:$k, fingerprint:$fp} and [.answers[].key] == [$key]' "$TMP/guide.json" >/dev/null || fail "$1: 채운 입력이 다름: $(cat "$TMP/guide.json")"
 }
 record_guide() { # 이름 — 채운 입력이 그대로 기록된다(모델 0회)
   local rc=0; : > "$MOCK_LOG"; bash "$RUN" --record-decision "$TMP/guide.json" > "$TMP/rec.log" 2>&1 || rc=$?
@@ -590,10 +591,22 @@ reset_tree; printf 'DOCGAP' > "$MOCK_STATE/review-next"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "O: 전제 실패"
 grep -q '"type":"USER_DECISION"' "$TMP/run.log" .agent-work/run-state.json && fail "O: 안내가 손으로 채울 원장 줄을 출력함"
 jq -r .detail .agent-work/run-state.json | sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' | jq -c '.answers[0].answer = "Map 사전 인덱스"' > "$TMP/o.json"
-jq -e --arg fp "$(gap .gap_impl_fingerprint)" '.event == {kind:"DOC_GAP", fingerprint:$fp} and [.answers[].key] == ["R-01"]' "$TMP/o.json" >/dev/null || fail "O: detail 의 입력이 채워져 있지 않음: $(cat "$TMP/o.json")"
+jq -e --arg fp "$(event_fp)" '.event == {kind:"DOC_GAP", fingerprint:$fp} and [.answers[].key] == ["R-01"]' "$TMP/o.json" >/dev/null || fail "O: detail 의 입력이 채워져 있지 않음: $(cat "$TMP/o.json")"
 jq '.answers[0].scope_extension = [{unit:"01-intake", paths:["src/x.txt"]}]' "$TMP/o.json" > "$TMP/o-ext.json"
 : > "$MOCK_LOG"; bash "$RUN" --record-decision "$TMP/o-ext.json" > "$TMP/rec.log" 2>&1; rc=$?
 [ "$rc" -eq 3 ] && grep -q 'unit 워커 gap 의 답에만' "$TMP/rec.log" && [ ! -f .agent-work/decisions.jsonl ] || fail "O: 리뷰 gap 의 scope_extension 이 거부되지 않음 ($rc)"
+# 기록 시각·질문까지 같아도 따로 발급된 이벤트면 이전 입력을 받지 않는다
+cp .agent-work/doc-gap-resume.json "$TMP/o-ev.json"; jq -e '.event_id | type == "string" and . != ""' "$TMP/o-ev.json" >/dev/null || fail "O: 체크포인트에 event_id 가 없음"
+jq '.event_id = "another-event"' "$TMP/o-ev.json" > .agent-work/doc-gap-resume.json
+bash "$RUN" --record-decision "$TMP/o.json" > "$TMP/rec.log" 2>&1; rc=$?
+[ "$rc" -eq 3 ] && grep -q 'event.fingerprint 가 이 대기의 것이 아니다' "$TMP/rec.log" && [ ! -f .agent-work/decisions.jsonl ] || { cat "$TMP/rec.log"; fail "O: event_id 만 다른 대기에 이전 입력이 기록됨 ($rc)"; }
+cp "$TMP/o-ev.json" .agent-work/doc-gap-resume.json
+# 대기 중 source 가 바뀌면 답을 받지 않고(원장 불변·자동 원복 없음), 되돌리면 같은 입력을 받는다
+cp src/u01.txt "$TMP/o-u01.txt"; echo "대기 중 변경" >> src/u01.txt; cp .agent-work/doc-gap-resume.json "$TMP/o-ck.json"
+bash "$RUN" --record-decision "$TMP/o.json" > "$TMP/rec.log" 2>&1; rc=$?
+[ "$rc" -eq 3 ] && grep -q 'gap 발생 시점 tree' "$TMP/rec.log" && [ ! -f .agent-work/decisions.jsonl ] && cmp -s .agent-work/doc-gap-resume.json "$TMP/o-ck.json" && [ "$(tail -1 src/u01.txt)" = "대기 중 변경" ] \
+  || { cat "$TMP/rec.log"; fail "O: source 가 바뀐 대기에 답이 기록되거나 상태를 바꿈 ($rc)"; }
+cp "$TMP/o-u01.txt" src/u01.txt
 bash "$RUN" --record-decision "$TMP/o.json" > "$TMP/rec.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(gap .next_step)" = WAITING_USER ] && [ "$(reason)" = REVIEW_DOC_GAP ] || { cat "$TMP/rec.log"; fail "O: 기록 실패 또는 상태 변경 ($rc)"; }
 jq -e --slurpfile ck .agent-work/doc-gap-resume.json '.link == {kind:"REVIEW_ISSUE", key:"R-01"} and .scope == "impl" and .question == $ck[0].gaps[0].question and .options == $ck[0].gaps[0].options' .agent-work/decisions.jsonl >/dev/null \
@@ -601,7 +614,7 @@ jq -e --slurpfile ck .agent-work/doc-gap-resume.json '.link == {kind:"REVIEW_ISS
 contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 R-01
 rc="$(run_runner)"; [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "O: 기록한 답 + DEC 반영 뒤 DONE 기대, 실제 $rc/$(reason)"; }
 no_reconsensus O
-pass "O: 리뷰 gap 답을 detail 의 입력으로 기록(link REVIEW_ISSUE·질문 원문) → DEC 반영 → review-gap 워커 → DONE"
+pass "O: 리뷰 gap 답을 detail 의 입력으로 기록(link REVIEW_ISSUE·질문 원문), 대기 중 바뀐 source 위의 기록은 거부 → DEC 반영 → review-gap 워커 → DONE"
 
 rm -rf "$TMP"
 echo "smoke-doc-gap: 전부 통과"

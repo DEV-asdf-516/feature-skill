@@ -35,6 +35,8 @@
 #  29~31(goal 71 R54). F 통과·M 실패(충돌 없는 결합 회귀) → FINALIZE_MERGE_FAILED, 검사는 격리 사본에서만 / 검사 불가 M → FINALIZE_MERGE_UNVERIFIED, --accept-merge <M> 뒤에만 반영 /
 #      M 검사 PASS → 반영·merge_verification 증거, 피처 worktree 의 gitignore 의존성은 symlink
 #  32(goal 71 R57). --finalize-diagnose — 반영 archive(정상·수동)와 지금 원본을 읽기 전용 대조(APPLIED_INTACT / FEATURE_DELTA_PRESENT / NOT_APPLIED / UNDETERMINED)
+#  35. 병합 결과 검사 사본에 스킬 런타임 빌드 산출물(bin·.runtime-gen-*·스킬 저장소의 rust/target)은 링크하지 않는다
+#  36. 그 빌드 경로가 아직 없어도 검사가 만든 것이 피처 worktree 에 쓰이지 않는다
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -799,6 +801,37 @@ rc="$(diagnose f25)"
   || { cat "$TMP/diag-f25.log"; fail "사례34: 원본에서 빠진 한글 경로를 없음으로 진단하지 않음 (exit $rc)"; }
 echo "설계" > "src/설계.md"
 pass "사례34: --finalize-diagnose 가 한글 경로를 literal 로 대조(빠진 설계.md → 없음·UNDETERMINED)"
+
+# ===== 사례 35: 스킬 소스 저장소의 빌드 산출물은 검사 사본에 링크하지 않는다 — 검사가 바꿔도 피처 worktree 의 것은 그대로다 =====
+commit_all "f25"
+printf 'rust/target/\n' >> .gitignore; mkdir -p rust/crates/feature-contract && echo '[package]' > rust/crates/feature-contract/Cargo.toml; commit_all "rust"
+build_output() { bash -c "source '$LOADER'; runtime_artifact_build_output \"\$@\"" _ "$@"; }
+for p in .claude/skills/feature/bin .claude/skills/feature/.runtime-gen-0a1b rust/target; do build_output "$SRC" "$p" || fail "사례35: $p 를 빌드 산출물로 보지 않음"; done
+! build_output "$TMP" rust/target && ! build_output "$SRC" node_modules || fail "사례35: 다른 프로젝트의 의존성을 빌드 산출물로 봄"
+rc="$(run_feature f26)"; [ "$rc" = 3 ] || fail "사례35: bootstrap exit 3 기대, 실제 $rc"
+WT_F26="$WORK/proj-feature-f26"; echo "f26" > "$WT_F26/src/b.txt"; echo "dep" > "$WT_F26/ignored.log"; mkdir -p "$WT_F26/rust/target"; echo "real" > "$WT_F26/rust/target/tool"
+mkdir -p "$WT_F26/.claude/skills/feature/bin" "$WT_F26/.claude/skills/feature/.runtime-gen-0a1b" "$WT_F26/.claude/skills/other"; echo "real" > "$WT_F26/.claude/skills/feature/bin/tool"; echo "keep" > "$WT_F26/.claude/skills/feature/local.md"; echo "keep" > "$WT_F26/.claude/skills/other/x"; mark_done "$WT_F26"
+echo "opt26" > src/a.txt
+set_test_cmd 'test "$(cat ignored.log)" = dep && test ! -e rust/target && mkdir -p rust/target && echo stub > rust/target/tool && f=.claude/skills/feature && test ! -e $f/bin && test ! -e $f/.runtime-gen-0a1b && test "$(cat $f/local.md .claude/skills/other/x | paste -sd, -)" = keep,keep && mkdir $f/bin && echo stub > $f/bin/tool'
+rc="$(run_finalize f26)"; rec26="$(latest_record f26)"
+[ "$rc" = 0 ] && [ "$(cat src/b.txt)" = f26 ] && jq -e '.merge_verification | .status == "PASS" and (.environment | (.build_outputs_not_linked | sort) == [".claude/skills/feature/.runtime-gen-0a1b", ".claude/skills/feature/bin", "rust/target"] and (.ignored_inputs_symlinked_from_feature_worktree | index("ignored.log") and (index("rust/target") | not)))' "$rec26" >/dev/null \
+  || { cat "$TMP/fin-f26.log"; fail "사례35: 빌드 산출물이 링크됐거나 일반 의존성이 빠짐 (exit $rc)"; }
+cp "$TMP/cfg.saved" "$CFG"
+pass "사례35: 병합 결과 검사 — 스킬 런타임 빌드 산출물은 .claude/ 가 통째로 ignored 여도 링크 제외·기록, 일반 gitignore 의존성은 종전대로 링크"
+
+# ===== 사례 36: 피처 worktree 에 아직 없는 빌드 경로 — 검사가 새로 만들어도 링크를 따라 피처 worktree 에 쓰이지 않는다 =====
+commit_all "f26"
+rc="$(run_feature f27)"; [ "$rc" = 3 ] || fail "사례36: bootstrap exit 3 기대, 실제 $rc"
+WT_F27="$WORK/proj-feature-f27"; echo "f27" > "$WT_F27/src/b.txt"; mark_done "$WT_F27"
+[ -f "$WT_F27/.claude/settings.json" ] && [ ! -e "$WT_F27/.claude/skills" ] || fail "사례36: 전제 — .claude 는 있고 스킬 디렉터리는 없어야 한다"
+echo "opt27" > src/a.txt
+# 성공하면 worktree 가 정리되므로 검사 명령 안에서 피처 worktree 를 본다
+set_test_cmd "test -f .claude/settings.json && mkdir -p .claude/skills/feature/bin && echo stub > .claude/skills/feature/bin/tool && test ! -e '$WT_F27/.claude/skills'"
+rc="$(run_finalize f27)"
+[ "$rc" = 0 ] && [ "$(cat src/b.txt)" = f27 ] && [ "$(jq -r '.merge_verification.status' "$(latest_record f27)")" = PASS ] \
+  || { cat "$TMP/fin-f27.log"; fail "사례36: 검사가 만든 빌드 산출물이 피처 worktree 에 쓰임 (exit $rc)"; }
+cp "$TMP/cfg.saved" "$CFG"
+pass "사례36: 아직 없는 스킬 빌드 경로를 검사가 만들어도 사본 안에만 생김, 같은 .claude 의 다른 파일은 그대로 보임"
 
 [ ! -s "$MODEL_LOG" ] || fail "모델 CLI 가 호출됨(이 스모크는 0회여야 한다): $(cat "$MODEL_LOG")"
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"

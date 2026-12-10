@@ -21,7 +21,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 합의 단계의 blocker(`ASK_USER`·`DEADLOCK`·`MAX_ROUNDS`)와 구현 중 gap(`UNDECIDED`·`REVIEW_DOC_GAP`)의 사용자 답은 이 명령으로 원장 `decisions.jsonl` 에 기록한다.
 
 1. 러너 출력·detail 끝의 `입력:` 뒤 JSON 을 그대로 복사한다. event 의 kind·target·지문(`fingerprint`)과 답 없는 key 가 이미 채워져 있다.
-2. `<답>` 을 사용자가 실제로 정한 답으로 바꿔 파일로 저장한다. 사용자가 답하지 않은 항목은 `answers` 에서 뺀다(나중에 같은 명령으로 기록한다). 러너도 오케스트레이터도 사용자 대신 답하지 않는다.
+2. `<답>` 을 사용자가 실제로 정한 답으로 바꿔 `.agent-work/` 아래 파일로 저장한다(작업 트리에 두면 source 가 바뀐 것으로 보아 gap 의 답을 받지 않는다). 사용자가 답하지 않은 항목은 `answers` 에서 뺀다(나중에 같은 명령으로 기록한다). 러너도 오케스트레이터도 사용자 대신 답하지 않는다.
 3. `feature-run.sh --feature <id> --record-decision <입력 파일>` 을 실행한다.
 4. 결정을 계약 초안으로 반영하고 일반 실행을 한다(reason 절의 안내대로).
 
@@ -186,6 +186,7 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 ### `DECISION_INPUT_INVALID` — exit 3 `NEED_DOCS`
 
 `--record-decision` 의 입력을 기록하지 않았다. 원장·체크포인트·`run-state.json` 은 그대로이고 모델 호출도 없다. detail 에 틀린 점이 모두 나온다 — 입력 파일을 고쳐 같은 명령을 다시 실행한다(형식은 위 "사용자 답 기록").
+`event.fingerprint` 가 이 대기의 것이 아니면 다른 질문에 받은 답이다. 지문만 바꿔 내지 말고 옵션 없이 러너를 실행해 새 질문과 입력을 받은 뒤 사용자에게 확인한다. source worktree 가 gap 발생 시점과 다르면 입력이 아니라 작업 트리를 확인한다(`DOC_GAP_SOURCE_CHANGED` 절).
 
 - 다른 피처, 이미 처리됐거나 대체된 이벤트, 낡은 지문, 전제가 깨진 대기: 일반 실행으로 지금 상태를 다시 받아 거기 출력된 입력을 쓴다. 답을 옮겨 쓰기 전에 질문이 같은지 확인한다.
 - 이벤트에 없는 key·중복 key, 빈 답·플레이스홀더, 모르는 필드: 출력된 입력을 다시 복사해 답만 바꾼다.

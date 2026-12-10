@@ -25,7 +25,8 @@ export CLAUDE_CONFIG_DIR="$TMP/claude-config"; mkdir -p "$CLAUDE_CONFIG_DIR/proj
 HOLDER=""
 cleanup_all() {
   [ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null
-  [ -z "${SUP_PID:-}" ] || kill "$SUP_PID" 2>/dev/null
+  # 감시자가 끝난 뒤 같은 pid 를 받은 다른 프로세스를 끝내지 않는다
+  [ -z "${SUP_PID:-}" ] || [ -z "${SUP_LSTART:-}" ] || [ "$(ps -o lstart= -p "$SUP_PID" 2>/dev/null | sed 's/^ *//; s/ *$//')" != "$SUP_LSTART" ] || kill "$SUP_PID" 2>/dev/null
   return 0
 }
 trap 'cleanup_all; rm -rf "$TMP"' EXIT
@@ -124,7 +125,7 @@ grep -qF "이 세션에 결속된 진행 중 피처" <<< "$o1" && grep -qF -- "-
 bash "$SCRIPTS/native-continuation.sh" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo" --runner "$TMP/repo/$RUN" > "$TMP/cont-start.log" 2>&1 \
   || fail "K2: 감시자 시작 실패: $(cat "$TMP/cont-start.log")"
 wait_rec "$rid1" '.phase == "WAIT_NATIVE"' "K2/감시 시작"
-SUP_PID="$(jq -r '.supervisor.pid' "$(rec_of "$rid1")")"
+SUP_PID="$(jq -r '.supervisor.pid' "$(rec_of "$rid1")")"; SUP_LSTART="$(jq -r '.supervisor.lstart // ""' "$(rec_of "$rid1")")"
 mkdir "$WD/.runner.lock"; sleep 300 & HOLDER=$!; printf '%s\n' "$HOLDER" > "$WD/.runner.lock/pid"
 SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "K2: unit01 dispatch 실패"
 wait_rec "$rid1" '.phase == "RESUMING" and .observed.waiting == "runner_lock"' "K2/락 대기"

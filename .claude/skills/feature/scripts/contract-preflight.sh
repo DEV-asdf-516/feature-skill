@@ -10,6 +10,7 @@
 contract_preflight_configured() { _check_cmd_set "${CONTRACT_PREFLIGHT_CMD:-}"; }
 
 # 두 수용 함수(오케스트레이터 초안·디자이너 candidate)가 차단 진단이 없을 때, 수용 marker 를 쓰기 전에 부른다.
+# 직전 기록은 다시 쓰지 않는다 — 명령이 읽는 gitignore 된 의존성·외부 도구 버전은 지문에 담을 수 없어 "입력이 같다"를 확인할 수 없다.
 # FAIL 항목은 차단 진단으로 diagnostics-file 에 더한다. UNKNOWN 은 통과가 아니지만 수용한다 — 항목을 로그와 기록에 남긴다.
 contract_preflight_gate() { # DESIGN|IMPL candidate.json diagnostics-file → 0 수용 가능 / 1 계약 위반 / 2 환경 오류 / 3 실행 오류(CONTRACT_GATE_DETAIL)
   [ "${CONTRACT_PREFLIGHT_PREVIEW:-0}" != 1 ] || return 0
@@ -29,12 +30,7 @@ contract_preflight_gate() { # DESIGN|IMPL candidate.json diagnostics-file → 0 
   PC_BASE=""; PC_SCOPE=""; PC_RESULT_ENV=1; PC_POST=_contract_preflight_post; PC_RESTORE_GUARD=all
   PC_ENV=("CONTRACT_PREFLIGHT_CONTRACT=$dir/candidate.json" "CONTRACT_PREFLIGHT_BASE_TREE=$base" "CONTRACT_PREFLIGHT_PLAN=$root/$CONTRACT_PLAN_FILE")
   PC_EXTRA="$(jq -nc --arg c "$sha" --arg b "$base" --arg p "$plan_fp" '{candidate_sha256:$c, base_tree:$b, plan_fingerprint:$p}')" || return 2
-  _contract_preflight_reusable || rc=$?
-  case "$rc" in
-    0) echo "[$(date '+%F %T')] [contract-preflight] 재실행하지 않음 — 후보 계약·작업 트리·index·기준 tree·명령·제한 시간·계획이 모두 같은 직전 기록($(jq -r '.status' "$CONTRACT_PREFLIGHT_DIR/last.json"), #$(jq -r '.seq' "$CONTRACT_PREFLIGHT_DIR/last.json"))을 쓴다";;
-    1) rc=0; project_check_run "contract-accept" || rc=$?;;
-    *) return 2;;
-  esac
+  project_check_run "contract-accept" || rc=$?
   case "$rc" in
     0|50) jq -r '.items[] | select(.status == "UNKNOWN") | "  | UNKNOWN \(.code) [\([.record_id, .path, .check] | map(select(. != null)) | join(" · "))]: \(.message)"' "$CONTRACT_PREFLIGHT_DIR/last.json" || return 2;;
     20) jq -c '.items[] | select(.status == "FAIL")
@@ -44,16 +40,6 @@ contract_preflight_gate() { # DESIGN|IMPL candidate.json diagnostics-file → 0 
     30) CONTRACT_GATE_DETAIL="$CHECK_KIND: $CHECK_DETAIL (로그 $CHECK_LOG, 기록 $CHECK_RECORD)"; return 3;;
     *) return 2;;
   esac
-}
-
-# 직전 기록을 다시 쓸 수 있는가 — PASS·UNKNOWN 이고 이번 실행의 입력(PC_*)과 현재 tree·index 가 기록과 모두 같을 때만. 0 예 / 1 아니오 / 2 판정 실패
-_contract_preflight_reusable() {
-  local rec="$CONTRACT_PREFLIGHT_DIR/last.json" tree index
-  [ -f "$rec" ] || return 1
-  tree="$(snapshot_worktree_tree)" && index="$(compute_index_fingerprint)" || return 2
-  jq -e --arg tree "$tree" --arg index "$index" --arg cmd "$PC_CMD" --arg to "$PC_TIMEOUT" --argjson in "$PC_EXTRA" '
-    (.status == "PASS" or .status == "UNKNOWN") and .tree_after == $tree and .index_after == $index and .cmd == $cmd and (.timeout_sec | tostring) == $to
-    and .candidate_sha256 == $in.candidate_sha256 and .base_tree == $in.base_tree and .plan_fingerprint == $in.plan_fingerprint' "$rec" >/dev/null 2>&1 || return 1
 }
 
 # 결과 봉투 해석(엔진의 기본 판정 뒤, 기록 전). 엔진이 실행 오류로 본 것(읽기 전용 위반·타임아웃·그 밖의 종료 코드)은 봉투가 무엇이라 하든 그대로다.

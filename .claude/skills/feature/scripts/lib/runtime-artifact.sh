@@ -23,6 +23,19 @@ runtime_bin() { # name → stdout: 이 프로세스에서 $FEATURE_SKILL_DIR/bin
   fi
 }
 
+runtime_artifact_build_output() { # repo-root 저장소-상대-경로 → 0 이면 스킬 런타임의 빌드 산출물(사본끼리 공유하면 한쪽의 교체가 다른 쪽을 망가뜨린다)
+  case "$2" in
+    .claude/skills/feature/bin|.claude/skills/feature/bin/*|.claude/skills/feature/.runtime-gen-*) return 0;;
+    rust/target|rust/target/*) [ -f "$1/rust/crates/feature-contract/Cargo.toml" ];;   # 스킬 소스 저장소에서만 — 다른 프로젝트의 rust/target 은 그 프로젝트의 의존성이다
+    *) return 1;;
+  esac
+}
+
+runtime_artifact_build_output_parent() { # repo-root 저장소-상대-디렉터리 → 0 이면 그 아래가 빌드 산출물의 자리다(통째로 공유하지 않고 항목별로 나눈다). 아직 없어도 0 이다 — 검사가 새로 만들면 링크를 따라 원본에 쓰인다
+  case ".claude/skills/feature/" in "$2"/*) return 0;; esac
+  [ "$2" = rust ] && [ -f "$1/rust/crates/feature-contract/Cargo.toml" ]
+}
+
 runtime_artifact_sha() { # name → stdout: 마지막으로 통과한 검증이 본 그 실행 파일의 sha256(파일을 다시 읽지 않는다). 이 프로세스에서 $FEATURE_SKILL_DIR/bin 검증이 통과하지 않았으면 1
   local want="$1" name generation
   [ "${_RUNTIME_ARTIFACT_VERIFIED%%$'\n'*}" = "$FEATURE_SKILL_DIR/bin" ] || return 1

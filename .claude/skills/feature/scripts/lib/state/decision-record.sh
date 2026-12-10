@@ -10,15 +10,26 @@
 DECISION_RECORD_STATUS=""   # DECISION_RECORDED | DECISION_UNCHANGED
 DECISION_RECORD_DETAIL=""
 
-_decision_record_event() { # DOC_GAP|ESCALATION [design|impl] → {step, fingerprint, scope, unit_gap, items:[{key, question, options, link_kind}]} (체크포인트가 없거나 포맷이 다르면 빈 출력)
+# event.fingerprint 는 계약 입력 지문이 아니라 이 대기 하나의 식별자다 — 같은 계약으로 --new 를 시작하면 입력 지문이 같아서, 그것만으로는 이전 실행에서 받은 답이 새 질문에 붙는다.
+# 유일성은 체크포인트를 만들 때 발급한 event_id 가 보장한다(기록 시각은 초 단위라 겹칠 수 있다). event_id 가 없는 옛 체크포인트는 null 로 들어가 나머지 재료로 구분한다.
+# 재료는 기록 뒤 바뀌지 않는 값뿐이다(event_id, 피처 worktree 생성 시각, 대기 기록 시각, 발생 위치, 입력 지문, 원장 prefix, 질문·선택지). 같은 대기에서 다시 출력한 입력은 같은 값이다.
+_decision_record_event() { # DOC_GAP|ESCALATION [design|impl] → {step, fingerprint, input_fingerprint, scope, unit_gap, items:[{key, question, options, link_kind}]} (체크포인트가 없거나 포맷이 다르면 빈 출력)
+  local raw created id
+  raw="$(_decision_record_checkpoint "$@")" || return 1
+  [ -n "$raw" ] || return 0
+  created=""; [ ! -f "$WORK_DIR/feature.json" ] || created="$(jq -r '.created_at // ""' "$WORK_DIR/feature.json")" || return 1
+  id="$(jq -cS --arg kind "$1" --arg created "$created" '{kind:$kind, created:$created, scope, origin, input_fingerprint, items}' <<< "$raw" | sha256_stdin)" && [ -n "$id" ] || return 1
+  jq -c --arg id "$id" 'del(.origin) | .fingerprint = $id' <<< "$raw"
+}
+_decision_record_checkpoint() { # _decision_record_event 의 인자 → 식별자를 뺀 이벤트 + origin(대기마다 고정된 값)
   case "$1" in
     DOC_GAP)
       [ -n "$(doc_gap_next_step)" ] || return 0
-      jq -c '{step:.next_step, fingerprint:.gap_impl_fingerprint, scope:"impl", unit_gap:(.origin == "worker" and (.unit_id // "") != ""),
+      jq -c '{step:.next_step, input_fingerprint:.gap_impl_fingerprint, origin:{event_id, recorded_at, origin, unit_id, review, review_sha256, attempt, round, source_tree, journal_lines, journal_prefix_sha256}, scope:"impl", unit_gap:(.origin == "worker" and (.unit_id // "") != ""),
         items:[.gaps[] | {key, question, options:(.options // []), link_kind:(.link_kind // "WORKER_GAP")}]}' "$DOC_GAP_RESUME";;
     ESCALATION)
       [ -n "$(user_escalation_step "$2")" ] || return 0
-      jq -c '{step:.next_step, fingerprint:.escalated.input_fingerprint, scope:.target, unit_gap:false,
+      jq -c '{step:.next_step, input_fingerprint:.escalated.input_fingerprint, origin:{event_id, recorded_at, reason, review, review_sha256, round, journal_lines, journal_prefix_sha256}, scope:.target, unit_gap:false,
         items:[.issues[] | {key:.id, question, options:(.options // []), link_kind:"ESCALATION"}]}' "$(user_escalation_file "$2")";;
   esac
 }
@@ -45,8 +56,8 @@ decision_record_template() { # DOC_GAP|ESCALATION [design|impl]
 decision_record_guide() { # decision_record_template 의 인자 → 명령과 채울 입력을 담은 안내 한 줄(중단 사유·보고문의 끝)
   local fid
   fid="$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)"
-  printf '답 기록: 아래 JSON 의 <답> 을 사용자가 실제로 정한 답으로 바꿔 파일로 저장하고 bash %s/scripts/feature-run.sh%s --record-decision <입력 파일> 을 실행한다(질문·선택지·scope·link·id·시각은 러너가 체크포인트에서 채운다 — 원장 줄을 손으로 만들지 않는다). 입력: %s' \
-    "$FEATURE_SKILL_DIR" "${fid:+ --feature $fid}" "$(decision_record_template "$@")"
+  printf '답 기록: 아래 JSON 의 <답> 을 사용자가 실제로 정한 답으로 바꿔 %s/ 아래 파일로 저장하고 bash %s/scripts/feature-run.sh%s --record-decision <입력 파일> 을 실행한다(질문·선택지·scope·link·id·시각은 러너가 체크포인트에서 채운다 — 원장 줄을 손으로 만들지 않는다). 입력: %s' \
+    "$WORK_DIR" "$FEATURE_SKILL_DIR" "${fid:+ --feature $fid}" "$(decision_record_template "$@")"
 }
 
 # 입력의 형식 검사 → {bad:[사유…], usable:[형식이 맞는 answers 항목…]}. 이벤트·원장과의 대조는 호출자가 한다.
@@ -119,12 +130,13 @@ decision_record_run() { # input-file
       event=""
     else
       [ "$(jq -c '.event.fingerprint' <<< "$input")" = "$(jq -c '.fingerprint' <<< "$event")" ] \
-        || bad="$bad ; event.fingerprint 가 이 대기의 지문($(jq -r '.fingerprint' <<< "$event"))과 다르다 — 다른(이전) 질문을 보고 쓴 입력이다"
+        || bad="$bad ; event.fingerprint 가 이 대기의 것이 아니다 — 다른(이전) 질문을 보고 쓴 입력이다. 지문만 바꿔 다시 내지 말고, 옵션 없이 러너를 실행해 이 대기의 질문과 입력을 새로 받아 사용자에게 확인한다"
       if [ "$kind" = ESCALATION ]; then why="$(user_escalation_premise_violation "$target")"
       else
         why=""
         doc_gap_base_consensus_valid || why="체크포인트의 밑바탕(impl consensus PASS 또는 impl 사용자 수리)이 유효하지 않다"
         _doc_gap_journal_prefix_ok || why="${why:+$why, }원장의 gap 기록 시점까지의 줄이 바뀌었다"
+        doc_gap_source_unchanged || why="${why:+$why, }source worktree 가 gap 발생 시점 tree($(doc_gap_field '.source_tree'))와 다르다(입력 파일을 작업 트리에 저장했으면 $WORK_DIR/ 아래로 옮긴다. 그 밖의 변경은 DOC_GAP_SOURCE_CHANGED 절을 따른다 — 자동 원복 없음)"
       fi
       [ -z "$why" ] || bad="$bad ; 대기 이벤트의 전제가 깨졌다: $why"
     fi
@@ -139,7 +151,7 @@ decision_record_run() { # input-file
     num="$(jq -rs '[.[] | select(.type == "USER_DECISION") | .id | ltrimstr("UD-") | tonumber] | max // 0' "$cand")" || { DECISION_RECORD_DETAIL="원장의 id 를 읽지 못함"; return 1; }
     now="$(date '+%FT%T%z')"
     if [ "$kind" = DOC_GAP ] && [ -f "$DOC_GAP_SCOPE_EXT_FILE" ]; then
-      req_tag="$(jq -r --argjson e "$event" 'select(type == "object" and (.unit_files | type) == "object" and all(.unit_files[]; type == "array") and .gap_impl_fingerprint == $e.fingerprint)
+      req_tag="$(jq -r --argjson e "$event" 'select(type == "object" and (.unit_files | type) == "object" and all(.unit_files[]; type == "array") and .gap_impl_fingerprint == $e.input_fingerprint)
         | .gap_tag as $t | select(any($e.items[]; .key == $t)) | $t' "$DOC_GAP_SCOPE_EXT_FILE" 2>/dev/null)" || req_tag=""
       [ -n "$req_tag" ] || bad="$bad ; 범위 확장 요청($DOC_GAP_SCOPE_EXT_FILE, 목록 $req)의 형식·gap_tag·gap_impl_fingerprint 가 이 대기의 것이 아니다"
     fi

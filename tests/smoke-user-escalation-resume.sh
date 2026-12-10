@@ -149,11 +149,12 @@ waiting() { # name target reason
   no_models "$1"
 }
 
+event_fp() { cfg _decision_record_event ESCALATION "$1" | jq -r .fingerprint; } # target → 지금 대기의 이벤트 식별자
 guided() { # 이름 출력-파일 target 열린-key… — 안내의 기록 명령과 채운 입력이 정확히 한 번, 손으로 원장 줄을 append 하라는 지시 없음
   local name="$1" file="$2" target="$3"; shift 3
   [ "$(grep -oF -- '--record-decision <입력 파일>' "$file" | grep -c .)" = 1 ] && ! grep -qE 'append 한 USER_DECISION|한 줄씩 append|"type":"USER_DECISION"' "$file" || { cat "$file"; fail "$name: 기록 안내가 한 번이 아니거나 손으로 쓰는 지시가 남음"; }
   sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' "$file" > "$TMP/guided.json"
-  jq -e --arg t "$target" --arg fp "$(esc "$target" .escalated.input_fingerprint)" --arg keys "$*" '.event == {kind:"ESCALATION", target:$t, fingerprint:$fp} and ([.answers[].key] | join(" ")) == $keys' "$TMP/guided.json" >/dev/null \
+  jq -e --arg t "$target" --arg fp "$(event_fp "$target")" --arg keys "$*" '.event == {kind:"ESCALATION", target:$t, fingerprint:$fp} and ([.answers[].key] | join(" ")) == $keys' "$TMP/guided.json" >/dev/null \
     || fail "$name: 채운 입력이 다름: $(cat "$TMP/guided.json")"
 }
 
@@ -341,7 +342,7 @@ fresh; verdicts impl ASK2
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(jq -r .reason .agent-work/run-state.json)" = ASK_USER ] || fail "11: 전제(impl ASK_USER) 실패"
 grep -q '"type":"USER_DECISION"' .agent-work/run-state.json "$TMP/run.log" && fail "11: 안내가 손으로 채울 원장 줄을 출력함"
 jq -r .detail .agent-work/run-state.json > "$TMP/detail.txt"; guided 11 "$TMP/detail.txt" impl B-01 B-02; cp "$TMP/guided.json" "$TMP/tpl.json"
-jq -e --arg fp "$(esc impl .escalated.input_fingerprint)" '. == {version:1, feature_id:"smoke-esc", event:{kind:"ESCALATION", target:"impl", fingerprint:$fp}, answers:[{key:"B-01", answer:"<답>"}, {key:"B-02", answer:"<답>"}]}' "$TMP/tpl.json" >/dev/null \
+jq -e --arg fp "$(event_fp impl)" '. == {version:1, feature_id:"smoke-esc", event:{kind:"ESCALATION", target:"impl", fingerprint:$fp}, answers:[{key:"B-01", answer:"<답>"}, {key:"B-02", answer:"<답>"}]}' "$TMP/tpl.json" >/dev/null \
   || fail "11: detail 의 입력에 event·지문·열린 key 가 채워져 있지 않음: $(cat "$TMP/tpl.json")"
 refuse() { # label jq-식 문구
   local before rc; jq -c "$2" "$TMP/both.json" > "$TMP/bad.json"; before="$(frozen_state)"; rc="$(record "$TMP/bad.json")"
@@ -376,7 +377,20 @@ redraft '.approach.decisions[0].contract += " Policy a."'
 rc="$(run_loop impl)"; [ "$rc" -eq 0 ] && [ "$(lstatus)" = USER_RESOLVED ] && [ "$(esc impl '[.answers[].decision] | join(",")')" = "UD-003,UD-002" ] || { tail -10 "$TMP/loop.log"; fail "11: 기록된 답으로 USER_RESOLVED 가 되지 않음 ($rc)"; }
 no_models "11(수리)"
 refuse resolved . '단계 USER_RESOLVED'
-pass "11: --record-decision — detail 의 입력으로 두 blocker 를 함께 기록(질문 원문·선택지), 재전송 추가 없음, 다른 답은 replaces, 전제·지문·대상 불일치 거부, 기록만으로 수리되지 않고 일반 경로가 USER_RESOLVED"
+# 같은 계약·같은 질문으로 처음부터 다시 시작하면 입력 지문은 같지만 다른 대기다 — 이전 실행의 답은 붙지 않고, 새로 출력된 입력만 받는다
+old_input_fp="$(esc impl .escalated.input_fingerprint)"; old_at="$(esc impl .recorded_at)"; cp .agent-work/user-escalation-resume-impl.json "$TMP/old-esc.json"
+fresh; verdicts impl ASK2
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(esc impl .escalated.input_fingerprint)" = "$old_input_fp" ] && [ "$(esc impl .recorded_at)" != "$old_at" ] || fail "11(새 실행): 전제(입력 지문은 같고 기록 시각은 다른 대기) 실패"
+# 기록 시각까지 같아도(같은 초) event_id 로 구분한다
+jq --arg at "$old_at" '.recorded_at = $at' .agent-work/user-escalation-resume-impl.json > "$TMP/same-sec.json" && cp "$TMP/same-sec.json" .agent-work/user-escalation-resume-impl.json
+jq -se '(.[0].event_id | type == "string" and . != "") and .[0].event_id != .[1].event_id and (.[0] | {recorded_at, reason, review, review_sha256, round, journal_lines, journal_prefix_sha256, issues, escalated}) == (.[1] | {recorded_at, reason, review, review_sha256, round, journal_lines, journal_prefix_sha256, issues, escalated})' \
+  .agent-work/user-escalation-resume-impl.json "$TMP/old-esc.json" >/dev/null || fail "11(새 실행): 전제(event_id 만 다른 대기) 실패"
+refuse restarted . 'event.fingerprint 가 이 대기의 것이 아니다'
+grep -qF "$(event_fp impl)" "$TMP/rec.log" && fail "11(새 실행): 거부 사유가 바꿔 넣을 지문을 알려 준다"
+waiting "11(새 실행 대기)" impl ASK_USER; guided "11(새 실행)" "$TMP/loop.log" impl B-01 B-02
+jq -c '.answers[0].answer = "b" | .answers[1].answer = "기각"' "$TMP/guided.json" > "$TMP/both.json"
+rc="$(record "$TMP/both.json")"; [ "$rc" -eq 0 ] && grep -q 'status=DECISION_RECORDED' "$TMP/rec.log" || { cat "$TMP/rec.log"; fail "11(새 실행): 다시 출력한 입력이 기록되지 않음 (rc $rc)"; }
+pass "11: --record-decision — detail 의 입력으로 두 blocker 를 함께 기록(질문 원문·선택지), 재전송 추가 없음, 다른 답은 replaces, 전제·지문·대상 불일치 거부, 같은 계약으로 새로 시작한 대기에 이전 입력 거부, 기록만으로 수리되지 않고 일반 경로가 USER_RESOLVED"
 
 rm -rf "$TMP"
 echo "smoke-user-escalation-resume: 전부 통과"

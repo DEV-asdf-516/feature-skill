@@ -42,7 +42,7 @@
         ├── review-output.sh     # 리뷰어 출력 계약 검사·무효 출력(REVIEW_OUTPUT_INVALID) 기록 — impl-review-loop.sh 가 source
         ├── fast-check.sh        # 프로젝트 빠른 검사 연결(선택, FAST_CHECK_CMD) — worktree 루트 실행·타임아웃·결과 구분(통과/위반/실행 오류)·읽기 전용 확인·실행 기록. 같은 엔진으로 Unit 정적 검사(UNIT_CHECK_CMD)·위험도별 추가 검증(RISK_VERIFY_CMD)도 실행한다
         ├── check-plan.sh        # 검사 계획(check-plan.json) 사전 전달·오케스트레이터용 계약 작성 계획(contract-plan.json) — fast-check.sh 가 source
-        ├── contract-preflight.sh # 프로젝트 계약 preflight(선택, CONTRACT_PREFLIGHT_CMD) — 결과 해석·재사용 판정·수용 직전 게이트. fast-check.sh 가 source
+        ├── contract-preflight.sh # 프로젝트 계약 preflight(선택, CONTRACT_PREFLIGHT_CMD) — 결과 해석·수용 직전 게이트. fast-check.sh 가 source
         ├── codex-app-server.sh  # Codex App Server backend 연결부(로더가 source) — 모델 0회 사전 검사·재전송 차단 게이트·호출 기록·세션 원장·사용량 행, 직접 실행하면 status/reconcile/discard/preflight
         ├── native-agent-bridge.sh # native Agent 요청 발행·결과 검증·수용, prepare-agents/redispatch/discard
         ├── native-continuation.sh # native 결과가 준비되면 같은 피처의 러너를 재개하는 감시자
