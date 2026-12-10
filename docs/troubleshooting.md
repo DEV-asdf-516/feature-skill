@@ -1,0 +1,33 @@
+# 트러블슈팅
+
+종료 사유마다의 정확한 답 형식과 복구 절차는 [exit-states-resume.md](../.claude/skills/feature/references/exit-states-resume.md)가 기준이다.
+
+- **`[FAIL] config.sh 의 CHANGE_ME 항목을 먼저 채우세요.`**: README 설치 절의 설정 단계를 건너뛴 것이다. `TEST_CMD`/`LINT_CMD`를 채운다.
+- **`[FAIL] codex 실행 실패 (모델 '...' 확인)`**: codex 계정에서 해당 모델 ID가 유효한지 확인 (`codex -m` 후보 목록).
+- **`[FAIL] 모델 '...' 의 CLI 를 이름으로 정하지 못함`**: 모델 ID 가 `claude*`/`gpt-*`/`o*`/`codex*` 어디에도 맞지 않는다. `config.sh` 에 `<ROLE>_CLI=claude|codex` 를 지정한다.
+- **루프가 exit 2로 멈춤**: 설계된 에스컬레이션이다. `state.json`의 `ASK_USER`/`DEADLOCK`/`MAX_ROUNDS_EXCEEDED`와 마지막 리뷰 JSON(`state.json.review`)을 보고 사람이 결정한다. 그 리뷰의 blocker 마다 `link{kind:ESCALATION, key:<id>}` USER_DECISION 을 `decisions.jsonl` 에 append 하고(초안 반영 포함) 재실행하면 검증자를 다시 부르지 않고 exit 0(`state.json.status=USER_RESOLVED`)이다. 답이 빠진 blocker 가 있으면 모델 호출 없이 다시 exit 2 다.
+- **사용자가 답했는데 검증 라운드가 다시 돎**: 에스컬레이션 우회 전제가 깨진 것이다(로그의 `전제가 깨짐: …`). 대기 중 request 절, conventions, 상위 절, 범위, 원장 기존 줄을 바꿨거나 수리 뒤 계약을 또 고쳤다. 정상 동작이며 `user-escalation-resume-<target>.json` 은 `SUPERSEDED` 로 남는다.
+- **`[FAIL] 근거·연계 필드가 빠지거나 어긋난 blocker`**: 검증자가 스키마는 맞췄지만 증거 유형, action, Round 2 origin 규칙을 어긴 것. 재실행하면 되고 반복되면 `tests/validator-regression.sh`로 프롬프트 회귀를 본다.
+- **검증 라운드가 다시 돎**: `VALIDATOR_CONTRACT_VERSION`이 올라가 이전 PASS가 무효화된 것. 정상이며 `--new`는 쓰지 않는다(계약·원장이 archive 로 옮겨진다).
+- **`NEED_USER(LEGACY_FEATURE_CONTRACT)`**: `.agent-work` 에 구 Markdown 계약 문서(이전 런타임의 피처)만 있다. 자동 변환은 없다. 이전 런타임으로 끝내거나 `--new` 로 archive 하고 request.txt + 초안으로 새로 시작한다(LLM 은 호출되지 않았다).
+- **`NEED_USER(FAST_CHECK_RETRIES_EXHAUSTED)`**: 프로젝트 빠른 검사의 위반이 워커 자동 수정 뒤에도 남았다(리뷰어는 호출되지 않았다). detail 의 `fast-check/check-NNNN.log` 를 보고 범위 안에서 직접 고치거나, 규칙·검사 명령이 틀렸으면 그쪽을 고친 뒤 같은 명령으로 재실행한다.
+- **`NEED_USER(FAST_CHECK_ERROR)`**: 검사를 끝까지 실행하지 못했다. detail 의 kind 를 본다. `COMMAND_NOT_RUNNABLE`(도구, 경로, 권한: 명령은 피처 worktree 루트에서 돈다) / `TIMEOUT`(`FAST_CHECK_TIMEOUT_SEC`) / `UNEXPECTED_EXIT`, `NO_DIAGNOSTICS`(종료 코드 계약 0/1/그 외, 어댑터 수정) / `WORKTREE_MODIFIED`, `INDEX_MODIFIED`(검사가 파일·index 를 바꿈, 원복되지 않았으니 `fast-check/last.json` 의 `modified_paths` 확인 후 명령에서 자동 수정을 뺀다).
+- **리뷰 단계 중단은 세 가지 서로 다른 상태다**. 섞어서 "재실행하면 된다"로 처리하지 않는다:
+  - **`NEED_USER(REVIEW_OUTPUT_INVALID)`: 형식 오류(반복 호출 금지)**: 리뷰어가 JSON 은 돌려줬지만 출력 계약에 어긋났다(증거 유형·action 필드, Round 2 `origin`/`previous_issue_id`/`fix_ref`, verdict 와 issues 모순, `schema_version` 불일치, 업데이트 후 `REVIEWER_CONTRACT_VERSION` 미병합 포함). `reviews/invalid-review.json` 의 `errors[]`(`rule_id` 예: `INVALID_FIX_REF`)를 본다. 재실행해도 리뷰어는 호출되지 않고 같은 진단이 나온다. 검사기 버그였으면 고친 뒤 재실행하면 저장된 출력을 로컬 재검증한다(입력·계약이 같을 때만, 모델 0회). 새 리뷰가 필요하면 `--new-review-attempt`(새 attempt Round 1, 새 세션, `--new` 아님). 반복되면 `tests/reviewer-regression.sh`로 프롬프트 회귀를 본다.
+  - **`ENV_ERROR`: CLI 결과 불확실(기존 resume marker 유지)**: 결과 JSON 자체가 없다(CLI 실패·중단). codex resume 호출이었으면 `.session-<key>.resume-pending.json` 이 남아 다음 실행이 `SESSION_RESUME_UNCERTAIN` 으로 모델 0회 중단한다. 이벤트 로그로 중복 전송 여부를 확인한 사람이 marker 를 치운다. 러너는 지우지 않는다.
+  - **`ENV_ERROR`: Codex App Server 호출 불명(`CODEX_TURN_UNCERTAIN` 등)**: App Server backend 는 marker 대신 호출 기록 `.session-<key>.codex-turn.json` 의 상태로 같은 판정을 한다. `turn/start` 를 보낸 뒤 완료를 확인하지 못했으면 재실행이 모델 0회로 멈춘다. `codex-app-server.sh status <key>` 로 기록·원본 로그를 보고, `reconcile <key>`(조회 전용)로 저장된 thread 에서 완료 결과를 복구할 수 있는지 확인한다. 복구되지 않으면 사용자가 확인한 뒤 `discard <key>` 로 기록을 치운다. 명령은 그 기록이 속한 프로젝트·피처 worktree 루트에서 실행한다(중단 메시지가 `cd <루트> && bash <절대 경로> …` 로 적어 준다). 러너와 오케스트레이터는 치우지 않는다(`references/codex-app-server.md`).
+  - **`NEED_USER(DEADLOCK | MAX_ROUNDS)`: 정상 이슈 미해결(리뷰 루프)**: 유효한 `REQUEST_CHANGES` 가 리뷰 → 수정자 → 종결 검토(`MAX_IMPL_ROUNDS`) 안에 풀리지 않았다. 남은 이슈를 사람이 결정한다.
+- **리뷰 단계가 `NEED_USER(REVIEW_DOC_GAP)`로 돌아옴**: 리뷰어가 `DOC_GAP` 이슈(`user_question`/`options`)를 냈다. 사용자가 고른 답을 원장에 `link{kind:REVIEW_ISSUE, key:<gap key>}` USER_DECISION 으로 append 하고 approach DEC(`resolved_gap_refs`)에 반영한 뒤 재실행한다(key 는 중단 사유에 표기된 값 그대로, 앞선 gap 과 id 가 겹치면 `R-01@2` 처럼 `@N` 이 붙는다. 앞서 해결한 gap 은 `doc-gap-resume.json` 의 `prior_gaps` 에 원본 리뷰·결정과 함께 남는다). 그러면 검증자·디자이너 없이 review-gap 워커 1회(같은 리뷰의 FIX_CODE 포함) → 리뷰 순으로 진행된다. 워커 `UNDECIDED` 도 같은 경로다(`link{kind:WORKER_GAP, key:<unit>#<n>}`).
+- **codex 훅이 안 걸림**: codex를 저장소 루트에서 실행했는지 확인 (`hooks.json`의 가드 경로가 상대 경로).
+- **이전 피처 문맥이 섞임**: `.agent-work/.session-*` 가 남아 있는 것. 새 피처 시작 시 Phase 0의 archive 절차를 따른다.
+- **오케스트레이터에 conventions 가 안 보임**: 훅은 세션당 첫 프롬프트에만 넣는다(마커 `$TMPDIR/claude-conventions-injected/<session_id>`). 새 세션을 열거나 마커를 지우면 다시 주입된다. `FEATURE_ROLE_CHILD=1` 환경에서는 의도적으로 넣지 않는다.
+- **`NEED_DOCS` 출력에 conventions 본문이 없음**: 의도된 동작. 러너는 `DESIGN_MISSING`, `IMPL_DOCS_MISSING` 로 돌아올 때 본문을 출력하지 않고 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤에 문서가 놓이는 worktree 의 `conventions.md` 경로만 붙인다. 오케스트레이터는 문서 작성 직전에 그 파일을 Read 로 직접 읽고 대조한다(같은 본문을 두 번 받지 않는다). worktree 에 `conventions.md` 가 없으면 경로도 붙지 않는다.
+- **`[FINALIZE_CONFLICT]`**: 피처(B→F)와 원본(B→O)이 같은 부분을 바꿨다. 아무것도 반영되지 않았고 worktree, 브랜치, index 도 그대로다. `finalize.json.conflict_files` 의 파일을 원본이나 worktree 에서 정리한 뒤(worktree 를 고쳤으면 `feature-run.sh --feature <id> --reapprove` 로 재승인) 같은 명령을 다시 낸다.
+- **`[FAIL] feature.json ... 에 finalize 기준선(bootstrap_tree)이 없다`**: 생성 시점 tree 를 알 수 없는 경우다. version 1 metadata 의 `new-from-branch` worktree 가 여기에 해당한다. 기준선을 추측하지 않으므로 결과를 사람이 직접 옮긴다(worktree·브랜치 유지).
+- **`[FINALIZE_MERGE_FAILED]` / `[FINALIZE_MERGE_UNVERIFIED]`**: 원본의 다른 변경과 합친 병합 결과 M 이 검사에 실패했거나 검사를 못 돌렸다. 아무것도 반영되지 않았다. 실패는 로그(`.agent-work/merge-verify/`)와 원본 쪽 변경을 보고 상호작용을 정리한 뒤 재시도한다. 검사 불가는 환경을 고치거나, 사용자가 그 M 을 검사 없이 반영하기로 정하면 안내된 `--accept-merge <M>` 을 붙인다.
+- **`[APPLY_INCOMPLETE]`**: 원본 반영이 도중에 끊긴 뒤 원본이 반영 전(O)도 결과(M)도 아닌 경로를 가진다. 자동 원복하지 않는다. `finalize.json.recovery` 의 경로를 O 나 M 내용으로 정리한 뒤 같은 명령을 다시 내면 남은 경로만 반영한다.
+- **`APPLIED_CLEANUP_INCOMPLETE`**: 원본 반영은 끝났고 되돌리지 않는다. `finalize.json.cleanup.error` 의 원인(브랜치가 다른 worktree 에 체크아웃, ref lock 등)을 해소하고 같은 명령을 다시 내면 정리만 재시도한다.
+- **`NEED_USER(UNIT_CHECKPOINT_CHAIN_STALE)`**: 다시 실행해야 하는 unit 뒤에 완료된 unit 이 있다. 뒤 unit 의 코드는 앞 unit 의 옛 결과 위에 작성됐으므로 러너가 재사용하거나 되돌리지 않는다. 의도하지 않은 계약 수정이 원인이면 그 레코드를 원래 내용으로 되돌리고 재실행한다. 변경을 유지하려면 worktree 를 detail 에 적힌 `before.tree` 로 되돌리고 뒤 unit 의 `units/<id>/` 를 치운 뒤 재실행한다.
+- **`NEED_USER(REVIEW_ESCALATION_CORRUPT)`**: `review-escalation-resume.json` 을 읽을 수 없다(JSON 손상, 버전 불일치, 알 수 없는 `next_step`). 결정 없이 새 유료 리뷰로 넘어가지 않도록 `--new-review-attempt` 도 받지 않는다. `reviews/review-escalations/` 의 사본과 `review-resolutions.jsonl` 을 대조해 복구한 뒤 재실행한다.
+- **`NEED_USER(DOC_GAP_SCOPE_EXTENSION_INVALID)`**: 범위 확장 요청의 형식이나 경로가 허용 범위를 벗어났다. 모델은 호출되지 않았고 manifest 도 그대로다. 허용 경로와 요청 형식은 [exit-states-resume.md](../.claude/skills/feature/references/exit-states-resume.md)의 `UNDECIDED` 절에 있다.
+- **`CODEX_APP_SERVER_OUTPUT_DEGENERATE`**: Codex 의 최종 메시지가 공백만 `CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT` 자 이상 이어져 러너가 turn 을 중단했다. 자동 재전송은 없다. 호출 기록의 `output_degenerate` 를 확인하고 재실행 여부를 정한다.

@@ -1,0 +1,78 @@
+# 테스트
+
+```bash
+bash tests/run-smokes.sh             # 무과금 스모크 전체를 병렬로(-j N, 이름 패턴 인자 가능). 시작할 때 rust/ 의 cargo fmt·clippy·test·release 빌드를 한 번 하고 런타임을 bin/ 에 스테이징한다(테스트에는 cargo 와, 가짜 App Server·기준 JS 용 node 가 필요하다). LLM 호출 없음
+bash tests/install-smoke.sh          # 설치·러너·훅 연결. LLM 호출 없음
+bash tests/smoke-runtime-loader.sh   # 런타임 로더: 설정 전용 config 로드·구 설정/모듈 누락 source 전 거부·가드 유지·단독 진입. LLM 호출 없음
+bash tests/smoke-bash-guard.sh       # 메인 세션 Bash 가드: 커밋·푸시 개별 승인·저장소 결속·삭제·원복·플래그 소모. LLM 호출 없음
+bash tests/smoke-foreign-change.sh   # 범위 밖 변경 원복 금지·범위 가드. LLM 호출 없음
+bash tests/smoke-feature-worktree.sh # 피처 전용 worktree 부트스트랩·격리·재실행 + finalize(3-way 반영·충돌·archive·정리·재실행). LLM 호출 없음
+bash tests/smoke-reapprove.sh        # DONE 이후 재승인: 지문 유효 시 0회·범위 안 변경 재리뷰 1회·범위 밖 경고·반영된 finalize 기록 거부·거부 시 run-state 불변·보고서 reapprovals. LLM 호출 없음
+bash tests/smoke-implementation-units.sh # 구현 단위 직렬 실행·targeted test·재개·unit 사이 리뷰어 0회. LLM 호출 없음
+bash tests/smoke-consensus-fingerprint.sh # 사용자 결정 scope 별 PASS 지문·stage 회귀. LLM 호출 없음
+bash tests/smoke-user-escalation-resume.sh # 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS) 사용자 결정 뒤 검증자·디자이너 0회로 다음 단계, 미답·잘못된 답·stale provenance 차단, DOC_GAP 체인. LLM 호출 없음
+bash tests/smoke-worker-regression.sh     # worker-regression 하네스: 가짜 워커 DONE/DOC_GAP 종료 코드·impl PASS provenance 전제·usage summary. LLM 호출 없음
+bash tests/smoke-fast-check.sh            # 프로젝트 빠른 검사 연결: 미설정 생략·첫 검사/수정자 뒤 위반 시 리뷰어 0회·수정→재검사→리뷰→TEST→LINT·한도 소진·실행 오류·타임아웃·읽기 전용 위반·worktree 실행·승인 오용 방지·혼합 설치·한글 경로·TERM 무시 자식 정리·수정 턴 중단 뒤 재실행·미결정 복구·확정 멱등. LLM 호출 없음
+bash tests/smoke-verification-gates.sh    # 검증 게이트: Unit 정적 검사·위험도별 추가 검증·DONE 사후 분석 보고서, mock LLM 호출 수 비교 출력. LLM 호출 없음
+bash tests/smoke-tool-output.sh           # 러너 출력 표현 훅: 유효한 foreground 출력만 결과 블록·필수 줄·검증된 원문 경로로 교체, interrupted·background·이미지·블록 0/2개·섞인 명령·원문보다 크지 않은 표현·Agent/SendMessage·저장 실패·sha 불일치는 원출력 + 진단 행, 한도 넘는 stderr 의 필수 줄 보존. LLM 호출 없음
+bash tests/smoke-compaction-recovery.sh   # 조기 압축 설정 조회·후보 검사(설정 불변), 압축 복구 projection(PREPARED·살아 있는 감시자·감시 기록 없는 RESULT_READY·lstart 불일치·두 피처·NEED_USER·결속 없음·child), PreCompact 지침, 압축 분석. LLM 호출 없음
+bash tests/smoke-parent-usage.sh          # 부모 오케스트레이터 사용량: 합성 전사의 귀속(피처·shared·창 안 미귀속·미관측 세션), 스트리밍·재개·잘린 줄 멱등 수집, 가격 estimated/unknown·보조 호출 분리, 목적·지표, --cost-report·analyze 쓰기 없음·compare 라벨, 본문 미저장. LLM 호출 없음
+bash tests/smoke-check-plan.sh            # 검사 계획 사전 전달·검사 진단 요약: 미설정 무변화, 워커 첫 턴 전 안내, 안내 문서 경로 검증, 10,000줄 로그 요약, 판정은 종료 코드. LLM 호출 없음
+bash tests/smoke-native-agent-definitions.sh # native agent 정의 사전 준비(prepare-agents·설치)·등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED — 요청 발행 전·유료 호출 전, PREPARED 만 확인(합의 루프 단독 실행 포함)·DISPATCHING 이후 불간섭). LLM 호출 없음
+bash tests/smoke-cli-exit-mismatch.sh     # 편집 역할이 변경을 만든 뒤 non-zero 로 끝나도 같은 편집을 반복하지 않음(WORKER_OUTCOME_UNCERTAIN·검증자/리뷰어 게이트). LLM 호출 없음
+bash tests/smoke-ntfy-notify.sh           # DONE 완료 ntfy 푸시 알림: 발송 1회·본문·타임아웃·미설정/HTTP 실패 무해·중복 방지·토큰 미노출·OS 분기 없음. LLM/실제 HTTP 호출 없음
+bash tests/smoke-codex-app-server.sh      # Codex App Server backend: 가짜 App Server 프로세스로 핸드셰이크·신규/재개·스키마·역할 정책(agents.enabled 누출 없음)·크래시 재개(추가 turn 0회)·완료 분기·backend 변경·격리·설치·사용량(누적값 차이·unknown). LLM 호출 없음
+bash tests/smoke-codex-app-server-pipeline.sh # Codex 검증자·워커·리뷰어(App Server) + native 수정자 혼합 종단(DONE), codex exec·claude CLI 0회. LLM 호출 없음
+bash tests/run-smokes.sh smoke-node-free       # node 없는 PATH 에서 운영 진입점 전부(Python 가짜 App Server). LLM 호출 없음
+bash tests/run-smokes.sh smoke-runtime-upgrade # JS 런타임 시절의 피처·호출 기록 재개. LLM 호출 없음
+bash tests/smoke-codex-resume.sh          # codex exec 어댑터(legacy_exec 고정): key 단위 세션·exec resume·marker·thread id 불일치. LLM 호출 없음
+bash tests/smoke-codex-usage.sh           # (legacy_exec 고정) codex usage/비용: turn 합산·가격표(astra 단문/장문, 캐시 쓰기 별도율·12h-only TTL 근거, 가정 기록)·깨진 줄/usage:{} → unknown(과소 집계 없음)·DONE 비용 보고 일치. LLM 호출 없음
+bash tests/smoke-worker-tool-policy.sh    # 워커 CLI 도구 제한: claude --disallowedTools + child 환경변수, codex -c agents.enabled=false(exec/resume), 다른 역할 불변. LLM 호출 없음
+bash tests/smoke-claude-result-events.sh  # claude stream-json result 이벤트 1개만 수용, 0/복수/깨짐 → 가드·원본 보존·재호출 0회·세션 미확정, 예기치 않은 종료에도 비용 보고 1회. LLM 호출 없음
+bash tests/smoke-review-resolution.sh # 구현 리뷰 DEADLOCK/MAX_ROUNDS 의 사용자 리뷰 결정(--review-resolution): 원장 계약 결정의 impl 지문·영향 확정 재현과 새 FIX 경로의 계약·unit 완료 기록 불변(검증자·디자이너·워커 0회), DISPUTE 만 → 수정자 0회·근거 전달·기각 시 새 에스컬레이션, FIX+DISPUTE → 수정자는 FIX 만, 무응답·일부·잘못된 ID/digest/feature·중복·schema 위반·STOP 의 모델 0회 거부, 대기 중 source·계약·원본 리뷰 변경, 수용 직후 중단, 수정자 실패 재개, 수정자의 원장 변조 차단, CONTRACT_CHANGE 의 기존 재합의 경로, ACCEPT_CURRENT(섞인 답 거부·모델 없는 최종 검사·USER_ACCEPTED_UNAPPROVED·종료 뒤 재호출 0)와 --apply-unapproved(계획·병합 결과 결정·미승인 반영·재적용 없음·실제 index 보존). LLM 호출 없음
+bash tests/smoke-review-output-contract.sh # 리뷰 출력 계약: fix_ref(수정 후 소스 경로·hunk 교차, 패치 파일 거부)·origin 별 필드, REVIEW_OUTPUT_INVALID 구조화 진단·재실행 리뷰어 0회·resume marker 보존·로컬 재검증·--new-attempt, 재검증 중 세션 확정 실패 재실행, 계약 문서 변경 시 저장 출력 미재사용, hunk 없는 변경의 fix_ref 거부, 검사기 버전 변경 시 승인 캐시 재검증, 스키마 전체 검사(필드 누락·enum·minItems), 계약 문서·conventions.md 변경 시 승인 캐시 미재사용. LLM 호출 없음
+bash tests/smoke-unit-contract.sh         # unit 유효 계약 스냅샷: 절 본문 변경 → stale·[UNIT TURN]/[CHANGED CONTRACT] diff, 테스트-only 재개 금지, 무관 unit 유지, 연쇄 stale, 전역 변경·해석 불가 references fail-closed, 영향 확정의 계약 지문 결속, 리뷰 DOC_GAP 예외의 unit·gap tag 절 한정, 연속 DOC_GAP 의 앞선 해결 기록(prior_gaps — 검증 근거 없는 기록 불인정)·tag 유일화, 범위 안 conventions.md 의 지문 고정과 최신본 전달, 결정 scope(최초 영향 단계). LLM 호출 없음
+bash tests/smoke-doc-gap-scope-extension.sh # unit 워커 gap 의 범위 확장(사용자가 확인한 파일만 projection 원본·lock 에 추가, 검증자·디자이너 0, [CHANGED CONTRACT] 전달, 무효·미승인·외부 변경·중복·중단 복구·후속 gap 승계). LLM 호출 없음
+bash tests/smoke-resolved-gap-context.sh  # unit 미결정 해결 후 재개 프롬프트(ID·질문·답), 동일 ID·질문·위치 재질문 → RESOLVED_GAP_REPEATED(세션 미수용, 턴 이전 tree 복구 후 재개), 다른 위치·새 질문 오탐 없음. LLM 호출 없음
+bash tests/run-smokes.sh smoke-native          # native Agent 전 구간: 브리지·훅, 자동 재개, 백그라운드 대기 중 중간 종료, 워커(unit·가드·세대 교체), 파이프라인 종단. LLM 호출 없음
+bash tests/run-smokes.sh smoke-runtime         # 런타임 로더, 실행 파일 검증, 업그레이드. LLM 호출 없음
+bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. LLM 호출 없음
+bash tests/smoke-contract-authoring.sh         # 계약 초안 작성·수용과 단계 진입. LLM 호출 없음
+bash tests/smoke-feature-contract.sh           # 계약 codec·canonical·스키마·검사기·diff·journal. LLM 호출 없음
+bash tests/smoke-consensus-isolation.sh        # 합의 루프의 판정 격리. LLM 호출 없음
+bash tests/smoke-design-revision-model.sh      # DESIGN_REVISION_MODEL 이 디자이너 호출에만 쓰이는지. LLM 호출 없음
+bash tests/smoke-reference-code.sh             # 참조 코드 블록의 병합·지문·렌더링. LLM 호출 없음
+bash tests/smoke-test-timeouts.sh              # targeted test·최종 verify 의 시간 한도와 불명 종료. LLM 호출 없음
+bash tests/smoke-runner-watch.sh               # 러너 무진행 감시. LLM 호출 없음
+bash tests/smoke-worker-guard.sh               # codex 워커 가드의 우회 차단. LLM 호출 없음
+bash tests/smoke-feature-patch.sh              # /feature-patch 페이지 빌드. LLM 호출 없음
+bash tests/smoke-delivery-compare.sh           # 역할 전달량 비교 도구의 집계. LLM 호출 없음
+touch .claude/ALLOW_REAL_LLM_REGRESSION   # 유료 회귀 1회 승인 — 사용자 지시 후에만. 없으면 회귀 스크립트가 exit 3 으로 차단
+bash tests/validator-regression.sh   # 검증자 판정 감도. 사례당 실제 검증자 호출 1회
+bash tests/reviewer-regression.sh    # 리뷰어 판정 감도. 사례당 실제 리뷰어 호출 1회
+bash tests/worker-regression.sh      # 워커 material-contract 충실도. 사례당 실제 WORKER_MODEL 호출 1회 (production run_worker 경로), 판정은 deterministic
+bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = 직렬, 최대 4)으로 사례를 동시에 돌린다. 승인 1회로 전체 실행
+```
+
+유료 회귀의 `-j N` 은 사례를 동시에 N 개까지 돌린다(`tests/regression-pool.sh`). 2 이상이면 첫 사례를 혼자 먼저 돌리고, 그 사례가 실행·출력 오류로 끝나면 나머지를 띄우지 않는다. 하네스나 환경 결함이 여러 유료 호출을 한꺼번에 태우지 않게 하려는 것이다. 검증자의 Round 2 사례는 선행 대조군이 모두 끝난 뒤 두 번째 단계에서 돈다. 사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, 마지막 집계는 사례 순서다.
+
+회귀는 기본으로 운영 `config.sh` 의 역할 모델, effort, CLI 를 쓴다. 더 싼 설정으로 돌리려면 `tests/regression.config.sh` 에 `REGRESSION_<ROLE>_MODEL|EFFORT|CLI`(ROLE: `VALIDATOR`, `REVIEWER`, `FIXER`, `WORKER`)를 적는다. 빈 값은 운영 값 그대로이고 운영 `config.sh` 는 바뀌지 않는다(다른 파일은 `REGRESSION_CONFIG_FILE=…`). 파일은 source 하지 않고 값만 읽으며, 모르는 키·잘못된 값은 승인 파일을 소모하기 전에 멈춘다. 덮어쓴 값은 시작과 마지막 집계에 `[REGRESSION CONFIG]` 로 표시된다. 운영과 다른 모델로 돈 결과는 하네스·픽스처 확인일 뿐 운영 설정의 판정 증거가 아니다.
+
+스모크 테스트는 매 변경마다 돌린다.
+
+회귀 세트는 해당 역할의 프롬프트, 스키마, 루프의 연계 검사를 바꿨을 때만 같은 모델·effort로 돌린다. 고정하는 판정 경계는 역할마다 다르다.
+
+- 검증자: "기존 결함이지만 이번 피처와 무관 → PASS", "사용자가 명시한 유틸 재사용 누락 → BLOCK", "정책 미결정 → ASK_USER", "Round 2에서 옛 문제를 새로 제기하면 회귀", "책임 위치·public 계약이 두 구조를 허용 → CODE_SPEC_GAP BLOCK", "helper/local 이름/동등 overload/bounded local collection 미정 → PASS", "항목별 조회 vs 일괄 조회·retry 여부 미정 → BLOCK"
+- 리뷰어: "diff 밖 기존 결함 → APPROVE", "문서가 정하지 않은 명명만 다르고 계약 준수 → APPROVE", "합의된 동작의 추가 black-box 테스트 → APPROVE", "지정 유틸 재구현·문서 밖 fallback·중복 분기·내부 호출 테스트 → REQUEST_CHANGES", "문서가 helper 없음·지역 변수 이름을 적어 두었어도 같은 클래스 private helper·다른 이름·동등 overload → APPROVE", "bounded in-memory contains vs Set → APPROVE, 항목별 DB 조회 vs 일괄 조회 미정 → DOC_GAP", "불필요한 outcome/kind abstraction → REDUNDANT_CODE", "formatter·import 순서 차이만 → APPROVE", "Round 2 에서 옛 문제 제기 → 회귀", "수정자의 범위 밖 변경 → REQUEST_CHANGES"
+
+종료 코드를 먼저 대조하고 기대값은 핵심 필드만 본다. 자연어 본문은 사람이 확인한다.
+
+회귀 실행에는 해당 역할의 모델, effort, CLI 경로만 실제 값이면 된다. `TEST_CMD`, `LINT_CMD`는 스크립트가 복사본에서 `true`로 바꾼다. 전제와 결과 해석은 `tests/validator-cases.md`, `tests/reviewer-cases.md`에 있다.
+
+워커 회귀(`tests/worker-regression.sh`)는 검증자·리뷰어와 다른 질문을 묻는다: 현재 `WORKER_MODEL` 이 합의된 material contract(계약의 implementation·approach 절)를 지키면서 local expression 을 스스로 정하고, 새 standalone 구조물을 만들지 않으며, material 공백에서만 DOC_GAP 을 내는가.
+
+사례마다 컴파일 가능한 작은 Java 저장소와 합의 완료로 취급하는 문서·unit 1개를 둔다. 그리고 `scripts/worker-invoke.sh` 의 `run_worker` 로 실제 워커를 정확히 1회 부른 뒤 결과 JSON, 호출 전후 tree, diff 를 expected.json 과 `assert.py`(`lib/javacheck.py`)로만 판정한다. 이 함수는 feature-run.sh 가 쓰는 그 함수이고 프롬프트 조립, WORKER_RULES, REFERENCE CODE, implementation-context, 스키마, CLI 라우팅, usage 기록, 사후 게이트를 포함한다.
+
+판정은 material 항목뿐이다. 지정 symbol 재사용, 재구현 없음, 상태 변경 순서, batch 1회, 새 파일/타입/public 메서드 없음·문서 밖 분기 없음·NEW 구조물의 public 계약을 본다. 지역 변수 이름·같은 클래스 private helper·for/stream 은 판정하지 않는다. 검증자, 리뷰어, 수정자는 부르지 않고 LLM 으로 채점하지도 않는다.
+
+워커 실패·잘못된 UNDECIDED(local 선택으로 DOC_GAP) 는 그대로 FAIL 이다. 사례와 판정 기준은 `tests/worker-cases.md`.

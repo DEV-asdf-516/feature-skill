@@ -1,0 +1,120 @@
+# 산출물, 사용량, 비용 예산
+
+## 산출물 (`.agent-work/`, gitignore 대상)
+
+| 파일 | 내용 |
+|---|---|
+| `request.txt` | 사용자 요구 원문(최초 1회 뒤 불변) |
+| `contract-draft.toon` (+ `.base`) | 오케스트레이터의 계약 초안(TOON). 러너가 시작 때 수용 |
+| `feature-contract.json` / `contract-state.json` | 계약 정본(canonical JSON) / 정본·원장 무결성 checkpoint(러너 전용) |
+| `implementation-units.json` / `.lock.json` | 구현 단위 manifest(기능 단위, 배열 순서 = 실행 순서) / 워커 진입 시 확정한 불변 사본 |
+| `units/<id>/` | unit 별 체크포인트: `unit.json`, `scope.json`, `before.tree`, `worker-before/after.tree`, `worker-result.json`, `targeted-test-NN.log`, `done.json`(version 2: `spec_hash` + `unit_contract_fingerprint`), `done-tree.json`(완료 시점 tree, `done.json` 과 같은 `completed_at` 으로 묶임, native 경계 재평가의 이관 기준), `contract/`(유효 계약 스냅샷: `baseline/`, `first/`, `history/`, `contract.json`), `worker-contract.json`(마지막 워커 턴이 받은 계약 지문), `changed-contract.diff`(재개 턴에 준 실제 diff) |
+| `unit-contract-impact.json` | 사용자가 쓰는 영향 확정 `{version:2, target_fingerprint, affected_units, unaffected_units}`. `target_fingerprint` 는 판단 당시 확정 대상 계약의 지문이고 적용 직전에 현재 값과 다시 대조한다. 러너가 적용 후 `unit-contract-impact.used.<시각>.json` 으로 옮긴다 |
+| `unit-contract-impact.request.json` | 러너가 쓰는 확정 요청: 현재 `target_fingerprint` 와 대상 unit 별 상태·local/전역 계약 지문(적용되면 `.request.used.<시각>.json`) |
+| `units/<id>/unit-check/`, `risk-verify/` | Unit 정적 검사 · 위험도별 추가 검증 실행 기록(설정했을 때만, 형식은 `fast-check/` 와 같고 `unit_id` / `risk_level`, `checks`, `needs_human` 이 붙는다). 수정 턴에 넘긴 진단 묶음: `units/<id>/unit-verify-NN.diag.log`, `risk-verify/check-NNNN.diag.log` |
+| `units/<id>/targeted-test.history.jsonl`, `reviews/verify.history.jsonl` | targeted test · 최종 테스트/린트 실행 기록(append-only 증거, 재개 판정에 쓰지 않는다) |
+| `post-run-report.json` | DONE 뒤 사후 분석(비용·검증·실패 회고·규칙 개선 후보, 모델 호출 0회). 생성 실패 진단은 `post-run-report.error.log` |
+| `fast-check/` | 프로젝트 빠른 검사 실행 기록(설정했을 때만): `check-NNNN.log`(명령 출력 원본), `check-NNNN.changed-files.txt`, `last.json`/`history.jsonl`(status PASS/VIOLATION/ERROR, kind, cmd, cwd, exit_code, duration_sec, tree 전후, modified_paths). 워커 수정 턴 결과는 `check-fix-NN-result.json` |
+| `reviews/invalid-review.json` | 리뷰어 출력 계약 위반 기록(`REVIEW_OUTPUT_INVALID`): attempt/round, 원본 경로, 결과 SHA256, invocation id, 리뷰 입력 지문(작업 트리, 범위, 직전 리뷰, conventions + 계약 문서 request/design/implementation/approach/decisions 내용 해시), 검사기 버전, 위반 배열. 재검증으로 수용될 때는 세션 확정과 체크포인트 전환이 끝난 뒤에만 `REVALIDATED` 로 닫힌다 |
+| `run-state.json` / `worker-result.json` | 러너 상태(재개 힌트) / 워커 결과 JSON(`DONE`/`UNDECIDED`, `undecided`, `delegated_choices`, `tests`: 모든 unit 완료 후 unit 결과를 합친 것) |
+| `worker-baseline.tree` | 워커 진입 직전 작업 트리의 git tree SHA. 리뷰 diff 와 `new_file_roots` 소유권 판정의 시점 기준선(변경 소유권 증거가 아니며 원복 근거로 쓰지 않는다) |
+| `decisions.jsonl` | append-only 원장: USER_DECISION(오케스트레이터) + DISPOSITION(러너가 붙인 디자이너·수정자 처분) |
+| `user-escalation-resume-<target>.json` | design/impl 합의 에스컬레이션의 사용자 수리 체크포인트: 사유·마지막 리뷰(경로+해시)·blocker 사본·발생 시점 지문·답 줄·수리 지문, `WAITING_USER` → `USER_RESOLVED`(검증자 PASS 아님) / `SUPERSEDED` |
+| `reviews/` | 라운드별 판정 JSON (`validator-design-*`, `validator-impl-*`, `impl-attempt-*/reviewer-*`) |
+| `state.json` / `usage.jsonl` / `live.log` | 단계 상태 / invocation 별 usage telemetry / 실시간 로그 |
+| `cli-anomalies.jsonl` / `worker-outcome.guard.json` / `designer-scope.guard.json` | CLI 종료코드 불일치 복구 기록(append-only: role, cli, label, raw_exit_code, recovery=STRUCTURED_RESULT\|FORWARD_TO_VALIDATOR\|FORWARD_TO_REVIEWER·evidence; `usage.jsonl` 의 raw exit_code/success 는 그대로) / 결과 없는 불확실 워커 변경의 fail-closed 가드(호출 전 tree) / 디자이너의 문서 밖 source 변경 가드(호출 전 tree). codex read-only 결과는 invocation 전용 임시 `-o`(`<out>.invocation-<id>.tmp`)에만 쓰이고 usable 할 때만 `<out>` 으로 옮겨진다 |
+| `notify-done.sent` | ntfy 완료 알림 발송 마커(피처당 1회). 있으면 `done` 재진입에도 재발송하지 않는다. `--new` 가 archive 로 옮겨 새 피처는 다시 발송된다 |
+| `archive/` | 이전 피처 산출물 보관 (새 피처 시작 시 자동 이동) |
+| `feature.json` | (피처 worktree) 부트스트랩 기록: version 2: branch, worktree, source_root, head, `snapshot_tree`, `bootstrap_tree`(finalize 기준선 B), mode, created_at |
+| `archive/worktree/<id>/<timestamp>/` | (원본) finalize 기록: `manifest.json`, `feature.patch`(B→F), `finalize.json`(status·B/O/F/merge tree, `source_after_tree`, cleanup, 충돌 목록), `agent-work/`(worktree 산출물 사본) |
+
+## usage telemetry (`usage.jsonl`)
+
+`usage.jsonl` 한 행 = CLI invocation 한 번의 관측 telemetry. 세션 누계가 아니며, 같은 Claude 세션을 `--resume`해도 행은 invocation 별로 기록한다.
+writer 는 append-only 원시 기록만 하고 session 별 delta, 누적 total, 가격 추정을 하지 않는다. 집계는 그 위에서 한다(`usage_summary` 또는 아래 jq).
+세션은 key 로 관리하고 CLI 와 독립이다. stage/attempt 단위(`designer-design`/`designer-impl`, `reviewer-a01`, `fixer-a01`)와 Feature 단위(워커, `feature-worker` 세션 하나를 unit 턴으로 이어 쓴다, `worker-session.json` 저널). 합의 루프의 검증자만 호출마다 fresh 세션이다(`validator-<target>-round-NN-<invocation id>`).
+같은 key 안의 라운드·재시도만 잇고(claude `--resume` / codex 는 원장 `.session-<key>.codex.json` 의 thread id 로 App Server `thread/resume`, legacy_exec 는 `exec resume <thread_id>`) 다른 stage/attempt 로는 대화 문맥을 넘기지 않는다(상태는 문서, JSON, 체크포인트, 지문으로만).
+codex thread id 는 그 호출이 만든 thread 에서만 얻으며(App Server: `thread/start` 응답 / legacy_exec: 최초 실행 이벤트 JSONL 의 `thread.started`), resume 실패·원장 불일치·수용 미확인(App Server: 호출 기록 `.session-<key>.codex-turn.json` 의 상태 / legacy_exec: `.resume-pending.json` marker)은 새 세션으로 조용히 대체하지 않고 중단한다.
+App Server 호출이 연 thread 는 호출이 끝날 때 보관(`thread/archive`)해 Codex 스레드 목록에 쌓이지 않게 하고, 재개 전에 원장의 thread id 로 되살린다(`thread/unarchive`: 판정·원장 불변, 불명 호출은 보관하지 않음. 상세는 `references/codex-app-server.md`).
+Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은 `thread/tokenUsage/updated` 의 thread 누적값에서 그 호출의 turn 이벤트만 골라 `마지막 누적 − 기준 누적`(새 thread 는 0, 재개는 직전 호출 기록의 누적값)으로 낸다. 기준·이벤트가 없거나 손상되면 토큰·비용은 `null`(unknown)이다. `codex exec` 이벤트 파서에 넣지 않는다.
+
+```json
+{"invocation_id":"…","label":"impl-review-a01-round-01","role":"REVIEWER","cli":"claude","model":"claude-sonnet-5","session":"…",
+ "cost_usd":1.2914188,"input_uncached":38,"cache_read":2509959,"cache_write":158503,"output":14701,"input_effective":2668500,
+ "tokens_total":null,"num_turns":12,"duration_ms":123456,"duration_api_ms":110000,"exit_code":0,"success":true,"source":"claude-result","recorded_at":"…"}
+```
+
+- `input_uncached` 는 cache read/write 를 제외한 입력. `input_effective` = `input_uncached + cache_read + cache_write`. 진단 편의용 파생값이며 provider billing 공식 필드는 아니다.
+- `context_last_turn`: 그 invocation 의 마지막 model 호출이 실제로 넣은 입력 = 그 시점의 컨텍스트 창 점유량.
+  - claude 는 워커 호출을 `--output-format stream-json` 으로 받아(원본 `<raw>.stream.jsonl` 보존, `result` 이벤트가 정확히 하나일 때만 기존 단일 JSON 으로 추출. 0개/복수/파싱 실패는 `CLAUDE_RESULT_MISSING|MULTIPLE|INVALID` 로 결과를 만들지 않고 `WORKER_OUTCOME_UNCERTAIN` 가드 경로로 간다) 마지막 `assistant` 메시지 usage 의 입력 합, codex 는 이 invocation 의 `thread.started.thread_id` 와 파일명이 일치하는 rollout(`~/.codex/sessions/**/rollout-*-<thread_id>.jsonl`, 정확히 1개일 때만, 최근 파일을 집지 않는다) 마지막 `token_count.last_token_usage.input_tokens`(관측 전용, 완료 판정에는 쓰지 않는다).
+  - `context_window` 는 모델 창 크기. 세션 교체 판단은 이 값을 먼저 쓴다.
+- `input_per_turn` = floor(`input_effective` / `num_turns`): 턴당 평균 입력, `context_last_turn` 이 `null` 일 때의 근사 대체값(`num_turns` 없으면 `null`).
+- `cache_read` 는 해당 invocation 안의 model turn 들에서 읽힌 cache 토큰 누계일 수 있다. 현재 context 크기로 보지 말고 `num_turns` 와 함께 해석한다.
+- `null` 은 "관측 불가"를 뜻하며 0 과 다르다. codex 는 `codex exec --json` 이벤트 JSONL 의 `turn.completed.usage` 를 invocation 안에서 합산해 `input_uncached`/`cache_read`/`cache_write`/`output`/`reasoning_output`/`num_turns`/`tokens_total` 을 채운다(`source: codex-events`).
+  - 비용은 provenance 로 나뉜다. `cost_usd` 는 provider 가 보고한 실제 비용(claude, codex 는 항상 null)이다.
+  - `estimated_cost_usd` 는 codex 토큰 × 명시적 가격표(`codex_model_pricing`: OpenAI API Standard 2026-10-30 조회, USD/1M, 입력/캐시 입력/30분 캐시 쓰기/12시간 캐시 쓰기/출력: `gpt-6.2-astra` 8/0.4/10/20/40(장문 16/0.8/20/40/60, 2026-11-18 조회), `gpt-6-astra` 10/1/12.5/25/50(장문 20/2/25/50/75), `gpt-5.6-sol` 4/0.4/5/10/20(장문 8/0.8/10/20/30, 2026-11-30 까지 유지 예정 프로모션 단가, 2026-11-24 확인), `gpt-6-sol` 2/0.2/2.5/5/10(장문 4/0.4/5/10/15), `gpt-5.6-luna` 0.2/0.02/0.25/0.5/1.2(장문 ×2, 출력 1.8), `gpt-6-luna` 0.1/0.01/0.125/0.25/0.5(장문 ×2, 출력 0.75); 장문 = 요청 입력 > 272,000 이면 요청 전체; 정확한 ID 만 매칭, 가격표에 없는 모델은 null/`cost_kind: unknown`)의 API 표준 요금 기준 환산 추정치이며 실제 청구액이 아니다.
+  - 수식(schema_version 4)은 turn 마다 `(uncached × input + cache_read × cached + cache_write(30m) × 30분 단가 + cache_write(12h, 분리 관측 시) × 12시간 단가 + output × output) / 1M`(uncached 는 0 이상으로 clamp 하고 캐시 쓰기 토큰을 일반 입력으로 다시 과금하지 않음, reasoning 은 output 의 부분집합이라 중복 가산 없음)이고, 단가는 표준 구간이다.
+  - 장문 기준은 요청 단위인데 요청 단위 입력은 관측되지 않는다. turn(App Server 는 호출 delta) 입력이 기준 이하면 그 안의 요청도 모두 기준 이하라 표준 단가가 확정이고, 기준을 넘는 turn 은 장문 단가로 확정하지 않고 표준 단가 값을 하한으로 내며 그 turn 수를 `long_context_undetermined_turns` 에 적는다(`long_context_turns` 는 `null`, invocation 누적으로는 판정하지 않음).
+  - 관측할 수 없는 과금 조건(캐시 쓰기 TTL → 30분 가정, service tier/리전 → standard 가정, 기준 초과 turn → `long_context_tier=undetermined` 하한)은 행의 `pricing_assumptions` 에 적힌다.
+  - 실제로 시작한 모든 child invocation 은 행 1개를 남긴다. 결과 판정 실패(result 0개/복수/파싱 실패), usage 이벤트 없음(`USAGE_EVENTS_MISSING`), 이벤트 JSONL 에 JSON 아닌 줄 혼재(`USAGE_EVENTS_CORRUPT`, 정상 turn 이 섞여 있어도 합산하지 않음), `turn.completed.usage` 필수 필드 누락(`USAGE_FIELDS_INCOMPLETE`, `usage:{}` 는 0 이 아님)은 비용·토큰 `null` 의 `unknown` 행(`usage_observation_status`, `usage_error`, `raw_log`)으로 남고 0 달러로 숨지 않는다.
+  - `usage_summary` 는 `reported_cost_usd`(= `cost_usd`), `estimated_cost_usd`, `combined_cost_usd_estimate`(둘의 합, 청구액 아님), `cost_unknown_invocations`, `usage_unobserved_invocations`, `pricing_bases`, `pricing_assumptions`(중복 없는 목록), `failed_invocations`(`success=false`), `long_context_undetermined_invocations`(하한 추정 호출 수)를 따로 내고 `by_cli`/`by_model` 도 준다.
+  - 러너는 DONE 뿐 아니라 NEED_USER/NEED_DOCS/ENV_ERROR 로 멈출 때도, 예기치 않은 종료(EXIT trap, 1회)에도 같은 숫자로 비용 한 줄(자식 호출 건수, 메인 오케스트레이터 미관측, 중복 묶음 행 수, 실패 건수 포함)을 `live.log` 에 남기고 `usage-summary.json` 을 쓴다(usage.jsonl 이 없으면 빈 상태로 표시).
+- CLI 가 실패해도 파싱 가능한 usage 가 있으면 `exit_code`/`success` 와 함께 기록한다. 같은 `label` 이 재시도되면 행이 여러 개이며 `invocation_id` 로 구분한다.
+- 옛 행(`in`/`out`)은 rewrite 하지 않는다. `usage_summary` 는 두 형식을 함께 읽는다.
+- `usage_summary [usage.jsonl]` 은 전체와 `by_role`/`by_label`/`by_session` 그룹마다 `invocations`, `cost_usd`, `cache_read`, `num_turns`, `output`, `cache_read_per_turn`(cache_read 합 ÷ num_turns 합, num_turns 를 보고한 행만; 없으면 `null`)을 낸다. 어느 역할, 호출, 세션이 cache read 를 만드는지 보는 관측값이며 임계치·자동 세션 교체 같은 판단은 하지 않는다.
+- 같은 `invocation_id` 의 행(소비 기록 전 중단 뒤 재실행 등)은 하나로 묶어 관측이 가장 완전한 행(같으면 나중 행)만 세고, 묶여 빠진 행 수를 `duplicate_usage_rows` 로 낸다(`invocation_id` 없는 옛 행은 각각 따로). 사후 보고서도 같은 묶음을 쓴다.
+- `num_turns` 의 뜻은 backend 마다 다르다(claude -p 보고 turn / codex exec `turn.completed` 수 / App Server 호출당 1 / native API 요청 수). 묶음의 행이 한 backend 일 때만 `num_turns`, `cache_read_per_turn` 이 값이고 섞이면 `null` 이며, backend 별 뜻·합·호출 수는 `num_turns_by_backend` 에, 묶음의 backend 목록은 `backends` 에 있다.
+- 요약의 `scope` 는 `child_invocations` 다. 합계는 러너가 띄운 자식 호출뿐이고 피처 전체 비용이 아니다. `main_orchestrator` 는 부모 원장에 이 피처의 행이 없으면 `unobserved` 그대로다.
+- **부모 오케스트레이터(대화형 메인 세션) 사용량**: `.agent-work/parent-usage.jsonl`(usage.jsonl 과 분리된 append-only 원장, 행 = 부모 API 요청 하나). 러너가 락을 잡을 때 `CLAUDE_CODE_SESSION_ID` 를 `parent-sessions.jsonl` 에 적고, native dispatch·이어가기 기록의 세션과 함께 그 세션 전사를 읽기 전용으로 읽는다(프록시·추가 모델 호출 없음). 요청마다 자기 증거(dispatch tool_use_id, `--feature <id>`, worktree 경로, 봉투 헤더)로만 피처에 귀속하고 여러 피처면 `shared`, 없으면 `unattributed`(피처 창 안에서만 보고)로 둔다. 비용은 Claude 가격표 기준 API 표준 요금 환산 추정치(구독 청구액 아님)이고 근거가 없으면 `unknown`(0 달러 아님)이다. 메시지 본문·도구 입출력은 저장하지 않는다.
+  - 조회(모델, 락, 쓰기 없음): `bash .claude/skills/feature/scripts/feature-run.sh --feature <id> --cost-report [--json]`
+  - 수집, 분석, 비교: `bash .claude/skills/feature/scripts/parent-usage.sh collect <worktree>` / `analyze [--worktree <dir>]... <transcript.jsonl>...`(offline, 예상 효과, 쓰기 없음) / `compare <a.json> <b.json>`(post-run-report = measured, analyze = expected, 값 없음 = unobserved). DONE 보고서는 만들기 전에 collect 를 돈다.
+  - 실모델 비교는 같은 모델, effort, 정책, 계약, 작업 snapshot, 검사 환경에서 사용자 승인 뒤에만 한다. 이 도구는 절감률을 계산하지 않는다. 한계: 압축 호출 자체의 비용·Claude Code 가 전사에 남기지 않는 전달(UserPromptSubmit 출력 등)은 미관측이다.
+- **비용 예산(선택)**: config.sh 의 `FEATURE_MAX_COST_USD`, `FEATURE_WARN_COST_USD`, `ROLE_MAX_COST_USD`, `ROLE_WARN_COST_USD`(역할은 `WORKER=10 REVIEWER=3` 같은 쌍), `COST_BUDGET_UNOBSERVED_POLICY`(`warn` 기본 / `stop`). 모두 비어 있으면 검사하지 않는다(종전 동작). 단위는 USD API 표준 요금 환산 추정치다: 피처 지출 = `usage.jsonl`(중복 묶음 뒤) reported + estimated + 부모 오케스트레이터 귀속 추정(검사 때 `parent-usage.jsonl` 을 collect). 공유, 창 안 미귀속, 추정 불가 행, 미관측 세션, 이번 관측이 불완전한 부모 세션(원장에 행이 있어도 이번 수집이 전사를 읽지 못했거나·원장 요청이 지금 전사에 없거나·중간 줄이 손상됨)은 옆에 따로 보이고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
+  - 검사 지점은 러너가 통제하는 새 유료 호출 직전 네 곳(legacy CLI 호출, native 요청 발행, App Server 새 turn)과 native dispatch 직전의 PreToolUse 재검사(요청에 실린 예산으로)뿐이다. 넘으면 요청·turn 을 만들기 전에 `NEED_USER COST_BUDGET_EXCEEDED`(정책 `stop` 이고 모르는 비용이 있으면 `COST_BUDGET_UNOBSERVED`)로 멈추고, PreToolUse 는 거부만 하고 요청을 PREPARED 로 둔다(예산을 올리거나 지우고 재실행하면 러너가 그 요청의 예산 기록만 새 값으로 바꿔 다시 안내한다). 경고 수준은 `[WARN] COST_BUDGET` 줄만 남긴다. 형식이 틀린 값은 유료 호출 전 ENV_ERROR 다.
+  - 막지 않는 것: 이미 도는 역할·준비된 결과의 소비, 체크포인트, 진단, 검사(테스트, 린트, `--contract-impact`, `--cost-report`)·finalize. 예산 때문에 모델·effort 를 바꾸거나 새 세션, 재전송, 원복을 하지 않고, 재개, `--new-review-attempt`, 워커 세대 교체로 누적 지출이 초기화되지 않는다.
+  - 한계: 통제 가능한 경계의 admission control 이며 hard cap 은 아니다. 진행 중인 자식 요청과 부모 세션 요청(러너 밖에서 과금)은 예산을 넘을 수 있다.
+- 같은 묶음 지표에 `cache_write`(null 은 0), `num_turns_unobserved_invocations`(num_turns 가 null 인 행 수), `context_peak_max`(숫자 `context_peak` 의 최대), `context_compactions`(숫자 `context_compactions` 의 합), `compaction_pre_tokens_max` 가 있다. 뒤 셋은 해당 값이 하나도 없으면 0 이 아니라 `null` 이다. 묶음 `by_unit`(키 = `unit_id`, 없으면 `"none"`), `by_worker_generation`(키 = `worker_generation` 의 문자열, 없으면 `"none"`)이 더 있다.
+- native Agent 행(`backend: claude_native`)의 컨텍스트 관측 필드: `context_peak`(그 호출 안 본 모델 호출 컨텍스트의 최대값, `context_last_turn` 은 마지막 호출), `context_compacted`(자동 압축이 있었는가)·`context_compactions`(압축 횟수)·`compaction_pre_tokens`(압축 직전 토큰의 최대값), `context_window_source`(항상 `null`, native 런타임은 창 크기를 노출하지 않아 `context_window` 도 `null`). 비용 관측이 `partial` 이어도 이 값들은 따로 남는다. WORKER 행에만 `unit_id`(unit 밖 워커 호출은 `null`), `worker_generation`(호출 시점 세션 세대)이 있다.
+
+**변경 전후 비용 측정.** `usage.jsonl` 은 러너가 부른 child invocation(디자이너, 검증자, 워커, 리뷰어, 수정자)의 telemetry 만 담는다. interactive 오케스트레이터 세션 자체의 turn·cache read 는 여기에 없다. 그래서 두 층을 따로 비교한다.
+
+- 상위 오케스트레이터: CodeBurn 에서 같은 피처 A/B 실행의 turns, calls, cache read, 비용을 본다(conventions 훅 변경의 효과는 이 층에만 나타난다).
+- 하위 역할(child): 같은 피처를 돌린 두 `usage.jsonl` 에 아래를 적용해 대조한다(세션 분리·child 중복 주입 제거의 효과는 이 층에 나타난다).
+
+성공 기준을 `cache_read` 단독 감소에 두지 않는다. 세션을 stage/attempt 로 나누면 새 세션마다 저장소를 다시 읽으므로 `cache_write`, `input_uncached` 가 늘 수 있다. 동일 피처 A/B 실행의 총비용(CodeBurn 상위 + `cost_usd` 하위)·invocations/calls, num_turns, cache_read, cache_write, input_uncached 를 함께 놓고 총비용이 줄었는지로 판단한다.
+
+```bash
+bash -c 'source .claude/skills/feature/scripts/lib/bootstrap.sh; usage_summary .agent-work/usage.jsonl' \
+  | jq '{invocations, num_turns_by_backend, cache_read, cache_write, input_uncached, cost_usd, duplicate_usage_rows, sessions: (.by_session|length), by_role}'
+```
+
+```bash
+jq -s '{cost_usd: (map(.cost_usd // 0) | add), input_uncached: (map(.input_uncached // 0) | add),
+        cache_read: (map(.cache_read // 0) | add), cache_write: (map(.cache_write // 0) | add), output: (map(.output // 0) | add)}' .agent-work/usage.jsonl
+```
+
+## 부모 세션 조기 압축(선택)
+
+interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설정 경로다. 스킬은 설정을 바꾸지 않는다. 기본값은 그대로이고 어느 값이 최적인지 정하지 않는다.
+
+- 후보: 현행 기본(설정 없음), `100000`, `150000`, `200000`, `300000`. `config.sh` 의 `ORCHESTRATOR_AUTO_COMPACT_WINDOW` 에 비교할 후보 하나를 적어 둘 수 있다(비어 있으면 기본 동작, 적용하지 않고 기록·검사에만 쓴다).
+- 조회: `bash .claude/skills/feature/scripts/compact-policy.sh status`: claude 버전, 이 명령을 띄운 프로세스의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`·`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`·`DISABLE_AUTO_COMPACT`·`DISABLE_COMPACT`(실행 중인 세션의 값이라는 증거가 아니다), 프로젝트 `.claude/settings.json`·`.claude/settings.local.json`·사용자 settings 의 `autoCompactWindow`·`autoCompactEnabled`·`env`.
+- 검사: `bash .claude/skills/feature/scripts/compact-policy.sh plan [<tokens>|default] [--model <id>]`: 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-sonnet-5-5`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
+- 적용(사람이 직접, 공식 경로 중 하나): 프로젝트 `.claude/settings.local.json` 의 `{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<tokens>"}}`, 또는 세션에서 `/autocompact <tokens>`(사용자 모델별 설정에 저장, 전역 변경). 지금 셸에 export 해도 이미 떠 있는 세션에는 적용되지 않는다.
+- 우선순위(문서화된 순서): `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 환경 변수 > `/autocompact` > `--autocompact` > `autoCompactWindow`. settings 의 `env` 블록은 세션 시작 때 환경 변수가 된다.
+- 범위·한계: window 는 하위 에이전트에도 적용된다(부모 전용 제어가 아니다). 설정한 window 는 실제 압축 시점이나 엄격한 토큰 상한이 아니다. 실행 중인 세션이 새 값을 쓰는지는 그 세션의 `/autocompact` 로 확인하고, 효과는 `parent-usage.sh` 보고의 압축 횟수, thrashing, 압축 뒤 구간 비용으로 비교한다(실모델 비교는 사용자 승인 뒤).
+
+## 러너 출력 표현(tool-output 훅)
+
+러너는 매 종료의 마지막에 `[FEATURE-RESULT v1]` 블록(종료 코드, 상태, 사유, detail, `[SKILL REFERENCE]`/`[CONVENTIONS]` 줄, exit 42 의 dispatch, worktree, live.log 경로)을 낸다.
+`.claude/skills/feature/scripts/hooks/tool-output.sh` 를 `PostToolUse`(`"matcher": "Bash"`, 기존 PostToolUse 항목 뒤)로 등록하면(기본 `settings.json` 에 포함, 미등록이면 `install.sh` 가 `[WARN]` 과 항목을 출력)
+그 Bash 호출의 모델이 보는 출력만 짧게 바꾼다. 명령 결과, 파일, 권한 승인, 종료 상태, 원장, native 결과 수용은 그대로다.
+
+- 바꾸는 조건(전부): 도구가 Bash, 명령이 `feature-run.sh` 실행, foreground(`run_in_background`, `backgroundTaskId` 없음), 응답이 Bash 출력 모양(`stdout`·`stderr` 문자열, `interrupted`·`isImage` false), stdout 의 결과 블록이 정확히 하나, 실행 증거(블록이 `<worktree>/.agent-work/last-result.json` 을 `native-envelope.sh result` 로 그린 것과 같고, 그 파일의 `session_id` 가 훅 입력의 세션이며, 러너가 내용에 적은 `finished_at` 과 `run-state.json` 의 `updated_at` 이 모두 훅 입력 `duration_ms` 로 구한 호출 시간 안이고(`updated_at` 은 초 단위라 1초 여유), 그 러너 실행이 다른 호출에 먼저 묶이지 않았음. 파일 mtime 은 보지 않는다. `duration_ms` 가 없거나, `false && …` 처럼 건너뛴 구간·옛 로그의 블록·고쳐 쓴 옛 파일은 해당 없음),
+  출력을 낼 수 있는 파이프라인이 모두 러너 파이프라인(`cd`, `export` 같은 출력 없는 명령과 러너 파이프라인 안의 `| tail` 같은 필터만 허용. `git status; 러너`, `러너 || echo …` 는 `MIXED_COMMAND`), 바꾼 표현이 원래 출력보다 작음(`NOT_SMALLER`),
+  stdout·stderr 전체를 `<worktree>/.agent-work/tool-output/<tool_use_id>.txt` 에 저장하고 다시 읽은 sha256 이 일치. 하나라도 어긋나면 아무것도 출력하지 않아 Claude 는 원래 출력을 받는다. Agent, SendMessage, 다른 명령은 건드리지 않는다.
+- 바뀐 stdout: 결과 블록 + 블록 밖의 `[SKILL REFERENCE]`, `[CONVENTIONS]`, `[WARN]`, `[ERROR]`, `[FAIL]`, `[STOP]`, dispatch, `[주의]`, 권한 거부 줄(원문 그대로) + 원문 경로, 크기, sha256. stderr 는 `FEATURE_TOOL_OUTPUT_MAX_BYTES`(기본 4000) 이하면 그대로, 넘으면 같은 기준의 필수 줄(비용 예산 `[WARN] COST_BUDGET`·`[STOP]` 등, 원문 그대로) + 원문 경로 한 줄.
+  사용자 질문·선택지는 블록의 detail 과 run-state.json 에 그대로 있고, 그 밖의 진단이 필요하면 원문 파일을 읽는다.
+- 기록: 판정마다 `.agent-work/tool-output.jsonl` 한 행(`tool_use_id`, `session_id`, `original_bytes`, `delivered_bytes`, `approx_tokens`(bytes/4 근사), `action` replaced|passthrough, `reason`, `raw_path`, `raw_sha256`)이 남는다. 출력 본문은 싣지 않는다. 결과 블록을 읽기 전에 거른 호출의 행은 프로젝트 쪽 `.agent-work` 에 남는다.
+  줄어든 byte 는 표현 크기일 뿐 토큰·비용 절감이 아니다(원문 파일을 다시 읽으면 오히려 늘 수 있다. 부모 사용량 보고로 비교한다).
+- 끄기: `FEATURE_TOOL_OUTPUT_COMPACT=0`(Claude Code 를 띄우는 환경에 둔다. 원출력 그대로, 기록 없음). 실제 설치 버전의 `updatedToolOutput` 지원·Bash 응답 모양은 스모크(fixture)로 증명되지 않으므로 설치 버전에서 러너 호출 하나의 표시 결과로 확인한다.
