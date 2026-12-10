@@ -27,6 +27,7 @@
 #   N. (feature 073) 수리 순서: 답·동기화·source·범위 검증 → 완료 unit 사전 검사(체크포인트 불변) → 통과했을 때만 지문 고정 + WORKER_PENDING.
 #      gap 과 연결되지 않은 unit 의 결정을 그 gap key 로 바꾸면 DOC_GAP_SCOPE_EXCEEDED(WAITING_USER·모델 0회, 재실행도 같은 사유),
 #      gap 의 unit 결정으로 고치면 같은 체크포인트에서 review-gap 워커 1회 → DONE
+#   O. --record-decision 으로 리뷰 gap 답 기록 → DONE, 리뷰 gap 의 scope_extension 은 거부
 # 이 사례들에서 .agent-work 에 Markdown 계약 파일(request·design·implementation·approach·decisions .md)이 생기지 않는다.
 # =============================================================
 set -u
@@ -173,11 +174,31 @@ answer_review_gap() {
   contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 R-01
 }
 
+plan_line() { # 이름 — gap 반환의 [SKILL REFERENCE] 줄에 계약 작성 계획의 절대 경로와 요약이 있다
+  grep '^\[SKILL REFERENCE\] NEED_USER' "$TMP/run.log" | grep -qF " || [CONTRACT PLAN] $(pwd -P)/.agent-work/contract-plan.json — 계약 단계 IMPL · " \
+    && jq -e '.kind == "contract-plan" and .binding.contract_stage == "IMPL"' .agent-work/contract-plan.json >/dev/null || { tail -5 "$TMP/run.log"; fail "$1: gap 반환의 참조 줄에 계약 작성 계획이 없음"; }
+}
+
+guide_once() { # 이름 event-kind key 답 — detail 의 기록 명령·입력이 정확히 한 번이고 손으로 원장 줄을 붙이라는 지시가 없다. 답(<답>)을 채운 입력을 $TMP/guide.json 에 남긴다
+  local d; d="$(jq -r .detail .agent-work/run-state.json)"
+  [ "$(grep -oF -- '--record-decision <입력 파일>' <<< "$d" | grep -c .)" = 1 ] && [ "$(grep -oF '입력: {"version":1' <<< "$d" | grep -c .)" = 1 ] || fail "$1: detail 의 기록 명령·입력이 한 번이 아님: $d"
+  ! grep -qE 'USER_DECISION ?\(scope|한 줄로 붙이|"type":"USER_DECISION"' "$TMP/run.log" .agent-work/run-state.json || fail "$1: 손으로 원장 줄을 붙이라는 지시가 남음"
+  sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' <<< "$d" | jq -c --arg a "$4" '.answers[].answer = $a' > "$TMP/guide.json"
+  jq -e --arg k "$2" --arg key "$3" --arg fp "$(jq -r .gap_impl_fingerprint .agent-work/doc-gap-resume.json)" '.event == {kind:$k, fingerprint:$fp} and [.answers[].key] == [$key]' "$TMP/guide.json" >/dev/null || fail "$1: 채운 입력이 다름: $(cat "$TMP/guide.json")"
+}
+record_guide() { # 이름 — 채운 입력이 그대로 기록된다(모델 0회)
+  local rc=0; : > "$MOCK_LOG"; bash "$RUN" --record-decision "$TMP/guide.json" > "$TMP/rec.log" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'status=DECISION_RECORDED' "$TMP/rec.log" && [ ! -s "$MOCK_LOG" ] || { cat "$TMP/rec.log"; fail "$1: 안내의 입력이 기록되지 않음(exit $rc)"; }
+}
+
 # ===== 사례 A: 리뷰어 DOC_GAP only =====
 reset_tree; printf 'DOCGAP' > "$MOCK_STATE/review-next"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || { tail -20 "$TMP/run.log"; fail "A: exit 2/REVIEW_DOC_GAP 기대, 실제 $rc/$(reason)"; }
 [ "$(status)" = NEED_USER ] || fail "A: status 가 NEED_USER 가 아님"
+plan_line A
+guide_once A DOC_GAP R-01 x
+grep '^\[STOP\] 리뷰어 DOC_GAP' "$TMP/run.log" | grep -q -- '--record-decision' || fail "A: 리뷰 루프의 안내가 기록 명령을 가리키지 않음"
 [ "$(paste -sd'|' "$MOCK_LOG")" = "worker 01-intake|test-01|worker 02-drop|test-02|reviewer DOCGAP" ] || fail "A: 호출 순서 불일치: $(paste -sd'|' "$MOCK_LOG")"
 no_reconsensus A
 grep -q '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/reviewer-prompt.txt" && ! grep -q 'implementation\.md(무엇' "$MOCK_STATE/reviewer-prompt.txt" || fail "A: 리뷰어 프롬프트에 [FEATURE CONTRACT] 가 없거나 Markdown 경로 지시가 남음"
@@ -303,9 +324,11 @@ rc="$(run_runner)"
 [ -f .agent-work/units/01-intake/done.json ] && [ ! -f .agent-work/units/02-drop/done.json ] || fail "F: unit 01 완료/02 미완료 상태가 아님"
 jq -e '.origin=="worker" and .unit_id=="02-drop" and .next_step=="WAITING_USER" and .gaps[0].key=="02-drop#1" and .gaps[0].link_kind=="WORKER_GAP" and .gaps[0].question=="drop 시 상태 전이 위치"' .agent-work/doc-gap-resume.json >/dev/null \
   || fail "F: 워커 체크포인트 불일치: $(cat .agent-work/doc-gap-resume.json)"
-grep -q '02-drop#1' .agent-work/run-state.json && grep -q 'WORKER_GAP' .agent-work/run-state.json || fail "F: detail 에 답 link 가 없음"
+plan_line F
+guide_once F DOC_GAP '02-drop#1' '도메인 객체'
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ ! -s "$MOCK_LOG" ] || fail "F(재실행): 답 없는데 모델이 호출됨"
-answer WORKER_GAP '02-drop#1' 'drop 시 상태 전이 위치' '도메인 객체'
+guide_once 'F(재실행)' DOC_GAP '02-drop#1' '도메인 객체'
+record_guide F
 contract_fixture_gap_dec "$TMP/repo" DEC-902 IMP-002 '02-drop#1'
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -30 "$TMP/run.log"; fail "F: 답 후 exit 0/DONE 기대, 실제 $rc/$(status)"; }
@@ -323,7 +346,7 @@ rc="$(run_runner)"
 [ "$(calls review-gap-worker)" -eq 1 ] && [ "$(calls reviewer)" -eq 0 ] || fail "G: 워커 1회·리뷰어 0회가 아님: $(paste -sd'|' "$MOCK_LOG")"
 jq -e '.origin=="worker" and .unit_id=="" and .next_step=="WAITING_USER" and .gaps[0].key=="review-gap#1" and (.review|endswith("reviewer-round-01.json"))' .agent-work/doc-gap-resume.json >/dev/null \
   || fail "G: 새 gap 체크포인트 불일치: $(cat .agent-work/doc-gap-resume.json)"
-answer WORKER_GAP 'review-gap#1' '정렬 기준' '날짜'
+guide_once G DOC_GAP 'review-gap#1' '날짜'; record_guide G
 contract_fixture_gap_dec "$TMP/repo" DEC-903 IMP-002 'review-gap#1'
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -30 "$TMP/run.log"; fail "G: 답 후 exit 0/DONE 기대, 실제 $rc/$(status)/$(reason)"; }
@@ -561,6 +584,24 @@ no_reconsensus N
 [ "$(gap .next_step)" = RESOLVED ] && [ "$(gap .recorded_at)" = "$RECORDED_N" ] && [ "$(gap '.resolved_impl_fingerprint | length')" -eq 64 ] || fail "N: 같은 체크포인트가 RESOLVED 로 끝나지 않음: $(cat .agent-work/doc-gap-resume.json)"
 no_md_contracts N
 pass "N: stale unit 사전 검사는 지문 고정 전 — 실패는 WAITING_USER·모델 0회(재실행도 같은 사유), 결정을 gap 의 unit 으로 고친 뒤 같은 체크포인트로 review-gap 워커 1회 → DONE"
+
+# ===== 사례 O: 리뷰 gap 답을 --record-decision 으로 기록 =====
+reset_tree; printf 'DOCGAP' > "$MOCK_STATE/review-next"
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "O: 전제 실패"
+grep -q '"type":"USER_DECISION"' "$TMP/run.log" .agent-work/run-state.json && fail "O: 안내가 손으로 채울 원장 줄을 출력함"
+jq -r .detail .agent-work/run-state.json | sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' | jq -c '.answers[0].answer = "Map 사전 인덱스"' > "$TMP/o.json"
+jq -e --arg fp "$(gap .gap_impl_fingerprint)" '.event == {kind:"DOC_GAP", fingerprint:$fp} and [.answers[].key] == ["R-01"]' "$TMP/o.json" >/dev/null || fail "O: detail 의 입력이 채워져 있지 않음: $(cat "$TMP/o.json")"
+jq '.answers[0].scope_extension = [{unit:"01-intake", paths:["src/x.txt"]}]' "$TMP/o.json" > "$TMP/o-ext.json"
+: > "$MOCK_LOG"; bash "$RUN" --record-decision "$TMP/o-ext.json" > "$TMP/rec.log" 2>&1; rc=$?
+[ "$rc" -eq 3 ] && grep -q 'unit 워커 gap 의 답에만' "$TMP/rec.log" && [ ! -f .agent-work/decisions.jsonl ] || fail "O: 리뷰 gap 의 scope_extension 이 거부되지 않음 ($rc)"
+bash "$RUN" --record-decision "$TMP/o.json" > "$TMP/rec.log" 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(gap .next_step)" = WAITING_USER ] && [ "$(reason)" = REVIEW_DOC_GAP ] || { cat "$TMP/rec.log"; fail "O: 기록 실패 또는 상태 변경 ($rc)"; }
+jq -e --slurpfile ck .agent-work/doc-gap-resume.json '.link == {kind:"REVIEW_ISSUE", key:"R-01"} and .scope == "impl" and .question == $ck[0].gaps[0].question and .options == $ck[0].gaps[0].options' .agent-work/decisions.jsonl >/dev/null \
+  || fail "O: 기록된 줄 불일치: $(cat .agent-work/decisions.jsonl)"
+contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 R-01
+rc="$(run_runner)"; [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "O: 기록한 답 + DEC 반영 뒤 DONE 기대, 실제 $rc/$(reason)"; }
+no_reconsensus O
+pass "O: 리뷰 gap 답을 detail 의 입력으로 기록(link REVIEW_ISSUE·질문 원문) → DEC 반영 → review-gap 워커 → DONE"
 
 rm -rf "$TMP"
 echo "smoke-doc-gap: 전부 통과"

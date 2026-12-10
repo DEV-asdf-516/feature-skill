@@ -18,9 +18,15 @@
 #   contract_fixture_edit <worktree> <jq-식> → 현재 정본에 jq 식을 적용한 초안(+ .base)
 #   contract_fixture_gap_dec <worktree> <DEC-id> <IMP-id> <gap-key> → 그 gap key 를 resolved_gap_refs 로 가진 DEC 를 더하거나 바꾼 초안
 #   CONTRACT_FIXTURE_SCOPE_EXTENSION='[{"unit":…,"paths":[…]}]' 이면 contract_fixture_decision 이 scope_extension 을 단다.
+# 계약 버전: 기본은 2 이고 CONTRACT_FIXTURE_SCHEMA_VERSION=1 이면 버전 1 계약을 낸다(이전 런타임이 남긴 피처용).
+#   CONTRACT_FIXTURE_TO_V1 = 버전 2 계약 JSON 을 버전 1 로 줄이는 jq 식(schema_version·operation·change_refs).
+#   contract_fixture_write 는 버전 2 계약에서 operation 이 빠진 change 에만 CREATE·MODIFY 를 채운다(DELETE 등 이미 있는 값은 그대로).
+#   새 규칙의 거부를 보는 스모크는 이 정규화를 거치지 않고 초안을 직접 쓴다.
+#   contract_fixture_accept 는 정본이 없는 버전 1 초안을 '이전 런타임이 이미 수용한 계약'으로 심는다(contract_fixture_seed) — 새 런타임의 수용 함수는 그런 첫 초안을 거부한다.
 # 정본이 이미 있으면 초안과 함께 그 sha 를 contract-draft.base 에 쓴다.
 # =============================================================
 CONTRACT_FIXTURE_BIN="${CONTRACT_FIXTURE_BIN:-${FEATURE_SMOKE_RUNTIME_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.claude/skills/feature/bin}/feature-contract}"
+CONTRACT_FIXTURE_TO_V1='.schema_version = 1 | del(.implementation.points[]?.changes[]?.operation) | del(.approach.decisions[]?.change_refs)'
 CONTRACT_FIXTURE_REQUEST='Build the widget feature. The widget must answer within one second.'
 
 contract_fixture_json() { # feature-id stage(DESIGN|IMPL) [unit-spec…] → 계약 JSON(stdout)
@@ -28,10 +34,10 @@ contract_fixture_json() { # feature-id stage(DESIGN|IMPL) [unit-spec…] → 계
   shift 2
   [ "$#" -gt 0 ] || set -- "01-core:src/widget.sh:tests/widget-test.sh"
   specs="$(printf '%s\n' "$@" | jq -Rc 'split(":") | {unit:.[0], files:(.[1] | split(",")), test:.[2]}' | jq -sc .)" || return 1
-  jq -n --arg fid "$fid" --arg stage "$stage" --argjson specs "$specs" '
+  jq -n --arg fid "$fid" --arg stage "$stage" --argjson specs "$specs" --argjson v "${CONTRACT_FIXTURE_SCHEMA_VERSION:-2}" '
     def n($i): ($i + 1 | tostring) as $s | ("00" + $s)[-3:];
     [range(0; $specs | length)] as $ix
-    | {schema_version:1, feature_id:$fid, stage:$stage,
+    | {schema_version:$v, feature_id:$fid, stage:$stage,
        request:{
          sources:[{id:"SRC-001", kind:"USER_REQUEST", verbatim:"The widget must answer within one second."}],
          requirements:[{id:"REQ-001", kind:"BEHAVIOR", statement:"The widget answers within one second.", source_refs:["SRC-001"]}],
@@ -56,11 +62,29 @@ contract_fixture_json() { # feature-id stage(DESIGN|IMPL) [unit-spec…] → 계
       else . end'
 }
 
+contract_fixture_path_exists() { # worktree path — 변경 연산의 기준 tree 에 있는가: 기록된 워커 기준선이 있으면 그 tree, 없으면 ignore 된 파일을 뺀 작업 트리
+  local base="$1/.agent-work/worker-baseline.tree"
+  if [ -f "$base" ]; then [ -n "$(git -C "$1" ls-tree "$(cat "$base")" -- ":(literal)$2")" ]; return; fi
+  { [ -e "$1/$2" ] || [ -L "$1/$2" ]; } && ! git -C "$1" check-ignore -q -- "$2" 2>/dev/null
+}
+
+contract_fixture_operations() { # worktree contract-json-file → 버전 2 계약의 빠진 operation 을 채운 JSON(stdout). 그 밖의 계약은 그대로
+  local path existing=""
+  while IFS= read -r path; do
+    ! contract_fixture_path_exists "$1" "$path" || existing="$existing$path"$'\n'
+  done < <(jq -r 'select(.schema_version == 2) | .implementation.points[]?.changes[]? | select(has("operation") | not) | select(.kind == "EXACT_FILE") | .path' "$2")
+  jq --arg existing "$existing" '($existing | split("\n")) as $e
+    | if .schema_version != 2 or .implementation == null then . else
+        .implementation.points[].changes[] |= (if has("operation") then . else
+          .operation = (.path as $p | if .kind == "EXACT_FILE" and any($e[]; . == $p) then "MODIFY" else "CREATE" end) end) end' "$2"
+}
+
 contract_fixture_write() { # worktree contract-json-file — request.txt(없을 때)·초안·.base 를 쓴다
-  local aw="$1/.agent-work"
+  local aw="$1/.agent-work" tmp
   mkdir -p "$aw" || return 1
   [ -f "$aw/request.txt" ] || printf '%s\n' "$CONTRACT_FIXTURE_REQUEST" > "$aw/request.txt" || return 1
-  "$CONTRACT_FIXTURE_BIN" encode "$2" > "$aw/contract-draft.toon" || return 1
+  tmp="$(mktemp "${TMPDIR:-/tmp}/contract-fixture-XXXXXX")" || return 1
+  contract_fixture_operations "$1" "$2" > "$tmp" && "$CONTRACT_FIXTURE_BIN" encode "$tmp" > "$aw/contract-draft.toon" || return 1
   if [ -f "$aw/feature-contract.json" ]; then
     { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } < "$aw/feature-contract.json" | awk '{print $1}' > "$aw/contract-draft.base"
   fi
@@ -80,8 +104,27 @@ contract_fixture_impl() { # worktree feature-id unit-spec…
   contract_fixture_json "$fid" IMPL "$@" > "$tmp" && contract_fixture_write "$wt" "$tmp"
 }
 
+# 스킬 사본이 계약 버전 2 를 아는가 — 이전 판 사본(delivery-compare 의 기준)은 버전 1 초안을 그대로 수용한다
+contract_fixture_skill_has_v2() { # skill-dir
+  "$1/bin/feature-contract" --runtime-info 2>/dev/null | jq -e '(.contract_schema_versions // []) | index(2) != null' >/dev/null 2>&1
+}
+
+# 로더를 source 한 셸에서: 초안을 검사(새 옵션 없는 check)만 하고 정본으로 둔 뒤, 수용 marker 완료(contract_pending_finish)로 과거의 수용이 남겼을 state·보관본을 만든다
+contract_fixture_seed() { # feature-id
+  local tmp stage
+  tmp="$(mktemp "${TMPDIR:-/tmp}/contract-fixture-XXXXXX")" || return 1
+  feature_contract decode "$CONTRACT_DRAFT" > "$tmp" || { cat "$tmp" >&2; return 1; }
+  stage="$(jq -r .stage "$tmp")" && contract_check_args && contract_baseline_args || return 1
+  feature_contract check --stage "$stage" --feature-id "$1" "${CONTRACT_CHECK_ARGS[@]}" "$tmp" >&2 || return 1
+  contract_state_update '.pending = {role:"ORCHESTRATOR", base_sha:null, new_sha:$n, input_path:$i, journal_lines_before:.journal.lines, request_txt_sha:$r}' \
+    --arg n "$(contract_file_sha "$tmp")" --arg i "$CONTRACT_DRAFT" --arg r "$(contract_file_sha "$CONTRACT_REQUEST_TXT")" \
+    && cp "$tmp" "$CONTRACT_FILE" && contract_pending_finish
+}
+
 contract_fixture_accept() { # worktree feature-id [design-accepted 0|1 — IMPL 초안을 바로 수용할 때 1]
-  ( cd "$1" && source .claude/skills/feature/scripts/lib/bootstrap.sh && contract_draft_accept "$2" "${3:-0}" ) \
+  ( cd "$1" && source .claude/skills/feature/scripts/lib/bootstrap.sh && {
+      if [ ! -f "$CONTRACT_FILE" ] && grep -qx 'schema_version: 1' "$CONTRACT_DRAFT" && contract_fixture_skill_has_v2 "$FEATURE_SKILL_DIR"; then contract_fixture_seed "$2"
+      else contract_draft_accept "$2" "${3:-0}"; fi; } ) \
     || { echo "[contract-fixture] 초안 수용 실패: $1 $(cat "$1/.agent-work/contract-draft.rejection.json" 2>/dev/null)" >&2; return 1; }
 }
 

@@ -42,7 +42,7 @@
 #   Unit 정적 검사는 작업 트리 변경도 같은 방식으로 막는다: 그 실행이 바꾼 경로들이 실행 전 내용으로 돌아와야 한다 — 다른 파일이 더 바뀌어 tree 가 달라진 것은 복구가 아니다.
 #   자동 원복은 없다. 복구를 확인하면 표식(readonly-restored.json)을 남겨, 그 뒤의 정상적인 코드 변경을 같은 위반으로 다시 세지 않는다.
 #
-# 같은 실행 엔진(project_check_run)을 쓰는 다른 두 선택 검사 — 엔진(프로세스 그룹·타임아웃·읽기 전용 비교·결과 구분·기록)은 하나뿐이고 프로필만 다르다:
+# 같은 실행 엔진(project_check_run)을 쓰는 다른 선택 검사 — 엔진(프로세스 그룹·타임아웃·읽기 전용 비교·결과 구분·기록)은 하나뿐이고 프로필만 다르다:
 #   Unit 정적 검사   UNIT_CHECK_CMD / UNIT_CHECK_TIMEOUT_SEC(기본 120)   — unit_check_run. 러너(run_unit)가 unit 의 targeted test 앞에서 실행한다.
 #                    환경 변수 UNIT_CHECK_ROOT · UNIT_CHECK_CHANGED_FILES(이 unit 이 바꾼 파일: units/<id>/before.tree → 현재, unit scope 안, 삭제 제외) · UNIT_CHECK_UNIT_ID.
 #                    산출물 $WORK_DIR/units/<id>/unit-check/ (check-NNNN.log, last.json, history.jsonl — 기록에 unit_id 가 붙는다).
@@ -55,6 +55,8 @@
 #                    검증 명령의 결과 계약 오류다(실패한 검증이 있으면 명령은 exit 1 + 진단을 내야 한다). risk_level=UNKNOWN 또는 needs_human=true 는
 #                    통과가 아니라 사용자 판단(NEEDS_USER)이다. 산출물 $WORK_DIR/risk-verify/ (기록에 risk_level·needs_human·checks·result 가 붙는다).
 #   종료 코드 계약(0 정상 / 1 위반 + 진단 / 그 외 오류)·읽기 전용·타임아웃·기록 형식은 세 검사가 같다. 미설정이면 셋 다 "생략" 로그만 남긴다.
+#   계약 preflight   CONTRACT_PREFLIGHT_CMD / CONTRACT_PREFLIGHT_TIMEOUT_SEC(기본 120) — contract_preflight_gate(scripts/contract-preflight.sh). 계약 수용 함수가 수용 직전에 부른다.
+#                    위반의 진단은 출력이 아니라 결과 JSON 에 있고, 판정하지 못한 항목은 UNKNOWN 이다. 산출물 $WORK_DIR/contract-preflight/.
 # =============================================================
 
 FAST_CHECK_DIR="$WORK_DIR/fast-check"
@@ -75,7 +77,7 @@ risk_verify_configured() { _check_cmd_set "${RISK_VERIFY_CMD:-}"; }
 #   PC_ENV 추가 환경 변수(NAME=value 배열) · PC_RESULT_ENV=1 이면 <PC_VAR>_RESULT(결과 JSON 경로)를 넘긴다 · PC_EXTRA 기록에 합칠 JSON 객체
 #   PC_POST 기본 판정 뒤·기록 전에 부르는 함수 이름(선택) — CHECK_STATUS/CHECK_KIND/CHECK_DETAIL/PC_EXTRA 를 고칠 수 있다(인자: 결과 JSON 경로, 실행 후 tree 는 CHECK_TREE).
 #   PC_RESTORE_GUARD 직전 읽기 전용 위반의 복구 확인 범위: index(기본 — index 지문만) | all(index + 그 실행이 바꾼 작업 트리 경로)
-# 결과: CHECK_STATUS(PASS|SKIPPED|VIOLATION|ERROR|NEEDS_USER) / CHECK_KIND / CHECK_LOG / CHECK_DETAIL / CHECK_EXIT_CODE / CHECK_RECORD
+# 결과: CHECK_STATUS(PASS|SKIPPED|VIOLATION|ERROR|NEEDS_USER|UNKNOWN — UNKNOWN 은 계약 preflight 프로필만 낸다) / CHECK_KIND / CHECK_LOG / CHECK_DETAIL / CHECK_EXIT_CODE / CHECK_RECORD
 CHECK_STATUS=""; CHECK_KIND=""; CHECK_LOG=""; CHECK_DETAIL=""; CHECK_EXIT_CODE=""; CHECK_RECORD=""; CHECK_TREE=""
 CHECK_RO_KIND=""; CHECK_RO_DETAIL=""
 
@@ -402,7 +404,7 @@ test_outcome_classify() {
   fi
 }
 
-# project_check_run <label> — 공용 실행 엔진. 위 프로필(PC_*)을 읽는다. 반환: 0 PASS · 10 SKIPPED · 20 VIOLATION · 30 ERROR · 40 NEEDS_USER · 1 엔진 자체의 실패
+# project_check_run <label> — 공용 실행 엔진. 위 프로필(PC_*)을 읽는다. 반환: 0 PASS · 10 SKIPPED · 20 VIOLATION · 30 ERROR · 40 NEEDS_USER · 50 UNKNOWN · 1 엔진 자체의 실패
 project_check_run() {
   local label="$1" cmd="$PC_CMD" timeout="$PC_TIMEOUT" name="$PC_NAME" check_dir="$PC_DIR" record history
   record="$check_dir/last.json"; history="$check_dir/history.jsonl"
@@ -513,7 +515,7 @@ project_check_run() {
     fi
   fi
   CHECK_STATUS="$status"; CHECK_KIND="$kind"; CHECK_TREE="$after_tree"
-  # 프로필의 사후 해석(위험도 결과 등) — 기본 판정을 PASS 에서 ERROR/NEEDS_USER 로 낮출 수만 있다(위반·오류를 통과로 올리는 경로는 없다)
+  # 프로필의 사후 해석(위험도 결과 등) — 위반·오류를 통과로 올리는 경로는 없다(PASS 를 ERROR/NEEDS_USER/UNKNOWN 으로 낮추거나, 계약 preflight 가 출력 없는 exit 1 을 결과 JSON 으로 위반 판정한다)
   if [ -n "$PC_POST" ]; then
     "$PC_POST" "$result_file" || { echo "[FAIL] [$name] 결과 해석 실패" >&2; return 1; }
     status="$CHECK_STATUS"; kind="$CHECK_KIND"
@@ -549,6 +551,9 @@ project_check_run() {
     NEEDS_USER)
       echo "[$(date '+%F %T')] [$name] #$tag 사용자 판단 필요($kind) — $CHECK_DETAIL. ${duration}s, 로그 $log"
       return 40;;
+    UNKNOWN)
+      echo "[$(date '+%F %T')] [$name] #$tag 판정 불가(UNKNOWN) — $CHECK_DETAIL. ${duration}s, 로그 $log"
+      return 50;;
     *)
       echo "[$(date '+%F %T')] [$name] #$tag 실행 오류($kind) — $CHECK_DETAIL. ${duration}s, 로그 $log (아래는 마지막 20줄)"
       tail -20 "$log" | sed 's/^/  | /'
@@ -650,6 +655,13 @@ check_digest_section() { # raw-log digest-json|""
 #   본문은 프롬프트에 붙이지 않는다 — 경로와 지문만 전달하고 워커가 필요한 부분을 읽는다. 안내 문서는 검사 판정을 대신하지 않는다.
 CHECK_PLAN_VERSION=2
 CHECK_PLAN_STATUS=""; CHECK_PLAN_ERROR=""; CHECK_PLAN_FP=""; CHECK_PLAN_CHANGED=0
+# 계약 작성 계획(contract-plan.json) — 구현 계약을 쓰거나 고치는 반환에서 오케스트레이터가 읽는다. 워커용 검사 계획과 파일·버전·지문이 따로다(scripts/check-plan.sh contract_plan_*).
+CONTRACT_PLAN_VERSION=1
+CONTRACT_PLAN_FILE="$WORK_DIR/contract-plan.json"
 # 검사 계획 사전 전달(scripts/check-plan.sh)
 [ -f "$FEATURE_SKILL_DIR/scripts/check-plan.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/check-plan.sh (검사 계획 사전 전달) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
 source "$FEATURE_SKILL_DIR/scripts/check-plan.sh"
+# 프로젝트 계약 preflight(scripts/contract-preflight.sh)
+CONTRACT_PREFLIGHT_DIR="$WORK_DIR/contract-preflight"
+[ -f "$FEATURE_SKILL_DIR/scripts/contract-preflight.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/contract-preflight.sh (프로젝트 계약 preflight) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
+source "$FEATURE_SKILL_DIR/scripts/contract-preflight.sh"

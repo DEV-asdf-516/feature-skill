@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================
 # .claude/skills/feature/scripts/check-plan.sh
-# 검사 계획(check-plan.json) 사전 전달 — 준비·워커 프롬프트 블록·입력 지문
+# 검사 계획(check-plan.json) 사전 전달 — 준비·워커 프롬프트 블록·입력 지문, 오케스트레이터용 계약 작성 계획(contract-plan.json) — 준비·요약
 # fast-check.sh 가 source 한다(함수 정의만 — source 시점 부작용·새 전역 없음). 직접 실행하지 않는다.
-# 전제 전역: CHECK_PLAN_VERSION·CHECK_PLAN_STATUS 등(fast-check.sh 가 정한다).
+# 전제 전역: CHECK_PLAN_VERSION·CHECK_PLAN_STATUS·CONTRACT_PLAN_VERSION·CONTRACT_PLAN_FILE 등(fast-check.sh 가 정한다).
 # =============================================================
 
 check_guide_path() { # CHECK_GUIDE_FILE 의 앞뒤 공백을 뗀 값(미설정이면 빈 출력)
@@ -146,4 +146,78 @@ check_plan_input_fingerprint() { # plan-file [writable-scope-file]
       root="$(git rev-parse --show-toplevel)" || exit 1
       if [ -f "$root/$guide" ]; then cat "$root/$guide"; else printf 'absent'; fi
     fi; } | sha256_stdin
+}
+
+# ---------- 계약 작성 계획(contract-plan.json) — 구현 계약을 쓰거나 고치는 오케스트레이터용 사전 안내 ----------
+# 워커용 계획과 따로다: 선택 검사가 없어도 만들고, 프롬프트·native 입력 지문에 들어가지 않는다. 검사 명령·모델 호출 0회.
+_contract_plan_check() { # 설정-이름 timeout when tree [정책-경로-설정-이름] → 검사 한 건의 JSON
+  local cmd="${!1:-}" declared="" tok p rows files
+  if ! _check_cmd_set "$cmd"; then
+    jq -nc --arg n "$1" '{name: $n, status: "disabled", note: "not configured — this check does not run (skipped, not passed)"}'
+    return
+  fi
+  [ -z "${5:-}" ] || declared="${!5:-}"
+  rows="$( ( set -f; for tok in $declared; do p="${tok#./}"; while [ "${p%/}" != "$p" ]; do p="${p%/}"; done; [ -z "$p" ] || printf '%s\n' "$p"; done ) | sort -u | _check_plan_path_rows "$4" "${5:-}" )" || return 1
+  files="$(_check_plan_cmd_files "$cmd" "$4" | jq -Rnc '[inputs]')" || return 1
+  jq -nc --arg n "$1" --arg cmd "$cmd" --arg to "$2" --arg when "$3" --argjson rows "$rows" --argjson files "$files" \
+    '{name: $n, status: "configured", command: $cmd, timeout_sec: ($to | tonumber? // $to), when: $when, policy_paths: $rows, command_files: $files,
+      rule_sources: (if $rows == [] then "unknown" else "declared" end)}'
+}
+_contract_plan_roles() { # → 역할 표 JSON 배열 / 1 = 라우팅을 정할 수 없음(CHECK_PLAN_ERROR 는 호출자가 stdout 의 사유로 채운다)
+  local role cli backend rows=""
+  for role in DESIGNER VALIDATOR WORKER REVIEWER FIXER; do
+    cli="$(role_cli "$role" 2>&1)" || { printf '%s' "$cli"; return 1; }
+    backend="$(role_backend "$role" 2>&1)" || { printf '%s' "$backend"; return 1; }
+    rows="$rows$role $cli $backend"$'\n'
+  done
+  printf '%s' "$rows" | jq -Rnc '[inputs | split(" ") | {role: .[0], cli: .[1], backend: .[2]}
+    | .writes = (if .role == "WORKER" or .role == "FIXER" then "contract-scope" elif .role == "DESIGNER" then "candidate-files" else "none" end)
+    | (if .writes == "none" then "denied" else "allowed" end) as $edit
+    | .operations = {create: $edit, modify: $edit, delete: "denied"}
+    | .unknown = (if .writes != "none" and .cli == "claude"
+        then [{operations: ["create", "modify"], status: "unknown", note: "the permission classifier of the CLI may still refuse a path — the harness cannot know this in advance"}] else [] end)]'
+}
+# $CONTRACT_PLAN_FILE 을 만든다. 반환 1 = 만들 수 없다(CHECK_PLAN_ERROR) — 있던 파일은 그대로 둔다.
+contract_plan_prepare() {
+  local out="$CONTRACT_PLAN_FILE" root tree guide guide_sha="" conv_rel conv verify_to baseline="" checks roles prev="" base fp changed=false
+  check_guide_validate || return 1
+  root="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)" || { CHECK_PLAN_ERROR="worktree 루트를 확인할 수 없다"; return 1; }
+  tree="$(snapshot_worktree_tree)" || { CHECK_PLAN_ERROR="작업 트리 스냅샷 실패(계약 작성 계획)"; return 1; }
+  guide="$(check_guide_path)"
+  [ -z "$guide" ] || guide_sha="$(sha256_stdin < "$root/$guide")" || { CHECK_PLAN_ERROR="CHECK_GUIDE_FILE 지문 계산 실패"; return 1; }
+  conv_rel="${CONVENTIONS_FILE#"$PROJECT_ROOT"/}"
+  # --contract-draft 는 PROJECT_ROOT 가 원본인 채로 worktree 에서 돈다 — conventions 는 이 worktree 의 것을 본다
+  case "$conv_rel" in /*) conv="$conv_rel";; *) conv="$root/$conv_rel";; esac
+  verify_to="${VERIFY_TIMEOUT_SEC:-3600}"
+  [ "${BASELINE_CHECK:-0}" != 1 ] || baseline=" (BASELINE_CHECK=1: also once on the baseline before the first consensus validator call)"
+  checks="$( {
+    _contract_plan_check UNIT_CHECK_CMD "${UNIT_CHECK_TIMEOUT_SEC:-120}" "after the worker turn of each unit, before the targeted test of that unit" "$tree" UNIT_CHECK_POLICY_PATHS \
+    && _contract_plan_check FAST_CHECK_CMD "${FAST_CHECK_TIMEOUT_SEC:-120}" "after all units finish, right before every implementation reviewer call" "$tree" FAST_CHECK_POLICY_PATHS \
+    && _contract_plan_check RISK_VERIFY_CMD "${RISK_VERIFY_TIMEOUT_SEC:-600}" "after implementation review approval, before TEST_CMD" "$tree" RISK_VERIFY_POLICY_PATHS \
+    && _contract_plan_check TEST_CMD "$verify_to" "full verification after implementation review approval$baseline" "$tree" TEST_POLICY_PATHS \
+    && _contract_plan_check LINT_CMD "$verify_to" "after TEST_CMD succeeds, within the same total time limit$baseline" "$tree" LINT_POLICY_PATHS \
+    && _contract_plan_check CONTRACT_PREFLIGHT_CMD "${CONTRACT_PREFLIGHT_TIMEOUT_SEC:-120}" "before a structurally valid stage IMPL contract is accepted" "$tree"
+  } | jq -sc '.' )" && [ "$(jq 'length' <<< "$checks")" = 6 ] || { CHECK_PLAN_ERROR="계약 작성 계획의 검사 목록 구성 실패"; return 1; }
+  roles="$(_contract_plan_roles)" || { CHECK_PLAN_ERROR="역할 backend 를 정할 수 없다 — $roles"; return 1; }
+  [ ! -f "$out" ] || prev="$(jq -r '.fingerprint // ""' "$out" 2>/dev/null || true)"
+  base="$(jq -n --argjson v "$CONTRACT_PLAN_VERSION" --arg root "$root" --arg stage "$(contract_stage)" --arg sha "$(contract_file_sha "$CONTRACT_FILE")" \
+    --argjson checks "$checks" --argjson roles "$roles" --arg guide "$guide" --arg gsha "$guide_sha" \
+    --arg conv "$conv_rel" --argjson convp "$([ -f "$conv" ] && echo true || echo false)" '
+    def n: if . == "" then null else . end;
+    { version: $v, kind: "contract-plan", advisory: true,
+      note: "Advance guidance for writing the implementation contract, not a verdict. The harness runs each check at the point given by when. rule_sources unknown means no policy path is declared for that check — do not guess rules from the command. roles is information only: writes is the scope of a role, operations is what it is permitted to do there; being in scope does not permit deletion.",
+      binding: {worktree: $root, contract_stage: ($stage | n), contract_sha256: ($sha | n)},
+      checks: $checks,
+      guide: (if $guide == "" then {status: "disabled"} else {status: "configured", path: $guide, sha256: $gsha} end),
+      conventions: {path: $conv, present: $convp},
+      roles: $roles }')" || { CHECK_PLAN_ERROR="계약 작성 계획 JSON 구성 실패"; return 1; }
+  fp="$(jq -cS '.' <<< "$base" | sha256_stdin)" || { CHECK_PLAN_ERROR="계약 작성 계획 지문 계산 실패"; return 1; }
+  [ -z "$prev" ] || [ "$prev" = "$fp" ] || changed=true
+  jq --arg fp "$fp" --argjson changed "$changed" '. + {fingerprint: $fp, changed_since_previous: $changed}' <<< "$base" > "$out.tmp" && mv "$out.tmp" "$out" \
+    || { CHECK_PLAN_ERROR="계약 작성 계획 기록 실패: $out"; return 1; }
+}
+contract_plan_summary() { # → $CONTRACT_PLAN_FILE 의 한 줄 요약(본문은 출력하지 않는다)
+  jq -r '
+    def names(f): [.checks[] | select(f) | .name] | if . == [] then "없음" else join(", ") end;
+    "계약 단계 \(.binding.contract_stage // "없음") · 설정된 검사 \(names(.status == "configured")) · 규칙 출처 unknown \(names(.rule_sources == "unknown")) · 파일 삭제는 모든 역할에 금지"' "$CONTRACT_PLAN_FILE"
 }

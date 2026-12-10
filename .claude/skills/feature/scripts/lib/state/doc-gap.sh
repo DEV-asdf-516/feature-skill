@@ -479,19 +479,25 @@ _doc_gap_ext_unit_progressed() { # unit-id
 _doc_gap_ext_token_for() { # request-path
   jq -c '[.unit_files | to_entries[] | {unit:.key, paths:.value}]' "$1"
 }
+_doc_gap_question_text() { # gap-key → 체크포인트의 질문(공백 정규화)
+  jq -r --arg t "$1" '[.gaps[] | select(.tag == $t) | .question][0] // ""' "$DOC_GAP_RESUME" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+}
+_doc_gap_question_bound() { # gap-key 답-레코드 → 0 이면 그 레코드의 question 이 gap 의 질문 문구를 담는다(공백 차이 무시)
+  local q; q="$(_doc_gap_question_text "$1")" || return 1
+  [ -n "$q" ] && jq -e --arg q "$q" '.question | gsub("\\s+"; " ") | contains($q)' <<< "$2" >/dev/null
+}
 # 범위 확장의 근거인 답 레코드 검사(상태 변경 없음) → 위반 사유 한 줄(없으면 빈 출력). 반환 1 = 실행 실패.
 #   대상은 doc_gap_answer_line 이 고르는 그 gap 의 마지막 답 레코드 하나다(그보다 앞의 레코드가 맞아도 인정하지 않는다 — 다른 경로가 보는 답과 같은 레코드여야 한다).
 #   ① question 에 gap 의 질문 문구(공백 차이 무시) ② scope_extension 이 있다 ③ 그 목록 = 요청 unit_files(unit 집합·unit 별 경로 집합이 같다 — 순서 무시, 같은 unit 이 둘 이상이면 형식 위반)
 #   답의 비어 있음·플레이스홀더는 doc_gap_answer_line 이 이미 거른다. 이 검사는 종전 답 인정 규칙을 바꾸지 않는다 — 범위 확장(파일 쓰기 범위가 넓어지는 결정)에만 더 엄격하다.
 _doc_gap_ext_decision_violation() { # request-path
-  local tag line q cmp want
+  local tag line cmp want
   tag="$(jq -r '.gap_tag' "$1")" || return 1
   want="$(_doc_gap_ext_token_for "$1")" || return 1
   line="$(doc_gap_answer_line "$tag")"
   [ -n "$line" ] || { printf '%s' "gap $tag 의 사용자 답(원장 USER_DECISION, link.key $tag)이 없다 — 범위 확장은 사용자 결정에 묶인다(답 레코드의 scope_extension 에 사용자가 확인한 목록 $want)"; return 0; }
-  q="$(jq -r --arg t "$tag" '[.gaps[] | select(.tag == $t) | .question][0] // ""' "$DOC_GAP_RESUME" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')" || return 1
-  { [ -n "$q" ] && jq -e --arg q "$q" '.question | gsub("\\s+"; " ") | contains($q)' <<< "$line" >/dev/null; } \
-    || { printf '%s' "gap $tag 의 마지막 답 레코드의 question 이 gap 의 질문('$q')을 담지 않는다 — 그 질문으로 사용자에게 확인받은 답이 아니다. 질문 문구를 그대로 둔 답 레코드를 새로 붙인다"; return 0; }
+  _doc_gap_question_bound "$tag" "$line" \
+    || { printf '%s' "gap $tag 의 마지막 답 레코드($(jq -r '.id' <<< "$line"))의 question 이 gap 의 질문('$(_doc_gap_question_text "$tag")')을 담지 않는다 — 그 질문으로 사용자에게 확인받은 답이 아니다. 같은 답을 --record-decision 으로 다시 기록한다(replaces 에 그 id — 질문은 러너가 채운다)"; return 0; }
   cmp="$(jq -r --slurpfile r "$1" '
     if (.scope_extension | type) != "array" then "답 레코드에 scope_extension 이 없음"
     elif (.scope_extension | map(.unit) | (unique | length) != length) then "같은 unit 이 둘 이상"
@@ -688,8 +694,8 @@ _doc_gap_ext_carry_prior() {
 # 사용자 안내(중단 사유에 덧붙인다): unit 워커 gap 일 때만 요청 파일 형식과 이 체크포인트의 값을 낸다. 그 밖에는 빈 출력.
 doc_gap_scope_extension_hint() {
   [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_field '.origin // ""')" = worker ] && [ -n "$(doc_gap_field '.unit_id // ""')" ] || return 0
-  printf ' 결정이 이 unit scope 밖 파일(설정·인접 코드 등)을 요구하면 implementation-units.json·feature-scope.json 을 직접 고치지 않는다 — 사용자에게 추가할 정확한 파일 목록을 확인받아 ① 그 gap 의 답 USER_DECISION 에 확인받은 목록을 scope_extension 으로 담고(질문 문구는 그대로: {"type":"USER_DECISION",…,"scope":"impl","link":{"kind":"WORKER_GAP","key":"<위 key>"},"scope_extension":[{"unit":"%s","paths":["<경로>"]}],…} — 뒤 unit 은 항목을 더한다) ② %s 에 같은 목록으로 {"version":%s,"gap_tag":"<위 key>","gap_impl_fingerprint":"%s","unit_files":{"%s":["<저장소 상대 경로>"]}} 를 쓰고 재실행한다(러너가 검증·적용 — 파일 추가만, 진행 흔적 없는 뒤 unit 도 키로 지정 가능, 답 레코드의 목록과 요청이 다르면 적용하지 않는다, 검증자·디자이너·impl 재합의 없음).' \
-    "$(doc_gap_field '.unit_id')" "$DOC_GAP_SCOPE_EXT_FILE" "$DOC_GAP_SCOPE_EXT_VERSION" "$(doc_gap_field '.gap_impl_fingerprint')" "$(doc_gap_field '.unit_id')"
+  printf ' 결정이 이 unit scope 밖 파일(설정·인접 코드 등)을 요구하면 implementation-units.json·feature-scope.json 을 직접 고치지 않는다 — 사용자에게 추가할 정확한 파일 목록을 확인받아 ① 요청 파일 %s 에 {"version":%s,"gap_tag":"<위 key>","gap_impl_fingerprint":"%s","unit_files":{"%s":["<저장소 상대 경로>"]}} 를 쓰고(진행 흔적 없는 뒤 unit 도 키로 지정 가능) ② 아래 입력의 그 gap 항목에 같은 목록을 "scope_extension":[{"unit":"%s","paths":["<저장소 상대 경로>"]}] 로 더해 --record-decision 으로 기록한 뒤 ③ approach DEC 를 반영하고 재실행한다(러너가 검증·적용 — 파일 추가만, 승인 목록과 요청이 다르면 기록도 적용도 하지 않는다, 검증자·디자이너·impl 재합의 없음). %s' \
+    "$DOC_GAP_SCOPE_EXT_FILE" "$DOC_GAP_SCOPE_EXT_VERSION" "$(doc_gap_field '.gap_impl_fingerprint')" "$(doc_gap_field '.unit_id')" "$(doc_gap_field '.unit_id')" "$(decision_record_guide DOC_GAP)"
 }
 # ---------- 완료 unit 진단 (gap 해결이 낳은 계약 변경이 gap 으로 설명되는가) ----------
 # 지금의 $DOC_GAP_RESUME 기준으로 유효하지 않은 완료 unit 과 위치를 확정하지 못한 후보 gap 을 모은다(모델 호출 없음, 상태 변경 없음) → JSON
@@ -797,9 +803,10 @@ doc_gap_resolved_current() {
 # 워커 이상으로 가도 되는 impl 문서 상태: 최초 validator PASS 가 현재 입력에 유효하거나, impl 합의 에스컬레이션의 사용자 수리(USER_RESOLVED)가 현재 입력에 유효하거나,
 # 그 둘 중 하나 위에 사용자가 구현 후 gap 을 해결한 지문이 현재 입력과 같다.
 impl_docs_accepted() { consensus_stage_accepted impl || doc_gap_resolved_current; }
-# 사용자 보고문: gap 마다 key·질문·선택지·근거/코드 위치·영향 + 원장(decisions.jsonl)에 append 할 답 USER_DECISION 한 줄의 예시.
+# 사용자 보고문: gap 마다 key·질문·선택지·근거/코드 위치·영향 + 끝에 답을 기록하는 명령과 입력(decision_record_guide).
 doc_gap_report() {
-  jq -r '.gaps[] | "  [\(.key)] \(.question)\n      선택지: \(.options | join(" | "))\n      근거·코드: \(.refs | join(", "))\n      영향: \(.impact)\n      답 형식(decisions.jsonl 한 줄): " + ({type:"USER_DECISION", id:"UD-…", scope:"impl", question:.question, answer:"<선택한 option>", options:.options, link:{kind:(.link_kind // "WORKER_GAP"), key:.key}, source:{kind:"ASK_USER_QUESTION"}, recorded_at:"<시각>"} | tojson) + "\n      정본 반영: 그 결정을 담은 approach DEC 를 추가·수정하고 resolved_gap_refs 에 \(.key) 를 넣은 초안(--contract-draft)"' "$DOC_GAP_RESUME"
+  jq -r '.gaps[] | "  [\(.key)] \(.question)\n      선택지: \(.options | join(" | "))\n      근거·코드: \(.refs | join(", "))\n      영향: \(.impact)\n      정본 반영: 그 결정을 담은 approach DEC 를 추가·수정하고 resolved_gap_refs 에 \(.key) 를 넣은 초안(--contract-draft)"' "$DOC_GAP_RESUME"
+  printf '  %s\n' "$(decision_record_guide DOC_GAP)"
 }
 # review-gap 워커 프롬프트 블록: pending gap + 원장의 사용자 결정(질문·선택지·답 원문).
 doc_gap_prompt_block() {

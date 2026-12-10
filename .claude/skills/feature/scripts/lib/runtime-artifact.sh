@@ -10,7 +10,7 @@
 #   검증한 뒤 설치가 bin/ 을 바꿔도 이 프로세스는 검증한 바이트를 실행한다. 같은 내용이면 같은 사본을 다시 쓴다.
 # =============================================================
 FEATURE_RUNTIME_ABI=1
-FEATURE_RUNTIME_GENERATION=1
+FEATURE_RUNTIME_GENERATION=2
 FEATURE_RUNTIME_MANIFEST_VERSION=1
 FEATURE_RUNTIME_BINARIES="feature-contract feature-codex-app-server"
 FEATURE_RUNTIME_CODEC_CRATE="toon-format"

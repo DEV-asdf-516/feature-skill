@@ -15,6 +15,8 @@
 #   P6. 같은 unit 의 후속(수정) 턴은 전문 대신 경로·변경 없음 한 줄을 받고(계획이 바뀌면 변경 표시 + 전문), 다른 unit 의 첫 턴은 그 unit 의 계획을 받는다. 워커 세션은 하나 그대로(세대 1).
 #       검사 설정이 바뀌면 다음 계획에 changed_since_previous 가 선다
 #   P7. check-fix 수정 턴: 프롬프트의 진단 경로는 종전 그대로(원본 로그)이고 요약 파일이 그 옆에 있다. 새 수정 턴·새 리뷰어 호출이 생기지 않는다
+#   P9. 계약 작성 계획(contract-plan.json): 선택 검사 없음·선언 없음·검사별 선언(없는 경로 포함)의 skipped/unknown/declared/present, 역할 표(삭제 금지·unknown),
+#       모델·검사 호출 0회·소스·index 불변, 같은 설정의 워커용 계획 바이트와 native 입력 지문은 이 계획을 더하기 전의 기록값 그대로
 #   native 요청의 재실행 pass(exit 42)와 계획·설정 변경은 tests/smoke-native-worker-guards.sh 의 K 가 본다.
 # =============================================================
 set -u
@@ -37,7 +39,7 @@ LOADER="$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh"
 RUNTIME_LIB="$TMP/repo/.claude/skills/feature/scripts/lib/runtime.sh"
 sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
 printf '%s\n' '#!/usr/bin/env bash' 'echo full-test >> "$MOCK_LOG"' > "$TMP/bin/full-test"; chmod +x "$TMP/bin/full-test"
-for v in FAST_CHECK_CMD UNIT_CHECK_CMD UNIT_CHECK_POLICY_PATHS CHECK_GUIDE_FILE; do
+for v in FAST_CHECK_CMD UNIT_CHECK_CMD UNIT_CHECK_POLICY_PATHS CHECK_GUIDE_FILE TEST_POLICY_PATHS LINT_POLICY_PATHS FAST_CHECK_POLICY_PATHS RISK_VERIFY_POLICY_PATHS CONTRACT_PREFLIGHT_CMD; do
   grep -q "^$v=\"\"\$" "$CFG" || fail "픽스처: 소스 config.sh 의 $v 기본값이 빈 값(미설정)이 아님"
 done
 set_cfg() { sed -i.bak "s|^$1=.*|$1=\"$2\"|" "$CFG" && rm -f "$CFG.bak"; }   # VAR value
@@ -408,5 +410,51 @@ jq -e '.status=="VIOLATION" and .exit_code==1 and .check=="fast-check" and (.ent
   && grep -q '^\[no-fastbad\]' .agent-work/fast-check/check-0001.log && [ ! -e .agent-work/fast-check/check-0002.log.digest.json ] || fail "P7: 빠른 검사 위반의 요약·원본이 맞지 않거나 통과한 재검사에 요약이 생김"
 jq -e '.unit_id==null and .checks[1].status=="configured"' .agent-work/check-plan.json >/dev/null || fail "P7: 수정 턴의 피처 단위 검사 계획이 없음"
 pass "P7: check-fix — 프롬프트의 진단 경로는 원본 그대로 + 요약 우선 안내, 수정 턴 1회·리뷰어 1회(새 턴 없음)"
+
+# ===== P9: 계약 작성 계획 — 헬퍼 직접 호출(모델·검사 0회) =====
+reset_tree; : > "$MOCK_LOG"
+mkdir -p gold && printf 'rules\n' > gold/rules.txt && printf 'check\n' > gold/unit.sh && printf 'guide\n' > gold/guide.md
+CP=.agent-work/contract-plan.json; FULL_TEST="$TMP/bin/full-test"
+in_skill() { ( cd "$TMP/repo" && source "$LOADER" && source .claude/skills/feature/scripts/fast-check.sh && eval "$1" ) 2>&1; }
+cplan() { # 이름 설정-대입문 jq-조건 요약에-있을-문구
+  local out; out="$(in_skill "$2; contract_plan_prepare && contract_plan_summary || echo \"실패: \$CHECK_PLAN_ERROR\"")"
+  jq -e --arg full "$FULL_TEST" --arg root "$(pwd -P)" --arg csha "$(sha .agent-work/feature-contract.json)" "$3" "$CP" >/dev/null || fail "P9 $1: 계획 내용이 다름: $out / $(cat "$CP")"
+  [ "$(wc -l <<< "$out" | tr -d ' ')" = 1 ] && grep -qF -- "$4" <<< "$out" && grep -qF '파일 삭제는 모든 역할에 금지' <<< "$out" || fail "P9 $1: 한 줄 요약이 다름: $out"
+}
+source_state() { sha .git/index; git status --porcelain; cat src/* tools/* docs/* gold/* | shasum; }
+src_before="$(source_state)"
+cplan '선택 검사 없음' : '.version == 1 and .kind == "contract-plan" and .advisory and .binding == {worktree:$root, contract_stage:"IMPL", contract_sha256:$csha}
+  and ([.checks[].name] == ["UNIT_CHECK_CMD","FAST_CHECK_CMD","RISK_VERIFY_CMD","TEST_CMD","LINT_CMD","CONTRACT_PREFLIGHT_CMD"])
+  and all(.checks[] | select(.name != "TEST_CMD" and .name != "LINT_CMD"); .status == "disabled" and (.note | test("skipped, not passed")) and (has("command") | not))
+  and (.checks[3] | .status == "configured" and .command == $full and .timeout_sec == 3600 and .rule_sources == "unknown" and .policy_paths == [])
+  and .guide == {status:"disabled"} and .conventions == {path:"conventions.md", present:false} and (.fingerprint | length) == 64 and .changed_since_previous == false' '규칙 출처 unknown TEST_CMD, LINT_CMD'
+jq -e '([.roles[].role] == ["DESIGNER","VALIDATOR","WORKER","REVIEWER","FIXER"]) and all(.roles[]; .operations.delete == "denied")
+  and ([.roles[] | .writes] == ["candidate-files","none","contract-scope","none","contract-scope"])
+  and all(.roles[] | select(.writes == "none"); .operations.create == "denied" and .operations.modify == "denied" and .unknown == [])
+  and all(.roles[] | select(.writes != "none" and .cli == "claude"); .unknown[0].status == "unknown")
+  and all(.roles[]; .backend == (if .cli == "claude" then "claude_cli" else "codex_cli" end))' "$CP" >/dev/null || fail "P9: 역할 표가 다름: $(jq -c .roles "$CP")"
+CHECKS='UNIT_CHECK_CMD=gold/unit.sh; FAST_CHECK_CMD="gold/unit.sh --config=/opt/strict.yml"; RISK_VERIFY_CMD=tools/fast-check.sh'
+cplan '선언 없음' "$CHECKS" 'all(.checks[0:5][]; .status == "configured" and .rule_sources == "unknown" and .policy_paths == []) and .checks[0].command_files == ["gold/unit.sh"]
+  and .checks[1].command_files == ["gold/unit.sh"] and .checks[2].command_files == ["tools/fast-check.sh"] and .changed_since_previous' '규칙 출처 unknown UNIT_CHECK_CMD, FAST_CHECK_CMD, RISK_VERIFY_CMD, TEST_CMD, LINT_CMD'
+cplan 'Unit 선언은 Unit 검사에만' "$CHECKS; UNIT_CHECK_POLICY_PATHS=gold/rules.txt" '[.checks[0:5][].rule_sources] == ["declared","unknown","unknown","unknown","unknown"]' '규칙 출처 unknown FAST_CHECK_CMD, RISK_VERIFY_CMD, TEST_CMD, LINT_CMD'
+DECLARED="$CHECKS; FAST_CHECK_POLICY_PATHS='./gold/ config/none.yml'; RISK_VERIFY_POLICY_PATHS=tools/rules.txt; TEST_POLICY_PATHS=gold/rules.txt; LINT_POLICY_PATHS=docs; CHECK_GUIDE_FILE=gold/guide.md"
+cplan '검사별 선언' "$DECLARED" '[.checks[0:5][].rule_sources] == ["unknown","declared","declared","declared","declared"]
+  and ([.checks[1].policy_paths[] | [.path, .source, .present]] == [["config/none.yml","FAST_CHECK_POLICY_PATHS",false],["gold","FAST_CHECK_POLICY_PATHS",true]])
+  and ([.checks[2,3,4].policy_paths[] | [.path, .source, .present]] == [["tools/rules.txt","RISK_VERIFY_POLICY_PATHS",true],["gold/rules.txt","TEST_POLICY_PATHS",true],["docs","LINT_POLICY_PATHS",true]])
+  and .guide.status == "configured" and .guide.path == "gold/guide.md"' '규칙 출처 unknown UNIT_CHECK_CMD ·'
+grep -q 'RULES-BODY-MARKER\|GUIDE-BODY-MARKER' "$CP" && fail "P9: 정책·안내 문서 본문이 계획에 들어감"
+cp "$CP" "$TMP/cplan.keep"
+cplan '계약 preflight' "CONTRACT_PREFLIGHT_CMD='gold/unit.sh --contract'; CONTRACT_PREFLIGHT_TIMEOUT_SEC=7" '.checks[5] | .name == "CONTRACT_PREFLIGHT_CMD" and .status == "configured" and .command == "gold/unit.sh --contract" and .timeout_sec == 7
+  and (.when | test("before .* accepted")) and .command_files == ["gold/unit.sh"] and .rule_sources == "unknown"' '규칙 출처 unknown TEST_CMD, LINT_CMD, CONTRACT_PREFLIGHT_CMD'
+cp "$CP" "$TMP/cplan.keep"
+[ "$(in_skill 'CHECK_GUIDE_FILE=docs/nope.md; contract_plan_prepare || echo "rc=$? $CHECK_PLAN_ERROR"' | grep -c '^rc=1 CHECK_GUIDE_FILE')" = 1 ] && cmp -s "$CP" "$TMP/cplan.keep" || fail "P9: 만들 수 없는 계획이 사유와 함께 실패하지 않거나 있던 파일을 바꿈"
+[ ! -s "$MOCK_LOG" ] && [ "$(source_state)" = "$src_before" ] || fail "P9: 계획 생성이 모델·검사를 부르거나 소스·index 를 바꿈: $(seq_all)"
+# 워커용 계획과 native 입력 지문: 새 설정·계획 파일이 있어도 같은 설정이면 같은 바이트. 값은 계약 작성 계획을 더하기 전 check-plan.sh 로 기록했다
+GOLDEN_PLAN=335476892e49fbb083eb257af774611f6952d75a4ca681653fc3a5f77d17d5d3; GOLDEN_FP=c9757bbd9011c1b565989e630a83c5e07c664b16cd1ec430ad16cfc9e0bb3f1a
+[ -z "$(in_skill "TEST_POLICY_PATHS=gold/rules.txt; FAST_CHECK_POLICY_PATHS=gold/rules.txt; check_plan_input_fingerprint .agent-work/none.json")" ] || fail "P9: 선택 검사 없는 설치의 native 입력 지문이 비어 있지 않음"
+got="$(in_skill 'UNIT_CHECK_CMD=gold/unit.sh; UNIT_CHECK_POLICY_PATHS=gold/rules.txt; FAST_CHECK_CMD=gold/unit.sh; CHECK_GUIDE_FILE=gold/guide.md; FAST_CHECK_POLICY_PATHS=tools/rules.txt
+  contract_plan_prepare && check_plan_prepare .agent-work/gold.json && check_plan_input_fingerprint .agent-work/gold.json')"
+[ "$(sha .agent-work/gold.json)" = "$GOLDEN_PLAN" ] && [ "$got" = "$GOLDEN_FP" ] || fail "P9: 워커용 계획 바이트 또는 native 입력 지문이 기록값과 다름: $(sha .agent-work/gold.json) / $got"
+pass "P9: 계약 작성 계획 — skipped·unknown·declared·없는 경로 구분, 역할별 삭제 금지·unknown, 한 줄 요약, 모델·검사·소스·index 변경 0, 워커용 계획·native 입력 지문 불변"
 
 echo "[SMOKE DONE] tests/smoke-check-plan.sh — 프롬프트 크기(unit 워커 첫 턴): 미설정 ${P1_BYTES} bytes / Unit 검사 설정 ${P2_BYTES} bytes(계획 블록 ${P2_BLOCK}) · 큰 검사 로그 ${P5_RAW} bytes → 수정 턴 진단 묶음 ${P5_BUNDLE} bytes"

@@ -18,7 +18,7 @@
 #   사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, usage·wall-clock 요약은 사례 순서로 모은다(tests/regression-pool.sh).
 # 픽스처: tests/worker-cases/case-*/ — base/(HEAD 커밋: src·run-tests.sh·선택 conventions.md), .agent-work/{request.txt, contract.toon(feature_id worker-case,
 #   unit 은 정확히 하나), decisions.jsonl}, expected.json, 선택 assert.py(lib/javacheck.py 사용). 구 .agent-work/*.md·manifest 는 남아 있지만 읽지 않는다 —
-#   contract.toon 을 초안으로 두고 러너의 수용 경로(contract_draft_accept)로 정본을 만든 뒤 projection(feature-scope.json·implementation-units.json)을 정본에서 만든다.
+#   contract.toon(버전 1)을 초안으로 두고 contract_fixture_accept 가 이전 런타임이 수용한 계약으로 검사해 심은 뒤 projection(feature-scope.json·implementation-units.json)을 정본에서 만든다.
 # 산출물: <작업 디렉터리>/<case>/ 에 temp 저장소 전체(.agent-work/units/<id>/worker-result.json·worker-before/after.tree·워커 원문 로그·
 #   usage.jsonl), run.log, diff.patch, targeted-test.log, assert.log — 실패해도 지우지 않는다.
 # =============================================================

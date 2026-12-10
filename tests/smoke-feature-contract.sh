@@ -10,7 +10,7 @@
 #   C2. codec 거부 — 구조 결함(중복 key·길이·열 수·들여쓰기·탭·trailing·malformed)은 TOON_DECODE, 공식 구현이 통과시키는 입력
 #       (BOM·CR·NUL·비 UTF-8·빈 문서·비객체 root·범위 밖 정수)은 사전·사후 검사의 지정 코드, strict JSON(중복 key·뒤따르는 값·범위)과 알 수 없는 필드도 거부
 #   C3. 의미 보존 — 빈 문자열·빈 배열·빈 객체·null·생략 구별, "1"/"true" 와 수·boolean 구별, 특수 문자열 round-trip, 주석 제거, canonical 바이트·sha
-#   C4. 스키마 — 템플릿(IMPL)과 DESIGN 파생형 통과, 실제 feature id 는 ID_FEATURE_MISMATCH, 미지원 키워드가 든 스키마 사본은 로드 실패(exit 1)
+#   C4. 스키마 — 버전 1 로 줄인 템플릿(IMPL)과 DESIGN 파생형 통과, 실제 feature id 는 ID_FEATURE_MISMATCH, 미지원 키워드가 든 스키마 사본은 로드 실패(exit 1)
 #   C5. 검사기 반례 — 결함 하나씩 심은 사례가 지정 규칙 코드로 exit 2(빈 request·design 배열, 유효 REQ 없음 포함), 기준선 tree 가 있으면 그 blob 으로 근거 줄 수를 센다.
 #       request 출처 경로는 기준선과 무관하게 작업 트리로 본다(gitignore 된 .agent-work/request.txt 통과, 같은 파일을 근거로 쓰면 여전히 EVIDENCE_MISSING_FILE)
 #   C6. 정상 사례 — DELEGATED·NON_GOAL·MANUAL AC·reuse 생략·같은 path 순차 수정·앞 unit 이 만드는 argv[0] 경로·기존 경로가 통과
@@ -25,6 +25,7 @@ unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIV
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SK="$PROJECT_SRC/.claude/skills/feature"
 source "$PROJECT_SRC/tests/runtime-fixture.sh"
+source "$PROJECT_SRC/tests/contract-fixture.sh"
 FC_BIN="$SK/bin/feature-contract"
 TMP="${TMPDIR:-/tmp}/feature-smoke-contract-$$"
 mkdir -p "$TMP"
@@ -117,7 +118,9 @@ cat > "$TMP/journal.jsonl" <<'EOF'
 {"type":"USER_DECISION","id":"UD-001","scope":"design","question":"거절 주문을 기록할까요?","answer":"사유와 함께 기록한다","options":["기록한다","기록하지 않는다"],"source":{"kind":"ASK_USER_QUESTION"},"recorded_at":"2026-01-15T10:00:00+09:00"}
 {"type":"USER_DECISION","id":"UD-002","scope":"impl","question":"Where does the check live?","answer":"credit.js","link":{"kind":"WORKER_GAP","key":"01-credit-check#1"},"source":{"kind":"USER_MESSAGE"},"recorded_at":"2026-01-16T10:00:00+09:00"}
 EOF
-fc decode "$SK/templates/feature-contract.toon" > "$TMP/impl.json" || { cat "$TMP/impl.json"; fail "C4: 템플릿 decode 실패"; }
+# 이 파일의 문서는 기준 JS(버전 1 만 안다)와 비교되므로 템플릿을 버전 1 로 줄여 쓴다. 템플릿 자체의 버전 2 유효성과 새 규칙은 smoke-contract-authoring.sh 가 본다
+fc decode "$SK/templates/feature-contract.toon" > "$TMP/template.json" || { cat "$TMP/template.json"; fail "C4: 템플릿 decode 실패"; }
+jq "$CONTRACT_FIXTURE_TO_V1" "$TMP/template.json" > "$TMP/impl.json" || fail "C4: 템플릿의 버전 1 축소 실패"
 grep -q '^#' "$SK/templates/feature-contract.toon" && fail "C4: 템플릿에 주석 줄이 있음"
 jq -e '.feature_id == "template-example" and .stage == "IMPL" and (.request.amendments | length) > 0
   and any(.approach.decisions[]; .reuse.choice == "NEW" and (.control_flow.forbidden | length) > 0)

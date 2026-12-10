@@ -139,12 +139,11 @@ user_escalation_supersede() { # target why
   local f; f="$(user_escalation_file "$1")"
   jq --arg why "$2" --arg now "$(date '+%FT%T%z')" '.superseded_from=.next_step | .next_step="SUPERSEDED" | .superseded_reason=$why | .updated_at=$now' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 }
-# 사용자 보고문: blocker 마다 id·쟁점·선택지·근거 + 원장(decisions.jsonl)에 append 할 USER_DECISION 한 줄의 예시.
+# 사용자 보고문: blocker 마다 id·쟁점·선택지·근거 + 끝에 답을 기록하는 명령과 입력(decision_record_guide).
 user_escalation_report() { # target
-  jq -r --arg t "$1" '.issues[] | "  [\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then "\n      선택지: \(.options | join(" | "))" else "" end)
-    + "\n      근거: \((.basis_refs + .conflict_refs + .code_refs) | join(", "))\n      답 형식(decisions.jsonl 에 한 줄 append — question 에 쟁점 문구를 그대로 두고 answer 를 실제 결정으로 채운다): "
-    + ({type:"USER_DECISION", id:"UD-…", scope:$t, question:(.question | gsub("\\s+"; " ")), answer:"<답>", link:{kind:"ESCALATION", key:.id},
-        source:{kind:"ASK_USER_QUESTION"}, recorded_at:"<시각>"} | tojson)' "$(user_escalation_file "$1")"
+  jq -r '.issues[] | "  [\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then "\n      선택지: \(.options | join(" | "))" else "" end)
+    + "\n      근거: \((.basis_refs + .conflict_refs + .code_refs) | join(", "))"' "$(user_escalation_file "$1")"
+  printf '  %s\n' "$(decision_record_guide ESCALATION "$1")"
 }
 # 다음 단계로 가도 되는 합의 단계 상태: 검증자 PASS 가 현재 입력에 유효하거나, 사용자가 에스컬레이션의 모든 blocker 를 결정한 수리 지문이 현재 입력과 같다.
 consensus_stage_accepted() { consensus_pass_current "$1" || user_escalation_resolved_current "$1"; } # design | impl

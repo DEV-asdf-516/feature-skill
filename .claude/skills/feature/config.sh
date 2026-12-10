@@ -171,6 +171,34 @@ CHECK_GUIDE_FILE=""
 RISK_VERIFY_CMD=""
 RISK_VERIFY_TIMEOUT_SEC=600  # 제한 시간(초, 양의 정수). 넘으면 실행 오류(RISK_VERIFY_ERROR/TIMEOUT)
 
+# --- 프로젝트 계약 preflight (선택) ---
+# 구조·소유권 검사를 통과한 구현 계약 후보(오케스트레이터 초안·디자이너 candidate, stage IMPL)를 수용하기 직전에 한 번 실행하는 프로젝트 명령.
+# 하네스가 판단할 수 없는 것(생성 파일이 활성 검사마다 어떻게 다뤄지는지, 계약이 가정한 API·타입이 실제와 맞는지 등) 가운데 프로젝트에 필요한 것만 검사한다.
+# 위의 검사들과 다르다: 코드가 아니라 계약을 검사하고, unit·리뷰·최종 검증에서는 돌지 않는다. --contract-impact 는 실행하지 않고 NOT RUN 으로만 표시한다.
+# 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 미설정 = 실행하지 않고 "생략(SKIPPED)" 으로만 로그에 남긴다(통과로 세지 않는다).
+# 환경 변수: CONTRACT_PREFLIGHT_CONTRACT(후보 계약 canonical JSON 의 절대 경로) · CONTRACT_PREFLIGHT_BASE_TREE(변경 연산의 기준 git tree id) ·
+#       CONTRACT_PREFLIGHT_PLAN(계약 작성 계획 JSON 의 절대 경로) · CONTRACT_PREFLIGHT_ROOT(worktree 루트 = 실행 위치) · CONTRACT_PREFLIGHT_RESULT(결과 JSON 을 쓸 경로).
+# 결과(항상 쓴다): {"version":1,"items":[{"status":"PASS|FAIL|UNKNOWN","code":"…","message":"…","record_id":"DEC-003","path":"src/x","check":"FAST_CHECK_CMD"}]}
+#       record_id·path·check 는 선택이고 FAIL·UNKNOWN 은 record_id 나 path 중 하나가 필수다. items 는 빈 배열이어도 된다.
+# 계약: exit 0 = 계약 오류 없음(FAIL 항목이 없어야 한다), exit 1 = 계약 오류(FAIL 항목 1개 이상 → 후보 거부, 항목마다 CONTRACT_PREFLIGHT_VIOLATION 진단).
+#       UNKNOWN = 앞으로 쓸 코드가 있어야 알 수 있는 것 — 수용하되 로그·기록에 UNKNOWN 으로 남는다(통과로 적지 않는다).
+#       결과가 없거나 형식이 틀림·종료 코드와 모순·그 외 종료 코드·타임아웃·소스나 git index 변경 = 실행 오류(CONTRACT_PREFLIGHT_ERROR — 수용하지 않고 사용자에게).
+#       읽기 전용이다. 임시 컴파일·실행 산출물은 작업 트리 밖에 둔다. 바꾼 파일은 자동으로 원복하지 않고, 이전 내용으로 돌아오기 전에는 다시 실행하지 않는다.
+# 예: CONTRACT_PREFLIGHT_CMD="scripts/contract-preflight.sh"   (상세: README '계약 작성 계획 · 프로젝트 계약 preflight', references/pipeline-contracts.md)
+CONTRACT_PREFLIGHT_CMD=""
+CONTRACT_PREFLIGHT_TIMEOUT_SEC=120   # 제한 시간(초, 양의 정수). 넘으면 실행 오류(CONTRACT_PREFLIGHT_ERROR/TIMEOUT)
+
+# --- 검사별 정책 경로 (선택) ---
+# 각 검사가 읽는 규칙·설정 파일을 공백으로 구분해 적는다(worktree 상대 경로 — 파일 또는 디렉터리, glob 없음). 오케스트레이터가 구현 계약을 쓰기 전에 읽는
+# 계약 작성 계획(.agent-work/contract-plan.json — references/pipeline-contracts.md)에만 쓰인다 — 검사 실행·판정, 워커용 검사 계획, 완료 unit 의 재검사에는 영향이 없다.
+# 적은 검사에만 적용된다. UNIT_CHECK_CMD 는 위 UNIT_CHECK_POLICY_PATHS 만 쓴다. 없는 경로는 계획에 '없음'(present: false)으로 나온다.
+# 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 그 검사의 규칙 출처는 계획에 unknown 으로 나온다.
+# 예: LINT_POLICY_PATHS="config/lint-rules.yml"
+TEST_POLICY_PATHS=""
+LINT_POLICY_PATHS=""
+FAST_CHECK_POLICY_PATHS=""
+RISK_VERIFY_POLICY_PATHS=""
+
 # ── 필수 검사 (선택 설정) ─────────────────────────────────────
 # 러너는 첫 모델 호출 전에 유효 검사 설정을 한 줄로 출력한다: [CHECKS] UNIT_CHECK=ENABLED|SKIPPED FAST_CHECK=… RISK_VERIFY=… TEST=ENABLED LINT=ENABLED.
 # 위 세 선택 검사 중 이 프로젝트에서 빠지면 안 되는 것을 공백으로 나열하면, 그중 하나라도 비어 있을 때 모델 호출 0회로 ENV_ERROR 로 멈춘다.

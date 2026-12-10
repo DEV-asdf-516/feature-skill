@@ -17,12 +17,16 @@ const CONTRACT_JSON_RULES: JsonRules = JsonRules {
     range: "SHAPE_NUMBER_RANGE",
 };
 
-/// One exit-2 diagnostic line: {rule, pointer, id?, message, stale?}.
+/// One exit-2 diagnostic line: {rule, pointer, id?, message, path?, units?, stale?}.
+#[derive(Default)]
 struct Diag {
     rule: &'static str,
     pointer: JsString,
     message: JsString,
     id: Option<JsValue>,
+    /// File path and unit ids the diagnostic concerns; only the version-2 rules set them.
+    path: Option<JsString>,
+    units: Vec<JsString>,
     stale: bool,
 }
 
@@ -31,8 +35,7 @@ fn diag(rule: &'static str, pointer: JsString, message: &str) -> Diag {
         rule,
         pointer,
         message: JsString::from(message),
-        id: None,
-        stale: false,
+        ..Diag::default()
     }
 }
 
@@ -54,6 +57,13 @@ impl Diag {
             JsString::from("message"),
             JsValue::String(self.message.clone()),
         );
+        if let Some(path) = &self.path {
+            o.insert(JsString::from("path"), JsValue::String(path.clone()));
+        }
+        if !self.units.is_empty() {
+            let units = self.units.iter().cloned().map(JsValue::String);
+            o.insert(JsString::from("units"), JsValue::Array(units.collect()));
+        }
         if self.stale {
             o.insert(JsString::from("stale"), JsValue::Bool(true));
         }
@@ -87,8 +97,7 @@ fn read_contract_json(file: &OsString) -> Result<JsValue, Failure> {
             rule: r.rule,
             pointer: r.pointer,
             message: r.message,
-            id: None,
-            stale: false,
+            ..Diag::default()
         }])
     })
 }
@@ -591,12 +600,12 @@ fn run(args: &[OsString]) -> Result<Vec<u8>, Failure> {
         Some(command @ ("check" | "ownership" | "diff" | "refs" | "journal")) => checks::run(command, args),
         Some(
             command @ ("project" | "closure" | "evidence" | "payload" | "fingerprint-input"
-            | "gap-sync" | "gap-keys-taken"),
+            | "gap-sync" | "gap-keys-taken" | "decision-spread"),
         ) => checks::derive::run(command, args),
         _ => {
             let shown = stringify(&JsValue::String(JsString::from(command.as_deref().unwrap_or(""))), None);
             Err(Failure::Env(format!(
-                "unknown command {} (version|decode|encode|canon|check|diff|ownership|fingerprint-input|payload|refs|journal|project|closure|evidence|gap-sync|gap-keys-taken)",
+                "unknown command {} (version|decode|encode|canon|check|diff|ownership|fingerprint-input|payload|refs|journal|project|closure|evidence|gap-sync|gap-keys-taken|decision-spread)",
                 shown.to_utf8_lossy()
             )))
         }
@@ -616,6 +625,7 @@ fn main() -> ExitCode {
                 ("checker_version", "1"),
                 ("toon", r#""4.4.0""#),
                 ("codec", r#"{"crate":"toon-format","version":"0.7.0"}"#),
+                ("contract_schema_versions", "[1,2]"),
             ],
         ) {
             Ok(()) => ExitCode::SUCCESS,

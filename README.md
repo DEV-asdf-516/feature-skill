@@ -65,11 +65,13 @@ flowchart TD
 | 절 | 내용 |
 |---|---|
 | `request`, `design` | 요구와 설계: API·데이터 계약, 에러, 불변식, 수용 기준 |
-| `implementation` | 바꿀 파일과 symbol, 호출 관계, 테스트할 동작 |
+| `implementation` | 바꿀 파일과 연산(생성·수정), symbol, 호출 관계, 테스트할 동작 |
 | `approach` | 구현 결정. 반드시 지킬 것은 REQUIRED, 워커가 정할 것은 DELEGATED |
 | `units` | 기능 단위 분할과 단위별 테스트 명령 |
 
-사용자 결정은 `decisions.jsonl` 에 추가만 한다. 계약을 이렇게 나눈 이유는 [design.md](docs/design.md)에 있다.
+구현 계약이 파일 삭제를 요구하거나 실제 파일·unit 소유와 맞지 않으면 모델을 부르기 전에 거부한다.
+
+사용자 결정은 `decisions.jsonl` 에 추가만 한다. 러너가 물은 질문의 답은 `--record-decision` 으로 기록한다. 계약을 이렇게 나눈 이유는 [design.md](docs/design.md)에 있다.
 
 ### 재개와 안전장치
 
@@ -165,7 +167,8 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 | `--worktree <dir> --branch <name>` | `--feature` 대신 worktree 와 브랜치를 직접 지정 |
 | `--contract-show` | 계약 정본을 TOON 으로 출력 (읽기 전용) |
 | `--contract-draft` | 정본을 수정용 초안 `contract-draft.toon` 으로 내보냄. 다음 실행이 수용 |
-| `--contract-impact` | 지금 재실행하면 다시 도는 합의와 unit 을 미리 보기 (모델 호출 없음) |
+| `--contract-impact` | 지금 재실행하면 다시 도는 합의와 unit, 초안의 구조 오류, 결정이 미치는 unit 을 미리 보기 (모델 호출과 프로젝트 검사 없음) |
+| `--record-decision <파일>` | 러너가 물은 질문(합의 쟁점, 구현 중 미결정)에 대한 사용자 답을 원장에 기록 (모델 호출 없음). 채울 입력은 멈출 때 출력된다 |
 | `--cost-report [--json]` | 피처 비용 조회 (읽기 전용) |
 | `--review-resolution <파일>` | 구현 리뷰 교착에 대한 사용자 결정 제출 |
 | `--new-review-attempt` | 리뷰만 새 attempt 로 시작 |
@@ -215,6 +218,10 @@ MAX_TEST_RETRIES=1   # 최종 테스트 실패 시 워커 재수정 횟수
 ### 프로젝트 빠른 검사
 
 `FAST_CHECK_CMD` 를 설정하면 리뷰어를 부르기 직전마다 프로젝트의 검사 명령을 실행한다. 위반이 있으면 리뷰어를 부르지 않고 워커가 먼저 고친다. 명령은 `0` 정상, `1` 위반, 그 외 실행 오류로 끝나야 하고 파일을 바꾸면 안 된다. 예시와 어댑터는 [checks.md](docs/checks.md)에 있다.
+
+### 계약 작성 계획 · 프로젝트 계약 preflight
+
+`CONTRACT_PREFLIGHT_CMD` 를 설정하면 구조 검사를 통과한 구현 계약을 수용하기 직전에 프로젝트의 명령을 한 번 실행한다. 생성 파일이 활성 검사마다 어떻게 처리되는지, 계약이 가정한 API 가 실제와 맞는지처럼 프로젝트만 아는 것을 확인한다. 계약을 쓰는 반환마다 실제 검사와 역할 권한을 적은 `contract-plan.json` 도 자동으로 만든다. 명령 계약과 정책 경로 선언은 [checks.md](docs/checks.md)에 있다.
 
 ### 검증 게이트
 

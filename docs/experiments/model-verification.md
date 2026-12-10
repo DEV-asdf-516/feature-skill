@@ -9,7 +9,8 @@
 - `tests/smoke-native-bridge.sh`: 브리지와 훅 계약. native 디자이너도 이 스모크의 합의 루프 사례(BLOCK → 디자이너 → PASS)가 검증한다.
 - `tests/smoke-native-worker.sh`: 워커의 unit 직렬, test-fix, verify worker-fix, 세대 교체, 결과 불확실.
 - `tests/smoke-native-pipeline.sh`: 합의 → 워커 → check-fix → 리뷰어 → 수정자 → 종결 리뷰 → DONE 종단. 리뷰 출력 계약 위반, 리뷰어 DOC_GAP → review-gap 워커, 수정자 실행 중 계약 정본·원장·리뷰 JSON 변경과 disposition 파일 위반의 불수용도 본다. 설정은 다섯 역할 전부 native 지만 검증자가 PASS 하므로 디자이너는 호출되지 않는다(실제 호출은 검증자, 워커, 리뷰어, 수정자 넷).
-- 다섯 역할을 한 번에 도는 단일 종단 사례는 없다.
+
+다섯 역할을 한 번에 도는 단일 종단 사례는 없다.
 
 - **실모델 검증 범위**(Claude Code 2.1.330, 2026-11-23): 디자이너, 워커, 리뷰어, 수정자의 신규 `Agent` 호출과 `SendMessage` 재개가 Shell 수용까지 확인됐다.
   - 확인 항목: PreToolUse `updatedInput` 적용(프롬프트 해시 일치), agent 정의의 full model ID·effort 적용, 같은 agent id·대화 문맥 유지, 세션 cwd 밖 worktree 읽기·쓰기, SubagentStop 캡처.

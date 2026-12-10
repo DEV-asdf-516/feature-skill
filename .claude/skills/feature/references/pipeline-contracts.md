@@ -4,15 +4,41 @@
 
 ## 피처 계약 정본 · projection · 전송 형식 · 버전
 
-- **정본과 수용.** 계약은 `.agent-work/feature-contract.json`(canonical JSON — key 를 UTF-16 code unit 순서로 정렬한 공백 없는 바이트, 정본 sha = 그 파일의 sha256) 하나다. 오케스트레이터는 TOON 초안 `contract-draft.toon` 만 쓰고, 러너가 시작 때(G1) decode → 스키마 → canonical → base(`contract-draft.base`) 대조 → 관계 검사 → 소유권 → marker → 정본 교체 순으로 수용한다(`CONTRACT_DRAFT_INVALID` 면 정본·state·원장 불변).
+- **정본과 수용.** 계약은 `.agent-work/feature-contract.json`(canonical JSON — key 를 UTF-16 code unit 순서로 정렬한 공백 없는 바이트, 정본 sha = 그 파일의 sha256) 하나다. 오케스트레이터는 TOON 초안 `contract-draft.toon` 만 쓰고, 러너가 시작 때(G1) decode → 스키마 → canonical → base(`contract-draft.base`) 대조 → 관계·구조 검사 → 소유권 → 프로젝트 preflight(설정했고 stage IMPL 일 때) → marker → 정본 교체 순으로 수용한다(`CONTRACT_DRAFT_INVALID` 면 정본·state·원장 불변).
   러너 checkpoint `contract-state.json`(canonical sha·request.txt sha·동결된 request 절·원장 줄 수와 prefix sha·수용 marker)이 정본·원장 무결성을 지킨다 — 손으로 고치지 않는다. 디자이너는 candidate 파일(`reviews/designer-candidate-<target>-round-NN.toon`)과 disposition 파일을 고치고 러너가 같은 경로로 수용한다(`DESIGNER_CANDIDATE_REJECTED`). 모든 계약 연산(TOON·canonical·스키마·검사·diff·소유권·projection·closure·payload·원장 검증)은 설치된 Rust 실행 파일 `bin/feature-contract` 한 곳이며 bash 는 `lib/contract/feature-contract.sh` 래퍼로만 부른다.
-- **원장.** `decisions.jsonl` 은 append-only 다. 오케스트레이터는 USER_DECISION(`id`·`scope` design|impl·`question`·`answer`·`source`·선택 `link{kind:ESCALATION|WORKER_GAP|REVIEW_ISSUE, key}`·`scope_extension`)만 쓰고, 러너가 디자이너·수정자 disposition 을 DISPOSITION 으로 붙인다. 기록된 앞부분 변경은 `DECISION_JOURNAL_TAMPERED`, 잘못된 새 줄(스키마·id·link 형식, scope≠impl 인 gap 답, 꺾쇠 플레이스홀더)은 `DECISION_JOURNAL_INVALID`.
+- **원장.** `decisions.jsonl` 은 append-only 다. USER_DECISION(`id`·`scope` design|impl·`question`·`answer`·`source`·선택 `link{kind:ESCALATION|WORKER_GAP|REVIEW_ISSUE, key}`·`scope_extension`)은 열린 대기의 답이면 `--record-decision` 이 체크포인트의 질문으로 만들고(아래 "사용자 답 기록 입력"), 러너에 질문이 없는 새 결정이면 오케스트레이터가 직접 append 한다. 디자이너·수정자 disposition 은 러너가 DISPOSITION 으로 붙인다. 기록된 앞부분 변경은 `DECISION_JOURNAL_TAMPERED`, 잘못된 새 줄(스키마·id·link 형식, scope≠impl 인 gap 답, 꺾쇠 플레이스홀더)은 `DECISION_JOURNAL_INVALID`.
 - **projection.** `feature-scope.json`(모든 IMP `changes` + 적용된 범위 확장)과 `implementation-units.json`(unit 별 scope·argv)은 러너가 워커 진입 때 `feature-contract project` 로 만든다. lock 이 없으면 다시 쓰고, lock 이 있는데 정본에서 만든 결과와 다르면 `SCOPE_MANIFEST_CHANGED`/`UNITS_MANIFEST_CHANGED` 로 멈춘다(손편집 금지).
 - **closure.** unit 계약은 unit 레코드에서 참조를 따라간 레코드·결속 USER_DECISION(`local.json`)과 전역 입력(어느 레코드도 참조하지 않는 결정·conventions·버전 묶음 — `global.json`)이다. 완료 판정·재개·영향 확정(`UNIT_CONTRACT_IMPACT_REQUIRED`)·`[CHANGED CONTRACT]`(ID/필드 diff compact JSON)가 이 지문을 쓴다. 문서 절 heading/slug 참조는 없다.
 - **targeted test argv.** `targeted_test` 는 `{argv, cwd:"WORKTREE_ROOT", env_policy:"PROJECT_ISOLATED", timeout_sec?}` 다 — 셸 해석 없이 실행하고 하네스 내부 변수(`TARGETED_TEST_UNSET_ENV`)를 테스트 환경에서 뺀다. `argv[0]` 은 unit 진입 때 한 번 검사한다(`UNIT_TEST_COMMAND_INVALID`, 워커 0회·retry 차감 없음).
 - **전송 형식(역할 입력).** 검증자·리뷰어·수정자와 unit 없는 워커 턴은 계약을 `[FEATURE CONTRACT]` TOON 블록으로 한 번, unit 워커 턴은 unit 레코드 + closure(다른 unit 소유 IMP·DEC 는 `dependencies` — 읽기 전용) + 결속 결정 + 어느 레코드에도 결속되지 않은 피처 전역 결정을 `[UNIT CONTRACT]` TOON 으로 한 번 받고 파생 범위는 `[UNIT SCOPE]` compact JSON 이다 — 같은 계약을 JSON·Markdown 으로 중복하지 않는다. `[REFERENCE CODE]` 는 closure DEC 의 `evidence` 줄 범위다(unit 없는 턴·리뷰어는 모든 DEC).
   `[IMPLEMENTATION CONTEXT]` 의 full 은 `implementation-context.json` 을 검증(단일 객체·중복 key 없음·정수 절댓값 < 2^53)한 compact JSON(`jq -c`)이고, 검증 실패는 모델 호출 전 `ENV_ERROR` 다. same(직전 턴과 같음 안내)·delta(완료 unit 의 updates) 후보가 compact full 보다 작지 않으면 full 을 보낸다. 저장 파일·snapshot·SHA 는 원본 바이트 기준이다. 워커 usage 행 `delivery` 는 context·reference·check_plan 모드와 bytes, 계약 블록 `contract{format:"toon", block:"unit"|"feature", bytes}` 를 든다.
-- **버전.** 계약 셋 `FEATURE_CONTRACT_SCHEMA_VERSION`·`CANON_VERSION`·`CHECKER_VERSION` = 1(`feature-contract version`), `VALIDATOR_CONTRACT_VERSION` 24, `REVIEWER_CONTRACT_VERSION` 19, `REVIEW_CHECKER_VERSION` 5, `CONSENSUS_CHECKPOINT_VERSION`·`REVIEW_CHECKPOINT_VERSION` 5, `UNITS_MANIFEST_VERSION`·`UNIT_CONTRACT_VERSION`·`CHECK_PLAN_VERSION`·`USER_ESCALATION_VERSION`·`DOC_GAP_RESUME_VERSION`·`DOC_GAP_SCOPE_EXT_VERSION`·`REVIEW_ESCALATION_VERSION` 2, `USAGE_SCHEMA_VERSION` 6. 스키마 `schema_version` 과 install-smoke 가 같이 맞춘다.
+- **버전.** 값은 상수가 있는 파일에서만 읽고 문서에 옮겨 적지 않는다(`scripts/` 기준).
+  `lib/runtime.sh`: `VALIDATOR_CONTRACT_VERSION`·`REVIEWER_CONTRACT_VERSION`·`REVIEW_CHECKER_VERSION`·`CONSENSUS_CHECKPOINT_VERSION`·`REVIEW_CHECKPOINT_VERSION`. `lib/contract/unit.sh`: `UNITS_MANIFEST_VERSION`·`UNIT_CONTRACT_VERSION`. `fast-check.sh`: `CHECK_PLAN_VERSION`·`CONTRACT_PLAN_VERSION`.
+  `lib/state/`: `USER_ESCALATION_VERSION`·`DOC_GAP_RESUME_VERSION`·`DOC_GAP_SCOPE_EXT_VERSION`·`REVIEW_ESCALATION_VERSION`. `lib/telemetry.sh`: `USAGE_SCHEMA_VERSION`.
+  합의·closure 지문에 들어가는 계약 형식 판은 `bin/feature-contract version` 의 출력이고, 실행 파일이 받는 계약 문서 버전은 `bin/feature-contract --runtime-info` 의 `contract_schema_versions` 다 — 둘은 별개라서 문서 버전이 늘어도 기존 지문은 그대로다. 스키마 `schema_version` 과 install-smoke 가 같이 맞춘다.
+- **계약 문서 버전.** 계약의 `schema_version` 은 1 또는 2 다. 버전 2 는 IMP `changes` 의 `operation` 과 REQUIRED DEC 의 `change_refs` 를 **필수로** 더한 것이다. 버전 1 문서에 그 필드가 있거나 버전 2 문서에 빠져 있으면 형식 오류라서, 필드를 빼 검사를 끌 수 없다.
+  후보가 써야 할 버전은 후보의 값이 아니라 저장된 정본이 정한다. 어긋나면 `CONTRACT_VERSION_REQUIRED` 로 거부된다.
+
+  | 저장된 정본 | 후보 | 받는 버전 |
+  |---|---|---|
+  | 없음 | 모든 stage | 2 |
+  | stage DESIGN(버전 무관) | stage IMPL | 2 |
+  | 버전 2 | 모든 stage | 2(되돌릴 수 없다) |
+  | 버전 1 | 정본과 같은 stage | 1(버전 1 규칙 그대로) 또는 2(명시적 마이그레이션) |
+
+  러너는 계약을 스스로 변환하지 않고 완료 지문을 승격하지 않는다. 버전 1 로 진행 중인 피처를 업데이트하면:
+
+  | 업데이트 시점의 상태 | 이어지는 방식 |
+  |---|---|
+  | DESIGN 수용·design PASS, 구현 계약 없음 | design 지문이 그대로라 PASS 를 재사용한다. 새 구현 계약만 버전 2 다 |
+  | IMPL 수용(워커 전·unit 도중·완료 뒤) | 게이트와 이후 초안이 버전 1 규칙을 쓴다. unit 완료 기록·합의 PASS·승인이 유효하다 |
+  | DOC_GAP 대기 중 | 종전대로 그 gap 에 묶인 결정만 바꿀 수 있다. 이 상태의 마이그레이션은 `OWNERSHIP_DOC_GAP` 으로 거부된다 |
+  | IMPL 을 버전 2 로 명시적으로 옮김 | implementation·approach 절이 바뀌므로 impl 재합의, 워커 진입 뒤면 unit 재실행이 든다. 먼저 `--contract-impact` 로 본다 |
+  | 이전 런타임이 발행한 native 요청 | 스킬의 스키마·프롬프트가 바뀌어 종전 규칙대로 낡은 요청이 된다(`references/native-agent.md`) |
+
+- **구조 검사(버전 2).** 오케스트레이터 초안, 디자이너 candidate, 워커 진입 전 게이트, `--contract-impact` 가 같은 Rust 검사(`feature-contract check`)를 같은 입력으로 부르므로 진단이 같다. 다만 게이트는 이미 저장된 정본을 보므로 위 버전 전이 규칙을 적용하지 않는다.
+  규칙 코드: `CHANGE_OPERATION_KIND`·`CHANGE_OPERATION_MISMATCH`·`CHANGE_DELETE_DENIED`(파일 연산) / `DECISION_CHANGE_REF_UNLINKED`·`DECISION_CHANGE_REF_OUT_OF_SCOPE`·`DECISION_CHANGE_REF_MODE`(결정이 요구하는 변경) / `DECISION_DELEGATED_MULTI_UNIT`(위임의 소유 unit). 뜻과 쓰는 법은 `references/impl-docs.md` 2번·3번에 있다.
+  진단은 `rule`·`id`(레코드)·`pointer`(필드 위치)·`message` 와, 해당하면 `path`·`units` 를 담는다. 거부는 정본·`contract-state.json`·원장·완료 기록·projection·native 요청을 바꾸지 않고 진단 파일만 남긴다. 자동 수정·재합의는 없다. 결정의 전이적 확산은 막지 않고 `--contract-impact` 에 안내로만 나온다.
 - **업그레이드 영향.** 이 런타임은 구 Markdown 계약 피처를 이어 가지 않는다 — `.agent-work` 에 구 문서만 있으면 `LEGACY_FEATURE_CONTRACT` 로 멈추고, 이전 런타임으로 끝내거나 `--new` 로 새로 시작한다. 구 PASS·승인·native 대기 요청·워커 세션·완료 checkpoint 는 버전·지문 변경으로 무효가 될 뿐 승격되지 않는다. 계약 명령은 설치된 Rust 런타임(`bin/feature-contract`, codec 포함)이 맡고 manifest·실행 호환성 검증으로 고정된다(`RUNTIME_ARTIFACT_INVALID`).
 
 ## 구현 단위 직렬 실행 (worker stage)
@@ -218,6 +244,50 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 - targeted test 실패(`targeted-test-NN.diag.log`, 정적 검사와 함께면 `unit-verify-NN.diag.log` 의 ② 절)·위험도별 검증(`risk-verify/check-NNNN.diag.log`)·최종 test/lint 실패(`reviews/verify-<stamp>.diag.log`)도 같은 요약기로 요약을 먼저 싣는다(`check_digest_section`). targeted test·최종 test/lint 는 호출자가 실행 기록(`<log>.record.json`)을 요약기 입력으로 준다. 전달되는 요약의 `entries` 에 실패 위치 줄(warn 없이 error·fail·fatal 또는 `파일:줄`)이 없거나 요약 생성이 실패하면 원본을 싣고, 어느 경우든 원본 경로를 함께 준다. `verify.history.jsonl` 의 `log` 는 원본 그대로다.
 - 수정자 프롬프트에는 선택 검사(빠른 검사·unit 검사·위험도별 검증·안내 문서) 중 하나라도 설정돼 있으면 수정 뒤 돌 검사의 계획(`reviews/impl-attempt-NN/check-plan.fixer.json`, `check_plan_prepare … with-risk`)이 `[CHECK PLAN]` 블록으로 실린다. 모두 미설정이면 빈 문자열이다.
 
+## 계약 작성 계획 (`contract-plan.json`)
+
+구현 계약을 쓰는 오케스트레이터에게 이 worktree 의 실제 검사와 역할 권한을 미리 알린다. 위의 워커용 `check-plan.json` 과 다른 파일이고 같은 생성기(`scripts/check-plan.sh` 의 `contract_plan_prepare`)가 만든다. 선택 검사가 하나도 없어도 만든다.
+
+- **언제.** 구현 계약을 쓰거나 고치는 반환마다 새로 만든다: `IMPL_DOCS_MISSING`·`CONTRACT_DRAFT_INVALID`·`CONTRACT_INVALID`, impl 단계의 `ASK_USER`·`DEADLOCK`·`MAX_ROUNDS`, `UNDECIDED`·`REVIEW_DOC_GAP`·`DOC_GAP_*`, `DESIGNER_CANDIDATE_REJECTED`·`CONTRACT_PREFLIGHT_ERROR`, 그리고 `--contract-draft`.
+- **전달.** `[SKILL REFERENCE]` 줄 끝에 `[CONTRACT PLAN] <경로> — <한 줄 요약>` 으로 붙는다. 그래서 결과 블록·`last-result.json`·native envelope·압축 복구에 같은 줄이 실린다. 계획 본문과 정책 문서는 출력하거나 프롬프트에 넣지 않는다.
+- **내용.** `checks[]` 는 `TEST_CMD`·`LINT_CMD`·`FAST_CHECK_CMD`·`UNIT_CHECK_CMD`·`RISK_VERIFY_CMD`·`CONTRACT_PREFLIGHT_CMD` 마다 설정 여부(`configured`/`disabled`)·명령·제한 시간·실행 시점(`when`)·`policy_paths`·`command_files`·`rule_sources` 다. `disabled` 는 실행되지 않는다는 뜻이지 통과가 아니다.
+  그 밖에 `guide`(`CHECK_GUIDE_FILE`)·`conventions` 경로·`roles`·`binding`(worktree·계약 단계·정본 sha)·`fingerprint` 가 있다.
+- **정책 경로는 검사별 선언만 쓴다.** `UNIT_CHECK_POLICY_PATHS` 는 unit 검사에만 적용된다. 나머지는 `TEST_POLICY_PATHS`·`LINT_POLICY_PATHS`·`FAST_CHECK_POLICY_PATHS`·`RISK_VERIFY_POLICY_PATHS`(선택, 이 계획에만 쓰인다)다. 선언이 없으면 `rule_sources` 는 `unknown` 이고, 명령에 나온 파일은 `command_files` 로만 보인다. 없는 선언 경로는 `present: false` 다.
+- **역할 표.** `writes`(범위)와 `operations`(허용 연산)는 다른 필드다. 삭제는 모든 역할에서 `denied` 다. CLI 의 권한 분류기처럼 미리 알 수 없는 판정은 `unknown` 이다. 표는 안내일 뿐이고 강제는 종전대로 훅·샌드박스·write-set 검사가 한다.
+- 모델·검사 명령을 부르지 않고 소스·index 를 바꾸지 않는다. 워커용 계획과 native 요청 입력 지문에는 들어가지 않는다. 만들지 못하면 줄에 `[CONTRACT PLAN] unavailable: <사유>` 가 나오고 반환의 종료 코드·reason 은 그대로다.
+
+## 프로젝트 계약 preflight (선택)
+
+`CONTRACT_PREFLIGHT_CMD` 는 구현 **계약**을 검사하는 프로젝트 명령이다. 하네스가 알 수 없는 것(생성 파일이 활성 검사마다 어떻게 처리되는지, 가정한 API·타입이 실제와 맞는지 등)을 프로젝트가 필요한 만큼만 검사한다. 하네스는 아래 봉투만 해석하고 언어·라이브러리·린터 규칙을 갖지 않으며, 어떤 파일도 스스로 검사에서 제외하지 않는다.
+
+- **언제.** stage IMPL 후보(오케스트레이터 초안·디자이너 candidate)가 구조·소유권 검사를 모두 통과한 뒤, 수용 직전에 한 번. 워커 진입 게이트·unit 검사·리뷰·최종 검증에서는 돌지 않는다. `--contract-impact` 는 실행하지 않고 `NOT RUN`(미설정이면 `SKIPPED`)으로 보인다.
+- **재사용.** 직전 기록이 PASS·UNKNOWN 이고 후보·작업 트리·index·기준 tree·명령·제한 시간·계획 지문이 모두 같을 때만 다시 실행하지 않는다.
+- **입력.** worktree 루트에서 실행하고 환경 변수를 준다: `CONTRACT_PREFLIGHT_CONTRACT`(후보 계약 canonical JSON) · `CONTRACT_PREFLIGHT_BASE_TREE`(`operation` 판정의 기준 git tree) · `CONTRACT_PREFLIGHT_PLAN`(계약 작성 계획) · `CONTRACT_PREFLIGHT_ROOT` · `CONTRACT_PREFLIGHT_RESULT`(결과를 쓸 경로).
+- **결과.** `{"version":1,"items":[{"status":"PASS|FAIL|UNKNOWN","code":"…","message":"…","record_id":"DEC-003","path":"src/x","check":"FAST_CHECK_CMD"}]}`. `record_id`·`path`·`check` 는 선택이고, FAIL·UNKNOWN 항목은 `record_id` 나 `path` 가 있어야 한다. `items` 는 비어도 된다.
+- **읽기 전용.** 제한 시간은 `CONTRACT_PREFLIGHT_TIMEOUT_SEC`. 실행 전후의 작업 트리와 index 를 비교하며, 바뀌어도 원복하지 않고 이전 내용으로 돌아오기 전에는 다시 실행하지 않는다. 임시 산출물은 작업 트리 밖에 둔다.
+
+| 결과 | 조건 | 처리 |
+|---|---|---|
+| `SKIPPED` | 명령 미설정, 또는 stage DESIGN 후보 | 실행하지 않고 로그에 생략으로 남긴다 |
+| `PASS` | exit 0, 유효한 결과, FAIL·UNKNOWN 없음 | 수용 |
+| `UNKNOWN` | exit 0, 유효한 결과, UNKNOWN 있고 FAIL 없음 | 수용하되 로그·기록에 항목과 함께 UNKNOWN 으로 남는다. 앞으로 쓸 코드가 있어야 아는 것은 워커 DOC_GAP 과 테스트가 다룬다 |
+| `VIOLATION` | exit 1, 유효한 결과, FAIL 1개 이상 | 후보 거부. FAIL 마다 `CONTRACT_PREFLIGHT_VIOLATION` 진단(초안이면 `CONTRACT_DRAFT_INVALID`, candidate 면 `DESIGNER_CANDIDATE_REJECTED`) |
+| `ERROR` | 그 밖의 전부: 결과 없음·형식 오류, 종료 코드와 모순, 다른 종료 코드, 실행 불가, 타임아웃, 작업 트리·index 변경 | `CONTRACT_PREFLIGHT_ERROR` 로 멈춘다. 수용하지 않는다(`references/exit-states-resume.md` 의 그 절) |
+
+기록은 `.agent-work/contract-preflight/`(`check-NNNN.log`·`last.json`)에 있다.
+
+## 사용자 답 기록 입력 (`--record-decision`)
+
+절차는 `references/exit-states-resume.md` 의 "사용자 답 기록" 이다. 여기는 입력과 기록의 계약이다.
+
+- **입력 JSON.** `version`(1) · `feature_id` · `event` · `answers[]`. 모르는 필드는 거부한다.
+  `event`: `kind` `DOC_GAP`(워커·리뷰 gap) 또는 `ESCALATION`(합의 blocker, `target` `design`|`impl` 필수), `fingerprint` 는 질문과 함께 출력된 값.
+  `answers[]`: `key` · `answer`(사용자의 실제 답) · 선택 `source_kind`(기본 `ASK_USER_QUESTION`, 사용자가 메시지로 답했으면 `USER_MESSAGE`) · `scope_extension`(unit 워커 gap 에서 사용자가 승인한 `[{unit, paths}]`) · `replaces`(그 key 에 이미 다른 답이 있을 때 그 UD id).
+- **러너가 채우는 것.** `question`·`options` 는 체크포인트 원문 그대로, `scope` 는 gap 이면 `impl`·에스컬레이션이면 `target`, `link`·`id`·`recorded_at` 도 러너가 정한다. 질문에 경로나 설명을 끼워 넣지 않는다.
+- **범위 확장.** `scope_extension` 은 `doc-gap-scope-extension.json` 의 `unit_files` 와 unit 별 경로 집합으로 같아야 한다. 한쪽만 있거나 다르면 두 목록을 보이고 거부한다. 기록이 확장을 적용하지는 않는다.
+- **원자성.** 러너 락을 잡고, 입력 전체가 맞을 때만 모든 답을 한 번의 rename 으로 원장에 넣는다. 같은 답의 재전송은 추가하지 않고, 다른 답은 `replaces` 가 현재 UD id 와 같을 때만 새 줄로 더한다(마지막 답이 유효하다).
+- **하지 않는 것.** 모델 호출, 초안 수용, 합의 통과, gap 해결, `run-state.json`·`last-result.json`·체크포인트 변경. 러너에 질문이 없는 새 결정과 `REVIEW_ESCALATION`(`--review-resolution`)은 받지 않는다.
+
 ## DONE 뒤 사후 분석 보고서 (`post-run-report.json`)
 
 종료 상태가 `DONE` 이거나 `USER_ACCEPTED_UNAPPROVED`(리뷰 미승인 사용자 수용) 일 때 만든다. `status` 는 그 종료 상태이고, `outcome` 은 서로 다른 사실을 나눠 적는다: `review_status`(APPROVED / NOT_APPROVED), `verification_status`(최종 검사 결과 — 수용 경로는 `user-acceptance.json.verification` 원문을 `verification` 에 함께), `user_acceptance`(NOT_APPLICABLE / ACCEPT_CURRENT), `apply_status`(NOT_APPLIED / APPLIED_UNAPPROVED — DONE 보고서는 finalize 전에 만들므로 반영 결과는 finalize 출력과 archive `finalize.json` 이 기준이다), `unresolved_issues`(수용한 미해결 issue), `summary`(예: "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 반영 완료"). 수용 보고서는 `source_acceptance`(user-acceptance.json 의 SHA256)도 재사용 조건이라, 미승인 반영 뒤 옵션 없는 재실행이 `apply_status` 를 갱신한 보고서를 다시 만든다.
@@ -314,10 +384,10 @@ VERIFY_TIMEOUT_SEC=3600          # 최종 verify 한도(TEST_CMD + LINT_CMD 합�
   필요 여부)을 문서·reference·convention·직접 범위 precedent 어디서도 찾지 못하면 `DOC_GAP` 으로 돌려보내고, 골라 버렸으면 리뷰어가 `UNDECIDED_APPROACH` + `DOC_GAP` 으로 잡는다 — 어느 쪽이 나은지는 판단하지 않는다. local expression 으로는 DOC_GAP 을 만들지 않는다.
   합의의 역할 경계: design consensus = 구현 전 요구·설계 계약 확정, impl consensus = **최초 워커 진입 전** implementation/approach/units 의 실행 가능성 검증(사전 게이트), 워커·리뷰어 DOC_GAP = 구현 중 발견된 미결정 material 사항 → 사용자에게 직접 escalation → 사용자 결정이 최종 → child validator/designer 재승인 없음.
   리뷰어·워커의 구체적 질문에 답해 approach 를 보강한 것은 새 implementation proposal 이 아니라 pending gap 의 resolution 이다.
-- 모호한 요구·갈리는 설계 판단은 추측 금지 — 사용자 질문 후 원장 `decisions.jsonl` 에 USER_DECISION 을 append 하고 계약 초안에 반영한다. scope 는 "그 질문이 어디서 발생했는가"가 아니라 **"그 결정이 처음 영향을 주는 단계"** 다:
+- 모호한 요구·갈리는 설계 판단은 추측 금지 — 사용자 질문 후 답을 원장 `decisions.jsonl` 에 기록하고(러너가 물은 질문이면 `--record-decision`, 아니면 USER_DECISION 직접 append) 계약 초안에 반영한다. scope 는 "그 질문이 어디서 발생했는가"가 아니라 **"그 결정이 처음 영향을 주는 단계"** 다:
   요구·외부 동작·설계(request·design 절)에 영향을 주는 결정은 질문이 impl 합의·워커·리뷰 중 어디서 나왔어도 `scope` `design`(design·impl 검증자가 모두 본다), 합의된 설계는 그대로이고 구현 수단(implementation·approach·units 절·범위)에만 영향을 주는 결정은 `impl`(impl 검증자만 본다
-  — design PASS 를 깨지 않는다). scope=impl 전부를 design 검증자에게 넘기지 않는다(단계 격리). 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS)의 답은 어느 blocker 에 대한 답인지 기계적으로 확인되도록 `link{kind:"ESCALATION",key:<blocker id>}` 를 단다
-  (모든 blocker 에 답이 있어야 그 단계 검증자 재호출 없이 다음 단계로 간다. USER_DECISION 이 하나 늘었다는 사실만으로는 수리되지 않는다). 구현 후 gap 의 답도 어느 pending gap 에 대한 답인지 확인되도록 link 를 단다(ESCALATION 과 서로의 답으로 인정되지 않는다)
+  — design PASS 를 깨지 않는다). scope=impl 전부를 design 검증자에게 넘기지 않는다(단계 격리). 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS)의 답은 어느 blocker 에 대한 답인지 기계적으로 확인되도록 `link{kind:"ESCALATION",key:<blocker id>}` 를 갖는다(`--record-decision` 이 단다)
+  (모든 blocker 에 답이 있어야 그 단계 검증자 재호출 없이 다음 단계로 간다. USER_DECISION 이 하나 늘었다는 사실만으로는 수리되지 않는다). 구현 후 gap 의 답도 같은 방식으로 어느 pending gap 에 대한 답인지 link 로 확인한다(ESCALATION 과 서로의 답으로 인정되지 않는다)
   — `link{kind:"REVIEW_ISSUE"}`(리뷰어) / `link{kind:"WORKER_GAP"}`(워커), key 는 detail 의 gap key 그대로. 모든 pending gap 에 비어 있지 않은 답이 있어야 워커가 재개되며, scope=impl 의미(impl 지문 포함, design PASS 무영향)는 그대로다.
   **link 를 단 답의 scope 는 그 체크포인트 계약이 정한 값 그대로 둔다**(ESCALATION 은 발생 단계, REVIEW_ISSUE/WORKER_GAP 은 `impl`) — link 는 "어느 pending 항목의 답인가"이고 scope 승격 수단이 아니다.
   특정 unit 에만 영향을 주는 impl 결정은 그 unit 레코드의 `user_decision_refs` 로 참조한다(참조하지 않은 결정은 전역 입력이다).
@@ -331,7 +401,7 @@ VERIFY_TIMEOUT_SEC=3600          # 최종 verify 한도(TEST_CMD + LINT_CMD 합�
   child 에는 넣지 않는다). Claude 세션은 stage/attempt 단위(`designer-<design|impl>`, `validator-<design|impl>`, `reviewer-aNN`, `fixer-aNN`)와 Feature 단위(워커 — `feature-worker` 하나로 unit·test-fix·worker-fix·review-gap 전부, `worker-session.json` 저널로 전제 고정)로만 `--resume` 하고 그 밖으로 대화 문맥을 넘기지 않는다
   — 상태는 문서·JSON·체크포인트·지문으로만 전달. 워커에는 추가로 `config.sh`의 `WORKER_SKILLS`(기본 비어 있음; 탐색 순서 `.claude/skills/<이름>/SKILL.md` → `.agents/skills/<이름>/SKILL.md`)의 본문을 `[WORKER SKILL]` 블록으로 붙일 수 있다.
   목록에 있는데 어디에도 없으면 워커를 실행하지 않고 실패한다. 프로젝트 codex hooks(`.codex/hooks.json` + `worker_guard.sh`)는 매 툴 호출에 별도 적용. Codex App Server backend 의 편집 역할(워커·수정자·디자이너)은 이 훅이 그 프로세스에서 등록·활성·신뢰 상태인 것을 `hooks/list` 로 확인한 뒤에만 실행된다 — 아니면 모델 0회로 멈춘다(`CODEX_APP_SERVER_HOOK_GATE_*`, `references/codex-app-server.md`).
-- **워커와 리뷰어·수정자는 파일 삭제 절대 금지** — 어느 CLI 로 돌아도 훅이 강제한다(claude 쪽 `pre_bash_guard`, codex 쪽 `worker_guard`). 러너의 `--new` 아카이브도 `mv`만 쓴다. 삭제가 필요하면 결과 보고(워커 결과 JSON·수정자 disposition reason)에 대상·사유를 남기고 사용자 에스컬레이션.
+- **워커와 리뷰어·수정자는 파일 삭제 절대 금지** — 어느 CLI 로 돌아도 훅이 강제한다(claude 쪽 `pre_bash_guard`, codex 쪽 `worker_guard`). 러너의 `--new` 아카이브도 `mv`만 쓴다. 계약이 삭제를 요구하면 수용 전에 거부되고(`CHANGE_DELETE_DENIED`), 필요한 삭제는 사용자와 수행 계획을 정한다(`references/impl-docs.md` 의 "파일 삭제가 필요할 때"). 구현 중에 드러나면 결과 보고(워커 결과 JSON·수정자 disposition reason)에 대상·사유를 남기고 사용자 에스컬레이션.
 - 모든 하위 실행은 stdin을 닫고 돌린다(스크립트 시작부 `exec </dev/null`). 러너를 다른 명령·heredoc과 한 줄로 묶지 않는다.
 - **진행 확인은 "프로세스 생존"이 아니라 "실제 진척"으로 판정** — `live.log` 최근 갱신과 CPU 시간 증가를 본다. 둘 다 멈춰 있으면 입력 대기·행(hang)이다: 해당 PID만 TERM으로 정리하고(`pkill` 광역 금지) 원인 확인 후 같은 명령으로 재실행하면 러너가 재개 지점을 찾는다. 중단된 라운드 산출물은 archive로 옮긴다.
 

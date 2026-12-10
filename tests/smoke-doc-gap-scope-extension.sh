@@ -27,6 +27,9 @@
 #       unit targeted_test argv 가 실행하는 스크립트 → 정책 입력 / 기록·적용 뒤 정책 선언·gitignore → 이어 적용·소비 없이 INVALID /
 #       check-ignore 실패(심볼릭 링크 아래 경로) → ENV_ERROR
 #   S10. (goal 71 R25) 확장 적용 뒤 체크포인트 archive(명시 재시작) → projection·lock 불일치로 멈추고 사유가 빠진 승인 경로를 이름으로 보인다
+#   S11. --record-decision: 질문에 경로를 끼운 손 줄은 INVALID 그대로, 같은 승인을 명령으로 기록하면 질문 원문·scope_extension 이 결속돼 확장 적용 → DONE
+#   S12. --record-decision 거부: 사유를 모두 내고 원장·정본·run-state·last-result·체크포인트 불변(모델 0), 원장 변조는 기존 사유
+#   S13. --record-decision 재전송·동시 기록·원장 교체 전후 중단·replaces
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -550,6 +553,120 @@ case "$(reason)" in SCOPE_MANIFEST_CHANGED|UNITS_MANIFEST_CHANGED) ;; *) tail -2
 [ "$rc" -eq 2 ] && grep -q '\[원인 후보\]' "$TMP/run.log" && grep -q '02-drop:cfg/build.conf' "$TMP/run.log" && grep -q '03-tail:src/u03-extra.txt' "$TMP/run.log" \
   && [ "$(manifests_sha)" = "$S10_M" ] && [ "$(calls worker)" = 0 ] || { tail -20 "$TMP/run.log"; fail "S10: 멈춤 사유가 빠진 승인 확장 경로를 보이지 않거나 manifest·워커가 바뀜"; }
 pass "S10(R25): 확장 적용 뒤 체크포인트 archive(명시 재시작) → projection·lock 불일치로 멈춤(manifest 불변, 워커 0), 사유의 [원인 후보] 가 빠진 승인 경로(unit:path)를 보임"
+
+# ===== S11~S13: --record-decision — 답을 체크포인트의 질문으로 기록한다 =====
+record() { : > "$MOCK_LOG"; bash "$RUN" --record-decision "$1" > "$TMP/rec.log" 2>&1; echo $?; }
+rec_result() { grep -q "^\[FEATURE-RESULT v1\] exit=$1 status=$2 reason=$3\$" "$TMP/rec.log"; }
+frozen_state() { local f; for f in decisions.jsonl feature-contract.json contract-state.json run-state.json last-result.json doc-gap-resume.json doc-gap-scope-extension.json; do sha ".agent-work/$f"; done | paste -sd, -; }
+filled() { # detail 의 입력 → <답> 을 채운 입력(+ jq 식)
+  jq -r .detail .agent-work/run-state.json | sed -n 's/^.*입력: \({"version":1.*}]}\).*$/\1/p' | tail -n 1 | jq -c --arg a '범위 밖 설정 파일' "(.answers[].answer = \$a) | ${1:-.}" > "$TMP/in.json"
+  [ -s "$TMP/in.json" ] || fail "detail 에 --record-decision 입력이 없음: $(jq -r .detail .agent-work/run-state.json)"
+}
+uds() { if [ -f .agent-work/decisions.jsonl ]; then grep -c '"USER_DECISION"' .agent-work/decisions.jsonl; else echo 0; fi; }
+EXT02='.answers[0].scope_extension = [{"unit":"02-drop","paths":["cfg/build.conf"]}]'
+
+# S11: 경로를 질문 가운데 끼워 넣은 손 줄은 종전대로 결속되지 않고, 같은 승인을 명령으로 기록하면 적용된다
+to_waiting_02 S11
+grep -q '"type":"USER_DECISION"' "$TMP/run.log" .agent-work/run-state.json && fail "S11: gap 안내가 손으로 채울 원장 줄을 출력함"
+grep '입력: {"version":1' "$TMP/run.log" | grep -qF -- "--feature $FID --record-decision <입력 파일>" && jq -e '.detail | contains("doc-gap-scope-extension.json") and contains("--record-decision")' .agent-work/run-state.json >/dev/null \
+  || fail "S11: gap 안내에 기록 명령·요청 파일이 없음"
+bind 02 '{"02-drop":["cfg/build.conf"]}' '' '설정 (cfg/build.conf) 위치 02'; sync_dec 02; write_request '{"02-drop":["cfg/build.conf"]}'
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SCOPE_EXTENSION_INVALID ] && [ ! -s "$MOCK_LOG" ] || fail "S11: 질문에 경로가 끼어든 손 줄이 결속됨 — rc $rc/$(reason)"
+filled "$EXT02"
+jq -e '.answers == [{"key":"02-drop#1","answer":"범위 밖 설정 파일","replaces":"UD-001","scope_extension":[{"unit":"02-drop","paths":["cfg/build.conf"]}]}]' "$TMP/in.json" >/dev/null || fail "S11: 다시 기록할 입력에 지금 답의 id 가 없음: $(cat "$TMP/in.json")"
+jq 'del(.answers[0].replaces)' "$TMP/in.json" > "$TMP/in-norep.json"; B="$(frozen_state)"
+rc="$(record "$TMP/in-norep.json")"
+[ "$rc" -eq 3 ] && rec_result 3 NEED_DOCS DECISION_INPUT_INVALID && grep -q '"replaces":"UD-001"' "$TMP/rec.log" && [ "$(frozen_state)" = "$B" ] || { cat "$TMP/rec.log"; fail "S11: 결속되지 않은 손 줄 위의 기록이 replaces 없이 통과하거나 상태를 바꿈 (rc $rc)"; }
+grep '^ *\[SKILL REFERENCE\] NEED_DOCS(DECISION_INPUT_INVALID)' "$TMP/rec.log" | grep -q 'exit-states-resume.md:L[0-9]*-L[0-9]* (### `DECISION_INPUT_INVALID`' || fail "S11: DECISION_INPUT_INVALID 의 참조 절 안내가 없음"
+head -n 1 .agent-work/decisions.jsonl > "$TMP/s11-first"; S11_STATE="$(sha .agent-work/run-state.json),$(sha .agent-work/last-result.json),$(sha .agent-work/doc-gap-resume.json),$(sha .agent-work/feature-contract.json)"
+rc="$(record "$TMP/in.json")"
+[ "$rc" -eq 0 ] && rec_result 0 DECISION_RECORDED - && [ ! -s "$MOCK_LOG" ] || { cat "$TMP/rec.log"; fail "S11: 기록 실패 (rc $rc)"; }
+jq -se --slurpfile ck .agent-work/doc-gap-resume.json '$ck[0].gaps[0] as $g | length == 2 and (.[1] | .id == "UD-002" and .scope == "impl" and .question == $g.question and .options == $g.options and .answer == "범위 밖 설정 파일"
+  and .link == {kind:"WORKER_GAP", key:"02-drop#1"} and .scope_extension == [{unit:"02-drop", paths:["cfg/build.conf"]}] and .source == {kind:"ASK_USER_QUESTION"})' .agent-work/decisions.jsonl >/dev/null \
+  || fail "S11: 기록된 줄이 체크포인트의 질문·선택지·link 와 다름: $(tail -n 1 .agent-work/decisions.jsonl)"
+head -n 1 .agent-work/decisions.jsonl | cmp -s - "$TMP/s11-first" || fail "S11: 기존 원장 줄이 바뀜"
+[ "$(sha .agent-work/run-state.json),$(sha .agent-work/last-result.json),$(sha .agent-work/doc-gap-resume.json),$(sha .agent-work/feature-contract.json)" = "$S11_STATE" ] && [ -f .agent-work/doc-gap-scope-extension.json ] \
+  || fail "S11: 기록이 run-state·last-result·체크포인트·정본·요청을 바꿈"
+jq -e --arg s "$(sha .agent-work/decisions.jsonl)" '.journal == {lines:2, prefix_sha256:$s}' .agent-work/contract-state.json >/dev/null || fail "S11: 원장 ledger 가 갱신되지 않음"
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(gap .scope_extension.state)" = APPLIED ] && [ "$(tail -1 cfg/build.conf)" = "worker 02-drop cfg" ] || { tail -20 "$TMP/run.log"; fail "S11: 기록 뒤 일반 실행이 확장을 적용하고 이어 가지 않음 — rc $rc/$(reason)"; }
+no_reconsensus S11
+B="$(frozen_state)"; rc="$(record "$TMP/in.json")"
+[ "$rc" -eq 3 ] && grep -q '단계 RESOLVED' "$TMP/rec.log" && [ "$(frozen_state)" = "$B" ] || { cat "$TMP/rec.log"; fail "S11: 이미 처리된 이벤트의 기록이 거부되지 않음 (rc $rc)"; }
+pass "S11: 질문에 경로를 끼운 손 줄은 INVALID, 같은 승인을 --record-decision(replaces)으로 기록하면 질문 원문·승인 목록이 결속돼 다음 실행이 확장 적용 → DONE, 처리된 이벤트는 거부"
+
+# S12: 잘못된 입력은 사유를 모두 내고 아무것도 바꾸지 않는다
+to_waiting_02 S12; filled "$EXT02"; cp "$TMP/in.json" "$TMP/base.json"; write_request '{"02-drop":["cfg/build.conf"]}'
+refuse() { # label jq-식 기대-문구…
+  local label="$1" rc before p; jq -c "$2" "$TMP/base.json" > "$TMP/bad.json"; shift 2
+  before="$(frozen_state)"; rc="$(record "$TMP/bad.json")"
+  [ "$rc" -eq 3 ] && rec_result 3 NEED_DOCS DECISION_INPUT_INVALID || { tail -15 "$TMP/rec.log"; fail "S12($label): DECISION_INPUT_INVALID 기대, 실제 rc $rc"; }
+  [ ! -s "$MOCK_LOG" ] && [ "$(frozen_state)" = "$before" ] && [ ! -e .agent-work/decisions.jsonl.record.tmp ] || fail "S12($label): 거부가 상태를 바꾸거나 모델을 부름"
+  for p in "$@"; do grep -qF -- "$p" "$TMP/rec.log" || { tail -8 "$TMP/rec.log"; fail "S12($label): 사유에 '$p' 가 없음"; }; done
+}
+refuse many '.version = 2 | .feature_id = "other" | .event.fingerprint = "old" | .extra = 1 | .answers = [(.answers[0] | .question = "q" | .answer = " "), {key:"02-drop#1", answer:"<답>"}, {key:"02-drop#9", answer:"a"}]' \
+  'version 은 1' 'feature_id("other")' '알 수 없는 필드(extra)' '알 수 없는 필드(question)' 'answer 가 비었다' '플레이스홀더(<답>)' 'key 02-drop#1 가 둘 이상' 'event.fingerprint' 'key "02-drop#9" 는 이 대기의 질문이 아니다'
+refuse no-approval 'del(.answers[0].scope_extension)' 'scope_extension 이 없음' '[{"unit":"02-drop","paths":["cfg/build.conf"]}]'
+refuse other-list '.answers[0].scope_extension = [{"unit":"02-drop","paths":["cfg/build.conf","cfg/more.conf"]}]' '다름' 'cfg/more.conf'
+refuse bad-path '.answers[0].scope_extension[0].paths = ["./cfg/build.conf"]' '"./cfg/build.conf"' '요청 {"02-drop":["cfg/build.conf"]}'
+refuse dup-unit '.answers[0].scope_extension += .answers[0].scope_extension' '같은 unit(02-drop)'
+refuse replaces-none '.answers[0].replaces = "UD-001"' '현재 답이 없다'
+refuse replaces-empty '.answers[0].replaces = ""' '현재 답이 없다'
+refuse empty-answers '.answers = []' 'answers 는 비어 있지 않은'
+refuse review-escalation '.event.kind = "REVIEW_ESCALATION"' '--review-resolution' 'USER_DECISION 으로 직접 append'
+refuse no-escalation '.event = {kind:"ESCALATION", target:"impl", fingerprint:"x"}' 'ESCALATION(impl) 이벤트가 없다'
+write_request '{"02-drop":["cfg/build.conf"]}' "" deadbeef; refuse request-fingerprint . '이 대기의 것이 아니다'
+mv .agent-work/doc-gap-scope-extension.json "$TMP/s12-req.json"; refuse no-request . '요청(.agent-work/doc-gap-scope-extension.json)이 없다' '요청 없음'
+for raw in '{"version":1,' '{"version":1,"version":1}' '[]'; do
+  printf '%s' "$raw" > "$TMP/bad.json"; B="$(frozen_state)"; rc="$(record "$TMP/bad.json")"
+  [ "$rc" -eq 3 ] && rec_result 3 NEED_DOCS DECISION_INPUT_INVALID && [ "$(frozen_state)" = "$B" ] || fail "S12($raw): 잘못된 JSON 이 거부되지 않음 (rc $rc)"
+done
+fail1() { # label 인자… — exit 1, 상태 불변
+  local label="$1" before rc; shift; before="$(frozen_state)"; : > "$MOCK_LOG"; bash "$RUN" "$@" > "$TMP/rec.log" 2>&1; rc=$?
+  [ "$rc" -eq 1 ] && [ "$(frozen_state)" = "$before" ] && [ ! -s "$MOCK_LOG" ] || { cat "$TMP/rec.log"; fail "S12($label): exit 1·상태 불변 기대, 실제 rc $rc"; }
+}
+fail1 no-file --record-decision "$TMP/none.json"; fail1 combined --record-decision "$TMP/base.json" --contract-impact; fail1 no-worktree --feature smoke-none --record-decision "$TMP/base.json"
+[ ! -e "$TMP/repo-feature-smoke-none" ] || fail "S12: 기록 명령이 worktree 를 만듦"
+jq '.next_step = "SUPERSEDED"' .agent-work/doc-gap-resume.json > "$TMP/ck.json"; cp .agent-work/doc-gap-resume.json "$TMP/ck.keep"; cp "$TMP/ck.json" .agent-work/doc-gap-resume.json
+refuse superseded 'del(.answers[0].scope_extension)' '단계 SUPERSEDED'
+cp "$TMP/ck.keep" .agent-work/doc-gap-resume.json
+jq 'del(.answers[0].scope_extension)' "$TMP/base.json" > "$TMP/plain.json"
+rc="$(record "$TMP/plain.json")"; [ "$rc" -eq 0 ] || fail "S12: 전제(답 기록) 실패"
+cp .agent-work/decisions.jsonl "$TMP/s12.journal"; sed 's/범위 밖 설정 파일","options/코드 안","options/' "$TMP/s12.journal" > .agent-work/decisions.jsonl
+B="$(frozen_state)"; rc="$(record "$TMP/plain.json")"
+[ "$rc" -eq 2 ] && rec_result 2 NEED_USER DECISION_JOURNAL_TAMPERED && [ "$(frozen_state)" = "$B" ] && [ ! -s "$MOCK_LOG" ] || { cat "$TMP/rec.log"; fail "S12: 기록된 원장 줄 변경이 DECISION_JOURNAL_TAMPERED 로 멈추지 않거나 상태를 바꿈 (rc $rc)"; }
+pass "S12: 다른 피처·처리/대체된 이벤트·낡은 지문·모르는/중복 key·빈 답·플레이스홀더·목록 불일치·요청 없음·깨진 JSON·다른 모드·원장 변조 → 사유를 모두 내고 거부, 원장·정본·run-state·체크포인트 불변(모델 0)"
+
+# S13: 재전송·동시 기록·중단·답 변경
+to_waiting_02 S13; filled; cp "$TMP/in.json" "$TMP/base.json"
+kill_at() { # before|after — 원장 교체(mv) 직전·직후에 러너를 SIGKILL 한다
+  ( export KILL_AT="$1"
+    mv() { case "$*" in *decisions.jsonl.record.tmp*) [ "$KILL_AT" != before ] || kill -9 $$; command mv "$@"; kill -9 $$;; *) command mv "$@";; esac; }
+    export -f mv; : > "$MOCK_LOG"; bash "$RUN" --record-decision "$TMP/base.json" > "$TMP/rec.log" 2>&1; echo $? ) 2>/dev/null
+}
+rc="$(kill_at before)"
+[ "$rc" -eq 137 ] && [ "$(uds)" -eq 0 ] || { cat "$TMP/rec.log"; fail "S13: 교체 전 중단 뒤 원장이 바뀜 (rc $rc, $(uds)줄)"; }
+rc="$(kill_at after)"
+[ "$rc" -eq 137 ] && [ "$(uds)" -eq 1 ] && [ "$(jq .journal.lines .agent-work/contract-state.json)" -eq 0 ] || { cat "$TMP/rec.log"; fail "S13: 교체 뒤 중단의 전제가 아님 (rc $rc, $(uds)줄)"; }
+J="$(sha .agent-work/decisions.jsonl)"; rc="$(record "$TMP/base.json")"
+[ "$rc" -eq 0 ] && rec_result 0 DECISION_UNCHANGED - && grep -q '02-drop#1 → UD-001' "$TMP/rec.log" && [ "$(sha .agent-work/decisions.jsonl)" = "$J" ] && [ "$(jq .journal.lines .agent-work/contract-state.json)" -eq 1 ] \
+  || { cat "$TMP/rec.log"; fail "S13: 중단 뒤 재실행·재전송이 같은 id 를 보고하지 않거나 원장을 바꿈 (rc $rc)"; }
+jq '.answers[0].answer = "코드 안"' "$TMP/base.json" > "$TMP/other.json"; rc="$(record "$TMP/other.json")"
+[ "$rc" -eq 3 ] && grep -q '"replaces":"UD-001"' "$TMP/rec.log" && [ "$(sha .agent-work/decisions.jsonl)" = "$J" ] || fail "S13: replaces 없는 다른 답이 거부되지 않음 (rc $rc)"
+jq '.answers[0].replaces = "UD-001"' "$TMP/other.json" > "$TMP/rep.json"; rc="$(record "$TMP/rep.json")"
+[ "$rc" -eq 0 ] && [ "$(uds)" -eq 2 ] && [ "$(lib doc_gap_answer_line 02-drop#1 | jq -r '.id + .answer')" = "UD-002코드 안" ] || { cat "$TMP/rec.log"; fail "S13: replaces 로 바꾼 답이 현재 답이 아님 (rc $rc)"; }
+rc="$(record "$TMP/rep.json")"; [ "$rc" -eq 0 ] && rec_result 0 DECISION_UNCHANGED - && [ "$(uds)" -eq 2 ] || fail "S13: replaces 입력의 재전송이 중복 기록됨 (rc $rc)"
+rc="$(record "$TMP/base.json")"; [ "$rc" -eq 3 ] && [ "$(uds)" -eq 2 ] || fail "S13: 늦게 다시 보낸 옛 입력이 새 결정을 덮음 (rc $rc)"
+to_waiting_02 S13b; filled
+bash "$RUN" --record-decision "$TMP/in.json" > "$TMP/rec-a.log" 2>&1 & pa=$!
+bash "$RUN" --record-decision "$TMP/in.json" > "$TMP/rec-b.log" 2>&1 & pb=$!
+ra=0; wait "$pa" || ra=$?; rb=0; wait "$pb" || rb=$?
+case "$ra$rb" in 00|01|10) ;; *) cat "$TMP/rec-a.log" "$TMP/rec-b.log"; fail "S13: 동시 기록의 종료 코드가 예상 밖($ra/$rb)";; esac
+[ "$(uds)" -eq 1 ] && [ "$(awk 'END { print NR }' .agent-work/decisions.jsonl)" -eq 1 ] || fail "S13: 동시 기록이 중복·부분 줄을 남김"
+mkdir .agent-work/.runner.lock && echo $$ > .agent-work/.runner.lock/pid; B="$(frozen_state)"
+fail1 locked --record-decision "$TMP/in.json"; rm -rf .agent-work/.runner.lock
+pass "S13: 교체 전 중단은 원장 불변·교체 뒤 중단은 다음 실행이 수용, 재전송은 같은 id(추가 없음), 다른 답은 지금 id 의 replaces 로만, 동시 기록은 한 줄, 락 보유 중이면 exit 1"
 
 rm -rf "$TMP"
 echo "[SMOKE OK] doc-gap scope extension"

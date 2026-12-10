@@ -6,7 +6,7 @@
   "required": ["schema_version", "feature_id", "stage", "request", "design"],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "description": "Contract schema version.", "const": 1 },
+    "schema_version": { "description": "Contract schema version. This file describes version 2; the binary validates a version-1 document (a contract accepted by an earlier runtime) against the same file without operation and change_refs.", "const": 2 },
     "feature_id": { "description": "Must equal the runner --feature id.", "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
     "stage": { "description": "Highest authored stage, not an approval state. DESIGN has no implementation/approach/units; IMPL has all three.", "type": "string", "enum": ["DESIGN", "IMPL"] },
     "request": { "$ref": "#/$defs/request" },
@@ -140,12 +140,23 @@
     "change": {
       "description": "EXACT_FILE edits or creates one file. NEW_FILE_ROOT is a directory prefix for files whose names cannot be fixed in advance.",
       "type": "object",
-      "required": ["kind", "path", "purpose"],
+      "required": ["kind", "path", "operation", "purpose"],
       "additionalProperties": false,
       "properties": {
         "kind": { "type": "string", "enum": ["EXACT_FILE", "NEW_FILE_ROOT"] },
         "path": { "$ref": "#/$defs/path" },
+        "operation": { "description": "What the feature does to the path as a file. CREATE: the path does not exist yet (the only operation of NEW_FILE_ROOT). MODIFY: the file exists, or the same or an earlier unit creates it; removing a function or branch is MODIFY. DELETE is always rejected: no editing role may delete files.", "type": "string", "enum": ["CREATE", "MODIFY", "DELETE"] },
         "purpose": { "$ref": "#/$defs/text" }
+      }
+    },
+    "change_ref": {
+      "description": "One file a REQUIRED decision requires to be changed: one of the decision's implementation_refs and a path covered by the changes of that point.",
+      "type": "object",
+      "required": ["implementation_ref", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "implementation_ref": { "$ref": "#/$defs/imp_id" },
+        "path": { "$ref": "#/$defs/path" }
       }
     },
     "symbol": {
@@ -200,7 +211,7 @@
       }
     },
     "decision": {
-      "description": "REQUIRED decisions use a material category; DELEGATED decisions use LOCAL_EXPRESSION.",
+      "description": "REQUIRED decisions use a material category and carry change_refs; DELEGATED decisions use LOCAL_EXPRESSION, have no change_refs and reference implementation points of one unit only.",
       "type": "object",
       "required": ["id", "implementation_refs", "mode", "category", "contract", "basis_refs", "evidence"],
       "additionalProperties": false,
@@ -219,8 +230,11 @@
         "reuse": { "$ref": "#/$defs/reuse" },
         "control_flow": { "$ref": "#/$defs/control_flow" },
         "resolved_gap_refs": { "description": "Gap link keys of user decisions this decision resolves.", "$ref": "#/$defs/text_list" },
-        "user_decision_refs": { "$ref": "#/$defs/ud_refs" }
-      }
+        "user_decision_refs": { "$ref": "#/$defs/ud_refs" },
+        "change_refs": { "description": "Files this decision requires to be changed. Empty when it requires no file change of its own.", "type": "array", "items": { "$ref": "#/$defs/change_ref" } }
+      },
+      "if": { "required": ["mode"], "properties": { "mode": { "const": "REQUIRED" } } },
+      "then": { "required": ["change_refs"] }
     },
     "reuse": {
       "description": "Omit for feature-local structures and same-class private helpers. NEW needs candidates_checked, closest_candidate and reason.",

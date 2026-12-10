@@ -7,7 +7,8 @@
 #   impl  : 정본의 implementation·approach·units 합의 (design 합의 후 실행)
 #   검증자는 계약을 TOON 으로 한 번 받고, 디자이너는 러너가 encode 한 candidate TOON 과 disposition 파일만 고친다 — 러너가 그 둘을 수용한다(feature-contract.sh).
 # 종료 코드: 0=PASS 수렴 또는 USER_RESOLVED(사용자가 에스컬레이션의 모든 blocker 를 결정 — 검증자 PASS 아님, state.json.status 로 구분),
-#            2=라운드 초과/교착/ASK_USER(사용자 결정 대기 포함)/DESIGNER_SCOPE_VIOLATION(디자이너가 문서 밖 source 를 변경 — fail-closed), 1=환경 오류
+#            2=라운드 초과/교착/ASK_USER(사용자 결정 대기 포함)/DESIGNER_SCOPE_VIOLATION(디자이너가 문서 밖 source 를 변경 — fail-closed)/
+#            CONTRACT_PREFLIGHT_ERROR(candidate 를 수용하기 전 프로젝트 preflight 실행 오류 — 재실행은 저장한 candidate 의 수용부터, 디자이너 0회), 1=환경 오류
 # 리뷰는 MAX_SPEC_ROUNDS+1 회 — 마지막 수정도 반드시 재검증한다.
 # 사용자 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS_EXCEEDED): user-escalation-resume-<target>.json 에 마지막 리뷰·blocker·지문을 남기고 멈춘다.
 #   사용자 결정이 모든 blocker 에 대해 원장(decisions.jsonl)에 USER_DECISION(link ESCALATION)으로 append 되면 재실행은 검증자·디자이너 0회로 exit 0 이다.
@@ -18,6 +19,9 @@
 set -euo pipefail
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
+# 디자이너 candidate 수용 직전의 프로젝트 계약 preflight 가 공용 검사 엔진을 쓴다
+[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/fast-check.sh (공용 검사 엔진) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
+source "$SKILL_DIR/scripts/fast-check.sh"
 PROJECT_CONVENTIONS="$(load_project_conventions)"
 
 # stdin 원천 차단 — codex/claude 비대화형 실행은 stdin이 열린 채 상속되면
@@ -88,6 +92,16 @@ guard_tampered_stop() { # role before — 역할 호출 전후 정본 sha·원�
   exit 2
 }
 
+# preflight 실행 오류로 수용하지 못한 candidate 의 기록(<candidate>.preflight.json) — 디자이너 호출 뒤 단계가 쓰는 값과 세 파일(정본·candidate·disposition)의 sha.
+# 세 sha 가 그대로면 다음 실행은 디자이너를 다시 부르지 않고 그 candidate 의 수용부터 한다(base·구조·소유권·disposition 검사는 그대로 지난다).
+candidate_preflight_matches() { # record candidate dispositions
+  [ -f "$1" ] && jq -e --arg b "$(contract_file_sha "$CONTRACT_FILE")" --arg c "$(contract_file_sha "$2")" --arg d "$(contract_file_sha "$3")" \
+    '.base_sha256 == $b and .candidate_sha256 == $c and .dispositions_sha256 == $d' "$1" >/dev/null 2>&1
+}
+candidate_preflight_retire() { # record — 맞지 않거나 수용·거부로 끝난 기록은 지우지 않고 이름을 바꾼다
+  [ ! -f "$1" ] || mv "$1" "${1%.json}.used.$(date '+%Y%m%d-%H%M%S')-$$.json" || { echo "[FAIL] preflight 재시도 기록 정리 실패: $1" >&2; exit 1; }
+}
+
 # ---------- round/substep 단위 체크포인트 ----------
 # 러너의 run-state.json 은 stage(design|impl) 까지만 기억한다. 검증자는 끝났는데 디자이너 호출이
 # 실패(모델 ID 오류 등)하면, 재실행 시 이미 돈 검증자 라운드를 다시 부르지 않도록 여기서
@@ -147,7 +161,7 @@ case "$(user_escalation_step "$TARGET")" in
       esc_reason="$(user_escalation_field "$TARGET" '.reason')"
       esc_unanswered="$(user_escalation_unanswered "$TARGET" | paste -sd, -)"
       if [ -n "$esc_unanswered" ]; then
-        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답 없는 blocker: $esc_unanswered. 모델 호출 없음. 답은 발생 뒤 원장(decisions.jsonl)에 append 한 USER_DECISION 만 인정한다('<답>' 같은 플레이스홀더·다른 scope·다른 link key·질문 문구 불일치 불가):" >&2
+        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답 없는 blocker: $esc_unanswered. 모델 호출 없음. 답은 아래 안내 끝의 --record-decision 명령과 입력으로 기록한다(발생 뒤 원장에 기록된 실제 답만 인정한다 — '<답>' 같은 플레이스홀더 불가):" >&2
         user_escalation_report "$TARGET" >&2
         jq -n --arg t "$TARGET" --arg s "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg r "$(user_escalation_field "$TARGET" '.review')" --arg u "$esc_unanswered" \
           '{phase:$t, status:$s, issues:$i, review:$r, unanswered:$u}' > "$WORK_DIR/state.json"
@@ -367,6 +381,7 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # 재실행이 같은 리뷰 JSON 으로 디자이너만 다시 부른다.
   prev_snapshot="$WORK_DIR/reviews/contract-snapshot-$TARGET-round-$tag.json"
   cp "$CONTRACT_FILE" "$prev_snapshot" || { echo "[FAIL] 계약 스냅샷 저장 실패: $prev_snapshot" >&2; exit 1; }
+  candidate_preflight_retire "$WORK_DIR/reviews/designer-candidate-$TARGET-round-$tag.preflight.json"   # 새 리뷰다 — 같은 라운드 번호의 이전 리뷰에 답한 candidate 를 쓰지 않는다
   next_step="DESIGNER_PENDING"
   save_consensus_checkpoint "$round" "$next_step" "$prev_review" "$prev_snapshot"
   fi # VALIDATOR_PENDING
@@ -383,6 +398,14 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   candidate_file="$WORK_DIR/reviews/designer-candidate-$TARGET-round-$tag.toon"
   dispositions_file="$WORK_DIR/reviews/designer-dispositions-$TARGET-round-$tag.jsonl"
   candidate_rejection="$WORK_DIR/reviews/designer-candidate-$TARGET-round-$tag.rejection.json"
+  candidate_preflight="$WORK_DIR/reviews/designer-candidate-$TARGET-round-$tag.preflight.json"
+  if candidate_preflight_matches "$candidate_preflight" "$candidate_file" "$dispositions_file"; then
+    echo "[$(date '+%F %T')] 저장한 디자이너 candidate 의 수용부터 다시 한다(직전 중단: preflight 실행 오류) — 디자이너 호출 없음: $candidate_file"
+    candidate_base="$(jq -r '.base_sha256' "$candidate_preflight")" && designer_rc="$(jq -r '.designer_exit_code' "$candidate_preflight")" \
+      && designer_docs_before="$(jq -r '.designer_docs_before' "$candidate_preflight")" && journal_lines_before="$(jq -r '.journal_lines_before' "$candidate_preflight")" \
+      || { echo "[FAIL] preflight 재시도 기록 읽기 실패: $candidate_preflight" >&2; exit 1; }
+  else
+  candidate_preflight_retire "$candidate_preflight"
   # 호출 전 상태: 합의 지문(editable), source 작업 트리(WORK_DIR 제외 tree), 정본 sha·원장(G3), candidate 의 기준 정본 sha. 디자이너는 편집 역할이라 계약 밖 파일도 쓸 수 있다.
   # native Agent 재실행 pass 에서는 Agent 가 이미 candidate 를 고친 뒤다 — 다시 encode 하지 않고 요청 발행 때 저장한 값을 쓴다(가드 기준이 흐려지지 않게).
   if native_resume_active DESIGNER "$TARGET-designer-round-$tag"; then
@@ -428,10 +451,21 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # (체크포인트 DESIGNER_PENDING·변경 그대로, anomaly 기록 없음). turn 이 끝난 것이 확인된 실패는 아래 CLI_EXIT_STATUS_MISMATCH 경로 그대로다.
   codex_app_stop_if_uncertain "designer-$TARGET" "$TARGET round $round" || exit 1
   review_resolution_stop_if_tampered "디자이너 $TARGET round $round"
+  fi # 디자이너 호출
   # candidate·disposition 수용(정본 교체·disposition append 는 러너만 한다). 거부면 정본·원장 불변, 체크포인트 DESIGNER_PENDING 그대로 — 같은 실행에서 디자이너를 다시 부르지 않는다.
   accept_rc=0
   contract_candidate_accept "$TARGET" "$CONTRACT_FEATURE_ID" "$candidate_file" "$candidate_base" "$dispositions_file" "$round" \
     "$(jq -c '[.blocking_issues[].id]' "$prev_review")" "$candidate_rejection" || accept_rc=$?
+  if [ "$accept_rc" = 3 ]; then
+    jq -n --arg t "$TARGET" --argjson r "$round" --arg b "$candidate_base" --arg c "$(contract_file_sha "$candidate_file")" --arg d "$(contract_file_sha "$dispositions_file")" \
+      --argjson rc "$designer_rc" --arg docs "$designer_docs_before" --argjson lines "$journal_lines_before" --arg detail "$CONTRACT_GATE_DETAIL" --arg now "$(date '+%FT%T%z')" \
+      '{version:1, target:$t, round:$r, base_sha256:$b, candidate_sha256:$c, dispositions_sha256:$d, designer_exit_code:$rc, designer_docs_before:$docs, journal_lines_before:$lines, detail:$detail, recorded_at:$now}' \
+      > "$candidate_preflight.tmp" && mv "$candidate_preflight.tmp" "$candidate_preflight" || { echo "[FAIL] preflight 재시도 기록 실패: $candidate_preflight" >&2; exit 1; }
+    echo "[STOP] CONTRACT_PREFLIGHT_ERROR: 프로젝트 계약 preflight 를 끝까지 실행하지 못해 디자이너($TARGET round $round) candidate 를 수용하지 않았다 — 정본·원장 불변, 자동 원복 없음: $CONTRACT_GATE_DETAIL. 원인을 고친 뒤 재실행하면 디자이너를 다시 부르지 않고 이 candidate 의 수용부터 한다" >&2
+    jq -n --arg t "$TARGET" --argjson r "$round" --arg d "$CONTRACT_GATE_DETAIL" '{phase:$t, status:"CONTRACT_PREFLIGHT_ERROR", round:$r, detail:$d}' > "$WORK_DIR/state.json"
+    exit 2
+  fi
+  [ "$accept_rc" -gt 1 ] || candidate_preflight_retire "$candidate_preflight"
   case "$accept_rc" in
     0) ;;
     1) echo "[STOP] DESIGNER_CANDIDATE_REJECTED: 디자이너($TARGET round $round) candidate·disposition 을 수용하지 않았다 — 정본·원장 불변: $CONTRACT_GATE_DETAIL (진단: $candidate_rejection). 재실행하면 디자이너가 이 진단을 받아 다시 고친다(자동 재호출 없음)" >&2

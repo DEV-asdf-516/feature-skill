@@ -104,6 +104,49 @@ contract_impact_changed_blocks() { # unit-id
   feature_contract diff --closure "$dir/baseline" "$UC_DIR" \
     | jq -r '[(.local[] | "\(.id)\(.path)\(if .op == "MODIFY" then "" else "(\(.op))" end)"), (.global[] | "전역:\(.)")] | join(" / ")'
 }
+contract_impact_spread() { # contract.json → 확산 절(안내) / decision-spread 의 종료 코드(2 = IMPL 형식이 아님, 1 = 환경) — 실패하면 출력 없음
+  local spread
+  spread="$(contract_decision_spread "$1" 2>/dev/null)" || return
+  echo "■ 결정의 참조 확산(안내 — 오류가 아니다. 여러 unit 에 걸친 결정을 고치면 아래 unit 이 함께 영향을 받는다)"
+  jq -r '
+    [.decisions[] | select((.direct_units | length) > 1 or (.transitive_units | length) > 0 or (.linked_points | length) > 0)
+      | "  \(.id) (\(.mode)): 직접 \(.direct_units | join(", "))"
+        + (if .transitive_units == [] then "" else " / 전이 " + ([.transitive_units[] | "\(.unit) (경로 \(.path | join(" → ")))"] | join(", ")) end)
+        + (if .linked_points == [] then "" else " / 연결된 다른 unit 의 IMP " + ([.linked_points[] | "\(.unit) ← \(.ids | join(" "))"] | join(", ")) end)]
+    | if . == [] then "  없음 — 모든 결정이 한 unit 안에 있다" else .[] end' <<< "$spread"
+}
+# 거부된 초안의 확산과, 시작·완료된 unit 중 closure 가 기준과 달라지는 것(잠정). contract_impact_draft_report 의 서브셸에서만 부른다 — CONTRACT_FILE 을 candidate 로 바꾼다.
+contract_impact_rejected_effect() { # 임시-디렉터리 → 0 / 2 환경 오류
+  local rc=0 spread id ud state blocks changed=0
+  feature_contract decode "$CONTRACT_DRAFT" > "$1/candidate.json" || rc=$?
+  [ "$rc" -ne 0 ] || spread="$(contract_impact_spread "$1/candidate.json")" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) echo "  결정의 참조 확산·unit 영향: 계산할 수 없음 — 초안이 IMPL 계약 형식으로 읽히지 않는다"; return 0;;
+    *) return 2;;
+  esac
+  echo "■ 잠정 — 위 오류를 고치기 전의 초안으로 계산했다. 고치면 달라질 수 있다"
+  printf '%s\n' "$spread"
+  echo "■ 계약 closure 가 기준과 달라지는 시작·완료 unit(잠정 — 이대로 수용되면 재실행이나 영향 확정 대상이다)"
+  CONTRACT_FILE="$1/candidate.json"
+  if [ -f "$UNITS_MANIFEST_LOCK" ]; then
+    for id in $(unit_ids); do
+      ud="$WORK_DIR/units/$id"
+      if [ -f "$ud/done.json" ]; then state="완료"
+      elif [ -f "$ud/worker-before.tree" ] || [ -f "$ud/worker-result.json" ]; then state="진행 중"
+      else continue; fi
+      if [ ! -s "$(unit_contract_dir "$id")/baseline/local.json" ]; then blocks="비교할 기준 계약이 없다"
+      elif ! unit_contract_current "$id"; then blocks="$UC_WHY"
+      else
+        blocks="$(contract_impact_changed_blocks "$id")" || return 2
+        [ -n "$blocks" ] || continue
+        blocks="바뀐 부분: $blocks"
+      fi
+      changed=1; echo "  $id: $state — $blocks"
+    done
+  fi
+  [ "$changed" = 1 ] || echo "  없음"
+}
 # 미수용 초안(contract-draft.toon)이 있으면 '다음 일반 실행이 그 초안을 수용한 뒤'의 판정을 따로 보인다. 정본 기준 판정(contract_impact_report)과 섞지 않는다.
 # 실제 수용과 같은 함수(contract_draft_accept — 같은 base·검사·기준선·소유권·DOC_GAP 입력)와 같은 보고 함수를 쓰되, 서브셸에서 정본·state·원장·초안·거부 진단·
 # 초안 보관·unit 계약 렌더링 경로를 임시 사본으로 돌린다 — 실제 정본·초안·state·원장·파생물은 바뀌지 않는다.
@@ -114,6 +157,8 @@ contract_impact_draft_report() {
   consensus_stage_accepted design 2>/dev/null && accepted=1   # 실제 실행처럼 수용 전 정본 기준으로 정한다
   echo
   echo "■■ 미수용 초안 기준 — $ROOT/$CONTRACT_DRAFT 를 다음 일반 실행이 수용하면(위의 판정은 정본 기준이다. 초안은 아직 계약이 아니다)"
+  if contract_preflight_configured; then echo "  프로젝트 계약 preflight: NOT RUN — 미리 보기는 CONTRACT_PREFLIGHT_CMD 를 실행하지 않는다(실제 수용 직전에 실행되며, 아래 판정에 들어 있지 않다)"
+  else echo "  프로젝트 계약 preflight: SKIPPED — CONTRACT_PREFLIGHT_CMD 미설정(통과가 아니다)"; fi
   ovl="$(mktemp -d "${TMPDIR:-/tmp}/feature-contract-impact-XXXXXX")" || { echo "  판정 불가 — 임시 디렉터리를 만들지 못했다"; return 0; }
   (
     cp "$CONTRACT_DRAFT" "$ovl/contract-draft.toon" || exit 2
@@ -124,10 +169,12 @@ contract_impact_draft_report() {
     CONTRACT_DRAFT="$ovl/contract-draft.toon"; CONTRACT_DRAFT_BASE="$ovl/contract-draft.base"; CONTRACT_FILE="$ovl/feature-contract.json"
     CONTRACT_STATE="$ovl/contract-state.json"; DECISIONS_JOURNAL="$ovl/decisions.jsonl"; CONTRACT_DRAFT_REJECTION="$ovl/contract-draft.rejection.json"
     CONTRACT_DRAFTS_DIR="$ovl/contract-drafts"; UNIT_CONTRACT_RENDER_ROOT="$ovl/unit-contract"
+    CONTRACT_PREFLIGHT_PREVIEW=1
     rc=0; contract_draft_accept "$fid" "$accepted" || rc=$?
     case "$rc" in
       0) contract_impact_report | sed '1d';;
-      1) echo "  초안 수용 거부 — 다음 일반 실행도 같은 사유로 NEED_DOCS(CONTRACT_DRAFT_INVALID)로 멈춘다(정본 불변): $CONTRACT_GATE_DETAIL";;
+      1) echo "  초안 수용 거부 — 다음 일반 실행도 같은 사유로 NEED_DOCS(CONTRACT_DRAFT_INVALID)로 멈춘다(정본 불변). 진단:"
+         jq -r '.diagnostics[] | "    " + tojson' "$CONTRACT_DRAFT_REJECTION" && contract_impact_rejected_effect "$ovl" || exit 2;;
       *) exit 2;;
     esac
   ) || echo "  판정 불가 — 초안 미리 보기를 계산하지 못했다(임시 사본·계약 실행 파일 오류)"
@@ -187,6 +234,9 @@ contract_impact_report() {
     jq -r '"  #\(.seq) \(.escalation_id): \(.outcome) — " + ([.resolutions[] | "\(.issue_id)=\(.action)"] | join(", "))' "$REVIEW_RESOLUTIONS"
   elif [ ! -f "$REVIEW_ESCALATION" ]; then echo "  없음"; fi
   echo "  측정 결과·관찰·진행 메모는 합의 문서가 아닌 별도 파일(예: $WORK_DIR/notes.md — 어떤 지문에도 들어가지 않는다)에 적는다"
+  if [ "$(contract_stage)" = IMPL ]; then
+    contract_impact_spread "$CONTRACT_FILE" || echo "■ 결정의 참조 확산: 계산할 수 없음 — 정본 형식 또는 계약 실행 파일 오류"
+  fi
   if [ ! -f "$UNITS_MANIFEST_LOCK" ] && ! units_manifest_present; then
     echo "■ 구현 단위: 없음 — 워커 진입 전이다. 문서 수정은 unit 재실행을 일으키지 않는다"; return 0
   fi

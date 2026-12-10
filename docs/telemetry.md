@@ -18,7 +18,9 @@
 | `reviews/invalid-review.json` | 리뷰어 출력 계약 위반 기록(`REVIEW_OUTPUT_INVALID`): attempt/round, 원본 경로, 결과 SHA256, invocation id, 리뷰 입력 지문(작업 트리, 범위, 직전 리뷰, conventions + 계약 문서 request/design/implementation/approach/decisions 내용 해시), 검사기 버전, 위반 배열. 재검증으로 수용될 때는 세션 확정과 체크포인트 전환이 끝난 뒤에만 `REVALIDATED` 로 닫힌다 |
 | `run-state.json` / `worker-result.json` | 러너 상태(재개 힌트) / 워커 결과 JSON(`DONE`/`UNDECIDED`, `undecided`, `delegated_choices`, `tests`: 모든 unit 완료 후 unit 결과를 합친 것) |
 | `worker-baseline.tree` | 워커 진입 직전 작업 트리의 git tree SHA. 리뷰 diff 와 `new_file_roots` 소유권 판정의 시점 기준선(변경 소유권 증거가 아니며 원복 근거로 쓰지 않는다) |
-| `decisions.jsonl` | append-only 원장: USER_DECISION(오케스트레이터) + DISPOSITION(러너가 붙인 디자이너·수정자 처분) |
+| `contract-plan.json` | 구현 계약을 쓰는 오케스트레이터용 계획: 실제 검사, 정책 경로, 역할 권한(안내일 뿐 판정이 아니다) |
+| `contract-preflight/` | 프로젝트 계약 preflight 실행 기록(설정했을 때만, 형식은 `fast-check/` 와 같고 결과 `items` 가 붙는다) |
+| `decisions.jsonl` | append-only 원장: USER_DECISION(`--record-decision` 또는 오케스트레이터) + DISPOSITION(러너가 붙인 디자이너·수정자 처분) |
 | `user-escalation-resume-<target>.json` | design/impl 합의 에스컬레이션의 사용자 수리 체크포인트: 사유·마지막 리뷰(경로+해시)·blocker 사본·발생 시점 지문·답 줄·수리 지문, `WAITING_USER` → `USER_RESOLVED`(검증자 PASS 아님) / `SUPERSEDED` |
 | `reviews/` | 라운드별 판정 JSON (`validator-design-*`, `validator-impl-*`, `impl-attempt-*/reviewer-*`) |
 | `state.json` / `usage.jsonl` / `live.log` | 단계 상태 / invocation 별 usage telemetry / 실시간 로그 |
@@ -32,7 +34,7 @@
 
 `usage.jsonl` 한 행 = CLI invocation 한 번의 관측 telemetry. 세션 누계가 아니며, 같은 Claude 세션을 `--resume`해도 행은 invocation 별로 기록한다.
 writer 는 append-only 원시 기록만 하고 session 별 delta, 누적 total, 가격 추정을 하지 않는다. 집계는 그 위에서 한다(`usage_summary` 또는 아래 jq).
-세션은 key 로 관리하고 CLI 와 독립이다. stage/attempt 단위(`designer-design`/`designer-impl`, `reviewer-a01`, `fixer-a01`)와 Feature 단위(워커, `feature-worker` 세션 하나를 unit 턴으로 이어 쓴다, `worker-session.json` 저널). 합의 루프의 검증자만 호출마다 fresh 세션이다(`validator-<target>-round-NN-<invocation id>`).
+세션은 key 로 관리하고 CLI 와 독립이다. key 는 stage/attempt 단위(`designer-design`/`designer-impl`, `reviewer-a01`, `fixer-a01`)이거나 Feature 단위(워커, `feature-worker` 세션 하나를 unit 턴으로 이어 쓴다, `worker-session.json` 저널)다. 합의 루프의 검증자만 호출마다 fresh 세션이다(`validator-<target>-round-NN-<invocation id>`).
 같은 key 안의 라운드·재시도만 잇고(claude `--resume` / codex 는 원장 `.session-<key>.codex.json` 의 thread id 로 App Server `thread/resume`, legacy_exec 는 `exec resume <thread_id>`) 다른 stage/attempt 로는 대화 문맥을 넘기지 않는다(상태는 문서, JSON, 체크포인트, 지문으로만).
 codex thread id 는 그 호출이 만든 thread 에서만 얻으며(App Server: `thread/start` 응답 / legacy_exec: 최초 실행 이벤트 JSONL 의 `thread.started`), resume 실패·원장 불일치·수용 미확인(App Server: 호출 기록 `.session-<key>.codex-turn.json` 의 상태 / legacy_exec: `.resume-pending.json` marker)은 새 세션으로 조용히 대체하지 않고 중단한다.
 App Server 호출이 연 thread 는 호출이 끝날 때 보관(`thread/archive`)해 Codex 스레드 목록에 쌓이지 않게 하고, 재개 전에 원장의 thread id 로 되살린다(`thread/unarchive`: 판정·원장 불변, 불명 호출은 보관하지 않음. 상세는 `references/codex-app-server.md`).

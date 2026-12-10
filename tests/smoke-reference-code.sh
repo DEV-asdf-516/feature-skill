@@ -51,7 +51,8 @@ render() { ( source "$LOADER" && reference_code_render "$@" ) 2> "$TMP/out.log";
 # approach '<인용 문장>' — 문장의 백틱 인용 `경로:La-Lb` 를 순서대로 DEC-001 의 evidence 로 둔 1-unit 계약 정본을 쓴다(함수 단위 — 수용 게이트를 거치지 않는다)
 source "$PROJECT_SRC/tests/contract-fixture.sh"
 evidence_of() { printf '%s' "$1" | jq -Rs '[scan("`([^`\n]+):L([0-9]+)-L([0-9]+)`") | {kind:"FACT", path:.[0], start_line:(.[1] | tonumber), end_line:(.[2] | tonumber), fact:"Cited code."}]'; }
-approach() { contract_fixture_json ref-smoke IMPL | jq --argjson ev "$(evidence_of "$1")" '.approach.decisions[0].evidence = $ev' > .agent-work/feature-contract.json; }
+approach() { contract_fixture_json ref-smoke IMPL | jq --argjson ev "$(evidence_of "$1")" '.approach.decisions[0].evidence = $ev' > "$TMP/contract.json" \
+  && contract_fixture_operations . "$TMP/contract.json" > .agent-work/feature-contract.json; }
 
 # ---- R1 겹침·맞닿음 ----
 approach '- 겹침 `src/a.txt:L10-L20` 과 `src/a.txt:L15-L25`, 맞닿음 `src/a.txt:L40-L45` 과 `src/a.txt:L46-L50`'
@@ -130,7 +131,8 @@ pass "R6. 기준선 뒤 바뀐 파일 → baseline-differs·바뀐 sha·현재 �
 # ---- R7 unit 범위 후보 ----
 contract_fixture_json ref-smoke IMPL "01-a:src/a.txt:t.sh" "02-b:src/a.txt:t.sh" \
   | jq --argjson e1 "$(evidence_of '`src/a.txt:L1-L2`')" --argjson e2 "$(evidence_of '`src/a.txt:L50-L51`')" --argjson ei "$(evidence_of '`src/a.txt:L100-L101`')" \
-    '.approach.decisions[0].evidence = $e1 | .approach.decisions[1].evidence = $e2 | .implementation.points[0].evidence = $ei' > .agent-work/feature-contract.json
+    '.approach.decisions[0].evidence = $e1 | .approach.decisions[1].evidence = $e2 | .implementation.points[0].evidence = $ei' > "$TMP/contract.json" \
+  && contract_fixture_operations . "$TMP/contract.json" > .agent-work/feature-contract.json
 b="$(blocks 01-a)" || fail "R7: unit 범위 reference_blocks_json 실패"
 jq -e '.scope == "unit" and .unit_id == "01-a" and .candidates == 1 and [.blocks[].key] == ["src/a.txt:L1-L2"]' <<< "$b" >/dev/null || fail "R7: unit 01 의 closure DEC 밖 evidence(다른 unit 의 DEC·IMP)가 후보에 들어감: $(jq -c 'del(.blocks[].text)' <<< "$b")"
 b="$(blocks 02-b)" || fail "R7: unit 02 reference_blocks_json 실패"

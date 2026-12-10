@@ -8,7 +8,7 @@ use std::io::Write as _;
 /// Runtime ABI the Shell adapters expect (scripts/lib/runtime-artifact.sh FEATURE_RUNTIME_ABI).
 pub const ABI: u32 = 1;
 /// Feature generation the Shell adapters expect (scripts/lib/runtime-artifact.sh FEATURE_RUNTIME_GENERATION).
-pub const GENERATION: u32 = 1;
+pub const GENERATION: u32 = 2;
 
 /// A JavaScript string: a sequence of UTF-16 code units (lone surrogates allowed).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -684,7 +684,7 @@ mod tests {
     fn runtime_info_line_is_one_compact_json_line() {
         assert_eq!(
             runtime_info_line("k", &[("n", "1"), ("s", "\"x\"")]),
-            "{\"kind\":\"k\",\"abi\":1,\"generation\":1,\"n\":1,\"s\":\"x\"}\n"
+            "{\"kind\":\"k\",\"abi\":1,\"generation\":2,\"n\":1,\"s\":\"x\"}\n"
         );
     }
 

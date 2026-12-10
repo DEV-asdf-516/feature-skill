@@ -20,6 +20,8 @@
 #      — 전체 사례는 tests/smoke-user-escalation-resume.sh
 #   D. MAX_SPEC_ROUNDS=1 에서 수렴 실패 → MAX_ROUNDS_EXCEEDED (exit 2)
 #   E. Round 2 의 revision_ref 가 라운드 diff 밖 ID 를 가리키면 exit 1
+#   G. 디자이너 candidate 수용 직전의 프로젝트 계약 preflight: 실행 오류면 CONTRACT_PREFLIGHT_ERROR(정본·원장 불변), 고친 뒤 재실행은 저장한 candidate 를 디자이너 0회로 수용
+#      candidate 가 바뀌었거나 새 리뷰가 나온 뒤에는 저장한 candidate 를 쓰지 않고 디자이너부터, 위반이면 DESIGNER_CANDIDATE_REJECTED
 #   F. 존재하지 않는 source: 줄 범위를 근거로 들면 exit 1
 # =============================================================
 set -u
@@ -227,6 +229,68 @@ verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1" REVISE_DOC "" "source:src/u01
 rc="$(run_loop)"
 [ "$rc" -eq 1 ] && grep -q 'REFS_UNRESOLVED' "$TMP/loop.log" && ! grep -q '^designer ' "$MOCK_LOG" || { tail -20 "$TMP/loop.log"; fail "F: 없는 source 줄 범위가 exit 1 이 아님 ($rc)"; }
 pass "F: 존재하지 않는 source: 줄 범위 → 검증자 응답 오류 exit 1(디자이너 0회)"
+
+# ===== 사례 G: 디자이너 candidate 와 프로젝트 계약 preflight =====
+cat > "$TMP/bin/preflight" <<'EOF'
+#!/usr/bin/env bash
+echo run >> "$PF/calls"
+case "$(cat "$PF/mode")" in
+  exit2) echo "probe crashed"; exit 2;;
+  touch) echo polluted >> src/u01.txt;;
+  fail) printf '{"version":1,"items":[{"status":"FAIL","code":"API","message":"no such API","record_id":"IMP-001"}]}' > "$CONTRACT_PREFLIGHT_RESULT"; exit 1;;
+esac
+printf '{"version":1,"items":[]}' > "$CONTRACT_PREFLIGHT_RESULT"
+EOF
+chmod +x "$TMP/bin/preflight"; export PF="$TMP/pf"; mkdir -p "$PF"
+set_preflight() { sed -i.bak "s|^CONTRACT_PREFLIGHT_CMD=.*|CONTRACT_PREFLIGHT_CMD=\"$1\"|" "$CFG" && mv "$CFG.bak" "$PF/config.bak"; }
+mode() { echo "$1" > "$PF/mode"; }
+ran() { wc -l < "$PF/calls" | tr -d ' '; }
+roles() { awk '{print $1}' "$MOCK_LOG" | paste -sd' ' -; }
+REC=.agent-work/reviews/designer-candidate-design-round-01.preflight.json
+preflight_case() { # 첫 모드 — stage IMPL 정본 위에서 BLOCK → 디자이너 → preflight 오류로 멈춘 상태까지
+  set_preflight ""; reset_case 2
+  contract_fixture_impl "$TMP/repo" smoke-iso "01-core:src/u01.txt:tests/a.sh" && contract_fixture_accept "$TMP/repo" smoke-iso 1 || fail "G: IMPL 정본 준비 실패"
+  verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1")"; verdict 2 PASS
+  : > "$PF/calls"; mode "$1"; set_preflight "$TMP/bin/preflight"
+  cp .agent-work/feature-contract.json "$TMP/canon.before"; cp .agent-work/contract-state.json "$TMP/state.before"; cp .agent-work/decisions.jsonl "$TMP/journal.before"
+  stopped "첫 실행" 1 "validator designer"
+}
+stopped() { # 이름 preflight-누적-실행-수 역할-호출
+  local rc; rc="$(run_loop)"
+  [ "$rc" = 2 ] && [ "$(status)" = CONTRACT_PREFLIGHT_ERROR ] && [ "$(ran)" = "$2" ] && [ "$(roles)" = "$3" ] || { tail -20 "$TMP/loop.log"; fail "G $1: exit 2·CONTRACT_PREFLIGHT_ERROR·preflight $2회·호출 '$3' 기대, 실제 $rc/$(status)/$(ran)/$(roles)"; }
+  cmp -s .agent-work/feature-contract.json "$TMP/canon.before" && cmp -s .agent-work/contract-state.json "$TMP/state.before" && cmp -s .agent-work/decisions.jsonl "$TMP/journal.before" \
+    && [ "$(jq -r .next_step .agent-work/consensus-design.json)" = DESIGNER_PENDING ] && [ -f "$REC" ] || fail "G $1: 정본·state·원장이 바뀌었거나 체크포인트·재시도 기록이 다름"
+}
+accepted() { # 이름 preflight-누적-실행-수 역할-호출
+  local rc; rc="$(run_loop)"
+  [ "$rc" = 0 ] && [ "$(status)" = PASS ] && [ "$(ran)" = "$2" ] && [ "$(roles)" = "$3" ] || { tail -20 "$TMP/loop.log"; fail "G $1: PASS·preflight $2회·호출 '$3' 기대, 실제 $rc/$(status)/$(ran)/$(roles)"; }
+  [ ! -f "$REC" ] && grep -q 'revised by designer' .agent-work/feature-contract.json || fail "G $1: candidate 가 수용되지 않았거나 재시도 기록이 남음"
+}
+dispositions() { jq -sr '[.[] | select(.type=="DISPOSITION")] | length' .agent-work/decisions.jsonl; }
+preflight_case exit2
+jq -e '.detail | test("UNEXPECTED_EXIT")' .agent-work/state.json >/dev/null || fail "G: state.json 에 오류 사유가 없음: $(cat .agent-work/state.json)"
+stopped "고치지 않은 재실행" 2 "validator designer"
+mode ok; accepted "고친 뒤" 3 "validator designer validator"; [ "$(dispositions)" = 1 ] || fail "G: disposition 이 한 번만 붙지 않음"
+preflight_case touch
+[ "$(tail -1 src/u01.txt)" = polluted ] || fail "G: preflight 가 바꾼 파일을 원복함"
+mode ok; stopped "변경이 남은 재실행" 1 "validator designer"
+echo base > src/u01.txt; accepted "되돌린 뒤" 2 "validator designer validator"
+pass "G: preflight 실행 오류·소스 변경 → CONTRACT_PREFLIGHT_ERROR(정본·원장 불변, 원복 없음, 변경이 남으면 명령 0회), 고친 뒤 저장한 candidate 를 디자이너 0회로 수용"
+preflight_case exit2
+cand=.agent-work/reviews/designer-candidate-design-round-01.toon; sed -i.bak 's/revised by designer call 1/edited by hand/' "$cand" && mv "$cand.bak" "$PF/cand.bak"
+mode ok; accepted "candidate 가 바뀜" 2 "validator designer designer validator"
+ls "${REC%.json}".used.*.json >/dev/null 2>&1 || fail "G: 맞지 않는 재시도 기록이 이름을 바꿔 남지 않음"
+preflight_case exit2
+CONTRACT_FIXTURE_QUESTION='새 질문' contract_fixture_decision "$TMP/repo" UD-003 design
+verdict 2 BLOCK "$(issue ROUND_1 "" "새 리뷰의 불변식")"; verdict 3 PASS
+mode ok; accepted "새 리뷰" 2 "validator designer validator designer validator"
+preflight_case exit2; mode fail
+rc="$(run_loop)"
+[ "$rc" = 2 ] && [ "$(status)" = DESIGNER_CANDIDATE_REJECTED ] && [ "$(roles)" = "validator designer" ] && [ ! -f "$REC" ] \
+  && jq -e '[.diagnostics[] | select(.stale != true) | [.rule, .id]] == [["CONTRACT_PREFLIGHT_VIOLATION", "IMP-001"]]' .agent-work/state.json >/dev/null && cmp -s .agent-work/feature-contract.json "$TMP/canon.before" \
+  || { tail -20 "$TMP/loop.log"; fail "G: preflight 위반이 DESIGNER_CANDIDATE_REJECTED 가 아님($rc/$(status)): $(cat .agent-work/state.json)"; }
+set_preflight ""
+pass "G: candidate 변경·새 리뷰 뒤에는 저장한 candidate 를 쓰지 않고 디자이너부터, 위반은 레코드 id 진단과 함께 DESIGNER_CANDIDATE_REJECTED"
 
 rm -rf "$TMP"
 echo "[SMOKE OK] 합의 루프 판정 격리 스모크 전체 통과"

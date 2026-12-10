@@ -146,10 +146,36 @@ contract_baseline_args() { # [baseline-tree — 호출자가 이미 읽은 값] 
   [ -z "$base" ] || CONTRACT_CHECK_ARGS+=(--baseline-tree "$base")
 }
 
+# 버전 2 IMPL 계약의 변경 연산(CREATE·MODIFY)을 대조할 기준 tree: 기록된 워커 기준선, 없으면 그 기준선을 기록할 때와 같은 함수의 작업 트리 스냅샷 —
+# 수용 때와 워커 진입 때의 판정이 같고 ignore 된 파일은 없는 것으로 본다. 버전 1 문서에는 아무 옵션도 더하지 않는다.
+contract_structure_args() { # DESIGN|IMPL contract.json [baseline-tree — 호출자가 이미 읽은 값] → CONTRACT_CHECK_ARGS 에 --operations-tree 추가. 0 / 1 기준선 손상·스냅샷 실패(stderr)
+  local tree
+  [ "$1" = IMPL ] && [ "$(jq -r '.schema_version' "$2" 2>/dev/null)" = 2 ] || return 0
+  tree="$(contract_operations_tree "${3:-}")" || return 1
+  CONTRACT_CHECK_ARGS+=(--operations-tree "$tree")
+}
+contract_operations_tree() { # [baseline-tree — 호출자가 이미 읽은 값] → 위의 기준 tree id(계약 preflight 도 같은 값을 받는다). 0 / 1 기준선 손상·스냅샷 실패(stderr)
+  local tree="${1:-}"
+  if [ -z "$tree" ]; then tree="$(read_worker_baseline_tree)" || return 1; fi
+  if [ -z "$tree" ]; then tree="$(snapshot_worktree_tree)" || { echo "[FAIL] 변경 연산의 기준 tree 스냅샷 실패" >&2; return 1; }; fi
+  printf '%s' "$tree"
+}
+
+# 수용 직전의 프로젝트 계약 preflight(scripts/contract-preflight.sh — fast-check.sh 를 source 한 실행에만 있다). 미설정이면 그 파일 없이도 생략이고,
+# 설정돼 있는데 게이트가 없으면 생략이 아니라 환경 오류다.
+contract_preflight_step() { # DESIGN|IMPL candidate.json diagnostics-file → contract_preflight_gate 의 종료 코드(0 / 1 위반 / 2 환경 / 3 실행 오류)
+  if declare -F contract_preflight_gate >/dev/null; then contract_preflight_gate "$@"; return; fi
+  local cmd="${CONTRACT_PREFLIGHT_CMD:-}"
+  [ -n "${cmd//[[:space:]]/}" ] || return 0
+  echo "[FAIL] CONTRACT_PREFLIGHT_CMD 가 설정돼 있는데 이 실행에 preflight 게이트(scripts/fast-check.sh → contract-preflight.sh)가 없다 — 검사 없이 수용하지 않는다" >&2
+  return 2
+}
+
 contract_stage_gate() { # DESIGN|IMPL feature-id [baseline-tree — 워커 진입 G2: 근거·argv 경로를 기준선 tree 로 본다(request 출처 경로는 작업 트리)] → 0 통과 / 1 차단 진단(CONTRACT_GATE_DETAIL) / 2 환경 오류
   local out rc
   contract_check_args
   contract_baseline_args "${3:-}" || return 2
+  contract_structure_args "$1" "$CONTRACT_FILE" "${3:-}" || return 2
   out="$(feature_contract check --stage "$1" --feature-id "$2" "${CONTRACT_CHECK_ARGS[@]}" "$CONTRACT_FILE")"; rc=$?
   case "$rc" in
     0) return 0;;
@@ -158,9 +184,9 @@ contract_stage_gate() { # DESIGN|IMPL feature-id [baseline-tree — 워커 진�
   esac
 }
 
-# 오케스트레이터 초안 수용(design 4.6): decode·스키마·canonical → base 확인 → 검사·소유권 → marker → 정본 mv → 초안 보관 → marker 삭제.
+# 오케스트레이터 초안 수용(design 4.6): decode·스키마·canonical → base 확인 → 검사·소유권 → preflight → marker → 정본 mv → 초안 보관 → marker 삭제.
 # 거부되면 정본·state·원장을 바꾸지 않고 contract-draft.rejection.json 만 남긴다(초안은 그대로).
-contract_draft_accept() { # feature-id design-accepted(0|1) → 0 수용 / 1 거부(CONTRACT_GATE_DETAIL) / 2 환경 오류
+contract_draft_accept() { # feature-id design-accepted(0|1) → 0 수용 / 1 거부(CONTRACT_GATE_DETAIL) / 2 환경 오류 / 3 preflight 실행 오류(CONTRACT_GATE_DETAIL — 아무것도 수용·거부하지 않음)
   local fid="$1" accepted="$2" tmp rc
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/feature-contract-accept-XXXXXX")" || return 2
   contract_draft_accept_in "$fid" "$accepted" "$tmp"; rc=$?
@@ -183,15 +209,15 @@ contract_draft_accept_in() { # feature-id design-accepted 임시-디렉터리 �
       stage="$(jq -r '.stage' "$tmp/candidate.json")" || return 2
       case "$stage" in IMPL) target=impl;; *) stage=DESIGN; target=design;; esac
       contract_check_args
-      contract_baseline_args || return 2
-      [ -z "$cur" ] || CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE")
+      contract_baseline_args && contract_structure_args "$stage" "$tmp/candidate.json" || return 2
+      [ -z "$cur" ] || { before="$CONTRACT_FILE"; CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE"); }
+      CONTRACT_CHECK_ARGS+=(--before "$before")
       feature_contract check --stage "$stage" --feature-id "$fid" "${CONTRACT_CHECK_ARGS[@]}" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac
       if [ "$(contract_state_get '.request_frozen != null')" = true ]; then
         contract_state_get '.request_frozen | tojson' > "$tmp/request-frozen.json" || return 2
         frozen=(--request-frozen "$tmp/request-frozen.json")
       fi
-      [ -z "$cur" ] || before="$CONTRACT_FILE"
       # DOC_GAP 대기·해결 중(design 4.6-c·4.11): gap 기록 때의 정본 스냅샷 대비 approach DEC 의 추가·수정(현재 gap key 결속)만 받는다
       if doc_gap_pending; then gap=(--doc-gap-base "$(doc_gap_field '.contract_base')" --gap-keys "$(doc_gap_field '[.gaps[].key] | join(",")')"); fi
       feature_contract ownership --role ORCHESTRATOR --target "$target" ${frozen[@]+"${frozen[@]}"} ${gap[@]+"${gap[@]}"} --design-accepted "$accepted" "$before" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
@@ -200,6 +226,15 @@ contract_draft_accept_in() { # feature-id design-accepted 임시-디렉터리 �
     *) return 2;;
   esac
   blocking="$(jq -c 'select(.stale != true)' "$tmp/diags")" || return 2
+  if [ -z "$blocking" ]; then
+    rc=0; contract_preflight_step "$stage" "$tmp/candidate.json" "$tmp/diags" || rc=$?
+    case "$rc" in
+      0) ;;
+      1) blocking="$(jq -c 'select(.stale != true)' "$tmp/diags")" || return 2;;
+      3) return 3;;
+      *) return 2;;
+    esac
+  fi
   if [ -n "$blocking" ]; then
     jq -s --arg at "$(date '+%FT%T%z')" --arg draft "$CONTRACT_DRAFT" '{version:1, rejected_at:$at, draft:$draft, diagnostics:.}' "$tmp/diags" \
       > "$CONTRACT_DRAFT_REJECTION.tmp.$$" && mv "$CONTRACT_DRAFT_REJECTION.tmp.$$" "$CONTRACT_DRAFT_REJECTION" || return 2
@@ -246,9 +281,9 @@ contract_request_freeze() { # design 이 처음 accepted 될 때 request 절을 
   contract_state_update '.request_frozen = $r' --argjson r "$(jq -c '.request' "$CONTRACT_FILE")"
 }
 
-# 디자이너 candidate 수용(design 4.6·4.8): decode → 기록한 base 확인 → 검사(downstream stale)·소유권(DESIGNER, 단계별) → disposition 검증 →
+# 디자이너 candidate 수용(design 4.6·4.8): decode → 기록한 base 확인 → 검사(downstream stale)·소유권(DESIGNER, 단계별) → disposition 검증 → preflight →
 # marker → 정본 mv → disposition append·ledger → marker 삭제. 거부되면 정본·원장·state 를 바꾸지 않고 진단 파일만 쓴다.
-contract_candidate_accept() { # target feature-id candidate.toon base-sha dispositions.jsonl round issue-ids(JSON 배열) rejection-file → 0 수용 / 1 거부(CONTRACT_GATE_DETAIL) / 2 환경 오류
+contract_candidate_accept() { # target feature-id candidate.toon base-sha dispositions.jsonl round issue-ids(JSON 배열) rejection-file → 0 수용 / 1 거부(CONTRACT_GATE_DETAIL) / 2 환경 오류 / 3 preflight 실행 오류(CONTRACT_GATE_DETAIL — 아무것도 수용·거부하지 않음)
   local tmp rc
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/feature-contract-candidate-XXXXXX")" || return 2
   contract_candidate_accept_in "$@" "$tmp"; rc=$?
@@ -268,8 +303,8 @@ contract_candidate_accept_in() { # contract_candidate_accept 의 인자 + 임시
       stage="$(jq -r '.stage' "$tmp/candidate.json")" || return 2
       case "$stage" in IMPL) ;; *) stage=DESIGN;; esac
       contract_check_args
-      contract_baseline_args || return 2
-      CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE")
+      contract_baseline_args && contract_structure_args "$stage" "$tmp/candidate.json" || return 2
+      CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE" --before "$CONTRACT_FILE")
       feature_contract check --stage "$stage" --feature-id "$fid" "${CONTRACT_CHECK_ARGS[@]}" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac
       feature_contract ownership --role DESIGNER --target "$target" "$CONTRACT_FILE" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
@@ -279,6 +314,15 @@ contract_candidate_accept_in() { # contract_candidate_accept 의 인자 + 임시
   esac
   if [ -f "$disp" ]; then contract_dispositions_records DESIGNER "$target" "$round" "$ids" "$disp" "$tmp/records.jsonl" "$tmp/diags" "$tmp" "" || return 2; fi
   blocking="$(jq -c 'select(.stale != true)' "$tmp/diags")" || return 2
+  if [ -z "$blocking" ]; then
+    rc=0; contract_preflight_step "$stage" "$tmp/candidate.json" "$tmp/diags" || rc=$?
+    case "$rc" in
+      0) ;;
+      1) blocking="$(jq -c 'select(.stale != true)' "$tmp/diags")" || return 2;;
+      3) return 3;;
+      *) return 2;;
+    esac
+  fi
   if [ -n "$blocking" ]; then
     jq -s --arg at "$(date '+%FT%T%z')" --arg c "$cand" --arg d "$disp" '{version:1, rejected_at:$at, candidate:$c, dispositions:$d, diagnostics:.}' "$tmp/diags" \
       > "$rejection.tmp.$$" && mv "$rejection.tmp.$$" "$rejection" || return 2
@@ -363,6 +407,10 @@ contract_closure() { # unit-id out-dir → out-dir/{local.json,global.json}. con
   local args=(--unit "$1" --conventions - --out "$2")
   [ ! -f "$DECISIONS_JOURNAL" ] || args+=(--journal "$DECISIONS_JOURNAL")
   { conventions_contract_content || printf '(absent)'; } | feature_contract closure "${args[@]}" "$CONTRACT_FILE"
+}
+
+contract_decision_spread() { # [contract.json — 기본 정본] → DEC 별 직접 연결 unit·전이 unit(참조 경로)·다른 unit 의 IMP 를 담은 JSON 한 줄 / 2 형식 거부(진단은 stdout) / 1 환경
+  feature_contract decision-spread "${1:-$CONTRACT_FILE}"
 }
 
 contract_unit_payload() { # unit-id → [UNIT CONTRACT] 본문 TOON(unit 레코드 + closure + 결속 결정 + 미결속 전역 결정)

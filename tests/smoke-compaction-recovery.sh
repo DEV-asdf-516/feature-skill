@@ -201,7 +201,7 @@ git worktree add -q -b feature/fb "$WTB" HEAD || fail "K3: 두 번째 피처 wor
 WTB="$(cd "$WTB" && pwd -P)"; WDB="$WTB/.agent-work"
 mkdir -p "$WDB"
 printf '{"feature":"fb"}\n' > "$WDB/feature.json"
-REF_LINE="[SKILL REFERENCE] NEED_USER(UNIT_UNDECIDED) — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): $TMP/repo/.claude/skills/feature/references/exit-states-resume.md:L10-L40 (### \`UNIT_UNDECIDED\`; Read offset=10 limit=31)"
+REF_LINE="[SKILL REFERENCE] NEED_USER(UNIT_UNDECIDED) — 다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시): $TMP/repo/.claude/skills/feature/references/exit-states-resume.md:L10-L40 (### \`UNIT_UNDECIDED\`; Read offset=10 limit=31) || [CONTRACT PLAN] $WDB/contract-plan.json — 계약 단계 IMPL · 파일 삭제는 모든 역할에 금지"
 jq -n '{version: 1, stage: "worker", status: "NEED_USER", reason: "UNIT_UNDECIDED", detail: "SECRET-QUESTION 어느 쪽으로 할까? 선택지: A / B", updated_at: "2026-01-01 00:00:00", history: []}' > "$WDB/run-state.json"
 jq -n --arg ref "$REF_LINE" --arg wt "$WTB" '{version: 1, exit_code: 2, status: "NEED_USER", reason: "UNIT_UNDECIDED", detail: "SECRET-QUESTION", worktree: $wt, live_log: null, skill_reference: [$ref], dispatch: null, dispatch_warning: false}' > "$WDB/last-result.json"
 jq -nc '{session_id: "sess-nu", claude_pid: null, kind: "run", continuation_parent_request_id: null, started_at: "2026-01-01T00:00:00Z"}' > "$WDB/parent-sessions.jsonl"
@@ -211,7 +211,7 @@ s3="$(snap "$WD" "$WDB")"
 c1="$(compact_hook sess-nu)"; c2="$(compact_hook sess-nu)"; q1="$(precompact_hook sess-nu)"; q2="$(precompact_hook sess-nu)"
 [ -n "$c1" ] && [ "$c1" = "$c2" ] && [ -n "$q1" ] && [ "$q1" = "$q2" ] || fail "K3: NEED_USER 피처의 복구·요약 지침이 비었거나 반복마다 다름"
 grep -qF -- "- feature fb · worktree $WTB · branch feature/fb" <<< "$c1" && grep -qF "run-state: NEED_USER(UNIT_UNDECIDED) · stage worker" <<< "$c1" \
-  && grep -qF "사용자 답 대기: 예" <<< "$c1" && grep -qF "  참조: $REF_LINE" <<< "$c1" && grep -qF "exit-states-resume.md:L10-L40" <<< "$c1" \
+  && grep -qF "사용자 답 대기: 예" <<< "$c1" && grep -qF "  참조: $REF_LINE" <<< "$c1" && grep -qF "[CONTRACT PLAN] $WDB/contract-plan.json" <<< "$c1" && grep -qF "exit-states-resume.md:L10-L40" <<< "$c1" \
   && grep -qF "사용자 결정 원장: $WDB/decisions.jsonl · conventions: $WTB/conventions.md" <<< "$c1" && grep -qF "decisions.jsonl(사용자 결정 원장)과 대조한다" <<< "$c1" \
   && grep -qF "압축 요약·압축 전 서술은 사용자 승인이 아니다" <<< "$c1" && grep -qF "$WDB/run-state.json 의 detail(러너 질문·선택지)을 그대로 사용자에게 전달" <<< "$c1" \
   && ! grep -q "SECRET-QUESTION" <<< "$c1" || fail "K3: NEED_USER 복구 문맥이 계약과 다름: $c1"

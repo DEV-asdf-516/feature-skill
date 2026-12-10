@@ -525,6 +525,18 @@ rc="$(run_runner)"
 sed -i.bak 's|^WORKER_CLI=.*|WORKER_CLI=""|' "$CFG" && rm -f "$CFG.bak"
 pass "R: codex 워커 — 거부된 호출은 resume marker 를 지우지 않음(재실행 반복에도 모델 0회), marker 를 치운 뒤에만 수정 턴 재개 → DONE"
 
+guide_once() { # 이름 event-kind key 답 — detail 의 기록 명령·입력이 정확히 한 번이고 손으로 원장 줄을 붙이라는 지시가 없다. 답(<답>)을 채운 입력을 $TMP/guide.json 에 남긴다
+  local d; d="$(jq -r .detail .agent-work/run-state.json)"
+  [ "$(grep -oF -- '--record-decision <입력 파일>' <<< "$d" | grep -c .)" = 1 ] && [ "$(grep -oF '입력: {"version":1' <<< "$d" | grep -c .)" = 1 ] || fail "$1: detail 의 기록 명령·입력이 한 번이 아님: $d"
+  ! grep -qE 'USER_DECISION ?\(scope|한 줄로 붙이|"type":"USER_DECISION"' "$TMP/run.log" .agent-work/run-state.json || fail "$1: 손으로 원장 줄을 붙이라는 지시가 남음"
+  sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' <<< "$d" | jq -c --arg a "$4" '.answers[].answer = $a' > "$TMP/guide.json"
+  jq -e --arg k "$2" --arg key "$3" --arg fp "$(jq -r .gap_impl_fingerprint .agent-work/doc-gap-resume.json)" '.event == {kind:$k, fingerprint:$fp} and [.answers[].key] == [$key]' "$TMP/guide.json" >/dev/null || fail "$1: 채운 입력이 다름: $(cat "$TMP/guide.json")"
+}
+record_guide() { # 이름 — 채운 입력이 그대로 기록된다(모델 0회)
+  local rc=0; : > "$MOCK_LOG"; bash "$RUN" --record-decision "$TMP/guide.json" > "$TMP/rec.log" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'status=DECISION_RECORDED' "$TMP/rec.log" && [ ! -s "$MOCK_LOG" ] || { cat "$TMP/rec.log"; fail "$1: 안내의 입력이 기록되지 않음(exit $rc)"; }
+}
+
 # ===== 사례 P: 미결정 수정 턴이 체크포인트 기록 전에 중단 → 질문을 잃지 않는다 =====
 # run_worker 는 결과 JSON·호출 후 tree 를 남긴 뒤에 doc-gap-resume.json 을 쓴다. 그 사이에 러너가 죽은 상태를 만든다: 정상 UNDECIDED 중단에서 체크포인트만 없앤다.
 reset_tree; flag worker-violation; flag checkfix-undecided
@@ -534,6 +546,7 @@ rc="$(run_runner)"
 jq -e '.active==false and .outcome=="UNDECIDED" and .tag=="check-fix-01"' .agent-work/check-fix.pending.json >/dev/null && jq -e '.fast_check_retries==0' .agent-work/run-state.json >/dev/null \
   || fail "P0: 미결정을 사용자에게 돌려줬는데 수정 턴 진행 기록이 active 로 남음: $(cat .agent-work/check-fix.pending.json)"
 jq -e '.next_step=="WAITING_USER" and .origin=="worker"' .agent-work/doc-gap-resume.json >/dev/null || fail "P0: 미결정 체크포인트가 없음"
+gap_key="$(jq -r '.gaps[0].key' .agent-work/doc-gap-resume.json)"; guide_once P0 DOC_GAP "$gap_key" x
 cp .agent-work/check-fix.pending.json "$TMP/pending.closed"
 rc="$(run_runner)"   # 답 없이 재실행 — 닫힌 기록을 다시 판정하지 않고 사용자 대기
 [ "$rc" -eq 2 ] && [ "$(status)" = NEED_USER ] && [ ! -s "$MOCK_LOG" ] && cmp -s .agent-work/check-fix.pending.json "$TMP/pending.closed" || fail "P0: 답 없는 재실행이 호출 0회·기록 불변의 사용자 대기가 아님(exit $rc, $(status)/$(reason)): $(seq_all)"
@@ -548,10 +561,11 @@ jq -e '.next_step=="WAITING_USER" and .origin=="worker" and (.gaps|length)==1 an
   || fail "P: 미결정이 체크포인트로 복구되지 않음: $(cat .agent-work/doc-gap-resume.json 2>/dev/null)"
 [ "$(jq -r '.source_tree' .agent-work/doc-gap-resume.json)" = "$(cat .agent-work/check-fix-01-after.tree)" ] || fail "P: 복구된 체크포인트의 source tree 가 그 턴의 호출 후 tree 가 아님"
 jq -e '.active==false and .outcome=="UNDECIDED"' .agent-work/check-fix.pending.json >/dev/null && jq -e '.fast_check_retries==0' .agent-work/run-state.json >/dev/null || fail "P: 진행 기록·한도 상태 불일치"
+grep -q '중단된 실행에서 복구' .agent-work/run-state.json && guide_once P DOC_GAP "$gap_key" 'follow rule' || fail "P: 복구된 미결정의 안내가 아님"
 [ ! -f .agent-work/approved.fingerprint ] && { [ ! -f .agent-work/decisions.jsonl ] || ! jq -e 'select(.type=="USER_DECISION")' .agent-work/decisions.jsonl >/dev/null; } || fail "P: 사용자 답 없이 승인·결정이 생김"
 rc="$(run_runner)"   # 답 없이 재실행 — 여전히 사용자 대기
 [ "$rc" -eq 2 ] && [ "$(status)" = NEED_USER ] && [ "$(calls reviewer)" -eq 0 ] && [ "$(calls check-fix)" -eq 0 ] || fail "P: 답 없는 재실행이 사용자 대기가 아님(exit $rc, $(status)/$(reason)): $(seq_all)"
-user_answer
+record_guide P; contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 "$gap_key"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(seq_all)" = "check|check-fix|check|reviewer|full-test|full-lint" ] || fail "P: 사용자 결정 뒤 검사 → 수정 → 재검사 → 리뷰가 아님(exit $rc, $(status)/$(reason)): $(seq_all)"
 jq -e '.fast_check_retries==1' .agent-work/run-state.json >/dev/null || fail "P: 복구된 미결정 턴이 한도를 소모했거나 수정 턴이 세어지지 않음"
@@ -617,14 +631,14 @@ bash .claude/skills/feature/scripts/impl-review-loop.sh > "$TMP/run.log" 2>&1; r
 mv "$TMP/fast-check.sh.keep" .claude/skills/feature/scripts/fast-check.sh
 pass "K: scripts/fast-check.sh 누락(혼합 설치) — 러너·리뷰 루프 모두 모델 0회로 중단"
 # 러너·리뷰 루프가 source 하는 하위 모듈(scripts/ 의 source 전용 파일)도 같다 — 하나라도 없으면 모델 호출 전에 멈춘다
-for mod in contract-impact.sh check-fix-resume.sh unit-run.sh worker-session.sh check-plan.sh; do
+for mod in contract-impact.sh check-fix-resume.sh unit-run.sh worker-session.sh check-plan.sh contract-preflight.sh; do
   reset_tree
   mv ".claude/skills/feature/scripts/$mod" "$TMP/$mod.keep"
   rc="$(run_runner)"
   mv "$TMP/$mod.keep" ".claude/skills/feature/scripts/$mod"
   [ "$rc" -eq 1 ] && grep -q "스크립트 없음: .*$mod" "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] || fail "K: 러너가 $mod 누락을 모델 호출 전에 막지 않음(exit $rc): $(seq_all)"
 done
-for mod in review-output.sh check-plan.sh; do
+for mod in review-output.sh check-plan.sh contract-preflight.sh; do
   reset_tree
   mv ".claude/skills/feature/scripts/$mod" "$TMP/$mod.keep"
   bash .claude/skills/feature/scripts/impl-review-loop.sh > "$TMP/run.log" 2>&1; rc=$?

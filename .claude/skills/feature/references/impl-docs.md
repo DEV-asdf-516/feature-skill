@@ -4,22 +4,37 @@
 
 ### 구현 계약 작성 (`IMPL_DOCS_MISSING` 반환 시)
 
-`feature-run.sh --feature <id> --contract-draft` 로 현재 정본(설계 합의를 통과한 stage DESIGN)을 TOON 초안 `.agent-work/contract-draft.toon`(+ 기준 sha `contract-draft.base`)으로 받고, `stage: IMPL` 로 올린 뒤 아래 세 절을 채워 재실행한다. 형식은 `<skill_dir>/templates/feature-contract.toon` 이다. 합의된 request·design 절을 재해석·번복하지 않는다(바꾸면 design 부터 재합의한다).
+`feature-run.sh --feature <id> --contract-draft` 로 현재 정본(설계 합의를 통과한 stage DESIGN)을 TOON 초안 `.agent-work/contract-draft.toon`(+ 기준 sha `contract-draft.base`)으로 받고, `stage: IMPL` 로 올린 뒤 아래 세 절을 채워 재실행한다. 형식은 `<skill_dir>/templates/feature-contract.toon` 이다. 피처의 첫 구현 계약은 `schema_version: 2` 다 — 받은 초안이 1 이면 2 로 바꾼다(`CONTRACT_VERSION_REQUIRED`. 이미 구현 계약이 있는 버전 1 피처는 `references/pipeline-contracts.md` 의 "계약 문서 버전"). 합의된 request·design 절을 재해석·번복하지 않는다(바꾸면 design 부터 재합의한다).
+쓰기 전에 같은 `[SKILL REFERENCE]` 줄의 `[CONTRACT PLAN]` 경로(`contract-plan.json`)를 읽는다 — 이 worktree 에서 실제로 도는 검사의 명령·시점·정책 경로와 역할별 허용 연산이다. `rule_sources` 가 `unknown` 인 검사의 규칙은 명령 문자열로 추측하지 않고 검사 설정을 열어 확인한다(형식: `references/pipeline-contracts.md` 의 "계약 작성 계획").
 쓰기 직전에 Phase 0 3번(피처 worktree `conventions.md` 직접 Read·대조 — 경로는 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤)과 4번(material decision 마다 요구 출처 · 컨벤션 대조 · 실제 코드 경로 · 근거 경로)을 그 원문대로 거친다 — 이 반환에서 러너가 phase0-design.md 를 함께 가리키므로 여기에 다시 적지 않는다. 구현 계약에서 그 대조 대상은 `REQUIRED` DEC 로 정하는 구조·호출 흐름·이름과 근거(`evidence`)로 인용하는 기존 코드다. design 에 없는 제품 동작을 구현 계약에서 새로 추가하지 않는다.
-수용 검사(관계·소유·근거·placeholder)에 걸리면 `CONTRACT_DRAFT_INVALID` 로 돌아온다 — 진단의 규칙 코드·pointer·ID 대로 고친다. 자연어 값은 Concise English, 코드 인용·사용자 원문은 원문 그대로다.
+수용 검사(관계·구조·소유·근거·placeholder, 설정했으면 프로젝트 preflight)에 걸리면 `CONTRACT_DRAFT_INVALID` 로 돌아온다 — 진단의 규칙 코드·pointer·ID·path·units 대로 고친다. 재실행 전에 `--contract-impact` 로 같은 검사 결과와 unit 영향을 모델 0회로 볼 수 있다. 자연어 값은 Concise English, 코드 인용·사용자 원문은 원문 그대로다.
 
 설계 단계에서 연 근거는 다시 탐색하지 않는다: design 절을 쓸 때 열어 둔 `evidence`(path·줄 범위)는 그 뒤 그 경로가 바뀌지 않았으면(`git status`·`git diff -- <경로>` 로 확인한다 — 설계와 구현 계약 사이에는 워커가 돌지 않는다) 같은 사실을 다시 탐색하지 않고 그 범위만 다시 열어 대조한다. 바뀌었거나 범위가 불명확하면 다시 탐색한다. 이것은 오케스트레이터의 탐색 재사용일 뿐이다 — 검증자의 독립 대조를 대신하지 않고, 별도 증거 장부를 만들지 않는다.
 
 1. **`implementation` 절 — 무엇을** 구현하는가(도메인 지식)를 **material implementation contract** 수준으로 확정한다. 계획서가 아니지만 코드 blueprint 도 아니다 — 워커가 제품·아키텍처·책임 경계·재사용 관계·비용 특성을 새로 선택하지 않을 만큼만 구체화한다.
-   - `points`(IMP): 구현 대상마다 `design_refs`, `changes`(변경·생성 대상 경로 — 아래 2번), material public·package `symbols`(path·name·`ADD`/`MODIFY`/`USE`·signature), `responsibility`(누가 판단·조립하는가), `behavior`(테스트할 observable behavior), 필요할 때만 `inputs`·`outputs`·`state`(외부 상태 변경)·`call_order`(중요한 호출·상태 변경 순서), 근거 `evidence`.
+   - `points`(IMP): 구현 대상마다 `design_refs`, `changes`(변경·생성 대상 경로와 파일 연산 — 아래 2번), material public·package `symbols`(path·name·`ADD`/`MODIFY`/`USE`·signature), `responsibility`(누가 판단·조립하는가), `behavior`(테스트할 observable behavior), 필요할 때만 `inputs`·`outputs`·`state`(외부 상태 변경)·`call_order`(중요한 호출·상태 변경 순서), 근거 `evidence`.
    - `tests`(TST): `acceptance_refs`·`implementation_refs`·`input_fixture`·`observable_assertion`(테스트 계약). INVARIANT 가 아닌 DES 는 AC(MANUAL 포함)가 가리키거나 그 DES 를 실현하는 IMP 를 TST 가 덮어야 한다(`TRACE_DES_UNVERIFIED`).
    - 쓰지 않는 것: private helper 이름·개수, local 변수 이름, local collection 배치, for/stream, 동일 overload 중 하나, 의미 차이 없는 intermediate result type, production pseudocode(material control-flow 가 복잡해 오해를 막을 때만 DEC 의 `control_flow` 로).
-2. **변경 범위 — IMP 의 `changes`.** 이번 피처가 변경·생성하는 **정확한 경로**를 IMP 마다 적는다. 러너가 워커 진입 때 정본에서 실행 projection `feature-scope.json`(모든 changes 의 합집합)과 `implementation-units.json`(unit 별 scope)을 만들고 `feature-scope.lock.json`·`implementation-units.lock.json` 으로 확정한다 — 두 파일은 작성 대상이 아니다.
-   `EXACT_FILE` 경로는 생성·수정·삭제가 모두 허용된다. 정확한 파일명을 미리 정할 수 없는 생성 경로(마이그레이션 등)만 `NEW_FILE_ROOT`(디렉터리 접두, `/` 로 끝남)로 최소한만 두며, **그 아래는 워커 진입 기준선(`worker-baseline.tree`)에 없던 경로의 생성·수정(A/M)만 허용**된다 — 이 피처가 만든 파일은 이후 라운드의 수정자·worker-fix 가 다시 고칠 수 있지만 삭제·유형 변경(D/T)은 위반이고, 기준선에 있던 파일의 수정·삭제도 `SCOPE_VIOLATION` 이다(소유 분류는 호출별 A/M 이 아니라 기준선 존재 여부).
+2. **변경 범위 — IMP 의 `changes`.** 이번 피처가 변경·생성하는 **정확한 경로**와 그 경로에 하는 파일 연산 `operation` 을 IMP 마다 적는다. 러너가 워커 진입 때 정본에서 실행 projection `feature-scope.json`(모든 changes 의 합집합)과 `implementation-units.json`(unit 별 scope)을 만들고 `feature-scope.lock.json`·`implementation-units.lock.json` 으로 확정한다 — 두 파일은 작성 대상이 아니다.
+   - `CREATE`: 지금 없는 경로. `NEW_FILE_ROOT` 는 이것만 받는다(`CHANGE_OPERATION_KIND`).
+   - `MODIFY`: 지금 있는 파일, 또는 같은 unit·앞 unit 의 `CREATE` 가 만드는 파일. 함수·분기를 없애는 것은 그 파일의 `MODIFY` 이고 symbol 의 `REMOVE` 로 적는다.
+   - `DELETE`: 항상 거부된다(`CHANGE_DELETE_DENIED`) — 아래 "파일 삭제가 필요할 때".
+   "지금"은 워커 진입 기준선 tree(진입 전이면 현재 작업 트리)다. gitignore 된 파일은 없는 것으로 본다. 어긋나면 `CHANGE_OPERATION_MISMATCH` 다.
+   정확한 파일명을 미리 정할 수 없는 생성 경로(마이그레이션 등)만 `NEW_FILE_ROOT`(디렉터리 접두, `/` 로 끝남)로 최소한만 두며, **그 아래는 워커 진입 기준선(`worker-baseline.tree`)에 없던 경로의 생성·수정(A/M)만 허용**된다 — 이 피처가 만든 파일은 이후 라운드의 수정자·worker-fix 가 다시 고칠 수 있지만 삭제·유형 변경(D/T)은 위반이고, 기준선에 있던 파일의 수정·삭제도 `SCOPE_VIOLATION` 이다(소유 분류는 호출별 A/M 이 아니라 기준선 존재 여부).
+   **파일 삭제가 필요할 때.** 경로가 범위 안이라는 것과 역할이 그 연산을 할 수 있다는 것은 다르다. 워커·수정자·디자이너는 어느 backend 에서도 파일을 지우지 못한다(역할 규칙과 훅). 요구에 실제 파일 삭제가 꼭 필요하면:
+   1. 편집 역할의 권한 밖임을 사용자에게 알리고 누가, 언제(finalize 전·후), 어떻게 지우고 확인할지 묻는다.
+   2. 답을 USER_DECISION 으로 기록하고, 확인 방법을 그 결정을 참조하는 `MANUAL` 수용 기준(AC)으로 적는다. AC 는 design 절이라 구현 계약 단계에서 더하면 설계부터 재합의한다 — 설계 때 알았으면 그때 정한다.
+   3. 삭제는 `changes` 에 넣지 않는다. 사용자가 실제로 하기 전에는 "아직 수행하지 않음"으로 보고한다(`references/done-finalize.md`).
+   하네스는 파일을 대신 지우지 않고, 빈 파일이나 표시 주석으로 바꾸라고 권하지도 않는다. 그런 대체를 사용자가 골랐으면 일반 `MODIFY` 이며 프로젝트의 주석 규칙이 그대로 적용된다.
    material decision 이 기대는 **설정·인접 파일**(타입 매핑·코드 생성 규칙이 있는 빌드 설정, 프레임워크 설정, 함께 바뀌어야 하는 테스트 지원 코드)도 그 결정 때문에 바뀌면 그 IMP 의 changes 에 넣는다 — 빠뜨리면 워커가 구현 중 범위 밖 파일 때문에 DOC_GAP 으로 멈춘다(Phase 0 4번 D).
+   **검사 대상이 달라지는 계약.** 생성 파일을 들여오거나 검사가 보는 범위를 바꾸면 계획의 활성 검사마다 실제 파일 선정·제외 규칙을 열어 그 파일이 어떻게 처리되는지 확인한다. 최종 lint 에서 제외돼도 빠른 검사·unit 검사에서는 제외되지 않을 수 있다.
+   제외는 사용자가 승인한 파일에 대해서만, 그 파일을 고르는 모든 검사에 맞춰 계약에 넣는다. 생성 파일이라는 이유로 자동 제외하거나 검사를 끄지 않는다. 검사 대상인 것이 정상이면 그대로 둔다.
    기준선 tree 는 호출 전에 읽어 사후 판정에 넘기며 호출 중 파일이 바뀌면 `SCOPE_BASELINE_CHANGED` 로 중단한다. 경로는 canonical 이어야 한다(선행 `./`·`..` 금지). 워커·수정자가 projection 을 고쳐 범위를 넓히면 `SCOPE_MANIFEST_CHANGED` 로 중단한다. 범위를 바꾸려면 초안으로 changes 를 고쳐 수용한다(impl 재합의를 거친다).
    러너는 이 범위로 (1) 워커·수정자 호출 전후 write-set 을 대조해 범위 밖 변경이 있으면 원복 없이 `SCOPE_VIOLATION` 으로 중단하고, (2) 리뷰 diff 를 범위 경로로 한정하며, (3) 승인 지문을 범위 파일로 계산한다(다른 세션이 범위 밖 파일을 바꿔도 승인·verify 가 무효화되지 않음). 사용자 결정(DOC_GAP 해결)으로 파일이 더 필요하면 `UNDECIDED` 절의 범위 확장 요청으로 한다.
 3. **`approach` 절 — 어떻게** 구현하는가. 단위는 함수가 아니라 **구현 결정**(DEC)이며, DEC 마다 `mode` `REQUIRED` 또는 `DELEGATED`, `implementation_refs`, `category`, `contract`, `basis_refs`, `evidence` 를 적는다.
+   - **`change_refs` — REQUIRED DEC 가 요구하는 파일 변경.** REQUIRED DEC 마다 `{implementation_ref, path}` 목록을 적는다. 그 결정 때문에 바뀌어야 하는 파일만 넣고, 스스로 요구하는 변경이 없으면(불변식 등) 빈 목록이다.
+     `implementation_ref` 는 그 DEC 의 `implementation_refs` 중 하나(`DECISION_CHANGE_REF_UNLINKED`), `path` 는 그 IMP 의 `changes` 가 덮는 경로(`DECISION_CHANGE_REF_OUT_OF_SCOPE`)여야 한다. 워커 gap 을 해결하는 DEC 는 그 gap 의 답이 `scope_extension` 으로 승인한 경로도 쓸 수 있다.
+     다른 unit 의 IMP 를 참조하는 것은 읽기 의존일 뿐 그 파일의 쓰기 권한이 아니다. 그 파일을 바꿔야 하면 바꾸는 IMP 를 참조하거나 자기 IMP 의 `changes` 에 더한다(같은 파일을 여러 unit 이 차례로 고쳐도 된다).
    - **완성도 기준 = material contract 의 충분성.** 합의는 워커의 모든 판단을 제거하기 위한 것이 아니라, 워커가 소유하면 안 되는 제품·아키텍처·solution-shape 판단만 선점하기 위한 것이다. 판정 문장: 두 구현이 request/design/conventions 를 모두 만족하고 외부 동작·책임 배치·재사용 경로·상태 의미·안전성·의미 있는 비용 특성이 동일하다면, 서로 다른 production diff 가 나온다는 사실만으로 계약 공백이 아니다.
      **material decision**(사전 합의 대상) = 사용자에게 관찰되는 동작·API 계약 / public·package-level 계약·프레임워크 진입점 계약 / 영속 데이터 모델·정합성 / transaction boundary / concurrency·locking / 보안·권한·개인정보 경계 / layer·module·domain 의 responsibility placement / 기존 공용 책임의 REUSE·EXTEND vs 새 병렬 책임 / sync·async·background
      실행 의미 / retry·fallback·cache·error semantics / DB·network·외부 API 호출 topology·횟수 / 실제 요구 규모에서 의미 있게 다른 시간·공간 비용 / 되돌리기 어려운 새 production abstraction·type·state representation / 사용자·명시적 convention 이 직접 요구한 방식.
@@ -28,9 +43,10 @@
      abstraction 을 잡는다.
    - **REQUIRED — material decision 또는 사용자·convention 이 명시적으로 고정한 구현 계약만.** 예: "Extend the existing NotificationRepository; do not add a separate repository", "Call the external API once per batch", "Use a Redis lock", "Change state A then B inside one transaction", "Record FAILED without retry".
      항상 REQUIRED: 외부 관찰 동작·영속 데이터 정합성·보안/권한/개인정보 경계가 갈리는 선택, 사용자가 명시한 방식·기존 코드 재사용. 동등한 local expression 을 diff 동일성 목적으로 REQUIRED 로 선결정하지 않는다 — 그런 문장은 리뷰어가 material 계약으로 취급하지 않는다.
-     근거는 `evidence`(path·줄 범위·fact) 또는 표준 기법 + `reason` 이다. 경로는 저장소 상대 경로다 — 수용 검사기가 worktree 안의 실제 파일인지와 줄 범위를 확인하고(EVIDENCE 규칙), 맞지 않으면 `CONTRACT_DRAFT_INVALID` 로 돌려보낸다.
+     근거는 `evidence`(path·줄 범위·fact) 또는 표준 기법 + `reason` 이다. 경로는 저장소 상대 경로다 — 수용 검사기가 worktree 안의 실제 파일인지와 줄 범위를 확인하고(EVIDENCE 규칙), 맞지 않으면 `CONTRACT_DRAFT_INVALID` 로 돌려보낸다. `fact` 가 참인지는 검사하지 않는다(Phase 0 4번 D).
    - **DELEGATED — material contract 를 지키는 범위의 local implementation expression.** private helper 추출 여부, local 이름, local intermediate 유무, if/switch, for/stream, 동등 overload, 작은 local collection 표현.
      "아무렇게나" 가 아니다 — 워커는 명시적 project convention → 이미 선택된 material contract → 직접 범위의 명백한 기존 표현 → 언어·플랫폼 관용 표현 → 가장 단순한 직접 구현 순으로 정하며, 새 abstraction 을 만들어 자유도를 소비하는 것은 DELEGATED 의 기본 권한이 아니다.
+     DELEGATED DEC 는 한 unit 의 IMP 만 직접 참조하고 `change_refs` 를 갖지 않는다(`DECISION_DELEGATED_MULTI_UNIT`·`DECISION_CHANGE_REF_MODE`). 여러 unit 에 걸리면 소유 unit 별로 나누고, "local 표현은 워커가 정한다"는 일반 규칙은 이미 모든 unit 에 적용되므로 따로 적지 않는다. 여러 unit 이 함께 지킬 불변식은 `REQUIRED` 로 둔다.
      DELEGATED 결정에는 기법을 적지 않으며, 워커는 결과 JSON 의 `delegated_choices` 에 material contract 에 가까워 리뷰어가 확인할 가치가 있는 선택만 보고한다. 리뷰어는 그 목록을 참고만 하고 코드 위치로 판정한다.
    - **단순성 의무.** 계약이 새 production structure(type·record·enum·context·result·helper layer·interface)를 직접 요구하려 할 때는 먼저 묻는다 — 이 구조가 요구사항·책임 경계·상태 모델 때문에 필요한가, 아니면 워커 선택을 제거하기 위해 만든 구조인가? 후자라면 만들지 않는다. `SendOutcome`/`Kind`/`ResultContext`/`private resultOf(...)` 같은 것을 branch 결과를 사전에 타입으로 고정하려고 발명하지 않는다 — 직접 값·기존 타입·local 변수로 충분하면 더 직접적인 쪽을 택한다.
    - **REQUIRED 의 선택 품질.** material 접근법을 REQUIRED 로 확정할 때는 요구와 기존 계약을 만족하는 후보 중 **가장 단순한 통상 해법**을 고른다. 우선순위: 사용자가 지목한 선례가 같은 문제를 푸는 방식(Phase 0 4번 A-2 — 먼저 확인하는 후보이지 복제 의무는 아니다) → 직접 범위의 명백한 precedent → 언어·플랫폼·표준 라이브러리의 표준 기능 → 직접적인 최소 구현. 새 추상화·새 의존성·별도 상태 구조는 앞선 방법보다 요구·기존 계약·필요한 비용 특성을 더 직접적이고 단순하게 만족한다는 구체적 이유가 있을 때만 고르고 그 이유를 `reason` 에 적는다.
@@ -57,4 +73,5 @@
      3~8개가 흔한 크기지만 한도는 아니다. `depends_on`·`priority`·parallel 류는 존재하지 않는다(병렬화·DAG 를 만들지 않는다). 검증자는 ① IMP 를 빠짐없이 덮는가 ② 기능 단위인가 ③ 과대·과소 unit 이 없는가 ④ 순서가 선행 관계에 맞는가 ⑤ targeted_test 가 그 unit 을 검증하는가 ⑥ 계약에 없는 새 설계 결정이 없는가 만 보고, 더 좋은 분할을 제안하지 않는다.
    - **closure 가 계약 의존의 유일한 근거다.** 러너는 unit 레코드의 `implementation_refs`·`test_refs`·`dependency_refs` 와 소유 IMP 를 다루는 DEC 에서 출발해 레코드가 참조하는 모든 ID(다른 unit 이 소유한 IMP 포함 — 워커에게는 `dependencies` 로 읽기 전용으로 간다)·관련 AMD·참조된 USER_DECISION(`basis_refs` 포함)을 따라간 **closure** 를 unit 별 계약 스냅샷(`local.json`)으로 남기고, 어느 레코드도 참조하지 않는 사용자 결정·conventions·버전 묶음을 전역 입력(`global.json`)으로 둔다. closure 의 레코드가 바뀐 unit 만 stale 이 된다(TOON 표현·key 순서는 canonical 이 같아 영향 없음).
      특정 unit 에만 영향을 주는 impl 결정은 그 unit 이 가진 레코드의 `user_decision_refs` 로 참조한다 — 참조하지 않은 scope=impl 결정은 전역 입력이라, 바뀌면 완료된 모든 unit 에 영향 확정(`UNIT_CONTRACT_IMPACT_REQUIRED`)이 필요해진다.
+   - **결정의 확산은 `--contract-impact` 로 본다.** "결정의 참조 확산" 절이 DEC 마다 직접 연결된 unit, 전이로 영향받는 unit 과 참조 경로, 연결된 다른 unit 의 IMP 를 보인다. 오류가 아니라 고칠 때 드는 비용의 안내이고, 개수로 막지 않는다. closure 를 손으로 계산하지 않는다.
    - **unit 별 내용은 그 unit 만 가진 레코드에 둔다.** unit 마다 다른 내용(특히 테스트 사례와 기존 기대값 변경 허용 목록)을 여러 unit 이 함께 참조하는 공용 DEC·DES 에 모으지 않는다 — 그런 레코드는 한 글자만 바뀌어도(워커 진입 뒤 gap 답 동기화 포함) 그 레코드를 closure 로 가진 unit 전부를 재실행 대상으로 만든다. 공용 레코드에는 모든 unit 이 지켜야 하고 바뀔 일이 드문 불변식만 둔다.

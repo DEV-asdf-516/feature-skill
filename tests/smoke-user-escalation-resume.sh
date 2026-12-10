@@ -18,6 +18,7 @@
 #      수리 뒤 계약 추가 변경·계약 버전 변경·리뷰 JSON 변조·손으로 만든 USER_RESOLVED → 무효
 #   8. impl 사용자 수리 뒤 워커 DOC_GAP → 사용자 답(원장) + DEC 반영 → 기존 doc-gap 직접 재개(검증자 0회, base_kind=USER_RESOLVED) → DONE
 #  10. impl 사용자 수리 위 unit 워커 gap 의 범위 확장(답 USER_DECISION 의 scope_extension) → 검증자 0회로 DONE, 밑바탕 provenance·impl 수리 체크포인트 불변
+#  11. --record-decision: detail 의 입력으로 blocker 답을 기록(모두 또는 전무) → 재전송·replaces·거부·중단 → 기존 경로로 USER_RESOLVED
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -148,6 +149,14 @@ waiting() { # name target reason
   no_models "$1"
 }
 
+guided() { # 이름 출력-파일 target 열린-key… — 안내의 기록 명령과 채운 입력이 정확히 한 번, 손으로 원장 줄을 append 하라는 지시 없음
+  local name="$1" file="$2" target="$3"; shift 3
+  [ "$(grep -oF -- '--record-decision <입력 파일>' "$file" | grep -c .)" = 1 ] && ! grep -qE 'append 한 USER_DECISION|한 줄씩 append|"type":"USER_DECISION"' "$file" || { cat "$file"; fail "$name: 기록 안내가 한 번이 아니거나 손으로 쓰는 지시가 남음"; }
+  sed -n 's/^.*입력: \({"version":1.*}\)$/\1/p' "$file" > "$TMP/guided.json"
+  jq -e --arg t "$target" --arg fp "$(esc "$target" .escalated.input_fingerprint)" --arg keys "$*" '.event == {kind:"ESCALATION", target:$t, fingerprint:$fp} and ([.answers[].key] | join(" ")) == $keys' "$TMP/guided.json" >/dev/null \
+    || fail "$name: 채운 입력이 다름: $(cat "$TMP/guided.json")"
+}
+
 # ===== 사례 1: design ASK_USER =====
 fresh; verdicts design ASK
 answer design B-01 "어느 정책?" "a"   # 발생 전에 기록된 답 — 인정되지 않는다
@@ -158,8 +167,11 @@ jq -e --argjson cv "$CONTRACT" '.version==2 and .target=="design" and .reason=="
   and .issues[0].id=="B-01" and .issues[0].question=="어느 정책?" and (.issues[0].options|length)==2 and .issues[0].basis_refs==["contract:REQ-001"]
   and .review_sha256!="" and .escalated.input_fingerprint!="" and .frozen_inputs_hash!="" and .journal_lines==1 and .journal_prefix_sha256!="" and .resolved_input_fingerprint==""' \
   .agent-work/user-escalation-resume-design.json >/dev/null || fail "1: 에스컬레이션 체크포인트 불일치: $(cat .agent-work/user-escalation-resume-design.json)"
-grep -q '"link":{"kind":"ESCALATION","key":"B-01"}' "$TMP/loop.log" || fail "1: 보고문에 원장 USER_DECISION 답 형식이 없음"
+grep -q -- '--record-decision' "$TMP/loop.log" && grep -qF '"answers":[{"key":"B-01","answer":"<답>"}]' "$TMP/loop.log" || fail "1: 보고문에 답 기록 명령과 입력이 없음"
+guided 1 "$TMP/loop.log" design B-01
 waiting "1(발생 전 답·재실행)" design ASK_USER
+guided '1(대기)' "$TMP/loop.log" design B-01
+grep '^\[STOP\] 사용자 결정 대기 중' "$TMP/loop.log" | grep -q -- '--record-decision' || fail "1(대기): 대기 안내가 기록 명령을 가리키지 않음"
 answer_nolink design "어느 정책?" a;                    waiting "1(link 없음)" design ASK_USER
 answer impl B-01 "어느 정책?" a;                        waiting "1(scope 불일치)" design ASK_USER
 answer design B-99 "어느 정책?" a;                      waiting "1(key 불일치)" design ASK_USER
@@ -197,6 +209,7 @@ rc="$(run_loop impl)"
 answer impl B-01 "어느 정책?" b
 redraft '.approach.decisions[0].contract += " Policy b."'
 waiting "2(일부 답)" impl ASK_USER
+guided '2(일부 답)' "$TMP/loop.log" impl B-02
 jq -e '.unanswered=="B-02"' .agent-work/state.json >/dev/null || fail "2(일부 답): 미답 blocker 가 B-02 가 아님"
 answer impl B-02 "오류 응답 계약을 명시한다" "기각 — 기존 공통 오류 응답을 그대로 쓴다"
 rc="$(run_loop impl)"
@@ -320,6 +333,50 @@ jq -e '.units[0].scope.files == ["src/domain.txt","src/u01.txt"]' .agent-work/im
 cfg doc_gap_resolved_current && cfg impl_docs_accepted || fail "10: 확장 뒤 사용자 해결 지문이 현재 입력에 유효하지 않음"
 for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "10: .agent-work/$f.md 가 생김"; done
 pass "10: impl USER_RESOLVED 밑바탕 위 unit 워커 gap 범위 확장(scope_extension) → 검증자 0회로 DONE, 밑바탕(base_kind·리뷰·지문)·impl 수리 체크포인트 불변, PASS 위조 없음"
+
+# ===== 사례 11: --record-decision 으로 에스컬레이션 답 기록 =====
+record() { : > "$MOCK_LOG"; bash "$RUN" --record-decision "$1" > "$TMP/rec.log" 2>&1; echo $?; }
+frozen_state() { local f; for f in decisions.jsonl feature-contract.json contract-state.json run-state.json last-result.json user-escalation-resume-impl.json; do if [ -f ".agent-work/$f" ]; then shasum -a 256 < ".agent-work/$f"; else echo MISSING; fi; done | paste -sd, -; }
+fresh; verdicts impl ASK2
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(jq -r .reason .agent-work/run-state.json)" = ASK_USER ] || fail "11: 전제(impl ASK_USER) 실패"
+grep -q '"type":"USER_DECISION"' .agent-work/run-state.json "$TMP/run.log" && fail "11: 안내가 손으로 채울 원장 줄을 출력함"
+jq -r .detail .agent-work/run-state.json > "$TMP/detail.txt"; guided 11 "$TMP/detail.txt" impl B-01 B-02; cp "$TMP/guided.json" "$TMP/tpl.json"
+jq -e --arg fp "$(esc impl .escalated.input_fingerprint)" '. == {version:1, feature_id:"smoke-esc", event:{kind:"ESCALATION", target:"impl", fingerprint:$fp}, answers:[{key:"B-01", answer:"<답>"}, {key:"B-02", answer:"<답>"}]}' "$TMP/tpl.json" >/dev/null \
+  || fail "11: detail 의 입력에 event·지문·열린 key 가 채워져 있지 않음: $(cat "$TMP/tpl.json")"
+refuse() { # label jq-식 문구
+  local before rc; jq -c "$2" "$TMP/both.json" > "$TMP/bad.json"; before="$(frozen_state)"; rc="$(record "$TMP/bad.json")"
+  [ "$rc" -eq 3 ] && grep -q 'reason=DECISION_INPUT_INVALID' "$TMP/rec.log" && grep -qF -- "$3" "$TMP/rec.log" && [ "$(frozen_state)" = "$before" ] || { tail -8 "$TMP/rec.log"; fail "11($1): 거부·상태 불변·사유 '$3' 기대, 실제 rc $rc"; }
+  no_models "11($1)"
+}
+jq -c '.answers[0].answer = "b" | .answers[1] += {answer:"기각 — 기존 공통 오류 응답을 그대로 쓴다", source_kind:"USER_MESSAGE"}' "$TMP/tpl.json" > "$TMP/both.json"
+refuse placeholder '.answers[0].answer = "<답>"' '플레이스홀더'
+refuse stale '.event.fingerprint = "old"' 'event.fingerprint'
+refuse target '.event.target = "design"' 'ESCALATION(design) 이벤트가 없다'
+refuse extension '.answers[0].scope_extension = [{unit:"01-intake", paths:["src/a.txt"]}]' 'unit 워커 gap 의 답에만'
+printf '# conventions\n- 규칙\n' > conventions.md; refuse premise . '전제가 깨졌다'; mv conventions.md "$TMP/old-conventions-11"
+killed_record() { # 원장 교체(mv) 직전에 러너를 SIGKILL 한다
+  ( mv() { case "$*" in *decisions.jsonl.record.tmp*) kill -9 $$;; *) command mv "$@";; esac; }
+    export -f mv; bash "$RUN" --record-decision "$TMP/both.json" > "$TMP/rec.log" 2>&1; echo $? ) 2>/dev/null
+}
+rc="$(killed_record)"
+[ "$rc" -eq 137 ] && [ ! -f .agent-work/decisions.jsonl ] || fail "11: 교체 전 중단이 두 답 중 일부를 남김 (rc $rc)"
+rc="$(record "$TMP/both.json")"
+[ "$rc" -eq 0 ] && grep -q 'status=DECISION_RECORDED' "$TMP/rec.log" || { cat "$TMP/rec.log"; fail "11: 두 blocker 기록 실패 (rc $rc)"; }
+no_models "11(기록)"
+jq -se '[.[] | [.id, .scope, .question, .answer, .link.kind, .link.key, .source.kind]] == [["UD-001","impl","어느 정책?","b","ESCALATION","B-01","ASK_USER_QUESTION"],
+  ["UD-002","impl","오류 응답 계약을 명시한다","기각 — 기존 공통 오류 응답을 그대로 쓴다","ESCALATION","B-02","USER_MESSAGE"]] and .[0].options == ["a","b"] and (.[1] | has("options") | not)' .agent-work/decisions.jsonl >/dev/null \
+  || fail "11: 기록된 줄 불일치: $(cat .agent-work/decisions.jsonl)"
+[ "$(esc impl .next_step)" = WAITING_USER ] || fail "11: 기록만으로 에스컬레이션이 수리됨"
+rc="$(record "$TMP/both.json")"; [ "$rc" -eq 0 ] && grep -q 'status=DECISION_UNCHANGED' "$TMP/rec.log" && [ "$(awk 'END { print NR }' .agent-work/decisions.jsonl)" -eq 2 ] || fail "11: 재전송이 중복 기록됨 (rc $rc)"
+refuse changed '.answers[0].answer = "a"' '"replaces":"UD-001"'
+jq -c '.answers[0] += {answer:"a", replaces:"UD-001"}' "$TMP/both.json" > "$TMP/rep.json"
+rc="$(record "$TMP/rep.json")"; [ "$rc" -eq 0 ] && grep -q 'B-01 → UD-003' "$TMP/rec.log" && grep -q 'B-02 → UD-002' "$TMP/rec.log" && [ "$(awk 'END { print NR }' .agent-work/decisions.jsonl)" -eq 3 ] || { cat "$TMP/rec.log"; fail "11: 바뀐 답만 추가되지 않음 (rc $rc)"; }
+waiting "11(계약 미반영)" impl ASK_USER
+redraft '.approach.decisions[0].contract += " Policy a."'
+rc="$(run_loop impl)"; [ "$rc" -eq 0 ] && [ "$(lstatus)" = USER_RESOLVED ] && [ "$(esc impl '[.answers[].decision] | join(",")')" = "UD-003,UD-002" ] || { tail -10 "$TMP/loop.log"; fail "11: 기록된 답으로 USER_RESOLVED 가 되지 않음 ($rc)"; }
+no_models "11(수리)"
+refuse resolved . '단계 USER_RESOLVED'
+pass "11: --record-decision — detail 의 입력으로 두 blocker 를 함께 기록(질문 원문·선택지), 재전송 추가 없음, 다른 답은 replaces, 전제·지문·대상 불일치 거부, 기록만으로 수리되지 않고 일반 경로가 USER_RESOLVED"
 
 rm -rf "$TMP"
 echo "smoke-user-escalation-resume: 전부 통과"

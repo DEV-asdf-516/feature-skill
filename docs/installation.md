@@ -7,7 +7,7 @@
 - 설치할 때만: Rust toolchain(rustup·cargo, 버전은 `rust/rust-toolchain.toml` 이 고정). `install.sh` 가 소스의 `rust/` 를 `cargo build --locked --release` 로 한 번 빌드해 두 실행 파일(`feature-contract`, `feature-codex-app-server`)과 `runtime-manifest.json` 을 `.claude/skills/feature/bin/` 에 두고, 활성 파일을 바꾸기 전에 manifest, SHA-256, 대상 OS/arch·`--runtime-info` 를 검증한다.
   - 빌드된 런타임이 있으면 `./install.sh --runtime-dir <dir> <대상>` 으로 빌드만 건너뛴다(검증은 같다).
   - 빌드·검증이 실패하면 기존 설치, `config.sh`, 진행 중 산출물은 그대로다.
-- 파이프라인 실행에는 Rust, Cargo, Node.js, npm, 네트워크가 필요 없다(native, legacy, app_server 모두). 실행 파일은 설치 루트 기준 절대 경로로 부르고 PATH 에서 찾지 않는다. 실행 파일이 없거나 바뀌었으면 러너·App Server 사전 검사가 모델 호출 전에 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다. `install.sh` 를 다시 실행한다. 무결성 검사는 manifest 대조와 실행 호환성 확인이며 서명 수준의 보호가 아니다.
+- 파이프라인 실행에는 Rust, Cargo, Node.js, npm, 네트워크가 필요 없다(native, legacy, app_server 모두). 실행 파일은 설치 루트 기준 절대 경로로 부르고 PATH 에서 찾지 않는다. 실행 파일이 없거나 바뀌었으면 러너·App Server 사전 검사가 모델 호출 전에 `RUNTIME_ARTIFACT_INVALID` 로 멈추며, 이때는 `install.sh` 를 다시 실행한다. 무결성 검사는 manifest 대조와 실행 호환성 확인이며 서명 수준의 보호가 아니다.
 - 플랫폼: 빌드와 스모크는 macOS arm64(aarch64-apple-darwin)에서만 실행했다. macOS x86_64·Linux x86_64/aarch64(WSL 포함)·Windows Git Bash 는 실행하지 않아 미검증이다. 다른 OS/arch 용으로 빌드된 실행 파일은 검증에서 거부된다(`target`).
 - 이전 설치의 `config.sh` 에 남은 `CODEX_APP_SERVER_NODE_BIN` 은 읽지 않는다(실행을 막지도 node 를 돌리지도 않는다). `install.sh` 가 한 번 안내하며, 그 줄은 지워도 된다.
 
@@ -75,7 +75,7 @@
    `claude -p`, `codex exec` 로 진행 중인 피처를 마쳐야 하면 `CLAUDE_BACKEND="legacy_cli"`, `CODEX_BACKEND="legacy_exec"` 를 직접 명시한다.
 5. `install.sh` 를 다시 실행한다. 판정을 통과할 때까지 활성 코드는 바뀌지 않는다.
 
-**호환성 제한.** 지문 계산식, 입력, 버전 값은 바뀌지 않으므로 기존 완료 피처, 합의 PASS, 완료 unit, 리뷰 승인 기록은 그대로 유효하다. 예외는 하나다.
+**호환성 제한.** 지문 계산식, 입력, 버전 값은 바뀌지 않으므로 기존 완료 피처, 합의 PASS, 완료 unit, 리뷰 승인 기록은 그대로 유효하다. 미수용 native 요청만 예외다.
 
 - 구 런타임이 발행하고 아직 수용되지 않은 native 요청(`.agent-work/native-agent/pending.json`)은 브리지 파일의 해시가 바뀌어 새 런타임의 수용 단계에서 `NATIVE_STALE_REQUEST` 로 거부된다(자동 재발행·discard 없음).
   업데이트 전에 같은 명령을 재실행해 수용까지 끝내거나, 사용자 결정으로 기존 `redispatch`/`discard` 절차를 밟는다.

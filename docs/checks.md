@@ -1,10 +1,10 @@
 # 선택 검사 설정
 
-프로젝트 빠른 검사, Unit 정적 검사, 위험도별 추가 검증, 검사 계획 전달의 설정 방법과 예시다. 실행 계약의 원문은 [pipeline-contracts.md](../.claude/skills/feature/references/pipeline-contracts.md)다.
+프로젝트 빠른 검사, Unit 정적 검사, 위험도별 추가 검증, 프로젝트 계약 preflight, 검사 계획 전달의 설정 방법과 예시다. 실행 계약의 원문은 [pipeline-contracts.md](../.claude/skills/feature/references/pipeline-contracts.md)다.
 
 ## 프로젝트 빠른 검사 (선택)
 
-프로젝트가 빠른 컨벤션 검사 명령을 갖고 있으면 LLM 구현 리뷰어를 부르기 전에 그 명령을 먼저 돌려, 명백한 위반에 리뷰 호출을 쓰지 않게 할 수 있다. 스킬은 명령을 연결하고 결과를 구분할 뿐이다. 어떤 도구로 무엇을 검사할지는 프로젝트가 정한다(특정 언어, 도구, 규칙 파일 형식을 요구하지 않는다). 전체 계약은 `references/pipeline-contracts.md` 의 "프로젝트 빠른 검사".
+프로젝트가 빠른 컨벤션 검사 명령을 갖고 있으면 LLM 구현 리뷰어를 부르기 전에 그 명령을 먼저 돌려, 명백한 위반에 리뷰 호출을 쓰지 않게 할 수 있다. 스킬은 명령을 연결하고 결과를 구분할 뿐이다. 어떤 도구로 무엇을 검사할지는 프로젝트가 정하고 검사 스크립트도 프로젝트가 작성한다(특정 언어, 도구, 규칙 파일 형식을 요구하지 않는다). 전체 계약은 `references/pipeline-contracts.md` 의 "프로젝트 빠른 검사".
 
 **설정**: `.claude/skills/feature/config.sh` 의 사용자 설정 영역. 설정하지 않으면(빈 값이거나 줄이 없는 기존 config.sh) 종전 흐름 그대로이고 로그에 `[fast-check] 생략(…): FAST_CHECK_CMD 미설정` 만 남는다.
 
@@ -35,7 +35,7 @@ printf '%s\n' "$files" | xargs my-linter --no-fix   # 자동 수정 옵션은 �
 case $? in 0) exit 0;; 2) exit 1;; *) exit 3;; esac
 ```
 
-**실행 시점**: 리뷰어를 부르기 직전마다 한 번: 모든 구현 단위가 끝난 뒤 첫 리뷰 전, 수정자(Fixer) 뒤 다음 리뷰 전, 다른 수정 경로(verify 실패의 워커 수정·review-gap 워커)에서 리뷰로 돌아올 때, 재개 시, 그리고 기존 승인을 재사용하기 전. unit 마다 돌지 않으며 unit 의 targeted test 와 최종 `TEST_CMD`/`LINT_CMD` 는 그대로다. 과거 통과 기록으로 검사를 건너뛰지 않는다(성공 캐시 없음).
+**실행 시점**: 리뷰어를 부르기 직전마다 한 번 실행한다. 모든 구현 단위가 끝난 뒤 첫 리뷰 전, 수정자(Fixer) 뒤 다음 리뷰 전, 다른 수정 경로(verify 실패의 워커 수정·review-gap 워커)에서 리뷰로 돌아올 때, 재개 시, 기존 승인을 재사용하기 전이 여기에 해당한다. unit 마다 돌지 않으며 unit 의 targeted test 와 최종 `TEST_CMD`/`LINT_CMD` 는 그대로다. 과거 통과 기록으로 검사를 건너뛰지 않는다(성공 캐시 없음).
 
 **결과와 복구**
 
@@ -46,7 +46,7 @@ case $? in 0) exit 0;; 2) exit 1;; *) exit 3;; esac
 - 수정 턴이 도중에 끊겼거나(러너 강제 종료) 범위 위반으로 멈춘 뒤 그대로 재실행하면, 검사·모델 호출 전에 그 턴부터 판정한다. 범위 밖 변경이 남아 있으면 다시 `SCOPE_VIOLATION`, 완료를 확인할 수 없는데 코드가 바뀌었으면 `WORKER_OUTCOME_UNCERTAIN`(호출 전 tree 로 되돌린 뒤 재실행), 미결정이 기록되기 전에 끊겼으면 그 질문을 다시 기록해 `UNDECIDED`. 끝난 수정 턴은 재실행으로 다시 확정돼도 한도를 한 번만 쓴다.
 - 실패 상태에서는 승인이 생기지 않으므로 verify, DONE, finalize 로 넘어갈 수 없다. 체크포인트나 `run-state.json` 을 지우거나 고쳐서 넘기지 않는다.
 
-진행 중인 피처가 있을 때 검사를 새로 켜거나 끄지 않는다(워커 세션 계약에 포함되어 다음 워커 호출이 `WORKER_SESSION_MISMATCH` 로 멈춘다). 실제 규칙 선정과 프로젝트 쪽 검사 스크립트 작성은 프로젝트의 몫이다.
+진행 중인 피처가 있을 때 검사를 새로 켜거나 끄지 않는다(워커 세션 계약에 포함되어 다음 워커 호출이 `WORKER_SESSION_MISMATCH` 로 멈춘다).
 
 ## 검증 게이트: Unit 정적 검사, 위험도별 추가 검증, DONE 사후 분석 (선택)
 
@@ -142,6 +142,30 @@ printf '{"risk_level":"%s","checks":%s}\n' "$level" "$checks" > "$RISK_VERIFY_RE
 - 위험도 검증의 결과 JSON 은 형식(`checks[].name`, `status` PASS/FAIL/SKIPPED, `reasons[]` 문자열)과 종료 코드의 일관성을 검사한다: `checks` 에 FAIL 이 있는데 exit 0 이면 통과로 보지 않고 `RISK_VERIFY_ERROR`(`RESULT_INCONSISTENT`)로 처리한다.
 - 위반 하나는 워커 수정 턴 하나를 쓴다(unit 한도·verify 한도 공유). 검사가 엄격할수록 리뷰어가 볼 위반은 줄지만 수정 턴과 `*_RETRIES_EXHAUSTED` 중단은 늘 수 있다.
 - 위험도 판정의 정확도는 프로젝트 명령에 달려 있다. 스킬은 결과 JSON 의 형식과 UNKNOWN 처리만 강제한다.
+
+## 계약 작성 계획과 프로젝트 계약 preflight
+
+잘못된 구현 계약이 워커까지 내려가기 전에 걸러 내는 장치다. 구조 검사와 계약 작성 계획은 항상 동작하고, preflight 는 선택이다.
+
+- **구조 검사(항상)**: 러너는 구현 계약 초안을 받을 때 파일 연산(`CREATE`/`MODIFY`, 삭제는 거부), 결정이 요구하는 변경 경로, 위임 결정의 소유 unit 을 실제 작업 트리와 unit 에 대조한다. 틀리면 검증자와 워커를 부르기 전에 `CONTRACT_DRAFT_INVALID` 로 돌아온다. 업데이트 전에 구현 계약을 수용한 피처는 이전 형식의 규칙으로 계속된다.
+- **계약 작성 계획(항상)**: 구현 계약을 쓰거나 고치는 반환마다 `.agent-work/contract-plan.json` 에 실제로 도는 검사와 시점, 선언된 정책 경로, 역할별 허용 연산을 적고 그 경로를 알린다. 안내일 뿐 판정이 아니다.
+  - 검사가 읽는 규칙 파일은 `LINT_POLICY_PATHS="config/lint-rules.yml"` 처럼 선언한다(`TEST_POLICY_PATHS`, `LINT_POLICY_PATHS`, `FAST_CHECK_POLICY_PATHS`, `RISK_VERIFY_POLICY_PATHS`). 선언이 없으면 명령 문자열에서 추측하지 않고 `unknown` 으로 적는다.
+- **프로젝트 계약 preflight(선택)**: 구조 검사를 통과한 구현 계약을 수용하기 직전에 프로젝트 명령을 한 번 실행한다. unit, 리뷰, 최종 검증에서는 돌지 않는다.
+
+```bash
+CONTRACT_PREFLIGHT_CMD="scripts/contract-preflight.sh"   # 피처 worktree 루트에서 실행된다
+CONTRACT_PREFLIGHT_TIMEOUT_SEC=120                        # 제한 시간(초). 넘으면 실행 오류
+```
+
+| 항목 | 내용 |
+|---|---|
+| 입력 환경 변수 | `CONTRACT_PREFLIGHT_CONTRACT`(후보 계약 JSON), `CONTRACT_PREFLIGHT_BASE_TREE`(변경 연산의 기준 git tree), `CONTRACT_PREFLIGHT_PLAN`(계약 작성 계획), `CONTRACT_PREFLIGHT_ROOT`(worktree 루트) |
+| 결과 | `CONTRACT_PREFLIGHT_RESULT` 경로에 `{"version":1,"items":[{"status":"PASS\|FAIL\|UNKNOWN","code":"…","message":"…","record_id":"DEC-003","path":"src/x","check":"FAST_CHECK_CMD"}]}` 를 항상 쓴다. FAIL 과 UNKNOWN 은 `record_id` 나 `path` 중 하나가 필수다 |
+| exit 0 | 계약 오류 없음. UNKNOWN 항목이 있으면 수용하되 통과가 아니라 `UNKNOWN` 으로 기록한다 |
+| exit 1 | 계약 오류. FAIL 항목마다 `CONTRACT_PREFLIGHT_VIOLATION` 진단을 내고 후보를 거부한다 |
+| 그 외 | 다른 종료 코드, 타임아웃, 결과 누락이나 모순, 소스·git index 변경은 `CONTRACT_PREFLIGHT_ERROR` 로 멈추고 수용하지 않는다. 바뀐 파일은 원복하지 않는다 |
+
+`--contract-impact` 는 이 명령을 실행하지 않고 `NOT RUN` 이나 `SKIPPED` 로만 보여 준다. 설정 줄이 없는 기존 `config.sh` 는 빈 값과 같게 동작한다. 상세 계약: `references/pipeline-contracts.md` 의 "계약 작성 계획", "프로젝트 계약 preflight".
 
 ## 검사 계획 사전 전달과 검사 진단 요약
 

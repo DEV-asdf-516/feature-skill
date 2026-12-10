@@ -93,7 +93,7 @@ skill_reference_items() { # run-log
   local line
   line="$(grep '^\[SKILL REFERENCE\]' "$1" | tail -1)"
   [ -n "$line" ] || return 0
-  line="${line#*디스크에서 다시): }"; line="${line#*때만 읽는다: }"; line="${line%% || \[CONVENTIONS\]*}"; line="${line%% — 줄 범위가 있는 항목은*}"
+  line="${line#*디스크에서 다시): }"; line="${line#*때만 읽는다: }"; line="${line%% || \[*}"; line="${line%% — 줄 범위가 있는 항목은*}"
   printf '%s\n' "${line//' , '/$'\n'}"
 }
 skill_reference_bytes() { # run-log — 항목별 대상 bytes 의 합(범위는 그 줄들, 경로만 있으면 파일 전체)
@@ -199,6 +199,8 @@ EOS
       chmod +x "$bin/feature-contract-mjs"; CONTRACT_FIXTURE_BIN="$bin/feature-contract-mjs"
     fi
     source "$PROJECT_SRC/tests/contract-fixture.sh"
+    # 비교하는 스킬 사본이 아는 계약 버전으로 만든다 — 기준 사본은 버전 2 를 모를 수 있다
+    if contract_fixture_skill_has_v2 "$repo/.claude/skills/feature"; then CONTRACT_FIXTURE_SCHEMA_VERSION=2; else CONTRACT_FIXTURE_SCHEMA_VERSION=1; fi
     REVIEW_BASIS_REF="contract:IMP-001"; FIXER_RECORD="echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/u01.txt:L2\"}' >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl"
     printf '{"feature":"delivery-compare"}\n' > .agent-work/feature.json; export CONTRACT_FEATURE_ID=delivery-compare
     local ev='def f($p; $a; $b): {kind:"FACT", path:$p, start_line:$a, end_line:$b, fact:"Referenced code."};'

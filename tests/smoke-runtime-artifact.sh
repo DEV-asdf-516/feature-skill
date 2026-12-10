@@ -37,10 +37,10 @@ for name in feature-contract feature-codex-app-server; do
   jq -e --arg k "$name" --slurpfile m "$MANIFEST" '.kind == $k and .abi == $m[0].abi and .generation == $m[0].generation' <<< "$out" > /dev/null \
     && ok "R1: $name kind·abi·generation 이 manifest 와 같음" || fail "R1: $name 자기 기술이 manifest 와 다름: $out"
   case "$name" in
-    feature-contract) want='{"kind":"feature-contract","abi":1,"generation":1,"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0","codec":{"crate":"toon-format","version":"0.7.0"}}'
+    feature-contract) want='{"kind":"feature-contract","abi":1,"generation":2,"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0","codec":{"crate":"toon-format","version":"0.7.0"},"contract_schema_versions":[1,2]}'
       jq -e --slurpfile m "$MANIFEST" '.codec.crate == $m[0].codec.crate and .codec.version == $m[0].codec.version' <<< "$out" > /dev/null \
         && ok "R1: feature-contract codec 이 manifest 의 codec 과 같음" || fail "R1: feature-contract codec 이 manifest 와 다름: $out";;
-    *) want='{"kind":"feature-codex-app-server","abi":1,"generation":1,"hook_gate":3,"record_version":1,"runtime_version":"1"}';;
+    *) want='{"kind":"feature-codex-app-server","abi":1,"generation":2,"hook_gate":3,"record_version":1,"runtime_version":"1"}';;
   esac
   [ "$out" = "$want" ] && ok "R1: $name 출력 바이트가 계약과 같음" || fail "R1: $name 출력 '$out' ≠ '$want'"
 done
@@ -92,15 +92,15 @@ d="$(fresh size)"; set_manifest "$d" '.binaries["feature-contract"].size += 1'; 
 case "$(uname -m)" in arm64|aarch64) other=x86_64-unknown-linux-gnu;; *) other=aarch64-apple-darwin;; esac
 d="$(fresh arch)"; set_manifest "$d" '.target = $t' --arg t "$other"; expect "다른 OS/arch manifest($other)" "$d" target
 d="$(fresh m-abi)"; set_manifest "$d" '.abi = 2'; expect "manifest abi 2" "$d" abi
-d="$(fresh m-gen)"; set_manifest "$d" '.generation = 2'; expect "manifest generation 2" "$d" generation
+d="$(fresh m-gen)"; set_manifest "$d" '.generation = 1'; expect "manifest generation 1(이전 세대)" "$d" generation
 d="$(fresh no-rustc)"; set_manifest "$d" 'del(.rustc)'; expect "manifest rustc 없음" "$d" manifest
 d="$(fresh no-codec)"; set_manifest "$d" 'del(.codec)'; expect "manifest codec 출처 없음" "$d" manifest
 d="$(fresh bad-codec-sum)"; set_manifest "$d" '.codec.checksum = "xyz"'; expect "manifest codec checksum 형식 오류" "$d" manifest
 d="$(fresh bad-codec-lic)"; set_manifest "$d" '.codec.license = 1'; expect "manifest codec license 형식 오류" "$d" manifest
 d="$(fresh info-fail)"; stub "$d" feature-contract '' 3; expect "--runtime-info 실패" "$d" runtime-info
-d="$(fresh kind)"; stub "$d" feature-codex-app-server '{"kind":"feature-contract","abi":1,"generation":1}'; expect "다른 kind stub" "$d" kind
-d="$(fresh abi)"; stub "$d" feature-contract '{"kind":"feature-contract","abi":2,"generation":1}'; expect "abi 2 stub" "$d" abi
-d="$(fresh gen)"; stub "$d" feature-codex-app-server '{"kind":"feature-codex-app-server","abi":1,"generation":2}'; expect "generation 2 stub" "$d" generation
+d="$(fresh kind)"; stub "$d" feature-codex-app-server '{"kind":"feature-contract","abi":1,"generation":2}'; expect "다른 kind stub" "$d" kind
+d="$(fresh abi)"; stub "$d" feature-contract '{"kind":"feature-contract","abi":2,"generation":2}'; expect "abi 2 stub" "$d" abi
+d="$(fresh gen)"; stub "$d" feature-codex-app-server '{"kind":"feature-codex-app-server","abi":1,"generation":1}'; expect "generation 1 stub(이전 세대)" "$d" generation
 
 # ---- R7. 한 프로세스 안의 재검증 — 통과는 경로가 아니라 내용에 묶인다(같은 inode 를 바꾼 경우·교체한 경우 모두 다시 검사)
 R7_SKILL="$WORK/r7-skill"; mkdir -p "$R7_SKILL/bin" && cp -p "$RT"/* "$R7_SKILL/bin/"
@@ -178,7 +178,7 @@ printf 'X' | dd of="$G0_SKILL/bin/feature-contract" bs=1 seek=100 conv=notrunc 2
 chmod -x "$G0_SKILL/bin/feature-codex-app-server"; g0_expect "실행 권한 없는 feature-codex-app-server" executable
 set_manifest "$G0_SKILL/bin" '.target = $t' --arg t "$other"; g0_expect "다른 arch manifest($other)" target
 stub "$G0_SKILL/bin" feature-contract '{"kind":"feature-contract","abi":1,"generation":0}'; g0_expect "새 scripts/ + 다른 세대를 보고하는 바이너리" generation
-sed -i.bak 's/^FEATURE_RUNTIME_GENERATION=.*/FEATURE_RUNTIME_GENERATION=2/' "$G0_SKILL/scripts/lib/runtime-artifact.sh"; g0_expect "다른 세대를 기대하는 scripts/ + 새 바이너리" generation
+sed -i.bak 's/^FEATURE_RUNTIME_GENERATION=.*/FEATURE_RUNTIME_GENERATION=1/' "$G0_SKILL/scripts/lib/runtime-artifact.sh"; g0_expect "다른 세대를 기대하는 scripts/ + 새 바이너리" generation
 [ ! -s "$WORK/g0/calls" ] && ok "R6: 모델 CLI·node 호출 0회" || fail "R6: 모델 CLI 또는 node 가 호출됨: $(cat "$WORK/g0/calls")"
 
 echo "----"

@@ -96,7 +96,7 @@ check_fix_pending_resolve() {
           doc_gap_record_worker "$result" "" "" "$after" || env_error "doc-gap-resume.json 기록 실패(빠른 검사 수정 턴 $tag 의 미결정 복구)"
           check_fix_pending_close UNDECIDED
           log "직전 빠른 검사 수정 턴($tag)의 미결정이 체크포인트 없이 남아 있었다 — 결과 JSON 에서 다시 기록했다. 사용자 결정 필요:"; doc_gap_report
-          stop_need_user UNDECIDED "빠른 검사 수정 턴($tag) 워커의 undecided 항목(중단된 실행에서 복구)을 사용자에게 질문 → 답을 원장(decisions.jsonl)에 USER_DECISION(scope impl, link {kind WORKER_GAP, key <gap key>}) 한 줄로 붙이고 → 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 key 를 넣은 초안(--contract-draft)을 수용 → 재실행(검증자·디자이너 없이 검사 → 수정 턴 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — scope=design 결정과 request amendment·design 절 변경으로 기록한다. 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")')";;
+          stop_need_user UNDECIDED "빠른 검사 수정 턴($tag) 워커의 undecided 항목(중단된 실행에서 복구)을 사용자에게 질문 → 답을 --record-decision 으로 원장(decisions.jsonl)에 기록하고(명령과 입력은 이 안내 끝에 있다) → 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 key 를 넣은 초안(--contract-draft)을 수용 → 재실행(검증자·디자이너 없이 검사 → 수정 턴 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — scope=design 결정과 request amendment·design 절 변경으로 기록한다. 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")'). $(decision_record_guide DOC_GAP)";;
       esac
     fi
   fi

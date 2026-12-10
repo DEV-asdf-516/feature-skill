@@ -234,6 +234,10 @@ if ! grep -q '^UNIT_CHECK_CMD=' "$TARGET_SKILL_DIR/config.sh" || ! grep -q '^RIS
   echo "[INFO] 선택 기능 'Unit 정적 검사'·'위험도별 추가 검증' 미설정: $TARGET_SKILL_DIR/config.sh 에 UNIT_CHECK_CMD / RISK_VERIFY_CMD 줄이 없습니다 — 지금 그대로 동작합니다(검사 생략, 기존 설정 변경 없음)."
   echo "       쓰려면 config.sh.new 의 'Unit 정적 검사 (선택)'·'위험도별 추가 검증 (선택)' 블록을 사용자 설정 영역에 옮겨 적으세요. (README '검증 게이트')"
 fi
+if ! grep -q '^CONTRACT_PREFLIGHT_CMD=' "$TARGET_SKILL_DIR/config.sh"; then
+  echo "[INFO] 선택 기능 '프로젝트 계약 preflight' 미설정: $TARGET_SKILL_DIR/config.sh 에 CONTRACT_PREFLIGHT_CMD 줄이 없습니다 — 지금 그대로 동작합니다(검사 생략, 기존 설정 변경 없음)."
+  echo "       쓰려면 config.sh.new 의 '프로젝트 계약 preflight (선택)' 블록을 사용자 설정 영역에 옮겨 적으세요. (README '계약 작성 계획 · 프로젝트 계약 preflight')"
+fi
 
 # ---------- 2. Claude 훅 스크립트 + core_rules.md ----------
 # 훅 스크립트도 프로젝트별로 커스터마이즈될 수 있어 기존 파일은 보존한다.

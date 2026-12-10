@@ -25,6 +25,7 @@ set -u
 unset NTFY_TOPIC NTFY_TOKEN
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/tests/runtime-fixture.sh"
+source "$ROOT/tests/contract-fixture.sh"
 REF_DIR="$ROOT/tests/reference-js/e596faf"
 REF="$REF_DIR/scripts/feature-contract.mjs"
 RUST="$FEATURE_SMOKE_RUNTIME_DIR/feature-contract"
@@ -262,7 +263,9 @@ echo "ok: P4 smoke-feature-contract C2~C10 fc 호출 $n_dual 건 비교"
 # ---- P5. 직접 심은 반례 — ownership·refs·stale·journal·diff 경계, 미지원 키워드 스키마 사본
 F="$WORK/fx"; WT5="$F/wt"; mkdir -p "$WT5/docs" "$WT5/src"
 printf 'line one\nline two\n' > "$WT5/docs/order-spec.md"; printf 'a\nb\nc\n' > "$WT5/src/a.js"
-node "$REF" decode "$ROOT/.claude/skills/feature/templates/feature-contract.toon" > "$F/impl.json" || fail "P5: 템플릿 decode 실패"
+# 기준 JS 는 버전 1 만 안다 — 템플릿에서 만드는 P5·P7 문서는 버전 1 로 줄여 비교한다
+node "$REF" decode "$ROOT/.claude/skills/feature/templates/feature-contract.toon" > "$F/template.json" || fail "P5: 템플릿 decode 실패"
+jq "$CONTRACT_FIXTURE_TO_V1" "$F/template.json" > "$F/impl.json" || fail "P5: 템플릿의 버전 1 축소 실패"
 jq 'del(.implementation, .approach, .units) | .stage = "DESIGN"' "$F/impl.json" > "$F/design.json"
 cat > "$F/journal.jsonl" <<'EOF'
 {"type":"USER_DECISION","id":"UD-001","scope":"design","question":"q1","answer":"a1","source":{"kind":"ASK_USER_QUESTION"},"recorded_at":"2026-01-15T10:00:00+09:00"}

@@ -10,6 +10,7 @@
 # 사례:
 #   U1. 종단 피처 — JS 시절에 검증자×2·워커 unit 2개·리뷰어 R1 까지 끝나고 native 수정자 요청이 발행·캡처된 피처를 Rust 로 재실행:
 #       합의·unit·리뷰 체크포인트를 다시 돌리지 않고(Codex turn 0회 추가), 업그레이드 전 요청은 NATIVE_STALE_REQUEST 로 멈추며 요청의 지문은 다시 쓰지 않는다.
+#       그 요청을 버린 뒤 새 런타임이 버전 1 계약 위에 발행한 요청은 재실행에도 이어지고 결과를 수용해 DONE 으로 끝난다.
 #   U2. 호출 기록 — JS 런타임이 남긴 ACCEPTED(세션 원장 NEW)·CONSUMED(수용 중단: 스테이징 원장)·UNKNOWN·RUNNING·SEND_UNCONFIRMED·RESULT_READY·PREPARED 기록과
 #       JS 시절 사전 검사 캐시를 Rust 로: ACCEPTED 는 같은 thread 로 재개(RESUME), 수용 중단은 확정, 불명 셋은 CODEX_TURN_UNCERTAIN(재전송 0),
 #       RESULT_READY 는 새 turn 없이 결과 사용, PREPARED 는 진행, reconcile 은 JS 가 쓴 불명 기록을 turn/start 없이 복구, 캐시는 다시 만든다.
@@ -89,6 +90,8 @@ git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baselin
 mkdir -p .agent-work/reviews
 js_era "$SKILL"
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+# 이전 런타임이 남긴 피처는 버전 1 계약이다. 기준 JS 는 새 check 옵션을 모르므로 첫 정본은 contract_fixture_accept 가 '이미 수용된 계약'으로 심는다
+export CONTRACT_FIXTURE_SCHEMA_VERSION=1
 FID=smoke-runtime-upgrade
 printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
 export CONTRACT_FEATURE_ID="$FID"
@@ -113,7 +116,7 @@ req_get() { jq -r "$1" "$(req_file)"; }
 turns() { grep -c '^rpc turn/start ' "$FAKE_LOG" || true; }
 MAIN_TR="$TMP/transcripts/main-sess-main.jsonl"; : > "$MAIN_TR"
 sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) — tests/smoke-codex-app-server-pipeline.sh 와 같은 훅 입력·전사 모양
-  local req report="$1" out prompt aid tr model effort tu="toolu_sim_1"
+  local req report="$1" out prompt aid tr model effort tu="toolu_sim_$RANDOM"
   req="$(req_file)"
   out="$(jq -n --arg t "$(jq -r '.agent_definition' "$req")" --arg p "$(jq -r '.dispatch_line' "$req")" --arg tu "$tu" --arg tp "$MAIN_TR" \
     '{hook_event_name:"PreToolUse", session_id:"sess-main", transcript_path:$tp, tool_name:"Agent", tool_use_id:$tu, tool_input:{subagent_type:$t, description:"sim", prompt:$p}}' | "$HOOK")"
@@ -158,6 +161,19 @@ grep -q 'NATIVE_STALE_REQUEST' "$TMP/run.log" || fail "U1: 업그레이드 전 n
 [ ! -s "$CLI_LOG" ] && ! grep -q '^EXEC ' "$FAKE_LOG" || fail "U1: claude CLI 또는 codex exec 가 불림"
 [ "$(wc -l < "$TMP/js-calls")" = "$js_before" ] || fail "U1: 업그레이드 뒤에도 기준 JS 가 실행됨"
 pass "U1: JS 시절 피처 — Rust 로 올린 뒤 합의·unit·리뷰 체크포인트 재사용(Codex turn 추가 0), 정본·state 불변, 업그레이드 전 native 요청은 NATIVE_STALE_REQUEST(요청 지문 불변)"
+
+# 사용자가 수정자의 변경을 되돌리고 낡은 요청을 버린 뒤: 새 런타임이 버전 1 계약 위에 발행한 요청은 결과 없이 다시 실행해도 같은 요청이고, 결과가 오면 그대로 수용된다
+sed '$d' src/a.txt > "$TMP/a.txt" && cp "$TMP/a.txt" src/a.txt
+mv .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl "$TMP/stale-dispositions.jsonl"
+bash "$SKILL/scripts/native-agent-bridge.sh" discard "$(jq -r .request_id <<< "$req_keep")" > "$TMP/discard.log" 2>&1 || fail "U1: 낡은 요청 discard 실패: $(tail -5 "$TMP/discard.log")"
+run; [ "$RC" = 42 ] || fail "U1: discard 뒤 새 수정자 요청(exit 42)이 아님 (rc $RC)"
+new_id="$(req_get .request_id)"; run
+[ "$RC" = 42 ] && [ "$(req_get .request_id)" = "$new_id" ] && [ "$(turns)" -eq 5 ] || fail "U1: 대기 중인 같은 런타임의 요청이 이어지지 않음 (rc $RC, $new_id → $(req_get .request_id), turn $(turns))"
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; echo '{\"issue_id\":\"R-01\",\"disposition\":\"ACCEPT\",\"reason\":\"src/a.txt:L3\"}' >> .agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl" sim_agent "수정했다." \
+  || fail "U1: 업그레이드 뒤 수정자 dispatch 실패"
+run; [ "$RC" = 0 ] && [ "$(turns)" -eq 6 ] && [ "$(jq .schema_version .agent-work/feature-contract.json)" = 1 ] \
+  || fail "U1: 버전 1 피처가 같은 런타임의 요청 결과를 수용하고 리뷰어 1회로 끝나지 않음 (rc $RC, turn $(turns))"
+pass "U1: 버전 1 계약 위의 대기 요청 — 같은 런타임이 발행한 요청은 재실행에도 유지되고 결과 수용 뒤 리뷰어 turn 1회로 DONE, 계약은 버전 1 그대로"
 
 # ================= U2. 호출 기록 =================
 REPO2="$TMP/repo2"; new_repo "$REPO2"
@@ -225,7 +241,7 @@ run3() { (cd "$SRC3" && bash "$SKILL3/scripts/feature-run.sh" --feature f3) > "$
 js_era "$SKILL3"
 [ "$(run3)" = 3 ] || fail "U3: JS 시절 피처 worktree 준비 실패: $(tail -5 "$TMP/run3.log")"
 ( cd "$WT3" && CONTRACT_FIXTURE_BIN="$SKILL3/bin/feature-contract" contract_fixture_impl "$WT3" f3 "01-core:src/a.txt:tests/a-test.sh" \
-  && source "$SKILL3/scripts/lib/bootstrap.sh" && contract_draft_accept f3 1 ) > "$TMP/u3.log" 2>&1 || fail "U3: JS 시절 정본 수용 실패: $(tail -5 "$TMP/u3.log")"
+  && source "$SKILL3/scripts/lib/bootstrap.sh" && contract_fixture_seed f3 ) > "$TMP/u3.log" 2>&1 || fail "U3: JS 시절 정본 수용 실패: $(tail -5 "$TMP/u3.log")"
 old_sha="$(shasum -a 256 < "$AW3/feature-contract.json" | cut -d' ' -f1)"
 jq '.design.contracts[0].statement = "A changed statement."' "$AW3/feature-contract.json" > "$TMP/u3-edit.json"
 "$SKILL3/bin/feature-contract" canon "$TMP/u3-edit.json" > "$AW3/feature-contract.json" && "$SKILL3/bin/feature-contract" encode "$TMP/u3-edit.json" > "$AW3/contract-draft.toon" \

@@ -1,7 +1,9 @@
 //! project, closure, evidence, payload, fingerprint-input, gap-sync and gap-keys-taken of
 //! feature-contract.mjs: the derived unit inputs and consensus inputs, byte for byte, over the
-//! journal reader, record locations and diff of the parent module.
+//! journal reader, record locations and diff of the parent module. decision-spread has no JS
+//! counterpart: it reports the same closure traversal per decision.
 
+use std::collections::VecDeque;
 use std::io::Read as _;
 
 use super::*;
@@ -180,49 +182,105 @@ fn records_by_id(c: &JsValue) -> HashMap<JsString, &JsValue> {
     by_id
 }
 
-/// closureIds: the unit's IMP, TST, dependency_refs and DECs over its IMPs, followed through every
-/// reference, plus the amendments that supersede or add a REQ of the closure.
-fn closure_ids(c: &JsValue, u: &JsValue) -> HashSet<JsString> {
+/// The closure traversal: the unit's IMP, TST, dependency_refs and DECs over its IMPs, followed breadth-first
+/// through every reference, plus the amendments that supersede or add a REQ of the closure. Each reached
+/// record maps to the record (or the unit) it was first reached from.
+fn closure_origins(c: &JsValue, u: &JsValue) -> HashMap<JsString, JsString> {
     let by_id = records_by_id(c);
     let own = ids_of(std::iter::once(u), "implementation_refs");
-    let mut queue: Vec<JsString> = ["implementation_refs", "test_refs", "dependency_refs"]
-        .iter()
-        .flat_map(|f| list(get(Some(u), f)).iter().map(|v| tostr(Some(v))))
-        .collect();
-    queue.extend(
-        section_records(c, "approach", Some("decisions"))
+    let mut queue: VecDeque<(JsString, JsString)> =
+        ["implementation_refs", "test_refs", "dependency_refs"]
             .iter()
-            .filter(|dec| {
-                list(get(Some(dec), "implementation_refs"))
-                    .iter()
-                    .any(|id| own.contains(&tostr(Some(id))))
-            })
-            .map(id_of),
-    );
-    let mut ids = HashSet::new();
-    while let Some(id) = queue.pop() {
-        if !ids.contains(&id)
+            .flat_map(|f| list(get(Some(u), f)))
+            .map(|v| (tostr(Some(v)), id_of(u)))
+            .collect();
+    for dec in section_records(c, "approach", Some("decisions")) {
+        let covered = list(get(Some(dec), "implementation_refs"))
+            .iter()
+            .map(|id| tostr(Some(id)))
+            .find(|id| own.contains(id));
+        queue.extend(covered.map(|imp| (id_of(dec), imp)));
+    }
+    let mut origins: HashMap<JsString, JsString> = HashMap::new();
+    while let Some((id, from)) = queue.pop_front() {
+        if !origins.contains_key(&id)
             && let Some(r) = by_id.get(&id)
         {
-            queue.extend(refs_of(r).into_iter().map(|(_, x)| x));
-            ids.insert(id);
+            queue.extend(refs_of(r).into_iter().map(|(_, x)| (x, id.clone())));
+            origins.insert(id, from);
         }
         if queue.is_empty() {
-            queue.extend(
-                section_records(c, "request", Some("amendments"))
+            for a in section_records(c, "request", Some("amendments")) {
+                let touched = ["supersedes", "adds"]
                     .iter()
-                    .filter(|a| {
-                        !ids.contains(&id_of(a))
-                            && ["supersedes", "adds"]
-                                .iter()
-                                .flat_map(|f| list(get(Some(a), f)))
-                                .any(|r| ids.contains(&tostr(Some(r))))
-                    })
-                    .map(id_of),
-            );
+                    .flat_map(|f| list(get(Some(a), f)))
+                    .map(|r| tostr(Some(r)))
+                    .find(|r| origins.contains_key(r));
+                if !origins.contains_key(&id_of(a)) {
+                    queue.extend(touched.map(|req| (id_of(a), req)));
+                }
+            }
         }
     }
-    ids
+    origins
+}
+
+/// closureIds: the records of the closure traversal.
+fn closure_ids(c: &JsValue, u: &JsValue) -> HashSet<JsString> {
+    closure_origins(c, u).into_keys().collect()
+}
+
+/// decision-spread: per decision the units that own one of its IMPs (direct), the other units whose closure
+/// holds it with one reference path (transitive), and the IMPs of other units it links to each direct unit.
+fn decision_spread(c: &JsValue) -> JsValue {
+    let units = list(get(Some(c), "units"));
+    let closures: Vec<HashMap<JsString, JsString>> =
+        units.iter().map(|u| closure_origins(c, u)).collect();
+    let spread_of = |dec: &JsValue| {
+        let did = id_of(dec);
+        let refs: Vec<JsString> = list(get(Some(dec), "implementation_refs"))
+            .iter()
+            .map(|id| tostr(Some(id)))
+            .collect();
+        let (mut direct, mut transitive, mut linked) = (Vec::new(), Vec::new(), Vec::new());
+        for (u, origins) in units.iter().zip(&closures) {
+            let uid = id_of(u);
+            let own = ids_of(std::iter::once(u), "implementation_refs");
+            if refs.iter().any(|r| own.contains(r)) {
+                let foreign: Vec<JsString> =
+                    refs.iter().filter(|r| !own.contains(r)).cloned().collect();
+                if !foreign.is_empty() {
+                    linked.push(obj(vec![
+                        ("unit", JsValue::String(uid.clone())),
+                        ("ids", strings(foreign)),
+                    ]));
+                }
+                direct.push(uid);
+            } else if origins.contains_key(&did) {
+                let mut path = vec![did.clone()];
+                while let Some(from) = path.last().and_then(|id| origins.get(id)) {
+                    path.push(from.clone());
+                }
+                path.reverse();
+                transitive.push(obj(vec![
+                    ("unit", JsValue::String(uid)),
+                    ("path", strings(path)),
+                ]));
+            }
+        }
+        obj(vec![
+            ("id", JsValue::String(did)),
+            ("mode", JsValue::String(tostr(get(Some(dec), "mode")))),
+            ("direct_units", strings(direct)),
+            ("transitive_units", JsValue::Array(transitive)),
+            ("linked_points", JsValue::Array(linked)),
+        ])
+    };
+    let decisions = section_records(c, "approach", Some("decisions"));
+    obj(vec![(
+        "decisions",
+        JsValue::Array(decisions.iter().map(spread_of).collect()),
+    )])
 }
 
 /// closureRecords: closure records in contract order with the section array each comes from.
@@ -985,6 +1043,16 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> 
             let unit = (!opts.flag("all")).then(|| unit_arg(&opts));
             let found = evidence_candidates(&c, unit.as_ref())?;
             Ok(format!("{}\n", stringify(&found, None).to_utf8_lossy()).into_bytes())
+        }
+        "decision-spread" => {
+            let file = one_path(parse_args(args, &[])?.1, "decision-spread <contract.json>")?;
+            let c = read_contract_json(&file)?;
+            require_impl(&c, &load_schema(&skill_dir())?)?;
+            Ok(format!(
+                "{}\n",
+                stringify(&decision_spread(&c), None).to_utf8_lossy()
+            )
+            .into_bytes())
         }
         "gap-sync" => {
             let text = "gap-sync --base <doc-gap-contract-base.json> --gap-keys <k,...> [--journal <f>] <contract.json>";

@@ -1,6 +1,7 @@
 //! check, ownership, refs, journal and diff of feature-contract.mjs: schema validation against
 //! schemas/feature-contract.schema.json, the decisions.jsonl reader and every relation, evidence,
 //! ownership and reference rule, with the same rules, pointers, ids, stale marks and order.
+//! The rules that only version-2 contracts have live in checks/structure.rs.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -118,7 +119,7 @@ fn d(rule: &'static str, pointer: JsString, message: JsString, id: Option<&JsVal
         pointer,
         message,
         id: id.cloned(),
-        stale: false,
+        ..Diag::default()
     }
 }
 
@@ -275,6 +276,64 @@ fn env(message: impl Into<String>) -> Failure {
 struct Schema {
     root: JsValue,
     regex: Vec<(JsString, Regex)>,
+    /// The version-1 view of the same file; None on the view itself.
+    version_one: Option<Box<Schema>>,
+}
+
+impl Schema {
+    /// The schema a contract document is validated against: the version-1 view for a version-1 document, the file otherwise.
+    fn for_contract(&self, c: &JsValue) -> &Schema {
+        match &self.version_one {
+            Some(view) if is_version(c, 1.0) => view,
+            _ => self,
+        }
+    }
+}
+
+fn is_version(c: &JsValue, version: f64) -> bool {
+    matches!(get(Some(c), "schema_version"), Some(JsValue::Number(n)) if *n == version)
+}
+
+/// Rebuilds `v` with the value at `path` replaced by `edit`, or dropped when it returns None. A missing path changes nothing.
+fn edit_at(v: &JsValue, path: &[&str], edit: &dyn Fn(&JsValue) -> Option<JsValue>) -> JsValue {
+    let (JsValue::Object(o), [key, rest @ ..]) = (v, path) else {
+        return v.clone();
+    };
+    let mut out = JsObject::new();
+    for (k, item) in o.iter() {
+        let next = if *k != js(key) {
+            Some(item.clone())
+        } else if rest.is_empty() {
+            edit(item)
+        } else {
+            Some(edit_at(item, rest, edit))
+        };
+        if let Some(next) = next {
+            out.insert(k.clone(), next);
+        }
+    }
+    JsValue::Object(out)
+}
+
+/// The version-1 contract schema: the file without the fields, definitions and conditions that only version 2 has.
+fn version_one_view(root: &JsValue) -> JsValue {
+    let dropped: [&[&str]; 5] = [
+        &["$defs", "change_ref"],
+        &["$defs", "change", "properties", "operation"],
+        &["$defs", "decision", "properties", "change_refs"],
+        &["$defs", "decision", "if"],
+        &["$defs", "decision", "then"],
+    ];
+    let base = dropped
+        .iter()
+        .fold(root.clone(), |v, path| edit_at(&v, path, &|_| None));
+    let base = edit_at(&base, &["$defs", "change", "required"], &|v| {
+        let kept = list(Some(v)).iter().filter(|f| !is(Some(f), "operation"));
+        Some(JsValue::Array(kept.cloned().collect()))
+    });
+    edit_at(&base, &["properties", "schema_version", "const"], &|_| {
+        Some(JsValue::Number(1.0))
+    })
 }
 
 /// loadSchema: the run-time schema file with the supported keyword subset; anything else is an environment error.
@@ -291,9 +350,15 @@ fn load_schema(skill_dir: &Path) -> Result<Schema, Failure> {
         .map_err(|r| env(format!("schema {shown}: {}", r.message.to_utf8_lossy())))?;
     let mut regexes = Vec::new();
     walk_schema(&root, &root, &js(""), &shown, &mut regexes)?;
+    let version_one = Schema {
+        root: version_one_view(&root),
+        regex: regexes.clone(),
+        version_one: None,
+    };
     Ok(Schema {
         root,
         regex: regexes,
+        version_one: Some(Box::new(version_one)),
     })
 }
 
@@ -793,6 +858,14 @@ enum FileState {
     Outside,
 }
 
+/// What a path names in the worktree or the baseline tree. A symlink is a file, as in a git tree.
+#[derive(Clone, Copy, PartialEq)]
+enum TreeEntry {
+    Absent,
+    File,
+    Other,
+}
+
 struct Files {
     root: PathBuf,
     baseline: Option<String>,
@@ -862,6 +935,24 @@ impl Files {
         self.cache.insert(rel.to_string(), result.clone());
         Ok(result)
     }
+
+    /// The entry of any type at `rel`; state() reports only regular files.
+    fn entry(&self, rel: &str) -> Result<TreeEntry, Failure> {
+        let Some(base) = &self.baseline else {
+            return Ok(match std::fs::symlink_metadata(self.root.join(rel)) {
+                Err(_) => TreeEntry::Absent,
+                Ok(m) if m.is_dir() => TreeEntry::Other,
+                Ok(_) => TreeEntry::File,
+            });
+        };
+        let listing = self.git(&["ls-tree", "-z", base, "--", &format!(":(literal){rel}")])?;
+        let mode = listing.split(|&b| b == b' ').next().unwrap_or_default();
+        Ok(match mode {
+            b"" => TreeEntry::Absent,
+            b"100644" | b"100755" | b"120000" => TreeEntry::File,
+            _ => TreeEntry::Other,
+        })
+    }
 }
 
 fn canonical_path(p: &JsString, allow_trailing_slash: bool) -> bool {
@@ -892,6 +983,10 @@ struct CheckOpts {
     baseline_tree: Option<String>,
     journal: Option<OsString>,
     request_text: JsString,
+    /// The stored contract a candidate replaces, Null for a first contract; None leaves the version transition rule off.
+    before: Option<JsValue>,
+    /// Base tree of change operations; None falls back to baseline_tree, then the worktree.
+    operations_tree: Option<String>,
 }
 
 fn record_id_at(c: &JsValue, pointer: &JsString) -> Option<JsValue> {
@@ -936,6 +1031,7 @@ fn under(pointer: &JsString, section: &str) -> bool {
 }
 
 fn shape_diags(c: &JsValue, stage: &str, sc: &Schema) -> Vec<Diag> {
+    let sc = sc.for_contract(c);
     let mut content = Vec::new();
     validate(sc, c, &sc.root, &js(""), &mut content, "SHAPE_SCHEMA");
     placeholder_diags(
@@ -1056,6 +1152,31 @@ fn ids_of<'a>(records: impl Iterator<Item = &'a JsValue>, field: &str) -> HashSe
 
 fn id_of(r: &JsValue) -> JsString {
     tostr(get(Some(r), "id"))
+}
+
+/// Indexes of the units that list each id in `field`, in unit order.
+fn owners(units: &[JsValue], field: &str) -> HashMap<JsString, Vec<usize>> {
+    let mut owned: HashMap<JsString, Vec<usize>> = HashMap::new();
+    for (ui, u) in units.iter().enumerate() {
+        for id in list(get(Some(u), field)) {
+            owned.entry(tostr(Some(id))).or_default().push(ui);
+        }
+    }
+    owned
+}
+
+/// Whether a change covers `path`: the EXACT_FILE path itself, or a path below the NEW_FILE_ROOT.
+fn change_covers(ch: &JsValue, path: &JsString) -> bool {
+    let own = tostr(get(Some(ch), "path"));
+    if is(get(Some(ch), "kind"), "EXACT_FILE") {
+        return own == *path;
+    }
+    let base = if own.0.last() == Some(&u16::from(b'/')) {
+        JsString(own.0[..own.len() - 1].to_vec())
+    } else {
+        own
+    };
+    starts_with(path, &m!(base, "/"))
 }
 
 struct Rec<'a> {
@@ -1298,17 +1419,8 @@ fn relation_diags(
                 ));
             }
         }
-        let owners = |field: &str| {
-            let mut owned: HashMap<JsString, Vec<usize>> = HashMap::new();
-            for (ui, u) in units.iter().enumerate() {
-                for id in list(get(Some(u), field)) {
-                    owned.entry(tostr(Some(id))).or_default().push(ui);
-                }
-            }
-            owned
-        };
-        let imp_owners = owners("implementation_refs");
-        let tst_owners = owners("test_refs");
+        let imp_owners = owners(units, "implementation_refs");
+        let tst_owners = owners(units, "test_refs");
         for (unowned, multi, base, arr, own) in [
             (
                 "TRACE_IMP_UNOWNED",
@@ -1653,19 +1765,7 @@ fn relation_diags(
                     .iter()
                     .filter(|p| imp_unit.get(&id_of(p)).is_some_and(|&owner| owner < ui))
                     .flat_map(|p| list(get(Some(p), "changes")).iter())
-                    .any(|ch| {
-                        let path = tostr(get(Some(ch), "path"));
-                        if is(get(Some(ch), "kind"), "EXACT_FILE") {
-                            path == cmd
-                        } else {
-                            let base = if path.0.last() == Some(&u16::from(b'/')) {
-                                JsString(path.0[..path.len() - 1].to_vec())
-                            } else {
-                                path
-                            };
-                            starts_with(&cmd, &m!(base, "/"))
-                        }
-                    });
+                    .any(|ch| change_covers(ch, &cmd));
                 if !earlier && !matches!(files.state(&cmd.to_utf8_lossy())?, FileState::Ok(_)) {
                     out.push(d(
                         "TEST_ARGV_PATH",
@@ -1691,7 +1791,8 @@ fn relation_diags(
     Ok(out)
 }
 
-/// checkContract: journal diagnostics, feature id, shape (stops here when any) and relation rules.
+/// checkContract: journal diagnostics, feature id, shape (stops here when any), relation rules, then the
+/// version transition and version-2 structural rules.
 fn check_contract(c: &JsValue, o: &CheckOpts, sc: &Schema) -> Result<Vec<Diag>, Failure> {
     let journal = match &o.journal {
         Some(file) => read_journal(&read_bytes(file)?, sc, None),
@@ -1733,6 +1834,13 @@ fn check_contract(c: &JsValue, o: &CheckOpts, sc: &Schema) -> Result<Vec<Diag>, 
         &mut files,
         input_files.as_mut(),
     )?);
+    if let Some(before) = &o.before {
+        out.extend(structure::version_diags(before, c));
+    }
+    if o.stage == "IMPL" && is_version(c, 2.0) {
+        let found = structure::structure_diags(c, o, &journal.records, &out)?;
+        out.extend(found);
+    }
     Ok(out)
 }
 
@@ -2434,7 +2542,7 @@ fn lossy(v: Option<&OsString>) -> Option<String> {
 pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> {
     match command {
         "check" => {
-            let text = "check --stage DESIGN|IMPL --feature-id <id> --worktree <dir> [--baseline-tree <sha>] [--journal <file>] [--request-txt <file>] [--stale-base <current.json>] <contract.json>";
+            let text = "check --stage DESIGN|IMPL --feature-id <id> --worktree <dir> [--baseline-tree <sha>] [--journal <file>] [--request-txt <file>] [--stale-base <current.json>] [--before <stored.json|->] [--operations-tree <tree>] <contract.json>";
             let (opts, rest) = parse_args(
                 args,
                 &[
@@ -2445,6 +2553,8 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> 
                     ("journal", false),
                     ("request-txt", false),
                     ("stale-base", false),
+                    ("before", false),
+                    ("operations-tree", false),
                 ],
             )?;
             let file = one_path(rest, text)?;
@@ -2479,6 +2589,11 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> 
                 baseline_tree: lossy(opts.truthy("baseline-tree")),
                 journal: opts.truthy("journal").cloned(),
                 request_text,
+                before: match opts.truthy("before") {
+                    Some(f) if f == "-" => Some(JsValue::Null),
+                    f => f.map(read_contract_json).transpose()?,
+                },
+                operations_tree: lossy(opts.truthy("operations-tree")),
             };
             let mut diags = check_contract(&c, &o, &sc)?;
             if let Some(base) = opts.truthy("stale-base") {
@@ -2661,3 +2776,52 @@ fn journal_command(args: &[OsString]) -> Result<Vec<u8>, Failure> {
 
 // Declared after the m! macro so the derived outputs can use it.
 pub(crate) mod derive;
+mod structure;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn without_descriptions(v: &JsValue) -> JsValue {
+        match v {
+            JsValue::Object(o) => {
+                let mut out = JsObject::new();
+                for (k, item) in o.iter() {
+                    if !(*k == js("description") && matches!(item, JsValue::String(_))) {
+                        out.insert(k.clone(), without_descriptions(item));
+                    }
+                }
+                JsValue::Object(out)
+            }
+            JsValue::Array(items) => {
+                JsValue::Array(items.iter().map(without_descriptions).collect())
+            }
+            _ => v.clone(),
+        }
+    }
+
+    /// Version-1 documents keep the frozen schema, including the order validation walks it in.
+    #[test]
+    fn version_one_view_equals_the_frozen_schema() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let read = |rel: &str| {
+            let file = repo.join(rel).join("schemas/feature-contract.schema.json");
+            let bytes = std::fs::read(&file).expect("schema file");
+            let rules = JsonRules {
+                syntax: "",
+                duplicate: "",
+                range: "",
+            };
+            let Ok(root) = parse_strict(&bytes, &rules) else {
+                panic!("{} does not parse", file.display());
+            };
+            root
+        };
+        let view = version_one_view(&read(".claude/skills/feature"));
+        let frozen = read("tests/reference-js/e596faf");
+        assert_eq!(
+            stringify(&without_descriptions(&view), None).to_utf8_lossy(),
+            stringify(&without_descriptions(&frozen), None).to_utf8_lossy()
+        );
+    }
+}

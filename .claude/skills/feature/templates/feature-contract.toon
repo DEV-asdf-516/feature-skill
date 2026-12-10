@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 feature_id: template-example
 stage: IMPL
 request:
@@ -73,9 +73,9 @@ implementation:
   points[2]:
     - id: IMP-001
       design_refs[1]: DES-001
-      changes[2]{kind,path,purpose}:
-        EXACT_FILE,src/orders/service.js,Call the credit check before saving.
-        EXACT_FILE,src/orders/credit.js,New credit check module.
+      changes[2]{kind,path,operation,purpose}:
+        EXACT_FILE,src/orders/service.js,MODIFY,Call the credit check before saving.
+        EXACT_FILE,src/orders/credit.js,CREATE,New credit check module.
       symbols[2]{path,name,action,signature}:
         src/orders/service.js,placeOrder,MODIFY,"placeOrder(customerId, items) -> Order"
         src/orders/credit.js,checkCredit,ADD,"checkCredit(customerId, total) -> void"
@@ -90,9 +90,9 @@ implementation:
       user_decision_refs[1]: UD-001
     - id: IMP-002
       design_refs[1]: DES-002
-      changes[2]{kind,path,purpose}:
-        EXACT_FILE,src/orders/service.js,Read the limit through the repository.
-        NEW_FILE_ROOT,tests/orders-fixtures/,Fixture files for order tests.
+      changes[2]{kind,path,operation,purpose}:
+        EXACT_FILE,src/orders/service.js,MODIFY,Read the limit through the repository.
+        NEW_FILE_ROOT,tests/orders-fixtures/,CREATE,Fixture files for order tests.
       symbols[1]{path,name,action}:
         src/orders/repository.js,findCreditLimit,USE
       responsibility: The repository stays the only reader of credit limits.
@@ -138,6 +138,9 @@ approach:
           Check the limit in the HTTP handler.,Every caller of placeOrder gets the check.,Call checkCredit from placeOrder.
       resolved_gap_refs[1]: 01-credit-check#1
       user_decision_refs[1]: UD-002
+      change_refs[2]{implementation_ref,path}:
+        IMP-001,src/orders/service.js
+        IMP-001,src/orders/credit.js
     - id: DEC-002
       implementation_refs[1]: IMP-002
       mode: DELEGATED

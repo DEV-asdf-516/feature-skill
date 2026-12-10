@@ -14,7 +14,7 @@
 #   expected 이슈 필드는 정확 일치(action, origin …) 또는 `<field>_any_of` 배열로 허용 집합을 준다.
 # Round 2 사례(08b·23b·24b): 한 consensus-loop 프로세스 안에서 Round 1(가짜 codex 가 prev-review.json 을 그대로 출력)
 #   → 가짜 디자이너(candidate 를 revised-input/contract.toon 으로 + disposition 파일을 decisions-round1.jsonl 로) → Round 2(실제 검증자) 로 진행한다.
-# 사례 입력은 input/{request.txt, contract.toon, decisions.jsonl} 이다 — contract.toon 을 초안으로 두고 러너의 수용 경로(contract_draft_accept)로 정본을 만든다.
+# 사례 입력은 input/{request.txt, contract.toon, decisions.jsonl} 이다 — contract.toon(버전 1)을 초안으로 두고 contract_fixture_accept 가 이전 런타임이 수용한 계약으로 검사해 심는다.
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

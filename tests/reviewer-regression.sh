@@ -14,7 +14,7 @@
 #   가짜 claude 가 Round 1 리뷰(prev-review.json)와 수정자(fixed/ 적용 + 수정자 disposition 파일에 decisions-round1.jsonl)를 대신한 뒤
 #   Round 2 만 실제 리뷰어가 돈다.
 # 계약 입력: .agent-work/{request.txt, contract.toon(feature_id reviewer-case), decisions.jsonl} 와 worker-result.json 만 적재한다 —
-#   contract.toon 을 초안으로 두고 러너의 수용 경로(contract_draft_accept)로 정본을 만든다. 구 .agent-work/*.md 는 남아 있지만 복사하지 않는다.
+#   contract.toon(버전 1)을 초안으로 두고 contract_fixture_accept 가 이전 런타임이 수용한 계약으로 검사해 심는다. 구 .agent-work/*.md 는 남아 있지만 복사하지 않는다.
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

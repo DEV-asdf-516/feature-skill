@@ -21,6 +21,7 @@
 #   C3.     TOON 표현·key 순서만 다른 초안 수용 → 정본 바이트 불변, 모든 unit CURRENT
 #   R18.    --contract-impact: 바뀐 레코드 ID/필드·되돌릴 원문(local.json)·사슬 보고, 원복 시 비용 없음(모델 0회·상태 불변)
 #   R18d/e. 미수용 초안 미리 보기 — 정본/초안 기준 분리, 초안 기준 = 실제 수용 뒤 판정(unit 고유 DEC, 공유 DES 의 간접 영향)
+#   R18f/g/h. 결정의 참조 확산(직접·전이 unit 과 경로), 거부된 초안의 진단 전체·확산·closure 가 바뀌는 완료 unit(잠정), 형식이 깨진 초안은 계산할 수 없음 — 모델 0회·상태 불변
 #   R10.    미결속 USER_DECISION 추가 → UNIT_CONTRACT_IMPACT_REQUIRED(모델 0회), 부분 확정 거부, R10e 지문 불일치·version 1 거부, 명시 확정 뒤 affected unit 만 재실행(그 [UNIT CONTRACT] 에 미결속 결정)
 #   R16.    done.json v1·위조 → 재사용 안 함, 명시 baseline 확정 뒤에만 진행. 검증·리뷰 계약 버전 변경 → 이전 PASS·APPROVE 무효
 # 리뷰 DOC_GAP·review-gap 워커와 unit drift 덮음(gap key 를 resolved_gap_refs 에 가진 DEC)의 종단 사례는 DOC_GAP 경로의 journal 전환(U05)과 함께 되살린다.
@@ -285,6 +286,11 @@ jq '.' "$TMP/contract.orig" > "$TMP/orig.json" && contract_accept "$TMP/orig.jso
 rc="$(preview)"; [ "$rc" -eq 0 ] && preview_has '다시 드는 모델 호출은 없다' || { cat "$TMP/impact.log"; fail "R18c: 계약을 원래대로 되돌렸는데 미리 보기가 비용 없음으로 돌아오지 않음"; }
 pass "R18: --contract-impact — 모델 0회·상태 불변으로 재합의 대상·재실행 unit·바뀐 레코드 ID/필드·사슬·closure 목록을 보고, 원복 시 비용 없음"
 
+preflight_on() { sed -i.bak "s|^CONTRACT_PREFLIGHT_CMD=.*|CONTRACT_PREFLIGHT_CMD=\"echo run >> $TMP/preflight.calls; exit 2\"|" "$CFG" && mv "$CFG.bak" "$TMP/side/config.bak"; }   # 실행되면 흔적을 남기고 오류로 끝나는 명령
+preflight_not_run() { # 이름 — 미리 보기가 NOT RUN 으로 표시하고 명령을 실행하지 않았다
+  preview_has '^  프로젝트 계약 preflight: NOT RUN' && ! preview_has 'preflight: \(PASS\|SKIPPED\)' && [ ! -e "$TMP/preflight.calls" ] && [ ! -e .agent-work/contract-preflight ] || { cat "$TMP/impact.log"; fail "$1: 설정된 preflight 가 NOT RUN 이 아니거나 미리 보기에서 실행됨"; }
+}
+
 # ===== R18d(goal 71 R24): 미수용 초안 — 정본 기준과 초안 기준을 나눠 보고하고, 초안 기준은 실제 수용과 같은 함수로 계산(정본·초안·상태 불변) =====
 jq '.approach.decisions[1].contract = "Local naming inside unit 02, reworded."' .agent-work/feature-contract.json > "$TMP/draft-only.json" \
   && contract_fixture_write "$TMP/repo" "$TMP/draft-only.json" || fail "R18d: 픽스처 — 초안 쓰기 실패"
@@ -297,17 +303,19 @@ printf '%s\n' "$canon_part" | grep -q '\[초안 있음\]' && printf '%s\n' "$can
   || { cat "$TMP/impact.log"; fail "R18d: 정본 기준 판정이 초안을 섞거나 초안 존재를 알리지 않음"; }
 printf '%s\n' "$draft_part" | grep -q 'impl: 무효' && printf '%s\n' "$draft_part" | grep -q '02-unit: 완료였지만 계약이 바뀌었다' && printf '%s\n' "$draft_part" | grep -q '바뀐 부분: DEC-002/contract' \
   || { cat "$TMP/impact.log"; fail "R18d: 초안 기준 판정이 실제 수용 뒤의 영향(impl 재합의·02 stale)을 보고하지 않음"; }
-# 실제 수용 뒤 일반 미리 보기와 같은 판정이어야 한다(미리 보기와 수용이 같은 함수)
+[ "$(sed -n 2p <<< "$draft_part")" = '  프로젝트 계약 preflight: SKIPPED — CONTRACT_PREFLIGHT_CMD 미설정(통과가 아니다)' ] || fail "R18d: 미설정 preflight 가 초안 기준 절의 둘째 줄에 SKIPPED 로 나오지 않음"
+# 실제 수용 뒤 일반 미리 보기와 같은 판정이어야 한다(미리 보기와 수용이 같은 함수 — 초안 기준 절의 제목과 preflight 줄은 뺀다)
 contract_fixture_accept "$TMP/repo" "$FID" 1 > /dev/null 2>&1 || fail "R18d: 초안 수용 실패"
 rc="$(preview)"; after_accept="$(sed '1d' "$TMP/impact.log")"
-[ "$(printf '%s\n' "$draft_part" | sed '1d')" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18d: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
+[ "$(printf '%s\n' "$draft_part" | sed '1,2d')" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18d: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
 pass "R18d(R24): 미수용 초안 — 정본 기준(유효·[초안 있음])과 초안 기준(impl 무효·02 stale·바뀐 DEC)을 분리, 초안 기준 = 실제 수용 뒤 판정, 정본·초안·상태·모델 불변"
 
 # ===== R18e(goal 71 R24): 여러 unit 이 공유하는 레코드를 바꾸는 미수용 초안 — 간접 영향 unit 만 stale, 무관 unit 은 완료 유지, 수용 뒤 판정과 같다 =====
 restore_rv
 jq '.design.contracts[4].statement = "Units 01 and 02 share the request envelope and its version."' .agent-work/feature-contract.json > "$TMP/draft-shared.json" \
   && contract_fixture_write "$TMP/repo" "$TMP/draft-shared.json" || fail "R18e: 픽스처 — 초안 쓰기 실패"
-sum3="$(state_sum)"; rc="$(preview)"
+preflight_on; sum3="$(state_sum)"; rc="$(preview)"; preflight_not_run R18e
+cp "$TMP/side/config.good.sh" "$CFG"
 [ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(state_sum)" = "$sum3" ] || { cat "$TMP/impact.log"; fail "R18e: 초안 미리 보기가 모델을 부르거나 상태를 바꿈(rc $rc)"; }
 draft_part="$(sed -n '/^■■ 미수용 초안 기준/,$p' "$TMP/impact.log")"
 printf '%s\n' "$draft_part" | grep -q '01-unit: 완료였지만 계약이 바뀌었다' && printf '%s\n' "$draft_part" | grep -q '02-unit: 완료였지만 계약이 바뀌었다' \
@@ -316,8 +324,52 @@ printf '%s\n' "$draft_part" | grep -q '01-unit: 완료였지만 계약이 바뀌
 contract_fixture_accept "$TMP/repo" "$FID" 1 > /dev/null 2>&1 || fail "R18e: 초안 수용 실패"
 [ "$(statuses)" = "01=STALE 02=STALE 03=CURRENT 04=CURRENT" ] || fail "R18e: 수용 뒤 상태가 미리 보기와 다름: $(statuses)"
 rc="$(preview)"; after_accept="$(sed '1d' "$TMP/impact.log")"
-[ "$(printf '%s\n' "$draft_part" | sed '1d')" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18e: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
+[ "$(printf '%s\n' "$draft_part" | sed '1,2d')" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18e: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
 pass "R18e(R24): 공유 레코드 초안 — 간접 영향 unit(01·02)만 stale, 무관 unit(03·04) 완료 유지, 초안 기준 = 수용 뒤 판정, 모델·상태 불변"
+
+# ===== R18f: 여러 unit 에 걸친 결정이 있는 초안 — 직접·전이 unit 과 참조 경로, 초안 기준 = 수용 뒤 판정 =====
+restore_rv
+rc="$(preview)"; [ "$rc" -eq 0 ] && [ "$(grep -c '^■ 결정의 참조 확산' "$TMP/impact.log")" -eq 1 ] && preview_has '없음 — 모든 결정이 한 unit 안에 있다' || { cat "$TMP/impact.log"; fail "R18f: 한 unit 안의 결정만 있는 정본의 확산 절이 '없음'이 아님"; }
+SHARED='.approach.decisions += [{id:"DEC-005", implementation_refs:["IMP-001","IMP-002"], mode:"REQUIRED", category:"CONCURRENCY", contract:"Both units keep one lock order.", basis_refs:["DES-005"], evidence:[], change_refs:[]}]
+  | .units[2].dependency_refs = ["DEC-005"]'
+SPREAD_LINE='  DEC-005 (REQUIRED): 직접 01-unit, 02-unit / 전이 03-unit (경로 03-unit → DEC-005) / 연결된 다른 unit 의 IMP 01-unit ← IMP-002, 02-unit ← IMP-001'
+jq "$SHARED" .agent-work/feature-contract.json > "$TMP/draft-spread.json" && contract_fixture_write "$TMP/repo" "$TMP/draft-spread.json" || fail "R18f: 픽스처 — 초안 쓰기 실패"
+sum4="$(state_sum)"; rc="$(preview)"
+draft_part="$(sed -n '/^■■ 미수용 초안 기준/,$p' "$TMP/impact.log")"
+[ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(state_sum)" = "$sum4" ] && [ "$(grep -cxF -- "$SPREAD_LINE" "$TMP/impact.log")" -eq 1 ] && grep -qxF -- "$SPREAD_LINE" <<< "$draft_part" && ! grep -qE 'DEC-00[1-4] \(' <<< "$draft_part" \
+  || { cat "$TMP/impact.log"; fail "R18f: 초안의 확산(DEC-005 만, 직접·전이·경로)이 초안 기준 절에만 보고되지 않거나 모델·상태가 바뀜(rc $rc)"; }
+contract_fixture_accept "$TMP/repo" "$FID" 1 > /dev/null 2>&1 || fail "R18f: 초안 수용 실패"
+rc="$(preview)"; after_accept="$(sed '1d' "$TMP/impact.log")"
+[ "$(sed '1,2d' <<< "$draft_part")" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18f: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
+pass "R18f: 여러 unit 에 걸친 결정만 직접·전이 unit·참조 경로와 함께 보고, 초안 기준 = 수용 뒤 판정, 모델·상태 불변"
+
+# ===== R18g: 완료 unit 하나(01)의 closure 를 바꾸면서 구조 오류가 있는 초안 — 진단 전체와 잠정 영향을 함께 보인다 =====
+fresh; touch "$MOCK_STATE/undecided-02"
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ -f .agent-work/units/01-unit/done.json ] && [ ! -f .agent-work/units/02-unit/done.json ] || { tail -20 "$TMP/run.log"; fail "R18g: 전제(01 완료·02 진행 중) 실패 (rc $rc/$(reason))"; }
+mv .agent-work/doc-gap-resume.json "$TMP/side/doc-gap.r18g.json"   # gap 대기의 소유권 규칙이 아니라 구조 규칙만 보게 한다
+jq "$SHARED"' | .approach.decisions[0].contract = "Local naming inside unit 01, reworded."
+  | .implementation.points[3].changes = [range(25) | {kind:"EXACT_FILE", path:"src/gone\(.).txt", operation:"DELETE", purpose:"Drop."}]' .agent-work/feature-contract.json > "$TMP/draft-bad.json" \
+  && contract_fixture_write "$TMP/repo" "$TMP/draft-bad.json" || fail "R18g: 픽스처 — 초안 쓰기 실패"
+preflight_on; sum5="$(state_sum)"; tree5="$(tree_now)"; rc="$(preview)"; preflight_not_run R18g
+[ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(state_sum)" = "$sum5" ] && [ "$(tree_now)" = "$tree5" ] || { cat "$TMP/impact.log"; fail "R18g: 거부된 초안의 미리 보기가 모델을 부르거나 상태를 바꿈(rc $rc)"; }
+draft_part="$(sed -n '/^■■ 미수용 초안 기준/,$p' "$TMP/impact.log")"; provisional="$(sed -n '/^■ 잠정/,$p' <<< "$draft_part")"
+[ "$(grep -c '^    {"rule":"CHANGE_DELETE_DENIED".*"path":"src/gone' <<< "$draft_part")" -eq 25 ] || { cat "$TMP/impact.log"; fail "R18g: 구조 진단 25건이 모두 보고되지 않음"; }
+grep -qxF -- "$SPREAD_LINE" <<< "$provisional" && grep -q '^  01-unit: 완료 — 바뀐 부분: .*DEC-001/contract' <<< "$provisional" && grep -q '^  02-unit: 진행 중 — 바뀐 부분: .*DEC-005' <<< "$provisional" \
+  && ! grep -qE '^  0[34]-unit:' <<< "$provisional" || { cat "$TMP/impact.log"; fail "R18g: 확산·closure 가 바뀌는 시작·완료 unit 이 잠정으로 보고되지 않음"; }
+pass "R18g: 거부된 초안 — 진단 전체(25건)·참조 확산·closure 가 바뀌는 완료·진행 unit 을 잠정으로 함께 보고, 모델 0회·상태 불변"
+
+# ===== R18h: 형식이 깨진 초안 — 확산·unit 영향은 계산할 수 없음 =====
+shape_broken() { # 이름 기대-규칙
+  local sum; sum="$(state_sum)"; rc="$(preview)"
+  [ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(state_sum)" = "$sum" ] && preview_has "\"rule\":\"$2\"" && preview_has '확산·unit 영향: 계산할 수 없음' && ! preview_has '^■ 잠정' \
+    || { cat "$TMP/impact.log"; fail "R18h($1): 진단과 '계산할 수 없음'이 보고되지 않거나 모델·상태가 바뀜(rc $rc)"; }
+}
+jq 'del(.approach.decisions[0].contract)' .agent-work/feature-contract.json > "$TMP/draft-shape.json" && contract_fixture_write "$TMP/repo" "$TMP/draft-shape.json" || fail "R18h: 픽스처 — 초안 쓰기 실패"
+shape_broken '필수 필드 누락' SHAPE_SCHEMA
+printf 'units[2]{id\n  broken' > .agent-work/contract-draft.toon
+shape_broken 'TOON 해석 불가' '[A-Z_]*'
+pass "R18h: 형식이 깨진 초안 — 진단을 보이고 확산·unit 영향은 계산할 수 없음, 모델 0회·상태 불변"
 
 # ===== R10: 미결속 USER_DECISION(전역 입력) 추가 → 영향 없음으로 넘어가지 않고 모델 0회 =====
 restore_rv

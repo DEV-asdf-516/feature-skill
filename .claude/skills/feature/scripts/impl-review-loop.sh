@@ -744,7 +744,7 @@ $feature_contract_block
   doc_ids=$(jq -r '[.issues[] | select(.action=="DOC_GAP") | .id] | join(",")' "$review")
   if [ -n "$doc_ids" ]; then
     doc_gap_record_review "$review" "$attempt" "$round" "$cur_tree" || { echo "[FAIL] doc-gap-resume.json 기록 실패" >&2; exit 1; }
-    echo "[STOP] 리뷰어 DOC_GAP($doc_ids) — 사용자 결정 필요. 답을 원장(decisions.jsonl)에 USER_DECISION(scope impl, link REVIEW_ISSUE + gap key: $(doc_gap_field '[.gaps[].key] | join(", ")'))으로 붙이고 정본 DEC 에 반영(resolved_gap_refs 에 그 key)한 초안을 수용한 뒤 재실행(검증자·디자이너 없이 review-gap 워커 → 리뷰)." >&2
+    echo "[STOP] 리뷰어 DOC_GAP($doc_ids) — 사용자 결정 필요. gap key $(doc_gap_field '[.gaps[].key] | join(", ")') 의 답을 러너가 이어서 출력하는 --record-decision 명령과 입력으로 기록하고 정본 DEC 에 반영(resolved_gap_refs 에 그 key)한 초안을 수용한 뒤 재실행(검증자·디자이너 없이 review-gap 워커 → 리뷰)." >&2
     jq -r '.issues[] | select(.action=="DOC_GAP") | "  [\(.id)] \(.user_question)\n      선택지: \(.options | join(" | "))"' "$review" >&2
     stop_with 3 DOC_GAP --arg issues "$doc_ids" --arg review "$review"
   fi

@@ -339,17 +339,52 @@ grep -q '^FAST_CHECK_CMD=""$' "$TARGET_SKILL/config.sh.new" || fail "config.sh.n
 grep -q "\[INFO\] 선택 기능 '프로젝트 빠른 검사' 미설정" <<< "$legacy_output" || fail "빠른 검사 미설정 안내(INFO)가 없음"
 grep -q '\[FAIL\]' <<< "$legacy_output" && fail "빠른 검사 미설정 config 를 혼합 설치로 오판함"
 # Unit 정적 검사·위험도별 추가 검증도 같다: 설정 줄이 없는 기존 config.sh 는 병합 없이 업데이트되고(혼합 설치 아님), 설정 줄을 대신 써 넣지 않으며, 새 스크립트는 설치된다.
-grep -v '^UNIT_CHECK_\|^RISK_VERIFY_' "$SCRATCH/config.with-fast-check" > "$TARGET_SKILL/config.sh"
+grep -v '^UNIT_CHECK_\|^RISK_VERIFY_\|^TEST_POLICY_PATHS=\|^LINT_POLICY_PATHS=\|^CONTRACT_PREFLIGHT_' "$SCRATCH/config.with-fast-check" > "$TARGET_SKILL/config.sh"
 gates_output="$(bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1)" || fail "검증 게이트 설정 줄이 없는 기존 config 에서 설치가 실패함: $gates_output"
 grep -q '^UNIT_CHECK_\|^RISK_VERIFY_' "$TARGET_SKILL/config.sh" && fail "검증 게이트 미설정 config: 설치가 사용자 config 에 설정 줄을 써 넣음"
 grep -q '^UNIT_CHECK_CMD=""$' "$TARGET_SKILL/config.sh.new" && grep -q '^RISK_VERIFY_CMD=""$' "$TARGET_SKILL/config.sh.new" || fail "config.sh.new 에 UNIT_CHECK_CMD/RISK_VERIFY_CMD 기본값(빈 값 = 미설정)이 없음"
+for v in TEST_POLICY_PATHS LINT_POLICY_PATHS FAST_CHECK_POLICY_PATHS RISK_VERIFY_POLICY_PATHS; do
+  grep -q "^$v=\"\"\$" "$TARGET_SKILL/config.sh.new" || fail "config.sh.new 에 $v 기본값(빈 값 = 미선언)이 없음"
+done
+grep -q '^CONTRACT_PREFLIGHT_CMD=""$' "$TARGET_SKILL/config.sh.new" && grep -q '^CONTRACT_PREFLIGHT_TIMEOUT_SEC=120 ' "$TARGET_SKILL/config.sh.new" || fail "config.sh.new 에 CONTRACT_PREFLIGHT_CMD(빈 값 = 미설정)·CONTRACT_PREFLIGHT_TIMEOUT_SEC 기본값이 없음"
+[ -f "$TARGET_SKILL/scripts/contract-preflight.sh" ] || fail "계약 preflight 스크립트가 설치되지 않음"
+grep -q '^TEST_POLICY_PATHS=\|^LINT_POLICY_PATHS=\|^CONTRACT_PREFLIGHT_' "$TARGET_SKILL/config.sh" && fail "정책 경로 미선언 config: 설치가 사용자 config 에 설정 줄을 써 넣음"
+grep -q "\[INFO\] 선택 기능 '프로젝트 계약 preflight' 미설정" <<< "$gates_output" || fail "계약 preflight 미설정 안내(INFO)가 없음"
+# 새 설정 줄이 하나도 없는 config.sh: 설치 전후가 같은 바이트이고, 그 설정으로 러너가 시작해 첫 반환(DESIGN_MISSING)까지 간다
+grep -v '_POLICY_PATHS=\|^CONTRACT_PREFLIGHT_' "$SCRATCH/config.with-fast-check" | sed 's/^LINT_CMD=.*/LINT_CMD="true"/' > "$TARGET_SKILL/config.sh"
+cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-new-lines"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" >/dev/null 2>&1 || fail "새 설정 줄이 없는 기존 config 에서 설치가 실패함"
+cmp -s "$TARGET_SKILL/config.sh" "$SCRATCH/config.no-new-lines" || fail "새 설정 줄이 없는 기존 config.sh 를 설치가 바꿈"
+OLD_CONFIG_TARGET="$SCRATCH/old-config-run"; mkdir -p "$OLD_CONFIG_TARGET" && cp -R "$TARGET/.claude" "$OLD_CONFIG_TARGET/.claude"
+printf '.agent-work/\n' > "$OLD_CONFIG_TARGET/.gitignore"
+(cd "$OLD_CONFIG_TARGET" && git init -q && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm init)
+old_config_rc=0
+(cd "$OLD_CONFIG_TARGET" && env -u CLAUDE_PID CLAUDE_BIN=true CODEX_BIN=true bash .claude/skills/feature/scripts/feature-run.sh) > "$SCRATCH/old-config-run.log" 2>&1 || old_config_rc=$?
+[ "$old_config_rc" = 3 ] && grep -q 'DESIGN_MISSING' "$SCRATCH/old-config-run.log" \
+  || fail "새 설정 줄이 없는 기존 config 로 러너가 시작하지 못함(rc $old_config_rc): $(tail -20 "$SCRATCH/old-config-run.log")"
+# 설치된 템플릿은 feature_id 만 맞추면 설치된 검사기가 새 피처의 구현 계약(버전 2)으로 받는다. 그대로 내면 ID_FEATURE_MISMATCH 다
+TPL_WT="$SCRATCH/template-wt"; mkdir -p "$TPL_WT/docs" "$TPL_WT/src/orders"
+printf 'spec\n' > "$TPL_WT/docs/order-spec.md"; seq 10 > "$TPL_WT/src/orders/service.js"; seq 6 > "$TPL_WT/src/orders/repository.js"
+echo 'Orders over the credit limit must be rejected.' > "$SCRATCH/template-request.txt"
+printf '%s\n' '{"type":"USER_DECISION","id":"UD-001","scope":"design","question":"q","answer":"a","source":{"kind":"USER_MESSAGE"},"recorded_at":"t"}' \
+  '{"type":"USER_DECISION","id":"UD-002","scope":"impl","question":"q","answer":"a","link":{"kind":"WORKER_GAP","key":"01-credit-check#1"},"source":{"kind":"USER_MESSAGE"},"recorded_at":"t"}' > "$SCRATCH/template-journal.jsonl"
+"$TARGET_SKILL/bin/feature-contract" decode "$TARGET_SKILL/templates/feature-contract.toon" > "$SCRATCH/template-raw.json" || fail "설치된 템플릿 decode 실패"
+jq '.feature_id = "install-smoke"' "$SCRATCH/template-raw.json" > "$SCRATCH/template-own.json"
+template_check() { # contract.json
+  "$TARGET_SKILL/bin/feature-contract" check --stage IMPL --feature-id install-smoke --worktree "$TPL_WT" --journal "$SCRATCH/template-journal.jsonl" \
+    --request-txt "$SCRATCH/template-request.txt" --before - "$1" > "$SCRATCH/template.out"
+}
+[ "$(jq .schema_version "$SCRATCH/template-own.json")" = 2 ] && template_check "$SCRATCH/template-own.json" \
+  || fail "설치된 템플릿을 설치된 검사기가 받지 않음: $(cat "$SCRATCH/template.out")"
+! template_check "$SCRATCH/template-raw.json" && grep -q ID_FEATURE_MISMATCH "$SCRATCH/template.out" \
+  || fail "템플릿의 feature_id 를 그대로 내도 거부되지 않음: $(cat "$SCRATCH/template.out")"
 [ -x "$TARGET_SKILL/scripts/post-run-report.sh" ] && grep -q '^unit_check_run()' "$TARGET_SKILL/scripts/fast-check.sh" && grep -q '^risk_verify_run()' "$TARGET_SKILL/scripts/fast-check.sh" \
   || fail "검증 게이트·사후 분석 스크립트가 설치되지 않음"
 grep -q "\[INFO\] 선택 기능 'Unit 정적 검사'·'위험도별 추가 검증' 미설정" <<< "$gates_output" || fail "검증 게이트 미설정 안내(INFO)가 없음"
 grep -q '\[FAIL\]' <<< "$gates_output" && fail "검증 게이트 미설정 config 를 혼합 설치로 오판함"
 cp "$SCRATCH/config.with-fast-check" "$TARGET_SKILL/config.sh"
-bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1 | grep -q "프로젝트 빠른 검사' 미설정\|'위험도별 추가 검증' 미설정" && fail "설정 줄이 있는 config 인데 미설정 안내가 나옴"
-echo "[OK] 3a. 빠른 검사 설정 줄 없는 기존 config — 병합 없이 업데이트·사용자 설정 보존·설정 줄 미삽입·INFO 안내"
+bash "$SOURCE_ROOT/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$TARGET" 2>&1 | grep -q "프로젝트 빠른 검사' 미설정\|'위험도별 추가 검증' 미설정\|'프로젝트 계약 preflight' 미설정" && fail "설정 줄이 있는 config 인데 미설정 안내가 나옴"
+echo "[OK] 3a. 선택 설정 줄 없는 기존 config — 병합 없이 업데이트·사용자 설정 바이트 보존·설정 줄 미삽입·INFO 안내·러너 시작 / 설치된 템플릿은 설치된 검사기가 받는 버전 2 계약"
 
 # ---------- 3b. 역할별 모델/effort + 선택 conventions 규칙 병합 ----------
 sed -i.sedbak 's/^LINT_CMD=.*/LINT_CMD="true"/' "$TARGET_SKILL/config.sh" && rm -f "$TARGET_SKILL/config.sh.sedbak"
@@ -1682,7 +1717,8 @@ for phrase in '행동하기 전에 그 파일을 Read 로 읽고' '파일이 없
               'DESIGN_MISSING' 'IMPL_DOCS_MISSING' 'ASK_USER' 'DEADLOCK' 'MAX_ROUNDS' 'UNDECIDED' 'REVIEW_DOC_GAP' 'UNIT' 'DONE' '--finalize' 'USER_RESOLVED' 'ENV_ERROR' \
               '--contract-draft' 'contract-draft.toon' 'decisions.jsonl' 'contract-state.json' 'Concise English' 'request.amendments' \
               'CONTRACT_DRAFT_INVALID' 'CONTRACT_INVALID' 'DECISION_JOURNAL_INVALID' 'CONTRACT_TAMPERED' 'DECISION_JOURNAL_TAMPERED' 'REQUEST_SOURCE_CHANGED' \
-              'LEGACY_FEATURE_CONTRACT' 'DESIGNER_CANDIDATE_REJECTED' 'UNIT_TEST_COMMAND_INVALID' 'RUNTIME_ARTIFACT_INVALID'; do
+              'LEGACY_FEATURE_CONTRACT' 'DESIGNER_CANDIDATE_REJECTED' 'UNIT_TEST_COMMAND_INVALID' 'RUNTIME_ARTIFACT_INVALID' \
+              '[CONTRACT PLAN]' '--record-decision' 'DECISION_INPUT_INVALID' 'CONTRACT_PREFLIGHT_ERROR' 'CHANGE_DELETE_DENIED'; do
   grep -Fq -- "$phrase" "$ENTRY" || fail "SKILL.md 진입 문서에 필수 항목 누락: '$phrase'"
 done
 # (d) 러너가 내는 모든 NEED_USER/NEED_DOCS reason 이 참조 문서에 설명돼 있다(요약 편집으로 종료 사유가 문서에서 사라지지 않게)
@@ -1693,9 +1729,15 @@ for r in $runner_reasons; do
 done
 # (e) 사용자 결정 태그·승인 경계 등 필수 계약의 원문이 참조 문서에 남아 있다
 ref_require() { grep -Fq -- "$2" "$REFS/$1" || fail "참조 문서 계약: references/$1 에 '$2' 가 없음"; }
-ref_require exit-states-resume.md '"link":{"kind":"ESCALATION","key":"<blocker id>"}'
-ref_require exit-states-resume.md '"link":{"kind":"WORKER_GAP","key":"<gap key>"}'
-ref_require exit-states-resume.md 'link:{kind:"REVIEW_ISSUE",key:<gap key>}'
+ref_require exit-states-resume.md '--record-decision <입력 파일>'
+ref_require exit-states-resume.md '"event":{"kind":"ESCALATION","target":"impl","fingerprint":"<출력된 값>"}'
+ref_require exit-states-resume.md '러너도 오케스트레이터도 사용자 대신 답하지 않는다'
+ref_require exit-states-resume.md '`event.kind` `ESCALATION`'
+[ "$(grep -cF '`event.kind` `DOC_GAP`' "$REFS/exit-states-resume.md")" = 2 ] || fail "참조 문서 계약: UNDECIDED·REVIEW_DOC_GAP 절에 DOC_GAP 답 기록 안내가 없음"
+ref_require exit-states-resume.md '`DECISION_UNCHANGED`'
+ref_require exit-states-resume.md '"scope_extension":[{"unit":"<unit id>","paths":["<경로>",…]},…]'
+# 질문이 보존된 대기의 답은 원장 줄을 손으로 만들게 하지 않는다
+! grep -qF '"question":"<' "$REFS/exit-states-resume.md" || fail "참조 문서 계약: exit-states-resume.md 가 질문 문구를 손으로 옮긴 원장 줄을 만들게 함"
 ref_require exit-states-resume.md '`resolved_gap_refs`'
 ref_require exit-states-resume.md '검증자 PASS 가 아니다'
 ref_require exit-states-resume.md 'resolved_impl_fingerprint'
@@ -1713,6 +1755,25 @@ ref_require pipeline-contracts.md '범위 밖 변경은 자동 원복하지 않�
 ref_require pipeline-contracts.md '파일 삭제 절대 금지'
 ref_require pipeline-contracts.md 'WORKER_SESSION_MISMATCH'
 ref_require pipeline-contracts.md '막히면 AI끼리 풀지 말고 사용자에게 묻는다'
+# 새 절차마다 담당 문서 하나가 원문을 갖는다: 파일 연산·change_refs·삭제·DELEGATED·검사 대상 = impl-docs, 가정한 타입·API 의 근거 = phase0, 버전·계획·preflight·기록 입력 = pipeline-contracts
+for phrase in 'CHANGE_OPERATION_KIND' 'CHANGE_OPERATION_MISMATCH' 'CHANGE_DELETE_DENIED' 'DECISION_CHANGE_REF_UNLINKED' 'DECISION_CHANGE_REF_OUT_OF_SCOPE' 'DECISION_CHANGE_REF_MODE' \
+              'DECISION_DELEGATED_MULTI_UNIT' '**파일 삭제가 필요할 때.**' '**검사 대상이 달라지는 계약.**' '[CONTRACT PLAN]'; do
+  ref_require impl-docs.md "$phrase"
+done
+ref_require phase0-design.md '검사기가 증명하는 것은 경로와 줄 범위가 있다는 것뿐이다'
+for phrase in '- **계약 문서 버전.**' 'CONTRACT_VERSION_REQUIRED' 'OWNERSHIP_DOC_GAP' '## 계약 작성 계획 (`contract-plan.json`)' '## 프로젝트 계약 preflight (선택)' 'CONTRACT_PREFLIGHT_RESULT' \
+              '## 사용자 답 기록 입력 (`--record-decision`)' '`source_kind`' '`replaces`'; do
+  ref_require pipeline-contracts.md "$phrase"
+done
+ref_require exit-states-resume.md 'CONTRACT_PREFLIGHT_VIOLATION'
+ref_require exit-states-resume.md '[CONTRACT PLAN]'
+ref_require done-finalize.md '**아직 수행하지 않은 파일 삭제.**'
+# 문서는 버전 상수의 이름만 적고 값을 옮겨 적지 않는다
+! grep -nE '_VERSION`?[ =(]+[0-9]' "$REFS/pipeline-contracts.md" || fail "참조 문서 계약: pipeline-contracts.md 가 버전 상수의 값을 옮겨 적음"
+# 문서가 가리키는 references/*.md 가 실제로 있다
+for f in $(grep -ohE 'references/[a-z0-9-]+\.md' "$ENTRY" "$REFS"/*.md "$SOURCE_ROOT/README.md" | sort -u); do
+  [ -s "$SRC_SKILL/$f" ] || fail "문서 링크: $f 가 없음"
+done
 # (f) 줄 길이: Read 도구는 한 줄이 2,000자를 넘으면 뒷부분을 잘라 보여 준다 — 진입 문서·참조 문서의 어느 줄도 그 근처에 가지 않게 한다(코드 블록 포함).
 #     표의 한 행은 나눌 수 없으므로 긴 설명은 표가 아니라 절(### reason)과 문단으로 쓴다.
 #     로케일·awk 구현에 따라 length 가 문자/바이트로 갈리므로 LC_ALL=C 의 바이트로 고정해 센다(바이트 ≥ 문자 수 — 1,500바이트 이하면 1,500자 이하다).
@@ -1739,19 +1800,19 @@ printf '%s\n' "$round_trip" | grep -q '^#.*`NATIVE_DISPATCH_DENIED`' && fail "�
 grep -Fq '`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`' "$ENTRY" || fail "SKILL.md: 통합 절(reason 둘이 한 절) 안내가 없음"
 grep -q 'WORKER_SESSION_\*.*references/pipeline-contracts.md' "$ENTRY" || fail "SKILL.md: WORKER_SESSION_* 의 pipeline-contracts.md 읽기 경로가 없음"
 grep -q '^|' "$REFS/exit-states-resume.md" && fail "참조 문서 계약: exit-states-resume.md 에 표가 다시 생김(긴 행은 Read 에서 잘린다)"
-# (h) 사용자 결정 기록은 원장 USER_DECISION append 만이다 — 없앤 사유(SCOPE_MISSING·DECISION_SCOPE_REQUIRED·DECISION_UNITS_INVALID)는 러너·진입 문서·reason 절 어디에도 없다
-grep -Fq '원장 `decisions.jsonl` 에 USER_DECISION 한 줄을 append 만 한다' "$ENTRY" || fail "SKILL.md: 원장 append-only 결정 기록 규칙이 없음"
+# (h) 사용자 결정 원장은 append 만 한다(러너가 물은 질문의 답은 --record-decision) — 없앤 사유(SCOPE_MISSING·DECISION_SCOPE_REQUIRED·DECISION_UNITS_INVALID)는 러너·진입 문서·reason 절 어디에도 없다
+grep -Fq '원장 `decisions.jsonl` 은 append 만 한다' "$ENTRY" || fail "SKILL.md: 원장 append-only 결정 기록 규칙이 없음"
 for r in SCOPE_MISSING DECISION_SCOPE_REQUIRED DECISION_UNITS_INVALID; do
   ! grep -rqF -- "$r" "$SRC_SKILL/scripts" "$ENTRY" || fail "없앤 사유 '$r' 가 러너 스크립트·SKILL.md 에 남음"
   [ "$(heading_count "$REFS/exit-states-resume.md" "\`$r\`")" = 0 ] || fail "없앤 사유 '$r' 의 절이 exit-states-resume.md 에 남음"
 done
-# (i) 버전 상수와 스키마 schema_version 이 같다(검증자·리뷰어 출력 스키마, 계약 스키마 ↔ 계약 명령 bin/feature-contract version)
+# (i) 버전 상수와 스키마 schema_version 이 같다(검증자·리뷰어 출력 스키마, 계약 스키마 ↔ 계약 명령 --runtime-info 의 가장 새 계약 버전 — version 출력은 지문 형식의 판이라 문서 버전과 무관하다)
 [ "$(jq -c '.properties.schema_version.enum' "$SRC_SKILL/schemas/spec-review.schema.json")" = "[$VALIDATOR_CONTRACT]" ] \
   || fail "버전: spec-review.schema.json schema_version enum 이 VALIDATOR_CONTRACT_VERSION($VALIDATOR_CONTRACT)과 다름"
 [ "$(jq -c '.properties.schema_version.enum' "$SRC_SKILL/schemas/impl-review.schema.json")" = "[$REVIEWER_CONTRACT]" ] \
   || fail "버전: impl-review.schema.json schema_version enum 이 REVIEWER_CONTRACT_VERSION($REVIEWER_CONTRACT)과 다름"
-[ "$(jq -r '.properties.schema_version.const' "$SRC_SKILL/schemas/feature-contract.schema.json")" = "$("$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" version | jq -r '.schema_version')" ] \
-  || fail "버전: feature-contract.schema.json schema_version 이 bin/feature-contract version 과 다름"
+[ "$(jq -r '.properties.schema_version.const' "$SRC_SKILL/schemas/feature-contract.schema.json")" = "$("$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" --runtime-info | jq -r '.contract_schema_versions | max')" ] \
+  || fail "버전: feature-contract.schema.json schema_version 이 bin/feature-contract --runtime-info 의 contract_schema_versions 최댓값과 다름"
 # (j) 구 Markdown 계약 파일명(request.md·design.md·implementation.md·approach.md·decisions.md)이 스킬 스크립트에서 사라졌다(코드·주석 모두).
 #     허용 목록: legacy 감지 목록 1곳(lib/contract/feature-contract.sh 의 contract_legacy_detected) · scripts/lib/runtime.sh 머리의 계약 버전 이력 주석.
 runtime_history_end="$(grep -n '^FEATURE_RUNTIME_CONTRACT_VERSION=' "$SRC_SKILL/scripts/lib/runtime.sh" | cut -d: -f1)"

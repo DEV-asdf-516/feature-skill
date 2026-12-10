@@ -921,6 +921,31 @@ loop; [ "$RC" = 0 ] && [ "$(jq -r '.status' .agent-work/state.json)" = PASS ] ||
 [ "$(wc -l < .agent-work/usage.jsonl | tr -d ' ')" = 3 ] && [ ! -s "$CLI_LOG" ] || fail "R01: 합의 3회 호출 중 claude -p/codex CLI 가 불렸거나 usage 행 수가 다름: $(cat "$CLI_LOG")"
 [ -f .agent-work/.session-designer-design.native.json ] || fail "종단: 디자이너 stage 세션이 native 원장으로 확정되지 않음"
 pass "R24·R01. 합의 루프가 native 요청을 exit 42 로 올리고, 재실행으로 BLOCK→디자이너→PASS 까지 claude -p 0회로 진행"
+# R24b: native 디자이너 candidate 의 프로젝트 계약 preflight 실행 오류 — 러너(feature-run.sh) 경유. stage IMPL 계약에서만 preflight 가 돈다
+mkdir -p "$TMP/r24b"; cp "$CFG" "$TMP/r24b/config.sh"; for f in feature-contract.json contract-state.json decisions.jsonl; do cp ".agent-work/$f" "$TMP/r24b/$f"; done
+contract_fixture_impl "$TMP/repo" smoke-native "01-core:src/u01.txt:tests/a.sh" && contract_fixture_accept "$TMP/repo" smoke-native 1 || fail "R24b: IMPL 정본 준비 실패"
+mv .agent-work/consensus-design.json .agent-work/reviews "$ND" "$TMP/r24b/"; mkdir -p .agent-work/reviews; printf '{"feature":"smoke-native"}\n' > .agent-work/feature.json
+printf '#!/usr/bin/env bash\necho run >> "%s"\n[ ! -f "%s" ] || { echo "probe crashed"; exit 2; }\nprintf %s > "$CONTRACT_PREFLIGHT_RESULT"\n' "$TMP/r24b/calls" "$TMP/r24b/broken" "'{\"version\":1,\"items\":[]}'" > "$TMP/bin/preflight"; chmod +x "$TMP/bin/preflight"
+setcfg "s|^CONTRACT_PREFLIGHT_CMD=.*|CONTRACT_PREFLIGHT_CMD=\"$TMP/bin/preflight\"|"; : > "$TMP/r24b/broken"; : > "$TMP/r24b/calls"
+runner() { RC=0; FEATURE_NATIVE_CONTINUATION=manual bash .claude/skills/feature/scripts/feature-run.sh > "$TMP/loop.log" 2>&1 || RC=$?; }
+designer_requests() { jq -s '[.[] | select(.role == "DESIGNER")] | length' "$ND/requests"/*.json; }
+runner; [ "$RC" = 42 ] && [ "$(req_get '.role')" = VALIDATOR ] || { cat "$TMP/loop.log"; fail "R24b: 검증자 요청이 아님 (rc $RC)"; }
+sim_agent "$BLOCK_JSON" || fail "R24b: 검증자 dispatch 실패"
+runner; [ "$RC" = 42 ] && [ "$(req_get '.role')" = DESIGNER ] || { cat "$TMP/loop.log"; fail "R24b: 디자이너 요청이 아님 (rc $RC)"; }
+SIM_SIDE="$CAND_EDIT" sim_agent "candidate 를 수정했다." || fail "R24b: 디자이너 dispatch 실패"
+canon_before="$(shasum -a 256 < .agent-work/feature-contract.json)"; journal_before="$(shasum -a 256 < .agent-work/decisions.jsonl)"
+for n in 1 2; do   # 결과를 소비한 실행과, 고치지 않은 재실행
+  runner; [ "$RC" = 2 ] && [ "$(jq -r '.status + " " + .reason' .agent-work/run-state.json)" = 'NEED_USER CONTRACT_PREFLIGHT_ERROR' ] && jq -r .detail .agent-work/run-state.json | grep -q UNEXPECTED_EXIT \
+    || { cat "$TMP/loop.log"; fail "R24b: NEED_USER CONTRACT_PREFLIGHT_ERROR 가 아님 (실행 $n, rc $RC)"; }
+  [ "$(designer_requests)" = 1 ] && [ "$(req_count)" = 2 ] && [ "$(grep -c . "$TMP/r24b/calls")" = "$n" ] && [ "$(shasum -a 256 < .agent-work/feature-contract.json)" = "$canon_before" ] && [ "$(shasum -a 256 < .agent-work/decisions.jsonl)" = "$journal_before" ] \
+    || fail "R24b: 정본·원장이 바뀌었거나 새 요청이 생김 (실행 $n, 요청 $(req_count))"
+done
+mv "$TMP/r24b/broken" "$TMP/r24b/fixed"
+runner; [ "$RC" = 42 ] && [ "$(req_get '.role')" = VALIDATOR ] && [ "$(designer_requests)" = 1 ] && [ "$(req_count)" = 3 ] && grep -q 'Revised\.' .agent-work/feature-contract.json && [ ! -s "$CLI_LOG" ] \
+  || { cat "$TMP/loop.log"; fail "R24b: 고친 뒤 저장한 candidate 가 새 디자이너 요청 없이 수용되지 않음 (rc $RC)"; }
+pass "R24b. native 디자이너 candidate 의 preflight 실행 오류 → 러너 NEED_USER CONTRACT_PREFLIGHT_ERROR(정본·원장 불변, 새 요청 없음), 고친 뒤 새 디자이너 요청 0회로 수용하고 Round 2 검증자로"
+cp "$TMP/r24b/config.sh" "$CFG"; for f in feature-contract.json contract-state.json decisions.jsonl; do cp "$TMP/r24b/$f" ".agent-work/$f"; done
+mv .agent-work/feature.json .agent-work/run-state.json .agent-work/last-result.json "$TMP/r24b/"
 # R14: 디자이너가 합의 문서 밖 source 를 바꿈
 rm -rf .agent-work/consensus-design.json .agent-work/reviews "$ND"; mkdir -p .agent-work/reviews
 loop; [ "$RC" = 42 ] || fail "R14: 검증자 요청 실패"; sim_agent "$BLOCK_JSON" || fail "R14: dispatch 실패"
