@@ -1,1 +1,0 @@
-대체됨: codec 무결성은 bin/runtime-manifest.json 검증(runtime_artifact_verify)이 맡는다 — finalize 뒤 삭제한다.

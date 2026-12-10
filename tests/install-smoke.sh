@@ -634,15 +634,7 @@ grep -q 'BROKEN-SOURCE-SENTINEL' "$PARTIAL_TARGET/.claude/skills/feature/SKILL.m
   && fail "복사 실패: 뒤 항목 실패에도 앞 항목(SKILL.md)이 교체됨"
 ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 \
   && fail "복사 실패: 스테이징 잔여물 남음"
-# 설치기는 scripts/vendor/ 를 읽지 않는다 — 대체 안내 한 줄로 비운 vendor 파일을 바꿔도 설치는 성공하고, codec 무결성은 런타임 검증(4g)이 본다
-VENDOR_NOTE="$SCRATCH/vendor-note-source"
-source_copy "$SOURCE_ROOT" "$VENDOR_NOTE"
-printf '// tampered\n' >> "$VENDOR_NOTE/.claude/skills/feature/scripts/vendor/toon/toon.mjs"
-bash "$VENDOR_NOTE/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$PARTIAL_TARGET" > "$SCRATCH/vendor-note.log" 2>&1 \
-  || fail "vendor 미사용: scripts/vendor/toon/toon.mjs 만 다른 소스인데 설치가 실패함: $(cat "$SCRATCH/vendor-note.log")"
-grep -qi 'vendor' "$SCRATCH/vendor-note.log" && fail "vendor 미사용: 설치 출력이 vendored codec 을 언급함: $(cat "$SCRATCH/vendor-note.log")"
-ls "$PARTIAL_TARGET/.claude/skills/feature"/.install-stage-* >/dev/null 2>&1 && fail "vendor 미사용: 스테이징 잔여물 남음"
-echo "[OK] 4b. 항목 일부 복사 실패 시 전체 무손상, 설치기는 scripts/vendor/ 를 읽지 않는다"
+echo "[OK] 4b. 항목 일부 복사 실패 시 전체 무손상"
 
 # ---------- 4g. Rust 런타임(bin/) — --runtime-dir·cargo 빌드 성공 / cargo 없음·빌드 실패·스테이징 검증 실패·변조된 런타임은 기존 설치·config.sh·.agent-work 무손상 ----------
 RT_TARGET="$SCRATCH/runtime-target"; RT_SKILL="$RT_TARGET/.claude/skills/feature"
