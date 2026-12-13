@@ -12,7 +12,7 @@
 #   대기 중 같은 요청의 세대가 바뀌면 새 세대의 예산으로 마감을 다시 정한다. 단 수명 상한은 늘리지 않는다.
 # 수명 상한(뜰 때 한 번 확정): 외부 timeout 은 이 프로세스가 뜰 때 정해지고 훅 입력에는 없다. 그래서 ① 처음 읽은 세대의 예산(dispatch 전에 외부 timeout ≥ 예산 + 안전 여유를 확인했다)과
 #   ② 지금 설정 파일의 timeout − 안전 여유 중 짧은 쪽을 쓴다. 기록에 적힌 timeout 은 감시를 시작한 때의 값이라 길이로 쓰지 않고, ①의 확인을 거쳤는지(값이 있는지)만 본다. ①·② 중 하나라도 알 수 없으면 4000s 를 넘기지 않는다. 확인 주기 FEATURE_WAKE_POLL_SEC(기본 2, 0 초과 5 이하).
-# 후속 대기: feature_native_wake.sh --wait <감시 기록> <generation> — 메인 세션이 Bash run_in_background 로 띄운다(훅이 끝난 뒤에도 유휴 세션에 알리는 경로). 결과·감시자 상실까지 기다렸다가
+# 후속 대기: feature_native_wake.sh --wait <감시 기록> <generation>(공용 런타임은 feature-skill wait <감시 기록> <generation>) — 메인 세션이 Bash run_in_background 로 띄운다(훅이 끝난 뒤에도 유휴 세션에 알리는 경로). 결과·감시자 상실까지 기다렸다가
 #   같은 내용을 stdout 으로 내고 exit 0. 훅 timeout 이 걸리지 않으므로 마감은 없다(감시자가 살아 있는 동안만 기다린다). 러너·워커·dispatch 를 실행하지 않는다.
 #   <id>.waiter.lock 으로 요청마다 하나만 기다린다 — 살아 있는 깨우기 훅이나 다른 후속 대기가 있으면 등록하지 않고, 죽은 표식을 동시에 넘겨받아 겹쳤으면 표식을 잃은 쪽이 물러난다.
 # 감시자 상실 판정: heartbeat 가 FEATURE_WAKE_STALE_SEC(기본 30)초 넘게 멈췄고 감시자 프로세스(pid·시작 시각)가 없을 때.
@@ -25,10 +25,18 @@ command -v jq >/dev/null 2>&1 || exit 0
 say() { printf '%s\n' "$*" >&2; }
 REQUEST_PATH_RE='^/.*/native-agent/requests/native-[A-Za-z0-9-]+\.json$'
 mode=hook; tool=""; want_gen=""; done_rc=2
+# 공용 런타임의 훅은 관리 명령(feature-skill wait)이 결속·manifest 를 검증하고 고른 때만 기다린다 — 직접 실행한 --wait 는 그 명령으로 넘기고, 안내하는 후속 대기 명령도 그 명령이다.
+# 공용 런타임은 저장소의 versions/ 아래 위치로도 알아본다 — manifest 가 없어졌다고 프로젝트 사본으로 보면 검증을 건너뛴다(관리 명령이 그 버전을 거부한다)
+own="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"; manage=""
+if [ -f "$own/release-manifest.json" ] || [ "$(basename "$(dirname "$own")")" = versions ]; then manage="$(dirname "$(dirname "$own")")/bin/feature-skill"; fi
 if [ "${1:-}" = --wait ]; then
   mode=wait; done_rc=0; exec 2>&1
   rec="${2:-}"; want_gen="${3:-}"; sid="${CLAUDE_CODE_SESSION_ID:-}"
   [ -f "$rec" ] && [ -n "$want_gen" ] || { say "사용법: feature_native_wake.sh --wait <감시 기록> <generation> — 기록이 없다: ${rec:-?}"; exit 1; }
+  if [ -n "$manage" ] && [ "${FEATURE_SKILL_WAIT_RUNTIME:-}" != "$own" ]; then
+    [ -x "$manage" ] || { say "[FEATURE-CONTINUATION] 공용 런타임의 관리 명령이 없다: $manage — feature-skill 을 다시 설치한다"; exit 1; }
+    exec "$manage" wait "$rec" "$want_gen"
+  fi
   req="$(jq -r '.request_path // ""' "$rec" 2>/dev/null)"
   [[ "$req" =~ $REQUEST_PATH_RE ]] && [ -f "$req" ] || { say "[FEATURE-CONTINUATION] 감시 기록의 요청 파일을 읽을 수 없다: ${req:-?} ($rec)"; exit 1; }
 else
@@ -60,9 +68,13 @@ start="$(date +%s)"
 POLL="${FEATURE_WAKE_POLL_SEC:-2}"
 [[ "$POLL" =~ ^[0-9]{1,3}(\.[0-9]{1,3})?$ ]] && awk -v x="$POLL" 'BEGIN{exit !(x > 0 && x <= 5)}' || POLL=2
 wake_file="${rec%.json}.wake.json"
-scripts="$(dirname "$(jq -r '.runner // ""' "$rec" 2>/dev/null)")"
+# 보조 스크립트(예산 헬퍼·envelope)는 공용 런타임이면 이 훅의 버전 것만 쓴다 — 관리 명령이 검증하고 고른 버전이다. 기록의 러너 경로는 프로젝트 사본에서만 쓴다
+if [ -n "$manage" ]; then scripts="$own/scripts"; else scripts="$(dirname "$(jq -r '.runner // ""' "$rec" 2>/dev/null)")"; fi
 envelope="$scripts/native-envelope.sh"
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+wait_command() { # generation
+  if [ -n "$manage" ]; then printf '%q wait %q %q' "$manage" "$rec" "$1"; else printf 'bash %q --wait %q %q' "$self" "$rec" "$1"; fi
+}
 # envelope 모드에서 렌더링에 성공하면 그 출력을 내고 끝난다 — 실패하면 1 을 돌려 호출부가 종전 문구를 낸다
 envelope_say() { # [--kind K] [--wait-command C] [--note N]
   local out
@@ -145,7 +157,7 @@ while :; do
   fi
   if [ -n "$want_gen" ] && [ "$gen" != "$want_gen" ]; then
     say "[FEATURE-CONTINUATION] request $rid — 감시 세대가 바뀌었다($want_gen → $gen, phase $phase). 이 후속 대기를 끝낸다. 지금 세대의 결과를 받으려면 아래 명령을 Bash 도구로 run_in_background: true 로 한 번 실행한다(이미 끝났으면 결과를 바로 출력한다)."
-    say "    $(printf 'bash %q --wait %q %q' "$self" "$rec" "$gen")"
+    say "    $(wait_command "$gen")"
     exit 0
   fi
   case "$phase" in
@@ -177,7 +189,7 @@ while :; do
     [ "$gen" = "$seen_gen" ] || { set_deadline; seen_gen="$gen"; }
     if [ "$(date +%s)" -ge "$deadline" ]; then
       settled || continue   # 마감과 결과 기록이 겹치면 결과가 이긴다
-      wait_cmd="$(printf 'bash %q --wait %q %q' "$self" "$rec" "$gen")"
+      wait_cmd="$(wait_command "$gen")"
       mark WAKE_TIMEOUT
       envelope_say --kind WAKE_TIMEOUT --wait-command "$wait_cmd" --note "대기 마감: $reason.${note:+ $note.}"
       say "[FEATURE-CONTINUATION] request $rid — 깨우기 대기 마감에 닿았다: $reason.${note:+ $note.} phase $phase, generation $gen, 요청 state $(jq -r '.state' "$req"). 워커 실패가 아니고 감시자·재개 러너는 계속 실행된다 — 종료·재전송·재dispatch 하지 않는다."

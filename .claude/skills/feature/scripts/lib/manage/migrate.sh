@@ -449,8 +449,8 @@ _migrate_placed_intact() { # project 놓은-자리 hashes("<경로>\t<sha256>" �
   done <<< "$files"
 }
 
-_migrate_reverse() { # project — 저널을 거꾸로 되풀이해 종전 설치로 되돌린다. 어느 단계에서 끊겼든 다시 실행할 수 있다. 막히면 1(MIGRATE_DETAIL)
-  local journal="$1/$MIGRATE_JOURNAL" op from to created archive hashes
+_migrate_reverse() { # project [check] — 저널을 거꾸로 되풀이해 종전 설치로 되돌린다. 어느 단계에서 끊겼든 다시 실행할 수 있다. 막히면 1(MIGRATE_DETAIL). check 는 처음 옮기기 전까지만 같은 판정을 하고 멈춘다
+  local journal="$1/$MIGRATE_JOURNAL" op from to created archive hashes check="${2:-}"
   created="$(jq -r '.created[]' "$journal")" && archive="$(jq -r '.archive' "$journal")" && hashes="$(jq -r '.hashes | to_entries[] | "\(.key)\t\(.value)"' "$journal")" \
     || { MIGRATE_DETAIL="저널을 읽을 수 없다: $journal"; return 1; }
   while IFS=$'\t' read -r op from to; do
@@ -463,8 +463,10 @@ _migrate_reverse() { # project — 저널을 거꾸로 되풀이해 종전 설�
       # 스테이징으로 옮긴 것은 지워진다 — 남의 파일이나 놓은 뒤에 고친 파일은 옮기지 않는다
       _migrate_placed_intact "$1" "$to" "$hashes" || return 1
     fi
+    [ -z "$check" ] || return 0
     mv "$1/$to" "$1/$from" || { MIGRATE_DETAIL="되돌리지 못했다: $1/$to → $1/$from"; return 1; }
   done < <(jq -r '.steps | reverse[] | [.op, .from, .to] | @tsv' "$journal")
+  [ -z "$check" ] || return 0
   # 저널이 먼저 사라져야 한다 — 스테이징부터 지우다 끊기면 다음 복구가 되돌린 파일을 놓은 파일로 본다
   rm -f "$journal" || { MIGRATE_DETAIL="저널을 지우지 못했다: $journal"; return 1; }
   _migrate_clean "$1" "$created" "$archive"
@@ -485,6 +487,8 @@ migrate_recover() { # project — 열린 저널이 있으면 종전 설치로 �
   jq -e '.version == 1 and (.state == "OPEN" or .state == "CHECKED") and (.steps | type) == "array" and (.archive | type) == "string" and (.hashes | type) == "object"' "$journal" >/dev/null 2>&1 \
     || store_fail "MIGRATION_INTERRUPTED: 이관 저널을 읽을 수 없다: $journal — 아무것도 바꾸지 않았다. 옛 파일은 $1/$MIGRATE_ARCHIVES/ 아래에 있다"
   ! _migrate_owner_alive "$1" || store_fail "다른 init 이 이 프로젝트를 이관하는 중이다(pid $(jq -r .owner.pid "$journal")) — 끝난 뒤 다시 실행한다"
+  # 처음 옮길 단계 전에 막히면 러너 잠금을 만들지 않고 멈춘다 — 잠금은 작업 디렉터리를 바꾼다. 잠금을 쥔 뒤에 같은 판정을 다시 한다
+  [ "$(jq -r .state "$journal")" = CHECKED ] || _migrate_reverse "$1" check || store_fail "MIGRATION_INTERRUPTED: 중단된 이관을 되돌리지 못했다: $MIGRATE_DETAIL"
   _migrate_recover_lock "$1"
   if [ "$(jq -r .state "$journal")" = CHECKED ]; then
     _migrate_close "$1" || store_fail "MIGRATION_INTERRUPTED: 검사까지 끝난 이관을 닫지 못했다: $journal"

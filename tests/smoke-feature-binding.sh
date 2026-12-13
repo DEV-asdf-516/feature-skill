@@ -14,7 +14,7 @@
 #   S1. B 가 기본일 때 A 피처의 entry·run·exec·안내된 경로·worktree 안 실행·비용 조회·patch·reapprove·finalize·재시도·진단은 A, 새 id 는 기본 버전. archive 가 결속을 보존한다
 #   W1. WORK_DIR 을 바꾼 프로젝트: 지정한 경로의 worktree 안에서도 관례 경로에서도 결속된 A 를 고르고, 기록만 사라지면 어느 위치에서도 기본 버전으로 대신하지 않는다
 #   S2. 프로젝트 사본·초기화 안 된 저장소·저장소 밖·다른 저장소의 entry, 결속 없는 archive, 잘못된 exec 이름
-#   S3. native 요청·이어가기 기록의 runtime_id, 기록된 러너 경로, 압축 복구의 명령
+#   S3. native 요청·이어가기 기록의 runtime_id, 기록된 러너 경로, 압축 복구의 명령, 후속 대기의 버전 검증
 #   L1. live 뷰어는 결속 버전의 것이고 잠금은 피처 worktree 에 둔다
 # =============================================================
 set -u
@@ -358,6 +358,31 @@ foreign status --dir "$WN/.agent-work/native-agent"; foreign cancel --dir "$WN/.
 foreign start --dir "$WN/.agent-work/native-agent" --request "$request" --launch-root "$PROJ" --runner "$B/scripts/feature-run.sh" --origin "$PROJ" --runtime-id "$VB"
 MARKS= bash "$A/scripts/native-continuation.sh" cancel --dir "$WN/.agent-work/native-agent" "$rid" > /dev/null 2>&1
 n=0; while [ "$(jq -r .phase "$continuation")" = WAIT_NATIVE ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+# 후속 대기는 훅 이벤트와 같은 고르기·검증을 거친다 — 다른 버전의 훅으로 시작해도 기록의 요청이 결속된 버전이 기다리고, 다른 버전의 기록이나 손상된 버전은 기다리지 않는다
+mkdir -p "$TMP/s3wait"; cp "$continuation" "$TMP/s3wait/ok.json"; jq --arg v "$VB" '.runtime_id = $v' "$continuation" > "$TMP/s3wait/forged.json"; cp "$continuation" "$TMP/s3wait/broken.json"
+s3_wait() { # label 기록 rc 문구 — B 의 훅으로 후속 대기를 시작한다
+  RC=0; (cd "$PROJ" && CLAUDE_CODE_SESSION_ID=sess-main FEATURE_DELIVERY_MODE=legacy bash "$B/hooks/feature_native_wake.sh" --wait "$2" "$(jq -r .generation "$2")") > "$TMP/out" 2>&1 < /dev/null || RC=$?
+  [ "$RC" = "$3" ] && grep -q -- "$4" "$TMP/out" || fail "S3($1): 후속 대기의 결과가 다름(rc $RC): $(cat "$TMP/out")"
+}
+s3_wait "결속 버전의 후속 대기" "$TMP/s3wait/ok.json" 0 "^\[FEATURE-CONTINUATION\] request $rid → "
+[ -f "$TMP/s3wait/ok.wake.json" ] || fail "S3: 결속 버전의 후속 대기가 전달을 기록하지 않음"
+s3_wait "다른 버전의 기록" "$TMP/s3wait/forged.json" 1 "RUNTIME_BINDING_MISMATCH: 감시 기록 .* 는 런타임 '$VB' 의 것이다"
+budget="$A/scripts/native-wake-budget.sh"; cp -p "$budget" "$TMP/s3wait/budget.saved"; chmod u+w "$budget"; echo '# 변조' >> "$budget"
+s3_wait "손상된 결속 버전" "$TMP/s3wait/broken.json" 1 "RUNTIME_VERSION_INVALID"
+cat "$TMP/s3wait/budget.saved" > "$budget"; chmod "$(stat -f %Lp "$TMP/s3wait/budget.saved" 2>/dev/null || stat -c %a "$TMP/s3wait/budget.saved")" "$budget"
+# 기록의 러너 경로가 다른 버전을 가리켜도 보조 스크립트는 검증한 버전의 것만 읽는다
+jq --arg r "$B/scripts/feature-run.sh" '.runner = $r' "$continuation" > "$TMP/s3wait/runner.json"
+budget_b="$B/scripts/native-wake-budget.sh"; cp -p "$budget_b" "$TMP/s3wait/budget-b.saved"; chmod u+w "$budget_b"; echo "touch '$TMP/s3wait/b-helper-ran'" >> "$budget_b"
+s3_wait "기록의 러너가 다른 버전" "$TMP/s3wait/runner.json" 0 "^\[FEATURE-CONTINUATION\] request $rid → "
+cat "$TMP/s3wait/budget-b.saved" > "$budget_b"; chmod "$(stat -f %Lp "$TMP/s3wait/budget-b.saved" 2>/dev/null || stat -c %a "$TMP/s3wait/budget-b.saved")" "$budget_b"
+[ ! -e "$TMP/s3wait/b-helper-ran" ] || fail "S3: 후속 대기가 기록의 러너 경로에서 다른 버전의 예산 헬퍼를 실행함"
+# manifest 가 없어진 버전의 훅을 직접 실행해도 프로젝트 사본으로 보지 않는다 — 관리 명령이 그 버전을 거부한다
+cp "$continuation" "$TMP/s3wait/no-manifest.json"; mode_a="$(stat -f %Lp "$A" 2>/dev/null || stat -c %a "$A")"; chmod u+w "$A"
+mv "$A/release-manifest.json" "$TMP/s3wait/manifest.saved" || fail "S3: manifest 를 옮기지 못함"
+RC=0; (cd "$PROJ" && CLAUDE_CODE_SESSION_ID=sess-main FEATURE_DELIVERY_MODE=legacy bash "$A/hooks/feature_native_wake.sh" --wait "$TMP/s3wait/no-manifest.json" "$(jq -r .generation "$continuation")") > "$TMP/out" 2>&1 < /dev/null || RC=$?
+mv "$TMP/s3wait/manifest.saved" "$A/release-manifest.json"; chmod "$mode_a" "$A"
+[ "$RC" = 1 ] && grep -q "RUNTIME_VERSION_INVALID" "$TMP/out" || fail "S3(manifest 없는 버전의 직접 후속 대기): 거부하지 않음(rc $RC): $(cat "$TMP/out")"
+[ ! -e "$TMP/s3wait/forged.wake.json" ] && [ ! -e "$TMP/s3wait/broken.wake.json" ] && [ ! -e "$TMP/s3wait/no-manifest.wake.json" ] || fail "S3: 거부한 후속 대기가 전달을 기록함"
 before="$(shasum -a 256 < "$request")"
 : > "$MARKS"; RC=0; (export CLAUDE_CODE_SESSION_ID=sess-main FEATURE_NATIVE_CONTINUATION=manual; eval "$(jq -r '.[0].runner_command' <<< "$recovery")") > "$TMP/out" 2>&1 < /dev/null || RC=$?
 [ "$RC" = 42 ] && [ "$(shasum -a 256 < "$request")" = "$before" ] && [ "$(jq -r .request_path "$WN/.agent-work/native-agent/pending.json")" = "$request" ] || fail "S3: 안내된 명령이 같은 요청을 그대로 다시 제시하지 않음(rc $RC)"
@@ -389,7 +414,7 @@ s3_forged "다른 저장소의 origin_root" --arg o "$other" '.origin_root = $o'
 s3_forged "origin_root 없음" 'del(.origin_root)'
 mkdir -p "$other/.agent-work" && cp "$bind" "$other/.agent-work/runtime.json"
 s3_forged "다른 저장소로 worktree_root·origin_root 를 함께 바꾸고 결속을 복사" --arg o "$other" '.worktree_root = $o | .origin_root = $o'
-pass "S3: native 요청·이어가기 기록은 결속 버전과 그 러너의 경로를 담고, 복구 명령은 같은 요청을 A 로 이어 간다"
+pass "S3: native 요청·이어가기 기록은 결속 버전과 그 러너의 경로를 담고, 복구 명령은 같은 요청을 A 로 이어 가며, 후속 대기는 결속 버전을 검증한 뒤에만 기다린다"
 
 # ===== L1 =====
 grep -qF "'$A/scripts/feature-live' --root '$WN' --lock-held" "$SHARED_LAYOUT_VIEWER_LOG" || grep -qF "$A/scripts/feature-live --root $WN --lock-held" "$SHARED_LAYOUT_VIEWER_LOG" || fail "L1: 러너가 결속 버전의 뷰어를 피처 worktree 로 열지 않음: $(tail -2 "$SHARED_LAYOUT_VIEWER_LOG")"

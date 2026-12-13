@@ -66,17 +66,21 @@ _project_settings() { # config-file project version-dir → stdout: {work_dir, m
 # 이벤트와 command 문자열이 기본 버전의 settings.json 과 정확히 같아야 등록이다(비활성 문자열이나 다른 이벤트는 등록이 아니다). 템플릿이 matcher 를 지정한 항목은
 # 그 matcher 로 실행되는 항목이 matcher 마다 있어야 한다("a|b" 목록 허용) — command 만 보면 다른 matcher 로 등록돼 실행되지 않는 훅도 정상으로 보인다.
 project_registrations() { # project → stdout: 빠지거나 다른 등록마다 JSON 한 줄 {file, message, entries}. entries 는 추가할 항목 그대로다(없으면 null)
-  local template settings="$1/.claude/settings.json" codex="$1/.codex/hooks.json" file found version wake_need
+  local template settings="$1/.claude/settings.json" codex="$1/.codex/hooks.json" file found version wake_need=null wake_problems=""
   version="$(store_current)" && template="$version/templates/project" || return 1
-  # 깨우기 훅의 timeout 은 기본 대기 예산 + 여유 이상이어야 한다 — 러너가 dispatch 전에 같은 값으로 검사한다(scripts/native-wake-budget.sh)
-  # 예산 헬퍼가 없는 기본 버전의 훅은 시작 뒤 4000초까지만 기다린다
+  # 깨우기·알림 훅은 러너가 dispatch 전에 하는 검사(scripts/native-wake-budget.sh)를 그대로 쓴다 — 기본 대기 예산으로, 이 세션이 읽는 설정 파일 전부를 본다.
+  # 등록이 아예 없는 도구·알림은 위의 미등록 검사가 알린다. 예산 헬퍼가 없는 기본 버전의 훅은 시작 뒤 4000초까지만 기다린다
   if [ -f "$version/scripts/native-wake-budget.sh" ]; then
-    wake_need="$(source "$version/scripts/native-wake-budget.sh" && echo $(( $(wake_budget_sum 3600 300 "$WAKE_RESUME_WAIT_DEFAULT") + WAKE_SAFETY_SEC )))" || return 1
+    wake_problems="$(exec 2>/dev/null; source "$version/scripts/native-wake-budget.sh" \
+      && found="$(wake_hooks_inspect "$1" registrations)" \
+      && wake_hooks_problem "$(jq -c '.tools |= with_entries(select(.value.rows | length > 0)) | if (.notice.rows | length) == 0 then .notice.ok = true else . end' <<< "$found")" \
+        "$(( $(wake_budget_sum 3600 300 "$WAKE_RESUME_WAIT_DEFAULT") + WAKE_SAFETY_SEC ))")" \
+      || { wake_problems=""; jq -e '(.hooks // {}) | type == "object"' "$settings" >/dev/null 2>&1 && wake_problems="깨우기 훅 등록을 검사하지 못했다 — 이 세션이 읽는 설정 파일(settings.local.json, 사용자·관리 설정 포함)의 hooks 모양을 확인한다"; }
   else wake_need=4001; fi
   for file in "$settings" "$codex"; do
     if [ ! -f "$file" ]; then jq -cn --arg f "$file" '{file: $f, message: "파일이 없습니다 — feature-skill init 이 만듭니다", entries: null}'; continue; fi
     if [ "$file" = "$settings" ]; then
-      found="$(jq -cn --arg f "$file" --argjson need "$wake_need" --slurpfile want "$template/settings.json" --slurpfile have "$file" '
+      found="$(jq -cn --arg f "$file" --argjson need "$wake_need" --arg problems "$wake_problems" --slurpfile want "$template/settings.json" --slurpfile have "$file" '
         def commands: .hooks[]? | select(.type == "command") | .command // "";
         $want[0].hooks as $wanted | ($have[0].hooks // {}) as $registered
         | ([$registered.UserPromptSubmit[]? | commands | select(endswith("/.claude/hooks/inject_core_rules.sh"))] | select(length > 0)
@@ -91,9 +95,15 @@ project_registrations() { # project → stdout: 빠지거나 다른 등록마다
                 | select($matcher != "" and ($same | any((.matcher // "") | split("|") | index($matcher) != null) | not))
                 | {file: $f, message: "\($event) 에 \($script) 가 있지만 matcher \"\($matcher)\" 로 실행되는 항목이 없습니다", entries: {hooks: {($event): [.]}}} end),
           ([$registered.PostToolUse[]?.hooks[]? | select(.type == "command" and (.command // "" | endswith("/feature_native_wake.sh")))] as $wake
-            | select($wake != [] and ($wake | all(.async == true and .asyncRewake == true and ((.timeout // 0) >= $need)) | not))
+            | select($need != null and $wake != [] and ($wake | all(.async == true and .asyncRewake == true and ((.timeout // 0) >= $need)) | not))
             | {file: $f, message: "feature_native_wake.sh 등록에 \"async\": true, \"asyncRewake\": true 와 \($need)초 이상의 \"timeout\" 이 없는 항목이 있습니다(dispatch 뒤 메인 세션이 막히거나, 러너가 NATIVE_CONTINUATION_UNAVAILABLE 로 멈춥니다). 고친 뒤 Claude Code 세션을 다시 시작합니다",
-               entries: {hooks: {PostToolUse: [$wanted.PostToolUse[] | select(any(commands; endswith("/feature_native_wake.sh")))]}}})' 2>/dev/null)"
+               entries: {hooks: {PostToolUse: [$wanted.PostToolUse[] | select(any(commands; endswith("/feature_native_wake.sh")))]}}}),
+          ($problems | select(. != "") | split("\n") as $lines
+            | {file: $f, message: "깨우기 훅 등록이 러너의 dispatch 전 검사를 통과하지 못합니다(dispatch 뒤 메인 세션이 막히거나, 러너가 NATIVE_CONTINUATION_UNAVAILABLE 로 멈춥니다): \($lines | join(" / ")). 고친 뒤 Claude Code 세션을 다시 시작합니다",
+               entries: ({hooks: ({}
+                 + (if any($lines[]; startswith("PostToolUse(")) then {PostToolUse: [$wanted.PostToolUse[] | select(any(commands; endswith("/feature_native_wake.sh")))]} else {} end)
+                 + (if any($lines[]; startswith("UserPromptSubmit ")) then {UserPromptSubmit: [$wanted.UserPromptSubmit[] | select(any(commands; endswith("/feature_continuation_notice.sh")))]} else {} end))}
+                 | if .hooks == {} then null else . end)})' 2>/dev/null)"
     else
       found="$(jq -cn --arg f "$file" --slurpfile want "$template/hooks.json" --slurpfile have "$file" '
         [$want[0].hooks.PreToolUse[].hooks[] | select(.type == "command") | .command] as $commands

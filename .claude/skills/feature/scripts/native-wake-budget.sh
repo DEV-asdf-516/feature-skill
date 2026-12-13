@@ -87,8 +87,8 @@ wake_command_file() { # project-root command
 #   timeout = 유효한 등록의 최솟값(같은 명령이 여러 설정에 있으면 한 번만 실행되고 어느 쪽 timeout 이 쓰이는지는 문서에 없다). 유효한 등록이 없으면 null.
 #   matcher 해석(Claude Code 문서): 빈 값·"*" = 전부, 영숫자 _ - 공백 , | 뿐이면 목록의 정확 일치, 그 밖은 정규식. 공통 문법 밖의 정규식·if·args·확정할 수 없는 command 는 유효로 세지 않는다.
 #   볼 수 없는 것: --settings 로 준 설정, MDM·서버가 내려 준 관리 설정, 플러그인 훅.
-wake_hooks_inspect() { # project-root
-  local root="$1" user_dir="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}" f src entries="" cmds="{}" cmd file problem
+wake_hooks_inspect() { # project-root [registrations] — registrations 면 훅 파일(유무·권한·내용)은 보지 않는다(init 은 위임 파일을 따로 검사한다)
+  local root="$1" files="${2:-}" user_dir="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}" f src entries="" cmds="{}" cmd file problem
   while IFS=$'\t' read -r src f; do
     [ -f "$f" ] || continue
     if ! jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
@@ -102,10 +102,11 @@ wake_hooks_inspect() { # project-root
     case "$file" in
       /*/feature_native_wake.sh)
         # 공용 런타임 프로젝트의 훅 파일은 위임 파일이다 — 실제 훅은 피처가 결속된 버전의 것이라 이 파일에는 계약 표시가 없다
-        if [ ! -x "$file" ]; then problem="훅 파일이 없거나 실행 권한이 없다: $file"
+        if [ "$files" = registrations ]; then :
+        elif [ ! -x "$file" ]; then problem="훅 파일이 없거나 실행 권한이 없다: $file"
         elif sed -n 2p "$file" | grep -q '^# feature-skill 훅 위임'; then :
         elif ! grep -q '^WAKE_HOOK_CONTRACT=2$' "$file"; then problem="요청별 예산을 읽지 않는 구버전 훅이다: $file — 프로젝트 사본의 훅이다. feature-skill init 으로 공용 런타임으로 옮기면 위임 파일로 바뀐다"; fi;;
-      /*/feature_continuation_notice.sh) [ -x "$file" ] || problem="훅 파일이 없거나 실행 권한이 없다: $file";;
+      /*/feature_continuation_notice.sh) [ -x "$file" ] || [ "$files" = registrations ] || problem="훅 파일이 없거나 실행 권한이 없다: $file";;
       *) problem="command 를 셸이 훅 파일 하나로 해석하는지 확정할 수 없다(따옴표·공백 확인) — \"\$CLAUDE_PROJECT_DIR\"/.claude/hooks/feature_native_wake.sh 처럼 적는다"
         case "$cmd" in *feature_continuation_notice.sh*) problem="${problem//feature_native_wake.sh/feature_continuation_notice.sh}";; esac;;
     esac

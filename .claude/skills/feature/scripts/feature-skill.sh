@@ -11,6 +11,7 @@
 #   feature-skill run <feature-run.sh 인자>                                러너 실행
 #   feature-skill exec <스크립트> [인자]                                   그 버전의 단독 실행 스크립트 하나(MANAGE_EXEC_SCRIPTS)를 실행
 #   feature-skill hook <훅 파일 이름>                                      프로젝트의 위임 훅이 부른다 — 입력(stdin)의 이벤트가 가리키는 버전의 훅을 실행한다(lib/manage/hook-route.sh)
+#   feature-skill wait <감시 기록> <generation>                            후속 대기 — 기록의 요청이 결속된 버전을 검증한 뒤 그 버전의 깨우기 훅으로 기다린다(러너가 안내한다)
 #   feature-skill.sh build-release --tree <dir> --source-repo <repo> --commit <sha> --bin <dir> --dest <dir>   내부용: 내보낸 트리가 자기 버전을 조립한다
 #   feature-skill.sh source-default <소스 체크아웃>   내부용(install.sh): 소스 저장소 기록이 없을 때만 적는다
 # 버전 저장소의 상태는 lib/manage/store.sh 가, 프로젝트에 쓰는 것과 프로젝트의 상태는 lib/manage/project.sh 가(종전 설치의 이관은 lib/manage/migrate.sh), 버전 디렉터리의 형식은 lib/release.sh 가 안다.
@@ -45,6 +46,7 @@ manage_usage() {
   run <feature-run.sh 인자>
   exec <스크립트> [인자]
   hook <훅 파일 이름>
+  wait <감시 기록> <generation>
 USAGE
 }
 
@@ -185,6 +187,20 @@ manage_hook() { # hook-name — 고른 버전이 하나면 그 훅으로 이 프
   exit 0
 }
 
+manage_wait() { # record generation — 훅 이벤트와 같은 고르기·검증(결속, manifest, 훅 파일)을 거친 버전만 기다린다. 기록이 그 버전의 것이 아니면 거부한다
+  local rec="${1:-}" gen="${2:-}" request runtime dir
+  [ -f "$rec" ] && [ -n "$gen" ] || store_fail "wait: 사용법: feature-skill wait <감시 기록> <generation> — 기록이 없다: ${rec:-?}"
+  command -v jq >/dev/null 2>&1 || store_fail "wait: jq 가 없어 감시 기록을 읽지 못한다"
+  { IFS= read -r request; IFS= read -r runtime; } < <(jq -r '.request_path // "", .runtime_id // ""' "$rec" 2>/dev/null)
+  HOOK_UNRESOLVED=""; HOOK_ROUTE_CHOSEN=$'\n'; HOOK_ROUTE_OK=$'\n'; HOOK_ROUTE_BAD=$'\n'
+  dir="$(_hook_route_request feature_native_wake.sh "$request" || { printf '%s' "$HOOK_UNRESOLVED" | cut -f3 | head -1; exit 1; })" \
+    || store_fail "wait: 감시 기록 $rec 를 기다릴 런타임 버전을 정하지 못했다 — $dir"
+  [ "$runtime" = "${dir##*/}" ] \
+    || store_fail "RUNTIME_BINDING_MISMATCH: 감시 기록 $rec 는 런타임 '${runtime:-기록 없음}' 의 것이다 — 이 피처가 결속된 버전은 ${dir##*/} 이고, 다른 버전의 기록은 기다리지 않는다"
+  export FEATURE_SKILL_WAIT_RUNTIME="$dir"
+  exec bash "$(hook_file "$dir" feature_native_wake.sh)" --wait "$rec" "$gen"
+}
+
 [ "$#" -gt 0 ] || { manage_usage >&2; exit 1; }
 command="$1"; shift
 case "$command" in
@@ -196,6 +212,7 @@ case "$command" in
   run) manage_select_for feature-run.sh "$@"; manage_verify_selected; exec bash "$SELECT_DIR/scripts/feature-run.sh" "$@" ;;
   exec) manage_exec "$@" ;;
   hook) manage_hook "$@" ;;
+  wait) manage_wait "$@" ;;
   build-release) manage_build_release "$@" ;;
   source-default) store_source_default "$@" ;;
   -h|--help|help) manage_usage ;;

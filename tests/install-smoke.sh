@@ -294,15 +294,25 @@ registered_as 'del(.hooks.PreCompact)'
 grep -q 'PreCompact 에 precompact.sh 미등록' "$OUT" && grep -qF '"command": "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/precompact.sh"' "$OUT" && [ "$(missing_count)" = 1 ] || fail "B1: PreCompact 미등록을 정확히 알리지 않음"
 registered_as '.hooks.PostToolUse |= map(select(.matcher != "Bash"))'
 grep -q 'PostToolUse 에 tool-output.sh 미등록' "$OUT" && grep -qF '"matcher": "Bash"' "$OUT" && [ "$(missing_count)" = 1 ] || fail "B1: tool-output 미등록을 정확히 알리지 않음"
+# 깨우기·알림 훅은 러너의 dispatch 전 검사(native-wake-budget.sh)와 같은 판정이다 — 기본 대기 예산 + 여유(11250초), 세션이 읽는 설정 파일 전부, timeout 의 타입까지
+wake_warned() { # 문구 — 경고 한 줄에 문구가 있고 배포 항목(43200)을 보여 준다
+  grep -q '깨우기 훅 등록이 러너의 dispatch 전 검사를 통과하지 못합니다' "$OUT" && grep -qF -- "$1" "$OUT" && [ "$(grep -c '"timeout": 43200' "$OUT")" = 2 ] && [ "$(missing_count)" = 1 ]
+}
 registered_as '(.hooks.PostToolUse[].hooks[] | select(.command | endswith("feature_native_wake.sh"))) |= del(.async, .asyncRewake)'
-grep -q 'feature_native_wake.sh 등록에 "async": true' "$OUT" && grep -q '"asyncRewake": true' "$OUT" && [ "$(missing_count)" = 1 ] || fail "B1: 동기로 등록된 깨우기 훅을 정상으로 판정함"
-# 깨우기 훅의 timeout 은 기본 대기 예산 + 여유(11250초) 이상이어야 한다 — 종전 설치의 4200 은 두 항목 모두, 한쪽만 짧아도 알리고 배포 값(43200)을 보여 준다
+wake_warned 'async·asyncRewake 가 둘 다 true 가 아니다' && grep -q '"asyncRewake": true' "$OUT" || fail "B1: 동기로 등록된 깨우기 훅을 정상으로 판정함: $(cat "$OUT")"
 for change in '(.hooks.PostToolUse[].hooks[] | select(.command | endswith("feature_native_wake.sh"))).timeout = 4200' \
   '(.hooks.PostToolUse[] | select(.matcher == "SendMessage") | .hooks[] | select(.command | endswith("feature_native_wake.sh"))).timeout = 4200'; do
   registered_as "$change"
-  grep -q 'feature_native_wake.sh 등록에 "async": true, "asyncRewake": true 와 11250초 이상의 "timeout" 이 없는 항목이 있습니다' "$OUT" && [ "$(grep -c '"timeout": 43200' "$OUT")" = 2 ] && [ "$(missing_count)" = 1 ] \
-    || fail "B1($change): 대기 예산보다 짧은 깨우기 훅 timeout 을 알리지 않음: $(cat "$OUT")"
+  wake_warned 'timeout 4200 이 필요한 11250 보다 짧다' || fail "B1($change): 대기 예산보다 짧은 깨우기 훅 timeout 을 알리지 않음: $(cat "$OUT")"
 done
+registered_as '(.hooks.PostToolUse[].hooks[] | select(.command | endswith("feature_native_wake.sh"))).timeout = "43200"'
+wake_warned 'timeout 이 양수가 아니다' || fail "B1: 문자열 timeout 을 정상으로 판정함(러너는 거부한다): $(cat "$OUT")"
+# 이 세션이 함께 읽는 settings.local.json 의 짧은 등록도 러너처럼 본다 — settings.json 은 그대로다
+REG_COUNT=$((REG_COUNT + 1)); REG="$SCRATCH/registration-$REG_COUNT"; git init -q "$REG"; mkdir -p "$REG/.claude"; cp "$TEMPLATE_SETTINGS" "$REG/.claude/settings.json"
+jq '{hooks: {PostToolUse: [.hooks.PostToolUse[] | select(any(.hooks[]; .command | endswith("feature_native_wake.sh"))) | .hooks |= map(.timeout = 4200)]}}' "$TEMPLATE_SETTINGS" > "$REG/.claude/settings.local.json"
+init_at "$REG"
+[ "$RC" = 0 ] && wake_warned "/.claude/settings.local.json matcher" && cmp -s "$REG/.claude/settings.json" "$TEMPLATE_SETTINGS" \
+  || fail "B1: settings.local.json 의 짧은 깨우기 훅 timeout 을 알리지 않음(rc $RC): $(cat "$OUT")"
 echo "[OK] B1. 훅 등록 — 이벤트·command·matcher·async 마다 판정, 추가할 항목 출력, settings.json 불변"
 
 # ---------- B2. native Agent 정의 — backend 는 로더가 읽은 값으로 판정(설정 표기 무관)·프로젝트 루트에서 실행·호출 쪽 경로/세션 변수 격리 ----------

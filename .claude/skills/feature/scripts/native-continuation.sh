@@ -119,10 +119,14 @@ waiter_alive() { # rec
 wait_hint() { # rec request-state origin generation
   case "$2" in DISPATCHING|DISPATCHED|RESULT_READY) ;; *) return 0;; esac
   [ -n "$3" ] && ! waiter_alive "$1" || return 0
-  # 공용 런타임 프로젝트의 훅 파일은 인자를 넘기지 않는 위임 파일이다 — --wait 는 이 런타임의 훅으로 직접 실행한다
-  local hook="$3/.claude/hooks/feature_native_wake.sh"
-  [ -z "$(own_runtime_id)" ] || hook="$(cd "$(dirname "$SELF")/.." && pwd -P)/hooks/feature_native_wake.sh"
-  printf '[CONTINUATION] WAKE_UNREGISTERED wait-command: bash %q --wait %q %q\n' "$hook" "$1" "$4"
+  # 공용 런타임 프로젝트의 훅 파일은 인자를 넘기지 않는 위임 파일이다 — 후속 대기는 관리 명령이 결속 버전을 검증한 뒤 그 버전의 훅으로 기다린다
+  local runtime
+  if [ -n "$(own_runtime_id)" ]; then
+    runtime="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+    printf '[CONTINUATION] WAKE_UNREGISTERED wait-command: %q wait %q %q\n' "$(dirname "$(dirname "$runtime")")/bin/feature-skill" "$1" "$4"
+    return 0
+  fi
+  printf '[CONTINUATION] WAKE_UNREGISTERED wait-command: bash %q --wait %q %q\n' "$3/.claude/hooks/feature_native_wake.sh" "$1" "$4"
 }
 
 # ---------- start ----------

@@ -14,7 +14,7 @@
 
 `feature-skill` 은 `~/.local/share/feature-skill/bin/feature-skill` 이다. `~/.local/bin` 디렉터리가 있고 같은 이름이 비어 있으면 그곳에 링크를 만든다. PATH 에 없으면 전체 경로로 부른다.
 
-`/feature` 진입 문서, 훅, 이관한 프로젝트의 옛 스크립트 경로는 `feature-skill entry`, `feature-skill run`, `feature-skill exec`, `feature-skill hook` 을 부른다. 이 명령들은 피처가 결속된 버전을 고른 뒤 그 버전의 프로그램을 실행한다. 사람이 쓸 때는 다음 두 형태면 된다.
+`/feature` 진입 문서, 훅, 이관한 프로젝트의 옛 스크립트 경로는 `feature-skill entry`, `feature-skill run`, `feature-skill exec`, `feature-skill hook` 을 부른다. 깨우기 훅이 끝난 뒤의 후속 대기는 `feature-skill wait` 로 안내된다. 이 명령들은 피처가 결속된 버전을 고른 뒤 그 버전의 프로그램을 실행한다. 사람이 쓸 때는 다음 두 형태면 된다.
 
 ```bash
 feature-skill run --feature <id> [러너 옵션]        # 러너 실행

@@ -123,7 +123,7 @@ _shared_layout_commit() { # repo tag commit-time — 작업 트리 전부를 커
 
 shared_layout_home() { # dir
   mkdir -p "$1/home" || return 1
-  export HOME="$1/home" XDG_DATA_HOME="$1/home/.local/share" CLAUDE_CONFIG_DIR="$1/home/.claude" FEATURE_SKILL_HOME="$1/store"
+  export HOME="$1/home" XDG_DATA_HOME="$1/home/.local/share" CLAUDE_CONFIG_DIR="$1/home/.claude" FEATURE_SKILL_HOME="$1/store" FEATURE_CLAUDE_MANAGED_DIR="$1/managed"
 }
 
 _shared_layout_temporary() { # path — 존재하는 가장 가까운 상위 디렉터리의 물리 경로가 임시 디렉터리 아래면 0
