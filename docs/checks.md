@@ -6,7 +6,7 @@
 
 프로젝트가 빠른 컨벤션 검사 명령을 갖고 있으면 LLM 구현 리뷰어를 부르기 전에 그 명령을 먼저 돌려, 명백한 위반에 리뷰 호출을 쓰지 않게 할 수 있다. 스킬은 명령을 연결하고 결과를 구분할 뿐이다. 어떤 도구로 무엇을 검사할지는 프로젝트가 정하고 검사 스크립트도 프로젝트가 작성한다(특정 언어, 도구, 규칙 파일 형식을 요구하지 않는다). 전체 계약은 `references/pipeline-contracts.md` 의 "프로젝트 빠른 검사".
 
-**설정**: `.claude/skills/feature/config.sh` 의 사용자 설정 영역. 설정하지 않으면(빈 값이거나 줄이 없는 기존 config.sh) 종전 흐름 그대로이고 로그에 `[fast-check] 생략(…): FAST_CHECK_CMD 미설정` 만 남는다.
+**설정**: 프로젝트의 `.claude/feature/config.sh`(이관 전의 프로젝트 사본이면 `.claude/skills/feature/config.sh`). 설정하지 않으면(빈 값이거나 줄이 없는 기존 config.sh) 종전 흐름 그대로이고 로그에 `[fast-check] 생략(…): FAST_CHECK_CMD 미설정` 만 남는다.
 
 ```bash
 FAST_CHECK_CMD="scripts/convention-check.sh"   # 피처 worktree 루트에서 bash -c 로 실행된다
@@ -56,7 +56,7 @@ case $? in 0) exit 0;; 2) exit 1;; *) exit 3;; esac
 Worker(unit) → [UNIT_CHECK_CMD] → targeted test → … 모든 unit → [FAST_CHECK_CMD] → Reviewer → [RISK_VERIFY_CMD] → TEST_CMD/LINT_CMD → DONE → post-run-report.json
 ```
 
-**설정**: `config.sh` 사용자 설정 영역(둘 다 기본 빈 값 = 미설정, 줄이 없는 기존 config.sh 도 미설정으로 동작).
+**설정**: 프로젝트의 `.claude/feature/config.sh`(둘 다 기본 빈 값 = 미설정, 줄이 없는 기존 config.sh 도 미설정으로 동작).
 
 ```bash
 UNIT_CHECK_CMD="scripts/unit-check.sh"     # 빠르고 국소적인 규칙만. UNIT_CHECK_TIMEOUT_SEC=120

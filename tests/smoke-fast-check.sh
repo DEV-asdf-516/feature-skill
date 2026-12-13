@@ -75,7 +75,7 @@ case "$mode" in
   index) git add src/a.txt; exit 0;;
   strict) pattern='BAD|impl';;
   timeout-stubborn)   # TERM 을 무시하는 자식이 제한 시간 뒤에 소스를 바꾸려 한다
-    ( trap '' TERM; sleep 4; echo "late write by checker child" >> src/a.txt ) &
+    ( trap '' TERM; sleep 15; echo "late write by checker child" >> src/a.txt ) &
     sleep 30; exit 0;;
   list)               # 변경 파일 목록에서 대상을 고르는 어댑터 형태
     found=0
@@ -478,7 +478,7 @@ pass "M: 변경 파일 목록이 한글 경로를 실제 문자열로 전달 —
 # ===== 사례 N: 타임아웃 뒤 TERM 을 무시하는 검사 자식까지 정리하고 나서 사후 비교 =====
 reset_tree; mode timeout-stubborn; set_timeout 1
 rc="$(run_runner)"; expect_error N TIMEOUT
-sleep 5   # 정리되지 않았다면 자식이 4초 시점에 src/a.txt 를 바꾼다
+sleep 16   # 정리되지 않았다면 자식이 15초 시점에 src/a.txt 를 바꾼다
 grep -q 'late write by checker child' src/a.txt && fail "N: 타임아웃 뒤에도 검사 자식 프로세스가 살아남아 소스를 바꿈"
 [ "$( (source "$LOADER"; snapshot_worktree_tree) 2>/dev/null )" = "$(last_record .tree_after)" ] || fail "N: 사후 스냅샷 이후 작업 트리가 바뀜(정리 전에 스냅샷함)"
 pass "N: 타임아웃 — 프로세스 그룹 단위로 TERM 을 무시하는 자식까지 정리한 뒤 사후 비교, 늦은 소스 변경 없음"

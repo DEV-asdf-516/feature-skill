@@ -10,6 +10,9 @@
 #   L1     합의 루프 단독 실행(feature-run.sh 없음): 남은 PREPARED 요청의 정의가 메인 프로세스보다 새것이면 다시 안내하지 않고 43, 재시작 뒤 같은 요청을 안내
 #   D1~D3  PREPARED 요청의 정의 파일이 없거나 요청 발행 때와 내용이 다르면 CLAUDE_PID 와 무관하게 dispatch 전에 43 · 발행 때 설정의 prepare-agents 로 복구 → 재시작 뒤 통과
 #   R1~R2  실제 feature-run.sh: 유료 호출(Codex 검증자) 전에 NEED_USER NATIVE_AGENT_RESTART_REQUIRED, "재시작" 뒤 같은 명령은 게이트를 지나 검증자를 부른다
+#   N1~N6  공용 배치의 정의 이름(feature-<역할>-<내용 해시>): 같은 내용의 다른 버전은 파일·재시작 없음 / 템플릿·모델 변경은 새 파일과 요청 전 중단, 옛 파일 불변 /
+#          확인과 게시 사이에 다른 실행이 만든 파일은 같은 내용이면 그대로 쓰고 다르면 거부 · 동시 생성은 한 번 /
+#          같은 이름의 사용자 파일·표식은 있지만 내용이 다른 파일은 거부하고 그대로 둔다 / 요청은 등록 이름과 해시를 싣는다. 프로젝트 사본(P~R)은 고정 이름 그대로다
 # Claude Code 의 실제 등록 동작(세션 도중 만든 정의의 감지 여부)은 이 스모크가 검증하지 않는다 — 게이트는 그 동작에 기대지 않는 대리 증거다.
 # =============================================================
 set -u
@@ -20,7 +23,7 @@ TMP="${TMPDIR:-/tmp}/feature-smoke-native-defs-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
 TMP="$(cd "$TMP" && pwd)"   # TMPDIR 끝의 '/' 로 생기는 '//' 를 없앤다 — 로더는 cd·pwd 로 정한 경로를 보고한다
 FAKE_PID=""
-cleanup() { [ -z "$FAKE_PID" ] || kill "$FAKE_PID" 2>/dev/null; rm -rf "$TMP"; }
+cleanup() { [ -z "$FAKE_PID" ] || kill "$FAKE_PID" 2>/dev/null; chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/last.log" ] || sed -n '1,40p' "$TMP/last.log" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
@@ -324,6 +327,103 @@ RC=0; CLAUDE_PID="$FAKE_PID" FEATURE_NATIVE_AGENTS_DIR="$TMP/agents-r" bash "$RU
 [ "$(jq -r '.reason' .agent-work/run-state.json)" != NATIVE_AGENT_RESTART_REQUIRED ] && grep -q codex "$CLI_LOG" \
   || fail "R2: 재시작 뒤에도 게이트를 지나지 못함(rc=$RC, $(jq -c '{status,reason}' .agent-work/run-state.json 2>/dev/null))"
 pass "R2: '재시작' 뒤(정의가 프로세스보다 먼저 있음) 같은 명령은 게이트를 지나 검증자를 부른다(rc=$RC, $(jq -r '.status' .agent-work/run-state.json))"
+# ---------- N1~N6: 공용 배치 — 내용이 이름인 정의 ----------
+source "$PROJECT_SRC/tests/runtime-fixture.sh"; source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
+W="$(cd "$TMP" && pwd -P)/world"; mkdir -p "$W"
+shared_layout_source "$TMP/source-a" && cp -R "$TMP/source-a" "$TMP/source-b" || fail "N: 소스 준비 실패"
+echo "다른 본문" >> "$TMP/source-b/.claude/skills/feature/agents/feature-worker.md"
+VA="$(shared_layout_version "$W/store" 1111111111111111111111111111111111111111 "$TMP/source-a")" && VSAME="$(shared_layout_version "$W/store" 2222222222222222222222222222222222222222 "$TMP/source-a")" \
+  && VB="$(shared_layout_version "$W/store" 3333333333333333333333333333333333333333 "$TMP/source-b")" || fail "N: 버전 조립 실패"
+PROJ="$W/proj"; shared_layout_project "$PROJ" "$VA" || fail "N: 프로젝트 준비 실패"
+CFG="$PROJ/.claude/feature/config.sh"; DEFS="$PROJ/.claude/agents"
+for pair in CLAUDE_BACKEND=native VALIDATOR_MODEL=claude-opus-5-5 VALIDATOR_EFFORT=medium WORKER_MODEL=claude-opus-5-5 REVIEWER_MODEL=gpt-5.6-sol FIXER_MODEL=claude-sonnet-5-5 DESIGN_REVISION_MODEL=claude-fable-5-2 \
+  VALIDATOR_PROFILE=none "CLAUDE_BIN=$TMP/bin/claude" "CODEX_BIN=$TMP/bin/codex"; do shared_layout_set "$CFG" "${pair%%=*}" "${pair#*=}"; done
+: > "$CLI_LOG"
+shared_run() { # version id — 메인 프로세스(FAKE_PID)가 있는 세션에서 그 버전의 러너
+  RC=0; (cd "$PROJ" && CLAUDE_PID="$FAKE_PID" bash "$1/scripts/feature-run.sh" --feature "$2") > "$TMP/last.log" 2>&1 < /dev/null || RC=$?
+}
+shared_start() { # version id — 검증자 요청을 낼 수 있는 새 피처 → TREE
+  TREE="$PROJ-feature-$2"; shared_run "$1" "$2"
+  [ "$RC" = 3 ] && contract_fixture_design "$TREE" "$2" || fail "N: 피처 $2 준비 실패(rc $RC)"
+}
+stopped() { # label — 요청 전에 재시작 요구로 멈췄다
+  [ "$RC" = 2 ] && [ "$(jq -r .reason "$TREE/.agent-work/run-state.json")" = NATIVE_AGENT_RESTART_REQUIRED ] && [ ! -e "$TREE/.agent-work/native-agent/pending.json" ] \
+    && [ -z "$(ls "$TREE/.agent-work/native-agent/requests" 2>/dev/null)" ] || fail "$1: 요청 전에 NATIVE_AGENT_RESTART_REQUIRED 로 멈추지 않음(rc $RC, $(jq -c '{status,reason}' "$TREE/.agent-work/run-state.json"))"
+}
+defs_state() { (cd "$DEFS" && for f in *.md; do printf '%s %s %s\n' "$f" "$(mtime "$f")" "$(shasum -a 256 < "$f")"; done); }
+definition_of() { ls "$DEFS" | grep "^feature-$1-"; }
+shared_start "$VA" n1; shared_run "$VA" n1; stopped "N1(처음 쓴 정의)"
+[ "$(ls "$DEFS" | sed -E 's/-[0-9a-f]{12}\.md$//' | paste -sd' ' -)" = "feature-designer feature-fixer feature-validator feature-worker" ] || fail "N1: 정의 이름이 feature-<역할>-<12자리>.md 가 아님: $(ls "$DEFS")"
+for f in "$DEFS"/*.md; do
+  name="$(basename "$f" .md)"
+  grep -qx "name: $name" "$f" && grep -Fq 'managed-by: feature-skill native-agent' "$f" || fail "N1: 정의의 name 필드·관리 표식이 파일 이름과 맞지 않음: $f"
+  [ "$(sed "s/^name: $name\$/name: ${name%-*}/" "$f" | shasum -a 256 | cut -c1-12)" = "${name##*-}" ] || fail "N1: 이름의 해시가 역할 이름으로 렌더링한 내용의 sha256 이 아님: $f"
+done
+age "$DEFS"/*.md; shared_run "$VA" n1
+[ "$RC" = 42 ] || fail "N1: 재시작 뒤 요청을 발행하지 않음(rc $RC)"
+request="$(jq -r .request_path "$TREE/.agent-work/native-agent/pending.json")"; validator="$(definition_of validator)"
+jq -e --arg n "${validator%.md}" --arg p "$DEFS/$validator" --arg s "$(shasum -a 256 < "$DEFS/$validator" | awk '{print $1}')" \
+  '.agent_definition == $n and .agent_definition_path == $p and .agent_definition_sha256 == $s and .role == "VALIDATOR"' "$request" >/dev/null || fail "N1: 요청의 정의 이름·경로·해시가 등록 이름과 다름: $(jq -c '{agent_definition,agent_definition_path}' "$request")"
+grep -q "subagent_type: ${validator%.md}," "$TMP/last.log" || fail "N1: dispatch 안내가 등록 이름을 쓰지 않음"
+pass "N1: 공용 배치의 정의는 feature-<역할>-<내용 해시> 이름·name 필드로 만들고, 처음 쓴 세션은 요청 전에 멈추며, 재시작 뒤 요청은 그 이름과 해시를 싣는다"
+
+before="$(defs_state)"; shared_start "$VSAME" n2; shared_run "$VSAME" n2
+[ "$RC" = 42 ] && [ "$(defs_state)" = "$before" ] || fail "N2: 정의 내용이 같은 다른 버전이 파일을 쓰거나 재시작을 요구함(rc $RC)"
+pass "N2: 정의 내용이 같은 다른 버전은 파일을 더하지도 재시작을 요구하지도 않는다"
+
+shared_start "$VB" n3; shared_run "$VB" n3; stopped "N3(템플릿 변경)"
+[ "$(defs_state | grep -Fxf <(printf '%s\n' "$before"))" = "$before" ] && [ "$(definition_of worker | wc -l | tr -d ' ')" = 2 ] && [ "$(ls "$DEFS" | wc -l | tr -d ' ')" = 5 ] \
+  || fail "N3: 템플릿이 다른 버전이 옛 정의를 바꿨거나 워커 정의 하나만 더하지 않음: $(ls "$DEFS")"
+after_b="$(defs_state)"; TREE="$PROJ-feature-n1"; shared_run "$VA" n1
+[ "$RC" = 42 ] && [ "$(jq -r .request_path "$TREE/.agent-work/native-agent/pending.json")" = "$request" ] && [ "$(jq -r .state "$request")" = PREPARED ] && [ "$(defs_state)" = "$after_b" ] \
+  || fail "N3: 다른 버전의 새 정의가 앞 버전의 PREPARED 요청을 막거나 정의를 바꿈(rc $RC)"
+age "$DEFS"/*.md; TREE="$PROJ-feature-n3"; shared_run "$VB" n3; [ "$RC" = 42 ] || fail "N3: 재시작 뒤 요청을 발행하지 않음(rc $RC)"
+pass "N3: 템플릿이 다른 버전은 새 파일을 더하고 요청 전에 멈춘다 — 앞 버전의 정의와 PREPARED 요청은 그대로다"
+
+before="$(defs_state)"; shared_layout_set "$CFG" VALIDATOR_MODEL claude-sonnet-5-5; shared_start "$VA" n4; shared_run "$VA" n4; stopped "N4(모델 변경)"
+[ "$(defs_state | grep -Fxf <(printf '%s\n' "$before"))" = "$before" ] && [ "$(definition_of validator | wc -l | tr -d ' ')" = 2 ] || fail "N4: 모델 변경이 옛 정의를 고쳐 썼거나 새 정의를 더하지 않음"
+shared_layout_set "$CFG" VALIDATOR_MODEL claude-opus-5-5
+pass "N4: config.sh 의 모델 변경도 새 파일이다 — 옛 정의는 내용·수정 시각이 그대로다"
+
+PREP="$VA/scripts/native-agent-bridge.sh"; target="$DEFS/$validator"; cp "$target" "$TMP/validator.good"
+refuse_definition() { # label — 있는 파일을 거부하고 바꾸지 않는다
+  cp "$target" "$TMP/validator.present"
+  RC=0; (cd "$PROJ" && bash "$PREP" prepare-agents) > "$TMP/last.log" 2>&1 || RC=$?
+  [ "$RC" = 1 ] && grep -q "NATIVE_AGENT_DEFINITION_CONFLICT: $target" "$TMP/last.log" && cmp -s "$target" "$TMP/validator.present" && grep -q 'WORKER .*: unchanged$' "$TMP/last.log" || fail "N5($1): 거부하지 않았거나 파일을 바꿈(rc $RC)"
+}
+printf -- '---\nname: %s\ndescription: user file\n---\nmine\n' "${validator%.md}" > "$target"; refuse_definition "사용자 파일"
+{ cat "$TMP/validator.good"; echo "손으로 더한 줄"; } > "$target"; refuse_definition "표식은 있지만 내용이 다른 파일"
+shared_start "$VA" n5; shared_run "$VA" n5
+[ "$RC" != 42 ] && [ ! -e "$TREE/.agent-work/native-agent/pending.json" ] && cmp -s "$target" "$TMP/validator.present" || fail "N5: 어긋난 정의 위에서 요청을 발행했거나 파일을 바꿈(rc $RC)"
+cat "$TMP/validator.good" > "$target"
+(cd "$PROJ" && bash "$PREP" prepare-agents) > "$TMP/last.log" 2>&1 && [ "$(grep -c ': unchanged$' "$TMP/last.log")" = 4 ] || fail "N5: 원래 내용으로 되돌린 뒤에도 거부함"
+
+# 확인과 게시 사이에 끼어드는 다른 실행: ln 이 불리는 순간 대상 파일을 먼저 만든다
+mkdir -p "$TMP/race"; printf '#!/usr/bin/env bash\n[ -z "${RACE_CONTENT:-}" ] || [ -e "$2" ] || cat "$RACE_CONTENT" > "$2"\nexec %q "$@"\n' "$(command -v ln)" > "$TMP/race/ln"; chmod +x "$TMP/race/ln"
+raced() { # 먼저 생길-내용 — 정의 하나가 없는 상태에서 prepare-agents
+  mv "$target" "$TMP/validator.moved"
+  RC=0; (cd "$PROJ" && PATH="$TMP/race:$PATH" RACE_CONTENT="$1" bash "$PREP" prepare-agents) > "$TMP/last.log" 2>&1 || RC=$?
+  [ -z "$(find "$DEFS" -name '*.tmp*')" ] || fail "N6: 임시 파일이 남음: $(ls "$DEFS")"
+}
+raced "$TMP/validator.good"; [ "$RC" = 0 ] && cmp -s "$target" "$TMP/validator.good" && ! grep -q 'agent 정의 생성: .*feature-validator' "$TMP/last.log" || fail "N6: 같은 내용이 먼저 생겼는데 실패하거나 자기가 만들었다고 함(rc $RC)"
+echo "먼저 만든 다른 내용" > "$TMP/other-definition"
+raced "$TMP/other-definition"; [ "$RC" = 1 ] && grep -q "NATIVE_AGENT_DEFINITION_CONFLICT: $target" "$TMP/last.log" && cmp -s "$target" "$TMP/other-definition" || fail "N6: 먼저 생긴 다른 내용을 덮어썼거나 거부하지 않음(rc $RC)"
+# 대조를 마친 직후에 끼어드는 다른 실행: 정의를 렌더링하는 동안에는 없던 파일이 다음 확인 때 있다
+mv "$target" "$TMP/validator.moved"
+RC=0; (cd "$PROJ" && RACE_CONTENT="$TMP/validator.good" bash -c 'set -u; source "$1/scripts/lib/bootstrap.sh"; source "$1/scripts/native-agent-bridge.sh"
+  eval "$(declare -f native_definition_expected | sed "1s/native_definition_expected/compared/")"
+  native_definition_expected() { compared "$@" && { [ -e "$NATIVE_DEF_PATH" ] || cat "$RACE_CONTENT" > "$NATIVE_DEF_PATH"; }; }
+  native_definition_ensure VALIDATOR "$2" medium && [ -z "$NATIVE_DEF_WRITTEN" ]' _ "$VA" claude-opus-5-5) > "$TMP/last.log" 2>&1 || RC=$?
+[ "$RC" = 0 ] && cmp -s "$target" "$TMP/validator.good" || fail "N6: 대조 직후 같은 내용이 생겼는데 거부함(rc $RC): $(cat "$TMP/last.log")"
+mkdir "$TMP/definitions-moved" && mv "$DEFS"/*.md "$TMP/definitions-moved/"
+pids=""; for i in 1 2 3 4 5 6; do (cd "$PROJ" && bash "$PREP" prepare-agents) > "$TMP/prepare-$i.log" 2>&1 & pids="$pids $!"; done
+for pid in $pids; do wait "$pid" || fail "N6: 동시 생성 가운데 하나가 실패함: $(cat "$TMP"/prepare-*.log)"; done
+cmp -s "$target" "$TMP/validator.good" && [ "$(cat "$TMP"/prepare-*.log | grep -c 'agent 정의 생성: ')" = 4 ] && [ "$(ls -A "$DEFS" | wc -l | tr -d ' ')" = 4 ] || fail "N6: 동시 생성이 정의를 한 번씩만 만들지 않음: $(ls -A "$DEFS")"
+pass "N6: 확인과 게시 사이에 생긴 파일은 같은 내용이면 그대로 쓰고 다르면 거부하며, 동시 생성은 정의를 한 번씩만 만든다"
+[ ! -s "$CLI_LOG" ] || fail "N: 모델 CLI 가 불림: $(cat "$CLI_LOG")"
+[ -z "$(ls "$AGENTS" | grep -E -- '-[0-9a-f]{12}\.md$')" ] || fail "N: 프로젝트 사본의 정의에 해시 이름이 생김"
+pass "N5: 같은 이름의 사용자 파일·내용이 다른 관리 파일은 거부하고 그대로 둔다(요청 없음)"
+
 for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 echo "[SMOKE] native Agent 정의 사전 준비·등록 증거 게이트 — 전부 통과"

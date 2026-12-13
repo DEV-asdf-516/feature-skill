@@ -4,9 +4,13 @@
 
 ## 사전 조건
 
-1. `config.sh`의 역할별 `*_MODEL`·`*_EFFORT`·`TEST_CMD`·`LINT_CMD`가 실제 환경과 일치. 빈 값이나 `CHANGE_ME`가 남으면 가드가 실행 거부. 이 interactive 오케스트레이터 세션(계약 초안 작성)의 모델은 `config.sh` 로 제어되지 않는다 — `DESIGN_REVISION_MODEL` 은 검증자가 BLOCK 한 계약 candidate 를 고치는 하위 실행(child DESIGNER)에만 쓰인다.
-2. `claude`, `codex`, `jq`, `uuidgen`, `envsubst` 설치·로그인. 피처 계약 명령은 설치된 Rust 런타임(`bin/feature-contract` — `install.sh` 가 빌드·검증해 설치한다)이 backend 와 무관하게 맡는다(없거나 손상되면 러너가 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다).
-3. 저장소 루트에서 실행. `.agent-work/`는 `.gitignore`에 등록돼 있다.
+1. 프로젝트 설정 `config.sh` — 공용 런타임이면 원본 저장소의 `.claude/feature/config.sh`(피처 worktree 안의 사본은 읽지 않는다), 프로젝트 사본이면 `<skill_dir>/config.sh` — 의 역할별 `*_MODEL`·`*_EFFORT`·`TEST_CMD`·`LINT_CMD`가 실제 환경과 일치. 빈 값이나 `CHANGE_ME`가 남으면 가드가 실행 거부(공용 런타임은 빠진 이름과 줄을 옮겨 올 템플릿 경로를 함께 알린다). 선택 검사는 `references/pipeline-contracts.md`. 이 interactive 오케스트레이터 세션(계약 초안 작성)의 모델은 `config.sh` 로 제어되지 않는다 — `DESIGN_REVISION_MODEL` 은 검증자가 BLOCK 한 계약 candidate 를 고치는 하위 실행(child DESIGNER)에만 쓰인다.
+2. `claude`, `codex`, `jq`, `uuidgen`, `envsubst` 설치·로그인. native Agent 역할은 `.claude/settings.json` 의 훅 등록(`feature_native_agent.sh` 등)이, Codex 편집 역할은 프로젝트와 `.codex/hooks.json` 의 신뢰가 있어야 한다. 피처 계약 명령은 설치된 Rust 런타임(`<skill_dir>/bin/feature-contract`)이 backend 와 무관하게 맡는다(없거나 손상되면 러너가 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다).
+3. 저장소 루트에서 실행. `.agent-work/`는 `.gitignore`에 등록돼 있다(`WORK_DIR` 을 바꿨어도 필요하다 — 런타임 결속이 늘 `.agent-work/runtime.json` 에 있다).
+4. 공용 런타임이면 프로젝트를 한 번 준비해 둔다: `feature-skill init`(없는 파일만 만들고, 끝에 사용자가 할 일을 출력한다). 준비 상태는 저장소 안에서 `feature-skill status` 로 본다(읽기 전용). 준비하지 않은 프로젝트는 `PROJECT_PATH_INVALID` 로 멈춘다.
+
+**`<skill_dir>` 정하기.** 공용 `/feature` 로 들어왔으면 진입 문서대로 피처 id 를 먼저 정하고 `feature-skill entry --feature <id>` 가 낸 `skill_dir=` 을 쓴다(명령이 PATH 에 없으면 진입 문서에 적힌 절대 경로로 부른다). 새 피처는 지금의 기본 버전, 이미 있는 피처는 결속된 버전이 나온다. 새 피처는 첫 실행에서 그 버전에 결속되고, 이후 공용 런타임을 업데이트해도 끝까지 그 버전을 쓴다(`references/pipeline-contracts.md` 의 "런타임 배치 · 버전 결속").
+버전 디렉터리는 읽기 전용이다. 프로젝트의 파일(설정·스펙·메모)을 그 안에 쓰지 않는다. 새 피처는 원본 저장소에서 시작한다 — 다른 피처의 worktree 안에서는 거부된다.
 
 ## 계약 파일 — 무엇을 누가 쓰는가
 
@@ -31,7 +35,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft   # 정�
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # REVIEW_OUTPUT_INVALID 로 멈춘 리뷰만 새 attempt 로 다시(사용자 승인 뒤, 유료 리뷰 1회 이상) — 그 외 상태에서는 효과 없음
 ```
 
-2. 사용자 요구 원문을 `<worktree>/.agent-work/request.txt` 에 그대로 기록한다. 초안의 `request` 절에서 원문 문장·스펙 문서를 `sources`(SRC — `verbatim` 은 원문 그대로)로, 해석한 범위를 `requirements`(REQ — `BEHAVIOR`·`CONSTRAINT`·`NON_GOAL`(명시적 제외), 각 `source_refs`)로 적는다. 스펙 폴더(`<skill_dir>/specs/feature_<번호>/`)에 문서·이미지가 있으면 전부 읽어 반영(SRC `SPEC_DOCUMENT`).
+2. 사용자 요구 원문을 `<worktree>/.agent-work/request.txt` 에 그대로 기록한다. 초안의 `request` 절에서 원문 문장·스펙 문서를 `sources`(SRC — `verbatim` 은 원문 그대로)로, 해석한 범위를 `requirements`(REQ — `BEHAVIOR`·`CONSTRAINT`·`NON_GOAL`(명시적 제외), 각 `source_refs`)로 적는다. 스펙 폴더(`<저장소>/.claude/skills/feature/specs/feature_<번호>/` — 런타임이 아니라 프로젝트의 파일이다)에 문서·이미지가 있으면 전부 읽어 반영(SRC `SPEC_DOCUMENT`).
    **모호하면 추측 대신 사용자에게 질문**하고 답을 원장에 USER_DECISION 한 줄로 append 한다 — `{"type":"USER_DECISION","id":"UD-001","scope":"design","question":"<질문>","answer":"<답>","source":{"kind":"ASK_USER_QUESTION"},"recorded_at":"<시각>"}`(Phase 0 의 요구·설계 질문은 항상 `scope` `design`). 결정에 기대는 레코드는 `user_decision_refs` 로 그 UD 를 참조한다.
    **요구가 나중에 바뀌거나 추가되면**(impl 합의·워커·리뷰 도중 포함) `request.txt` 를 고치지 않는다 — 변경을 지시한 사용자 결정을 scope=design USER_DECISION 으로 append 하고, `--contract-draft` 초안의 `request.amendments` 에 AMD 레코드를 더한다: 날짜·`user_decision_ref`·`adds`/`supersedes`(무엇을 추가·대체하는가)·`affected_subjects`·`excluded_subjects` — **어느 옛 규칙을 어느 범위에서 대체하는가(명시적 예외 포함)** 를 적는다(예:
    "환불 승인·취소 승인 요청 Slack 에도 사유 표시. 원 요구 '접근 권한 요청만 사유 표시'를 이 두 유형에 한해 대체. 리마인드 알림은 제외"). 그 뒤 design(필요하면 implementation·approach) 절을 갱신한다. design 검증자는 이 두 근거(amendment + scope=design 결정)가 함께 있을 때만 뒤 요구를 그 범위의 기준으로 읽는다. request 절은 설계 합의 통과 때 동결된다 — 그 뒤 REQ 추가는 amendment 경로로만 받는다.

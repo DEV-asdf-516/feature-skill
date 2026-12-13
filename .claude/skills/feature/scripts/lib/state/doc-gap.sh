@@ -376,12 +376,19 @@ _doc_gap_ext_transform() { # manifest-path unit_files-json
 #   .claude/ALLOW_*(일회용 승인 플래그), 그리고 **지금 실행 중인 스킬 디렉터리**(FEATURE_SKILL_DIR 를 그 원본 저장소 또는 PROJECT_ROOT 기준 상대 경로로 본 것).
 #   그 밖의 .claude 경로(다른 스킬·명령 등)는 막지 않는다. 러너 사본(저장소 밖의 FEATURE_SKILL_DIR)으로 이 스킬 자체를 고치는 피처라면 worktree 안의 .claude/skills/feature 는
 #   실행 중인 하네스가 아니라 이 피처의 소스다 — 막지 않는다(그때도 hooks·settings·agents 는 막는다).
+#   공용 배치의 런타임은 프로젝트 밖에 있다 — 프로젝트 쪽 하네스 파일인 .claude/feature(설정)와 두 스킬의 위임 파일 디렉터리를 막는다.
 _doc_gap_ext_harness_path() { # path → 0 이면 하네스 게이트·VCS 영역
   local p="$1" work_rel origin r skill_rels=""
   work_rel="${WORK_DIR#"$PROJECT_ROOT"/}"
   case "$p" in
     "$work_rel"|"$work_rel"/*|.git|.git/*|.codex|.codex/*|.claude/hooks|.claude/hooks/*|.claude/settings.json|.claude/settings.local.json|.claude/agents|.claude/agents/*|.claude/ALLOW_*) return 0;;
   esac
+  if [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then
+    case "$p" in
+      .claude/feature|.claude/feature/*|.claude/skills/feature|.claude/skills/feature/*|.claude/skills/feature-patch|.claude/skills/feature-patch/*) return 0;;
+    esac
+    return 1
+  fi
   origin="${FEATURE_ORIGIN_ROOT:-$(cd "${FEATURE_SKILL_DIR:-/nonexistent}/../../.." 2>/dev/null && pwd)}"
   for r in "${origin:-}" "$PROJECT_ROOT"; do
     [ -n "$r" ] || continue

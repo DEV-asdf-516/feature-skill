@@ -8,14 +8,15 @@
 #       후보(default·100000·150000·200000·300000, 또는 config.sh 의 ORCHESTRATOR_AUTO_COMPACT_WINDOW)를 검사하고 공식 적용 경로를 출력한다.
 #       인자가 없으면 설정된 후보, 그것도 없으면 비교 후보 전부를 검사한다. 모델 = --model, 없으면 CLAUDE_CODE_SESSION_ID 전사의 마지막 부모 요청 모델.
 # 읽는 것: 환경 변수, settings 파일(프로젝트 .claude/settings.json·settings.local.json, 사용자 ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json),
-#   스킬 config.sh 의 후보 값, ${CLAUDE_BIN:-claude} --version(실패하면 unknown), 세션 전사(모델 확인 — scripts/lib/parent-usage.sh 로).
+#   프로젝트 설정(lib/paths.sh 가 정한 config.sh)의 후보 값, ${CLAUDE_BIN:-claude} --version(실패하면 unknown), 세션 전사(모델 확인 — scripts/lib/parent-usage.sh 로).
 # 쓰지 않는 것: 어떤 설정 파일도 쓰지 않고, 실행 중인 CLI 에 export 하지 않으며, 모델·effort 를 바꾸지 않는다.
 # 종료 코드: 0 / 1 거부된 후보가 있음 / 2 사용법 오류.
 # =============================================================
 set -u
 command -v jq >/dev/null 2>&1 || { echo "[COMPACT-POLICY] jq 없음" >&2; exit 1; }
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$SCRIPTS_DIR/.." && pwd)"
+source "$SCRIPTS_DIR/lib/paths.sh"
+feature_paths_establish
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
 USER_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 MIN_WINDOW=100000
@@ -39,8 +40,8 @@ claude_version() {
 configured_candidate() { # config.sh 의 ORCHESTRATOR_AUTO_COMPACT_WINDOW (환경 값이 우선 — 템플릿 줄이 ${VAR:-} 다). config.sh 는 실행하지 않고 대입 줄만 읽는다
   local line v
   [ -z "${ORCHESTRATOR_AUTO_COMPACT_WINDOW:-}" ] || { printf '%s' "$ORCHESTRATOR_AUTO_COMPACT_WINDOW"; return 0; }
-  [ -f "$SKILL_DIR/config.sh" ] || return 0
-  line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?ORCHESTRATOR_AUTO_COMPACT_WINDOW=' "$SKILL_DIR/config.sh" 2>/dev/null | tail -1)"
+  [ -f "$FEATURE_CONFIG_FILE" ] || return 0
+  line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?ORCHESTRATOR_AUTO_COMPACT_WINDOW=' "$FEATURE_CONFIG_FILE" 2>/dev/null | tail -1)"
   v="${line#*ORCHESTRATOR_AUTO_COMPACT_WINDOW=}"
   v="$(sed -E 's/[[:space:]]+#.*$//; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/; s/^\$\{ORCHESTRATOR_AUTO_COMPACT_WINDOW:-(.*)\}$/\1/' <<< "$v")"
   case "$v" in *[!A-Za-z0-9._-]*) v="";; esac

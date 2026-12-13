@@ -10,6 +10,7 @@
 #   3. finalize 뒤(worktree 없음): 마지막 archive 의 feature.patch 를 바이트 그대로 쓴다(이전 archive 무시)
 #   4. worktree·archive 둘 다 없음 → exit 1, 출력 폴더를 만들지 않음
 #   5. --list 가 worktree·archive 후보를 보여 준다
+#   6. 스킬 문서의 실행 명령은 <skill_dir> 기준이고, 그 자리에 런타임 디렉터리를 넣으면 실제 파일이다
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -98,3 +99,11 @@ list="$(bash "$PATCH" --list 2>&1)" || fail "5: --list 실패"
 printf '%s\n' "$list" | grep -qx '  p2' || fail "5: worktree 후보 누락: $list"
 printf '%s\n' "$list" | grep -q "p1	20260102-000000	FINALIZED" || fail "5: archive 후보 누락: $list"
 pass "5: --list"
+
+# --- 6. 스킬 문서의 경로 ---
+DOC="$PROJECT_SRC/.claude/skills/feature-patch/SKILL.md"
+commands="$(grep -oE '`bash [^`]*`' "$DOC" | tr -d '`')"
+[ "$(wc -l <<< "$commands" | tr -d ' ')" = 2 ] && ! grep -qv '^bash <skill_dir>/scripts/feature-patch\.sh --' <<< "$commands" || fail "6: 실행 명령이 <skill_dir> 기준이 아님: $commands"
+list_command="$(grep -- '--list' <<< "$commands")"
+[ "$(eval "${list_command/<skill_dir>/$SRC/.claude/skills/feature}" 2>&1)" = "$list" ] || fail "6: 문서의 --list 명령이 같은 결과를 내지 않음"
+pass "6: 문서의 명령은 <skill_dir> 기준"

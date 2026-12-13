@@ -3,7 +3,7 @@
 # Native Agent bridge — Shell ↔ 대화형 메인 Claude Code 세션의 네이티브 Agent 인계
 # 파일 경로: .claude/skills/feature/scripts/native-agent-bridge.sh   (source 전용 — 로더(scripts/lib/bootstrap.sh)가 읽는다. 단독 실행은 맨 아래 'prepare-agents'/'redispatch'/'discard' 뿐이고, 그 진입은 프로세스당 한 번만 돈다)
 #
-# agent 정의(.claude/agents/feature-<역할>.md)는 호출 직전이 아니라 미리 만든다: install.sh 와 'prepare-agents' 가 native 로 라우팅되는 역할 전부를 쓰고,
+# agent 정의(.claude/agents/feature-<역할>.md)는 호출 직전이 아니라 미리 만든다: feature-skill init 이 부르는 'prepare-agents' 가 native 로 라우팅되는 역할 전부를 쓰고,
 # 러너는 피처 실행의 첫 모델 호출 전(native_definitions_preflight)·요청 발행 직전(native_definition_gate)·남은 PREPARED 요청을 다시 안내하기 직전(native_prepared_request_gate —
 # 합의·리뷰 루프 단독 실행 포함)에 다시 대조한다. 메인 Claude Code 프로세스가
 # 그 정의를 등록했다는 증거(정의 수정 시각 < CLAUDE_PID 프로세스 시작)가 없으면 요청을 만들지 않고 NATIVE_AGENT_RESTART_REQUIRED 로 멈춘다(아래 "agent 정의 사전 준비").
@@ -127,14 +127,29 @@ native_skill_fingerprint() {
 # ---------- agent 정의 ----------
 # 정의 파일은 메인 Claude Code 세션이 실제로 읽는 프로젝트(원본 저장소)의 .claude/agents/ 에 둔다 — 피처 worktree 가 아니다.
 # 원본 저장소 = 이 스킬이 설치된 프로젝트(실행 엔진 위치). 피처 worktree 로 PROJECT_ROOT 가 바뀌어도 이 값은 그대로다.
-native_origin_root() { printf '%s' "${FEATURE_ORIGIN_ROOT:-$(cd "$FEATURE_SKILL_DIR/../../.." && pwd)}"; }
+# 공용 런타임은 어느 프로젝트에도 설치돼 있지 않다 — 런타임 위치에서 올라가지 않고 lib/paths.sh 가 확정한 원본만 쓴다.
+native_origin_root() {
+  if [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then printf '%s' "$FEATURE_ORIGIN_ROOT"
+  else printf '%s' "${FEATURE_ORIGIN_ROOT:-$(cd "$FEATURE_SKILL_DIR/../../.." && pwd)}"; fi
+}
 native_agents_dir() { printf '%s' "${FEATURE_NATIVE_AGENTS_DIR:-$(native_origin_root)/.claude/agents}"; }
 native_definition_render() { # ROLE model effort → stdout
   local tmpl; tmpl="$(native_skill_dir)/agents/$(native_agent_name "$1").md"
-  [ -f "$tmpl" ] || { echo "[FAIL] native agent 템플릿 없음: $tmpl — install.sh 를 다시 실행하라" >&2; return 1; }
+  [ -f "$tmpl" ] || { echo "[FAIL] native agent 템플릿 없음: $tmpl — $(runtime_repair_hint)" >&2; return 1; }
   NATIVE_MODEL="$2" NATIVE_EFFORT="$3" NATIVE_MANAGED_MARKER="$NATIVE_MANAGED_MARKER" envsubst '${NATIVE_MODEL} ${NATIVE_EFFORT} ${NATIVE_MANAGED_MARKER}' < "$tmpl"
 }
+native_definition_name() { # ROLE model effort → 등록 이름(파일 이름이자 정의의 name 필드). 요청·훅·수용은 이 이름을 쓰고, 템플릿은 역할 이름(native_agent_name)으로 찾는다
+  # 공용 배치는 내용마다 이름이 다르다 — 역할 이름 그대로 렌더링한 내용의 해시 앞 12자리. 한 프로젝트의 여러 버전·설정이 서로의 정의를 고쳐 쓰지 않는다.
+  local name rendered
+  name="$(native_agent_name "$1")" || return 1
+  if [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then
+    rendered="$(native_definition_render "$1" "$2" "$3")" || return 1
+    name="$name-$(printf '%s\n' "$rendered" | sha256_stdin | cut -c1-12)"
+  fi
+  printf '%s' "$name"
+}
 # 매 요청 직전: 설치된 정의가 지금의 모델·effort 로 렌더링한 것과 같은지 대조한다. 없거나(또는 이 스킬이 관리하는 파일이 낡았으면) 다시 쓴다.
+# 공용 배치의 정의는 이름이 내용을 가리키므로 없을 때만 만든다 — 있는 파일의 내용이 다르면 관리 표식이 있어도 고쳐 쓰지 않고 중단한다.
 # 사용자가 만든 같은 이름의 파일(관리 표식 없음)은 덮어쓰지 않고 중단한다. 다시 쓴 정의가 실제로 적용됐는지는 여기서 주장하지 않는다 —
 # 수용 단계가 전사에서 관측한 모델·effort 를 요청과 대조한다(다르면 불수용).
 NATIVE_DEF_PATH=""; NATIVE_DEF_SHA=""; NATIVE_DEF_WRITTEN=""   # NATIVE_DEF_WRITTEN: 이번 실행이 정의 파일을 새로 만들었으면 created, 고쳐 썼으면 updated
@@ -143,9 +158,10 @@ NATIVE_DEF_WANT=""; NATIVE_DEF_CURRENT=0; NATIVE_DEF_EXPECTED_SHA=""
 # native_definition_ensure 가 끝난 뒤 그 파일이 가질 sha256(NATIVE_DEF_EXPECTED_SHA — 같으면 지금 파일의 해시, 아니면 다시 쓸 내용의 해시).
 # native_definition_ensure 와 Feature Worker 원장 게이트(worker_native_ledger_gate)가 같은 판정을 쓴다.
 native_definition_expected() { # ROLE model effort
-  local name; name="$(native_agent_name "$1")" || return 1
+  local name; name="$(native_definition_name "$1" "$2" "$3")" || return 1
   NATIVE_DEF_PATH="$(native_agents_dir)/$name.md"
-  NATIVE_DEF_WANT="$(native_definition_render "$1" "$2" "$3")" || return 1
+  NATIVE_DEF_WANT="$(native_definition_render "$1" "$2" "$3" | sed "s/^name: $(native_agent_name "$1")\$/name: $name/")"
+  [ -n "$NATIVE_DEF_WANT" ] || return 1
   if [ -f "$NATIVE_DEF_PATH" ] && [ "$(cat "$NATIVE_DEF_PATH")" = "$NATIVE_DEF_WANT" ]; then
     NATIVE_DEF_CURRENT=1; NATIVE_DEF_EXPECTED_SHA="$(native_sha256_file "$NATIVE_DEF_PATH")" || return 1
   else
@@ -156,16 +172,36 @@ native_definition_ensure() { # ROLE model effort
   NATIVE_DEF_WRITTEN=""
   native_definition_expected "$1" "$2" "$3" || return 1
   if [ "$NATIVE_DEF_CURRENT" != 1 ]; then
-    if [ -f "$NATIVE_DEF_PATH" ]; then
+    if [ -f "$NATIVE_DEF_PATH" ] && [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then
+      # 위의 대조 뒤에 다른 실행이 같은 정의를 먼저 게시했을 수 있다 — 지금 있는 내용으로 다시 본다(같으면 그대로 쓴다)
+      [ "$(cat "$NATIVE_DEF_PATH")" = "$NATIVE_DEF_WANT" ] \
+        || { echo "[FAIL] NATIVE_AGENT_DEFINITION_CONFLICT: $NATIVE_DEF_PATH 의 내용이 이름이 가리키는 정의와 다르다 — 덮어쓰지 않는다. 그 파일을 다른 이름으로 옮기거나 지운 뒤 재실행" >&2; return 1; }
+    elif [ -f "$NATIVE_DEF_PATH" ]; then
       grep -Fq "$NATIVE_MANAGED_PREFIX" "$NATIVE_DEF_PATH" \
         || { echo "[FAIL] NATIVE_AGENT_DEFINITION_CONFLICT: $NATIVE_DEF_PATH 는 이 스킬이 관리하는 파일이 아니다(관리 표식 없음) — 덮어쓰지 않는다. 그 파일을 다른 이름으로 옮기거나 지운 뒤 재실행" >&2; return 1; }
       printf '%s\n' "$NATIVE_DEF_WANT" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
       NATIVE_DEF_WRITTEN=updated
       echo "[native] agent 정의 갱신: $NATIVE_DEF_PATH (model $2, effort $3) — 실제 적용 여부는 결과 수용 때 관측값으로 대조한다" >&2
     else
-      mkdir -p "$(native_agents_dir)" && printf '%s\n' "$NATIVE_DEF_WANT" > "$NATIVE_DEF_PATH.tmp" && mv "$NATIVE_DEF_PATH.tmp" "$NATIVE_DEF_PATH" || return 1
-      NATIVE_DEF_WRITTEN=created
-      echo "[native] agent 정의 생성: $NATIVE_DEF_PATH (model $2, effort $3)" >&2
+      # 같은 프로젝트의 다른 피처가 같은 정의를 동시에 만들 수 있다 — 임시 파일을 나눠 쓰지 않는다
+      mkdir -p "$(native_agents_dir)" && printf '%s\n' "$NATIVE_DEF_WANT" > "$NATIVE_DEF_PATH.tmp.$$" || return 1
+      if [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then
+        # 공용 배치의 정의는 없을 때만 게시한다 — 하드 링크는 대상이 있으면 실패하므로 동시에 만든 다른 실행의 파일을 덮어쓰지 않는다
+        if ln "$NATIVE_DEF_PATH.tmp.$$" "$NATIVE_DEF_PATH" 2>/dev/null; then
+          NATIVE_DEF_WRITTEN=created
+          echo "[native] agent 정의 생성: $NATIVE_DEF_PATH (model $2, effort $3)" >&2
+        elif [ -f "$NATIVE_DEF_PATH" ] && [ "$(cat "$NATIVE_DEF_PATH")" = "$NATIVE_DEF_WANT" ]; then
+          :   # 다른 실행이 같은 정의를 먼저 만들었다 — 쓰지 않고 그대로 쓴다
+        else
+          rm -f "$NATIVE_DEF_PATH.tmp.$$"
+          echo "[FAIL] NATIVE_AGENT_DEFINITION_CONFLICT: $NATIVE_DEF_PATH 를 게시하지 못했거나 내용이 이름이 가리키는 정의와 다르다 — 덮어쓰지 않는다. 그 파일을 다른 이름으로 옮기거나 지운 뒤 재실행" >&2; return 1
+        fi
+        rm -f "$NATIVE_DEF_PATH.tmp.$$"
+      else
+        mv "$NATIVE_DEF_PATH.tmp.$$" "$NATIVE_DEF_PATH" || return 1
+        NATIVE_DEF_WRITTEN=created
+        echo "[native] agent 정의 생성: $NATIVE_DEF_PATH (model $2, effort $3)" >&2
+      fi
     fi
   fi
   NATIVE_DEF_SHA="$(native_sha256_file "$NATIVE_DEF_PATH")"
@@ -695,12 +731,12 @@ native_prepare() { # mode ROLE session label prompt conv schema
     printf '%s\n' "$role_payload"
   } > "$payload_file.tmp" && mv "$payload_file.tmp" "$payload_file" || return 1
   jq -n --argjson v "$NATIVE_REQUEST_VERSION" --arg id "$id" --arg feature "${FEATURE_ID:-}" --arg root "$PROJECT_ROOT" --arg origin "$(native_origin_root)" \
-    --arg role "$role" --arg mode "$mode" --arg model "$model" --arg effort "$effort" --arg agent "$(native_agent_name "$role")" \
+    --arg role "$role" --arg mode "$mode" --arg model "$model" --arg effort "$effort" --arg agent "$(basename "$NATIVE_DEF_PATH" .md)" \
     --arg defpath "$NATIVE_DEF_PATH" --arg defsha "$NATIVE_DEF_SHA" --arg defw "$NATIVE_DEF_WRITTEN" --arg session "$session" --arg intent "$NATIVE_SESSION_MODE" --arg resume "$NATIVE_SESSION_AGENT_ID" \
     --arg slot "$(native_slot "$role" "$label")" --arg label "$label" --arg ppath "$payload_file" --arg psha "$(printf '%s' "$role_payload" | sha256_stdin)" \
     --arg dsha "$(native_sha256_file "$payload_file")" --arg schema "$schema" --arg ssha "$([ -z "$schema" ] || native_sha256_file "$schema")" \
     --arg skill "$(native_skill_fingerprint)" --arg infp "${NATIVE_INPUT_FP:-}" --arg pre "$pre_tree" --argjson osnap "$origin_snap" \
-    --arg owner "${CLAUDE_CODE_SESSION_ID:-}" --arg req "$req" --argjson prestate "$pre_state" --argjson cb "$cost_budget" --arg now "$(date '+%FT%T%z')" \
+    --arg owner "${CLAUDE_CODE_SESSION_ID:-}" --arg req "$req" --argjson prestate "$pre_state" --argjson cb "$cost_budget" --arg now "$(date '+%FT%T%z')" --arg rtid "$(binding_runtime_id)" \
     '{version:$v, request_id:$id, state:"PREPARED", feature_id:$feature, worktree_root:$root, origin_root:$origin, role:$role, mode:$mode,
       backend:"claude_native", model:$model, effort:$effort, agent_definition:$agent, agent_definition_path:$defpath, agent_definition_sha256:$defsha, agent_definition_written:(if $defw=="" then null else $defw end),
       session_key:$session, session_intent:$intent, resume_agent_id:(if $resume=="" then null else $resume end), slot:$slot, label:$label,
@@ -708,7 +744,7 @@ native_prepare() { # mode ROLE session label prompt conv schema
       schema_path:(if $schema=="" then null else $schema end), schema_sha256:(if $ssha=="" then null else $ssha end),
       skill_fingerprint:$skill, input_fingerprint:$infp, pre_tree:$pre, origin_snapshot:$osnap,
       owner_session_id:(if $owner=="" then null else $owner end), pre_state:$prestate, created_at:$now}
-     + (if $cb == null then {} else {cost_budget:$cb} end)' | native_write_json "$req" || return 1
+     + (if $cb == null then {} else {cost_budget:$cb} end) + (if $rtid == "" then {} else {runtime_id:$rtid} end)' | native_write_json "$req" || return 1
   # 요청 파일이 먼저, pending 포인터가 나중 — 포인터가 가리키는 요청은 항상 완전하다.
   jq -n --arg id "$id" --arg req "$req" --arg slot "$(native_slot "$role" "$label")" --arg role "$role" --arg now "$(date '+%FT%T%z')" \
     '{version:1, request_id:$id, request_path:$req, slot:$slot, role:$role, created_at:$now}' | native_write_json "$(native_pending_file)" || return 1
@@ -912,6 +948,7 @@ native_role_call() { # mode ROLE session label prompt conv schema out raw
 #      설치 저장소의 main working tree 자신이면 로더의 기본값을 그대로 쓴다(종전 동작).
 #   ③ 다른 저장소·git 밖에서는 멈춘다 — 설치 위치(원본)의 .agent-work 로 조용히 넘어가지 않고, 무관한 저장소의 .agent-work 도 건드리지 않는다.
 #   이 판정은 단독 복구 명령에만 쓴다. 로더를 source 하는 다른 사용처(러너·하위 루프·집계 도구)의 PROJECT_ROOT 기본값과 러너의 경로 재바인딩은 그대로다.
+#   공용 배치(설치 저장소 없음)에서는 ①·② 대신 lib/paths.sh 의 feature_paths_establish 가 정한다.
 #   agent 정의 위치와 원본 상태 검사(native_origin_root / FEATURE_ORIGIN_ROOT)는 프로젝트 루트와 별개이며 바뀌지 않는다. 다른 worktree 의 요청은 찾지 않는다.
 # 진입은 프로세스당 한 번이다: 아래에서 로더를 source 하면 로더가 이 파일을 다시 source 한다(절대 경로 실행이면 그때도 BASH_SOURCE[0] == $0).
 #   재진입은 함수 정의만 다시 읽고 명령 처리는 하지 않는다. NATIVE_BRIDGE_MAIN_PID 는 export 하지 않는다(부모 프로세스에서 물려받은 값은 pid 가 달라 무시된다).
@@ -922,6 +959,10 @@ NATIVE_STANDALONE_ROOT=""; NATIVE_STANDALONE_ROOT_EXPLICIT=0
 native_standalone_project_root() { # install-root → NATIVE_STANDALONE_ROOT (+ NATIVE_STANDALONE_ROOT_EXPLICIT). 실패하면 사유를 stderr 에 내고 1
   local install="$1" top c_top c_install
   NATIVE_STANDALONE_ROOT=""; NATIVE_STANDALONE_ROOT_EXPLICIT=0
+  if [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then   # 설치 저장소가 없다 — 프로젝트는 lib/paths.sh 가 git 과 피처 기록으로 정한다(실패하면 거기서 끝난다)
+    feature_paths_establish
+    NATIVE_STANDALONE_ROOT="$PROJECT_ROOT"; NATIVE_STANDALONE_ROOT_EXPLICIT=1; return 0
+  fi
   if [ -n "${FEATURE_PROJECT_ROOT:-}" ]; then
     [ -d "$FEATURE_PROJECT_ROOT" ] || { echo "[FAIL] FEATURE_PROJECT_ROOT 가 디렉터리가 아니다: $FEATURE_PROJECT_ROOT" >&2; return 1; }
     top="$(git -C "$FEATURE_PROJECT_ROOT" rev-parse --show-toplevel 2>/dev/null)" && [ "$(cd "$top" && pwd -P)" = "$(cd "$FEATURE_PROJECT_ROOT" && pwd -P)" ] \
@@ -949,18 +990,34 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
     prepare-agents) [ "$#" -eq 1 ] || { echo "$_usage" >&2; exit 1; };;
     *) echo "$_usage" >&2; exit 1;; esac
   _skill_dir="$(cd "$(dirname "$0")/.." && pwd)"
+  _abs="$_skill_dir/scripts/native-agent-bridge.sh"
+  if [ "$1" = prepare-agents ] && [ "$0" != "$_abs" ]; then exec "${BASH:-bash}" "$_abs" "$@"; fi
+  # 공용 버전이면 로더가 모듈을 실행하기 전에 버전 전체를 manifest 와 대조한다. 그 검증을 하는 모듈 셋은 읽기 전에 해시부터 본다.
+  if [ -e "$_skill_dir/release-manifest.json" ] || [ -L "$_skill_dir/release-manifest.json" ]; then
+    for _entry_module in paths runtime-artifact release; do
+      _entry_module="$_skill_dir/scripts/lib/$_entry_module.sh"
+      jq -e --arg p "${_entry_module#"$_skill_dir"/}" --arg sha "$({ sha256sum "$_entry_module" || shasum -a 256 "$_entry_module"; } 2>/dev/null | cut -c1-64)" \
+        'any(.files[]; .path == $p and .sha256 == $sha)' "$_skill_dir/release-manifest.json" >/dev/null 2>&1 \
+        || { echo "[FAIL] RUNTIME_VERSION_INVALID: manifest: $_entry_module 이 없거나 release-manifest.json 의 해시와 다르다 (런타임 $_skill_dir) — 설치된 버전이 손상됐다. 아무것도 쓰지 않았고 다른 버전으로 대신하지 않는다" >&2; exit 1; }
+      source "$_entry_module"
+    done
+    unset _entry_module
+    release_entry_verify "$_skill_dir"
+  elif [ -f "$_skill_dir/scripts/lib/paths.sh" ]; then
+    source "$_skill_dir/scripts/lib/paths.sh"
+    feature_paths_runtime "$_skill_dir"
+  fi
   # prepare-agents: native 로 라우팅되는 역할 전부의 agent 정의를 config.sh 의 모델·effort 로 맞춰 쓴다(native_definitions_ensure_all — 러너가 쓰는 것과 같은 함수).
   #   요청·세션 원장·작업 트리를 보지도 바꾸지도 않는다(프로젝트 루트 판정·cd 없음). 정의 위치는 이 스킬이 설치된 프로젝트의 .claude/agents/ 다.
-  #   프로젝트 명령을 실행하지 않으므로 설정 가드가 TEST_CMD/LINT_CMD 의 CHANGE_ME 를 넘어가게 자기 pid 를 적는다(install.sh 가 설치 직후 부른다).
+  #   프로젝트 명령을 실행하지 않으므로 설정 가드가 TEST_CMD/LINT_CMD 의 CHANGE_ME 를 넘어가게 자기 pid 를 적는다(feature-skill init 이 프로젝트를 준비하며 부른다).
   #   가드는 표식에 더해 실행 중인 스크립트가 이 파일(절대 경로)인지도 본다 — 상대 경로로 실행됐으면 같은 pid 로 한 번 절대 경로로 다시 실행한다.
   #   종료: 0 = 성공(재시작이 필요하면 [ACTION] 줄로 알린다), 1 = 실패(관리 표식 없는 같은 이름의 파일·템플릿 누락 등 — 다른 역할은 계속 처리했다).
   if [ "$1" = prepare-agents ]; then
-    _abs="$_skill_dir/scripts/native-agent-bridge.sh"
-    [ "$0" = "$_abs" ] || exec "${BASH:-bash}" "$_abs" "$@"
     FEATURE_CONFIG_QUERY_ONLY_PID=$$
     source "$_skill_dir/scripts/lib/bootstrap.sh"
     FEATURE_CONFIG_QUERY_ONLY_PID=""
-    # 로더가 config.sh 를 읽은 뒤의 값(따옴표·export·환경 변수 표현식을 평가한 결과). install.sh 가 이 줄들로 판정한다 — 형식을 바꾸지 않는다
+    binding_require "$PROJECT_ROOT" || exit 1
+    # 로더가 config.sh 를 읽은 뒤의 값(따옴표·export·환경 변수 표현식을 평가한 결과). 진단용 줄이다
     # (CLAUDE_BACKEND 빈 값 = 미설정 → native, CODEX_BACKEND 빈 값 = 미설정 → app_server).
     printf '[native-agents] effective CLAUDE_BACKEND=%s\n' "${CLAUDE_BACKEND:-}"
     printf '[native-agents] effective CODEX_BACKEND=%s\n' "${CODEX_BACKEND:-}"
@@ -993,6 +1050,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
   if [ "$NATIVE_STANDALONE_ROOT_EXPLICIT" = 1 ] || [ "$(pwd -P)" != "$(cd "$_skill_dir/../../.." && pwd -P)" ]; then FEATURE_PROJECT_ROOT="$NATIVE_STANDALONE_ROOT"; fi
   FEATURE_CONFIG_QUERY_ONLY_PID=""   # redispatch·discard 는 요청 상태를 바꾼다 — 설정 가드의 예외 대상이 아니다(환경·BASH_ENV 로 들어온 표식을 덮어쓴다)
   source "$_skill_dir/scripts/lib/bootstrap.sh"
+  binding_require "$PROJECT_ROOT" || exit 1
   native_pending_present || { echo "[FAIL] pending native 요청이 없다: $(native_pending_file) (프로젝트 루트 $PROJECT_ROOT — 다른 worktree 의 요청이면 그 worktree 루트에서 실행하거나 FEATURE_PROJECT_ROOT 로 지정)" >&2; exit 1; }
   [ "$(native_pending_field '.request_id')" = "$2" ] || { echo "[FAIL] 요청 ID 불일치: 프로젝트 루트 $PROJECT_ROOT 의 pending 요청은 $(native_pending_field '.request_id') 다 — '$2' 가 아니다(다른 worktree 의 요청을 찾아 처리하지 않는다)" >&2; exit 1; }
   cur="$(snapshot_worktree_tree)"

@@ -5,11 +5,11 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 
 # feature
 
-피처 하나를 "설계 합의 → 구현 계약 합의 → 구현 → 리뷰 수렴 → 최종 테스트"로 끝까지 처리한다. 오케스트레이터(이 세션)가 하는 일은 **계약 초안 작성과 사용자 질문뿐**이고, 나머지 결정론적 제어는 전부 `scripts/feature-run.sh` 가 맡는다. 판단이 필요하면 즉시 이 세션으로 반환한다.
+피처 하나를 설계 합의부터 최종 테스트까지 처리한다. 오케스트레이터(이 세션)는 **계약 초안 작성과 사용자 질문만** 하고, 나머지 제어는 `scripts/feature-run.sh` 가 맡아 판단이 필요할 때 돌아온다.
 
-세션 요약을 요청받으면 `<skill_dir>/specs/feature_<번호>/session/SESSION-<YYYY-MM-DD>-<피처>.md`에 쓴다(결정·미해결 쟁점·다음 단계 위주).
+세션 요약을 요청받으면 `<저장소>/.claude/skills/feature/specs/feature_<번호>/session/SESSION-<YYYY-MM-DD>-<피처>.md`에 쓴다(결정·미해결 쟁점·다음 단계).
 
-`<skill_dir>` = 이 SKILL.md 가 있는 디렉터리(보통 `<저장소>/.claude/skills/feature`).
+`<skill_dir>` = 이 SKILL.md 가 있는 디렉터리 — 공용 진입 문서가 준 `skill_dir=`(피처가 결속된 버전, 읽기 전용) 또는 프로젝트 사본.
 
 ## 참조 문서 — 해당 분기 직전에 반드시 읽는다
 
@@ -19,16 +19,16 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 |---|---|
 | 피처 최초 진입 · `NEED_DOCS(DESIGN_MISSING)` · request.txt·설계 초안 작성·수정 전 | `references/phase0-design.md` + worktree `conventions.md`(있는 경우) |
 | `NEED_DOCS`(`IMPL_DOCS_MISSING`·`CONTRACT_*`·`DECISION_JOURNAL_INVALID`) · 구현 계약 초안 작성·수정 전 | `references/impl-docs.md` + `references/phase0-design.md`(3번 conventions 대조·4번 material decision 확인·지목된 선례 확인) + worktree `conventions.md`(있는 경우) |
-| exit 2 `NEED_USER`(모든 reason) · exit 1 · 사용자 답을 기록하거나 초안을 고쳐 재실행하기 전 | `references/exit-states-resume.md` — 제목에 그 reason 이 든 절(`### … <reason> …`) 전체. 두 reason 이 한 절을 같이 쓰는 경우가 있다(`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`). `WORKER_SESSION_*` 는 그 절에 더해 `references/pipeline-contracts.md` 의 worker stage 절도 읽는다 |
+| exit 2 `NEED_USER`(모든 reason) · exit 1 · 사용자 답을 기록하거나 초안을 고쳐 재실행하기 전 | `references/exit-states-resume.md` — 제목에 그 reason 이 든 절(`### … <reason> …`) 전체. 두 reason 이 한 절을 쓰기도 한다(`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`). `WORKER_SESSION_*` 는 그 절에 더해 `references/pipeline-contracts.md` 의 worker stage 절도 읽는다 |
 | exit 0 `DONE` · `--finalize` 실행 전과 결과 처리 · 커밋 요청 | `references/done-finalize.md` |
 | `NATIVE_RESULT_REJECTED` · `NATIVE_*`/`SESSION_CLI_MISMATCH` 중단 · exit 42 진단·경고·승인 | `references/native-agent.md` |
 | 로그에 `CODEX_TURN_*`·`CODEX_APP_SERVER_*` | `references/codex-app-server.md` |
 | worker 단계(unit·워커 세션), 역할 경계, 원장·결정 scope, 범위·projection·소유권, 계약 버전, 비용 보고, `WORKER_SESSION_*` | `references/pipeline-contracts.md` |
 
-- 러너는 멈출 때 `[SKILL REFERENCE]` 줄로 읽을 파일의 경로를, 절이 정해지면 줄 범위도 준다 — 범위가 있으면 그 절 전체가 표의 파일 대신이다. 같은 줄의 `[CONVENTIONS]`(worktree `conventions.md`)와 `[CONTRACT PLAN]`(실제 검사·정책 경로·역할 권한) 경로도 초안을 쓰기 전에 읽는다. 출력을 줄여 읽었으면 이 줄을 찾아 읽는다.
+- 러너는 멈출 때 `[SKILL REFERENCE]` 줄로 읽을 파일의 경로(절이 정해지면 줄 범위도)를 준다 — 범위가 있으면 그 절 전체가 표의 파일 대신이다. 같은 줄의 `[CONVENTIONS]`(worktree `conventions.md`)와 `[CONTRACT PLAN]`(실제 검사·정책 경로·역할 권한) 경로도 초안을 쓰기 전에 읽는다. 출력을 줄여 읽었으면 이 줄을 찾아 읽는다.
 - 함정 모음: `references/pitfalls.md`
-- **파일이 없거나 읽히지 않으면 진행하지 않는다.** 기억이나 이 요약으로 대신하지 않고, 누락 경로를 사용자에게 보고해 `install.sh` 재실행을 요청한다.
-- **압축·재개 뒤 복구.** 컨텍스트가 압축됐거나 세션을 재개했으면 현재 단계의 참조 문서를 디스크에서 다시 읽는다. 단계를 모르면 같은 명령으로 러너를 재실행해 종료 상태로 확인한다(`run-state.json` 은 힌트). worktree 를 확신할 수 없으면 러너 출력의 `피처 worktree:` 줄로 확인한다.
+- **파일이 없거나 읽히지 않으면 진행하지 않는다.** 기억이나 이 요약으로 대신하지 않고, 누락 경로와 출력된 복구 명령을 사용자에게 보고한다.
+- **압축·재개 뒤 복구.** 컨텍스트가 압축됐거나 세션을 재개했으면 공용 `/feature` 는 진입 문서의 `feature-skill entry` 부터 다시 하고, 현재 단계의 참조 문서를 디스크에서 다시 읽는다. 단계나 worktree 를 모르면 같은 명령으로 러너를 재실행해 종료 상태와 `피처 worktree:` 줄로 확인한다(`run-state.json` 은 힌트).
 
 ## 필수 불변식 (어길 수 없음 — 원문은 참조 문서)
 
@@ -48,7 +48,7 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 
 ## 실행
 
-사전 조건: `config.sh` 의 역할별 모델·effort·`TEST_CMD`·`LINT_CMD`(선택 검사는 `references/pipeline-contracts.md`), Rust 런타임 bin/(install.sh 가 빌드), `claude`·`codex`·`jq`·`uuidgen`·`envsubst` 설치·로그인(native Agent 역할은 `feature_native_agent.sh` 훅 등록), 저장소 루트에서 실행.
+사전 조건: 프로젝트 설정 `config.sh`(공용: `.claude/feature/`, 사본: `<skill_dir>/`)의 역할별 모델·effort·`TEST_CMD`·`LINT_CMD`, `claude`·`codex`·`jq`·`uuidgen`·`envsubst` 설치·로그인, 훅 등록, 저장소 루트에서 실행(상세: `references/phase0-design.md`).
 
 ```bash
 bash <skill_dir>/scripts/feature-run.sh --feature <id>                        # 처음이든 재실행이든 항상 이 형태
@@ -56,11 +56,11 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --new                  # 
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft       # 정본을 TOON 초안(+ .base)으로 받기(모델 0회)
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --record-decision <f>  # 대기 중인 질문의 사용자 답 기록(모델 0회)
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # REVIEW_OUTPUT_INVALID·REVIEW_ESCALATION 뒤 승인 시
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize             # DONE 뒤, 사용자 승인 시에만(원본 working tree 에서)
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize             # DONE 뒤, 사용자 승인 시에만(원본에서)
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 읽기 전용(모델·검사 0회): 초안 오류와 다시 도는 합의·unit
 ```
 
-- **worktree 기준.** 러너가 `--feature <id>` 로 전용 worktree(`<저장소 옆>/<repo>-feature-<id>`, branch `feature/<id>`)를 정한다. request.txt·초안·원장과 `.agent-work/` 는 전부 **그 worktree 안에서만** 다룬다(경로: 로그의 `피처 worktree:` 줄).
+- **worktree 기준.** 러너가 `--feature <id>` 로 전용 worktree(`<저장소 옆>/<repo>-feature-<id>`, branch `feature/<id>`)를 정한다. request.txt·초안·원장과 `.agent-work/` 는 전부 **그 worktree 안에서만** 다룬다.
 - 흐름: `preflight → design 합의 → impl 합의 → worker(unit 직렬) → review → verify → done`. 재실행은 항상 같은 명령이고 재개 지점은 러너가 고른다.
 - 러너를 다른 명령·heredoc 과 한 줄로 묶지 않고, `feature-live` 를 직접 실행하지 않는다. 정체 진단이 필요하면 `runner-watch.sh <worktree>` 를 함께 띄운다(STALL 은 실패 확정 아님). 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM, 같은 명령으로 재실행.
 
@@ -81,6 +81,6 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 
 | 2 | `NEED_USER` `CONTRACT_TAMPERED`/`DECISION_JOURNAL_TAMPERED`/`REQUEST_SOURCE_CHANGED`/`LEGACY_FEATURE_CONTRACT`/`DESIGNER_CANDIDATE_REJECTED`/`CONTRACT_PREFLIGHT_ERROR`/`UNIT_TEST_COMMAND_INVALID` | 보고 후 사용자 결정. 자동 복구·원복 없음 |
 | 2 | `NEED_USER` 그 밖(`DOC_GAP_*`·`SCOPE_*`·`UNIT*`·`WORKER_*`·`REVIEW_OUTPUT_INVALID`·`*_CHECK_*`·`RISK_VERIFY_*` 등) | detail 을 보고하고 멈춘다. 되돌릴지·보존할지·재시작할지는 사용자가 정한다 |
 | 42 | `NATIVE_AGENT_REQUIRED` | 출력된 PREPARED dispatch 나 `NEXT_NATIVE` envelope 한 줄을 `Agent`/`SendMessage` 에 **한 번** 넘긴다. 다른 state 는 `references/native-agent.md` |
-| 1 | `ENV_ERROR` | 원인 확인 후 재실행(`RUNTIME_ARTIFACT_INVALID` 포함). 진행 금지 |
+| 1 | `ENV_ERROR`(`RUNTIME_ARTIFACT_INVALID` 포함) · `PROJECT_PATH_INVALID` · `RUNTIME_*` · `MIGRATION_*` | 진행 금지. 그 절대로 해소한 뒤 재실행. 다른 버전으로 대신하지 않는다 |
 | 0 | `USER_ACCEPTED_UNAPPROVED` | DONE 아님(리뷰 미승인 수용). `references/done-finalize.md` |
 | `--finalize` 0/2/1 | `FINALIZED` / `FINALIZE_*`·`APPLY*_INCOMPLETE` / 거부 | 결과 보고. 자동 해결 없이 사용자에게(`references/done-finalize.md`) |

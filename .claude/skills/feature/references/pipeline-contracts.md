@@ -2,6 +2,20 @@
 
 > feature 스킬 참조 문서(`SKILL.md` 에서 분리한 원문). 읽는 시점: 러너의 worker 단계 동작(unit·세션·rolling context·세션 교체)을 판단하거나 사용자에게 설명해야 할 때, 검증자·리뷰어·워커 역할 경계나 원장(`decisions.jsonl`)의 link·scope 규칙을 적용할 때, 범위·projection·기준선·worktree 소유권 문제(`SCOPE_*`·`FOREIGN_WORKTREE_CHANGE`)를 다룰 때, 프롬프트·스키마·계약 버전을 바꿀 때, 비용·사용량을 보고할 때. 커밋·finalize 규칙은 `references/done-finalize.md` 에 있다.
 
+## 런타임 배치 · 버전 결속 · 업데이트
+
+- **배치 둘.** 런타임 디렉터리에 `release-manifest.json` 이 있으면 공용 배치다(사용자 저장소 `~/.local/share/feature-skill/versions/<커밋>-<os>-<arch>/`). 없으면 프로젝트 사본(`<저장소>/.claude/skills/feature`)이다. 사본은 이관 전의 상태, 이관이 보류된 프로젝트, 스킬의 소스 저장소, 러너 사본에만 남고 새로 설치하는 명령은 없다.
+  파일이 어디서 오는지를 빼면 파이프라인은 같다 — 단계·상태·reason·종료 코드·모델 호출 수·지문·가드·승인 경계가 두 배치에서 같다.
+- **경로 다섯.** `scripts/lib/paths.sh` 만 정한다: 런타임 디렉터리(`FEATURE_SKILL_DIR`), 원본 저장소 루트(`FEATURE_ORIGIN_ROOT`), 실행 루트(`PROJECT_ROOT` — 피처 worktree, 없으면 현재 디렉터리의 저장소 루트), 설정 파일(`FEATURE_CONFIG_FILE`), 실행 루트 기준의 `WORK_DIR`.
+  런타임 파일은 고른 버전에서, 설정은 원본의 `.claude/feature/config.sh` 에서(원본이 자기 설정 없는 linked worktree 면 main working tree 의 것), 규칙·conventions·프로젝트 검사는 종전대로 실행 루트에서 읽고 돌린다. 확정하지 못하면 `PROJECT_PATH_INVALID` 다.
+- **설정 우선순위(공용 배치).** 환경 변수를 받는 줄(`NAME="${NAME:-값}"`)은 환경 > 프로젝트 `config.sh` > 그 버전의 기본값(`scripts/lib/config-defaults.sh`) 순이다. 빈 값은 사용자가 정한 값이다. 필수 설정이 없거나 비었거나 `CHANGE_ME` 면 이름·설정 파일·템플릿 경로를 알리고 멈춘다.
+- **결속.** 피처를 처음 시작한 러너가 worktree 를 만든 직후, 락·계약·세션·요청·run-state 보다 먼저 `.agent-work/runtime.json`(버전 id·커밋·manifest 해시·원본 루트·시각)을 쓴다. `WORK_DIR` 과 무관한 고정 위치다.
+  그 뒤 이 피처의 모든 동작 — 문서, 러너와 하위 스크립트, 브리지·훅·감시자, Codex App Server, 계약 명령, 비용 조회, 복구, `feature-live`, `/feature-patch`, finalize — 은 그 버전의 파일만 쓴다. 실행 중인 코드는 기본 버전 링크(`current`)를 다시 읽지 않는다.
+- **결속은 바뀌지 않는다.** `feature-skill update`·`rollback`·`init`, 재개·재시도, `--new`, `--new-review-attempt`, `--reapprove`, `--review-resolution`, 설정 변경 어느 것도 바꾸지 않는다. 새 버전은 새 피처 id 로, 또는 같은 id 를 finalize 해 worktree 가 정리된 뒤 다시 시작할 때 쓴다.
+- **업데이트와 진행 중인 피처.** 업데이트는 새 버전 디렉터리를 더하고 기본 버전을 바꿀 뿐이다. 결속된 버전의 파일은 읽기 전용이라 그대로이므로, 업데이트 때문에 대기 중인 native 요청·App Server 기록·체크포인트·승인이 낡지 않고 유료 호출이 다시 일어나지 않는다.
+- **버전 고르기.** `feature-skill entry`·`run`·`exec` 와 위임 훅만 고른다: 있는 worktree 는 그 결속, worktree 없이 끝난 피처를 읽는 동작은 마지막 archive 의 결속, 그 밖은 기본 버전이다. 실패하면 다른 버전으로 대신하지 않는다(`RUNTIME_BINDING_*`·`RUNTIME_VERSION_*` — `references/exit-states-resume.md`).
+- **검증.** 러너와 단독 명령은 시작할 때 버전 디렉터리 전체를 `release-manifest.json` 과 대조하고(`RUNTIME_VERSION_INVALID`), Rust 실행 파일을 부르기 직전마다 다시 본다(`RUNTIME_ARTIFACT_INVALID`). 공용 배치는 `.runtime-gen-*` 사본을 만들지 않고 저장소에 아무것도 쓰지 않는다.
+
 ## 피처 계약 정본 · projection · 전송 형식 · 버전
 
 - **정본과 수용.** 계약은 `.agent-work/feature-contract.json`(canonical JSON — key 를 UTF-16 code unit 순서로 정렬한 공백 없는 바이트, 정본 sha = 그 파일의 sha256) 하나다. 오케스트레이터는 TOON 초안 `contract-draft.toon` 만 쓰고, 러너가 시작 때(G1) decode → 스키마 → canonical → base(`contract-draft.base`) 대조 → 관계·구조 검사 → 소유권 → 프로젝트 preflight(설정했고 stage IMPL 일 때) → marker → 정본 교체 순으로 수용한다(`CONTRACT_DRAFT_INVALID` 면 정본·state·원장 불변).
@@ -26,9 +40,10 @@
   | 버전 2 | 모든 stage | 2(되돌릴 수 없다) |
   | 버전 1 | 정본과 같은 stage | 1(버전 1 규칙 그대로) 또는 2(명시적 마이그레이션) |
 
-  러너는 계약을 스스로 변환하지 않고 완료 지문을 승격하지 않는다. 버전 1 로 진행 중인 피처를 업데이트하면:
+  러너는 계약을 스스로 변환하지 않고 완료 지문을 승격하지 않는다. 공용 배치에서는 진행 중인 피처가 시작한 버전을 계속 쓰므로 업데이트로 아래 전이가 생기지 않는다.
+  프로젝트 사본의 파일이 바뀐 뒤 버전 1 로 진행 중이던 피처를 이으면:
 
-  | 업데이트 시점의 상태 | 이어지는 방식 |
+  | 사본이 바뀐 시점의 상태 | 이어지는 방식 |
   |---|---|
   | DESIGN 수용·design PASS, 구현 계약 없음 | design 지문이 그대로라 PASS 를 재사용한다. 새 구현 계약만 버전 2 다 |
   | IMPL 수용(워커 전·unit 도중·완료 뒤) | 게이트와 이후 초안이 버전 1 규칙을 쓴다. unit 완료 기록·합의 PASS·승인이 유효하다 |
@@ -39,7 +54,7 @@
 - **구조 검사(버전 2).** 오케스트레이터 초안, 디자이너 candidate, 워커 진입 전 게이트, `--contract-impact` 가 같은 Rust 검사(`feature-contract check`)를 같은 입력으로 부르므로 진단이 같다. 다만 게이트는 이미 저장된 정본을 보므로 위 버전 전이 규칙을 적용하지 않는다.
   규칙 코드: `CHANGE_OPERATION_KIND`·`CHANGE_OPERATION_MISMATCH`·`CHANGE_DELETE_DENIED`(파일 연산) / `DECISION_CHANGE_REF_UNLINKED`·`DECISION_CHANGE_REF_OUT_OF_SCOPE`·`DECISION_CHANGE_REF_MODE`(결정이 요구하는 변경) / `DECISION_DELEGATED_MULTI_UNIT`(위임의 소유 unit). 뜻과 쓰는 법은 `references/impl-docs.md` 2번·3번에 있다.
   진단은 `rule`·`id`(레코드)·`pointer`(필드 위치)·`message` 와, 해당하면 `path`·`units` 를 담는다. 거부는 정본·`contract-state.json`·원장·완료 기록·projection·native 요청을 바꾸지 않고 진단 파일만 남긴다. 자동 수정·재합의는 없다. 결정의 전이적 확산은 막지 않고 `--contract-impact` 에 안내로만 나온다.
-- **업그레이드 영향.** 이 런타임은 구 Markdown 계약 피처를 이어 가지 않는다 — `.agent-work` 에 구 문서만 있으면 `LEGACY_FEATURE_CONTRACT` 로 멈추고, 이전 런타임으로 끝내거나 `--new` 로 새로 시작한다. 구 PASS·승인·native 대기 요청·워커 세션·완료 checkpoint 는 버전·지문 변경으로 무효가 될 뿐 승격되지 않는다. 계약 명령은 설치된 Rust 런타임(`bin/feature-contract`, codec 포함)이 맡고 manifest·실행 호환성 검증으로 고정된다(`RUNTIME_ARTIFACT_INVALID`).
+- **구 형식의 피처.** 이 런타임은 구 Markdown 계약 피처를 이어 가지 않는다 — `.agent-work` 에 구 문서만 있으면 `LEGACY_FEATURE_CONTRACT` 로 멈추고, 이전 런타임으로 끝내거나 `--new` 로 새로 시작한다. 구 PASS·승인·native 대기 요청·워커 세션·완료 checkpoint 는 버전·지문 변경으로 무효가 될 뿐 승격되지 않는다. 계약 명령은 그 런타임의 Rust 실행 파일(`bin/feature-contract`, codec 포함)이 맡고 manifest·실행 호환성 검증으로 고정된다(`RUNTIME_ARTIFACT_INVALID`).
 
 ## 구현 단위 직렬 실행 (worker stage)
 

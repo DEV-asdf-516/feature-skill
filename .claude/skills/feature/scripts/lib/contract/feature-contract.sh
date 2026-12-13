@@ -6,7 +6,7 @@
 # =============================================================
 
 feature_contract() { # <command> [args…] → bin/feature-contract 의 stdout·stderr·종료 코드(0 성공 / 2 입력 거부 / 1 내부·환경 오류) 그대로. 런타임 검증 실패는 stderr + 1
-  runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" || { echo "[FAIL] RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — install.sh 를 다시 실행하라" >&2; return 1; }
+  runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" || { echo "[FAIL] RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — $(runtime_repair_hint)" >&2; return 1; }
   "$(runtime_bin feature-contract)" "$@"
 }
 

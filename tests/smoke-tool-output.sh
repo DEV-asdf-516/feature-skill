@@ -145,6 +145,8 @@ o="$(payload tu_chain "$VALID_BIG" "" | jq '.tool_input.command = "cd /x && FOO=
 [ -n "$o" ] || fail "T3: 실제 러너 실행(cd && VAR=값 bash feature-run.sh)이 교체되지 않음"
 o="$(payload tu_quoted "$VALID_BIG" "" | jq '.tool_input.command = "FOO=\"a b\" bash \"/p q/.claude/skills/feature/scripts/feature-run.sh\" --feature fx 2>&1 | tail -5"' | hook)"
 [ -n "$o" ] || fail "T3: 따옴표가 있는 실제 러너 실행(VAR=\"a b\" bash \"경로 공백/feature-run.sh\")이 교체되지 않음"
+o="$(payload tu_physical "$VALID_BIG" "" | jq '.tool_input.command = "cd /proj && bash /u/.local/share/feature-skill/versions/0123456789abcdef0123456789abcdef01234567-darwin-aarch64/scripts/feature-run.sh --feature fx"' | hook)"
+[ -n "$o" ] || fail "T3: 공용 버전의 물리 경로로 실행한 러너가 교체되지 않음"
 
 # 실행 증거 없음 — 건너뛴 명령 구간(false && …, true || …)·옛 로그의 블록·duration_ms 없음·last-result.json 불일치는 블록이 있어도 원출력 유지 + 진단 행
 expect_unproven() { # name tool_use_id payload-json

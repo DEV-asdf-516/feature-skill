@@ -22,6 +22,8 @@
 #  14. Rust 런타임 빌드 단계(가짜 cargo) — cargo fmt·clippy·test·release 빌드를 실행마다 한 번 순서대로, 스테이징한 런타임을 스모크·중첩 실행기가 같이 받음,
 #      cargo 단계 실패 → exit 1·스모크 미실행
 #  15. 호출 쪽 NTFY_*(주제·서버·토큰·curl 경로)·CLAUDE_PID·모델/effort 강제 변수 → 스모크에 전달되지 않음, 다른 변수는 그대로
+#  16. 실제 홈 보호(가짜 홈) — 위치를 돌리지 않고 feature-skill update 를 부르는 스모크 → 그 명령이 실패하고 홈에 파일이 생기지 않음,
+#      감시하는 위치를 바꾸는 스모크 → 스모크는 통과해도 exit 1 과 그 위치, 바꾸지 않으면 exit 0
 # 사례 1~13 의 실행기 사본은 바깥 실행의 런타임(FEATURE_SMOKE_RUNTIME_DIR — tests/runtime-fixture.sh)을 물려받아 빌드하지 않는다.
 # =============================================================
 set -u
@@ -318,6 +320,36 @@ smoke smoke-env.sh 'env | grep -oE "^(NTFY_[A-Z_]*|CLAUDE_PID|CLAUDE_CODE_SUBAGE
 run_case NTFY_TOPIC=leak NTFY_URL=https://example.invalid NTFY_TOKEN=secret NTFY_CURL_BIN=/bin/false CLAUDE_PID=1 CLAUDE_CODE_SUBAGENT_MODEL_FORCE=x CLAUDE_CODE_EFFORT_LEVEL=max KEEP_ME=1
 [ "$RC" = 0 ] && [ "$(cat "$CASE/pids/env.txt" 2>/dev/null)" = KEEP_ME ] \
   && ok "15: NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 스모크에 전달되지 않고 다른 변수는 그대로" || fail "15: 스모크가 받은 변수 '$(tr '\n' ' ' < "$CASE/pids/env.txt" 2>/dev/null)' — exit $RC — $OUT"
+
+# ---- 16. 실제 홈의 공용 런타임 위치 — 만들 수 없는 저장소 경로와 실행 전후 비교
+home_case() { # name — 관리 위치 넷 중 셋이 있는 가짜 홈(feature-patch 는 링크, 명령 링크는 없음)
+  new_case "$1"; FAKE_HOME="$CASE/home"
+  mkdir -p "$FAKE_HOME/.claude/skills/feature" "$FAKE_HOME/.local/share/feature-skill/versions" "$FAKE_HOME/.local/bin" "$CASE/elsewhere"
+  echo entry > "$FAKE_HOME/.claude/skills/feature/SKILL.md"; echo '{}' > "$FAKE_HOME/.local/share/feature-skill/source.json"
+  echo mine > "$CASE/elsewhere/SKILL.md"; ln -s "$CASE/elsewhere" "$FAKE_HOME/.claude/skills/feature-patch"
+}
+run_home() { run_case -u XDG_DATA_HOME -u CLAUDE_CONFIG_DIR -u FEATURE_SKILL_HOME HOME="$FAKE_HOME"; }
+home_case home-unredirected
+before="$(find "$FAKE_HOME" | sort)"
+# 소스 저장소는 커밋만 있으면 된다 — ref 확정 다음이 첫 저장소 접근이다
+git init -q -b main "$CASE/source" && git -C "$CASE/source" -c user.email=smoke@test -c user.name=smoke commit -q --allow-empty -m base || fail "16: 소스 저장소 준비 실패"
+smoke smoke-update.sh "bash $(printf %q "$SKILL_DIR/scripts/feature-skill.sh") update --source $(printf %q "$CASE/source") > \"\$PIDS/update.out\" 2>&1"
+run_home
+[ "$RC" = 1 ] && grep -q '^FAIL tests/smoke-update.sh [0-9]*s$' <<< "$OUT" && grep -q '저장소 디렉터리를 만들거나 쓸 수 없다' "$CASE/pids/update.out" \
+  && ok "16: 위치를 돌리지 않은 update 는 저장소를 만들지 못하고 실패" || fail "16: 위치를 돌리지 않은 update — exit $RC — $(cat "$CASE/pids/update.out" 2>/dev/null) — $OUT"
+[ "$(find "$FAKE_HOME" | sort)" = "$before" ] && ! grep -q '실제 홈' <<< "$OUT" && ok "16: 홈에 생긴 파일 없음" || fail "16: 홈이 바뀌었다 — $(find "$FAKE_HOME" | sort)"
+home_case home-untouched
+smoke smoke-pass.sh "$PASS_BODY"
+run_home
+[ "$RC" = 0 ] && ok "16: 바뀌지 않은 홈 → exit 0" || fail "16: 바뀌지 않은 홈인데 exit $RC — $OUT"
+for change in '.claude/skills/feature|echo x >> "$HOME/.claude/skills/feature/SKILL.md"' '.claude/skills/feature-patch|echo x >> "$HOME/.claude/skills/feature-patch/SKILL.md"' \
+    '.local/share/feature-skill|touch "$HOME/.local/share/feature-skill/versions/new"' '.local/bin/feature-skill|ln -s /nowhere "$HOME/.local/bin/feature-skill"'; do
+  home_case "home-changed-$(tr '/.' '__' <<< "${change%%|*}")"
+  smoke smoke-change.sh "${change#*|}"
+  run_home
+  [ "$RC" = 1 ] && grep -q '^PASS tests/smoke-change.sh ' <<< "$OUT" && [ "$(grep -A9 '실제 홈의 공용 런타임 위치가 바뀌었다' <<< "$OUT" | grep '^  /')" = "  $FAKE_HOME/${change%%|*}" ] \
+    && ok "16: ${change%%|*} 변경 → exit 1 과 그 위치" || fail "16: ${change%%|*} 변경 — exit $RC — $OUT"
+done
 
 echo "----"
 [ "$fails" = 0 ] || { echo "실패 $fails (작업 디렉터리: $WORK)"; exit 1; }

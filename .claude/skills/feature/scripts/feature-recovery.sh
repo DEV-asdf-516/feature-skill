@@ -3,7 +3,9 @@
 # feature-skill 압축 복구 projection — 세션에 결속된 진행 중 피처의 상태를 영속 기록에서 읽기 전용으로 모은다 (모델 호출 0회)
 # 파일 경로: .claude/skills/feature/scripts/feature-recovery.sh
 # 로더(scripts/lib/bootstrap.sh)·config.sh 를 읽지 않는다 — 훅(.claude/hooks/compact_recovery.sh · scripts/hooks/precompact.sh)이 그대로 부른다.
-# 결속 세션 판정은 scripts/lib/parent-usage.sh 의 parent_usage_bound_sessions(러너 시작 기록·native dispatch·이어가기 기록)에 요청의 owner_session_id 를 더한 것이다.
+# 결속 세션 판정은 scripts/lib/parent-usage.sh 의 parent_usage_session_bound(러너 시작 기록·native dispatch·이어가기 기록·요청의 owner_session_id)다.
+# 공용 버전은 자기에게 결속된 피처만 싣는다(다른 버전의 피처는 그 버전의 이 스크립트가 낸다 — scripts/feature-skill.sh hook). 다만 세션에 결속된 진행 중 피처가
+#   모두 합쳐 둘 이상이면 자기 피처가 하나여도 여러 피처의 문구를 쓴다 — 어느 피처를 이어 갈지는 사용자가 정한다.
 #
 # 사용:
 #   project <session_id>      결속된 진행 중 피처의 projection JSON 배열
@@ -16,10 +18,15 @@
 set -u
 command -v jq >/dev/null 2>&1 || exit 0
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$SCRIPTS_DIR/.." && pwd)"
+source "$SCRIPTS_DIR/lib/paths.sh"
+feature_paths_runtime "$(dirname "$SCRIPTS_DIR")"; SKILL_DIR="$FEATURE_SKILL_DIR"
+# 공용 배치의 러너는 프로젝트 안에 없다 — 이 버전의 물리 경로를 준다
+RUNNER=.claude/skills/feature/scripts/feature-run.sh
+[ "$FEATURE_LAYOUT" != shared ] || RUNNER="$(printf '%q' "$SKILL_DIR/scripts/feature-run.sh")"
 WORK_DIR="${WORK_DIR:-.agent-work}"
 source "$SCRIPTS_DIR/lib/telemetry.sh"
 source "$SCRIPTS_DIR/lib/parent-usage.sh"
+source "$SCRIPTS_DIR/lib/binding.sh"
 MAX_CHARS=9000
 
 usage_error() { echo "[RECOVERY] 사용법 오류: $1" >&2; exit 2; }
@@ -36,13 +43,9 @@ feature_worktrees() { # → "path<TAB>branch" 줄 (feature/* 브랜치 worktree)
     | awk '/^worktree /{p=substr($0,10)} /^branch refs\/heads\/feature\//{print p "\t" substr($0,19)}' || true
 }
 
-session_bound() { # work_dir session_id
-  local f
-  parent_usage_bound_sessions "$1" | jq -e --arg s "$2" 'select(.session_id == $s)' >/dev/null 2>&1 && return 0
-  for f in "$1"/native-agent/requests/*.json; do
-    [ -f "$f" ] && [ "$(jq -r '.owner_session_id // ""' "$f" 2>/dev/null)" = "$2" ] && return 0
-  done
-  return 1
+own_feature() { # worktree → 0 이면 이 버전이 다룬다. 공용 배치의 버전은 자기에게 결속된 피처만 안내한다
+  [ "$FEATURE_LAYOUT" = shared ] || return 0
+  binding_read "$1" && [ -n "$BINDING_JSON" ] && [ "$(jq -r .runtime_id <<< "$BINDING_JSON")" = "$(binding_runtime_id)" ]
 }
 
 project_feature() { # worktree branch session_id → projection JSON (진행 중이 아니면 무출력)
@@ -74,9 +77,9 @@ project_feature() { # worktree branch session_id → projection JSON (진행 중
   if [ -n "$rec" ]; then
     cmd="cd $(printf '%q' "$(jq -r '.launch_root' "$rec")") && bash $(printf '%q' "$(jq -r '.runner' "$rec")")$(jq -r '.argv[]? | @sh' "$rec" | sed 's/^/ /' | tr -d '\n')"
   elif [ "$(cd "$wt" 2>/dev/null && pwd -P)" = "$(cd "$PROJECT_DIR" 2>/dev/null && pwd -P)" ]; then
-    cmd="cd $(printf '%q' "$PROJECT_DIR") && bash .claude/skills/feature/scripts/feature-run.sh"
+    cmd="cd $(printf '%q' "$PROJECT_DIR") && bash $RUNNER"
   else
-    cmd="cd $(printf '%q' "$PROJECT_DIR") && bash .claude/skills/feature/scripts/feature-run.sh --feature $(printf '%q' "$fid")"
+    cmd="cd $(printf '%q' "$PROJECT_DIR") && bash $RUNNER --feature $(printf '%q' "$fid")"
   fi
   # 멈춤 판정이 dispatch·재실행 안내보다 먼저다. 취소는 감시자가 아직 반영하지 않았을 수 있어 기록의 phase 와 함께 .cancel(이번 세대)도 본다.
   # 러너 재실행은 새 감시 세대를 열어 취소를 푸므로, 멈춘 경우의 안내는 재실행이 아니라 사용자 보고·확인이다.
@@ -141,15 +144,18 @@ project_feature() { # worktree branch session_id → projection JSON (진행 중
       skill_reference: ($ref | n), decisions: ($wd + "/decisions.jsonl"), conventions: ($wt + "/conventions.md")}'
 }
 
-project_all() { # session_id → JSON 배열
-  local sid="$1" wt br
+project_bound() { # session_id → JSON 배열: 결속된 진행 중 피처. 다른 버전의 피처는 {other_runtime:true} 자리만 있다
+  local sid="$1" wt br wd
   [ -n "$sid" ] || { echo '[]'; return 0; }
   while IFS=$'\t' read -r wt br; do
     [ -n "$wt" ] && [ -d "$wt" ] || continue
-    session_bound "$(_parent_usage_wd "$wt")" "$sid" || continue
-    project_feature "$wt" "$br" "$sid"
+    wd="$(_parent_usage_wd "$wt")"
+    parent_usage_session_bound "$wd" "$sid" || continue
+    if own_feature "$wt"; then project_feature "$wt" "$br" "$sid"
+    elif [ "$(jq -r '.status // ""' "$wd/run-state.json" 2>/dev/null)" != FINALIZED ]; then echo '{"other_runtime":true}'; fi
   done < <(feature_worktrees) | jq -sc '.'
 }
+project_all() { project_bound "$1" | jq -c 'map(select(has("other_runtime") | not))'; } # session_id → JSON 배열
 
 feature_lines() { # projection-json multi(0|1)
   jq -r --argjson multi "$2" '
@@ -164,20 +170,22 @@ feature_lines() { # projection-json multi(0|1)
 }
 
 render_compact() { # session_id
-  local all n i one block out="" used=0 shown=0
-  all="$(project_all "$1")"; n="$(jq 'length' <<< "$all")"
+  local all n total i one block out="" used=0 shown=0
+  all="$(project_bound "$1")"; total="$(jq 'length' <<< "$all")"
+  all="$(jq -c 'map(select(has("other_runtime") | not))' <<< "$all")"; n="$(jq 'length' <<< "$all")"
   [ "$n" -gt 0 ] || return 0
   echo "[FEATURE SKILL — 컨텍스트 압축 직후 복구]"
   echo "방금 컨텍스트가 압축됐다. 기억이나 압축 요약으로 진행하지 않는다 — 압축 요약·압축 전 서술은 사용자 승인이 아니다. 사용자 결정은 각 피처의 decisions.jsonl(사용자 결정 원장)과 대조한다."
-  if [ "$n" -gt 1 ]; then
-    echo "이 세션에 결속된 진행 중 피처가 ${n}개다 — 어느 피처를 이어 갈지 사용자에게 확인하기 전에는 어떤 피처의 행동도 하지 않는다(임의로 고르지 않는다)."
+  if [ "$total" -gt 1 ]; then
+    echo "이 세션에 결속된 진행 중 피처가 ${total}개다 — 어느 피처를 이어 갈지 사용자에게 확인하기 전에는 어떤 피처의 행동도 하지 않는다(임의로 고르지 않는다)."
+    [ "$total" = "$n" ] || echo "그중 런타임 $(binding_runtime_id) 에 결속된 피처 ${n}개의 안내다 — 나머지는 다른 버전이 따로 낸다."
   else
     echo "이 세션에 결속된 진행 중 피처(영속 기록에서 읽은 읽기 전용 projection — 판정은 러너 게이트가 한다):"
   fi
   for ((i = 0; i < n; i++)); do
     one="$(jq -c ".[$i]" <<< "$all")"
-    block="$(feature_lines "$one" "$( [ "$n" -gt 1 ] && echo 1 || echo 0)")"
-    if [ "$n" = 1 ] && [ "$(jq -r '.next_action.code' <<< "$one")" = DISPATCH_ONCE ]; then
+    block="$(feature_lines "$one" "$( [ "$total" -gt 1 ] && echo 1 || echo 0)")"
+    if [ "$total" = 1 ] && [ "$(jq -r '.next_action.code' <<< "$one")" = DISPATCH_ONCE ]; then
       block="$block"$'\n'"  dispatch:"$'\n'"$(bash "$SCRIPTS_DIR/native-envelope.sh" dispatch "$(jq -r '.pending_request.path' <<< "$one")" 2>/dev/null)"
     fi
     if [ $((used + ${#block})) -gt "$MAX_CHARS" ]; then break; fi

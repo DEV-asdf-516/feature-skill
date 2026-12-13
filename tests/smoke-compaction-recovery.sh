@@ -10,6 +10,7 @@
 #   K2(C05). 한 피처 PREPARED → dispatch 한 번 / RESULT_READY + 살아 있는 감시자(락 대기) → 재실행·재dispatch 없이 대기, 락이 풀리면 감시자 재개로 1회 소비
 #            / 감시 기록 없는 RESULT_READY(manual) → 같은 러너 명령 1회, 그 재실행으로 1회 소비 / 기록된 lstart 가 다른 pid → 살아 있는 감시자 아님
 #            / PREPARED·RESULT_READY 에 사용자 취소(STOPPED/CANCELLED·이번 세대 .cancel)·OWNER_SESSION_GONE·다른 세션 소유 → dispatch·재실행·대기 안내 없이 보고·확인(이전 세대 .cancel 은 무관)
+#            공용 버전의 복구는 자기에게 결속된 피처만 싣고, 같은 상태에서 프로젝트 상대 경로 대신 그 버전의 물리 경로로 러너 명령을 낸다
 #            두 피처에 결속된 세션 → 둘 다 나열 + 사용자 확인, 행동을 고르지 않음. 훅은 요청·pending·이어가기 기록을 바꾸지 않는다
 #   K3(C06). NEED_USER 피처의 PreCompact·SessionStart(compact) 두 번 — 같은 출력·쓰기 없음·참조 절·decisions.jsonl 대조, 결속 없는 세션은 종전 일반 문구,
 #            child(FEATURE_ROLE_CHILD=1)는 무출력, 압축 두 번이 세 요청 간격인 전사 → 분석기의 압축 2회·thrashing·압축 뒤 구간
@@ -20,6 +21,7 @@ export TZ=UTC
 unset FEATURE_NATIVE_DEFER_PRINT FEATURE_PROJECT_ROOT FEATURE_ROLE_CHILD WORK_DIR FEATURE_CONTINUATION_PARENT FEATURE_CONTINUATION_GENERATION ORCHESTRATOR_AUTO_COMPACT_WINDOW
 unset CLAUDE_CODE_AUTO_COMPACT_WINDOW CLAUDE_AUTOCOMPACT_PCT_OVERRIDE DISABLE_AUTO_COMPACT DISABLE_COMPACT
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh" || exit 1
+source "$PROJECT_SRC/tests/runtime-fixture.sh"; source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
 export FEATURE_CONTINUATION_POLL_SEC=0.2
 export CLAUDE_CONFIG_DIR="$TMP/claude-config"; mkdir -p "$CLAUDE_CONFIG_DIR/projects"
 HOLDER=""
@@ -29,7 +31,7 @@ cleanup_all() {
   [ -z "${SUP_PID:-}" ] || [ -z "${SUP_LSTART:-}" ] || [ "$(ps -o lstart= -p "$SUP_PID" 2>/dev/null | sed 's/^ *//; s/ *$//')" != "$SUP_LSTART" ] || kill "$SUP_PID" 2>/dev/null
   return 0
 }
-trap 'cleanup_all; rm -rf "$TMP"' EXIT
+trap 'cleanup_all; shared_layout_remove "$TMP"' EXIT
 SCRIPTS="$TMP/repo/.claude/skills/feature/scripts"
 cp "$PROJECT_SRC/.claude/hooks/compact_recovery.sh" "$TMP/repo/.claude/hooks/" || fail "압축 복구 훅 복사 실패"
 COMPACT_HOOK="$TMP/repo/.claude/hooks/compact_recovery.sh"
@@ -152,6 +154,17 @@ o1="$(compact_hook sess-main)"; o2="$(compact_hook sess-main)"; p2="$(project se
   && grep -qF "결과가 준비됐고 살아 있는 감시자가 없다 — 다시 dispatch 하지 않고 같은 러너 명령을 한 번 실행해 러너가 결과를 소비하게 한다: cd $TMP/repo && bash .claude/skills/feature/scripts/feature-run.sh" <<< "$o1" \
   && ! grep -q "FEATURE-NATIVE-DISPATCH" <<< "$o1" || fail "K2: 감시 기록 없는 RESULT_READY 가 같은 명령 1회 재실행이 아님: $o1"
 [ "$s2" = "$(snap "$WD")" ] || fail "K2: 복구 훅이 .agent-work 를 바꿈(manual RESULT_READY)"
+VERSION="$(shared_layout_version "$TMP/store")" && VERSION="$(cd "$VERSION" && pwd -P)" || fail "K2: 공용 버전 조립 실패"
+[ "$(CLAUDE_PROJECT_DIR="$TMP/repo" bash "$VERSION/scripts/feature-recovery.sh" project sess-main)" = "[]" ] && [ -z "$(CLAUDE_PROJECT_DIR="$TMP/repo" bash "$VERSION/scripts/feature-recovery.sh" compact sess-main)" ] \
+  || fail "K2: 공용 버전의 복구가 자기에게 결속되지 않은 피처를 안내함"
+jq -n --arg id "$(basename "$VERSION")" '{version: 1, runtime_id: $id, commit: ($id | split("-")[0]), manifest_sha256: "x", origin_root: "/x", created_at: "t"}' > "$WD/runtime.json"
+s2b="$(snap "$WD")"
+for sub in project compact; do
+  grep -qF "cd $TMP/repo && bash $VERSION/scripts/feature-run.sh" <<< "$(CLAUDE_PROJECT_DIR="$TMP/repo" bash "$VERSION/scripts/feature-recovery.sh" "$sub" sess-main)" || fail "K2: 공용 버전의 복구($sub)가 자기 러너의 물리 경로를 주지 않음"
+done
+[ "$(CLAUDE_PROJECT_DIR="$TMP/repo" bash "$VERSION/scripts/feature-recovery.sh" project sess-main | jq -cS 'del(.. | .runner_command?, .text?)')" = "$(jq -cS 'del(.. | .runner_command?, .text?)' <<< "$p2")" ] \
+  && [ "$s2b" = "$(snap "$WD")" ] || fail "K2: 공용 버전의 복구가 명령 밖의 값을 바꿨거나 무언가를 썼음"
+mv "$WD/runtime.json" "$TMP/runtime.json.used"   # 이어지는 러너는 프로젝트 사본이다
 run; [ "$RC" = 42 ] && [ "$(jq -r '.state' "$ND/requests/$rid2.json")" = CONSUMED ] && [ "$(grep -c '^test-02$' "$MOCK_LOG")" = 1 ] \
   || fail "K2: 재실행 한 번으로 unit02 결과가 소비되지 않음(rc $RC, state $(jq -r '.state' "$ND/requests/$rid2.json"))"
 

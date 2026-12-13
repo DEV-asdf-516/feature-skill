@@ -2,6 +2,15 @@
 
 주요 변경을 날짜별로 적는다. 세부 내용은 같은 날짜의 커밋을 본다.
 
+## 2026-12-11
+
+- 런타임을 프로젝트마다 복사하지 않고 사용자마다 한 번 설치한다(`~/.local/share/feature-skill`). 프로젝트에는 `.claude/feature/config.sh`, 훅 위임 파일, Agent 정의만 둔다.
+- `feature-skill` 명령을 추가했다. `update` 한 번으로 준비된 모든 프로젝트의 새 피처가 새 버전을 쓰고, `rollback` 으로 되돌린다. `init` 은 프로젝트를 준비하고, `status` 는 상태를 보여 준다.
+- 피처를 시작한 런타임 버전에 결속한다. 진행 중인 피처는 업데이트 뒤에도 같은 버전의 문서, 러너, 훅, 실행 파일을 쓴다.
+- `install.sh` 는 공용 설치의 첫 실행용으로 바뀌었다. 스킬을 프로젝트에 복사하는 설치와 `--allow-inflight` 는 없어졌다.
+- 종전 설치는 `feature-skill init` 이 옮긴다. 종전 설치로 시작한 피처가 남아 있으면 이관을 미루고, 실패하거나 끊기면 종전 설치로 되돌린다.
+- 새 중단 코드를 추가했다: `PROJECT_PATH_INVALID`, `RUNTIME_VERSION_INVALID`, `RUNTIME_VERSION_MISSING`, `RUNTIME_REF_UNSUPPORTED`, `RUNTIME_BINDING_INVALID`, `RUNTIME_BINDING_MISSING`, `RUNTIME_BINDING_MISMATCH`, `MIGRATION_HELD`, `MIGRATION_INTERRUPTED`.
+
 ## 2026-12-10
 
 - `/feature-patch` 페이지에 patch 파일 다운로드 버튼을 추가했다.
@@ -56,7 +65,7 @@
 
 ## 2026-11-27
 
-- 런타임을 `config.sh` 에서 `scripts/lib/` 로 분리했다. 이전 설치는 [구 설치 이관](docs/installation.md#구-설치-이관-런타임-분리-이전-configsh) 절차가 필요하다.
+- 런타임을 `config.sh` 에서 `scripts/lib/` 로 분리했다. 이전 설치는 [구 설치 이관](docs/installation.md#종전-설치의-이관) 절차가 필요하다.
 
 ## 2026-11-25
 

@@ -17,7 +17,7 @@
 #        모듈 안 awk 함수 이름(fname 등)의 사용자 함수는 통과하고 config 가 로드된다
 #   L10. 읽기 실패에서 로드가 계속되지 않는다: set -e 없는 호출자에서 config.sh 의 문법 오류·return 7·실패한 마지막 명령, 모듈·브리지 문법 오류 → 로더의 [FAIL]·rc 1.
 #        set -e 호출자는 셸이 그 자리에서 원래 종료 코드로 끝난다(return 7 → rc 7·로더 [FAIL] 없음 / config.sh 중간의 실패 명령 → 뒤 명령 미실행 — 조건문 source 로 errexit 가 꺼지지 않았다)
-#   L6. 필수 모듈 하나 누락 → rc 1·누락 경로, config 미실행 / 되돌리면 다시 rc 0
+#   L6. 필수 모듈 하나(경로 확정 paths.sh·버전 기본값 config-defaults.sh·버전 검증 release.sh·계약 contract/unit.sh 각각) 누락 → rc 1·누락 경로, config 미실행 / 되돌리면 다시 rc 0
 #   L7. 종전 설정 가드 유지: CHANGE_ME · 빈 값 거부
 #   L8. 단독 진입이 로더를 쓴다: codex-app-server.sh status 는 조회 예외로 가드를 지나고, 같은 표식을 심은 일반 source 는 막힌다.
 #       native-agent-bridge.sh discard 는 런타임을 읽은 뒤의 판정으로 끝난다
@@ -193,11 +193,13 @@ pass "L5d: 판별기가 거부하는 함수 이름 = bash 가 lib 모듈에서 �
 # ===== L6 =====
 reset_case
 printf 'touch "%s"\n' "$MARK" >> "$CFG"
-mv "$SK/scripts/lib/contract/unit.sh" "$TMP/unit.sh.aside"
-rc="$(load)"
-mv "$TMP/unit.sh.aside" "$SK/scripts/lib/contract/unit.sh"
-[ "$rc" -eq 1 ] && grep -q "필수 런타임 모듈 없음: $SK/scripts/lib/contract/unit.sh" "$TMP/err" && [ ! -e "$MARK" ] \
-  || { cat "$TMP/err"; fail "L6: 모듈 누락이 로드 전에 거부되지 않음(rc $rc)"; }
+for l6 in contract/unit.sh paths.sh config-defaults.sh release.sh; do
+  mv "$SK/scripts/lib/$l6" "$TMP/module.aside"
+  rc="$(load)"
+  mv "$TMP/module.aside" "$SK/scripts/lib/$l6"
+  [ "$rc" -eq 1 ] && grep -q "필수 런타임 모듈 없음: $SK/scripts/lib/$l6" "$TMP/err" && [ ! -e "$MARK" ] \
+    || { cat "$TMP/err"; fail "L6: 모듈 $l6 누락이 로드 전에 거부되지 않음(rc $rc)"; }
+done
 rc="$(load)"
 [ "$rc" -eq 0 ] || { cat "$TMP/err"; fail "L6: 모듈을 되돌렸는데 로드 실패(rc $rc)"; }
 pass "L6: 필수 모듈 누락 → rc 1·누락 경로, config 미실행 / 되돌리면 rc 0"
@@ -263,9 +265,9 @@ for l10 in scripts/lib/telemetry.sh:'런타임 모듈을 읽는 중 실패' scri
 done
 # 정적 확인: 로더의 필수 source 는 전부 무조건 형태(`source "<경로>"; _feature_rt_rc=$?`)다. `source … ||` · `if source …` · `! source …` 는 sourced 파일 안의
 # set -e 를 끈다 — bash 3.2 는 source 에 대해서는 끄지 않아 아래 동적 사례로는 그 회귀가 드러나지 않으므로(bash 판마다 다르다) 형태를 직접 본다.
-bad_src="$(grep -nE '(^|[^_[:alnum:]])(source|\.)[[:space:]]+"\$FEATURE_SKILL_DIR' "$LOADER" | grep -vE '^[0-9]+:[[:space:]]*source "\$FEATURE_SKILL_DIR/[^"]*"; _feature_rt_rc=\$\?$' || true)"
-n_src="$(grep -cE '^[[:space:]]*source "\$FEATURE_SKILL_DIR/[^"]*"; _feature_rt_rc=\$\?$' "$LOADER")"
-[ -z "$bad_src" ] && [ "$n_src" -eq 5 ] || fail "L10: 로더의 source 가 무조건 형태가 아니거나 개수(기대 5: config-layout·config·모듈 루프·브리지·App Server)가 다름($n_src): $bad_src"
+bad_src="$(grep -nE '(^|[^_[:alnum:]])(source|\.)[[:space:]]+"\$FEATURE_(SKILL_DIR|CONFIG_FILE)' "$LOADER" | grep -vE '^[0-9]+:[[:space:]]*source "\$FEATURE_(SKILL_DIR/[^"]*|CONFIG_FILE)"; _feature_rt_rc=\$\?$' || true)"
+n_src="$(grep -cE '^[[:space:]]*source "\$FEATURE_(SKILL_DIR/[^"]*|CONFIG_FILE)"; _feature_rt_rc=\$\?$' "$LOADER")"
+[ -z "$bad_src" ] && [ "$n_src" -eq 6 ] || fail "L10: 로더의 source 가 무조건 형태가 아니거나 개수(기대 6: config-layout·config·config-defaults·모듈 루프·브리지·App Server)가 다름($n_src): $bad_src"
 reset_case
 printf 'return 7\n' >> "$CFG"
 ( cd "$ROOT" && bash -c 'set -e; source "$1"; echo LOADED' _ "$LOADER" ) > "$TMP/out" 2> "$TMP/err"; rc=$?

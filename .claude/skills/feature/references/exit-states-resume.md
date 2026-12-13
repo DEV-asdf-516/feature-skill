@@ -13,8 +13,8 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 — 프로젝트가 `FAST_CHECK_CMD`(선택)를 설정했으면 리뷰어를 부르기 직전마다 그 빠른 검사를 먼저 돌린다(계약·실행 시점·결과 처리는 `references/pipeline-contracts.md` 의 "프로젝트 빠른 검사", 미설정이면 생략 로그만 남는다)
 — 같은 방식의 선택 검사가 둘 더 있다: `UNIT_CHECK_CMD`(unit 마다 targeted test 앞의 정적 검사)와 `RISK_VERIFY_CMD`(리뷰 승인 뒤 `TEST_CMD` 앞의 위험도별 추가 검증). 계약은 `references/pipeline-contracts.md` 의 "Unit 정적 검사 · 위험도별 추가 검증", 미설정이면 생략 로그만 남는다
 — 스킬은 언어 독립이라 자체 코드 검사를 갖지 않고, 커버리지 % 게이트도 두지 않는다(숫자 채우기 테스트 유발). 실시간 로그 창(`feature-live`)은 러너가 연다 — **오케스트레이터는 `feature-live` 를 직접 실행하지 않는다.** 러너가 `.agent-work/.feature-live.lock/viewer.pid` 의 PID 생존으로 이미 열려 있는지 확인하고 절대 경로로 새 터미널을 연다.
-열려 있는지 궁금하면 그 pid 파일만 본다(`kill -0 "$(cat .agent-work/.feature-live.lock/viewer.pid)"`). 사람이 수동으로 열 때만 절대 경로 `"$(git rev-parse --show-toplevel)/feature-live"` 를 쓴다(피처 worktree 에는 `feature-live` 가 gitignore 되지 않은 경우에만 snapshot 으로 복사된다
-— 없으면 원본 저장소 루트의 파일을 worktree 로 `cd` 한 뒤 절대 경로로 실행한다). 진행은 피처 worktree 의 `.agent-work/live.log`와 `run-state.json`으로 관찰한다. **종료 코드로만 다음 행동을 정한다.**
+열려 있는지 궁금하면 그 pid 파일만 본다(`kill -0 "$(cat .agent-work/.feature-live.lock/viewer.pid)"`). 사람이 수동으로 열 때만 명령을 쓴다. 공용 런타임: 피처 worktree 안에서 `feature-skill exec feature-live --root "$PWD"`(`--root` 가 없으면 읽기 전용인 버전 디렉터리를 보게 된다).
+프로젝트 사본: 절대 경로 `"$(git rev-parse --show-toplevel)/feature-live"`(피처 worktree 에는 `feature-live` 가 gitignore 되지 않은 경우에만 snapshot 으로 복사된다. 뷰어는 자기 파일이 있는 디렉터리를 보므로 원본의 파일로는 worktree 의 로그를 볼 수 없다 — 그때는 worktree 의 `.agent-work/live.log` 를 직접 연다). 진행은 피처 worktree 의 `.agent-work/live.log`와 `run-state.json`으로 관찰한다. **종료 코드로만 다음 행동을 정한다.**
 
 ## 사용자 답 기록 — `--record-decision`
 
@@ -458,14 +458,81 @@ detail 을 보고하고 사용자가 고른다: 원인(가격표에 없는 모�
 
 원인 확인 후 재실행. 진행 금지
 
+- `PROJECT_PATH_INVALID` · `RUNTIME_VERSION_*` · `RUNTIME_BINDING_*` · `MIGRATION_INTERRUPTED` 는 러너가 무언가를 쓰기 전에 멈춘 것이다. 그래서 `run-state.json`·결과 블록·`[SKILL REFERENCE]` 줄이 없고 stdout/stderr 의 `[FAIL]` 줄이 전부다. 이전 실행의 `run-state.json` 을 이번 결과로 읽지 않는다.
 - 로그에 `CODEX_TURN_UNCERTAIN` · `CODEX_TURN_RESULT_UNCONSUMED` · `SESSION_RESUME_UNCERTAIN` · `SESSION_BACKEND_MISMATCH` · `CODEX_APP_SERVER_*` 가 있으면 Codex 역할 호출(App Server backend)이 멈춘 것이다.
   `references/codex-app-server.md` 를 읽고 그 절차를 따른다. 그대로 재실행해도 모델 호출 0회로 같은 사유가 나온다 — 호출 기록(`.session-<key>.codex-turn.json`)·세션 원장을 손으로 고치거나 지우지 않고,
   `codex-app-server.sh discard` 를 스스로 실행하지 않으며, `CODEX_BACKEND` 를 바꿔 우회하지 않는다. `status`/`reconcile`(조회 전용) 결과를 사용자에게 보고하고 결정을 받는다.
-- detail 이 아래 사유로 시작하면 그 절을 따른다.
+- detail 이나 출력의 `[FAIL]` 줄이 아래 코드로 시작하면 그 절을 따른다.
 
 ### `RUNTIME_ARTIFACT_INVALID` — exit 1 (ENV_ERROR)
 
-설치된 Rust 런타임(`bin/` 의 `feature-contract`·`feature-codex-app-server`·`runtime-manifest.json`)이 검증을 통과하지 못했다. detail 의 `RUNTIME_ARTIFACT_INVALID:` 뒤 첫 낱말이 실패한 검사다(`manifest`·`presence`·`regular`·`executable`·`sha256`·`size`·`target`·`runtime-info`·`kind`·`abi`·`generation`). 러너 시작(G0)에서 멈추며 모델 0회다. 실행 파일·manifest 를 손으로 고치거나 지우지 않고, 소스 저장소에서 `install.sh` 를 다시 실행해 런타임을 빌드·설치한 뒤 재실행한다. Node.js 는 계약 명령에 쓰이지 않는다
+설치된 Rust 런타임(`bin/` 의 `feature-contract`·`feature-codex-app-server`·`runtime-manifest.json`)이 검증을 통과하지 못했다. detail 의 `RUNTIME_ARTIFACT_INVALID:` 뒤 첫 낱말이 실패한 검사다(`manifest`·`presence`·`regular`·`executable`·`sha256`·`size`·`target`·`runtime-info`·`kind`·`abi`·`generation`). 러너 시작(G0)에서 멈추며 모델 0회다. 실행 파일·manifest 를 손으로 고치거나 지우지 않는다. Node.js 는 계약 명령에 쓰이지 않는다.
+
+- **공용 런타임**: 시작할 때의 버전 전체 검증은 통과했는데 그 뒤 이 프로세스에서 실행 파일이 바뀌었거나 실행할 수 없게 됐다(`changed` 포함). 같은 명령을 한 번 다시 실행해 손상이 남아 있는지 본다 — 남아 있으면 시작 검증이 `RUNTIME_VERSION_INVALID` 로 멈추므로 아래 그 절의 복구를 따른다.
+- **프로젝트 사본**: 그 사본으로 진행 중인 피처가 있으면 사본이 나온 커밋의 `install.sh` 로 사본을 복원한다(지금의 `install.sh` 는 사본을 만들지 않는다). 진행 중인 피처가 없으면 `feature-skill init` 으로 공용 런타임으로 옮긴다.
+
+### `PROJECT_PATH_INVALID` — exit 1
+
+공용 런타임이 원본 저장소, 실행할 작업 트리, 설정 파일 가운데 하나를 확정하지 못했다. 아무것도 쓰지 않았고 모델 호출은 0회다. 다른 저장소나 공용 설치 위치로 대신 넘어가지 않는다. 메시지가 경로와 이유를 적는다.
+
+- "프로젝트 설정이 없다": 초기화하지 않은 프로젝트다. 사용자에게 알리고 그 프로젝트에서 `feature-skill init` 을 실행한다(`--plan` 으로 만들 파일을 먼저 볼 수 있다).
+- "git working tree 안이 아니다": 프로젝트나 그 피처 worktree 안에서 다시 실행한다.
+- "working tree 의 루트가 아니다"·"같은 저장소가 아니다"·"원본이 다르다": 환경 변수 `FEATURE_PROJECT_ROOT`·`FEATURE_ORIGIN_ROOT` 가 다른 프로젝트를 가리키는지 먼저 본다. 변수가 없는데 기록(`runtime.json`·`feature.json`)의 원본이 다르면 저장소를 옮겼는지 사용자에게 묻는다. 기록을 손으로 고치지 않는다.
+- "피처 worktree 안에서 시작할 수 없다": 새 피처는 메시지가 적은 원본에서 시작한다.
+
+### `RUNTIME_VERSION_INVALID` — exit 1
+
+설치된 버전의 파일이 `release-manifest.json` 과 다르거나(코드 뒤 첫 낱말이 실패한 검사다 — `manifest`·`listing`·`missing`·`additional`·`regular`·`mode`·`sha256`·`host`·`name`·`artifact`), 그 manifest 가 피처의 결속에 적힌 해시와 다르다. 피처 상태를 쓰기 전에 멈췄고 모델 호출은 0회다. 다른 버전으로 이어 가지 않는다.
+
+1. `feature-skill status` 로 어느 버전이 무효인지 확인해 사용자에게 보고한다. 버전 디렉터리의 파일을 손으로 고치지 않는다.
+2. 기본 버전이 손상됐고 급히 새 피처를 시작해야 하면 `feature-skill rollback <정상 버전>` 으로 기본만 바꿀 수 있다. 손상된 버전에 결속된 피처는 그대로 기다린다.
+3. 복구는 같은 커밋을 다시 설치하는 것이다. `feature-skill update` 는 손상된 버전을 덮어쓰지 않으므로 사용자가 먼저 옮긴다. `feature-skill update <그 버전의 커밋>` 을 실행하면 옮길 `mv` 명령과 소스 저장소의 명령으로 다시 설치하는 명령을 값까지 채워 출력한다. 두 명령을 차례로 실행한다.
+4. 다시 설치하면 그 버전이 기본이 된다. 원래 기본으로 돌리려면 `feature-skill rollback` 을 실행한다. 그다음 처음의 명령을 재실행한다.
+
+다시 설치한 뒤에도 해시가 결속과 다르면 실행 파일의 바이트가 처음 빌드와 다른 것이다(`update --runtime-dir` 로 설치했던 버전이면 그때의 런타임 디렉터리를 쓴다). 결속을 고쳐 맞추지 않고 사용자에게 보고한다.
+
+### `RUNTIME_VERSION_MISSING` — exit 1
+
+피처가 결속된 버전이 이 기기의 저장소에 없다. 피처와 다른 버전은 그대로이고 모델 호출은 0회다.
+
+메시지의 `… update <커밋>` 을 실행하면 같은 id 로 다시 설치된다. 그 커밋이 소스 저장소에 있어야 한다(없으면 사용자가 fetch 한다). 설치하면 그 버전이 기본이 되므로 `feature-skill rollback` 으로 되돌린 뒤 처음의 명령을 재실행한다. `FEATURE_SKILL_HOME` 이 다른 저장소를 가리켜 없는 것으로 보일 수 있으니 메시지의 저장소 경로도 확인한다.
+
+### `RUNTIME_REF_UNSUPPORTED` — `feature-skill update` exit 1
+
+지정한 커밋에 공용 런타임을 만드는 코드가 없다(공용 설치가 생기기 전의 커밋이다). 설치하지 않았고 기본 버전도 그대로다. 공용 설치를 지원하는 이후의 커밋이나 브랜치를 지정한다. 소스 저장소의 `main` 이 오래됐으면 사용자가 그 저장소를 먼저 갱신한다 — `update` 는 fetch 하지 않는다.
+
+### `RUNTIME_BINDING_INVALID` / `RUNTIME_BINDING_MISSING` — exit 1
+
+피처가 어느 버전으로 시작했는지 믿을 수 있는 기록이 없다. 아무것도 쓰지 않았고 모델 호출은 0회다. 버전을 추측하거나 기본 버전으로 이어 가지 않는다.
+
+- `RUNTIME_BINDING_INVALID`: 메시지가 적은 기록(worktree 의 `.agent-work/runtime.json`, archive 의 `finalize.json`·`manifest.json`·`agent-work/runtime.json`)을 읽을 수 없거나, 모르는 형식이거나, archive 의 사본끼리 다르다.
+- `RUNTIME_BINDING_MISSING`: 공용 배치의 작업 트리에 피처의 진행 상태는 있는데 `.agent-work/runtime.json` 이 없다.
+
+파일 경로를 사용자에게 보고하고, 사용자가 원래 내용(백업 등)을 되돌린 뒤 같은 명령을 재실행한다. 기록을 새로 만들거나 다른 피처의 것을 복사하지 않는다. 되돌릴 수 없으면 그 피처를 이어 갈지 버릴지 사용자가 정한다. `--new` 는 결속을 바꾸거나 만들지 않으므로 해결이 아니다.
+이관한 프로젝트의 원본에서 `--feature` 없이 실행해 `RUNTIME_BINDING_MISSING` 이 났으면 종전 설치가 원본에 남긴 실행 기록 때문이다 — 피처는 `--feature <id>` 로 시작한다.
+
+### `RUNTIME_BINDING_MISMATCH` — exit 1
+
+피처가 결속된 버전이 아닌 런타임을 직접 실행했다(버전 디렉터리나 프로젝트 사본의 스크립트를 경로로 부른 경우, 또는 같은 피처를 두 버전이 동시에 처음 시작한 경우의 진 쪽). 아무것도 바꾸지 않았고 모델 호출은 0회다. 결속은 바뀌지 않는다.
+
+메시지가 적은 결속 버전의 스크립트를 같은 인자로 실행하거나, 버전을 골라 주는 `feature-skill run --feature <id> …` 를 쓴다. 이 세션이 다른 버전의 문서를 읽고 있었다는 뜻이기도 하므로 `feature-skill entry --feature <id>` 를 다시 실행해 나온 `SKILL.md` 를 읽고 이어 간다.
+
+### `MIGRATION_HELD` — `feature-skill init` exit 2
+
+프로젝트 사본(종전 설치)으로 시작한 피처가 남아 있어 공용 런타임으로의 이관을 미뤘다. 아무것도 바꾸지 않았다. 종전 설치로 기존 피처와 새 피처를 계속 실행할 수 있다.
+
+출력된 피처마다 상태와 이어가는 명령을 사용자에게 보고한다. 보류는 다음 중 하나로 그 상태가 없어졌을 때만 풀린다.
+
+- 종전 설치로 피처를 끝까지 마친다. `DONE` 뒤에는 사용자 승인을 받아 같은 명령에 `--finalize` 를 붙인다.
+- 필요 없는 피처의 worktree 를 사용자가 직접 지운다(`git worktree remove <경로>`). 오케스트레이터가 대신 지우지 않는다.
+
+"진행 중인 피처를 조사하지 못했다" 면 함께 나온 오류의 원인을 고친다. 그 뒤 `feature-skill init` 을 다시 실행한다. 보류를 건너뛰는 옵션은 없고, 종전 피처를 공용 버전에 결속하지 않는다.
+
+### `MIGRATION_INTERRUPTED` — exit 1
+
+종전 설치를 옮기던 `feature-skill init` 이 도중에 끊겨 저널 `.agent-work/migration.json` 이 남아 있다. 종전 설치와 공용 배치 어느 쪽도 완전하지 않으므로 피처를 시작하지 않았다. 모델 호출은 0회다.
+
+그 프로젝트에서 `feature-skill init` 을 다시 실행한다. 최종 검사 전에 끊겼으면 종전 설치로 되돌린 뒤 이관을 처음부터 다시 하고, 검사 뒤였으면 마지막 단계만 마친다. `init` 이 같은 코드로 멈추면 메시지가 적은 원인(옛 파일 자리에 생긴 다른 파일, 이관이 놓은 뒤에 사용자가 고친 파일, 읽을 수 없는 저널 등)을 사용자에게 보고한다. 저널을 지우거나 고치지 않는다. 옛 파일은 `.agent-work/archive/embedded-install/` 아래에 있다.
 
 ## 재개 규칙 — 재개 지점 선택 · 지문 · 체크포인트
 
@@ -497,7 +564,7 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 
 ### `NATIVE_AGENT_RESTART_REQUIRED` — agent 정의를 이 세션이 등록했다는 증거가 없다
 
-`CLAUDE_BACKEND=native` 에서 러너가 native 역할의 agent 정의(`.claude/agents/feature-<역할>.md`)를 이번 실행에 썼거나, 그 정의가 메인 Claude Code 프로세스(`CLAUDE_PID`)보다 나중에 쓰였다. 러너는 요청을 만들지 않고 멈췄다. 피처 시작 때의 확인은 Codex 검증자 같은 유료 호출보다 먼저 한다. 모델 호출은 0회이고, dispatch 할 것도 없다. `PREPARED` 요청이 남아 있으면 그 요청은 그대로 둔다. 합의·리뷰 루프를 단독으로 실행했을 때는 같은 사유가 `NEED_USER` 가 아니라 exit 43 과 `[STOP] NATIVE_AGENT_RESTART_REQUIRED` 줄로 온다. 대응은 같다. detail 이 "정의 파일이 없다" 또는 "내용이 요청 발행 때와 다르다" 면 재시작 전에 정의 복구가 먼저다. 사용자 결정 뒤 요청 발행 때 설정으로 `prepare-agents` 를 실행하거나, 설정 변경이 의도였다면 `discard` 한다(`references/native-agent.md`).
+`CLAUDE_BACKEND=native` 에서 러너가 native 역할의 agent 정의(`.claude/agents/` 의 파일)를 이번 실행에 썼거나, 그 정의가 메인 Claude Code 프로세스(`CLAUDE_PID`)보다 나중에 쓰였다. 러너는 요청을 만들지 않고 멈췄다. 피처 시작 때의 확인은 Codex 검증자 같은 유료 호출보다 먼저 한다. 모델 호출은 0회이고, dispatch 할 것도 없다. `PREPARED` 요청이 남아 있으면 그 요청은 그대로 둔다. 합의·리뷰 루프를 단독으로 실행했을 때는 같은 사유가 `NEED_USER` 가 아니라 exit 43 과 `[STOP] NATIVE_AGENT_RESTART_REQUIRED` 줄로 온다. 대응은 같다. 정의 이름은 공용 런타임에서 `feature-<역할>-<내용 id>`, 프로젝트 사본에서 `feature-<역할>` 이다. detail 이 "정의 파일이 없다" 또는 "내용이 요청 발행 때와 다르다" 면 재시작 전에 정의 복구가 먼저다. 사용자 결정 뒤 요청 발행 때 설정으로 `prepare-agents` 를 실행하거나, 설정 변경이 의도였다면 `discard` 한다(`references/native-agent.md`).
 
 - detail 의 정의 목록을 사용자에게 보여 주고 **Claude Code 세션 재시작(같은 대화 재개)** 을 요청한다. 재시작한 세션에서 같은 명령을 재실행한다. 재시작 없이 다시 돌리면 같은 사유로 멈춘다.
 - 정의 파일을 손으로 고치거나 수정 시각을 바꾸지 않는다. 다른 Agent·`claude -p`·backend 변경으로 대체하지도 않는다. 예방과 판정 근거는 `references/native-agent.md` 의 "agent 정의 사전 준비" 가 기준이다.

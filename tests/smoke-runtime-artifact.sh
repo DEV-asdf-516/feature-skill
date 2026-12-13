@@ -13,9 +13,10 @@
 #   R5 스테이징된 런타임 없이 단독 실행한 스모크는 run-smokes 안내로 실패하고 빌드하지 않음
 #   R7 한 프로세스에서 통과한 뒤 바이너리가 바뀌거나(같은 inode 수정·교체) 실행 권한이 빠지면 다시 검사해 거부하고, runtime_artifact_sha 는 검증한 내용의 sha 만 보고,
 #      runtime_bin 은 검증한 읽기 전용 사본(.runtime-gen-<id>/)을 가리켜 검증 뒤 bin/ 이 교체돼도 검증한 바이트를 실행
+#   R7s 공용 버전 디렉터리(release-manifest.json 이 있음)의 bin/ 은 사본 없이 제자리에서 실행하고, 처음 통과한 뒤의 다른 내용은 그 자체로 유효해도 changed 로 거부해 실행하지 않는다
 #   R6 러너 G0 — 유효한 런타임은 G0 를 지나고(DESIGN_MISSING), manifest 없음·바이너리 없음·한 바이트 변경·실행 권한 없음·다른 arch manifest·
 #      다른 기능 세대를 보고하는 바이너리(새 scripts/ + 옛 바이너리)·다른 세대를 기대하는 scripts/(옛 scripts/ + 새 바이너리)는 모델 호출 0회로
-#      exit 1 ENV_ERROR RUNTIME_ARTIFACT_INVALID(실패한 검사 이름·install.sh 안내), CODEX_APP_SERVER_NODE_BIN 이 없는 경로여도 막히지 않고 node 를 실행하지 않는다
+#      exit 1 ENV_ERROR RUNTIME_ARTIFACT_INVALID(실패한 검사 이름·사본의 복구 방법 안내), CODEX_APP_SERVER_NODE_BIN 이 없는 경로여도 막히지 않고 node 를 실행하지 않는다
 # =============================================================
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -128,12 +129,36 @@ r7="$(FEATURE_SKILL_DIR="$R7_SKILL" bash -c '
   echo OK' _ "$ARTIFACT_LIB")"
 [ "$r7" = OK ] && ok "R7: 같은 프로세스에서 통과 뒤 바뀐 바이너리(sha256)·실행 권한 제거(executable)를 다시 검사해 거부, 되돌리면 통과·검증한 sha 보고, 검증 뒤 bin/ 이 교체돼도 검증한 사본을 실행" || fail "R7: $r7"
 
+# ---- R7s. 같은 재검증의 공용 배치 짝 — 사본(.runtime-gen-*)을 만들지 않는다
+R7S_VERSION="$WORK/r7s-version"; mkdir -p "$R7S_VERSION/bin" && cp -p "$RT"/* "$R7S_VERSION/bin/" && echo '{}' > "$R7S_VERSION/release-manifest.json"
+R7S_SWAP="$(fresh r7s-swap)"; stub "$R7S_SWAP" feature-contract '{"kind":"feature-contract","abi":1,"generation":2}' "\$(touch $WORK/r7s-ran; echo 0)"
+[ "$(verify_detail "$R7S_SWAP")" = OK ] && [ -e "$WORK/r7s-ran" ] || fail "R7s: 전제 — 바꿔 넣을 런타임이 그 자체로 유효하지 않거나 실행 흔적을 남기지 않음: $(verify_detail "$R7S_SWAP")"
+mv "$WORK/r7s-ran" "$WORK/r7s-ran.premise"
+r7s="$(FEATURE_SKILL_DIR="$R7S_VERSION" bash -c '
+  source "$(dirname "$1")/paths.sh"; source "$1"; good="$2"; swap="$3"; d="$FEATURE_SKILL_DIR/bin"
+  runtime_artifact_verify "$d" || { echo "first: $RUNTIME_ARTIFACT_DETAIL"; exit; }
+  [ "$(runtime_bin feature-contract)" = "$d/feature-contract" ] || { echo "runtime_bin: $(runtime_bin feature-contract)"; exit; }
+  runtime_artifact_verify "$d" || { echo "again: $RUNTIME_ARTIFACT_DETAIL"; exit; }
+  expect_refused() { # step check
+    if runtime_artifact_verify "$d"; then echo "$1: passed"; exit; fi
+    case "$RUNTIME_ARTIFACT_DETAIL" in "$2":*) ;; *) echo "$1: $RUNTIME_ARTIFACT_DETAIL"; exit;; esac
+  }
+  chmod -x "$d/feature-contract"; expect_refused chmod executable
+  cp -p "$swap/feature-contract" "$d/"; expect_refused "binary swap" sha256
+  cp -p "$swap/runtime-manifest.json" "$d/"; expect_refused "self-consistent swap" changed
+  cp -p "$good"/* "$d/"
+  runtime_artifact_verify "$d" || { echo "restored: $RUNTIME_ARTIFACT_DETAIL"; exit; }
+  echo OK' _ "$ARTIFACT_LIB" "$RT" "$R7S_SWAP")"
+[ ! -e "$WORK/r7s-ran" ] || fail "R7s: 처음 통과한 뒤 바꿔 넣은 바이너리가 실행됨"
+[ "$r7s" = OK ] && [ -z "$(find "$R7S_VERSION" -name '.runtime-gen-*')" ] \
+  && ok "R7s: 공용 버전 — 제자리 실행·사본 없음, 실행 권한 제거(executable)·교체(sha256)·manifest 까지 맞춘 교체(changed)를 실행 없이 거부, 되돌리면 통과" || fail "R7s: $r7s $(ls -A "$R7S_VERSION")"
+
 # ---- R4. 공급망·추적
 [ -f "$ROOT/rust/Cargo.lock" ] && ! git -C "$ROOT" check-ignore -q rust/Cargo.lock && ok "R4: rust/Cargo.lock 이 있고 무시되지 않음" || fail "R4: rust/Cargo.lock 없음 또는 git 무시"
 grep -qx 'channel = "1.100.1"' "$ROOT/rust/rust-toolchain.toml" && ok "R4: toolchain 고정" || fail "R4: rust-toolchain.toml 의 channel 고정 없음"
 grep -q 'toon-format = { version = "=0.7.0", default-features = false }' "$ROOT/rust/Cargo.toml" && ok "R4: codec crate =0.7.0·기본 기능 끔" || fail "R4: toon-format 고정 선언 없음"
-grep -q 'cargo build --locked --release' "$ROOT/install.sh" && grep -q '"build --locked --release"' "$ROOT/tests/run-smokes.sh" \
-  && ok "R4: install.sh·run-smokes 빌드는 --locked" || fail "R4: --locked 없는 빌드"
+grep -q 'cargo build --locked --release' "$ROOT/.claude/skills/feature/scripts/lib/manage/store.sh" && ! grep -q 'cargo build' "$ROOT/install.sh" && grep -q '"build --locked --release"' "$ROOT/tests/run-smokes.sh" \
+  && ok "R4: 버전 설치(feature-skill update)·run-smokes 빌드는 --locked" || fail "R4: --locked 없는 빌드"
 git -C "$ROOT" check-ignore -q rust/target/release/feature-contract && git -C "$ROOT" check-ignore -q .claude/skills/feature/bin/feature-contract \
   && ok "R4: rust/target·bin/ 은 git 무시" || fail "R4: 빌드 산출물이 git 무시 대상이 아님"
 [ -z "$(git -C "$ROOT" ls-files rust/target .claude/skills/feature/bin)" ] && ok "R4: 바이너리·target 미추적" || fail "R4: 추적되는 빌드 산출물: $(git -C "$ROOT" ls-files rust/target .claude/skills/feature/bin)"
@@ -164,7 +189,7 @@ g0_run() { # → exit, 로그 $WORK/g0/run.log. PATH 앞의 node 는 호출 기�
 g0_reset() { cp -p "$RT"/* "$G0_SKILL/bin/"; chmod +x "$G0_SKILL/bin/feature-contract" "$G0_SKILL/bin/feature-codex-app-server"; cp -p "$ARTIFACT_LIB" "$G0_SKILL/scripts/lib/runtime-artifact.sh"; }
 g0_expect() { # label check-name
   local rc; rc="$(g0_run)"
-  [ "$rc" = 1 ] && grep -q "ENV_ERROR: RUNTIME_ARTIFACT_INVALID: $2: " "$WORK/g0/run.log" && grep -q 'install.sh 를 다시 실행' "$WORK/g0/run.log" \
+  [ "$rc" = 1 ] && grep -q "ENV_ERROR: RUNTIME_ARTIFACT_INVALID: $2: " "$WORK/g0/run.log" && grep -q 'feature-skill init 을 실행하거나, 사본이 나온 커밋의 install.sh 로 사본을 복원한다' "$WORK/g0/run.log" \
     && [ "$(jq -r .reason "$WORK/g0/proj-feature-g0/.agent-work/run-state.json" 2>/dev/null)" = ENV_ERROR ] \
     && ok "R6: $1 → G0 ENV_ERROR RUNTIME_ARTIFACT_INVALID($2)" || fail "R6: $1 — exit $rc, $(grep -m1 'ENV_ERROR' "$WORK/g0/run.log" || tail -3 "$WORK/g0/run.log")"
   g0_reset

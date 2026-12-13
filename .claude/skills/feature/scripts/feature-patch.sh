@@ -14,6 +14,19 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 공용 버전이면 로더가 모듈을 실행하기 전에 버전 전체를 manifest 와 대조한다. 그 검증을 하는 모듈 셋은 읽기 전에 해시부터 본다.
+ENTRY_DIR="$(dirname "$SCRIPT_DIR")"
+if [ -e "$ENTRY_DIR/release-manifest.json" ] || [ -L "$ENTRY_DIR/release-manifest.json" ]; then
+  for _entry_module in paths runtime-artifact release; do
+    _entry_module="$ENTRY_DIR/scripts/lib/$_entry_module.sh"
+    jq -e --arg p "${_entry_module#"$ENTRY_DIR"/}" --arg sha "$({ sha256sum "$_entry_module" || shasum -a 256 "$_entry_module"; } 2>/dev/null | cut -c1-64)" \
+      'any(.files[]; .path == $p and .sha256 == $sha)' "$ENTRY_DIR/release-manifest.json" >/dev/null 2>&1 \
+      || { echo "[FAIL] RUNTIME_VERSION_INVALID: manifest: $_entry_module 이 없거나 release-manifest.json 의 해시와 다르다 (런타임 $ENTRY_DIR) — 설치된 버전이 손상됐다. 아무것도 쓰지 않았고 다른 버전으로 대신하지 않는다" >&2; exit 1; }
+    source "$_entry_module"
+  done
+  unset _entry_module
+  release_entry_verify "$ENTRY_DIR"
+fi
 source "$SCRIPT_DIR/lib/bootstrap.sh"
 source "$SCRIPT_DIR/feature-worktree.sh"
 
@@ -51,6 +64,7 @@ agent_work=""
 locate_rc=0; feature_worktree_locate_existing "$id" || locate_rc=$?
 case "$locate_rc" in
   0)
+    binding_require "$FEATURE_ROOT" || exit 1
     base="$(jq -r '.bootstrap_tree // empty' "$FEATURE_META")"
     [ -n "$base" ] || { echo "[FAIL] $FEATURE_META 에 bootstrap_tree 가 없다 — 기준선(B)을 추측하지 않는다" >&2; exit 1; }
     feat="$(cd "$FEATURE_ROOT" && snapshot_worktree_tree)" || { echo "[FAIL] worktree snapshot 실패: $FEATURE_ROOT" >&2; exit 1; }
@@ -63,6 +77,7 @@ case "$locate_rc" in
     rec="$(feature_finalize_latest_record "$main_root" "$id")" \
       || { echo "[FAIL] feature $id 의 worktree($FEATURE_WORKTREE_PATH)도 finalize 기록($(feature_finalize_archive_dir "$main_root" "$id"))도 없다" >&2; exit 1; }
     archive="$(dirname "$rec")"
+    binding_require "$archive" || exit 1
     [ -s "$archive/feature.patch" ] || { echo "[FAIL] archive 에 feature.patch 가 없거나 비었다: $archive" >&2; exit 1; }
     mkdir -p "$out"
     cp "$archive/feature.patch" "$patch_tmp"

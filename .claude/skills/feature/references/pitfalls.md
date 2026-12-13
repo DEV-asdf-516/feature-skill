@@ -14,12 +14,12 @@
 - 커밋·푸시 플래그는 이 프로젝트 저장소(같은 git common dir — 피처 worktree 포함) 것이다. 커밋·푸시가 든 명령은 `[cd 경로 &&] git … [&& git …]` 형태만 받는다(메시지는 따옴표나 `"$(cat <<'EOF' … EOF)"`). 가드는 작업 경로·맨 앞 `cd`·`git -C` 로 대상 저장소를 정해 다르면 플래그를 남긴 채 막고, 형태 밖(`;`·`||`·`if`·서브셸·`pushd`·`bash -c`·다른 명령 연결)이나 변수·명령 치환이 든 경로·`--git-dir`·`GIT_DIR` 는 대상을 확정할 수 없다며 막는다. 셸 문법 해석을 넓히지 않는다. 다른 저장소의 커밋·푸시는 사용자에게 그 저장소에서 직접 실행할 명령을 주고, 이 저장소가 대상이면 경로를 그대로 적은 단독 명령으로 다시 실행한다. 막힌 뒤 남은 플래그는 지우는 명령을 사용자에게 준다.
 - 수정자가 범위 밖에 scratch 파일이나 `sed -i -E` 백업(`<파일>-E`)을 남기면 `SCOPE_VIOLATION` 이다. 본 파일과 diff 로 부산물인지 확인하고 삭제는 사용자에게 맡긴다.
 - 새 결정을 `decisions.jsonl` 에 직접 append 할 때(`exit-states-resume.md` 의 "사용자 답 기록")는 먼저 원장을 다시 읽는다(러너가 DISPOSITION 을 추가할 수 있다).
-- 가드 동작을 바꾸면 `tests/smoke-bash-guard.sh`(커밋·푸시·저장소 결속·삭제·원복·플래그 소모)와 `tests/install-smoke.sh` 의 훅 항목(설치본의 삭제·대기 가드, codex `worker_guard.sh`)으로 회귀를 확인한다.
+- 가드 동작을 바꾸면 `tests/smoke-bash-guard.sh`(커밋·푸시·저장소 결속·삭제·원복·플래그 소모)와 `tests/install-smoke.sh` 의 훅 항목(프로젝트에 둔 삭제·대기 가드, codex `worker_guard.sh`)으로 회귀를 확인한다.
 
 ## 2. 설정과 설치
 
-- `config.sh` 는 사용자 편집 파일이라 `install.sh` 가 덮어쓰지 않는다. 헬퍼나 판정 로직은 `config.sh` 가 아니라 `scripts/` 나 브리지에 둔다. 그래야 기존 설치가 업데이트만으로 받는다.
-- 새 설정을 도입할 때 미설정 설치와 진행 중 피처가 종전 동작을 유지하게 한다. 기본값이 필요하면 소스 템플릿에 두고 "줄이 없으면 옛 방식" 호환 장치를 되살리지 않는다.
+- 프로젝트 설정 `config.sh` 는 사용자 편집 파일이라 어떤 관리 명령도 고치지 않는다(`init` 은 없을 때만 만든다). 헬퍼나 판정 로직은 `config.sh` 가 아니라 `scripts/` 나 브리지에 둔다. 그래야 모든 프로젝트의 새 피처가 `feature-skill update` 한 번으로 받는다.
+- 새 설정을 도입할 때 그 줄이 없는 프로젝트 설정으로도 종전 동작을 유지하게 한다. 기본값이 필요하면 `scripts/lib/config-defaults.sh` 와 소스 템플릿에 함께 두고(줄이 없다는 사실에 이미 뜻이 있는 설정은 기본값 목록에 넣지 않는다), 필수 설정은 그 파일의 필수 이름 목록에도 더한다. "줄이 없으면 옛 방식" 호환 장치를 되살리지 않는다.
 - 역할 라우터의 빈 값 대체는 native·app_server 이다. legacy 는 명시할 때만 쓰고, 원장의 backend 필드 없음 해석은 옛 기록 해석이라 별개다.
 - 스크립트에서 `"$CLAUDE_BIN"`·`"$CODEX_BIN"` 을 직접 부르지 않는다. 역할 호출 헬퍼를 거치고, 새 역할·플래그는 두 CLI 분기를 함께 추가한다.
 - 설치 확인은 설정된 역할의 CLI 만 본다(`require_role_bins`).
@@ -27,7 +27,11 @@
 - 쉘 문자열에서 `$VAR` 바로 뒤에 한글이 오면 `${VAR}` 로 쓴다. zsh 에서 `$T:path` 는 수식어로 깨지므로 `"${T}:path"` 로 쓴다.
 - macOS bash 3.2 에는 `mapfile` 이 없고, 인자 없는 `eslint --fix` 는 저장소 전체를 고친다.
 - `config.sh` 는 `BASH_SOURCE` 를 쓰므로 zsh 에서 직접 source 하지 말고 `bash -c '...'` 로 감싼다.
-- 러너는 전역 설치본이 아니라 프로젝트 사본(`<저장소>/.claude/skills/feature/scripts/feature-run.sh`)으로 돌린다. 전역본은 `TEST_CMD`·`LINT_CMD` 가 `CHANGE_ME` 인 템플릿이라 고치지 않는다.
+- 러너는 피처가 결속된 버전의 것으로 돌린다: `feature-skill entry` 가 준 `<skill_dir>` 의 스크립트나 `feature-skill run`. `current` 링크 경로로 부르지 않는다(거부된다). 이관이 보류된 프로젝트는 종전대로 그 프로젝트 사본의 러너를 쓴다.
+- 설치된 버전 디렉터리(`~/.local/share/feature-skill/versions/…`)의 파일을 고치지 않는다. 한 글자만 달라도 그 버전에 결속된 모든 프로젝트의 피처가 `RUNTIME_VERSION_INVALID` 로 멈춘다. 런타임을 고치려면 소스 저장소의 `main` 에 커밋하고 `feature-skill update` 를 실행한다(커밋하지 않은 변경은 설치되지 않는다).
+- 버전에 새 파일을 더할 때 직접 실행하는 파일이면 `scripts/lib/release.sh` 의 권한 규칙에, 단독 명령이면 `scripts/feature-skill.sh` 의 exec 목록에, 프로젝트에 두는 템플릿이면 `lib/manage/project.sh` 의 목록에도 넣는다. 빠지면 읽기 전용으로 설치되거나 명령이 거부된다.
+- 피처 진행 중에 런타임을 업데이트해도 그 피처는 바뀌지 않는다. 고친 런타임을 진행 중인 피처에 적용하는 방법은 없다 — 새 피처 id 로 시작하거나, finalize 한 뒤 다시 시작한다. `--new` 도 결속을 유지한다.
+- `FEATURE_SKILL_HOME` 을 쓰면 터미널뿐 아니라 Claude Code 를 띄우는 환경에도 있어야 한다. 훅이 다른 저장소를 보면 dispatch 가 거부된다.
 - 모델·effort·라운드 값은 `config.sh` 가 단일 출처라 메모리·문서에 적지 않는다. 모델 id 철자(점과 하이픈)가 틀리면 API 404 로 `ENV_ERROR` 가 난다.
 - DONE 알림 변수 `NTFY_*` 는 비대화형 zsh 가 읽는 `~/.zshenv` 에 둔다. 알림이 안 오면 러너 로그의 "완료 알림 미설정" 줄과 `zsh -c` 로 변수 유무만 보고 값은 쓰지 않는다.
 - 오케스트레이터가 반드시 읽어야 하는 안내는 stdout 본문이 아니라 `[SKILL REFERENCE]` 한 줄의 경로와 Read 지시로 준다. 본문 전달은 보장되지 않는다.
@@ -46,7 +50,7 @@
 
 - 프롬프트·스키마·검사기 변경 시 `runtime.sh` 의 해당 계약·검사기 버전 규칙을 따른다. 리뷰 검사기만 바꾸면 `REVIEW_CHECKER_VERSION` 을 올리고, 출력 스키마를 바꾸면 회귀 fixture 의 `schema_version` 도 맞춘다.
 - 워커 진입 뒤 impl 재합의가 필요한 범위·unit 변경은 남은 unit 전체에서 필요한 변경을 모아 한 번에 계획하고, `--contract-impact` 로 재실행 영향을 확인해 사용자 결정을 받는다.
-- native 워커·수정자가 도는 동안 프로젝트 스킬 사본을 재설치하지 않는다(`NATIVE_STALE_REQUEST` 로 결과가 버려진다). 걸리면 범위 경로의 `git diff <pre_tree>` 패치를 `.agent-work/notes/` 에 보관하고, 허락 뒤 `ALLOW_RESTORE` 를 따로 만들어 범위 파일만 `git restore --source=<pre_tree> --worktree --` 한 뒤 러너가 준 `discard` 로 재실행한다.
+- 프로젝트 사본이나 러너 사본으로 도는 피처에서는 native 워커·수정자가 도는 동안 사본의 파일을 바꾸지 않는다(`NATIVE_STALE_REQUEST` 로 결과가 버려진다. 공용 버전은 바뀌지 않으므로 `feature-skill update` 는 언제 해도 된다). 걸리면 범위 경로의 `git diff <pre_tree>` 패치를 `.agent-work/notes/` 에 보관하고, 허락 뒤 `ALLOW_RESTORE` 를 따로 만들어 범위 파일만 `git restore --source=<pre_tree> --worktree --` 한 뒤 러너가 준 `discard` 로 재실행한다.
 - 검증자가 local 표현·단순 문구 차이만 blocking 으로 올리면 현재 검증자 계약과 근거로 REJECT 한다. 명시적 material convention 위반이나 구현 불가한 계약 모순을 경미한 표현 차이로 처리하지 않는다.
 - 선택 기능(빠른 검사·unit 검사 등)은 피처 진행 중에 켜거나 끄지 않는다. 설정 여부가 워커 세션 지문에 들어가 다음 호출이 멈춘다.
 - review-gap 워커 결과 재사용은 git tree 비교가 아니라 `doc-gap-resume.json` 의 worker_run 기록으로 판정한다. 식별이 불확실하면 `WORKER_OUTCOME_UNCERTAIN` 으로 멈추고 자동 재호출하지 않는다.
@@ -66,7 +70,8 @@
 
 ## 5. 러너 사본과 셀프 호스팅
 
-- 스킬 저장소 자신을 /feature 로 고칠 때는 전역 설치본과 전역 config 를 바꾸지 않고 러너 사본(`../feature-skill-runner-<sha>`)으로 돌린다.
+- 스킬 저장소 자신을 /feature 로 고칠 때는 이 기기의 공용 런타임을 바꾸지 않고 러너 사본(`../feature-skill-runner-<sha>`)으로 돌린다. 이 저장소의 `.claude/` 는 설치본이 아니라 소스라서 `feature-skill init` 이 거부한다.
+- 관리 명령(`install.sh`·`update`·`init`·`rollback`)을 시험할 때는 `HOME`·`FEATURE_SKILL_HOME`·`CLAUDE_CONFIG_DIR` 을 모두 임시 디렉터리로 돌린다(`tests/shared-layout-fixture.sh` 의 `shared_layout_home`). 실제 홈에 닿으면 `tests/run-smokes.sh` 가 실패로 끝낸다.
 - 러너 사본(git archive)에는 Rust 런타임(`.claude/skills/feature/bin/`, git 무시)이 없어 러너가 G0 에서 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다. 사본을 만든 뒤 사본의 `rust/` 에서 `cargo build --locked --release` 를 하고(cargo·rustc 가 PATH 에 있어야 한다) `bash -c 'source "$1/.claude/skills/feature/scripts/lib/runtime-artifact.sh" && runtime_artifact_stage_build "$1/rust" "$1/.claude/skills/feature/bin"' _ <사본>` 으로 스테이징한다. 이미 검증된 런타임(`tests/run-smokes.sh` 가 스테이징한 bin/)이 같은 소스에서 나왔으면 같은 방식으로 `runtime_artifact_copy <그 bin> <사본>/.claude/skills/feature/bin` 을 불러 복사해도 된다. 이 모듈은 bash 전용이다 — zsh 에서 직접 source 하면 실행 파일 목록이 나뉘지 않아 실패한다.
 - 러너 사본의 TEST 래퍼는 러너가 부르는 환경 그대로 시험하고, 중첩 테스트에 `FEATURE_PROJECT_ROOT` 와 `CLAUDE_PID` 를 물려주지 않는다.
 - 기준선 점검 때 `FEATURE_PROJECT_ROOT` 를 미끼 git 저장소로 export 해 미끼가 비어 있는지 본다.

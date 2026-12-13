@@ -1,8 +1,14 @@
 # native Agent 인계 — exit 42 `NATIVE_AGENT_REQUIRED` / `NATIVE_RESULT_REJECTED`
 
-`config.sh` 의 `CLAUDE_BACKEND="native"` 일 때, 모델 ID 가 `claude*` 인 역할은 `claude -p` 가 아니라 **이 대화형 세션의 네이티브 Agent** 로 실행된다. 역할이 아니라 모델이 정한다(`gpt-*`/`o*`/`codex*` 는 종전대로 codex CLI). Shell 은 Agent 도구를 직접 부를 수 없으므로 러너가 요청을 발행하고 **exit 42** 로 돌아온다. 이 문서는 그때 오케스트레이터가 하는 일의 전부다.
+프로젝트 설정 `config.sh` 의 `CLAUDE_BACKEND="native"` 일 때, 모델 ID 가 `claude*` 인 역할은 `claude -p` 가 아니라 **이 대화형 세션의 네이티브 Agent** 로 실행된다. 역할이 아니라 모델이 정한다(`gpt-*`/`o*`/`codex*` 는 종전대로 codex CLI). Shell 은 Agent 도구를 직접 부를 수 없으므로 러너가 요청을 발행하고 **exit 42** 로 돌아온다. 이 문서는 그때 오케스트레이터가 하는 일의 전부다.
 
-구현: `scripts/native-agent-bridge.sh`(요청·검증·수용), `.claude/hooks/feature_native_agent.sh`(dispatch 검증·프롬프트 주입·실행 확인·원문 캡처), `scripts/native-continuation.sh`(결과 준비 뒤 자동 재개), `.claude/hooks/feature_native_wake.sh`·`feature_continuation_notice.sh`(재개 결과 전달), `agents/feature-<역할>.md`(정의 템플릿).
+구현(`<skill_dir>` 기준): `scripts/native-agent-bridge.sh`(요청·검증·수용), 훅 `feature_native_agent.sh`(dispatch 검증·프롬프트 주입·실행 확인·원문 캡처), `scripts/native-continuation.sh`(결과 준비 뒤 자동 재개), 훅 `feature_native_wake.sh`·`feature_continuation_notice.sh`(재개 결과 전달), `agents/feature-<역할>.md`(정의 템플릿).
+
+**훅 위임(공용 런타임).** `.claude/settings.json` 에 등록된 훅 경로에는 작은 위임 파일이 있고, 훅의 구현은 버전 디렉터리의 `hooks/`·`scripts/hooks/` 에 있다. 위임 파일은 이벤트를 `feature-skill hook` 에 넘기고, 그 명령이 이벤트에 적힌 요청 경로·전사의 요청 줄·이어가기 기록·결과 블록의 worktree 로 피처를 찾아 **그 피처가 결속된 버전의 훅**을 실행한다. 최근 요청 같은 시점으로 추측하지 않는다.
+- 그래서 런타임을 업데이트해도 위임 파일과 훅 등록은 바뀌지 않고, 버전이 다른 피처를 한 세션에서 섞어 진행해도 각자 자기 버전이 처리한다.
+- 요청의 버전을 정하지 못하면 dispatch 는 거부되고 요청은 `PREPARED` 그대로다. 그 밖의 이벤트는 요청 상태를 바꾸지 않고 `hook-trace.jsonl` 에 `RUNTIME_UNRESOLVED` 한 줄과 메시지 하나를 남긴다. 메시지의 코드(`RUNTIME_BINDING_*`·`RUNTIME_VERSION_*`)대로 `references/exit-states-resume.md` 의 절을 따른다.
+- 공용 런타임이 없는 기기에서는 피처 dispatch 만 거부하고 나머지 이벤트는 조용히 지나간다.
+- 프로젝트 사본에서는 `.claude/hooks/` 의 파일이 훅 구현 자체다.
 
 ## 정상 왕복 — exit 42 `NATIVE_AGENT_REQUIRED`
 
@@ -61,11 +67,14 @@
 
 Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는다. 세션 도중에 만들거나 고친 정의는 그 세션이 등록했다는 보장이 없다. 세션 시작 때 `.claude/agents/` 가 없던 프로젝트에서 러너가 정의를 처음 쓴 직후 dispatch 했더니 `Agent type 'feature-…' not found` 로 돌아온 사례가 있다. 그 호출은 PreToolUse 훅이 이미 `DISPATCHING` 으로 기록한 뒤라 실행 여부 불명으로 남고 `discard` 로만 정리된다. 디렉터리가 이미 있던 세션에서 새 정의를 감지하는지는 검증하지 않았다. 그래서 정의는 역할을 처음 부르는 순간이 아니라 미리 만든다.
 
-- **설치 때**: `install.sh` 가 `config.sh` 의 모델·effort 로 native 로 라우팅되는 역할 전부의 정의를 쓴다. 설치기는 `config.sh` 의 문자열로 backend 를 판정하지 않는다. 항상 `prepare-agents` 를 부르고, 그 명령이 로더로 읽은 실제 값(따옴표·`export`·환경 변수 표현식을 평가한 결과)으로 역할마다 판정한다. native 로 라우팅되는 역할이 없으면 아무것도 쓰지 않는다. 이 명령은 대상 프로젝트 루트에서 실행되고, 설치기를 부른 쪽의 `FEATURE_PROJECT_ROOT`·`FEATURE_ORIGIN_ROOT`·`FEATURE_NATIVE_AGENTS_DIR`·`CLAUDE_PID`·`CLAUDE_PROJECT_DIR`·`BASH_ENV` 는 넘겨받지 않는다(다른 프로젝트의 Claude Code 세션에서 설치해도 그 세션의 경로·재시작 판정이 섞이지 않는다). 관리 표식이 없는 같은 이름의 파일은 덮어쓰지 않는다.
-- **설정을 바꾼 뒤·세션을 열기 전에**: `bash .claude/skills/feature/scripts/native-agent-bridge.sh prepare-agents`. 이 명령은 정의 파일만 쓰고 요청·세션 원장·작업 트리는 건드리지 않는다. `TEST_CMD`/`LINT_CMD` 가 `CHANGE_ME` 여도 돈다. 이 명령을 Claude Code 세션 안에서 실행했는데 새로 쓴 정의가 있으면 `[ACTION]` 줄로 그 세션의 재시작을 알린다.
+- **정의의 이름**: 공용 런타임은 `feature-<역할>-<내용 id>.md`(내용 id = 그 버전의 템플릿에 모델·effort 를 채운 내용의 해시 앞 12자리)를 쓰고 파일 이름과 `name` 필드가 같다. 내용이 같으면 버전이 달라도 같은 정의라 새로 등록할 것이 없고, 다르면 다른 파일이라 서로 고쳐 쓰지 않는다. 없을 때만 만든다.
+  더는 쓰지 않는 정의는 `feature-skill status` 가 보여 줄 뿐 지우지 않는다(사용자가 정리한다 — 진행 중인 피처가 쓰는 것은 목록에 나오지 않는다). 프로젝트 사본은 `feature-<역할>.md` 하나를 설정에 맞춰 고쳐 쓴다.
+- **프로젝트를 준비할 때**: `feature-skill init` 이 프로젝트 설정의 모델·effort 로 native 로 라우팅되는 역할 전부의 정의를 쓴다. `init` 은 `config.sh` 의 문자열로 backend 를 판정하지 않는다. 항상 `prepare-agents` 를 부르고, 그 명령이 로더로 읽은 실제 값(따옴표·`export`·환경 변수 표현식을 평가한 결과)으로 역할마다 판정한다. native 로 라우팅되는 역할이 없으면 아무것도 쓰지 않는다. 이 명령은 대상 프로젝트 루트에서 실행되고, `init` 을 부른 쪽의 `FEATURE_PROJECT_ROOT`·`FEATURE_ORIGIN_ROOT`·`FEATURE_NATIVE_AGENTS_DIR`·`CLAUDE_PID`·`CLAUDE_PROJECT_DIR`·`BASH_ENV` 는 넘겨받지 않는다(다른 프로젝트의 Claude Code 세션에서 실행해도 그 세션의 경로·재시작 판정이 섞이지 않는다). 관리 표식이 없는 같은 이름의 파일은 덮어쓰지 않는다.
+- **설정을 바꾼 뒤·세션을 열기 전에**: 원본 저장소에서 `feature-skill exec native-agent-bridge.sh prepare-agents`(기본 버전의 정의). 진행 중인 피처가 다른 버전에 결속돼 있으면 그 피처의 worktree 에서 같은 명령을 한 번 더 실행한다. 프로젝트 사본이면 `bash <skill_dir>/scripts/native-agent-bridge.sh prepare-agents`. 이 명령은 정의 파일만 쓰고 요청·세션 원장·작업 트리는 건드리지 않는다. `TEST_CMD`/`LINT_CMD` 가 `CHANGE_ME` 여도 돈다. 이 명령을 Claude Code 세션 안에서 실행했는데 새로 쓴 정의가 있으면 `[ACTION]` 줄로 그 세션의 재시작을 알린다.
 - **러너의 확인**: 러너는 피처 실행의 첫 모델 호출 전(재개 stage 를 정한 뒤, Codex 검증자 같은 유료 호출보다 먼저)과 요청을 발행하기 직전에 같은 함수로 정의를 맞춰 쓰고 등록 증거를 본다. 증거는 대리 증거다. 정의 파일의 수정 시각이 메인 Claude Code 프로세스(`CLAUDE_PID`)의 시작보다 앞서야 한다. Shell 은 Agent 등록 목록을 볼 수 없다. 이번 실행이 정의를 썼거나, 정의가 그 프로세스보다 나중에 쓰였으면 **요청을 만들지 않고** `NATIVE_AGENT_RESTART_REQUIRED` 로 멈춘다. 처리되지 않은 요청이 `PREPARED` 면 그 요청의 정의만 보고, 요청은 `PREPARED` 그대로 둔다. 같은 호출 지점의 재실행이 `PREPARED` 요청의 dispatch 를 다시 안내하기 직전에도 같은 확인을 한다. 그래서 합의·리뷰 루프를 `feature-run.sh` 없이 단독으로 실행해도 게이트를 받는다(그때는 러너가 `NEED_USER` 로 바꾸지 않으므로 exit 43 과 `[STOP] NATIVE_AGENT_RESTART_REQUIRED` 줄로 끝난다). `DISPATCHING` 이후 상태면 이 확인을 하지 않는다. 그 Agent 가 돌고 있을 수 있어서다. `CLAUDE_PID` 가 없거나 그 프로세스를 볼 수 없으면(터미널 단독 실행) 판정하지 않고 종전대로 진행한다.
 - **PREPARED 요청의 정의가 없거나 다를 때**: `PREPARED` 요청이 가리키는 정의 파일이 없거나 내용이 요청 발행 때(`agent_definition_sha256`)와 다르면, `CLAUDE_PID` 와 상관없이 같은 사유로 멈춘다. 없는 정의로 dispatch 하면 `DISPATCHING` 에 갇히고, 다른 정의로 dispatch 하면 Agent 가 다 돈 뒤 수용 단계에서 거부되기 때문이다. 러너는 이때 정의를 쓰지 않고, 요청은 `PREPARED` 그대로 둔다. 복구는 사용자 결정 뒤에 한다. `config.sh` 의 모델·effort 를 요청 발행 때 값으로 둔 채 `prepare-agents` 를 실행하면 같은 정의가 나온다. 그다음 세션을 재시작하고 재실행한다. 설정 변경이 의도였다면 `discard` 한다.
-- **대리 증거의 한계**: 정의는 러너·`prepare-agents`·`install.sh` 만 쓴다는 전제다. 세션 시작 뒤에 정의 파일을 수정 시각을 보존한 채 옮기거나 복원하면(`mv`·`cp -p`·백업 복원) 게이트를 통과한다. 정의 파일은 손으로 옮기거나 복원하지 않는다.
+- **업데이트·rollback 뒤**: 두 명령은 정의를 만들지 않는다. 새 버전의 역할 템플릿이 달라졌으면 새 피처의 첫 실행이 정의를 쓰고 `NATIVE_AGENT_RESTART_REQUIRED` 로 한 번 멈춘다. 미리 하려면 업데이트 뒤 프로젝트에서 `prepare-agents` 나 `feature-skill init` 을 실행하고 세션을 재시작한다. 템플릿과 설정이 같으면 재시작이 필요 없다.
+- **대리 증거의 한계**: 정의는 러너·`prepare-agents`·`feature-skill init` 만 쓴다는 전제다. 세션 시작 뒤에 정의 파일을 수정 시각을 보존한 채 옮기거나 복원하면(`mv`·`cp -p`·백업 복원) 게이트를 통과한다. 정의 파일은 손으로 옮기거나 복원하지 않는다.
 
 `NATIVE_AGENT_RESTART_REQUIRED` 를 받으면 detail 의 정의 목록을 사용자에게 보여 주고 **Claude Code 세션을 다시 시작(같은 대화 재개 — CLI 는 `claude --continue`/`--resume`)해 달라고 요청**한다. 재시작한 세션에서 같은 `feature-run.sh` 명령을 재실행한다. 정의는 이미 디스크에 있으므로 설정을 바꾸지 않았다면 다시 쓰지 않고 통과한다. 다음은 하지 않는다.
 - 재시작 없이 같은 명령을 다시 돌리지 않는다. 같은 사유로 다시 멈출 뿐이다.
@@ -78,7 +87,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 1. detail 의 거부 사유(거부한 훅의 문구 그대로)를 **사용자에게 보고하고 멈춘다.** 같은 원인이면 다시 보내도 같은 거부가 난다 — 반복하지 않는다.
 2. 거부한 훅을 끄거나 우회하지 않는다. 다른 Agent 종류·다른 모델·`claude -p` 로 대체하지 않는다. `config.sh` 의 모델을 스스로 바꾸지 않는다.
 3. 사용자가 정한 뒤, 피처 worktree 루트에서 둘 중 하나를 실행한다(러너가 낸 복구 명령은 `cd <그 요청의 프로젝트 루트> && bash …` 형태다 — 그대로 쓴다).
-   - 프로젝트 루트 선택: `FEATURE_PROJECT_ROOT` 가 있으면 그 경로(상대 경로면 실행한 디렉터리 기준의 절대 경로로 확정한다), 없으면 **현재 디렉터리가 속한 git worktree 의 루트**다 — 그 worktree 가 스킬이 설치된 저장소와 같은 저장소(git common dir 일치)일 때만이다. 다른 저장소·git 밖에서는 멈춘다(설치 저장소의 `.agent-work` 로 넘어가지 않는다). 스크립트 경로는 상대·절대 어느 쪽이어도 같다. 다른 worktree 의 요청은 찾지 않는다 — 그 worktree 의 요청 id 가 아니면 '요청 ID 불일치'로 거부한다. agent 정의 위치(원본 저장소의 `.claude/agents/`)는 이 선택과 무관하다.
+   - 프로젝트 루트 선택: `FEATURE_PROJECT_ROOT` 가 있으면 그 경로(상대 경로면 실행한 디렉터리 기준의 절대 경로로 확정한다), 없으면 **현재 디렉터리가 속한 git worktree 의 루트**다 — 프로젝트 사본에서는 그 worktree 가 사본이 든 저장소와 같은 저장소(git common dir 일치)일 때만이고, 공용 런타임에서는 기록된 원본과 같은 저장소여야 한다(`PROJECT_PATH_INVALID`). 다른 저장소·git 밖에서는 멈춘다(다른 저장소의 `.agent-work` 로 넘어가지 않는다). 스크립트 경로는 상대·절대 어느 쪽이어도 같다. 다른 worktree 의 요청은 찾지 않는다 — 그 worktree 의 요청 id 가 아니면 '요청 ID 불일치'로 거부한다. agent 정의 위치(원본 저장소의 `.claude/agents/`)는 이 선택과 무관하다.
    - 거부 원인이 해소됐다(사용자가 훅·설정을 고쳤다) → `bash <skill_dir>/scripts/native-agent-bridge.sh redispatch <request_id>`. 거부가 메인 전사에서 확인되고 작업 트리·원본 저장소가 요청 발행 시점 그대로일 때만, 그 시도를 `dispatch_history` 로 옮기고 **같은 요청**을 `PREPARED` 로 되돌린다(같은 id·payload·`session_intent` — 새 Agent 로 바뀌지 않는다). 그 뒤 같은 dispatch 한 줄을 한 번 보낸다.
    - 요청을 버린다(예: 사용자가 그 역할의 모델을 바꾸기로 했다) → `discard <request_id>` 뒤 설정을 바꾸고 재실행한다.
 4. 거부가 확인되지 않은 요청에는 `redispatch` 가 거부된다(실행됐을 수 있다). 거부 증거는 그 dispatch 의 `tool_use_id` 에 결속된 것만 쓴다 — 전사 레코드 하나에 도구 결과가 여럿이면 그 레코드의 거부 정보(`toolDenialKind`·`permissionDecision`)가 다른 도구 호출의 것일 수 있으므로 거부로 보지 않는다(`UNKNOWN`). 남은 수단은 사용자 결정 뒤의 `discard` 뿐이다.
@@ -100,6 +109,8 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 | `NATIVE_DISPATCH_DENIED` | dispatch 가 실행 전에 거부됐다(다른 PreToolUse 훅·권한 규칙·사용자 거절). Agent 는 실행되지 않았고 요청 state 는 `DISPATCHING` 그대로다 — 위 "`NATIVE_DISPATCH_DENIED`" 절차를 따른다 |
 | `NATIVE_PENDING_MISMATCH` | 처리되지 않은 요청이 남았는데 러너가 다른 호출 지점에 도달했다(그 사이 문서·설정·체크포인트가 바뀜) |
 
+`NATIVE_STALE_REQUEST` 의 "스킬이 바뀌었다"는 프로젝트 사본의 파일이 바뀐 경우다. 공용 런타임의 버전은 바뀌지 않으므로 `feature-skill update` 나 `rollback` 이 대기 중인 요청을 낡게 만들지 않는다.
+
 복구는 사용자가 정한다(`NATIVE_DISPATCH_DENIED` 의 재시도는 `redispatch` — 위 절). 요청을 버리고 같은 호출 지점에서 새 요청을 받으려면, 사용자 승인 뒤 **피처 worktree 루트에서** `bash <skill_dir>/scripts/native-agent-bridge.sh discard <request_id>` 를 실행한다 — 작업 트리가 요청의 호출 전 tree 와 같을 때만 치운다. Agent 가 남긴 변경이 있으면 거부하므로, 변경을 유지할지 되돌릴지 사용자가 먼저 정한다(자동 원복 없음).
 
 ## 경고 `NATIVE_ORIGIN_CHANGED` (중단 아님)
@@ -113,7 +124,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 - `NATIVE_PARENT_SESSION_LOST`: 재개할 Agent 가 다른 메인 세션에 결속돼 있다(`/clear`·새 세션). 원래 세션을 재개(`claude --resume`)해 재실행하거나 사용자가 재시작 방식을 정한다. 새 Agent 를 조용히 만들지 않는다.
 - `NATIVE_PENDING_CONTRACT_STALE`: 처리되지 않은 native 워커 요청이 있는데 계약·원장·요청 출처가 바뀌어 design·impl 합의가 무효다. 요청은 그대로 두고 멈췄다(재합의 우회 없음). 대응은 `references/exit-states-resume.md` 의 같은 절이다.
 - `NATIVE_MODEL_OVERRIDE` / `NATIVE_EFFORT_OVERRIDE`: `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`·`CLAUDE_CODE_EFFORT_LEVEL` 이 정의의 모델·effort 를 덮는다. 해제하고 메인 세션을 다시 시작한다.
-- `NATIVE_AGENT_DEFINITION_CONFLICT`: `.claude/agents/feature-<역할>.md` 가 사용자 파일이다(관리 표식 없음). 러너는 덮어쓰지 않는다.
+- `NATIVE_AGENT_DEFINITION_CONFLICT`: `.claude/agents/` 의 그 정의 파일이 사용자 파일이거나(관리 표식 없음), 공용 런타임에서 내용이 이름의 내용 id 가 가리키는 것과 다르다. 러너는 덮어쓰지 않는다. 사용자가 그 파일을 다른 이름으로 옮기거나 지운 뒤 재실행한다.
 - Agent 종류를 찾지 못함(`Agent type 'feature-…' not found`): 세션이 시작할 때 없던 정의다. 예방은 위 "agent 정의 사전 준비"가 맡는다. `CLAUDE_PID` 를 볼 수 있는 러너는 등록 증거가 없는 정의로 요청을 만들지 않는다. 그래서 이 오류는 주로 터미널 단독 실행이 발행한 요청이나 이 기능 이전에 발행된 요청에서 난다. 이 오류가 돌아오면 다시 보내지 말고 같은 러너 명령을 재실행해 요청 state 를 확인한다. 안내는 state 에 따라 다르다. 우리 PreToolUse 훅이 정상 등록돼 있으면 시도가 먼저 기록되므로 보통 `DISPATCHING` 쪽이다.
   - `PREPARED` 그대로(PreToolUse 훅이 그 호출을 기록하지 않았다): Claude Code 세션을 재시작(같은 대화 재개)한 뒤 그 dispatch 를 한 번 보낸다(기존 1회 dispatch 계약 그대로).
   - `DISPATCHING`(훅이 시도를 기록했다): 실행 전 거부가 증명되지 않는다. 러너는 이 오류를 알려진 거부 종류(`toolDenialKind`)가 함께 있어도 `UNKNOWN` 으로 판정하고 exit 42 로 대기한다(`NATIVE_DISPATCH_DENIED` 가 아니다). 세션을 재시작한 뒤에도 그 요청을 다시 dispatch 하지 않고, `redispatch` 는 거부 증거가 없어 거절된다. 모델이 실행됐는지(진행 중인 Agent·작업 트리 변경)를 사용자와 확인하고, 사용자 결정 뒤 `discard` 로만 정리한다(작업 트리가 호출 전 tree 와 같아야 하며 "거부가 확인되지 않았다" 경고가 붙는다). 자동 재호출·자동 fresh·CLI 대체는 없다. `discard` 뒤에는 Claude Code 세션을 다시 시작한 다음 재실행한다. 정의는 이미 디스크에 있으므로 새 세션이 시작할 때 읽는다.
@@ -123,7 +134,7 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 ## 전제와 한계
 
 - 러너는 이 대화형 세션의 Bash 에서 실행한다. 터미널에서 단독 실행하면 요청만 발행하고 exit 42 로 끝난다 — 그 요청은 대화형 세션이 dispatch 해야 한다.
-- 자동 재개의 한계: 깨우기는 Claude Code 의 `asyncRewake`(exit 2 가 유휴 세션을 깨운다 — 2.1.337 문서 기준)에 기댄다. 연속 깨우기 상한(8회)·훅 timeout 강제는 Claude Code 의 동작이고, 실제 유휴 부모 세션 깨우기는 무과금 스모크로 증명하지 않았다(미검증). 새 훅은 세션 시작 때 등록되므로 설치 뒤 Claude Code 세션을 다시 시작해야 깨우기가 동작한다 — 그 전에는 다음 입력 알림만 남는다. 호스트·Claude 프로세스가 모두 끝난 상태에서 즉시 재개를 보장하지 않는다(`OWNER_SESSION_GONE` 으로 멈추고 요청을 보존한다).
+- 자동 재개의 한계: 깨우기는 Claude Code 의 `asyncRewake`(exit 2 가 유휴 세션을 깨운다 — 2.1.337 문서 기준)에 기댄다. 연속 깨우기 상한(8회)·훅 timeout 강제는 Claude Code 의 동작이고, 실제 유휴 부모 세션 깨우기는 무과금 스모크로 증명하지 않았다(미검증). 훅은 세션 시작 때 등록되므로 `feature-skill init` 뒤 Claude Code 세션을 다시 시작해야 깨우기가 동작한다 — 그 전에는 다음 입력 알림만 남는다. 호스트·Claude 프로세스가 모두 끝난 상태에서 즉시 재개를 보장하지 않는다(`OWNER_SESSION_GONE` 으로 멈추고 요청을 보존한다).
 - Agent 의 작업 디렉터리는 이 세션의 cwd 다(피처 worktree 가 아닐 수 있다). payload 가 `worktree_root` 절대 경로와 "상대 경로는 worktree_root 기준" 을 전달하고, 범위 위반은 기존 Shell 게이트와 원본 저장소 상태 대조가 사후에 잡는다. 이 세션이 그 worktree 를 읽고 쓸 수 없으면(`--add-dir`/`/add-dir` 미설정) Agent 가 유효한 결과를 내지 못한다.
 - 비용: native subagent 는 비용을 보고하지 않는다. usage 행은 전사에서 관측한 토큰(`usage_observation_status: transcript` — 미관측이 아니다)을 담고, 금액은 그 토큰을 Claude API 표준 요금(`scripts/lib/telemetry.sh` 의 `claude_model_pricing`, `pricing_basis` 에 조회 날짜)으로 환산한 **추정치**(`cost_kind: estimated`)다 — 입력·캐시 읽기·캐시 쓰기(5분/1시간 TTL 별 단가)·출력. 구독 사용량이나 실제 청구액이 아니다(구독 한도는 그대로 소모된다).
 - 거부된 실행의 사용량: 출처 결속 검사(캡처·request id·프롬프트 해시·worktree·role/session·agent 종류·소유 세션·agent id)를 통과한 뒤 결과 수용 검사(관측 모델·effort, `NATIVE_STALE_REQUEST`, `NATIVE_READONLY_VIOLATION`)에서 거부되면, 요청을 `REJECTED` 로 표시하기 전에 그 실행의 usage 행을 `success: false`·`exit_code: 43`·`usage_error` 에 거부 코드로 남긴다. 관측 모델이 하나가 아니면 비용은 `unknown` 이다. 출처 결속에서 거부된 요청과 이미 `REJECTED` 인 요청의 재실행은 행을 쓰지 않는다. 같은 `invocation_id`·같은 `success` 의 행이 이미 같거나 더 완전한 관측으로 있으면 다시 쓰지 않는다.

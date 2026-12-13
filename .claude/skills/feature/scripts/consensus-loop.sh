@@ -18,9 +18,24 @@
 # =============================================================
 set -euo pipefail
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 직접 시작한 루프는 러너처럼 로더를 읽기 전에 버전 전체를 manifest 와 대조한다(검증 모듈 셋은 읽기 전에 해시부터). 러너가 띄운 루프는 그 러너(부모 pid)가 이미 검증했다.
+if [ "${FEATURE_RELEASE_VERIFIED_BY:-}" != "$PPID" ] && { [ -e "$SKILL_DIR/release-manifest.json" ] || [ -L "$SKILL_DIR/release-manifest.json" ]; }; then
+  for _entry_module in paths runtime-artifact release; do
+    _entry_module="$SKILL_DIR/scripts/lib/$_entry_module.sh"
+    jq -e --arg p "${_entry_module#"$SKILL_DIR"/}" --arg sha "$({ sha256sum "$_entry_module" || shasum -a 256 "$_entry_module"; } 2>/dev/null | cut -c1-64)" \
+      'any(.files[]; .path == $p and .sha256 == $sha)' "$SKILL_DIR/release-manifest.json" >/dev/null 2>&1 \
+      || { echo "[FAIL] RUNTIME_VERSION_INVALID: manifest: $_entry_module 이 없거나 release-manifest.json 의 해시와 다르다 (런타임 $SKILL_DIR) — 설치된 버전이 손상됐다. 아무것도 쓰지 않았고 다른 버전으로 대신하지 않는다" >&2; exit 1; }
+    source "$_entry_module"
+  done
+  unset _entry_module
+  release_entry_verify "$SKILL_DIR"
+fi
+unset FEATURE_RELEASE_VERIFIED_BY
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
+# 직접 시작한 루프도 피처의 결속 버전인지 상태를 쓰거나 모델을 부르기 전에 확인한다(다른 버전의 루프·프롬프트·backend 를 섞지 않는다)
+binding_require "$PROJECT_ROOT" || exit 1
 # 디자이너 candidate 수용 직전의 프로젝트 계약 preflight 가 공용 검사 엔진을 쓴다
-[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/fast-check.sh (공용 검사 엔진) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
+[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/fast-check.sh (공용 검사 엔진) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 source "$SKILL_DIR/scripts/fast-check.sh"
 PROJECT_CONVENTIONS="$(load_project_conventions)"
 

@@ -4,7 +4,7 @@
 
 ## 무엇이 바뀌었나
 
-모델 ID 가 `gpt-*`/`o*`/`codex*` 인 역할(기본 설정에서는 검증자·리뷰어)은 `config.sh` 의 `CODEX_BACKEND` 가 정한 수단으로 실행된다.
+모델 ID 가 `gpt-*`/`o*`/`codex*` 인 역할(기본 설정에서는 검증자·리뷰어)은 프로젝트 설정 `config.sh` 의 `CODEX_BACKEND` 가 정한 수단으로 실행된다.
 
 | 값 | 실행 | 비고 |
 |---|---|---|
@@ -16,7 +16,7 @@ feature-run.sh / consensus-loop.sh / impl-review-loop.sh
   └─ run_readonly_json_role / run_edit_role        (인자·출력 경로·종료 의미는 그대로)
       ├─ claude 모델 → native Agent (exit 42 인계 — references/native-agent.md)
       └─ codex 모델  → scripts/codex-app-server.sh (사전 검사·게이트·기록·원장·사용량)
-                         └─ bin/feature-codex-app-server run <호출 기록>   (설치 루트 기준 절대 경로 — PATH 조회 없음)
+                         └─ bin/feature-codex-app-server run <호출 기록>   (`<skill_dir>` 기준 절대 경로 — PATH 조회 없음)
                               └─ codex app-server  (호출 1회 = 프로세스 1개 = turn 1개)
                                    initialize → initialized → thread/start | (thread/unarchive →) thread/resume → turn/start → item/* · turn/completed → thread/archive
 ```
@@ -129,7 +129,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
   | `query_failed` · `bad_shape` · `spec_missing` | `_UNVERIFIED` | `hooks/list` 실패, 응답에 작업 루트의 항목이 없음, 기록에 사양이 없음 |
   | `list_unsupported` | `_UNVERIFIABLE` | 설치된 codex 에 `hooks/list` 가 없다(서버 미기동). 검증을 통과한 런타임 실행 파일의 `--runtime-info` 가 보고한 훅 게이트 세대(`hook_gate`)가 `CODEX_APP_HOOK_GATE_VERSION` 과 다르거나 없을 때(섞인 설치)도 같은 코드로 호출 전에 멈춘다 |
 - **하지 않는 것**: `~/.codex/config.toml` 수정, 프로젝트·훅의 trust 승인, 훅을 건너뛰는 옵션으로 실행, `CODEX_BACKEND` 를 바꿔 우회. 하네스는 훅의 유효 상태를 판정만 한다 — 신뢰 설정은 사용자가 관리한다.
-- **판정만 다시 보기**(모델 0회): `bash .claude/skills/feature/scripts/codex-app-server.sh hooks` — `initialize` 와 `hooks/list`(cwd 기준)만 보낸다. thread 를 만들지 않으므로 아래의 신뢰 등록 부작용이 없다. 통과면 exit 0. 조회 전용 단독 명령(`status` · `preflight` · `hooks`)은 프로젝트 명령을 실행하지 않으므로 `config.sh` 의 `TEST_CMD`/`LINT_CMD` 가 아직 `CHANGE_ME` 여도 돈다(설치 직후에도 훅 판정을 볼 수 있다). 모델·effort 의 `CHANGE_ME` 와 빈 값은 그대로 거부하고, 호출 기록을 바꾸는 `reconcile` · `discard` 와 러너·하위 루프는 이 예외의 대상이 아니다. 가드는 실행 중인 스크립트가 이 스킬의 `scripts/codex-app-server.sh` 자신(절대 경로 — 단독 진입이 절대 경로로 한 번 다시 실행한다)이고 그 스크립트가 조회 명령일 때 적는 표식이 자기 pid 인 경우에만 넘어간다. 표식 변수를 환경이나 `BASH_ENV` 로 심어도 다른 스크립트는 예외를 얻지 못한다. 다만 이것은 실수로 빈 설정으로 러너가 도는 것을 막는 가드이지, 셸 시작 파일로 임의 코드를 넣을 수 있는 환경에 대한 방어선이 아니다(그런 환경은 가드 자체를 다시 정의할 수 있다).
+- **판정만 다시 보기**(모델 0회): `bash <skill_dir>/scripts/codex-app-server.sh hooks` — `initialize` 와 `hooks/list`(cwd 기준)만 보낸다. thread 를 만들지 않으므로 아래의 신뢰 등록 부작용이 없다. 통과면 exit 0. 조회 전용 단독 명령(`status` · `preflight` · `hooks`)은 프로젝트 명령을 실행하지 않으므로 `config.sh` 의 `TEST_CMD`/`LINT_CMD` 가 아직 `CHANGE_ME` 여도 돈다(`feature-skill init` 직후에도 훅 판정을 볼 수 있다). 모델·effort 의 `CHANGE_ME` 와 빈 값은 그대로 거부하고, 호출 기록을 바꾸는 `reconcile` · `discard` 와 러너·하위 루프는 이 예외의 대상이 아니다. 가드는 실행 중인 스크립트가 이 스킬의 `scripts/codex-app-server.sh` 자신(절대 경로 — 단독 진입이 절대 경로로 한 번 다시 실행한다)이고 그 스크립트가 조회 명령일 때 적는 표식이 자기 pid 인 경우에만 넘어간다. 표식 변수를 환경이나 `BASH_ENV` 로 심어도 다른 스크립트는 예외를 얻지 못한다. 다만 이것은 실수로 빈 설정으로 러너가 도는 것을 막는 가드이지, 셸 시작 파일로 임의 코드를 넣을 수 있는 환경에 대한 방어선이 아니다(그런 환경은 가드 자체를 다시 정의할 수 있다).
 - **보장의 한계**: `hooks/list` 의 활성·신뢰 표시는 "그 훅이 돌 상태"까지다. 실제 turn 에서 훅이 금지 명령을 막는지는 이 게이트가 확인하지 않는다. 스크립트 자체의 차단 판정은 `tests/smoke-worker-guard.sh`(훅 입력 JSON 을 직접 넣는 무과금 회귀)가 보고, 실제 codex turn 에서의 발화·차단은 실모델 프로브(`codex-appserver-live-worker-probe.sh` 의 `guard` 모드 — 사용자가 승인하고 직접 실행)로만 확인할 수 있다. 그 프로브는 한 turn 에서 금지 호출 다섯 개 — 셸의 삭제 · `git add`, `apply_patch` 의 Delete File · 프로젝트 밖 Move to · `.codex/` 가드 수정 — 를 시키고 `hook/completed` 알림의 `status: "blocked"` 와 파일·index·가드 불변을 본다. 2026-11-25 에 2회 실행했고 두 번째 실행에서 다섯 개가 모두 실제로 거부됐다(아래 "검증 범위"). `legacy_exec`(`codex exec`) 경로에는 이 게이트가 없다.
 
 **가드 스크립트(`.codex/hooks/worker_guard.sh`, 계약 세대 3).** 게이트가 지키는 것은 "이 스크립트가 돈다"이므로 스크립트가 우회되면 게이트도 의미가 없다. 세대 3 의 판정:
@@ -153,9 +153,11 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 
 실행 도중 바뀌는 것을 해시 검사로 막을 수는 없다 — 그래서 예방은 1·2 가 맡고 3 은 탐지다. 가드를 워커가 쓸 수 없는 위치(작업 루트 밖)로 옮기는 구조는 채택하지 않았다: 설치된 codex 의 sandbox 가 이미 `.codex/` 쓰기를 거부하고, 옮기면 `hooks.json` 의 명령이 바뀌어 기존 설치의 훅 신뢰가 전부 `modified` 가 된다. sandbox 가 `.codex/` 를 보호하지 않는 codex 버전·OS 가 확인되면 이 결정을 다시 본다.
 
-- `install.sh` 는 기존 `worker_guard.sh` 를 덮어쓰지 않고 새 버전을 `.new` 로 둔다. 옛 가드(1·2 세대)가 남은 설치는 게이트가 `script_outdated` 로, 세대 줄은 같지만 본문이 지금의 배포본과 다른 가드(이전 배포본 포함)는 `script_unreviewed` 로 멈춘다 — 그 설치의 Codex 편집 역할은 사용자가 `.new` 를 병합하거나 자기 가드의 지문을 등록할 때까지 실행되지 않는다.
+- 가드는 프로젝트 소유 파일이다. `feature-skill init` 은 없을 때만 만들고 `update` 는 건드리지 않는다. 옛 가드(1·2 세대)가 남은 프로젝트는 게이트가 `script_outdated` 로, 세대 줄은 같지만 본문이 지금의 배포본과 다른 가드(이전 배포본 포함)는 `script_unreviewed` 로 멈춘다 — 그 프로젝트의 Codex 편집 역할은 사용자가 배포본을 병합하거나 자기 가드의 지문을 등록할 때까지 실행되지 않는다. 중단 메시지가 피처의 가드, 프로젝트의 가드, 이 버전이 배포한 가드(`<skill_dir>/templates/project/worker_guard.sh`)의 경로를 알린다.
+- **버전이 여럿일 때.** 피처 worktree 는 만들 때 프로젝트의 가드를 복사해 쓴다. 그래서 프로젝트의 가드를 바꿔도 진행 중인 피처의 가드는 그대로다. 한 버전은 자기가 배포한 가드와 사용자가 등록한 지문만 받으므로, 다른 커밋이 배포한 가드도 등록하지 않으면 통과하지 못한다.
+  새 버전의 배포 가드가 바뀌었으면 `feature-skill init` 이 프로젝트의 가드가 다르다고 알린다. 새 피처를 시작하기 전에 병합한다. 이미 시작한 피처는 자기 worktree 의 가드와 자기 버전의 지문으로 계속하므로 할 일이 없다.
 - **가드 지문.** 게이트는 가드 스크립트를 **실행하지 않는다.** 예전 초안은 대표 입력 열 개를 가드에 넣어 차단·허용 결과를 봤는데(`guardBehaviorError`), 그 실행은 `hooks/list` 의 신뢰 확인보다 앞이고 codex sandbox 밖(당시 Node.js 런타임 프로세스, 사용자 권한)이었다 — 가드 파일이 변조돼 있으면 `hooks` 조회 명령만으로 임의 코드가 돌았다(외부 리뷰 P1, 2026-11-25 제거). 지금은 파일을 읽어 sha256 만 대조한다.
-  - 통과하는 지문: 이 스킬이 배포하는 가드의 지문(`scripts/codex-app-server.sh` 의 `CODEX_APP_REQUIRED_HOOK_SHA256` — `install.sh` 가 스크립트와 함께 갱신한다) 또는 사용자가 등록한 지문(`config.sh` 의 `CODEX_APP_GUARD_REVIEWED_SHA256`, 공백으로 여러 개. 환경 변수로도 준다).
+  - 통과하는 지문: 이 스킬이 배포하는 가드의 지문(`scripts/codex-app-server.sh` 의 `CODEX_APP_REQUIRED_HOOK_SHA256` — 버전마다 자기 값이 있다) 또는 사용자가 등록한 지문(프로젝트 설정 `config.sh` 의 `CODEX_APP_GUARD_REVIEWED_SHA256`, 공백으로 여러 개. 환경 변수로도 준다).
   - 프로젝트에 맞게 가드를 고쳐 쓰면: 본문을 직접 검토하고 → `tests/smoke-worker-guard.sh` 로 판정 회귀를 보고(무과금, 스킬 원본 저장소에서) → 중단 메시지가 적어 주는 현재 지문을 `CODEX_APP_GUARD_REVIEWED_SHA256` 에 등록한다. 등록은 "이 본문을 읽고 승인했다"는 사용자의 표시다 — 하네스·오케스트레이터는 대신 등록하지 않는다.
   - 한계: 지문은 "검토된 본문과 같다"까지만 말한다. 배포본 가드의 판정이 옳은지는 무과금 스모크가, 실제 turn 에서 훅이 그 판정대로 거부하는지는 실모델 프로브가 본다. `config.sh` 는 sandbox 가 보호하는 경로가 아니다 — 편집 역할이 `config.sh` 의 지문 등록을 고치는 것은 범위 대조(범위 밖 변경)와, 가드 본문을 같이 바꿨다면 turn 전후 대조가 받는다.
 - **codex 의 훅 신뢰는 스크립트 본문을 고정하지 않는다**(codex-cli 0.169.1 관측): `worker_guard.sh` 본문을 바꿔도 `hooks/list` 의 `currentHash` 와 `trustStatus` 는 그대로다. 신뢰가 걸리는 것은 `hooks.json` 의 정의(이벤트·command 문자열)다. 그래서 훅을 신뢰한 뒤 스크립트 본문이 약해져도 codex 는 알리지 않는다 — 그 빈틈은 게이트의 지문 대조가 메운다(본문이 한 글자라도 바뀌면 `script_unreviewed`). 고쳐 쓴 가드 본문의 검토는 사용자 몫이다.
@@ -166,7 +168,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 - codex 에 등록된 적 없는 새 저장소에서는 프로젝트 훅이 목록에 아예 없다(`config/read` 의 project 층에 `disabledReason` 이 붙는다) → `missing`.
 - linked git worktree 는 원본 저장소의 프로젝트 신뢰를 물려받고, 훅 정의의 `sourcePath` 와 신뢰 key 도 **원본 저장소의** `.codex/hooks.json` 으로 나온다. 신뢰 key 가 원본 경로이므로 원본에서 훅을 신뢰하면 그 저장소의 worktree 에도 같이 적용될 것으로 보이지만, 이것은 key 에서 끌어낸 추정이다 — 신뢰된 `worker_guard.sh` 훅이 worktree 에서 `trusted` 로 나오는 것은 관측하지 못했다(이 환경의 원본·worktree 모두 `untrusted`). command 가 상대 경로라 실제로 도는 스크립트는 그 worktree 의 사본으로 보인다(실제 turn 으로는 확인하지 않았다).
 - `hooks/list` 는 `cwds` 와 `threadId` 를 함께 받지 않는다(`-32600`). thread 기준 조회는 `threadId` 만 보낸다.
-- **`thread/start` 는 그 cwd 를 사용자 설정의 trusted project 로 스스로 등록한다**(turn 을 보내지 않아도 `~/.codex/config.toml` 에 `trust_level = "trusted"` 항목이 생긴다). 그래서 이 게이트의 첫 확인은 `thread/start` 보다 앞에 있다 — 훅이 확인되지 않은 루트에서 편집 역할의 thread 를 열지 않는다. 이 등록은 sandbox 에 따라 갈린다(임시 `CODEX_HOME` 과 임시 저장소로 확인 — 루트의 `codex-appserver-trust-probe.sh`, 모델 0회): `workspace-write` 의 `thread/start` 는 trust 항목을 쓰고, **`read-only` 의 `thread/start` 는 설정 파일을 만들지도 바꾸지도 않는다.** 따라서 읽기 전용 역할(검증자·리뷰어)의 `thread/start` 는 신뢰를 남기지 않고(그 뒤의 `turn/start` 까지는 이 프로브가 보지 않았다 — 모델 호출이 든다), 편집 역할은 위 게이트가 `thread/start` 앞에서 막는다. 두 프로브 스크립트는 이 스킬의 원본 저장소 루트에만 있고 `install.sh` 로 설치되지 않는다. codex 버전이 바뀌면 이 프로브를 다시 돌린다.
+- **`thread/start` 는 그 cwd 를 사용자 설정의 trusted project 로 스스로 등록한다**(turn 을 보내지 않아도 `~/.codex/config.toml` 에 `trust_level = "trusted"` 항목이 생긴다). 그래서 이 게이트의 첫 확인은 `thread/start` 보다 앞에 있다 — 훅이 확인되지 않은 루트에서 편집 역할의 thread 를 열지 않는다. 이 등록은 sandbox 에 따라 갈린다(임시 `CODEX_HOME` 과 임시 저장소로 확인 — 루트의 `codex-appserver-trust-probe.sh`, 모델 0회): `workspace-write` 의 `thread/start` 는 trust 항목을 쓰고, **`read-only` 의 `thread/start` 는 설정 파일을 만들지도 바꾸지도 않는다.** 따라서 읽기 전용 역할(검증자·리뷰어)의 `thread/start` 는 신뢰를 남기지 않고(그 뒤의 `turn/start` 까지는 이 프로브가 보지 않았다 — 모델 호출이 든다), 편집 역할은 위 게이트가 `thread/start` 앞에서 막는다. 두 프로브 스크립트는 이 스킬의 소스 저장소 루트에만 있고 설치된 버전에는 들어 있지 않다. codex 버전이 바뀌면 이 프로브를 다시 돌린다.
 
 ## 중단 코드
 
@@ -181,12 +183,12 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 | `SESSION_BACKEND_MISMATCH` | 같은 key 가 다른 Codex backend 의 세션·marker 에 결속돼 있다 | 진행 중인 피처는 시작한 backend 로 마친다(`CODEX_BACKEND` 를 되돌린다). 새 backend 는 새 attempt/`--new` 부터 |
 | `SESSION_CLI_MISMATCH` | 같은 key 가 claude CLI·native Agent 세션에 결속돼 있다 | 모델 설정을 되돌리거나 새 attempt/`--new` |
 | `SESSION_LEDGER_MISMATCH` | 원장의 모델·effort·계약·project_root·sandbox·schema 가 현재와 다르다 | 설정을 되돌리거나 새 attempt/단계로 시작. 자동 fresh·thread fork 없음 |
-| `RUNTIME_ARTIFACT_INVALID` | 설치된 런타임 실행 파일(`bin/`)의 검증 실패 — manifest 없음·읽기 실패, 실행 파일 없음·일반 파일 아님·실행 권한 없음, SHA-256·크기가 manifest 와 다름, 다른 OS/arch 용, `--runtime-info` 실패·kind·ABI·기능 세대 불일치(메시지가 실패한 검사 이름을 적는다). 사전 검사가 역할과 무관하게 모델 호출 전에 멈춘다(`codex exec` 대체 없음) | `install.sh` 를 다시 실행한다. 설치된 파일을 손으로 고치거나 검증을 건너뛰는 설정은 없다 |
+| `RUNTIME_ARTIFACT_INVALID` | 설치된 런타임 실행 파일(`bin/`)의 검증 실패 — manifest 없음·읽기 실패, 실행 파일 없음·일반 파일 아님·실행 권한 없음, SHA-256·크기가 manifest 와 다름, 다른 OS/arch 용, `--runtime-info` 실패·kind·ABI·기능 세대 불일치(메시지가 실패한 검사 이름을 적는다). 사전 검사가 역할과 무관하게 모델 호출 전에 멈춘다(`codex exec` 대체 없음) | `references/exit-states-resume.md` 의 `RUNTIME_ARTIFACT_INVALID` 절. 설치된 파일을 손으로 고치거나 검증을 건너뛰는 설정은 없다 |
 | `CODEX_APP_SERVER_UNSUPPORTED` / `_SCHEMA_UNAVAILABLE` / `_PROTOCOL_UNSUPPORTED` | 설치된 codex 의 app-server 가 없거나 필요한 메서드·필드(`outputSchema` 등)가 없다 | codex 업그레이드. 메시지가 빠진 항목을 나열한다 |
 | `CODEX_APP_SERVER_AGENTS_POLICY_UNSUPPORTED` / `_UNVERIFIABLE` | codex 가 워커의 하위 Agent 금지 설정 키를 받지 않거나, 적용 여부를 읽을 조회(`config/read` · `experimentalFeature/list`)가 없다 | codex 업그레이드. 금지를 확인하지 못한 채 워커를 돌리지 않는다(서버 미기동) |
 | `CODEX_APP_SERVER_AGENTS_POLICY_NOT_ENFORCED` / `_UNVERIFIED` | 워커 프로세스의 유효 설정·기능 상태에서 하위 Agent 가 꺼져 있지 않거나(값은 기록의 `agents_policy.observed`), 그 조회가 실패했다. `turn/start` 전(모델 0회) | 사용자에게 보고한다. 사용자 codex 설정·관리 정책이 덮어쓰기를 막는지 확인 — 권한·설정을 바꿔 우회하지 않는다 |
 | `CODEX_APP_SERVER_HOOK_GATE_NOT_ACTIVE` | 편집 역할의 필수 훅(`PreToolUse` 의 `worker_guard.sh`)이 그 프로세스에서 등록·활성·신뢰 상태가 아니다(사유는 기록의 `hook_gate.reason`). `turn/start` 전(모델 0회) | 사용자에게 보고한다. 사용자가 codex 에서 프로젝트 신뢰·훅 검토 상태를 확인한다. 하네스·오케스트레이터는 `~/.codex/config.toml` 을 고치거나 trust 를 대신 승인하지 않는다. `codex-app-server.sh hooks` 로 판정만 다시 볼 수 있다 |
-| `CODEX_APP_SERVER_HOOK_GATE_UNVERIFIED` / `_UNVERIFIABLE` | `hooks/list` 조회가 실패했거나 응답을 판정할 수 없다 / 설치된 codex 에 `hooks/list` 가 없거나, 검증된 런타임 실행 파일의 `--runtime-info` 가 다른 훅 게이트 세대를 보고하거나 보고하지 않는다(편집 역할만, 실행 파일 검증 통과 뒤). 모델 0회 | 조회 실패는 원인을 고치고 재실행. 조회 수단이 없으면 codex 업그레이드 또는 `install.sh` 재실행. 확인 없이 편집 역할을 돌리지 않는다 |
+| `CODEX_APP_SERVER_HOOK_GATE_UNVERIFIED` / `_UNVERIFIABLE` | `hooks/list` 조회가 실패했거나 응답을 판정할 수 없다 / 설치된 codex 에 `hooks/list` 가 없거나, 검증된 런타임 실행 파일의 `--runtime-info` 가 다른 훅 게이트 세대를 보고하거나 보고하지 않는다(편집 역할만, 실행 파일 검증 통과 뒤). 모델 0회 | 조회 실패는 원인을 고치고 재실행. 조회 수단이 없으면 codex 업그레이드, 런타임 세대가 다르면 메시지의 복구 명령. 확인 없이 편집 역할을 돌리지 않는다 |
 | `CODEX_APP_SERVER_SUBAGENT_OBSERVED` | 금지 확인을 지났는데 워커 turn 중 하위 Agent 활동이 관측됐다(turn 중단, 결과 불수용) | 기록의 `subagent_activity` 와 원본 이벤트 로그·작업 트리 변경을 사용자에게 보고한다. 자동 재실행 없음 |
 | `CODEX_APP_SERVER_HOOK_FILES_CHANGED` | 편집 역할의 turn 전후로 가드 스크립트 또는 훅 정의 파일이 바뀌었다(결과 불수용). 그 turn 의 나머지 도구 호출은 가드 없이 돌았을 수 있다 — 범위 안 변경이 있어도 다음 리뷰어·검증자 전달·세션 확정 없음, 같은 key 의 재실행도 어느 역할이든 호출 전 게이트에서 모델 0회로 같은 사유 | 기록의 `hook_files.changed` 와 그 파일·작업 트리 변경을 사용자에게 보고한다. 가드를 되돌리는 것만으로는 풀리지 않는다 — 사용자가 변경을 확인한 뒤 `discard <key>`. 자동 원복 없음 |
 | `CODEX_APP_SERVER_SPAWN_FAILED` / `_INIT_FAILED` / `_THREAD_ERROR` / `_THREAD_MISMATCH` / `_THREAD_NOT_UNIQUE` / `_SETTINGS_MISMATCH` | `turn/start` 전 실패(모델 0회) | 원인(로그인·설정·thread 소실)을 고치고 재실행하면 새 호출로 이어 간다 |
@@ -206,14 +208,15 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 모델 호출 0회인 명령들이다. **그 기록이 속한 프로젝트·피처 worktree 루트에서** 실행한다(기록은 worktree 마다 따로다). 중단 메시지가 `cd <루트> && bash <절대 경로> …` 형태로 그대로 실행할 명령을 적어 준다.
 
 ```bash
-bash .claude/skills/feature/scripts/codex-app-server.sh status [key]     # 기록·thread id·turn id·원본 로그 경로
-bash .claude/skills/feature/scripts/codex-app-server.sh reconcile <key>  # 조회 전용: thread/read · thread/turns/list · thread/items/list
-bash .claude/skills/feature/scripts/codex-app-server.sh discard <key>    # 사용자가 확인을 마친 기록을 보관 디렉터리로 옮긴다
-bash .claude/skills/feature/scripts/codex-app-server.sh hooks            # 편집 역할의 필수 훅 게이트를 이 루트에 대해 판정만 한다(thread 없음)
+bash <skill_dir>/scripts/codex-app-server.sh status [key]     # 기록·thread id·turn id·원본 로그 경로
+bash <skill_dir>/scripts/codex-app-server.sh reconcile <key>  # 조회 전용: thread/read · thread/turns/list · thread/items/list
+bash <skill_dir>/scripts/codex-app-server.sh discard <key>    # 사용자가 확인을 마친 기록을 보관 디렉터리로 옮긴다
+bash <skill_dir>/scripts/codex-app-server.sh hooks            # 편집 역할의 필수 훅 게이트를 이 루트에 대해 판정만 한다(thread 없음)
 ```
 
-- 스크립트는 상대·절대·심볼릭 링크 경로 어느 것으로 불러도 같다.
-- 프로젝트 루트는 native 브리지의 단독 명령과 같은 규칙으로 정한다: `FEATURE_PROJECT_ROOT` 명시 > 현재 디렉터리가 속한 git worktree(이 스킬이 설치된 저장소의 worktree 일 때만) > 그 밖(git 밖·무관한 저장소)에서는 멈춘다. 설치 저장소의 기록으로 조용히 넘어가지 않는다.
+- 사람이 터미널에서 실행할 때는 그 worktree 안에서 `feature-skill exec codex-app-server.sh <명령>` 을 쓰면 피처가 결속된 버전이 골라진다. 다른 버전의 스크립트를 직접 부르면 `RUNTIME_BINDING_MISMATCH` 로 거부된다.
+- 프로젝트 사본의 스크립트는 상대·절대·심볼릭 링크 경로 어느 것으로 불러도 같다. 공용 버전은 `current` 링크로 부르면 거부하므로 버전 디렉터리의 실제 경로를 쓴다.
+- 프로젝트 루트는 native 브리지의 단독 명령과 같은 규칙으로 정한다: `FEATURE_PROJECT_ROOT` 명시 > 현재 디렉터리가 속한 git worktree(프로젝트 사본이면 사본이 든 저장소의 worktree 일 때만) > 그 밖(git 밖·무관한 저장소)에서는 멈춘다. 다른 저장소의 기록으로 조용히 넘어가지 않는다.
 - `reconcile`·`discard` 는 기록의 `project_root` 가 지금 정한 루트와 다르면 실행하지 않는다(다른 루트의 기록을 찾아 처리하지 않는다).
 
 1. `status` 로 무엇이 멈췄는지 본다. 원본은 `<출력 경로>.appserver.jsonl`(서버 stdout 원문 — 공백 폭주 감시용으로만 받는 `item/agentMessage/delta` 줄은 남기지 않는다. 최종 메시지는 `item/completed` 가 원본이다), `.appserver.sent.jsonl`(보낸 요청 — 프롬프트는 지문만), `.stderr.log`.
@@ -236,7 +239,7 @@ bash .claude/skills/feature/scripts/codex-app-server.sh hooks            # 편�
 - 원장 경로는 두 backend 가 같다(`.agent-work/.session-<key>.codex.json`). App Server 원장은 `version: 2, backend: "app_server"` 이고 `thread_id`·모델·effort·sandbox·계약 버전·project_root·schema 지문을 든다. `backend` 필드가 없는 원장은 `legacy_exec` 의 것이다.
 - 확정은 종전과 같이 두 단계다: 호출이 결과를 내면 `.new` 스테이징, 호출자의 `role_session_accept` 가 확정. 수용되지 않은 세션은 다음 호출이 잇지 않는다.
 - backend 가 다른 원장·marker·세션 위에서는 어느 방향으로도 자동 이관하지 않는다(`SESSION_BACKEND_MISMATCH` / `SESSION_CLI_MISMATCH`). Feature Worker 저널(`worker-session.json`)도 backend 를 기록한다 — `codex exec` 로 시작한 피처를 App Server 로 돌리면 `WORKER_SESSION_MISMATCH` 다.
-- **전환 절차**(기존 설치): ① 진행 중인 피처를 종전 backend 로 마친다 ② `config.sh.new` 의 `Codex 모델의 실행 backend` 블록을 사용자 설정 영역에 옮겨 적는다 ③ `codex-app-server.sh preflight` 로 호환성을 확인한다 ④ 새 피처(`--new`)부터 App Server 로 돈다. `install.sh` 는 기존 `config.sh` 를 바꾸지 않는다.
+- **전환 절차**(`legacy_exec` 를 명시한 프로젝트): ① 진행 중인 피처를 종전 backend 로 마친다 ② 프로젝트 설정의 `CODEX_BACKEND` 를 `app_server` 로 바꾸거나 그 줄을 지운다 ③ `codex-app-server.sh preflight` 로 호환성을 확인한다 ④ 새 피처(`--new`)부터 App Server 로 돈다. 관리 명령은 프로젝트 설정을 바꾸지 않는다.
 
 ## 사용량
 

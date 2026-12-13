@@ -22,9 +22,13 @@ now_e="$(date +%s)"
 alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 out=""
 mode="${FEATURE_DELIVERY_MODE:-envelope}"
+# 공용 버전의 훅은 자기 버전이 만든 기록만 다룬다 — 다른 버전의 기록은 그 버전의 이 훅이 낸다(scripts/feature-skill.sh hook)
+runtime_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"; runtime_id=""
+[ ! -f "$runtime_dir/release-manifest.json" ] || runtime_id="$(basename "$runtime_dir")"
 for p in "$idx"/*.path; do
   [ -f "$p" ] || continue
   rec="$(head -1 "$p")"; [ -f "$rec" ] || continue
+  [ -z "$runtime_id" ] || [ "$(jq -r '.runtime_id // ""' "$rec" 2>/dev/null)" = "$runtime_id" ] || continue
   phase="$(jq -r '.phase // ""' "$rec" 2>/dev/null)" || continue
   gen="$(jq -r '.generation // ""' "$rec")"
   notice_file="${rec%.json}.notice.json"; wake_file="${rec%.json}.wake.json"

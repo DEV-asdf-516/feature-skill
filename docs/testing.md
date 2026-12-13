@@ -2,7 +2,14 @@
 
 ```bash
 bash tests/run-smokes.sh             # 무과금 스모크 전체를 병렬로(-j N, 이름 패턴 인자 가능). 시작할 때 rust/ 의 cargo fmt·clippy·test·release 빌드를 한 번 하고 런타임을 bin/ 에 스테이징한다(테스트에는 cargo 와, 가짜 App Server·기준 JS 용 node 가 필요하다). LLM 호출 없음
-bash tests/install-smoke.sh          # 설치·러너·훅 연결. LLM 호출 없음
+bash tests/run-smokes.sh install-smoke          # 첫 설치(install.sh — 실패·반복·실제 cargo 빌드 1회), init 의 훅 등록 검사, 러너·훅·가드, 문서의 크기·절·명령 검사. LLM 호출 없음
+bash tests/run-smokes.sh smoke-version-store    # feature-skill update·rollback·status: 실패·강제 종료·동시 실행에서 기본 버전 보존, 손상된 버전, 진입 문서. LLM 호출 없음
+bash tests/run-smokes.sh smoke-shared-layout    # 버전 디렉터리에서 실행: 경로 확정, 설정 우선순위, manifest 검증, 실행 파일 재검증, 쓰기 없음. LLM 호출 없음
+bash tests/run-smokes.sh smoke-feature-binding  # 피처의 버전 결속과 entry·run·exec 의 선택: 동시 시작, 업데이트 경합, 실패 코드, archive. LLM 호출 없음
+bash tests/run-smokes.sh smoke-hook-delegation  # 위임 훅: 두 버전·두 저장소의 이벤트를 섞어도 결속된 버전이 처리, 정하지 못하면 dispatch 거부. LLM 호출 없음
+bash tests/run-smokes.sh smoke-project-init     # init(없는 파일만 생성, 재실행 무변경, 두 저장소의 독립)과 status 의 프로젝트 부분. LLM 호출 없음
+bash tests/run-smokes.sh smoke-install-migration # 종전 설치의 이관: 고친 파일·설정 차이·보류·단계마다 실패와 강제 종료 뒤 복구. LLM 호출 없음
+bash tests/run-smokes.sh smoke-shared-pipeline  # 공용 배치 종단: 진행 중에 업데이트해도 프로젝트 사본·단일 버전 실행과 단계·호출 수·거부가 같다(App Server turn, native 인계와 자동 재개, 검사 위반, 범위 밖 변경, 승인 뒤 변경, finalize). LLM 호출 없음
 bash tests/smoke-runtime-loader.sh   # 런타임 로더: 설정 전용 config 로드·구 설정/모듈 누락 source 전 거부·가드 유지·단독 진입. LLM 호출 없음
 bash tests/smoke-bash-guard.sh       # 메인 세션 Bash 가드: 커밋·푸시 개별 승인·저장소 결속·삭제·원복·플래그 소모. LLM 호출 없음
 bash tests/smoke-foreign-change.sh   # 범위 밖 변경 원복 금지·범위 가드. LLM 호출 없음
@@ -53,6 +60,14 @@ bash tests/reviewer-regression.sh    # 리뷰어 판정 감도. 사례당 실제
 bash tests/worker-regression.sh      # 워커 material-contract 충실도. 사례당 실제 WORKER_MODEL 호출 1회 (production run_worker 경로), 판정은 deterministic
 bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = 직렬, 최대 4)으로 사례를 동시에 돌린다. 승인 1회로 전체 실행
 ```
+
+### 두 배치의 픽스처
+
+- **프로젝트 사본**: 기존 파이프라인 스모크는 사본 배치를 계속 시험한다. `bash tests/embedded-install.sh <git 저장소> [소스 트리]` 가 사본을 만든다. 테스트 전용이며 있는 파일을 덮어쓰므로 새 저장소에만 쓴다.
+- **공용 배치**: `tests/shared-layout-fixture.sh` 를 source 한다(`tests/runtime-fixture.sh` 를 먼저). `shared_layout_version` 이 작업 트리로 버전을 조립하고 `shared_layout_project` 가 그 버전을 쓰는 프로젝트를, `shared_layout_feature` 가 결속된 피처를 만든다. 실제 두 버전이 필요하면 `shared_layout_repository` 로 임시 소스 저장소를 만들어 `update` 로 설치한다.
+- **실제 홈 보호**: 관리 명령을 쓰는 스모크는 맨 앞에서 `shared_layout_home <임시 디렉터리>` 를 부르고 `shared_layout_manage` 로만 실행한다. `tests/run-smokes.sh` 는 스모크에 쓸 수 없는 저장소 경로를 주고, 실행 전후에 실제 저장소·진입 문서·명령 링크가 바뀌었으면 실패로 끝낸다.
+
+실제 Claude Code 의 Agent 등록, 세션 재시작 뒤 재개, 자동 깨우기는 스모크로 확인하지 못한다. 필요하면 사용자 승인 뒤 최소한의 실모델 호출로 확인하고, 확인하지 않은 것은 [installation.md](installation.md#확인한-범위)처럼 미확인으로 적는다.
 
 유료 회귀의 `-j N` 은 사례를 동시에 N 개까지 돌린다(`tests/regression-pool.sh`). 2 이상이면 첫 사례를 혼자 먼저 돌리고, 그 사례가 실행·출력 오류로 끝나면 나머지를 띄우지 않는다. 하네스나 환경 결함이 여러 유료 호출을 한꺼번에 태우지 않게 하려는 것이다. 검증자의 Round 2 사례는 선행 대조군이 모두 끝난 뒤 두 번째 단계에서 돈다. 사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, 마지막 집계는 사례 순서다.
 

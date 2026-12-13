@@ -29,7 +29,8 @@ set -uo pipefail
 command -v jq >/dev/null 2>&1 || exit 0
 payload="$(cat)"
 event="$(printf '%s' "$payload" | jq -r '.hook_event_name // ""' 2>/dev/null)" || exit 0
-FEATURE_AGENT_RE='^feature-(designer|validator|worker|reviewer|fixer)$'
+# 공용 런타임의 정의 이름에는 내용 해시 12자리가 붙는다. 이 요청의 정의인지는 아래의 agent_definition 대조가 정한다.
+FEATURE_AGENT_RE='^feature-(designer|validator|worker|reviewer|fixer)(-[0-9a-f]{12})?$'
 REQUEST_PATH_RE='^/.*/native-agent/requests/native-[A-Za-z0-9-]+\.json$'
 
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'; else shasum -a 256 | awk '{print $1}'; fi; }
@@ -87,12 +88,16 @@ RESUME_WRAP_SUF='
 
 Address this before completing your current task.'
 
+# 공용 버전의 훅은 hooks/ 옆의 scripts/ 를, 프로젝트 사본의 훅은 그 프로젝트의 스킬을 쓴다.
+RUNTIME_SCRIPTS="$(dirname "${BASH_SOURCE[0]}")/.."
+if [ -f "$RUNTIME_SCRIPTS/release-manifest.json" ]; then RUNTIME_SCRIPTS="$RUNTIME_SCRIPTS/scripts"; else RUNTIME_SCRIPTS="$RUNTIME_SCRIPTS/skills/feature/scripts"; fi
+
 case "$event" in
   PreToolUse)
     tool="$(printf '%s' "$payload" | jq -r '.tool_name // ""')"
     # 판정 역할의 보고는 러너가 수리 없이 엄격 파싱한다 — 깨진 JSON 은 Agent 종료 뒤엔 되돌릴 수 없으니 인계 시점에 거부해 같은 턴에 다시 보내게 한다.
     if [ "$tool" = SubagentHandback ]; then
-      printf '%s' "$payload" | jq -e '(.agent_type // "") | test("^feature-(validator|worker|reviewer)$")' >/dev/null 2>&1 || exit 0
+      printf '%s' "$payload" | jq -e '(.agent_type // "") | test("^feature-(validator|worker|reviewer)(-[0-9a-f]{12})?$")' >/dev/null 2>&1 || exit 0
       printf '%s' "$payload" | jq -e '(.tool_input.message | type) == "string"' >/dev/null 2>&1 || exit 0
       printf '%s' "$payload" | jq -e '.tool_input.message | fromjson | type == "object"' >/dev/null 2>&1 && exit 0
       trace HANDBACK_NOT_JSON_OBJECT "" "$(printf '%s' "$payload" | jq -c '.tool_input.message | {length: length, tail: .[-40:]}')"
@@ -152,7 +157,7 @@ case "$event" in
     budget_warn=""
     if jq -e '.cost_budget | type == "object"' "$req" >/dev/null 2>&1; then
       budget_rc=0
-      budget_detail="$(bash "$(dirname "${BASH_SOURCE[0]}")/../skills/feature/scripts/cost-budget.sh" check "$req" 2>&1)" || budget_rc=$?
+      budget_detail="$(bash "$RUNTIME_SCRIPTS/cost-budget.sh" check "$req" 2>&1)" || budget_rc=$?
       [ "$budget_rc" = 0 ] || deny "비용 예산 재검사 — ${budget_detail:-검사를 실행하지 못했다}. 요청은 PREPARED 그대로다" "$req"
       budget_warn="$budget_detail"
       [ -z "$budget_warn" ] || trace COST_BUDGET_WARN "$req" "$(jq -nc --arg w "$budget_warn" '{warnings: ($w | split("\n") | map(select(length > 0)))}')"

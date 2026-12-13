@@ -196,7 +196,7 @@ run_worker_case() { # case_dir
   expected_status="$(jq -r '.expected_status' "$expected")"
   expected_exit="$(jq -r '.expected_exit' "$expected")"
   target="$SCRATCH/$name"; mkdir -p "$target"; git -C "$target" init -q
-  bash "$SOURCE_ROOT/install.sh" "$target" >/dev/null
+  bash "$SOURCE_ROOT/tests/embedded-install.sh" "$target" >/dev/null
   cfg="$target/.claude/skills/feature/config.sh"
   cp "$SRC_CONFIG" "$cfg"   # 실제 워커 설정 그대로 — TEST_CMD/LINT_CMD 와 CLI 실행 파일(래퍼)만 바꾼다
   sed -i.bak "s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$SCRATCH/bin/real-claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$SCRATCH/bin/real-codex\"|" "$cfg"

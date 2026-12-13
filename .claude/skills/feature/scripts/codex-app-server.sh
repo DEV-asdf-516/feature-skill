@@ -75,6 +75,12 @@ CODEX_APP_REQUIRED_HOOK_SHA256="5a125676316fe4a1fb0c86f02403e09e5c67bad602f19e80
 CODEX_APP_OPT_OUT_CANDIDATES="item/agentMessage/delta item/plan/delta item/reasoning/summaryTextDelta item/reasoning/summaryPartAdded item/reasoning/textDelta item/commandExecution/outputDelta item/fileChange/outputDelta item/fileChange/patchUpdated turn/diff/updated"
 
 codex_app_runtime() { runtime_bin feature-codex-app-server; }
+# 공용 버전은 검증한 사본 없이 제자리에서 실행한다 — 사전 검사와 실행 사이에 바뀐 실행 파일을 돌리지 않도록 실행 직전에 다시 대조한다.
+codex_app_runtime_unchanged() {
+  [ "${FEATURE_LAYOUT:-embedded}" = shared ] || return 0
+  runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" \
+    || { echo "[FAIL] ENV_ERROR: RUNTIME_ARTIFACT_INVALID — $RUNTIME_ARTIFACT_DETAIL — 실행하지 않는다. codex exec 로 대체하지 않는다." >&2; return 1; }
+}
 codex_app_turn_record() { printf '%s' "$WORK_DIR/.session-$1.codex-turn.json"; }
 codex_app_archive_dir() { printf '%s' "$WORK_DIR/codex-app-server/$1"; }
 codex_app_preflight_cache() { printf '%s' "$WORK_DIR/.codex-app-server-preflight.json"; }
@@ -116,7 +122,7 @@ CODEX_APP_PREFLIGHT_DONE=""; CODEX_APP_PREFLIGHT_SHA=""
 codex_app_preflight() {
   local runtime_sha codex_version cache tmp methods notes missing="" m f opt="" has_reconcile=true has_usage=true has_policy=true has_hooks=true has_compaction=false
   runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" \
-    || { echo "[FAIL] ENV_ERROR: RUNTIME_ARTIFACT_INVALID — $RUNTIME_ARTIFACT_DETAIL — install.sh 를 다시 실행하라. codex exec 로 대체하지 않는다." >&2; return 1; }
+    || { echo "[FAIL] ENV_ERROR: RUNTIME_ARTIFACT_INVALID — $RUNTIME_ARTIFACT_DETAIL — $(runtime_repair_hint). codex exec 로 대체하지 않는다." >&2; return 1; }
   runtime_sha="$(runtime_artifact_sha feature-codex-app-server)" || return 1
   [ -z "$CODEX_APP_PREFLIGHT_DONE" ] || [ "$CODEX_APP_PREFLIGHT_SHA" != "$runtime_sha" ] || return "$CODEX_APP_PREFLIGHT_DONE"
   CODEX_APP_PREFLIGHT_DONE=1; CODEX_APP_PREFLIGHT_SHA="$runtime_sha"
@@ -216,18 +222,30 @@ codex_app_required_hook_json() {
     '{event:$ev, script:$script, command:$cmd, script_contract:$contract,
       reviewed_sha256:($shas | ascii_downcase | [scan("[^[:space:]]+")] | map(select(test("^[0-9a-f]{64}$"))) | unique), source_paths:([$root + "/" + $src] + (if $main != "" then [$main + "/" + $src] else [] end) | unique), list_supported:$sup}'
 }
+# 공용 배치에는 .new 가 없다 — 이 worktree 의 가드, 그 원본인 프로젝트의 가드, 이 버전이 배포한 가드의 위치를 알린다.
+codex_app_guard_locations() {
+  echo "       확인할 것: 이 피처의 가드 $PROJECT_ROOT/$CODEX_APP_REQUIRED_HOOK_SCRIPT — $1" >&2
+  echo "         · 프로젝트의 가드: $FEATURE_ORIGIN_ROOT/$CODEX_APP_REQUIRED_HOOK_SCRIPT (피처 worktree 는 만들 때 이 파일을 복사한다)" >&2
+  echo "         · 이 런타임 버전이 배포한 가드: $FEATURE_SKILL_DIR/templates/project/worker_guard.sh (지문 $CODEX_APP_REQUIRED_HOOK_SHA256)" >&2
+  echo "         · 세 파일을 비교해 배포본으로 바꾸거나 직접 병합한다. 고쳐 쓴 가드는 본문을 검토한 뒤 그 지문을 프로젝트 설정($FEATURE_CONFIG_FILE)의 CODEX_APP_GUARD_REVIEWED_SHA256 에 등록한다(공백으로 여러 개)." >&2
+  echo "         · 하네스·오케스트레이터는 가드를 바꾸거나 지문을 대신 등록하지 않는다. codex 의 훅 신뢰는 hooks.json 의 정의에만 걸린다 — 병합한 본문은 직접 검토한다." >&2
+}
 # 필수 훅 게이트로 멈췄을 때의 안내 — 판정과 사용자가 할 일만 적는다(하네스는 신뢰 설정을 바꾸지 않는다).
 codex_app_hook_gate_help() { # record
   local reason; reason="$(codex_app_record_field "$1" '.hook_gate.reason // ""')"
   echo "       필수 훅: $CODEX_APP_REQUIRED_HOOK_EVENT 의 $CODEX_APP_REQUIRED_HOOK_SCRIPT (정의: $CODEX_APP_REQUIRED_HOOK_SOURCE) — 편집 역할(워커·수정자·디자이너)은 이 훅이 등록·활성·신뢰 상태일 때만 실행한다. 판정: ${reason:-?}" >&2
+  case "${FEATURE_LAYOUT:-embedded}:$reason" in
+    shared:script_outdated) codex_app_guard_locations "옛 세대다($CODEX_APP_REQUIRED_HOOK_CONTRACT 선언 없음)"; reason="" ;;
+    shared:script_unreviewed) codex_app_guard_locations "본문이 배포본과 다르고 등록된 지문에도 없다(현재 지문: $(codex_app_sha_file "$PROJECT_ROOT/$CODEX_APP_REQUIRED_HOOK_SCRIPT"))"; reason="" ;;
+  esac
   case "$reason" in
     missing|script_missing|source_mismatch)
       echo "       확인할 것: 작업 루트($PROJECT_ROOT)에 $CODEX_APP_REQUIRED_HOOK_SOURCE · $CODEX_APP_REQUIRED_HOOK_SCRIPT 가 있는지, 그 프로젝트가 codex 에 trusted 로 등록돼 있는지(미신뢰 프로젝트의 훅은 목록에 나오지 않는다)." >&2 ;;
     script_outdated)
-      echo "       확인할 것: 작업 루트의 $CODEX_APP_REQUIRED_HOOK_SCRIPT 가 옛 세대다($CODEX_APP_REQUIRED_HOOK_CONTRACT 선언 없음). install.sh 는 기존 가드를 덮어쓰지 않고 새 버전을 같은 경로의 .new 로 둔다 — 그 파일을 확인해 직접 병합한다. codex 의 훅 신뢰는 hooks.json 의 정의에만 걸린다(스크립트 본문이 바뀌어도 신뢰 상태는 그대로다) — 병합한 본문은 직접 검토한다." >&2 ;;
+      echo "       확인할 것: 작업 루트의 $CODEX_APP_REQUIRED_HOOK_SCRIPT 가 옛 세대다($CODEX_APP_REQUIRED_HOOK_CONTRACT 선언 없음). 사본을 만든 설치기는 기존 가드를 덮어쓰지 않고 그때의 새 버전을 같은 경로의 .new 로 두었다 — 그 파일을 확인해 직접 병합한다. codex 의 훅 신뢰는 hooks.json 의 정의에만 걸린다(스크립트 본문이 바뀌어도 신뢰 상태는 그대로다) — 병합한 본문은 직접 검토한다." >&2 ;;
     script_unreviewed)
       echo "       확인할 것: 작업 루트의 $CODEX_APP_REQUIRED_HOOK_SCRIPT 본문이 배포본과 다르고 등록된 지문에도 없다(현재 지문: $(codex_app_sha_file "$PROJECT_ROOT/$CODEX_APP_REQUIRED_HOOK_SCRIPT")). 게이트는 이 스크립트를 실행하지 않고 지문만 대조한다." >&2
-      echo "         · 고친 적이 없다면: 같은 경로의 .new(install.sh 가 둔 새 배포본) 또는 스킬 원본 저장소의 가드와 비교해 병합한다." >&2
+      echo "         · 고친 적이 없다면: 같은 경로의 .new(사본을 만든 설치기가 둔 배포본) 또는 스킬 원본 저장소의 가드와 비교해 병합한다." >&2
       echo "         · 프로젝트에 맞게 고쳐 쓴 가드라면: 본문을 직접 검토한 뒤 그 지문을 config.sh 의 CODEX_APP_GUARD_REVIEWED_SHA256 에 등록한다(공백으로 여러 개). 판정 회귀는 tests/smoke-worker-guard.sh 로 본다." >&2
       echo "         · 하네스·오케스트레이터는 지문을 대신 등록하지 않는다." >&2 ;;
     command_mismatch)
@@ -553,10 +571,11 @@ codex_app_invoke() { # ROLE kind key label schema base prompt
   CODEX_APP_STATE=""; CODEX_APP_RC=1; CODEX_APP_CODE=""; CODEX_APP_RESULT_TMP=""; CODEX_APP_INV=""; CODEX_APP_GATE_CODE=""
   codex_app_preflight || { CODEX_APP_GATE_CODE=CODEX_APP_SERVER_PREFLIGHT_FAILED; return 1; }
   if [ "$role" = WORKER ]; then codex_app_agents_policy_check || { CODEX_APP_GATE_CODE=CODEX_APP_SERVER_AGENTS_POLICY_UNSUPPORTED; return 1; }; fi
+  codex_app_runtime_unchanged || return 1
   # 편집 역할: 검증을 통과한 런타임이 필수 훅 게이트를 가진 세대인지 --runtime-info 로 본다. 게이트 없는 런타임은 기록의 required_hook 을 읽지 않고 그대로 turn 을 보낸다(조용한 통과).
   if [ "$2" = edit ] && [ "$("$(codex_app_runtime)" --runtime-info < /dev/null 2>/dev/null | jq -r '.hook_gate // ""' 2>/dev/null)" != "$CODEX_APP_HOOK_GATE_VERSION" ]; then
     CODEX_APP_GATE_CODE=CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE
-    echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE — 런타임($(codex_app_runtime))이 필수 훅 게이트(세대 $CODEX_APP_HOOK_GATE_VERSION)를 갖고 있지 않다. scripts/ 가 서로 다른 버전이다(혼합 설치) — 훅 확인 없이 편집 역할($role)을 실행하지 않는다. install.sh 를 다시 실행하라." >&2
+    echo "[FAIL] ENV_ERROR: CODEX_APP_SERVER_HOOK_GATE_UNVERIFIABLE — 런타임($(codex_app_runtime))이 필수 훅 게이트(세대 $CODEX_APP_HOOK_GATE_VERSION)를 갖고 있지 않다. scripts/ 가 서로 다른 버전이다(혼합 설치) — 훅 확인 없이 편집 역할($role)을 실행하지 않는다. $(runtime_repair_hint)." >&2
     return 1
   fi
   codex_app_begin "$@" || return 1
@@ -564,6 +583,7 @@ codex_app_invoke() { # ROLE kind key label schema base prompt
   if [ "$CODEX_APP_REUSE" = 1 ]; then
     rc=0
   else
+    codex_app_runtime_unchanged || return 1
     "$(codex_app_runtime)" run "$rec" || rc=$?
   fi
   CODEX_APP_RC="$rc"
@@ -746,6 +766,7 @@ codex_app_cli_reconcile() { # key
   codex_app_preflight || return 1
   jq -e '.capabilities.reconcile==true' "$(codex_app_preflight_cache)" >/dev/null 2>&1 \
     || { echo "[FAIL] 설치된 codex 의 app-server 가 thread/read · thread/turns/list · thread/items/list 를 모두 지원하지 않는다 — 조회로 확인할 수 없다. status 로 원본 로그를 직접 확인하라." >&2; return 1; }
+  codex_app_runtime_unchanged || return 1
   "$(codex_app_runtime)" reconcile "$rec"
 }
 codex_app_cli_discard() { # key
@@ -766,6 +787,7 @@ codex_app_cli_hooks() {
   spec="$(mktemp "${TMPDIR:-/tmp}/feature-codex-hooks-XXXXXX")" || return 1
   jq -n --arg root "$PROJECT_ROOT" --arg bin "$CODEX_BIN" --argjson rh "$(codex_app_required_hook_json)" --argjson rpc "$rpc_ms" \
     '{project_root:$root, codex_bin:$bin, required_hook:$rh, rpc_ms:$rpc}' > "$spec" || return 1
+  codex_app_runtime_unchanged || return 1
   out="$("$(codex_app_runtime)" hooks "$spec")" || rc=$?
   : > "$spec"
   [ -n "$out" ] || { echo "[FAIL] 필수 훅 판정을 얻지 못했다(런타임 종료 $rc)" >&2; return 1; }
@@ -782,6 +804,7 @@ codex_app_cli_hooks() {
 # 경로 비교만으로는 다시 단독 진입으로 판정해 무한히 재진입한다. CODEX_APP_MAIN_PID 로 한 번만 들어가고, 재진입은 함수 정의만 다시 읽는다
 # (export 하지 않는다 — 부모 프로세스에서 물려받은 값은 pid 가 달라 무시된다).
 # 프로젝트 루트(= .agent-work 가 있는 곳)는 native 브리지의 단독 명령과 같은 규칙(native_standalone_project_root)으로 정한다:
+#   (공용 배치는 설치 저장소가 없다 — 같은 함수가 lib/paths.sh 로 정한다)
 #   FEATURE_PROJECT_ROOT 명시 > 현재 디렉터리가 속한 git worktree(이 스킬이 설치된 저장소와 같은 저장소일 때만) > 그 밖에는 멈춘다.
 #   설치 위치(원본)의 기록으로 조용히 넘어가지 않고, 무관한 저장소의 .agent-work 도 건드리지 않는다.
 # 심볼릭 링크로 실행해도 실제 스크립트 위치의 로더를 읽는다(링크의 디렉터리가 아니다).
@@ -810,9 +833,25 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${CODEX_APP_MAIN_PID:-}" != "$$" ]; then
   # 설정 가드의 조회 명령 예외는 "실행 중인 스크립트가 이 파일이다"를 절대 경로로만 인정한다. 같은 pid 로 한 번만 다시 실행한다(다시 실행된 쪽은 $0 이 같아 지나간다).
   _codex_app_abs="$_codex_app_skill_dir/scripts/$(basename "$_codex_app_script")"
   if [ "$0" != "$_codex_app_abs" ]; then exec "${BASH:-bash}" "$_codex_app_abs" "$@"; fi
+  # 공용 버전이면 로더가 모듈을 실행하기 전에 버전 전체를 manifest 와 대조한다. 그 검증을 하는 모듈 셋은 읽기 전에 해시부터 본다.
+  if [ -e "$_codex_app_skill_dir/release-manifest.json" ] || [ -L "$_codex_app_skill_dir/release-manifest.json" ]; then
+    for _codex_app_module in paths runtime-artifact release; do
+      _codex_app_module="$_codex_app_skill_dir/scripts/lib/$_codex_app_module.sh"
+      jq -e --arg p "${_codex_app_module#"$_codex_app_skill_dir"/}" --arg sha "$({ sha256sum "$_codex_app_module" || shasum -a 256 "$_codex_app_module"; } 2>/dev/null | cut -c1-64)" \
+        'any(.files[]; .path == $p and .sha256 == $sha)' "$_codex_app_skill_dir/release-manifest.json" >/dev/null 2>&1 \
+        || { echo "[FAIL] RUNTIME_VERSION_INVALID: manifest: $_codex_app_module 이 없거나 release-manifest.json 의 해시와 다르다 (런타임 $_codex_app_skill_dir) — 설치된 버전이 손상됐다. 아무것도 쓰지 않았고 다른 버전으로 대신하지 않는다" >&2; exit 1; }
+      source "$_codex_app_module"
+    done
+    unset _codex_app_module
+    release_entry_verify "$_codex_app_skill_dir"
+  elif [ -f "$_codex_app_skill_dir/scripts/lib/paths.sh" ]; then
+    source "$_codex_app_skill_dir/scripts/lib/paths.sh"
+    feature_paths_runtime "$_codex_app_skill_dir"
+  fi
   [ -f "$_codex_app_skill_dir/scripts/lib/bootstrap.sh" ] || { echo "[FAIL] 런타임 로더 없음: $_codex_app_skill_dir/scripts/lib/bootstrap.sh — 이 스크립트는 설치된 스킬의 scripts/ 안에서(또는 그 파일을 가리키는 링크로) 실행한다" >&2; exit 1; }
-  [ -f "$_codex_app_skill_dir/scripts/native-agent-bridge.sh" ] || { echo "[FAIL] 스크립트 없음: $_codex_app_skill_dir/scripts/native-agent-bridge.sh (프로젝트 루트 판정) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
-  _codex_app_install_root="$(cd "$_codex_app_skill_dir/../../.." && pwd)" || exit 1
+  [ -f "$_codex_app_skill_dir/scripts/native-agent-bridge.sh" ] || { echo "[FAIL] 스크립트 없음: $_codex_app_skill_dir/scripts/native-agent-bridge.sh (프로젝트 루트 판정) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
+  _codex_app_install_root=""
+  if [ "${FEATURE_LAYOUT:-embedded}" = embedded ]; then _codex_app_install_root="$(cd "$_codex_app_skill_dir/../../.." && pwd)" || exit 1; fi
   # 루트 판정 함수만 빌려 쓴다(브리지의 단독 진입 블록은 BASH_SOURCE[0] != $0 이라 돌지 않는다). 로더가 브리지를 다시 읽으면 결과 변수가 초기화되므로 값을 옮겨 둔다.
   # shellcheck disable=SC1091
   source "$_codex_app_skill_dir/scripts/native-agent-bridge.sh"
@@ -827,6 +866,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${CODEX_APP_MAIN_PID:-}" != "$$" ]; then
   case "$1" in status|preflight|hooks) FEATURE_CONFIG_QUERY_ONLY_PID=$$ ;; *) FEATURE_CONFIG_QUERY_ONLY_PID="" ;; esac
   # shellcheck disable=SC1091
   source "$_codex_app_skill_dir/scripts/lib/bootstrap.sh"
+  binding_require "$PROJECT_ROOT" || exit 1
   case "$1" in
     status) codex_app_cli_status "${2:-}" ;;
     reconcile) codex_app_cli_reconcile "$2" ;;

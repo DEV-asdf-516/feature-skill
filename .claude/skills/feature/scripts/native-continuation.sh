@@ -17,6 +17,7 @@
 #   start --dir <native-agent 디렉터리> --request <요청 파일> --launch-root <러너를 띄운 저장소 루트> --runner <feature-run.sh> [--feature <id>] [--origin <원본 루트>]
 #         [--launch-env <JSON {이름: 처음 실행이 받은 값|null}> — 재개 러너의 환경을 이 값으로 되돌린다]
 #         [--launch-env-names <JSON 문자열 배열> — 처음 실행이 받은 환경 변수 이름. 재개 러너에서는 이 밖의 이름을 지운다]
+#         [--runtime-id <공용 버전 id> — 이 기록을 만든 버전. 프로젝트 사본의 러너는 빈 값을 준다(기록에 싣지 않는다)]
 #         [--resume-argv <JSON 문자열 배열> — 재개 러너 인자(처음 실행의 --feature·--branch·--worktree). 없으면 --feature 만]
 #   status --dir <native-agent 디렉터리> [request_id]
 #   cancel --dir <native-agent 디렉터리> <request_id>
@@ -70,9 +71,19 @@ event() { # rec type [detail-json]
     || echo "[CONTINUATION] 이벤트 기록 실패: ${1%.json}.events.jsonl ($2)" >&2
 }
 
+# 런타임 소유: 기록·요청·결속이 다른 런타임의 것이면 그 상태를 쓰기 전에 거부한다 — 이전 버전의 대기 요청을 새 버전의 코드가 취소하거나 감시하지 않는다.
+own_runtime_id() { local d; d="$(cd "$(dirname "$SELF")/.." && pwd -P)"; [ ! -f "$d/release-manifest.json" ] || basename "$d"; }
+runtime_owner_check() { # <묶인 런타임 id|빈 값> <무엇> — 빈 값(프로젝트 사본이 만든 것)은 판정하지 않는다
+  [ -n "$1" ] && [ "$1" != "$(own_runtime_id)" ] || return 0
+  echo "[FAIL] RUNTIME_BINDING_MISMATCH: $2 는 런타임 $1 의 것이다 — 지금 실행한 것은 '$(own_runtime_id)' 이고 그 상태를 쓰지 않는다. 결속 버전으로 같은 인자를 실행한다: feature-skill exec native-continuation.sh ..." >&2
+  return 1
+}
+
 # 결과 전달 경로: 재개는 감시자가 하지만 부모 세션에 알리는 것은 훅이다. 등록이 없으면 재개 결과가 아무에게도 전달되지 않는다 — 감시를 시작하지 않는다.
-delivery_hooks_check() { # origin
-  local origin="$1" f files=() missing=""
+delivery_hooks_check() { # origin runtime-id
+  local origin="$1" f files=() missing="" setup
+  if [ -n "${2:-}" ]; then setup="feature-skill init 을 다시 실행하면 빠진 등록 항목을 출력한다"
+  else setup="$(source "$(dirname "$SELF")/lib/paths.sh" && feature_paths_runtime "$(dirname "$SELF")/.." && runtime_repair_hint) — 두 명령 모두 빠진 등록 항목을 출력한다"; fi
   for f in "$origin/.claude/settings.json" "$origin/.claude/settings.local.json" "${HOME:-}/.claude/settings.json"; do
     [ ! -f "$f" ] || files+=("$f")
   done
@@ -89,23 +100,43 @@ delivery_hooks_check() { # origin
       || missing="$missing UserPromptSubmit feature_continuation_notice.sh 등록;"
   fi
   [ -n "$missing" ] || return 0
-  echo "[CONTINUATION] DELIVERY_HOOKS_MISSING: 자동 재개 결과를 메인 세션에 전달할 훅이 없다($origin):$missing install.sh 를 다시 실행하면 빠진 등록 항목을 출력한다(기존 settings.json 은 고치지 않는다) — 그 항목을 hooks 에 추가하고 Claude Code 세션을 다시 시작한다" >&2
+  echo "[CONTINUATION] DELIVERY_HOOKS_MISSING: 자동 재개 결과를 메인 세션에 전달할 훅이 없다($origin):$missing $setup(기존 settings.json 은 고치지 않는다) — 그 항목을 hooks 에 추가하고 Claude Code 세션을 다시 시작한다" >&2
   return 1
 }
 
 # ---------- start ----------
 cmd_start() {
-  local dir="" req="" launch_root="" runner="" feature="" origin="" launch_env="{}" launch_env_names="" resume_argv=""
+  local dir="" req="" launch_root="" runner="" feature="" origin="" launch_env="{}" launch_env_names="" resume_argv="" runtime_id=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --dir) dir="${2:-}"; shift;; --request) req="${2:-}"; shift;; --launch-root) launch_root="${2:-}"; shift;;
       --runner) runner="${2:-}"; shift;; --feature) feature="${2:-}"; shift;; --origin) origin="${2:-}"; shift;; --launch-env) launch_env="${2:-}"; shift;;
       --resume-argv) resume_argv="${2:-}"; shift;; --launch-env-names) launch_env_names="${2:-}"; shift;;
+      --runtime-id) runtime_id="${2:-}"; shift;;
       *) usage_error "알 수 없는 인자 '$1'";;
     esac
     shift
   done
   [ -d "$dir" ] && [ -f "$req" ] && [ -d "$launch_root" ] && [ -f "$runner" ] || usage_error "start: --dir·--request·--launch-root·--runner 가 실제 경로여야 한다"
+  # 소유는 요청이 속한 피처의 상태로 판정한다 — 러너를 띄운 위치(--launch-root)는 다른 피처의 worktree 일 수 있다. 기록에 실을 --runtime-id 도 이 런타임의 것이어야 한다
+  [ "$runtime_id" = "$(own_runtime_id)" ] || { echo "[FAIL] RUNTIME_BINDING_MISMATCH: --runtime-id '$runtime_id' 는 지금 실행한 런타임 '$(own_runtime_id)' 의 id 가 아니다 — 다른 런타임의 이름으로 기록하지 않는다" >&2; return 1; }
+  runtime_owner_check "$(jq -r '.runtime_id // empty' "$req" 2>/dev/null)" "요청 $req" \
+    || return 1
+  if [ -n "$(own_runtime_id)" ]; then   # 공용 런타임은 요청이 속한 피처의 결속이 온전하고 이 런타임의 것이어야 한다 — 없거나 형식·manifest 가 맞지 않으면 감시 상태를 쓰지 않는다
+    local wt req_origin
+    wt="$(jq -r '.worktree_root // empty' "$req" 2>/dev/null)"; req_origin="$(jq -r '.origin_root // empty' "$req" 2>/dev/null)"
+    [ -n "$wt" ] && [ -e "$wt/.git" ] && [ -f "$wt/.agent-work/runtime.json" ] \
+      || { echo "[FAIL] RUNTIME_BINDING_MISSING: 요청이 속한 피처의 결속(${wt:-?}/.agent-work/runtime.json)을 읽지 못했다 — 어느 버전의 요청인지 추측하지 않고 감시를 시작하지 않는다" >&2; return 1; }
+    ( source "$(dirname "$SELF")/lib/paths.sh" && feature_paths_runtime "$(dirname "$SELF")/.." \
+      && source "$(dirname "$SELF")/lib/runtime-artifact.sh" && source "$(dirname "$SELF")/lib/binding.sh" \
+      && { wt_top="$(_feature_paths_explicit_root "요청의 worktree_root" "$wt" 2>&1)" || feature_paths_fail "$wt_top"; } \
+      && binding_require "$wt_top" \
+      && { bound_origin="$(_feature_paths_explicit_root "결속의 origin_root" "$(jq -r .origin_root <<< "$BINDING_JSON")" 2>&1)" || feature_paths_fail "$bound_origin"; } \
+      && { [ "$(cd "${req_origin:-/nonexistent}" 2>/dev/null && pwd -P)" = "$bound_origin" ] \
+           || feature_paths_fail "요청의 origin_root($req_origin)가 피처 결속($wt_top/.agent-work/runtime.json)의 원본($bound_origin)과 다르다 — 감시를 시작하지 않는다"; } \
+      && { [ "$(_feature_paths_common_dir "$wt_top")" = "$(_feature_paths_common_dir "$bound_origin")" ] \
+           || feature_paths_fail "요청의 worktree_root($wt)가 피처 결속의 원본($bound_origin)과 같은 저장소가 아니다 — 감시를 시작하지 않는다"; } ) || return 1
+  fi
   limits_check
   jq -e 'type == "object" and all(.[]; . == null or type == "string")' <<< "$launch_env" >/dev/null 2>&1 || usage_error "--launch-env 는 {이름: 문자열|null} JSON 이어야 한다"
   [ -z "$resume_argv" ] || jq -e 'type == "array" and all(.[]; type == "string")' <<< "$resume_argv" >/dev/null 2>&1 || usage_error "--resume-argv 는 문자열 JSON 배열이어야 한다"
@@ -114,7 +145,7 @@ cmd_start() {
   rid="$(jq -r '.request_id // empty' "$req" 2>/dev/null)"; [ -n "$rid" ] || { echo "[CONTINUATION] 요청 id 를 읽지 못했다: $req" >&2; return 1; }
   state="$(jq -r '.state // empty' "$req" 2>/dev/null)"
   case "$state" in PREPARED|DISPATCHING|DISPATCHED|RESULT_READY) ;; *) echo "[CONTINUATION] 감시 대상이 아닌 요청 state: ${state:-?}" >&2; return 1;; esac
-  [ -z "$origin" ] || delivery_hooks_check "$origin" || return 1
+  [ -z "$origin" ] || delivery_hooks_check "$origin" "$runtime_id" || return 1
   cdir="$dir/continuation"; rec="$cdir/$rid.json"
   mkdir -p "$cdir" || { echo "[CONTINUATION] 디렉터리를 만들지 못했다: $cdir" >&2; return 1; }
   # 원본 저장소의 색인: 부모 세션 쪽 훅(다음 입력·세션 시작)이 피처 worktree 의 기록을 찾는다. 색인 실패는 시작 실패다(전달 경로가 없다).
@@ -137,12 +168,13 @@ cmd_start() {
   jq -n --argjson v "$CONT_VERSION" --arg rid "$rid" --arg req "$req" --arg dir "$dir" --arg lr "$launch_root" --arg runner "$runner" --arg feature "$feature" \
      --argjson argv "$argv" --argjson lenv "$launch_env" --argjson lnames "${launch_env_names:-null}" --arg gen "$gen" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" --arg cpid "${CLAUDE_PID:-}" \
      --arg clstart "$( [ -z "${CLAUDE_PID:-}" ] || proc_start "$CLAUDE_PID")" --arg now "$(now_iso)" --argjson e "$(now_epoch)" \
-     --argjson poll "$POLL" --argjson dd "$DISPATCH_DIAG" --argjson cd "$CAPTURE_DIAG" --argjson lw "$LOCK_WAIT" --argjson wm "$WAIT_MAX" \
+     --argjson poll "$POLL" --argjson dd "$DISPATCH_DIAG" --argjson cd "$CAPTURE_DIAG" --argjson lw "$LOCK_WAIT" --argjson wm "$WAIT_MAX" --arg rtid "$runtime_id" \
     '{version:$v, request_id:$rid, request_path:$req, native_dir:$dir, launch_root:$lr, runner:$runner, feature:(if $feature=="" then null else $feature end),
       argv:$argv, launch_env:$lenv, launch_env_names:$lnames, generation:$gen, phase:"STARTING",
       owner:{session_id:(if $sid=="" then null else $sid end), claude_pid:(if $cpid=="" then null else $cpid end), claude_lstart:(if $clstart=="" then null else $clstart end)},
       limits:{poll_sec:$poll, dispatch_diag_sec:$dd, capture_diag_sec:$cd, lock_wait_sec:$lw, wait_max_sec:$wm},
-      started_at:$now, started_epoch:$e, supervisor:null, observed:null, diagnostics:[], resume:null, outcome:null}' \
+      started_at:$now, started_epoch:$e, supervisor:null, observed:null, diagnostics:[], resume:null, outcome:null}
+     + (if $rtid == "" then {} else {runtime_id:$rtid} end)' \
     > "$rec.tmp.$$" && mv "$rec.tmp.$$" "$rec" || { echo "[CONTINUATION] 기록을 쓰지 못했다: $rec" >&2; return 1; }
   event "$rec" START_REQUESTED "$(jq -cn --arg g "$gen" --arg s "$state" '{generation:$g, request_state:$s}')"
   nohup bash "$SELF" run "$rec" "$gen" </dev/null >> "$cdir/$rid.supervisor.log" 2>&1 &
@@ -282,6 +314,7 @@ cmd_run() {
   REC="${1:-}"; GEN="${2:-}"
   [ -f "$REC" ] && [ -n "$GEN" ] || usage_error "run <기록 파일> <generation>"
   [ "$(rec_get "$REC" '.generation')" = "$GEN" ] || { echo "[CONTINUATION] 세대 불일치 — 이 감시자는 시작하지 않는다" >&2; exit 1; }
+  runtime_owner_check "$(rec_get "$REC" '.runtime_id // empty')" "감시 기록 $REC" || exit 1
   POLL="$(rec_get "$REC" '.limits.poll_sec')"; DISPATCH_DIAG="$(rec_get "$REC" '.limits.dispatch_diag_sec')"; CAPTURE_DIAG="$(rec_get "$REC" '.limits.capture_diag_sec')"
   LOCK_WAIT="$(rec_get "$REC" '.limits.lock_wait_sec')"; WAIT_MAX="$(rec_get "$REC" '.limits.wait_max_sec')"
   # 요청 단위 감시자 잠금 — 같은 기록에 두 감시자가 돌지 않는다
@@ -344,6 +377,7 @@ cmd_status() {
   for f in "$dir"/continuation/*.json; do
     [ -f "$f" ] || continue
     [ -z "$rid" ] || [ "$(basename "$f" .json)" = "$rid" ] || continue
+    runtime_owner_check "$(rec_get "$f" '.runtime_id // empty')" "감시 기록 $f" || return 1
     jq -r '"\(.request_id) phase=\(.phase) outcome=\(.outcome.code // "-") generation=\(.generation) supervisor=\(.supervisor.pid // "-") heartbeat=\(.supervisor.heartbeat_at // "-")"' "$f" 2>/dev/null
   done
 }
@@ -351,6 +385,7 @@ cmd_cancel() {
   local dir="" rid=""
   while [ $# -gt 0 ]; do case "$1" in --dir) dir="${2:-}"; shift;; *) rid="$1";; esac; shift; done
   [ -n "$rid" ] && [ -f "$dir/continuation/$rid.json" ] || usage_error "cancel --dir <native-agent> <request_id> — 기록이 없다"
+  runtime_owner_check "$(rec_get "$dir/continuation/$rid.json" '.runtime_id // empty')" "감시 기록 $dir/continuation/$rid.json" || return 1
   # 취소는 지금 세대에만 결속한다 — 나중에 같은 요청을 다시 감시하는 새 세대를 멈추지 않는다
   local f="$dir/continuation/$rid.json" gen; gen="$(jq -r '.generation // empty' "$f")"
   printf '%s\n' "$gen" > "${f%.json}.cancel" || return 1

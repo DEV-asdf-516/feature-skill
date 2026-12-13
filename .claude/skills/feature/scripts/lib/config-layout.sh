@@ -2,7 +2,7 @@
 # =============================================================
 # .claude/skills/feature/scripts/lib/config-layout.sh
 # config.sh 소유권 판정 — config.sh 가 사용자 설정 전용인가(런타임 본문이 섞인 분리 이전 설정인가)를 줄 텍스트로만 본다(config.sh 를 실행하지 않는다).
-# scripts/lib/bootstrap.sh 가 config.sh 를 source 하기 전에, install.sh 가 소스 저장소에서(대상 런타임 없이) 같은 함수를 쓴다.
+# scripts/lib/bootstrap.sh 가 config.sh 를 source 하기 전에 쓴다. 설치기(install.sh)는 프로젝트 설정을 읽지 않으므로 부르지 않는다.
 # 정의만 있고 실행문이 없다 — 직접 실행하지 않는다. (분리 전 config.sh 에는 없던 새 판정이다)
 # 런타임 소유 줄은 두 가지다:
 #   (a) 런타임 함수 이름의 정의 줄(`이름()` / `function 이름`, 앞 공백 허용). 이름 집합은 이 파일이 있는 scripts/lib/ 의 모듈이 정의하는 함수 전부다 —

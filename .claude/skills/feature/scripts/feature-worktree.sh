@@ -433,7 +433,8 @@ feature_finalize_record() { # status [jq-expr]
 
 # archive: 원본 반영·worktree 삭제보다 먼저. 실패하면 finalize 중단(원본·worktree 불변). 결과: FINALIZE_ARCHIVE_DIR FINALIZE_RECORD
 feature_finalize_archive() {
-  local id src="$FEATURE_SOURCE_ROOT" dir stamp conflicts_json
+  local id src="$FEATURE_SOURCE_ROOT" dir stamp conflicts_json runtime
+  runtime="$(binding_object "$FEATURE_ROOT")" || return 1   # worktree 를 지운 뒤에도 이 피처의 버전을 찾는다
   id="$(jq -r .feature "$FEATURE_META")"
   stamp="$(date '+%Y%m%d-%H%M%S')"; dir="$(feature_finalize_archive_dir "$src" "$id")/$stamp"
   [ ! -e "$dir" ] || dir="$dir-$$"
@@ -441,8 +442,9 @@ feature_finalize_archive() {
   conflicts_json="$(printf '%s' "${FINALIZE_CONFLICT_FILES:-}" | jq -R -s 'split("\n") | map(select(length > 0))')"
   jq --arg base "$FINALIZE_BASE_TREE" --arg feat "$FINALIZE_FEATURE_TREE" --arg src_tree "$FINALIZE_SOURCE_TREE" --arg merge "${FINALIZE_MERGE_TREE:-}" \
      --argjson conflicts "$conflicts_json" --arg now "$(date '+%FT%T%z')" \
-     --arg approval "$(feature_finalize_approval_kind)" \
-     '. + {archived_at:$now, approval:$approval, base_tree:$base, feature_tree:$feat, source_before_tree:$src_tree, merge_tree:(if $merge=="" then null else $merge end), conflict_files:$conflicts}' \
+     --arg approval "$(feature_finalize_approval_kind)" --argjson runtime "$runtime" \
+     '. + {archived_at:$now, approval:$approval, base_tree:$base, feature_tree:$feat, source_before_tree:$src_tree, merge_tree:(if $merge=="" then null else $merge end), conflict_files:$conflicts}
+      + (if $runtime == null then {} else {runtime:$runtime} end)' \
      "$FEATURE_META" > "$dir/manifest.json" || { echo "[FAIL] manifest.json 기록 실패" >&2; return 1; }
   # 피처 delta B→F. binary 포함, rename 감지 없음(적용·복구가 경로 단위로 단순하도록)
   git -C "$src" diff-tree -r -p --binary --no-renames "$FINALIZE_BASE_TREE" "$FINALIZE_FEATURE_TREE" > "$dir/feature.patch" \
@@ -454,12 +456,13 @@ feature_finalize_archive() {
      --arg created "$(jq -r '.created_at // empty' "$FEATURE_META")" \
      --arg base "$FINALIZE_BASE_TREE" --arg feat "$FINALIZE_FEATURE_TREE" --arg src_tree "$FINALIZE_SOURCE_TREE" --arg merge "${FINALIZE_MERGE_TREE:-}" \
      --argjson conflicts "$conflicts_json" --arg now "$(date '+%FT%T%z')" --arg approval "$(feature_finalize_approval_kind)" \
-     --argjson acceptance "$(feature_finalize_acceptance_json)" --argjson merge_verification "${FINALIZE_MERGE_VERIFY:-null}" \
+     --argjson acceptance "$(feature_finalize_acceptance_json)" --argjson merge_verification "${FINALIZE_MERGE_VERIFY:-null}" --argjson runtime "$runtime" \
      '{version:$version, feature:$feature, branch:$branch, worktree:$worktree, source_root:$source_root, main_root:$main_root, head:$head,
        approval:$approval, acceptance:$acceptance, merge_verification:$merge_verification,
        bootstrap_created_at:$created, base_tree:$base, feature_tree:$feat, source_before_tree:$src_tree,
        merge_tree:(if $merge=="" then null else $merge end), source_after_tree:null, conflict_files:$conflicts,
-       status:"PENDING", cleanup:{worktree_removed:false, branch_deleted:false, error:null}, finalized_at:null, updated_at:$now}' \
+       status:"PENDING", cleanup:{worktree_removed:false, branch_deleted:false, error:null}, finalized_at:null, updated_at:$now}
+      + (if $runtime == null then {} else {runtime:$runtime} end)' \
      > "$FINALIZE_RECORD.tmp" && mv "$FINALIZE_RECORD.tmp" "$FINALIZE_RECORD" || { echo "[FAIL] finalize.json 생성 실패" >&2; return 1; }
   echo "[finalize] archive: $dir (manifest.json, feature.patch, finalize.json, agent-work/)"
 }

@@ -127,6 +127,9 @@
 #   3 NEED_DOCS   오케스트레이터가 계약 초안을 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | CONTRACT_DRAFT_INVALID | CONTRACT_INVALID | DECISION_JOURNAL_INVALID |
 #                 DECISION_INPUT_INVALID(--record-decision 입력 거부 — 원장 불변))
 #   1 ENV_ERROR   환경·CLI 오류(RUNTIME_ARTIFACT_INVALID 포함)
+#   1 (state 없음) 공용 배치의 시작 거부 — RUNTIME_VERSION_INVALID(버전이 release-manifest.json 과 다름) · PROJECT_PATH_INVALID(원본·실행 루트·설정 파일을 확정할 수 없음) ·
+#                 RUNTIME_BINDING_INVALID · RUNTIME_BINDING_MISSING · RUNTIME_BINDING_MISMATCH(피처가 결속된 버전이 아니거나 그 기록을 믿을 수 없음 — lib/binding.sh. 프로젝트 사본도 결속된 피처는 거부한다).
+#                 아무것도 쓰기 전이라 run-state·결과 블록이 없다
 #   --reapprove : 사전 판정 거부·worktree 없음·인자 조합 거부는 exit 1(run-state·체크포인트·작업 트리·재승인 기록 불변 — status 는 DONE 그대로),
 #                 승인 지문이 이미 유효하면 exit 0(모델 호출 0회, run-state 불변). 재승인 기록 저장·review RUNNING 전이 실패도 exit 1(status DONE 그대로).
 #                 통과하면 위 상태 전이대로 review 부터 진행한다.
@@ -142,9 +145,24 @@
 # =============================================================
 set -euo pipefail
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 공용 버전이면 로더가 모듈을 실행하기 전에 버전 전체를 manifest 와 대조한다. 그 검증을 하는 모듈 셋은 읽기 전에 해시부터 본다.
+if [ -e "$SKILL_DIR/release-manifest.json" ] || [ -L "$SKILL_DIR/release-manifest.json" ]; then
+  for _entry_module in paths runtime-artifact release; do
+    _entry_module="$SKILL_DIR/scripts/lib/$_entry_module.sh"
+    jq -e --arg p "${_entry_module#"$SKILL_DIR"/}" --arg sha "$({ sha256sum "$_entry_module" || shasum -a 256 "$_entry_module"; } 2>/dev/null | cut -c1-64)" \
+      'any(.files[]; .path == $p and .sha256 == $sha)' "$SKILL_DIR/release-manifest.json" >/dev/null 2>&1 \
+      || { echo "[FAIL] RUNTIME_VERSION_INVALID: manifest: $_entry_module 이 없거나 release-manifest.json 의 해시와 다르다 (런타임 $SKILL_DIR) — 설치된 버전이 손상됐다. 아무것도 쓰지 않았고 다른 버전으로 대신하지 않는다" >&2; exit 1; }
+    source "$_entry_module"
+  done
+  unset _entry_module
+  release_entry_verify "$SKILL_DIR"
+fi
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
-ROOT="$(git rev-parse --show-toplevel)"
+SKILL_DIR="$FEATURE_SKILL_DIR"
+if [ "$FEATURE_LAYOUT" = shared ]; then ROOT="$PROJECT_ROOT"; else ROOT="$(git rev-parse --show-toplevel)"; fi
 LAUNCH_ROOT="$ROOT"   # 이 실행을 띄운 저장소 루트 — native 자동 재개가 같은 위치에서 같은 피처를 다시 연다
+# 메인 세션의 훅 설정과 자동 재개 색인이 있는 원본. 프로젝트 사본은 실행을 띄운 루트를 원본으로 본다.
+if [ "$FEATURE_LAYOUT" = shared ]; then LAUNCH_ORIGIN="$FEATURE_ORIGIN_ROOT"; else LAUNCH_ORIGIN="$LAUNCH_ROOT"; fi
 # 이 실행이 받은(러너가 아래에서 export 로 바꾸기 전의) 환경 — 자동 재개는 수동 재실행과 같은 환경으로 러너를 띄워야 한다(러너 사본의 FEATURE_PROJECT_ROOT 등, 호출 스택의 임시 대입 RUN_TAG 등은 이름 목록 밖이라 지운다).
 LAUNCH_ENV_NAMES_JSON="$(compgen -e | jq -Rsc 'split("\n") | map(select(. != ""))')"
 LAUNCH_ENV_JSON="$(jq -cn --arg pr "${FEATURE_PROJECT_ROOT-}" --arg prs "${FEATURE_PROJECT_ROOT+1}" --arg lt "${FEATURE_LIVE_TEE-}" --arg lts "${FEATURE_LIVE_TEE+1}" \
@@ -154,7 +172,7 @@ LAUNCH_ENV_JSON="$(jq -cn --arg pr "${FEATURE_PROJECT_ROOT-}" --arg prs "${FEATU
 
 # ---------- [Added: GOAL-44] 참조 문서(references/) — SKILL.md 가 분기 직전에 읽으라고 가리키는 상세 지침 ----------
 # SKILL.md 는 압축 뒤에도 남는 짧은 진입 문서이고 상세 절차·계약 원문은 references/ 에 있다. 하나라도 없으면 오케스트레이터가 이전 세션 기억이나
-# 요약만으로 진행하게 되므로, 어떤 단계(부트스트랩·finalize 포함)도 시작하기 전에 거부한다. 목록은 install.sh 가 SKILL.md 에서 뽑아 검사하는 것과 같아야 한다
+# 요약만으로 진행하게 되므로, 어떤 단계(부트스트랩·finalize 포함)도 시작하기 전에 거부한다. 목록은 버전 조립(lib/release.sh)이 SKILL.md 에서 뽑아 검사하는 것과 같아야 한다
 # (tests/install-smoke.sh 가 SKILL.md 언급 = references/ 실제 파일 = 이 목록을 대조한다).
 SKILL_REFERENCE_FILES="phase0-design.md impl-docs.md exit-states-resume.md done-finalize.md pipeline-contracts.md native-agent.md codex-app-server.md pitfalls.md"
 missing_refs=""
@@ -162,7 +180,7 @@ for ref_name in $SKILL_REFERENCE_FILES; do
   [ -s "$SKILL_DIR/references/$ref_name" ] || missing_refs="$missing_refs references/$ref_name"
 done
 if [ -n "$missing_refs" ]; then
-  echo "[FAIL] 필수 참조 문서 누락:$missing_refs (위치: $SKILL_DIR) — SKILL.md 가 분기 직전에 읽도록 지시하는 상세 지침이 없다. 이전 세션 기억이나 SKILL.md 요약만으로 진행하지 말고, install.sh 를 다시 실행해 스킬을 온전히 설치한 뒤 재실행하라." >&2
+  echo "[FAIL] 필수 참조 문서 누락:$missing_refs (위치: $SKILL_DIR) — SKILL.md 가 분기 직전에 읽도록 지시하는 상세 지침이 없다. 이전 세션 기억이나 SKILL.md 요약만으로 진행하지 말고, 문서를 되돌린 뒤 재실행하라. $(runtime_repair_hint)" >&2
   exit 1
 fi
 # 종료 상태 → 오케스트레이터가 다음 행동 전에 읽을 참조 문서(절대 경로). 압축·재개 뒤에도 러너 출력만 보면 어느 파일을 읽을지 알 수 있다.
@@ -327,6 +345,34 @@ resume_worktree="$WORKTREE"
 RESUME_ARGV_JSON="$(jq -cn --arg f "$FEATURE_ID" --arg b "$BRANCH" --arg w "$resume_worktree" \
   '(if $f == "" then [] else ["--feature", $f] end) + (if $b == "" then [] else ["--branch", $b] end) + (if $w == "" then [] else ["--worktree", $w] end)')"
 
+# ---------- 공용 배치: 이 실행이 열 작업 트리를 어느 모드든 쓰기 전에 확정한 원본과 대조한다 ----------
+if [ "$FEATURE_LAYOUT" = shared ]; then
+  WORKTREE="$resume_worktree"
+  cd "$ROOT"
+  source "$SKILL_DIR/scripts/feature-worktree.sh"
+  target_tree="$WORKTREE"
+  [ -n "$target_tree" ] || [ -z "$FEATURE_ID" ] || target_tree="$(feature_worktree_path "$FEATURE_ID" "$(feature_main_root)")"
+  if [ -n "$target_tree" ] && [ -d "$target_tree" ]; then
+    feature_paths_same_repository "$target_tree"
+    feature_paths_check_feature_record "$target_tree"
+  fi
+fi
+
+# ---------- 런타임 결속: 이 실행이 여는 피처가 이 버전의 것인지 어느 모드든 쓰기 전에 본다 (결속을 만드는 것은 아래 worktree 확정 뒤 한 곳이다) ----------
+binding_target="${resume_worktree:-$ROOT}"
+archive_root="$ROOT"; [ "$FEATURE_LAYOUT" != shared ] || archive_root="$FEATURE_ORIGIN_ROOT"   # finalize archive 는 공용 배치에서는 원본의 WORK_DIR 아래, 프로젝트 사본에서는 종전대로 실행 루트 아래다
+if [ -z "$resume_worktree" ] && [ -n "$FEATURE_ID" ]; then
+  source "$SKILL_DIR/scripts/feature-worktree.sh"
+  binding_target="$(feature_worktree_path "$FEATURE_ID" "$(feature_main_root)")"
+fi
+if [ -d "$binding_target" ]; then
+  binding_require "$binding_target" || exit 1
+elif [ -n "$FEATURE_ID" ] && [ "$FINALIZE$APPLY_UNAPPROVED$FINALIZE_DIAGNOSE$COST_REPORT" != 0000 ]; then   # worktree 를 정리한 피처 — 그 모드가 읽는 archive 의 결속
+  binding_target="$DIAGNOSE_ARCHIVE"
+  if [ -z "$binding_target" ] && binding_target="$(feature_finalize_latest_record "$archive_root" "$FEATURE_ID")"; then binding_target="$(dirname "$binding_target")"; fi
+  [ ! -d "$binding_target" ] || binding_require "$binding_target" || exit 1
+fi
+
 # ---------- --record-decision: 인자 조합 검사 ----------
 if [ -n "$RECORD_DECISION_INPUT" ]; then
   [ "$NEW$FINALIZE$CONTRACT_IMPACT$REAPPROVE$NEW_REVIEW_ATTEMPT$APPLY_UNAPPROVED$APPLY_PLAN$FINALIZE_DIAGNOSE$COST_REPORT$COST_REPORT_JSON" = 0000000000 ] \
@@ -399,6 +445,11 @@ if [ "$COST_REPORT" = 1 ]; then
     && [ -z "$REVIEW_RESOLUTION_INPUT" ] && [ -z "$CONTRACT_READONLY" ] && [ "$FINALIZE_DIAGNOSE" = 0 ] \
     || { echo "[FAIL] --cost-report 는 읽기 전용이다 — 다른 동작 옵션과 함께 쓸 수 없다" >&2; exit 1; }
   source "$SKILL_DIR/scripts/feature-worktree.sh"
+  # worktree 를 정리한 피처(finalize 뒤)는 가장 최근 archive 의 기록으로 조회한다 — 그 결속의 런타임이 이 러너다(위 결속 검사)
+  cost_tree="$WORKTREE"; [ -n "$cost_tree" ] || cost_tree="$(feature_worktree_path "$FEATURE_ID" "$(feature_main_root)")"
+  if [ ! -d "$cost_tree" ] && cost_archive="$(feature_finalize_latest_record "$archive_root" "$FEATURE_ID")"; then
+    parent_usage_cost_report "$(dirname "$cost_archive")" "$FEATURE_ID" "$COST_REPORT_JSON" archive; exit $?
+  fi
   feature_worktree_locate_readonly "$FEATURE_ID" "$BRANCH" "$WORKTREE" || { echo "[FAIL] --cost-report: 기존 피처 worktree 를 확인하지 못함 (--feature $FEATURE_ID)" >&2; exit 1; }
   cd "$FEATURE_ROOT"
   parent_usage_cost_report "$FEATURE_ROOT" "$FEATURE_ID" "$COST_REPORT_JSON"; exit $?
@@ -495,6 +546,10 @@ if [ -n "$FEATURE_ID" ]; then
       *) exit 1;;
     esac
   fi
+  # 새 worktree 는 자기를 만든 트리를 원본으로 기록한다 — 다른 피처 worktree 안에서 만들면 그 기록이 이 실행의 원본(설정·agent 정의의 출처)과 어긋난다
+  if [ "$FEATURE_LAYOUT" = shared ] && [ -z "$LOCATE_ONLY" ] && [ ! -e "$target_tree" ] && [ "$ROOT" != "$FEATURE_ORIGIN_ROOT" ]; then
+    feature_paths_fail "새 피처(--feature $FEATURE_ID)를 피처 worktree($ROOT) 안에서 시작할 수 없다 — 원본 $FEATURE_ORIGIN_ROOT 에서 실행한다"
+  fi
   # 기존 worktree 만 찾는 모드는 위에서 feature_worktree_locate_readonly 로 기존 worktree 를 찾았다 — 부트스트랩(생성·게이트 복사·feature.json 기록)을 거치지 않는다
   [ -n "$LOCATE_ONLY" ] \
     || feature_worktree_bootstrap "$FEATURE_ID" "$BRANCH" "$WORKTREE" || { echo "[FAIL] 피처 worktree 부트스트랩 실패 (--feature $FEATURE_ID)" >&2; exit 1; }
@@ -526,6 +581,8 @@ if [ -n "$WORKTREE" ]; then
   ROOT="$wt_root"
 fi
 cd "$ROOT"
+# 결속은 락·계약·세션·요청·run-state 보다 먼저 만든다. 새 worktree 를 만들지 않는 모드는 대조만 한다
+if [ -n "$LOCATE_ONLY" ]; then binding_require "$ROOT" || exit 1; else binding_create "$ROOT" || exit 1; fi
 # 미리 보기는 산출물 디렉터리도 만들지 않는다 — 없으면 고정된 계약이 없는 것이다
 if [ "$CONTRACT_IMPACT" = 1 ] && [ ! -d "$WORK_DIR" ]; then
   echo "[CONTRACT IMPACT] $ROOT/$WORK_DIR 없음 — 진행 중인 피처 산출물이 없다. 아직 고정된 계약이 없다(아무것도 만들지 않았다)"
@@ -546,6 +603,8 @@ if [ "$(cd "$PROJECT_ROOT" && pwd -P)" != "$(pwd -P)" ]; then
   [ -f "$CORE_RULES_FILE" ] || [ -n "$LOCATE_ONLY" ] || { echo "[FAIL] worktree 에 core_rules.md 없음: $CORE_RULES_FILE — .claude/hooks 를 커밋하거나 복사하라" >&2; exit 1; }
   echo "[feature-run] 프로젝트 경로 재바인딩: $PROJECT_ROOT (규칙·conventions·워커 스킬을 이 worktree 에서 읽는다)"
 fi
+
+if [ "$FEATURE_LAYOUT" = shared ]; then export FEATURE_ORIGIN_ROOT FEATURE_PROJECT_ROOT="$ROOT"; fi   # 하위 루프가 같은 두 루트를 쓴다
 
 exec </dev/null
 mkdir -p "$WORK_DIR"
@@ -677,7 +736,7 @@ native_continuation_arm() {
   # 자동 재개로 띄운 실행이 같은 요청 그대로 다시 42 면 새 감시자를 띄우지 않는다(같은 결과의 반복 재개 금지 — 감시자가 RESUME_NO_PROGRESS 로 남긴다).
   if [ "${FEATURE_CONTINUATION_PARENT:-}" = "$rid" ]; then NATIVE_CONTINUATION_STATUS=no_progress; return 0; fi
   if out="$(bash "$SKILL_DIR/scripts/native-continuation.sh" start --dir "$(native_dir)" --request "$req" --launch-root "$LAUNCH_ROOT" \
-        --runner "$SKILL_DIR/scripts/feature-run.sh" ${FEATURE_ID:+--feature "$FEATURE_ID"} --origin "$LAUNCH_ROOT" --launch-env "$LAUNCH_ENV_JSON" --launch-env-names "$LAUNCH_ENV_NAMES_JSON" --resume-argv "$RESUME_ARGV_JSON" 2>&1)"; then
+        --runner "$SKILL_DIR/scripts/feature-run.sh" ${FEATURE_ID:+--feature "$FEATURE_ID"} --origin "$LAUNCH_ORIGIN" --launch-env "$LAUNCH_ENV_JSON" --launch-env-names "$LAUNCH_ENV_NAMES_JSON" --resume-argv "$RESUME_ARGV_JSON" --runtime-id "$(binding_runtime_id)" 2>&1)"; then
     NATIVE_CONTINUATION_STATUS=armed
     log "$out"
     return 0
@@ -772,7 +831,7 @@ trap 'rc=$?; case $rc in 0|2|3|42) ;; *) on_unexpected_exit "$rc";; esac; releas
 #   지문 없는 옛 형식(version 1)은 무엇을 보고 확정했는지 증명할 수 없으므로 적용하지 않는다.
 UNIT_CONTRACT_IMPACT_REQUEST="$WORK_DIR/unit-contract-impact.request.json"
 # unit 계약 영향 확정·미리 보기(scripts/contract-impact.sh)
-[ -f "$SKILL_DIR/scripts/contract-impact.sh" ] || env_error "스크립트 없음: contract-impact.sh (unit 계약 영향 확정·미리 보기) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/contract-impact.sh" ] || env_error "스크립트 없음: contract-impact.sh (unit 계약 영향 확정·미리 보기) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/contract-impact.sh"
 
 # ---------- preflight ----------
@@ -781,7 +840,7 @@ STAGE=preflight
 # 모델 호출 전에 멈춘다. scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION 과 함께 올린다.
 REQUIRED_RUNTIME_CONTRACT_VERSION=5
 [ "${FEATURE_RUNTIME_CONTRACT_VERSION:-}" = "$REQUIRED_RUNTIME_CONTRACT_VERSION" ] \
-  || env_error "런타임 계약 표식(scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION=${FEATURE_RUNTIME_CONTRACT_VERSION:-없음})이 이 스크립트가 요구하는 값($REQUIRED_RUNTIME_CONTRACT_VERSION)과 다르다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행한 뒤 재실행"
+  || env_error "런타임 계약 표식(scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION=${FEATURE_RUNTIME_CONTRACT_VERSION:-없음})이 이 스크립트가 요구하는 값($REQUIRED_RUNTIME_CONTRACT_VERSION)과 다르다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 require_role_bins DESIGNER VALIDATOR WORKER REVIEWER FIXER jq uuidgen envsubst git || env_error "역할별 CLI 확인 실패"
 for f in consensus-loop.sh impl-review-loop.sh; do
   [ -x "$SKILL_DIR/scripts/$f" ] || env_error "스크립트 없음/실행권한 없음: $f"
@@ -789,21 +848,21 @@ done
 [ -f "$SKILL_DIR/scripts/worker-invoke.sh" ] || env_error "스크립트 없음: worker-invoke.sh (run_worker)"
 [ -f "$SKILL_DIR/scripts/notify-done.sh" ] || env_error "스크립트 없음: notify-done.sh (notify_feature_done)"
 # 프로젝트 빠른 검사 연결(선택 기능): 실행은 리뷰 루프가 하고, 러너는 설정 여부(fast_check_configured)와 결과 처리만 쓴다. 파일이 없으면 혼합 설치다.
-[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || env_error "스크립트 없음: fast-check.sh (프로젝트 빠른 검사 연결) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || env_error "스크립트 없음: fast-check.sh (프로젝트 빠른 검사 연결) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/fast-check.sh"
-[ -f "$SKILL_DIR/scripts/native-agent-bridge.sh" ] || env_error "스크립트 없음: native-agent-bridge.sh (native Agent 인계) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/native-agent-bridge.sh" ] || env_error "스크립트 없음: native-agent-bridge.sh (native Agent 인계) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # agent 정의 일괄 준비·등록 증거 게이트(아래 재개 지점 결정 뒤에 부른다). 옛 브리지면 정의 충돌로 오인되는 실패가 아니라 혼합 설치로 멈춘다.
 declare -F native_definitions_preflight native_definition_gate >/dev/null \
-  || env_error "scripts/native-agent-bridge.sh 에 native_definitions_preflight/native_definition_gate 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+  || env_error "scripts/native-agent-bridge.sh 에 native_definitions_preflight/native_definition_gate 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # 구현 후 DOC_GAP 범위 확장은 scripts/lib/ 의 함수다. 런타임 계약 표식은 올리지 않는다
 # (그 값은 native 요청의 스킬 지문에 들어가 진행 중 요청을 무효로 만든다) — 대신 이름으로 혼합 설치를 가린다.
 declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint >/dev/null \
-  || env_error "scripts/lib/ 에 doc_gap_scope_extension_apply/doc_gap_scope_extension_hint 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+  || env_error "scripts/lib/ 에 doc_gap_scope_extension_apply/doc_gap_scope_extension_hint 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # Codex App Server backend 연결부. 없으면 혼합 설치다 — Codex 역할을 codex exec 로 조용히 돌리지 않고 여기서 멈춘다(런타임 실행 파일은 아래 G0 의 runtime_artifact_verify 가 본다).
-[ -f "$SKILL_DIR/scripts/codex-app-server.sh" ] || env_error "스크립트 없음: codex-app-server.sh (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/codex-app-server.sh" ] || env_error "스크립트 없음: codex-app-server.sh (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # Unit 정적 검사·위험도별 검증은 같은 파일의 엔진을 쓴다. scripts/ 만 옛 버전이면(헬퍼 없음) 설정된 검사를 조용히 건너뛰게 되므로 혼합 설치로 멈춘다.
 declare -F unit_check_run risk_verify_run unit_check_policy_missing_paths check_plan_prepare contract_plan_prepare check_digest_path >/dev/null \
-  || env_error "scripts/fast-check.sh 에 unit_check_run/risk_verify_run/unit_check_policy_missing_paths/check_plan_prepare/contract_plan_prepare/check_digest_path 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+  || env_error "scripts/fast-check.sh 에 unit_check_run/risk_verify_run/unit_check_policy_missing_paths/check_plan_prepare/contract_plan_prepare/check_digest_path 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # 테스트 실행 한도: 첫 모델 호출 전에 확인한다(0 으로 한도를 끄는 길은 없다). 계약·체크포인트·세션 지문에는 넣지 않는다.
 [[ "${TARGETED_TEST_TIMEOUT_SEC:-1800}" =~ ^[1-9][0-9]*$ ]] || env_error "TARGETED_TEST_TIMEOUT_SEC='${TARGETED_TEST_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
 [[ "${VERIFY_TIMEOUT_SEC:-3600}" =~ ^[1-9][0-9]*$ ]] || env_error "VERIFY_TIMEOUT_SEC='${VERIFY_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
@@ -846,7 +905,7 @@ if [ "$NEW" = 1 ]; then
   moved=0
   for item in "$WORK_DIR"/* "$WORK_DIR"/.session-* "$WORK_DIR"/.unit-contract; do   # .unit-contract = unit 계약 렌더링(파생물) — 이전 피처 것이 남지 않게 함께 옮긴다
     [ -e "$item" ] || continue
-    case "$(basename "$item")" in archive|live.log|feature.json) continue;; esac   # feature.json 은 worktree 자체의 기록 — 피처 재시작에도 남긴다
+    case "$(basename "$item")" in archive|live.log|feature.json|runtime.json) continue;; esac   # feature.json·runtime.json 은 worktree 자체의 기록과 런타임 결속 — 피처 재시작에도 남긴다
     mkdir -p "$archive_dir"; mv "$item" "$archive_dir/"; moved=1
   done
   [ "$moved" = 1 ] && log "이전 산출물 → $archive_dir"
@@ -861,7 +920,7 @@ export CONTRACT_FEATURE_ID   # 하위 합의 루프가 같은 id 로 게이트�
 contract_feature_id_required() {
   [ -n "$CONTRACT_FEATURE_ID" ] || env_error "피처 id 를 알 수 없다 — 계약의 feature_id 를 대조하려면 --feature <id> 로 실행한다($WORK_DIR/feature.json 도 없다)"
 }
-runtime_artifact_verify "$SKILL_DIR/bin" || env_error "RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — install.sh 를 다시 실행한 뒤 재실행"
+runtime_artifact_verify "$SKILL_DIR/bin" || env_error "RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — $(runtime_repair_hint)"
 contract_legacy_detected && stop_need_user LEGACY_FEATURE_CONTRACT "$ROOT/$WORK_DIR 에 구 Markdown 계약 문서(contract_legacy_detected 의 감지 목록)가 있고 계약 정본($CONTRACT_FILE)·초안($CONTRACT_DRAFT)이 없다 — 이 런타임은 구 피처를 이어 가지 않는다(자동 변환·승계 없음). 이전 런타임으로 끝내거나, --new 로 산출물을 archive 하고 request.txt + contract-draft.toon 으로 새로 시작한다"
 contract_rc=0; contract_pending_recover || contract_rc=$?
 case "$contract_rc" in
@@ -927,17 +986,20 @@ claim_live_launch_lock() {
   mkdir "$LIVE_LOCK_DIR" 2>/dev/null
 }
 
-if [ -x "$ROOT/feature-live" ] && claim_live_launch_lock; then
+# 공용 배치의 뷰어는 이 버전의 것이고 볼 트리를 인자로 받는다. 프로젝트 사본은 실행 루트의 파일이다
+if [ "$FEATURE_LAYOUT" = shared ]; then live_viewer="$SKILL_DIR/scripts/feature-live"; live_args=(--root "$ROOT" --lock-held); live_command="'$live_viewer' --root '$ROOT' --lock-held"
+else live_viewer="$ROOT/feature-live"; live_args=(--lock-held); live_command="$live_viewer --lock-held"; fi
+if [ -x "$live_viewer" ] && claim_live_launch_lock; then
   printf '%s\n' "$$" > "$LIVE_LOCK_DIR/launcher.pid"
   live_launched=0
   case "$(uname)" in
     Darwin)
-      osascript -e "tell application \"Terminal\" to do script \"$ROOT/feature-live --lock-held\"" \
+      osascript -e "tell application \"Terminal\" to do script \"$live_command\"" \
         >/dev/null 2>&1 && live_launched=1
       ;;
     Linux)
-      (x-terminal-emulator -e "$ROOT/feature-live" --lock-held \
-        || gnome-terminal -- "$ROOT/feature-live" --lock-held) >/dev/null 2>&1 &
+      (x-terminal-emulator -e "$live_viewer" "${live_args[@]}" \
+        || gnome-terminal -- "$live_viewer" "${live_args[@]}") >/dev/null 2>&1 &
       live_launched=1
       ;;
   esac
@@ -1319,7 +1381,7 @@ source "$SKILL_DIR/scripts/notify-done.sh"
 # 기록은 지우지 않고 active=false 로 닫는다. 이 파일을 지우거나 고쳐서 넘어가는 것은 복구가 아니다.
 CHECK_FIX_PENDING="$WORK_DIR/check-fix.pending.json"
 # 빠른 검사 수정 턴 재개(scripts/check-fix-resume.sh)
-[ -f "$SKILL_DIR/scripts/check-fix-resume.sh" ] || env_error "스크립트 없음: check-fix-resume.sh (빠른 검사 수정 턴 재개) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/check-fix-resume.sh" ] || env_error "스크립트 없음: check-fix-resume.sh (빠른 검사 수정 턴 재개) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/check-fix-resume.sh"
 # ---------- native Agent 워커 요청의 재실행 pass (unit 밖 호출 지점: verify worker-fix · check-fix · review-gap) ----------
 # 이 세 호출 지점은 1차 실행이 호출 직전까지의 기록(한도 증가·check-fix.pending·review-gap 실행 식별자·호출 전 tree)을 이미 남기고 exit 42 로 나갔다.
@@ -1366,7 +1428,7 @@ if risk_verify_configured; then
   esac
 fi
 # unit 실행·검증(scripts/unit-run.sh)
-[ -f "$SKILL_DIR/scripts/unit-run.sh" ] || env_error "스크립트 없음: unit-run.sh (unit 실행·검증) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/unit-run.sh" ] || env_error "스크립트 없음: unit-run.sh (unit 실행·검증) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/unit-run.sh"
 
 
@@ -1430,7 +1492,7 @@ while :; do
   case "$STAGE" in
 
     design)
-      set +e; bash "$SKILL_DIR/scripts/consensus-loop.sh" design; rc=$?; set -e
+      set +e; FEATURE_RELEASE_VERIFIED_BY="$$" bash "$SKILL_DIR/scripts/consensus-loop.sh" design; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
         0) consensus_exit0_note design
@@ -1452,7 +1514,7 @@ while :; do
         1) stop_need_docs CONTRACT_INVALID "계약 정본이 impl 게이트(check --stage IMPL)를 통과하지 못했다(검증자 호출 전, 모델 0회): $CONTRACT_GATE_DETAIL — --contract-draft 로 초안을 받아 고친 뒤 재실행";;
         *) env_error "계약 impl 게이트 검사 실패($CONTRACT_FILE)";;
       esac
-      set +e; bash "$SKILL_DIR/scripts/consensus-loop.sh" impl; rc=$?; set -e
+      set +e; FEATURE_RELEASE_VERIFIED_BY="$$" bash "$SKILL_DIR/scripts/consensus-loop.sh" impl; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
         0) consensus_exit0_note impl
@@ -1692,7 +1754,7 @@ while :; do
       # 리뷰어를 부르기 전에 완료 unit 의 정적 검사 증거가 지금의 코드에 대한 것인지 확인한다(모델 0회 — 아니면 그 unit 의 검사만 재실행, 위반이면 사용자에게).
       unit_checks_refresh "review 진입"
       # --new-review-attempt 는 이 실행의 첫 리뷰 루프 호출에만 전달한다(verify 실패 뒤의 재리뷰까지 새 시도로 만들지 않는다)
-      set +e; FEATURE_REVIEW_NEW_ATTEMPT="$NEW_REVIEW_ATTEMPT" bash "$SKILL_DIR/scripts/impl-review-loop.sh"; rc=$?; set -e
+      set +e; FEATURE_RELEASE_VERIFIED_BY="$$" FEATURE_REVIEW_NEW_ATTEMPT="$NEW_REVIEW_ATTEMPT" bash "$SKILL_DIR/scripts/impl-review-loop.sh"; rc=$?; set -e
       NEW_REVIEW_ATTEMPT=0
       native_propagate_rc "$rc"
       case $rc in

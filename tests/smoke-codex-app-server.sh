@@ -27,7 +27,7 @@ mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/side" "$TMP/state"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 command -v node >/dev/null 2>&1 || fail "node 가 없다 — 이 스모크의 가짜 App Server(tests/fake-codex-app-server.mjs)는 Node.js 18+ 로 돈다(런타임은 Rust 실행 파일이다)"
-source "$PROJECT_SRC/tests/runtime-fixture.sh"   # run-smokes 가 스테이징한 Rust 런타임 — 스킬 사본의 bin/ 으로 복사하고, I2 의 install.sh 에 --runtime-dir 로 넘긴다
+source "$PROJECT_SRC/tests/runtime-fixture.sh"   # run-smokes 가 스테이징한 Rust 런타임 — 스킬 사본의 bin/ 으로 복사한다(I2 의 프로젝트 사본은 tests/embedded-install.sh 가 만든다)
 unset CODEX_APP_GUARD_REVIEWED_SHA256   # 사용자 환경에 등록된 가드 지문이 사례(배포본 지문 하나만 통과)를 흐리지 않게 한다
 
 mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
@@ -500,22 +500,18 @@ grep '^rpc thread/start ' "$FAKE_LOG" | tail -1 | grep -q "cwd=$WT\$" && grep '^
 git worktree remove --force "$TMP/wt" >/dev/null 2>&1; git branch -q -D smoke-wt >/dev/null 2>&1
 pass "I1: 작업 루트마다(복사본·git worktree) 세션·호출 기록·thread 가 분리되고, 다른 루트의 원장은 project_root 불일치로 거부된다"
 
-# ===== I2: 설치 — 새 설치는 app_server, 기존 config.sh 는 보존(줄이 없어도 app_server), 혼합 버전은 사전 거부 =====
+# ===== I2: 프로젝트 사본 — 템플릿의 기본값은 app_server, 줄이 없거나 빈 설정도 app_server, 옛 config.sh 본문은 로더가 사전 거부 =====
 INST="$TMP/install-target"; mkdir -p "$INST" && git -C "$INST" init -q
-bash "$PROJECT_SRC/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$INST" > "$TMP/i2.log" 2>&1 || { tail -20 "$TMP/i2.log"; fail "I2: 새 설치 실패"; }
+bash "$PROJECT_SRC/tests/embedded-install.sh" "$INST" > "$TMP/i2.log" 2>&1 || { tail -20 "$TMP/i2.log"; fail "I2: 프로젝트 사본 준비 실패"; }
 ICFG="$INST/.claude/skills/feature/config.sh"
 grep -q '^CODEX_BACKEND="app_server"' "$ICFG" && [ -f "$INST/.claude/skills/feature/scripts/codex-app-server.sh" ] && [ -x "$INST/.claude/skills/feature/bin/feature-codex-app-server" ] \
-  || fail "I2: 새 설치의 기본 backend·런타임 파일 불일치"
+  || fail "I2: 사본의 기본 backend·런타임 파일 불일치"
 sed -i.bak '/^CODEX_BACKEND=/d; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$ICFG" && rm -f "$ICFG.bak"
-cp "$ICFG" "$TMP/i2-config.keep"
-bash "$PROJECT_SRC/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$INST" > "$TMP/i2b.log" 2>&1 || { tail -20 "$TMP/i2b.log"; fail "I2: 재설치 실패"; }
-cmp -s "$ICFG" "$TMP/i2-config.keep" || fail "I2: 재설치가 기존 config.sh 를 바꿨다"
-grep -q 'CODEX_BACKEND 가 설정되지 않았습니다 — 기본값 app_server' "$TMP/i2b.log" && grep -qF 'CODEX_BACKEND="legacy_exec" 를 명시' "$TMP/i2b.log" || fail "I2: 기본값 app_server·legacy_exec 명시 안내가 없다"
 [ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: CODEX_BACKEND 줄이 없는 기존 설정이 기본값 app_server 로 라우팅되지 않음"
 [ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && CODEX_BACKEND="" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: 빈 CODEX_BACKEND 가 app_server 로 라우팅되지 않음"
 printf 'FEATURE_RUNTIME_CONTRACT_VERSION=2\n' >> "$ICFG"   # 구 설정: 런타임 소유 줄(분리 이전의 런타임 계약 표식)이 남은 config.sh
 cp "$ICFG" "$TMP/i2-config.old"
-bash "$PROJECT_SRC/install.sh" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" "$INST" > "$TMP/i2c.log" 2>&1 && fail "I2: 옛 config.sh 본문(런타임 계약 2) 위에 새 스크립트가 설치됨"
+( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" ) > "$TMP/i2c.log" 2>&1 && fail "I2: 옛 config.sh 본문(런타임 계약 2)이 새 스크립트와 함께 로드됨"
 grep -q '혼합 설치 방지' "$TMP/i2c.log" && cmp -s "$ICFG" "$TMP/i2-config.old" || fail "I2: 혼합 설치 거부·config 보존이 아님"
 # 런타임 파일이 빠진 혼합 설치: Codex 역할 호출이 exec 로 대체되지 않고 명시적으로 실패한다
 reset_case
@@ -523,7 +519,7 @@ mv .claude/skills/feature/scripts/codex-app-server.sh "$TMP/held-codex-app-serve
 ro_call i2 "$TMP/side/i2.json" > "$TMP/i2d.log" 2>&1; rc=$?
 mv "$TMP/held-codex-app-server.sh" .claude/skills/feature/scripts/codex-app-server.sh
 [ "$rc" -ne 0 ] && grep -q 'Codex App Server 런타임 없음' "$TMP/i2d.log" && [ "$(execs)" -eq 0 ] || { cat "$TMP/i2d.log"; fail "I2: 런타임 없는 혼합 설치가 명시적으로 실패하지 않음"; }
-pass "I2: 새 설치 기본 app_server / 기존 config.sh 보존 + 명시적 전환 안내 / 옛 본문·런타임 누락은 사전 거부(exec 대체 없음)"
+pass "I2: 사본의 기본 app_server / 줄이 없거나 빈 설정도 app_server / 옛 본문·런타임 누락은 사전 거부(exec 대체 없음)"
 
 # ===== U1: 사용량 — thread 누적값의 차이, 호출당 1행, 중복 이벤트 무시, 근거 없으면 unknown =====
 reset_case

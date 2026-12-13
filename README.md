@@ -23,7 +23,7 @@ Claude Code용 다중 에이전트 합의 파이프라인 스킬.
 
 ### 실행 backend
 
-모델 ID 가 실행 계열을 정한다. `claude*` 는 Claude, `gpt-*`/`o*`/`codex*` 는 Codex 다. 이름으로 정할 수 없는 모델은 `config.sh` 의 `<ROLE>_CLI=claude|codex` 로 지정한다.
+모델 ID 가 실행 계열을 정한다. `claude*` 는 Claude, `gpt-*`/`o*`/`codex*` 는 Codex 다. 이름으로 정할 수 없는 모델은 프로젝트 설정 `config.sh` 의 `<ROLE>_CLI=claude|codex` 로 지정한다.
 
 | 설정 | 기본값 | 실행 방식 | 레거시 값 |
 |---|---|---|---|
@@ -101,50 +101,63 @@ flowchart TD
 - [Claude Code](https://claude.com/claude-code) CLI 와 OpenAI Codex CLI. 둘 다 로그인 상태여야 한다.
 - `jq`, `uuidgen`, `envsubst`(gettext). macOS 에서는 `brew install jq gettext`.
 - git 저장소인 대상 프로젝트.
-- 설치할 때만 Rust toolchain(rustup, cargo). 버전은 `rust/rust-toolchain.toml` 이 고정한다.
+- 설치와 업데이트 때만 Rust toolchain(rustup, cargo). 버전은 `rust/rust-toolchain.toml` 이 고정한다.
 
 파이프라인 실행에는 Rust 와 Node.js 가 필요 없다. 빌드와 스모크는 macOS arm64 에서만 실행했고 다른 플랫폼은 미검증이다.
 
 ## 설치
 
-1. 이 저장소에서 설치 스크립트를 실행한다. Rust 런타임을 빌드하고 검증한 뒤 스킬 파일을 교체한다. 새 설치와 업데이트 모두 같은 명령이다.
+런타임은 사용자마다 한 번 설치하고, 프로젝트에는 설정과 훅만 둔다. 업데이트도 한 번이면 준비된 모든 프로젝트의 새 피처에 적용된다.
+
+1. 이 저장소에서 설치 스크립트를 실행한다. `main` 커밋을 빌드하고 검증해 `~/.local/share/feature-skill` 에 설치한 뒤, 지정한 프로젝트를 준비한다.
 
    ```bash
    ./install.sh /path/to/target-project
    ```
 
-   빌드나 검증이 실패하면 기존 설치는 바뀌지 않는다. 빌드된 런타임이 있으면 `--runtime-dir <dir>` 로 빌드를 건너뛴다.
+   어느 단계가 실패해도 이미 설치된 버전과 프로젝트의 기존 파일은 바뀌지 않는다. 빌드된 런타임이 있으면 `--runtime-dir <dir>` 로 빌드를 건너뛴다. `~/.claude/skills/feature` 에 다른 스킬이 이미 있으면 그대로 두고 알린다. 바꾸려면 `--replace-entry` 를 붙인다.
 
-2. 출력의 `[WARN]` 항목을 처리한다. 기존 `.claude/settings.json` 과 `.codex/hooks.json` 은 덮어쓰지 않으므로, 빠진 훅이 있으면 추가할 내용이 출력된다.
+2. 출력의 `[다음 단계]` 를 처리한다. 기존 `.claude/settings.json` 과 `.codex/hooks.json` 은 고치지 않으므로, 빠진 훅이 있으면 추가할 내용이 출력된다.
 
-3. 대상 프로젝트의 `.claude/skills/feature/config.sh` 에서 `CHANGE_ME` 를 채우고 역할별 모델을 확인한다.
+3. 대상 프로젝트의 `.claude/feature/config.sh` 에서 `CHANGE_ME` 를 채우고 역할별 모델을 확인한다.
 
    ```bash
    TEST_CMD="<프로젝트 테스트 명령>"    # 예: "npm test", "./gradlew test"
    LINT_CMD="<린트·빌드 검증 명령>"
    ```
 
-4. 모델이나 effort 를 바꿨으면 대상 프로젝트에서 Agent 정의를 다시 만들고, 열려 있는 Claude Code 세션을 재시작한다.
+4. 모델이나 effort 를 바꿨으면 대상 프로젝트에서 Agent 정의를 만든다. 그다음 열려 있는 Claude Code 세션을 재시작한다.
 
    ```bash
-   bash .claude/skills/feature/scripts/native-agent-bridge.sh prepare-agents
+   feature-skill exec native-agent-bridge.sh prepare-agents
    ```
+
+   `feature-skill` 을 찾지 못하면 `~/.local/share/feature-skill/bin/feature-skill` 로 실행한다.
 
 5. Codex 호환성을 확인한다. 모델은 호출하지 않는다.
 
    ```bash
-   bash .claude/skills/feature/scripts/codex-app-server.sh preflight
+   feature-skill exec codex-app-server.sh preflight
    ```
 
    편집 역할(워커, 디자이너, 수정자)을 Codex 모델로 돌리면 Codex 에서 프로젝트와 `worker_guard.sh` 훅도 신뢰해 둬야 한다.
 
 6. (선택) 저장소 루트에 `conventions.md` 를 두면 모든 역할에 전달된다. 워커 전용 규칙은 `.claude/hooks/core_rules.md` 에 적는다.
 
-진행 중인 피처가 있으면 `install.sh` 가 멈춘다. 훅 등록과 업데이트 동작의 상세는 [installation.md](docs/installation.md)에 있다.
+### 프로젝트 추가, 업데이트, 되돌리기
 
-### 구 설치 이관
+| 명령 | 동작 |
+|---|---|
+| `feature-skill init [project]` | 프로젝트를 준비한다. 없는 파일만 만든다. `--plan` 은 할 일만 출력 |
+| `feature-skill update [ref]` | 소스 저장소의 커밋(기본 `main`)을 설치하고 기본 버전으로 바꾼다. fetch 는 하지 않는다 |
+| `feature-skill rollback [version]` | 설치된 이전 버전을 다시 기본으로 쓴다 |
+| `feature-skill status` | 설치된 버전과 현재 프로젝트의 상태를 보여 준다 (읽기 전용) |
 
-`config.sh` 안에 런타임 함수나 버전 상수가 있는 이전 설치는 `install.sh` 가 활성 코드를 바꾸지 않고 멈춘다. [이관 절차](docs/installation.md#구-설치-이관-런타임-분리-이전-configsh)를 따른 뒤 다시 실행한다.
+피처는 시작할 때의 버전에 결속된다. 진행 중인 피처가 있어도 업데이트할 수 있고, 그 피처는 끝까지 시작한 버전으로 돈다. 상세와 복구 절차는 [installation.md](docs/installation.md)에 있다.
+
+### 종전 설치 이관
+
+예전 `install.sh` 로 스킬 전체를 복사한 프로젝트는 `feature-skill init` 이 한 번 옮긴다. 옛 파일은 지우지 않고 `.agent-work/archive/` 아래에 보관한다. 종전 설치로 시작한 피처가 남아 있으면 `MIGRATION_HELD` 로 미루고 종전 설치가 그대로 동작한다. 먼저 `--plan` 으로 확인한다. [이관 절차](docs/installation.md#종전-설치의-이관)를 본다.
 
 ## 사용
 
@@ -158,7 +171,7 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 
 ### 러너 명령
 
-보통은 오케스트레이터가 실행한다. 아래 옵션은 `bash .claude/skills/feature/scripts/feature-run.sh --feature <id>` 뒤에 붙인다.
+보통은 오케스트레이터가 실행한다. 아래 옵션은 프로젝트 안에서 `feature-skill run --feature <id>` 뒤에 붙인다. 피처가 결속된 버전의 러너가 실행된다.
 
 | 옵션 | 동작 |
 |---|---|
@@ -187,15 +200,15 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 
 ### 진행 상황 보기
 
-러너가 `feature-live` 로그 창을 자동으로 연다. 직접 열려면 별도 터미널에서 실행한다.
+러너가 `feature-live` 로그 창을 자동으로 연다. 직접 열려면 별도 터미널의 피처 worktree 에서 실행한다.
 
 ```bash
-"$(git rev-parse --show-toplevel)/feature-live"
+feature-skill exec feature-live --root "$(git rev-parse --show-toplevel)"
 ```
 
 ## 설정
 
-설정은 `config.sh` 에 있고 각 항목의 설명도 그 파일에 있다. 알림 변수만 셸 환경에 둔다.
+설정은 프로젝트의 `.claude/feature/config.sh` 에 있고 각 항목의 설명도 그 파일에 있다. 프로젝트마다 독립적이며 업데이트가 덮어쓰지 않는다. 알림 변수만 셸 환경에 둔다.
 
 ### 라운드 한도
 
@@ -259,22 +272,24 @@ export NTFY_TIMEOUT=5                            # 선택. HTTP 제한 시간(�
 
 ```bash
 bash tests/run-smokes.sh        # 무과금 스모크 전체. cargo 와 node 필요
-bash tests/install-smoke.sh     # 설치와 훅 연결만
+bash tests/run-smokes.sh install-smoke     # 설치와 훅 연결, 문서 검사만
 ```
 
 실제 모델을 부르는 유료 회귀는 역할의 프롬프트나 스키마를 바꿨을 때만, 승인 파일을 만든 뒤 실행한다. 개별 테스트와 회귀 절차는 [testing.md](docs/testing.md)에 있다.
 
 ## 구조
 
+이 저장소는 런타임의 소스다. 설치하면 커밋 하나가 버전 디렉터리 하나가 된다.
+
 ```
-.claude/skills/feature/     스킬 본체: SKILL.md, config.sh, scripts/, prompts/, schemas/, references/, templates/
+.claude/skills/feature/     런타임 본체: SKILL.md, config.sh(설정 템플릿), scripts/, prompts/, schemas/, references/, agents/, templates/
 .claude/skills/feature-patch/   변경분 페이지 스킬
-.claude/hooks/              Claude Code 훅과 core_rules.md
+.claude/hooks/              Claude Code 훅 구현과 core_rules.md
 .codex/                     Codex 훅과 워커 가드
 rust/                       계약 도구와 Codex App Server 런타임 소스
 tests/                      무과금 스모크와 유료 회귀
 docs/                       사용자와 개발자용 상세 문서
-install.sh                  빌드, 검증, 설치, 업데이트
+install.sh                  첫 설치(update 와 init 을 차례로 실행)
 feature-live                실시간 로그 뷰어
 ```
 
@@ -286,7 +301,7 @@ feature-live                실시간 로그 뷰어
 |---|---|
 | [SKILL.md](.claude/skills/feature/SKILL.md) | 오케스트레이터 행동 계약 |
 | [references/](.claude/skills/feature/references/) | 런타임 계약과 복구 절차의 원문 |
-| [docs/installation.md](docs/installation.md) | 설치 검증, 훅 등록, 구 설치 이관 |
+| [docs/installation.md](docs/installation.md) | 공용 런타임, 프로젝트 준비, 업데이트, 이관, 복구 |
 | [docs/checks.md](docs/checks.md) | 선택 검사 설정과 예시 |
 | [docs/telemetry.md](docs/telemetry.md) | 산출물, 사용량, 비용 예산, 압축, 러너 출력 |
 | [docs/design.md](docs/design.md) | 설계 근거와 신뢰성 장치 |

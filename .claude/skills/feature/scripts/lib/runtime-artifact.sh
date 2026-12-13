@@ -2,12 +2,14 @@
 # =============================================================
 # .claude/skills/feature/scripts/lib/runtime-artifact.sh — Rust 런타임 실행 파일(bin/)의 경로·스테이징·manifest·검증
 # 바이너리 이름, bin/ 위치, runtime-manifest.json 형식, ABI·기능 세대 상수와 그 검증은 이 파일만 안다.
-# install.sh·tests/run-smokes.sh 는 소스 저장소의 이 파일을 source 한다(대상 런타임 없이). 정의만 있고 실행문은 상수 대입뿐이다.
+# 로더 말고도 관리 명령(scripts/feature-skill.sh — 버전의 빌드·조립·검증)과 tests/run-smokes.sh 가 이 파일만 source 한다(프로젝트 설정 없이). 정의만 있고 실행문은 상수 대입뿐이다.
 # 검증 실패는 반환 1 과 RUNTIME_ARTIFACT_DETAIL("<검사>: <내용>")이다. 검사는 manifest → 바이너리(존재·일반 파일·실행 권한·SHA-256·크기)
 #   → 대상 OS/arch → --runtime-info(kind·abi·generation) 순으로 하고 첫 실패에서 멈춘다 — 해시가 다른 바이너리는 실행하지 않는다.
 # 무결성은 manifest 대조와 실행 호환성 확인이다. 둘 다 바꿀 수 있는 공격자에 대한 보호(서명)는 아니다.
 # 통과한 내용은 bin/ 옆 .runtime-gen-<세대 id>/ 에 읽기 전용 사본으로 고정하고(bin/ 과 같은 깊이 — 바이너리가 ../schemas 등을 자기 위치 기준으로 찾는다), --runtime-info 와 이후 실행(runtime_bin)은 그 사본을 쓴다 —
 #   검증한 뒤 설치가 bin/ 을 바꿔도 이 프로세스는 검증한 바이트를 실행한다. 같은 내용이면 같은 사본을 다시 쓴다.
+# 공용 버전 디렉터리(lib/paths.sh 의 shared)의 bin/ 은 사본을 만들지 않고 제자리에서 실행한다 — 설치된 버전에는 아무것도 쓰지 않는다. 대신 이 프로세스에서 처음 통과한 내용만
+#   인정한다: 그 뒤 다른 내용은 그 자체로 유효해도 실행하지 않고 changed 로 거부한다(사용하는 쪽은 실행 직전에 runtime_artifact_verify 를 부른다).
 # =============================================================
 FEATURE_RUNTIME_ABI=1
 FEATURE_RUNTIME_GENERATION=2
@@ -87,6 +89,19 @@ _runtime_artifact_snapshot() { # dir generation → stdout: 그 내용의 읽기
   printf '%s\n' "$snap"
 }
 
+_runtime_artifact_in_place() { # dir — 공용 버전 디렉터리의 bin/ 이면 0. lib/paths.sh 없이 이 파일만 source 하는 설치 도구는 버전을 다루지 않는다
+  declare -F feature_runtime_layout >/dev/null && [ "$(feature_runtime_layout "$(dirname "$1")")" = shared ]
+}
+
+_runtime_artifact_run_dir() { # dir generation → stdout: 검증한 내용을 실행할 디렉터리(사본, 공용 버전이면 그 자신). 처음 통과한 내용과 다르면 1
+  _runtime_artifact_in_place "$1" || { _runtime_artifact_snapshot "$1" "$2"; return; }
+  case "${_RUNTIME_ARTIFACT_FIRST:-}" in
+    "$1"$'\n'"$2") ;;
+    "$1"$'\n'*) return 1 ;;
+  esac
+  printf '%s\n' "$1"
+}
+
 _runtime_artifact_host_matches() { # target-triple — 이 호스트의 OS/arch 용이면 0
   local arch os
   arch="$(command -p uname -m)"; os="$(command -p uname -s)"   # PATH 의 uname 스텁에 흔들리지 않게 시스템 uname 을 쓴다
@@ -139,7 +154,7 @@ runtime_artifact_verify() { # bin-dir → 0 유효 | 1 무효(RUNTIME_ARTIFACT_D
   local dir="$1" manifest="$1/runtime-manifest.json" name file want got info target generation snap
   generation="$(_runtime_artifact_generation "$dir")" || generation=""
   if [ -n "$generation" ] && [ "${_RUNTIME_ARTIFACT_VERIFIED:-}" = "$dir"$'\n'"$generation" ] && _runtime_artifact_executables_ok "$dir" \
-     && [ "$(_runtime_artifact_snapshot "$dir" "$generation" 2>/dev/null)" = "${_RUNTIME_ARTIFACT_SNAPSHOT:-}" ]; then
+     && [ "$(_runtime_artifact_run_dir "$dir" "$generation" 2>/dev/null)" = "${_RUNTIME_ARTIFACT_SNAPSHOT:-}" ]; then
     return 0
   fi
   _RUNTIME_ARTIFACT_VERIFIED=""; _RUNTIME_ARTIFACT_SNAPSHOT=""
@@ -169,8 +184,10 @@ runtime_artifact_verify() { # bin-dir → 0 유효 | 1 무효(RUNTIME_ARTIFACT_D
   done
   target="$(jq -r .target "$manifest")"
   _runtime_artifact_host_matches "$target" || { RUNTIME_ARTIFACT_DETAIL="target: built for $target, host is $(command -p uname -s) $(command -p uname -m)"; return 1; }
-  [ -n "$generation" ] && snap="$(_runtime_artifact_snapshot "$dir" "$generation")" \
-    || { RUNTIME_ARTIFACT_DETAIL="changed: $dir was replaced during verification or its verified copy $(dirname "$dir")/.runtime-gen-* is unusable"; return 1; }
+  [ -n "$generation" ] && snap="$(_runtime_artifact_run_dir "$dir" "$generation")" \
+    || { RUNTIME_ARTIFACT_DETAIL="changed: $dir was replaced during verification or its verified copy $(dirname "$dir")/.runtime-gen-* is unusable"
+         ! _runtime_artifact_in_place "$dir" || RUNTIME_ARTIFACT_DETAIL="changed: $dir no longer holds the content first verified in this process"
+         return 1; }
   for name in $FEATURE_RUNTIME_BINARIES; do
     file="$snap/$name"
     info="$("$file" --runtime-info < /dev/null 2>/dev/null)" && jq -e 'type == "object"' <<< "$info" > /dev/null 2>&1 \
@@ -183,4 +200,5 @@ runtime_artifact_verify() { # bin-dir → 0 유효 | 1 무효(RUNTIME_ARTIFACT_D
     [ "$got" = "$FEATURE_RUNTIME_GENERATION" ] || { RUNTIME_ARTIFACT_DETAIL="generation: $file reports generation $got, expected $FEATURE_RUNTIME_GENERATION"; return 1; }
   done
   _RUNTIME_ARTIFACT_VERIFIED="$dir"$'\n'"$generation"; _RUNTIME_ARTIFACT_SNAPSHOT="$snap"
+  _RUNTIME_ARTIFACT_FIRST="$_RUNTIME_ARTIFACT_VERIFIED"
 }

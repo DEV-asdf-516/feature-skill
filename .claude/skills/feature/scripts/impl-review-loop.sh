@@ -44,7 +44,22 @@ while [ $# -gt 0 ]; do
   shift
 done
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 직접 시작한 루프는 러너처럼 로더를 읽기 전에 버전 전체를 manifest 와 대조한다(검증 모듈 셋은 읽기 전에 해시부터). 러너가 띄운 루프는 그 러너(부모 pid)가 이미 검증했다.
+if [ "${FEATURE_RELEASE_VERIFIED_BY:-}" != "$PPID" ] && { [ -e "$SKILL_DIR/release-manifest.json" ] || [ -L "$SKILL_DIR/release-manifest.json" ]; }; then
+  for _entry_module in paths runtime-artifact release; do
+    _entry_module="$SKILL_DIR/scripts/lib/$_entry_module.sh"
+    jq -e --arg p "${_entry_module#"$SKILL_DIR"/}" --arg sha "$({ sha256sum "$_entry_module" || shasum -a 256 "$_entry_module"; } 2>/dev/null | cut -c1-64)" \
+      'any(.files[]; .path == $p and .sha256 == $sha)' "$SKILL_DIR/release-manifest.json" >/dev/null 2>&1 \
+      || { echo "[FAIL] RUNTIME_VERSION_INVALID: manifest: $_entry_module 이 없거나 release-manifest.json 의 해시와 다르다 (런타임 $SKILL_DIR) — 설치된 버전이 손상됐다. 아무것도 쓰지 않았고 다른 버전으로 대신하지 않는다" >&2; exit 1; }
+    source "$_entry_module"
+  done
+  unset _entry_module
+  release_entry_verify "$SKILL_DIR"
+fi
+unset FEATURE_RELEASE_VERIFIED_BY
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
+# 직접 시작한 루프도 피처의 결속 버전인지 상태를 쓰거나 모델을 부르기 전에 확인한다(다른 버전의 루프·프롬프트·backend 를 섞지 않는다)
+binding_require "$PROJECT_ROOT" || exit 1
 PROJECT_CONVENTIONS="$(load_project_conventions)"
 # 컨벤션 본문은 위 PROJECT_CONVENTIONS 로 한 번만 전달한다(claude --append-system-prompt / codex 프롬프트 앞 블록).
 # 프롬프트에는 경로만 추가로 넣어 리뷰어·수정자가 basis_refs 에 실제 규칙 파일·줄을 인용할 수 있게 한다. 파일이 없으면 빈 값 = 컨벤션 검사 없음.
@@ -65,15 +80,15 @@ fi
 echo "[$(date '+%F %T')] impl-review-loop 시작"
 
 require_role_bins REVIEWER FIXER jq uuidgen envsubst git || exit 1
-[ -n "${REVIEWER_CONTRACT_VERSION:-}" ] || { echo "[FAIL] scripts/lib/runtime.sh 에 REVIEWER_CONTRACT_VERSION 이 없음 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
-[ -n "${REVIEW_CHECKER_VERSION:-}" ] || { echo "[FAIL] scripts/lib/runtime.sh 에 REVIEW_CHECKER_VERSION 이 없음 — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
+[ -n "${REVIEWER_CONTRACT_VERSION:-}" ] || { echo "[FAIL] scripts/lib/runtime.sh 에 REVIEWER_CONTRACT_VERSION 이 없음 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
+[ -n "${REVIEW_CHECKER_VERSION:-}" ] || { echo "[FAIL] scripts/lib/runtime.sh 에 REVIEW_CHECKER_VERSION 이 없음 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 SCHEMA_FILE="$SKILL_DIR/schemas/impl-review.schema.json"
 [ -f "$SCHEMA_FILE" ] || { echo "[FAIL] 스키마 없음: $SCHEMA_FILE" >&2; exit 1; }
 for prompt_file in reviewer.md fixer.md; do
   [ -f "$SKILL_DIR/prompts/$prompt_file" ] || { echo "[FAIL] 프롬프트 없음: $SKILL_DIR/prompts/$prompt_file" >&2; exit 1; }
 done
 git rev-parse --verify -q HEAD >/dev/null || { echo "[FAIL] HEAD 커밋 없음 — diff 기준선이 필요하다." >&2; exit 1; }
-[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/fast-check.sh (프로젝트 빠른 검사 연결) — install.sh 를 다시 실행해 스킬을 온전히 설치하라" >&2; exit 1; }
+[ -f "$SKILL_DIR/scripts/fast-check.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/fast-check.sh (프로젝트 빠른 검사 연결) — $(runtime_repair_hint)" >&2; exit 1; }
 source "$SKILL_DIR/scripts/fast-check.sh"
 
 # ---------- round/substep 단위 체크포인트 ----------
@@ -273,7 +288,7 @@ unit_check_evidence_gate() { # label
 INVALID_REVIEW="$WORK_DIR/reviews/invalid-review.json"
 INVALID_REVIEW_VERSION=1
 # 리뷰어 출력 계약 검사·무효 출력 기록(scripts/review-output.sh)
-[ -f "$SKILL_DIR/scripts/review-output.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/review-output.sh (리뷰어 출력 계약 검사·무효 출력 기록) — install.sh 를 다시 실행해 스킬을 온전히 설치하라" >&2; exit 1; }
+[ -f "$SKILL_DIR/scripts/review-output.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/review-output.sh (리뷰어 출력 계약 검사·무효 출력 기록) — $(runtime_repair_hint)" >&2; exit 1; }
 source "$SKILL_DIR/scripts/review-output.sh"
 # 저장된 무효 출력이 현재 검사기로 유효해져 그대로 처리하는 중인가. REVALIDATED 로 닫는 것은 **세션 확정과 체크포인트 전환이 모두 끝난 뒤**다 —
 # 먼저 닫으면 그 사이(세션 확정 실패 등)에 죽었을 때 재실행이 active 기록을 보지 못하고 새 리뷰 호출(유료)로 간다. 닫기 전까지는 재실행이

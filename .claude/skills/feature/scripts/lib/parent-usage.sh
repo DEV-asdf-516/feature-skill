@@ -134,8 +134,8 @@ PARENT_USAGE_PARSE_JQ='
              else "exploration" end),
        feats: (([$disp // empty] + $cf + $pf) | unique),
        ref: (if $nm != "Read" then null
-             elif ($path | test("/\\.claude/skills/feature/SKILL\\.md$")) then "SKILL.md"
-             elif ($path | test("/\\.claude/skills/feature/references/[^/]+$")) then ("references/" + ($path | sub("^.*/"; "")))
+             elif ($path | test("/(\\.claude/skills/feature|versions/[0-9a-f]{40,64}-[^/]+)/SKILL\\.md$")) then "SKILL.md"
+             elif ($path | test("/(\\.claude/skills/feature|versions/[0-9a-f]{40,64}-[^/]+)/references/[^/]+$")) then ("references/" + ($path | sub("^.*/"; "")))
              elif ($path | test("(^|/)conventions\\.md$")) then ("conventions.md" + (if ($pf | length) > 0 then "@" + $pf[0] else "" end))
              else null end)};
   def absorb($r):
@@ -359,6 +359,17 @@ parent_usage_bound_sessions() {
       done
 }
 
+# parent_usage_session_bound <work_dir> <session_id> → 0 이면 그 세션이 피처에 결속돼 있다: 위의 결속 세션 + 요청의 owner_session_id.
+#   압축 복구(scripts/feature-recovery.sh)와 훅의 버전 선택(lib/manage/hook-route.sh)이 이 판정을 같이 쓴다.
+parent_usage_session_bound() {
+  local f
+  parent_usage_bound_sessions "$1" | jq -e --arg s "$2" 'select(.session_id == $s)' >/dev/null 2>&1 && return 0
+  for f in "$1"/native-agent/requests/*.json; do
+    [ -f "$f" ] && [ "$(jq -r '.owner_session_id // ""' "$f" 2>/dev/null)" = "$2" ] && return 0
+  done
+  return 1
+}
+
 # parent_usage_rows <transcript.jsonl> <session_id> <feature_map.json> → JSON 줄(DES-001 행, 저장 전)
 parent_usage_rows() {
   local tmp rc=0
@@ -546,13 +557,13 @@ parent_usage_summary() {
 }
 
 # feature-run.sh --cost-report — 자식(usage_summary)과 부모(전사를 메모리에서 다시 읽은 값)를 출력한다. 락·파일 쓰기·모델·훅 없음(임시 파일은 시스템 임시 디렉터리).
-parent_usage_cost_report() { # worktree feature_id [json]
-  local wt="${1%/}" fid="$2" json="${3:-0}" wd tmp child parent rc=0
-  wd="$(_parent_usage_wd "$wt")"
+parent_usage_cost_report() { # worktree feature_id [json] [archive] — 4번째 값이 있으면 첫 인자는 finalize archive 다(worktree 를 정리한 피처): 보존된 agent-work/ 의 기록만 읽고 전사는 다시 읽지 않는다
+  local wt="${1%/}" fid="$2" json="${3:-0}" archived="${4:-}" wd tmp child parent rc=0
+  if [ -n "$archived" ]; then wd="$wt/agent-work"; else wd="$(_parent_usage_wd "$wt")"; fi
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/parent-usage.XXXXXX")" || return 1
   child="$(usage_summary "$wd/usage.jsonl")" || child='{}'
   [ -n "$child" ] || child='{}'
-  { [ ! -f "$wd/parent-usage.jsonl" ] || cat "$wd/parent-usage.jsonl"; _parent_usage_observe "$wt" "$tmp" || true; } > "$tmp/all.jsonl"
+  { [ ! -f "$wd/parent-usage.jsonl" ] || cat "$wd/parent-usage.jsonl"; [ -n "$archived" ] || _parent_usage_observe "$wt" "$tmp" || true; } > "$tmp/all.jsonl"
   parent="$(parent_usage_summary "$wd" "$fid" "$tmp/all.jsonl")" || rc=1
   rm -rf "$tmp"
   [ "$rc" = 0 ] || return 1

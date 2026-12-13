@@ -2,7 +2,8 @@
 # =============================================================
 # 스모크가 source 하는 런타임 픽스처 — tests/run-smokes.sh 가 한 번 빌드·스테이징한 Rust 런타임(두 실행 파일 + runtime-manifest.json)을 쓴다. 빌드하지 않는다.
 # 결과: FEATURE_SMOKE_RUNTIME_DIR(export) = 검증을 통과한 런타임 디렉터리. run-smokes 가 준 값이 없으면 소스 스킬의 bin/ 이다.
-#   install.sh 를 부르는 스모크는 --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" 로 넘기고, 스킬 디렉터리를 cp -R 하는 스모크는 bin/ 이 함께 복사된다.
+#   install.sh·feature-skill update 를 부르는 스모크는 --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" 로 넘기고, 프로젝트 사본이 필요한 스모크는 tests/embedded-install.sh 를 부르며,
+#   스킬 디렉터리를 cp -R 하는 스모크는 bin/ 이 함께 복사된다.
 # 스테이징된 런타임이 없거나 검증에 실패하면 안내를 stderr 에 내고 exit 1 — source 한 스모크가 끝난다.
 # =============================================================
 _runtime_fixture_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

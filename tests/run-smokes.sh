@@ -7,12 +7,14 @@
 # 각 스모크는 자기 임시 저장소를 쓰므로 서로 독립이다. 직렬로 약 20분 걸리는 것을 동시에 돌린다.
 # 스모크를 띄우기 전에 rust/ 를 한 번 검사·빌드해 Rust 런타임을 스테이징한다(cargo 필요 — 아래 'Rust 런타임' 절). 중첩 실행은 바깥 실행의 런타임을 쓴다.
 # 호출 쪽의 NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 지우고 실행한다(실제 알림·판정 오염 방지). 로그는 스모크별 파일로 남기고, 실패한 것은 끝 20줄을 보여 준다.
+# 공용 런타임의 실제 위치도 지킨다: 스모크에는 만들 수 없는 저장소 경로(FEATURE_SKILL_HOME)를 준다 — 위치를 돌리지 않은 관리 명령은 첫 쓰기 전에 실패한다.
+# 그리고 실행 전후에 호출한 사용자의 저장소·진입 문서 둘·명령 링크의 목록과 해시를 비교해, 바뀌었으면 그 위치를 적고 실패로 끝낸다.
 # 스모크마다 SMOKE_TIMEOUT_SEC(초, 기본 1200) 한도를 두고, 넘은 스모크는 프로세스 그룹째 끝내 TIMEOUT 으로 적는다.
 # 끝낼 때(한도 초과·신호)는 그룹에 TERM 을 보내고 그룹이 빠지기를 CLEANUP_GRACE_TICKS(0.1초 단위, 감싸는 실행기가 물려준 정리 예산 — 없으면 50 = 5초)만큼 기다린 뒤 KILL 한다.
 # 스모크에는 그 절반(최소 1)을 CLEANUP_GRACE_TICKS 로 물려준다 — 스모크가 부른 중첩 실행기(이 실행기든 러너의 bounded_group_run 이든)가 바깥보다 먼저 자기 그룹을 정리하게 하는
 # 공통 계약이다(scripts/fast-check.sh bounded_group_run 도 같다).
 # 스모크 자신의 종료 코드도 같은 계약으로 읽는다: exit 124 → TIMEOUT(exit 124), exit 125·129 이상(신호 종료) → INCONCLUSIVE(exit N) — 일반 실패(1)로 바꾸지 않는다.
-# 종료 코드: TIMEOUT(한도 초과·스모크 exit 124)이 있으면 124 → 결과 줄 누락(MISSING)·INCONCLUSIVE·설정 오류 125 → 실패 1 → 전부 통과 0. 신호로 끝나면 128+신호번호.
+# 종료 코드: TIMEOUT(한도 초과·스모크 exit 124)이 있으면 124 → 결과 줄 누락(MISSING)·INCONCLUSIVE·설정 오류 125 → 실패·실제 홈 위치 변경 1 → 전부 통과 0. 신호로 끝나면 128+신호번호.
 # =============================================================
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,7 +35,7 @@ esac
 [ "$grace_ok" = 1 ] || { echo "CLEANUP_GRACE_TICKS 는 양의 정수(0.1초 단위)여야 한다: '$CLEANUP_GRACE_TICKS' — 스모크를 실행하지 않는다" >&2; exit 125; }
 CLEANUP_GRACE_TICKS=$((10#$CLEANUP_GRACE_TICKS))
 LOGS="$(mktemp -d "${TMPDIR:-/tmp}/feature-smokes-XXXXXX")"
-mkdir -p "$LOGS/pgids" && : > "$LOGS/summary.txt"
+mkdir -p "$LOGS/pgids" && : > "$LOGS/summary.txt" && : > "$LOGS/no-store"
 
 list() {
   local t p keep
@@ -71,7 +73,7 @@ run_one() { # test-path logs-dir timeout-sec grace-ticks
   # 게시에 실패하면 스모크를 실행하지 않고 게시 실패 표식만 남긴다(아래에서 결과 줄 없이 MISSING 으로 집계된다).
   case "$-" in *m*) monitor_was_on=1;; esac
   set -m
-  ( publish_self "$rec.group" || { : > "$unowned"; exit 1; }; [ ! -e "$2/stop" ] || exit 0; exec env "${unset_args[@]}" CLEANUP_GRACE_TICKS="$child_grace" "$interp" "$t" ) > "$log" 2>&1 < /dev/null &
+  ( publish_self "$rec.group" || { : > "$unowned"; exit 1; }; [ ! -e "$2/stop" ] || exit 0; exec env "${unset_args[@]}" CLEANUP_GRACE_TICKS="$child_grace" FEATURE_SKILL_HOME="$2/no-store/feature-skill" "$interp" "$t" ) > "$log" 2>&1 < /dev/null &
   cmd_pid=$!
   [ "$monitor_was_on" = 1 ] || set +m
   # 감시자: 자기 pid 를 게시하고 표식을 확인한 뒤, 한도가 지나면 표식을 남기고 그룹에 TERM, 그룹이 빠지기를 유예(grace-ticks × 0.1초)만큼 기다린 뒤 KILL. 표준 입출력을 끊어 xargs·tee 파이프를 붙잡지 않는다.
@@ -181,6 +183,24 @@ trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
+# 중첩 실행에서는 바깥 실행기가 준 FEATURE_SKILL_HOME 이 들어온다 — 기본 위치도 함께 본다
+real_locations() {
+  local config
+  printf '%s\n' "$HOME/.local/share/feature-skill" "${XDG_DATA_HOME:-$HOME/.local/share}/feature-skill" "${FEATURE_SKILL_HOME:-$HOME/.local/share/feature-skill}" "$HOME/.local/bin/feature-skill"
+  for config in "$HOME/.claude" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; do printf '%s\n' "$config/skills/feature" "$config/skills/feature-patch"; done
+}
+location_state() { # path → stdout: 목록·해시. 링크는 대상 전체가 아니라 링크 자신과 그 너머의 SKILL.md(링크를 지나 쓰인 진입 문서)만 본다
+  if [ -L "$1" ]; then readlink "$1"; [ ! -f "$1/SKILL.md" ] || shasum -a 256 "$1/SKILL.md"
+  elif [ -d "$1" ]; then (cd "$1" && { find . ; find . -type l -exec readlink {} \; ; find . -type f -exec shasum -a 256 {} + ; } | LC_ALL=C sort)
+  elif [ -e "$1" ]; then shasum -a 256 "$1"; fi
+}
+real_state() { # → stdout: 위치마다 "<해시>\t<경로>"
+  local path
+  real_locations | awk '!seen[$0]++' | while IFS= read -r path; do
+    printf '%s\t%s\n' "$(location_state "$path" 2>&1 | shasum -a 256 | cut -d' ' -f1)" "$path"
+  done
+}
+
 tests="$(list "$@")"
 [ -n "$tests" ] || { echo "실행할 스모크가 없다(패턴: $*)" >&2; exit 1; }
 # Rust 런타임: 실행마다 한 번 rust/ 에서 fmt·clippy·test·release 빌드를 하고, install.sh 와 같은 스테이징·검증 코드로 소스 스킬의 bin/ 에 둔 뒤
@@ -206,6 +226,7 @@ tests="$(printf '%s\n' "$tests" | awk -v f="$TIMINGS" 'BEGIN { while ((getline l
   { print (($0 in t) ? t[$0] : 999999) "\t" $0 }' | sort -t$'\t' -k1,1nr | cut -f2)"
 start="$(date +%s)"
 echo "스모크 $(printf '%s\n' "$tests" | wc -l | tr -d ' ')개, 동시 ${JOBS}개, 한도 ${SMOKE_TIMEOUT_SEC}s — 로그: ${LOGS}"
+real_before="$(real_state)"
 # 전경 명령이 끝날 때까지 trap 이 미뤄지지 않도록 xargs 를 배경에서 돌리고 wait 로 기다린다
 printf '%s\n' "$tests" | xargs -P "$JOBS" -I{} bash -c 'run_one "$1" "$2" "$3" "$4"' _ {} "$LOGS" "$SMOKE_TIMEOUT_SEC" "$CLEANUP_GRACE_TICKS" &
 xargs_pid=$!
@@ -233,6 +254,8 @@ if [ "$fails" != 0 ]; then
     tail -20 "$LOGS/$(basename "$t").log"
   done
 fi
+real_changed="$({ printf '%s\n' "$real_before"; echo; real_state; } | awk -F'\t' '!after && $0 == "" { after = 1; next } !after { was[$2] = $1; next } was[$2] != $1 { print $2 }')"
+[ -z "$real_changed" ] || { echo "[FAIL] 스모크가 도는 동안 실제 홈의 공용 런타임 위치가 바뀌었다:"; printf '%s\n' "$real_changed" | sed 's/^/  /'; } >&2
 [ "$timeouts" = 0 ] || exit 124
 [ -z "$missing" ] && [ "$inconclusive" = 0 ] || exit 125
-[ "$fails" = 0 ] || exit 1
+[ "$fails" = 0 ] && [ -z "$real_changed" ] || exit 1

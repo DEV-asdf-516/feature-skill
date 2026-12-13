@@ -68,10 +68,10 @@ Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은
 - `num_turns` 의 뜻은 backend 마다 다르다(claude -p 보고 turn / codex exec `turn.completed` 수 / App Server 호출당 1 / native API 요청 수). 묶음의 행이 한 backend 일 때만 `num_turns`, `cache_read_per_turn` 이 값이고 섞이면 `null` 이며, backend 별 뜻·합·호출 수는 `num_turns_by_backend` 에, 묶음의 backend 목록은 `backends` 에 있다.
 - 요약의 `scope` 는 `child_invocations` 다. 합계는 러너가 띄운 자식 호출뿐이고 피처 전체 비용이 아니다. `main_orchestrator` 는 부모 원장에 이 피처의 행이 없으면 `unobserved` 그대로다.
 - **부모 오케스트레이터(대화형 메인 세션) 사용량**: `.agent-work/parent-usage.jsonl`(usage.jsonl 과 분리된 append-only 원장, 행 = 부모 API 요청 하나). 러너가 락을 잡을 때 `CLAUDE_CODE_SESSION_ID` 를 `parent-sessions.jsonl` 에 적고, native dispatch·이어가기 기록의 세션과 함께 그 세션 전사를 읽기 전용으로 읽는다(프록시·추가 모델 호출 없음). 요청마다 자기 증거(dispatch tool_use_id, `--feature <id>`, worktree 경로, 봉투 헤더)로만 피처에 귀속하고 여러 피처면 `shared`, 없으면 `unattributed`(피처 창 안에서만 보고)로 둔다. 비용은 Claude 가격표 기준 API 표준 요금 환산 추정치(구독 청구액 아님)이고 근거가 없으면 `unknown`(0 달러 아님)이다. 메시지 본문·도구 입출력은 저장하지 않는다.
-  - 조회(모델, 락, 쓰기 없음): `bash .claude/skills/feature/scripts/feature-run.sh --feature <id> --cost-report [--json]`
-  - 수집, 분석, 비교: `bash .claude/skills/feature/scripts/parent-usage.sh collect <worktree>` / `analyze [--worktree <dir>]... <transcript.jsonl>...`(offline, 예상 효과, 쓰기 없음) / `compare <a.json> <b.json>`(post-run-report = measured, analyze = expected, 값 없음 = unobserved). DONE 보고서는 만들기 전에 collect 를 돈다.
+  - 조회(모델, 락, 쓰기 없음): `feature-skill run --feature <id> --cost-report [--json]`(피처 worktree 가 있는 동안)
+  - 수집, 분석, 비교: `feature-skill exec parent-usage.sh collect <worktree>`(그 worktree 안에서 실행하면 피처가 결속된 버전이 쓰인다) / `analyze [--worktree <dir>]... <transcript.jsonl>...`(offline, 예상 효과, 쓰기 없음) / `compare <a.json> <b.json>`(post-run-report = measured, analyze = expected, 값 없음 = unobserved). DONE 보고서는 만들기 전에 collect 를 돈다.
   - 실모델 비교는 같은 모델, effort, 정책, 계약, 작업 snapshot, 검사 환경에서 사용자 승인 뒤에만 한다. 이 도구는 절감률을 계산하지 않는다. 한계: 압축 호출 자체의 비용·Claude Code 가 전사에 남기지 않는 전달(UserPromptSubmit 출력 등)은 미관측이다.
-- **비용 예산(선택)**: config.sh 의 `FEATURE_MAX_COST_USD`, `FEATURE_WARN_COST_USD`, `ROLE_MAX_COST_USD`, `ROLE_WARN_COST_USD`(역할은 `WORKER=10 REVIEWER=3` 같은 쌍), `COST_BUDGET_UNOBSERVED_POLICY`(`warn` 기본 / `stop`). 모두 비어 있으면 검사하지 않는다(종전 동작). 단위는 USD API 표준 요금 환산 추정치다: 피처 지출 = `usage.jsonl`(중복 묶음 뒤) reported + estimated + 부모 오케스트레이터 귀속 추정(검사 때 `parent-usage.jsonl` 을 collect). 공유, 창 안 미귀속, 추정 불가 행, 미관측 세션, 이번 관측이 불완전한 부모 세션(원장에 행이 있어도 이번 수집이 전사를 읽지 못했거나·원장 요청이 지금 전사에 없거나·중간 줄이 손상됨)은 옆에 따로 보이고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
+- **비용 예산(선택)**: 프로젝트 설정 `config.sh` 의 `FEATURE_MAX_COST_USD`, `FEATURE_WARN_COST_USD`, `ROLE_MAX_COST_USD`, `ROLE_WARN_COST_USD`(역할은 `WORKER=10 REVIEWER=3` 같은 쌍), `COST_BUDGET_UNOBSERVED_POLICY`(`warn` 기본 / `stop`). 모두 비어 있으면 검사하지 않는다(종전 동작). 단위는 USD API 표준 요금 환산 추정치다: 피처 지출 = `usage.jsonl`(중복 묶음 뒤) reported + estimated + 부모 오케스트레이터 귀속 추정(검사 때 `parent-usage.jsonl` 을 collect). 공유, 창 안 미귀속, 추정 불가 행, 미관측 세션, 이번 관측이 불완전한 부모 세션(원장에 행이 있어도 이번 수집이 전사를 읽지 못했거나·원장 요청이 지금 전사에 없거나·중간 줄이 손상됨)은 옆에 따로 보이고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
   - 검사 지점은 러너가 통제하는 새 유료 호출 직전 네 곳(legacy CLI 호출, native 요청 발행, App Server 새 turn)과 native dispatch 직전의 PreToolUse 재검사(요청에 실린 예산으로)뿐이다. 넘으면 요청·turn 을 만들기 전에 `NEED_USER COST_BUDGET_EXCEEDED`(정책 `stop` 이고 모르는 비용이 있으면 `COST_BUDGET_UNOBSERVED`)로 멈추고, PreToolUse 는 거부만 하고 요청을 PREPARED 로 둔다(예산을 올리거나 지우고 재실행하면 러너가 그 요청의 예산 기록만 새 값으로 바꿔 다시 안내한다). 경고 수준은 `[WARN] COST_BUDGET` 줄만 남긴다. 형식이 틀린 값은 유료 호출 전 ENV_ERROR 다.
   - 막지 않는 것: 이미 도는 역할·준비된 결과의 소비, 체크포인트, 진단, 검사(테스트, 린트, `--contract-impact`, `--cost-report`)·finalize. 예산 때문에 모델·effort 를 바꾸거나 새 세션, 재전송, 원복을 하지 않고, 재개, `--new-review-attempt`, 워커 세대 교체로 누적 지출이 초기화되지 않는다.
   - 한계: 통제 가능한 경계의 admission control 이며 hard cap 은 아니다. 진행 중인 자식 요청과 부모 세션 요청(러너 밖에서 과금)은 예산을 넘을 수 있다.
@@ -85,8 +85,11 @@ Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은
 
 성공 기준을 `cache_read` 단독 감소에 두지 않는다. 세션을 stage/attempt 로 나누면 새 세션마다 저장소를 다시 읽으므로 `cache_write`, `input_uncached` 가 늘 수 있다. 동일 피처 A/B 실행의 총비용(CodeBurn 상위 + `cost_usd` 하위)·invocations/calls, num_turns, cache_read, cache_write, input_uncached 를 함께 놓고 총비용이 줄었는지로 판단한다.
 
+피처 worktree 안에서 실행한다. 첫 줄은 그 피처가 결속된 버전의 디렉터리를 찾는다.
+
 ```bash
-bash -c 'source .claude/skills/feature/scripts/lib/bootstrap.sh; usage_summary .agent-work/usage.jsonl' \
+skill_dir="$(feature-skill entry | sed -n 's/^skill_dir=//p')"
+bash -c 'source "$1/scripts/lib/bootstrap.sh"; usage_summary .agent-work/usage.jsonl' _ "$skill_dir" \
   | jq '{invocations, num_turns_by_backend, cache_read, cache_write, input_uncached, cost_usd, duplicate_usage_rows, sessions: (.by_session|length), by_role}'
 ```
 
@@ -100,8 +103,8 @@ jq -s '{cost_usd: (map(.cost_usd // 0) | add), input_uncached: (map(.input_uncac
 interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설정 경로다. 스킬은 설정을 바꾸지 않는다. 기본값은 그대로이고 어느 값이 최적인지 정하지 않는다.
 
 - 후보: 현행 기본(설정 없음), `100000`, `150000`, `200000`, `300000`. `config.sh` 의 `ORCHESTRATOR_AUTO_COMPACT_WINDOW` 에 비교할 후보 하나를 적어 둘 수 있다(비어 있으면 기본 동작, 적용하지 않고 기록·검사에만 쓴다).
-- 조회: `bash .claude/skills/feature/scripts/compact-policy.sh status`: claude 버전, 이 명령을 띄운 프로세스의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`·`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`·`DISABLE_AUTO_COMPACT`·`DISABLE_COMPACT`(실행 중인 세션의 값이라는 증거가 아니다), 프로젝트 `.claude/settings.json`·`.claude/settings.local.json`·사용자 settings 의 `autoCompactWindow`·`autoCompactEnabled`·`env`.
-- 검사: `bash .claude/skills/feature/scripts/compact-policy.sh plan [<tokens>|default] [--model <id>]`: 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-sonnet-5-5`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
+- 조회: `feature-skill exec compact-policy.sh status`: claude 버전, 이 명령을 띄운 프로세스의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`·`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`·`DISABLE_AUTO_COMPACT`·`DISABLE_COMPACT`(실행 중인 세션의 값이라는 증거가 아니다), 프로젝트 `.claude/settings.json`·`.claude/settings.local.json`·사용자 settings 의 `autoCompactWindow`·`autoCompactEnabled`·`env`.
+- 검사: `feature-skill exec compact-policy.sh plan [<tokens>|default] [--model <id>]`: 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-sonnet-5-5`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
 - 적용(사람이 직접, 공식 경로 중 하나): 프로젝트 `.claude/settings.local.json` 의 `{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<tokens>"}}`, 또는 세션에서 `/autocompact <tokens>`(사용자 모델별 설정에 저장, 전역 변경). 지금 셸에 export 해도 이미 떠 있는 세션에는 적용되지 않는다.
 - 우선순위(문서화된 순서): `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 환경 변수 > `/autocompact` > `--autocompact` > `autoCompactWindow`. settings 의 `env` 블록은 세션 시작 때 환경 변수가 된다.
 - 범위·한계: window 는 하위 에이전트에도 적용된다(부모 전용 제어가 아니다). 설정한 window 는 실제 압축 시점이나 엄격한 토큰 상한이 아니다. 실행 중인 세션이 새 값을 쓰는지는 그 세션의 `/autocompact` 로 확인하고, 효과는 `parent-usage.sh` 보고의 압축 횟수, thrashing, 압축 뒤 구간 비용으로 비교한다(실모델 비교는 사용자 승인 뒤).
@@ -109,8 +112,8 @@ interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설
 ## 러너 출력 표현(tool-output 훅)
 
 러너는 매 종료의 마지막에 `[FEATURE-RESULT v1]` 블록(종료 코드, 상태, 사유, detail, `[SKILL REFERENCE]`/`[CONVENTIONS]` 줄, exit 42 의 dispatch, worktree, live.log 경로)을 낸다.
-`.claude/skills/feature/scripts/hooks/tool-output.sh` 를 `PostToolUse`(`"matcher": "Bash"`, 기존 PostToolUse 항목 뒤)로 등록하면(기본 `settings.json` 에 포함, 미등록이면 `install.sh` 가 `[WARN]` 과 항목을 출력)
-그 Bash 호출의 모델이 보는 출력만 짧게 바꾼다. 명령 결과, 파일, 권한 승인, 종료 상태, 원장, native 결과 수용은 그대로다.
+프로젝트의 `.claude/skills/feature/scripts/hooks/tool-output.sh` 를 `PostToolUse`(`"matcher": "Bash"`, 기존 PostToolUse 항목 뒤)로 등록하면(기본 `settings.json` 에 포함, 미등록이면 `feature-skill init` 이 `[WARN]` 과 항목을 출력)
+그 Bash 호출의 모델이 보는 출력만 짧게 바꾼다. 이 파일은 위임 파일이고, 결과 블록의 피처가 결속된 버전의 훅이 실제로 판정한다. 명령 결과, 파일, 권한 승인, 종료 상태, 원장, native 결과 수용은 그대로다.
 
 - 바꾸는 조건(전부): 도구가 Bash, 명령이 `feature-run.sh` 실행, foreground(`run_in_background`, `backgroundTaskId` 없음), 응답이 Bash 출력 모양(`stdout`·`stderr` 문자열, `interrupted`·`isImage` false), stdout 의 결과 블록이 정확히 하나, 실행 증거(블록이 `<worktree>/.agent-work/last-result.json` 을 `native-envelope.sh result` 로 그린 것과 같고, 그 파일의 `session_id` 가 훅 입력의 세션이며, 러너가 내용에 적은 `finished_at` 과 `run-state.json` 의 `updated_at` 이 모두 훅 입력 `duration_ms` 로 구한 호출 시간 안이고(`updated_at` 은 초 단위라 1초 여유), 그 러너 실행이 다른 호출에 먼저 묶이지 않았음. 파일 mtime 은 보지 않는다. `duration_ms` 가 없거나, `false && …` 처럼 건너뛴 구간·옛 로그의 블록·고쳐 쓴 옛 파일은 해당 없음),
   출력을 낼 수 있는 파이프라인이 모두 러너 파이프라인(`cd`, `export` 같은 출력 없는 명령과 러너 파이프라인 안의 `| tail` 같은 필터만 허용. `git status; 러너`, `러너 || echo …` 는 `MIXED_COMMAND`), 바꾼 표현이 원래 출력보다 작음(`NOT_SMALLER`),

@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # feature 파이프라인 실시간 로그 뷰어. ./feature-live 또는 절대경로로 어디서든 실행 가능(스스로 저장소 루트로 cd).
+# --root <dir>: 그 디렉터리의 .agent-work 를 본다(공용 런타임의 사본은 저장소 밖에 있다). 없으면 이 파일이 있는 디렉터리.
 # tail -f 대체 — 파이프라인 시작 전에 켜도 live.log 생성을 기다렸다가 자동으로 이어붙는다.
-cd "$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")" || exit 1
+VIEW_ROOT="$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")"
+LOCK_HELD=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root) [ -d "${2:-}" ] || { echo "[feature-live] --root 디렉터리가 없다: ${2:-}" >&2; exit 1; }; VIEW_ROOT="$2"; shift ;;
+    --lock-held) LOCK_HELD=1 ;;
+  esac
+  shift
+done
+cd "$VIEW_ROOT" || exit 1
 LOG_FILE=".agent-work/live.log"
 LOCK_DIR=".agent-work/.feature-live.lock"
 PID_FILE="$LOCK_DIR/viewer.pid"
-LOCK_HELD=0
-[ "${1:-}" = "--lock-held" ] && LOCK_HELD=1
 mkdir -p .agent-work
 
 pid_file_active() {

@@ -2,9 +2,41 @@
 
 파일별 역할이다. 테스트 파일은 [testing.md](testing.md)에 있다.
 
+## 설치된 런타임과 프로젝트
+
+이 저장소의 커밋 하나가 버전 디렉터리 하나로 설치된다. 저장소의 다른 항목(`current`, `previous`, `source.json` 등)은 [installation.md](installation.md#저장소)에 있다.
+
+```
+~/.local/share/feature-skill/versions/<커밋>-<os>-<arch>/    # 읽기 전용
+├── SKILL.md · scripts/ · prompts/ · schemas/ · references/ · agents/   # 소스의 .claude/skills/feature/ 와 같다
+├── scripts/feature-live         # 실시간 로그 뷰어(--root 로 볼 작업 트리를 받는다)
+├── hooks/                       # 관리형 훅 구현 넷(소스의 .claude/hooks/ 에서 온다). tool-output·precompact 는 scripts/hooks/ 에 있다
+├── templates/
+│   ├── entry/                   # 사용자 단위 진입 문서의 원본(/feature, /feature-patch)
+│   ├── project/                 # init 이 프로젝트에 놓는 파일: config.sh, settings.json, hooks.json, 프로젝트 소유 훅, 위임 파일(delegator.sh), 호환 진입점(script-entry.sh)
+│   ├── feature-patch/SKILL.md   # 이 버전의 /feature-patch 문서
+│   ├── launcher.sh              # bin/feature-skill 의 원본
+│   ├── shipped-files.tsv        # 이 커밋과 조상 커밋이 관리 경로에 배포한 적이 있는 파일의 해시 — 이관이 고친 파일을 가른다
+│   └── feature-contract.toon · feature-patch.html
+├── bin/                         # Rust 실행 파일과 runtime-manifest.json
+└── release-manifest.json        # 모든 파일의 경로·SHA-256·권한
+
+~/.claude/skills/feature/SKILL.md, ~/.claude/skills/feature-patch/SKILL.md   # 공용 진입 문서 — 결속된 버전을 고르고 그 버전의 문서를 읽게 한다
+
+<project>/
+├── .claude/feature/config.sh    # 프로젝트 설정
+├── .claude/hooks/               # 위임 파일 넷 + 프로젝트 소유 훅(inject_conventions.sh, pre_bash_guard.sh)과 core_rules.md
+├── .claude/skills/feature/scripts/hooks/   # 위임 파일 둘(tool-output.sh, precompact.sh) — 훅 등록 경로를 바꾸지 않으려고 이 자리에 둔다
+├── .claude/agents/feature-<역할>-<내용 id>.md   # native Agent 정의
+├── .claude/settings.json · .codex/   # 훅 등록과 Codex 가드
+└── .agent-work/                 # 피처 상태(worktree 마다). runtime.json 이 런타임 버전의 결속이다
+```
+
+## 소스 저장소
+
 ```
 .claude/
-├── settings.json                # claude 훅 등록
+├── settings.json                # claude 훅 등록 — init 이 놓는 템플릿이기도 하다
 ├── hooks/
 │   ├── core_rules.md            # 워커에게만 주입되는 필수 구현 규칙 (프로젝트에 맞게 수정)
 │   ├── inject_conventions.sh    # UserPromptSubmit: 선택적 프로젝트 규범을 세션당 1회 주입 (파이프라인 child 는 제외)
@@ -14,23 +46,24 @@
 │   ├── feature_native_wake.sh   # PostToolUse(async): native 결과가 준비되면 메인 세션을 깨운다
 │   └── feature_continuation_notice.sh # UserPromptSubmit·SessionStart: 전달되지 않은 자동 재개 결과를 알린다
 └── skills/feature/
-    ├── agents/                  # native Agent 정의 템플릿(역할별) — 모델·effort 를 채워 .claude/agents/ 에 쓴다
-    ├── templates/               # feature-contract.toon(계약 초안) · feature-patch.html(patch 페이지)
+    ├── agents/                  # native Agent 정의 템플릿(역할별) — 모델·effort 를 채워 프로젝트의 .claude/agents/ 에 쓴다
+    ├── templates/               # feature-contract.toon(계약 초안) · feature-patch.html(patch 페이지) · entry/(진입 문서) · project/(위임 파일·호환 진입점) · launcher.sh
     ├── SKILL.md                 # 진입 문서 — 필수 불변식·실행 명령·종료 상태 요약·"어느 참조 문서를 언제 읽는가" (압축 뒤에도 남도록 짧게 유지)
     ├── references/              # 상세 절차·계약 원문 — 해당 분기 직전에만 읽는다 (SKILL.md 가 시점을 지정, 러너가 [SKILL REFERENCE] 줄로 경로 안내 — 문서 작성 분기는 worktree conventions.md 경로도 같은 줄에)
     │   ├── phase0-design.md         # 최초 진입 / NEED_DOCS(DESIGN_MISSING): 사전 조건·worktree 초기화·request.txt·설계 초안(TOON) 작성
     │   ├── impl-docs.md             # NEED_DOCS(IMPL_DOCS_MISSING·CONTRACT_*): 구현 계약 초안(implementation·approach·units 절)
-    │   ├── exit-states-resume.md    # NEED_USER 전 reason 의 행동·원장 link 답·재합의 우회 조건·체크포인트/지문 재개 규칙
+    │   ├── exit-states-resume.md    # NEED_USER 전 reason 과 런타임·이관 중단 코드의 행동·원장 link 답·재합의 우회 조건·체크포인트/지문 재개 규칙
     │   ├── done-finalize.md         # DONE 보고·finalize 승인/실행·커밋 경계
     │   ├── pipeline-contracts.md    # 구현 단위 직렬 실행·강제 규칙(역할 경계)·변경 소유권·세션/사용량 기록
     │   ├── pitfalls.md              # 함정 모음
     │   ├── native-agent.md          # exit 42 NATIVE_AGENT_REQUIRED: native Agent dispatch 절차·중단 코드
     │   └── codex-app-server.md      # Codex App Server backend: 호출 기록 상태·중단 코드(CODEX_TURN_* 등)·status/reconcile/discard 수리 절차
-    ├── config.sh                # 사용자 설정 전용(모델/effort/CLI·backend/라운드 한도/프로젝트 명령/경로/알림) — 설치·업데이트가 덮어쓰지 않는다
-    ├── bin/                     # Rust 런타임(git 무시 — install.sh 가 빌드·검증해 둔다): feature-contract(계약 명령) · feature-codex-app-server(Codex App Server 런타임) · runtime-manifest.json(SHA-256·대상·ABI·codec 출처)
+    ├── config.sh                # 프로젝트 설정의 템플릿(모델/effort/CLI·backend/라운드 한도/프로젝트 명령/경로/알림) — init 이 .claude/feature/config.sh 로 놓고, 그 뒤 어떤 명령도 고치지 않는다
+    ├── bin/                     # Rust 런타임(git 무시 — 설치할 때 버전 디렉터리 안에, 스모크를 돌릴 때 여기에 만든다): feature-contract(계약 명령) · feature-codex-app-server(Codex App Server 런타임) · runtime-manifest.json(SHA-256·대상·ABI·codec 출처)
     ├── prompts/                 # 역할별 페르소나 템플릿 (envsubst 변수 치환 — unit 워커·unit 테스트 수정·빠른 검사 위반 수정 포함)
     ├── schemas/                 # 검증자/리뷰어/워커 판정 JSON 스키마 + implementation-units
     └── scripts/
+        ├── feature-skill.sh     # 관리 명령 — update·init·rollback·status 와, 버전을 골라 실행하는 entry·run·exec·hook
         ├── feature-run.sh       # 러너 — 단계 연결·재개 지점·종료 코드 (--feature <id> 로 전용 worktree 확정)
         ├── contract-impact.sh   # unit 계약 영향 확정·완료 체크포인트 현재성 게이트·--contract-impact 미리 보기 — feature-run.sh 가 source
         ├── check-fix-resume.sh  # 빠른 검사 수정 턴(check-fix) 재개 판정·수용 — feature-run.sh 가 source
@@ -58,11 +91,21 @@
         ├── post-run-report.sh   # DONE 뒤 사후 분석 보고서(post-run-report.json) — 비용·검증·실패 회고·규칙 개선 후보. 기존 기록 집계만(모델 호출 0회), 실패해도 DONE 유지
         ├── worker-invoke.sh     # run_worker(워커 1회 호출 + 사후 게이트) — feature-run.sh 가 source. tests/worker-regression.sh 가 같은 경로로 실제 워커를 부른다
         ├── worker-session.sh    # Feature Worker 세션 관리(세션 계약 지문·저널·handoff 회전) — worker-invoke.sh 가 source
-        └── lib/                 # 런타임(스킬 코드 — 설치·업데이트가 갱신한다). 진입점은 bootstrap.sh 하나
-            ├── bootstrap.sh     # 단일 로더 — 경로 초기화·필수 모듈 검사·config.sh 소유권 판정(source 전)·config.sh·모듈·브리지/App Server 연결·설정 가드
-            ├── config-layout.sh # config.sh 소유권 판정(feature_config_runtime_lines) — 로더와 install.sh 가 같이 쓴다, 실행문 없음
+        └── lib/                 # 런타임 모듈. 파이프라인의 진입점은 bootstrap.sh 하나(관리 명령은 로더를 쓰지 않는다)
+            ├── bootstrap.sh     # 단일 로더 — 배치·경로 확정·필수 모듈 검사·config.sh 소유권 판정(source 전)·config.sh·버전 기본값·모듈·브리지/App Server 연결·설정 가드
+            ├── paths.sh         # 배치(공용 버전·프로젝트 사본) 판정과 런타임·원본·실행 루트·설정 파일 경로(PROJECT_PATH_INVALID)
+            ├── release.sh       # 버전 디렉터리의 id·조립·release-manifest.json 쓰기와 검증(RUNTIME_VERSION_INVALID)
+            ├── binding.sh       # 피처의 버전 결속 .agent-work/runtime.json 의 생성·대조(RUNTIME_BINDING_*)
+            ├── config-defaults.sh # 선택 설정의 버전 기본값과 필수 설정 이름(공용 배치)
+            ├── manage/          # 관리 명령의 모듈 — scripts/feature-skill.sh 만 source 한다
+            │   ├── store.sh     # 저장소의 잠금·스테이징·설치·기본 버전 전환·되돌리기·조회, 진입 문서
+            │   ├── select.sh    # 피처·worktree·archive·프로젝트에서 실행할 버전 하나를 고른다
+            │   ├── project.sh   # init 과 status 의 프로젝트 부분 — 파일·훅 등록·정의 검사
+            │   ├── migrate.sh   # 종전 설치(프로젝트 사본)의 이관 — 보류 판정·분류·설정 비교·저널·되돌리기
+            │   └── hook-route.sh # 훅 이벤트가 가리키는 피처의 버전을 고른다
+            ├── config-layout.sh # config.sh 소유권 판정(feature_config_runtime_lines) — 로더와 이관이 같이 쓴다, 실행문 없음
             ├── runtime.sh       # 계약·포맷 버전 상수·JQ_PATH_DEFS·프롬프트/규칙 로더·tree 스냅샷·sha256/지문·JSON Schema 검사
-            ├── runtime-artifact.sh # Rust 런타임 실행 파일의 경로(설치 루트 기준 절대 경로, PATH 조회 없음)·스테이징·manifest·검증(RUNTIME_ARTIFACT_INVALID) — install.sh·run-smokes 도 같이 쓴다
+            ├── runtime-artifact.sh # Rust 런타임 실행 파일의 경로(런타임 디렉터리 기준 절대 경로, PATH 조회 없음)·스테이징·manifest·검증(RUNTIME_ARTIFACT_INVALID) — 관리 명령·run-smokes 도 같이 쓴다
             ├── backend/
             │   ├── session.sh   # 세션 정책·claude 세션 인자/확정·codex 세션 어댑터·role_session_accept(레거시 codex 원장 확정은 legacy/codex-cli.sh 로 위임)
             │   ├── router.sh    # 역할 → CLI/backend 라우팅·run_readonly_json_role/run_edit_role(backend 별 구현으로 위임만)
@@ -86,16 +129,18 @@
 
 .claude/skills/feature-patch/SKILL.md  # /feature-patch — 피처 변경분을 비공개 페이지로 올린다
 
-rust/                            # Rust 런타임 소스(install.sh 가 빌드)
+install.sh                       # 첫 설치 — 소스 저장소 기록 → feature-skill update → (프로젝트를 주면) init
+
+rust/                            # Rust 런타임 소스(feature-skill update 가 빌드)
 └── crates/                      # feature-contract · feature-codex-app-server · feature-runtime-core
 
-tests/                           # 무과금 스모크(smoke-*.sh), 유료 회귀(*-regression.sh)와 고정 사례(*-cases/)
+tests/                           # 무과금 스모크(smoke-*.sh)와 픽스처(shared-layout-fixture.sh, embedded-install.sh), 유료 회귀(*-regression.sh)와 고정 사례(*-cases/)
 
 .codex/
 ├── hooks.json                   # codex PreToolUse 훅 등록 (프로젝트 레벨)
 └── hooks/worker_guard.sh        # 워커 가드: commit/push·index 조작·삭제·프로젝트 밖 이동 차단, 검사 못 한 호출은 불허 (프로젝트별 보호를 추가하면 지문을 CODEX_APP_GUARD_REVIEWED_SHA256 에 등록)
 
-feature-live                     # 실시간 로그 뷰어 (러너가 자동으로 연다 — tail -f 대체, 수동 실행은 절대 경로)
+feature-live                     # 실시간 로그 뷰어 (러너가 자동으로 연다 — tail -f 대체, 수동 실행은 feature-skill exec feature-live --root <작업 트리>)
 conventions.md                   # 선택: 모든 역할에 추가 주입할 프로젝트 규범
 ```
 

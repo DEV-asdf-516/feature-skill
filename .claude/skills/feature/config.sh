@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================
 # feature 파이프라인 설정
-# 파일 경로: .claude/skills/feature/config.sh
+# 파일 경로: 공용 런타임의 프로젝트는 .claude/feature/config.sh (feature-skill init 이 이 템플릿으로 만든다), 프로젝트 사본(이관 전 설치)은 .claude/skills/feature/config.sh
 # 사용자 설정 전용 — 런타임(헬퍼·계약/포맷 버전 상수·경로 초기화·설정 가드)은 scripts/lib/ 에 있고, scripts/lib/bootstrap.sh 가 이 파일을 읽는다.
 # 런타임 함수(scripts/lib/ 모듈이 정의하는 이름 — render_prompt 등)의 정의와 런타임 상수(*_CONTRACT_VERSION·REVIEW_CHECKER_VERSION·*_CHECKPOINT_VERSION·PROJECT_ROOT·FEATURE_SKILL_DIR)를
-# 여기 두지 않는다(로더가 거부한다 — scripts/lib/config-layout.sh). 설치·업데이트는 이 파일을 덮어쓰지 않는다. 이 파일은 0 으로 끝나야 한다(마지막 명령이 실패하면 로드가 멈춘다).
+# 여기 두지 않는다(로더가 거부한다 — scripts/lib/config-layout.sh). feature-skill 의 어떤 명령도 있는 설정 파일을 고치지 않는다.
+# 공용 런타임에서는 선택 설정 줄이 없으면 피처가 쓰는 버전의 기본값으로 동작한다. 새 버전이 더한 설정의 줄은 그 버전의 templates/project/config.sh 에서 옮긴다. 이 파일은 0 으로 끝나야 한다(마지막 명령이 실패하면 로드가 멈춘다).
 # 사용 전 반드시 모델 ID를 실제 환경에 맞게 채워 넣으세요.
 #  - Claude 계열: claude 대화 세션에서 /model 로 확인
 #  - Codex 계열: codex --help 또는 codex -m 후보 목록으로 확인
@@ -45,11 +46,11 @@ FIXER_CLI=""
 
 # --- Claude 모델의 실행 backend ---
 # 모델 ID 가 claude* 인 역할을 무엇으로 실행할지. 역할이 아니라 모델이 정한다 — 다섯 역할 모두 같은 규칙이다.
-#   native     : 현재 대화형 메인 Claude Code 세션의 네이티브 Agent(.claude/agents/feature-<역할>.md). Shell 은 요청을 발행하고 exit 42(NATIVE_AGENT_REQUIRED)로
+#   native     : 현재 대화형 메인 Claude Code 세션의 네이티브 Agent(정의는 .claude/agents/ 에 있고 feature-skill init 이나 prepare-agents 가 만든다). Shell 은 요청을 발행하고 exit 42(NATIVE_AGENT_REQUIRED)로
 #                돌아가며, 메인이 dispatch 한 뒤 같은 명령을 재실행하면 훅이 캡처한 원문 결과를 Shell 이 검증·수용한다(scripts/native-agent-bridge.sh).
 #                `claude -p` 는 부르지 않는다. 실행 불가 시 CLI 로 자동 대체하지도 않는다.
 #   legacy_cli : 종전의 `claude -p` 비대화형 실행(CLAUDE_BIN). 이미 `claude -p` 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다.
-# 기본값은 native 다. 이 줄이 없거나 빈 값이어도 native 로 동작한다 — legacy_cli 는 명시했을 때만이다(install 은 기존 config.sh 를 덮어쓰지 않는다).
+# 기본값은 native 다. 이 줄이 없거나 빈 값이어도 native 로 동작한다 — legacy_cli 는 명시했을 때만이다.
 # gpt-*/o*/codex* 모델은 이 값과 무관하게 codex CLI 다. native 에서는 모델 이름과 어긋나는 <ROLE>_CLI 재정의를 허용하지 않는다(명시적 오류).
 # 진행 중인 피처의 세션(.session-*)은 backend 를 바꿔도 자동으로 옮겨 가지 않는다 — SESSION_CLI_MISMATCH / WORKER_SESSION_MISMATCH 로 멈춘다.
 CLAUDE_BACKEND="native"
@@ -60,7 +61,7 @@ CLAUDE_BACKEND="native"
 #                 로컬 codex 바이너리(CODEX_BIN)와 기존 codex 인증·설정을 그대로 쓴다(daemon·네트워크 listener 없음).
 #                 `codex exec` / `codex exec resume` 은 부르지 않는다. 실패해도 codex exec 로 자동 대체하지 않는다.
 #   legacy_exec : 종전의 `codex exec` / `codex exec resume`. 이미 codex exec 로 진행 중인 피처를 마칠 때와 CLI 어댑터 회귀에만 명시적으로 고른다.
-# 기본값은 app_server 다. 이 줄이 없거나 빈 값이어도 app_server 로 동작한다 — legacy_exec 는 명시했을 때만이다(install 은 기존 config.sh 를 덮어쓰지 않는다).
+# 기본값은 app_server 다. 이 줄이 없거나 빈 값이어도 app_server 로 동작한다 — legacy_exec 는 명시했을 때만이다.
 # 진행 중인 피처의 세션(.session-*)은 backend 를 바꿔도 자동으로 옮겨 가지 않는다 — SESSION_BACKEND_MISMATCH / WORKER_SESSION_MISMATCH 로 멈춘다.
 CODEX_BACKEND="app_server"
 CODEX_APP_SERVER_RPC_TIMEOUT_SEC="${CODEX_APP_SERVER_RPC_TIMEOUT_SEC:-120}"   # initialize · thread/start · thread/resume · turn/start '응답' 대기 한도(초). turn/start 응답이 이 안에 없으면 불명(UNKNOWN)으로 멈춘다
@@ -210,7 +211,7 @@ REQUIRED_CHECKS=""
 # 비교할 auto-compact window 후보(토큰, 정수 ≥ 100000 — 예: 100000 150000 200000 300000). 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 기본 동작 그대로다.
 # 이 값은 아무 설정도 바꾸지 않는다 — scripts/compact-policy.sh plan 이 검사할 후보이자 post-run-report 의 optimization_settings 기록일 뿐이다.
 # 실제 적용은 Claude Code 공식 경로(프로젝트 .claude/settings.local.json 의 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, 또는 세션의 /autocompact)로 사람이 한다.
-# 그 window 는 하위 에이전트에도 적용되고(부모 전용 아님), 실제 압축 시점·토큰 상한과 같지 않다. 확인: bash .claude/skills/feature/scripts/compact-policy.sh status
+# 그 window 는 하위 에이전트에도 적용되고(부모 전용 아님), 실제 압축 시점·토큰 상한과 같지 않다. 확인: feature-skill exec compact-policy.sh status
 ORCHESTRATOR_AUTO_COMPACT_WINDOW="${ORCHESTRATOR_AUTO_COMPACT_WINDOW:-}"
 
 # --- 비용 예산 (선택) ---
@@ -238,7 +239,7 @@ NTFY_TIMEOUT="${NTFY_TIMEOUT:-5}"         # HTTP 전체 타임아웃(초)
 NTFY_CURL_BIN="${NTFY_CURL_BIN:-curl}"    # 테스트가 HTTP 클라이언트를 모킹할 때 교체
 
 # --- 역할별 규칙 파일 ---
-# 기본은 이 스킬이 설치된 프로젝트. 피처 전용 worktree 에서 돌 때는 러너가 FEATURE_PROJECT_ROOT 로 그 worktree 를 넘긴다 —
+# 기본은 이 설정을 쓰는 프로젝트. 피처 전용 worktree 에서 돌 때는 러너가 FEATURE_PROJECT_ROOT 로 그 worktree 를 넘긴다 —
 # 규칙 파일·conventions·프로젝트 로컬 워커 스킬을 원본이 아니라 snapshot 된 worktree 에서 읽어 실행 격리를 지킨다(하위 루프도 상속).
 # PROJECT_ROOT·FEATURE_SKILL_DIR 은 로더가 이 파일보다 먼저 정한다(아래 경로 설정이 $PROJECT_ROOT 를 쓴다).
 CORE_RULES_FILE="$PROJECT_ROOT/.claude/hooks/core_rules.md" # 워커 전용 필수 규칙

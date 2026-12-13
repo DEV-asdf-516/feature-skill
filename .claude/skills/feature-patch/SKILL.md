@@ -6,14 +6,15 @@ argument-hint: "[feature-id] [--summary <한 줄>]"
 
 # feature-patch
 
-피처 하나의 patch 를 페이지로 만든다. 페이지는 `index.html` 과 `patch.txt` 두 파일이고, 페이지가 `patch.txt` 를 읽어 파일 목록·증감·diff 를 그린다. 빌드는 `.claude/skills/feature/scripts/feature-patch.sh` 가 하고, 이 스킬은 실행·확인·게시만 한다.
+피처 하나의 patch 를 페이지로 만든다. 페이지는 `index.html` 과 `patch.txt` 두 파일이고, 페이지가 `patch.txt` 를 읽어 파일 목록·증감·diff 를 그린다. 빌드는 `<skill_dir>/scripts/feature-patch.sh` 가 하고, 이 스킬은 실행·확인·게시만 한다.
+`<skill_dir>` = 공용 진입 문서가 준 `skill_dir=` 디렉터리. 그 문서를 거치지 않았으면(프로젝트 사본) 이 저장소의 `.claude/skills/feature` 다.
 커밋·finalize·worktree 정리는 하지 않는다. 원본·worktree·index·브랜치는 읽기만 한다.
 
 ## 절차
 
 1. **원본(main) working tree 에서** 실행한다(피처 worktree 안이어도 main root 를 찾아 같은 결과가 나온다).
-   - 인자에 id 가 없으면 `bash .claude/skills/feature/scripts/feature-patch.sh --list` 로 후보(finalize 전 worktree·archive 기록)를 보고, 이번 대화에서 다룬 피처가 하나로 정해지면 그것을 쓰고 아니면 AskUserQuestion 으로 묻는다.
-2. 빌드: `bash .claude/skills/feature/scripts/feature-patch.sh --feature <id>` (사용자가 준 `--summary` 는 그대로 넘긴다)
+   - 인자에 id 가 없으면 `bash <skill_dir>/scripts/feature-patch.sh --list` 로 후보(finalize 전 worktree·archive 기록)를 보고, 이번 대화에서 다룬 피처가 하나로 정해지면 그것을 쓰고 아니면 AskUserQuestion 으로 묻는다.
+2. 빌드: `bash <skill_dir>/scripts/feature-patch.sh --feature <id>` (사용자가 준 `--summary` 는 그대로 넘긴다)
    - 출처: 피처 worktree 가 있으면 그 지금 상태(B→지금 F), 없으면 마지막 finalize archive 의 `feature.patch`. 출력 JSON 의 `origin` 이 어느 쪽인지 말한다.
    - 결과 폴더 `out_dir` = `<원본>/.agent-work/feature-patch/<id>/` (`index.html`, `patch.txt`, `meta.json`).
    - 부제는 `--summary` 가 없으면 `feature <id> 변경분` 이다. 출력의 `agent_work` 폴더에서 `feature-contract.json` 의 `request.requirements`(없는 옛 피처는 그 폴더의 옛 설계 문서)를 읽고 피처가 무엇을 바꿨는지 한 문장으로 요약해 `--summary "<문장>"` 으로 한 번 더 실행한다. 사용자가 `--summary` 를 줬으면 이 단계는 건너뛴다.
@@ -29,5 +30,5 @@ argument-hint: "[feature-id] [--summary <한 줄>]"
 - patch 는 finalize 와 같은 명령(`git diff-tree -r -p --binary --no-renames B F`)으로 만든다. B 는 `feature.json.bootstrap_tree`(원본 dirty 상태까지 포함한 worktree 생성 시점 tree)라 원본의 기존 미커밋 변경은 patch 에 없다.
 - finalize 전 worktree 를 쓰면 승인 이후 바뀐 내용도 그대로 들어간다(지금 상태). finalize 뒤 archive 를 쓰면 finalize 시점 그대로다.
 - 같은 피처의 finalize 기록이 여럿이면 마지막(가장 최근 timestamp) 것을 쓴다.
-- 페이지 모양을 바꿀 때는 `.claude/skills/feature/templates/feature-patch.html` 을 고친다. 자리 표시자 `__TITLE__ __SUB__ __FILES__ __ADD__ __DEL__ __BASE__ __ORIGIN__ __SHA__ __BYTES__ __DOWNLOAD__` 는 스크립트가 채운다(TITLE·SUB·BASE·ORIGIN·DOWNLOAD 는 HTML escape).
+- 페이지 모양을 바꿀 때는 스킬 소스 저장소의 `.claude/skills/feature/templates/feature-patch.html` 을 고친다(설치된 공용 버전은 고치지 않는다). 자리 표시자 `__TITLE__ __SUB__ __FILES__ __ADD__ __DEL__ __BASE__ __ORIGIN__ __SHA__ __BYTES__ __DOWNLOAD__` 는 스크립트가 채운다(TITLE·SUB·BASE·ORIGIN·DOWNLOAD 는 HTML escape).
 - 다운로드 파일명은 `feature-<id>.patch.txt` 다. `downloads` 가 `.patch` 확장자를 거부한다. 내용은 `patch.txt` 와 바이트까지 같아 `git apply` 에 그대로 쓴다.

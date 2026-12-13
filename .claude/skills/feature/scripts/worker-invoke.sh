@@ -40,7 +40,7 @@
 FEATURE_WORKER_SESSION="feature-worker"
 WORKER_SESSION_VERSION=1
 # Feature Worker 세션 관리(scripts/worker-session.sh)
-[ -f "$SKILL_DIR/scripts/worker-session.sh" ] || env_error "스크립트 없음: worker-session.sh (Feature Worker 세션 관리) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라"
+[ -f "$SKILL_DIR/scripts/worker-session.sh" ] || env_error "스크립트 없음: worker-session.sh (Feature Worker 세션 관리) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/worker-session.sh"
 
 

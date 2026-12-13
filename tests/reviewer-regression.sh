@@ -199,7 +199,7 @@ run_reviewer_case() { # case_dir
   round="$(jq -r '.round // 1' "$case_dir/expected.json")"
   expected_verdict="$(jq -r '.verdict' "$case_dir/expected.json")"
   target="$SCRATCH/$name"; mkdir -p "$target"; git -C "$target" init -q
-  bash "$SOURCE_ROOT/install.sh" "$target" >/dev/null
+  bash "$SOURCE_ROOT/tests/embedded-install.sh" "$target" >/dev/null
   cfg="$target/.claude/skills/feature/config.sh"
   cp "$SRC_CONFIG" "$cfg"   # 실제 모델 설정 그대로
   { read -r claude_bin; read -r codex_bin; } < <(write_fakes "$target" "$case_dir" "$round")

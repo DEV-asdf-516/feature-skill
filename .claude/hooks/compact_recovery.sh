@@ -33,6 +33,9 @@ source_kind="$(printf '%s' "$payload" | jq -r '.source // empty' 2>/dev/null || 
 
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
 SKILL_DIR="$PROJECT_DIR/.claude/skills/feature"
+# 공용 버전의 훅은 자기 버전의 복구 스크립트와 문서를 쓴다(프로젝트에는 스킬 사본이 없다)
+RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[ ! -f "$RUNTIME_DIR/release-manifest.json" ] || SKILL_DIR="$RUNTIME_DIR"
 
 session_id="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null || true)"
 if [ -n "$session_id" ] && [ -f "$SKILL_DIR/scripts/feature-recovery.sh" ]; then

@@ -659,9 +659,9 @@ CHECK_PLAN_STATUS=""; CHECK_PLAN_ERROR=""; CHECK_PLAN_FP=""; CHECK_PLAN_CHANGED=
 CONTRACT_PLAN_VERSION=1
 CONTRACT_PLAN_FILE="$WORK_DIR/contract-plan.json"
 # 검사 계획 사전 전달(scripts/check-plan.sh)
-[ -f "$FEATURE_SKILL_DIR/scripts/check-plan.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/check-plan.sh (검사 계획 사전 전달) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
+[ -f "$FEATURE_SKILL_DIR/scripts/check-plan.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/check-plan.sh (검사 계획 사전 전달) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 source "$FEATURE_SKILL_DIR/scripts/check-plan.sh"
 # 프로젝트 계약 preflight(scripts/contract-preflight.sh)
 CONTRACT_PREFLIGHT_DIR="$WORK_DIR/contract-preflight"
-[ -f "$FEATURE_SKILL_DIR/scripts/contract-preflight.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/contract-preflight.sh (프로젝트 계약 preflight) — scripts/ 가 서로 다른 버전이다(혼합 설치). install.sh 를 다시 실행하라" >&2; exit 1; }
+[ -f "$FEATURE_SKILL_DIR/scripts/contract-preflight.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/contract-preflight.sh (프로젝트 계약 preflight) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 source "$FEATURE_SKILL_DIR/scripts/contract-preflight.sh"
