@@ -296,6 +296,13 @@ registered_as '.hooks.PostToolUse |= map(select(.matcher != "Bash"))'
 grep -q 'PostToolUse 에 tool-output.sh 미등록' "$OUT" && grep -qF '"matcher": "Bash"' "$OUT" && [ "$(missing_count)" = 1 ] || fail "B1: tool-output 미등록을 정확히 알리지 않음"
 registered_as '(.hooks.PostToolUse[].hooks[] | select(.command | endswith("feature_native_wake.sh"))) |= del(.async, .asyncRewake)'
 grep -q 'feature_native_wake.sh 등록에 "async": true' "$OUT" && grep -q '"asyncRewake": true' "$OUT" && [ "$(missing_count)" = 1 ] || fail "B1: 동기로 등록된 깨우기 훅을 정상으로 판정함"
+# 깨우기 훅의 timeout 은 기본 대기 예산 + 여유(11250초) 이상이어야 한다 — 종전 설치의 4200 은 두 항목 모두, 한쪽만 짧아도 알리고 배포 값(43200)을 보여 준다
+for change in '(.hooks.PostToolUse[].hooks[] | select(.command | endswith("feature_native_wake.sh"))).timeout = 4200' \
+  '(.hooks.PostToolUse[] | select(.matcher == "SendMessage") | .hooks[] | select(.command | endswith("feature_native_wake.sh"))).timeout = 4200'; do
+  registered_as "$change"
+  grep -q 'feature_native_wake.sh 등록에 "async": true, "asyncRewake": true 와 11250초 이상의 "timeout" 이 없는 항목이 있습니다' "$OUT" && [ "$(grep -c '"timeout": 43200' "$OUT")" = 2 ] && [ "$(missing_count)" = 1 ] \
+    || fail "B1($change): 대기 예산보다 짧은 깨우기 훅 timeout 을 알리지 않음: $(cat "$OUT")"
+done
 echo "[OK] B1. 훅 등록 — 이벤트·command·matcher·async 마다 판정, 추가할 항목 출력, settings.json 불변"
 
 # ---------- B2. native Agent 정의 — backend 는 로더가 읽은 값으로 판정(설정 표기 무관)·프로젝트 루트에서 실행·호출 쪽 경로/세션 변수 격리 ----------

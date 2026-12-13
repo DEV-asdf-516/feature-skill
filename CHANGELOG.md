@@ -10,6 +10,10 @@
 - `install.sh` 는 공용 설치의 첫 실행용으로 바뀌었다. 스킬을 프로젝트에 복사하는 설치와 `--allow-inflight` 는 없어졌다.
 - 종전 설치는 `feature-skill init` 이 옮긴다. 종전 설치로 시작한 피처가 남아 있으면 이관을 미루고, 실패하거나 끊기면 종전 설치로 되돌린다.
 - 새 중단 코드를 추가했다: `PROJECT_PATH_INVALID`, `RUNTIME_VERSION_INVALID`, `RUNTIME_VERSION_MISSING`, `RUNTIME_REF_UNSUPPORTED`, `RUNTIME_BINDING_INVALID`, `RUNTIME_BINDING_MISSING`, `RUNTIME_BINDING_MISMATCH`, `MIGRATION_HELD`, `MIGRATION_INTERRUPTED`.
+- native 워커를 오래 기다릴 때 깨우기 훅이 먼저 끝나 세션이 멈추던 문제를 고쳤다. 훅이 요청 기록의 대기 예산(워커 + 락 + 재개 결과 + 여유)을 읽고, 워커 대기 21600초(6시간)를 지원한다.
+- **종전 설치에서 옮긴 프로젝트는 조치가 필요하다**: `settings.json` 에서 깨우기 훅 두 항목(`Agent`·`SendMessage`)의 `timeout` 을 4200 에서 43200 으로 바꾸고 Claude Code 세션을 다시 시작한다. 짧으면 러너가 native dispatch 전에 `NATIVE_CONTINUATION_UNAVAILABLE` 로 멈춘다. `feature-skill init` 이 고칠 항목을 출력한다. native 요청을 기다리는 동안 훅 `timeout` 을 바꾸는 것은 지원하지 않는다.
+- 러너가 깨우기·알림 훅의 command 를 셸 해석대로 검사한다. 프로젝트 경로에 공백이 있는데 따옴표가 없으면 dispatch 전에 멈춘다(`docs/installation.md` 의 "깨우기 훅의 timeout").
+- 예산을 넘기면 `WAKE_TIMEOUT` 과 함께 후속 대기 명령을 전달한다. 이미 dispatch 된 요청을 새로 감시할 때도 같은 명령을 안내한다.
 
 ## 2026-12-10
 

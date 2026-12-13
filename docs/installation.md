@@ -92,6 +92,9 @@ linked worktree 는 자기 `.claude/feature/config.sh` 가 있으면 그것을, 
 ### 훅
 
 - **위임 파일.** 여섯 파일의 내용은 모두 같고 파일 이름이 훅 이름이다. 이벤트를 받으면 `feature-skill hook` 이 그 이벤트의 피처를 찾아 결속된 버전의 훅을 실행한다. 런타임을 업데이트해도 위임 파일과 훅 등록은 바뀌지 않는다. 피처와 관계없는 이벤트는 아무 출력 없이 지나간다. 공용 런타임이 없는 기기이거나, 기본 버전의 관리 명령이나 훅이 판정을 내지 못하고 실패하면 피처 Agent 호출(dispatch)을 거부한다. 그 밖의 이벤트에서는 그 실패를 그대로 돌려준다.
+- **깨우기 훅의 timeout.** `feature_native_wake.sh` 는 `PostToolUse` 의 `Agent`·`SendMessage` 두 항목 모두 `"async": true`, `"asyncRewake": true`, `"timeout": 43200` 으로 등록한다. Claude Code 는 timeout 에 걸린 `asyncRewake` 훅을 출력 없이 끝내므로, timeout 이 요청의 대기 예산(기본 11220초) + 30초보다 짧으면 러너가 dispatch 전에 `NATIVE_CONTINUATION_UNAVAILABLE` 로 멈춘다. 종전 설치에서 옮긴 프로젝트의 `settings.json` 에 4200 이 남아 있으면 `init` 이 고칠 항목을 알린다. 두 항목의 `timeout` 을 43200 으로 바꾸고 Claude Code 세션을 다시 시작한다. 사용자 설정이나 `settings.local.json` 에 같은 훅이 또 있으면 그쪽도 바꾼다(가장 짧은 값이 적용된다).
+  - 워커를 6시간까지 기다리려면 Claude Code 를 `FEATURE_NATIVE_WAIT_MAX_SEC=21600` 환경에서 시작하거나 러너 명령 앞에 붙인다. 예산 29220초로 배포 timeout 안에 든다.
+  - native 요청을 기다리는 동안 훅 설정(`timeout`)을 바꾸는 것은 지원하지 않는다. Claude Code 는 훅을 시작할 때 등록된 timeout 으로 끝내지만, 훅은 시작한 뒤 설정 파일에서 timeout 을 다시 읽는다. 그 사이에 값을 늘리면 훅이 실제보다 긴 timeout 을 믿고 기다리다 출력 없이 끝날 수 있다. 바꾼 뒤에는 세션을 다시 시작하고 같은 `feature-run.sh` 명령을 실행한다.
 - **conventions 주입.** `inject_conventions.sh` 는 세션의 첫 프롬프트에만 `conventions.md` 를 넣는다. 파이프라인이 띄운 자식 세션에는 넣지 않는다.
 - **압축 복구.** `compact_recovery.sh` 는 `SessionStart` 에 `"matcher": "compact"` 로 등록한다. 세션에 결속된 피처가 있으면 피처 id, worktree, 상태, 대기 중인 요청, 다음 허용 행동을 알리고, 없으면 문서를 디스크에서 다시 읽으라는 지침을 낸다. 결속된 피처가 여럿이면 모두 나열하고 사용자에게 확인하게 한다. 기록을 쓰거나 승인을 만들지 않는다.
 - **PreCompact.** `precompact.sh` 는 결속된 피처의 상태 줄을 압축 요약에 남기라는 지침만 낸다. 압축을 막지 않는다. 실제 요약에 반영되는지는 스모크로 증명되지 않으므로 `/compact` 뒤 첫 응답에서 확인한다.

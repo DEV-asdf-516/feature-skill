@@ -723,6 +723,7 @@ stop_need_docs() {
 # exit 42 전에 결과 준비 뒤의 재개 책임을 런타임 감시자(scripts/native-continuation.sh)에 넘긴다 — dispatch 안내보다 먼저.
 # 감시자를 띄우지 못하면 dispatch 안내 없이 멈춘다(요청은 PREPARED 그대로, 유료 dispatch 전). FEATURE_NATIVE_CONTINUATION=manual 은 명시적 수동 재실행 선택이다.
 NATIVE_CONTINUATION_STATUS=""
+NATIVE_CONTINUATION_WAIT_CMD=""   # 이미 dispatch 된 요청에 살아 있는 깨우기가 없을 때의 후속 대기 명령
 native_continuation_arm() {
   [ -z "$NATIVE_CONTINUATION_STATUS" ] || return 0
   local req state rid out
@@ -738,6 +739,7 @@ native_continuation_arm() {
   if out="$(bash "$SKILL_DIR/scripts/native-continuation.sh" start --dir "$(native_dir)" --request "$req" --launch-root "$LAUNCH_ROOT" \
         --runner "$SKILL_DIR/scripts/feature-run.sh" ${FEATURE_ID:+--feature "$FEATURE_ID"} --origin "$LAUNCH_ORIGIN" --launch-env "$LAUNCH_ENV_JSON" --launch-env-names "$LAUNCH_ENV_NAMES_JSON" --resume-argv "$RESUME_ARGV_JSON" --runtime-id "$(binding_runtime_id)" 2>&1)"; then
     NATIVE_CONTINUATION_STATUS=armed
+    NATIVE_CONTINUATION_WAIT_CMD="$(sed -n 's/^\[CONTINUATION\] WAKE_UNREGISTERED wait-command: //p' <<< "$out")"
     log "$out"
     return 0
   fi
@@ -755,6 +757,8 @@ stop_native_required() {
   esac
   log "NATIVE_AGENT_REQUIRED (request $(native_request_field '.request_id'), $(native_request_field '.role'), state ${state:-?}): $req"
   detail="native Agent 요청 $req — 메인 Claude Code 가 pending.json 의 dispatch 한 줄로 Agent/SendMessage 를 한 번 호출한다(DISPATCHING·DISPATCHED 면 다시 보내지 않는다). 재개: $( [ "$NATIVE_CONTINUATION_STATUS" = armed ] && echo "결과 준비 뒤 자동(감시자)" || echo "같은 명령 재실행(${NATIVE_CONTINUATION_STATUS:-감시 없음})")"
+  # 러너 출력 축약(scripts/hooks/tool-output.sh)은 결과 블록의 detail 만 남긴다 — 후속 대기 명령은 여기에도 싣는다
+  [ -z "$NATIVE_CONTINUATION_WAIT_CMD" ] || detail="$detail. 후속 대기 필요(이 세대를 기다리는 깨우기 없음): Bash run_in_background: true 로 한 번 실행한다 — $NATIVE_CONTINUATION_WAIT_CMD"
   write_state "$STAGE" NATIVE_AGENT_REQUIRED "${state:-PREPARED}" "$detail"
   [ -n "${NATIVE_DISPATCH_PRINTED:-}" ] || native_print_dispatch
   report_usage_on_exit

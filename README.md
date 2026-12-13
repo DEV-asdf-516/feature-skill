@@ -117,7 +117,7 @@ flowchart TD
 
    어느 단계가 실패해도 이미 설치된 버전과 프로젝트의 기존 파일은 바뀌지 않는다. 빌드된 런타임이 있으면 `--runtime-dir <dir>` 로 빌드를 건너뛴다. `~/.claude/skills/feature` 에 다른 스킬이 이미 있으면 그대로 두고 알린다. 바꾸려면 `--replace-entry` 를 붙인다.
 
-2. 출력의 `[다음 단계]` 를 처리한다. 기존 `.claude/settings.json` 과 `.codex/hooks.json` 은 고치지 않으므로, 빠진 훅이 있으면 추가할 내용이 출력된다.
+2. 출력의 `[다음 단계]` 를 처리한다. 기존 `.claude/settings.json` 과 `.codex/hooks.json` 은 고치지 않으므로, 빠진 훅이 있거나 깨우기 훅의 `timeout` 이 짧으면(종전 설치의 4200) 고칠 내용이 출력된다. 절차는 [설치 문서](docs/installation.md)의 "깨우기 훅의 timeout" 에 있다.
 
 3. 대상 프로젝트의 `.claude/feature/config.sh` 에서 `CHANGE_ME` 를 채우고 역할별 모델을 확인한다.
 

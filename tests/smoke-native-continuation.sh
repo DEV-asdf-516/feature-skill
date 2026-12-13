@@ -26,6 +26,8 @@
 #   C16. R28 — 설정 미지정 = auto, 전달 훅(깨우기·다음 입력 알림) 미등록이면 dispatch 전에 NATIVE_CONTINUATION_UNAVAILABLE, 등록 뒤 진행.
 #   C17. 전달 envelope — NEXT_NATIVE(NEW·RESUME)의 dispatch 안내는 러너 출력과 바이트 동일·로그 꼬리 없음(C1 에서 실측), 누락·중복 깨우기·처리됨·동시 피처(C08),
 #        종료 상태 보존(C09), 감시자 상실·대기 상한 envelope, FEATURE_DELIVERY_MODE=legacy 의 종전 문구.
+#   C18~C22. 깨우기 대기 예산(R01~R11 은 깨우기 예산 설계의 번호다 — 위 사례의 R 번호와 별개):
+#        C18 6시간 워커 대기·긴 락 대기, C19 긴 재개 러너·예산 초과 뒤 후속 대기, C20 마감과 결과의 경쟁, C21 시작 전 검증(등록·수치·재사용), C22 기록 판독(손상·이전 버전·세대 교체).
 # 실제 Claude Code 의 asyncRewake 유휴 세션 깨우기는 이 fixture 로 증명하지 않는다(훅의 exit 2·stderr 계약까지만 본다).
 # =============================================================
 set -u
@@ -38,12 +40,15 @@ mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/transcripts"
 fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/run.log" ] || tail -25 "$TMP/run.log" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'cleanup_supervisors; rm -rf "$TMP"' EXIT
-unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKER_SESSION_ROTATE_INPUT_TOKENS
+unset CLAUDE_PROJECT_DIR CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKER_SESSION_ROTATE_INPUT_TOKENS
 # 이 스모크를 띄운 바깥 feature-run.sh 가 export 한 값(targeted test 로 돌 때)을 물려받지 않는다 — 결과가 띄운 러너에 따라 달라지지 않게
 unset FEATURE_NATIVE_DEFER_PRINT FEATURE_LIVE_TEE FEATURE_PROJECT_ROOT CONTRACT_FEATURE_ID
 # 메인 Claude Code 프로세스 pid — 이 세션 안에서 돌리면 물려받는다. 남겨 두면 방금 만든 임시 agent 정의가 그 프로세스보다 새것이라 러너의 등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED)가 멈춘다. 그 게이트는 tests/smoke-native-agent-definitions.sh 가 본다
 unset CLAUDE_PID
 export CLAUDE_CODE_SESSION_ID="sess-main" FEATURE_LIVE_TEE=1
+# 훅 등록·예산 검사가 실제 사용자 설정과 바깥 환경의 대기 설정을 읽지 않게 한다
+mkdir -p "$TMP/home"; export HOME="$TMP/home" FEATURE_CLAUDE_MANAGED_DIR="$TMP/no-managed"
+unset CLAUDE_CONFIG_DIR FEATURE_WAKE_MAX_SEC FEATURE_NATIVE_WAIT_MAX_SEC FEATURE_CONTINUATION_LOCK_WAIT_SEC FEATURE_CONTINUATION_RESUME_WAIT_SEC
 
 mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
@@ -325,6 +330,9 @@ SIM_NO_STOP=1 SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_age
 RUN_MODE=auto run   # hand-back 을 보고 캡처 전에 재실행
 [ "$RC" = 42 ] && [ "$(rid_now)" = "$r" ] && grep -q 'REUSED request=' "$TMP/run.log" && [ "$(jq -r '.supervisor.pid' "$(rec_of "$r")")" = "$sup1" ] \
   || fail "C4(R17): 캡처 전 재실행이 같은 요청·같은 감시자를 유지하지 않음 (rc $RC): $(grep CONTINUATION "$TMP/run.log")"
+# 이 사례는 깨우기 훅을 띄우지 않았다 — 이미 dispatch 된 요청이면 러너가 후속 대기 명령을 안내와 결과 블록(detail) 양쪽에 낸다
+grep -qF '[후속 대기 필요]' "$TMP/run.log" && grep -q "feature_native_wake.sh --wait [^ ]*/$r\.json $(jq -r .generation "$(rec_of "$r")")\$" "$TMP/run.log" \
+  && sed -n '/^\[FEATURE-RESULT v1\]/,$p' "$TMP/run.log" | grep '^  detail: ' | grep -qF -- '--wait' || fail "C4: 깨우기가 없는 dispatch 된 요청에 후속 대기 안내가 없음: $(tail -20 "$TMP/run.log")"
 sim_stop
 ( run ) & manual_pid=$!   # R05: 결과 준비 직후 수동 재실행이 감시자와 경쟁한다
 wait "$manual_pid"
@@ -598,8 +606,10 @@ ev_request() { # nd rid intent state [owner] [agent-definition-written] — pend
 }
 ev_record() { # nd rid gen phase code detail [resume-json] — 기록을 쓰고 원본 색인에 올린다
   jq -n --arg nd "$1" --arg id "$2" --arg g "$3" --arg ph "$4" --arg c "$5" --arg d "$6" --argjson res "${7:-null}" --arg runner "$TMP/repo/$RUN" \
-    '{version:1, request_id:$id, request_path:($nd+"/requests/"+$id+".json"), native_dir:$nd, runner:$runner, feature:null, generation:$g, phase:$ph,
+    --argjson e "$(date +%s)" '{version:2, started_epoch:$e, request_id:$id, request_path:($nd+"/requests/"+$id+".json"), native_dir:$nd, runner:$runner, feature:null, generation:$g, phase:$ph,
       owner:{session_id:"sess-main", claude_pid:null}, supervisor:{pid:null, heartbeat_epoch:0, heartbeat_at:"t0"}, resume:$res,
+      limits:{poll_sec:2, dispatch_diag_sec:60, capture_diag_sec:30, lock_wait_sec:300, wait_max_sec:3600, resume_wait_sec:7200, wake_margin_sec:120, wake_budget_sec:11220, wake_deadline_epoch:($e + 11220),
+              hook_timeout_sec:{Agent:43200, SendMessage:43200}},
       outcome:(if $c=="" then null else {code:$c, detail:$d} end)}' > "$1/continuation/$2.json"
   printf '%s\n' "$1/continuation/$2.json" > "$EVO/.agent-work/native-continuations/$2.path"
 }
@@ -716,7 +726,7 @@ printf '%s\n' "$w" | head -1 | grep -qF 'id=native-l1:gl1:WAKE_TIMEOUT feature=f
   && printf '%s' "$w" | grep -qF '감시는 계속된다' && [ "$(printf '%s\n' "$w" | tail -1)" = 2 ] || fail "C17: 깨우기 대기 상한이 envelope 이 아님: $w"
 # legacy: 종전 문구 그대로(대기 상한 문구, 다음 입력 알림의 끝 문장, 깨우기의 러너 출력 끝 40줄)
 w="$(FEATURE_DELIVERY_MODE=legacy FEATURE_WAKE_MAX_SEC=0 ev_wake "$NL/requests/native-l1.json")"
-printf '%s' "$w" | grep -qF "0s 동안 자동 재개가 끝나지 않았다" && ! printf '%s' "$w" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 깨우기 대기 상한 문구가 종전과 다름: $w"
+printf '%s' "$w" | grep -qF "깨우기 대기 마감에 닿았다: FEATURE_WAKE_MAX_SEC=0s" && printf '%s' "$w" | grep -qF -- '--wait' && ! printf '%s' "$w" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 깨우기 대기 마감에 근거·후속 대기 명령이 없음: $w"
 w="$(FEATURE_DELIVERY_MODE=legacy ev_wake "$NA/requests/native-a1.json")"
 printf '%s' "$w" | grep -qF '재개 러너 출력(끝 40줄)' && printf '%s' "$w" | grep -qF 'log-line-a' && ! printf '%s' "$w" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 깨우기 결과 문구가 종전과 다름: $w"
 printf '{"generation":"older","kind":"TERMINAL"}\n' > "$EV/wt-fd/.agent-work/native-agent/continuation/native-d1.notice.json"
@@ -724,6 +734,351 @@ out="$(FEATURE_DELIVERY_MODE=legacy ev_notice)"
 printf '%s' "$out" | grep -qF -- '- request native-d1 (feature 없음): TERMINAL NEED_DOCS' && printf '%s' "$out" | grep -qF '다음 행동은 각 기록과 러너 출력의 종료 상태를 따른다' \
   && ! printf '%s' "$out" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 다음 입력 알림 문구가 종전과 다름: $out"
 pass "C17. 전달 envelope — C07 NEXT_NATIVE dispatch 안내 동일·로그 꼬리 없음, C08 누락·중복 깨우기·처리됨(dispatch·나중 실행)·세션/정의 경고·피처 분리, C09 상태·detail·참조 줄 원문·오류 꼬리·finalize 질문, 감시자 상실·대기 상한 envelope, legacy 종전 문구"
+
+# ================= C18~C22. 깨우기 대기 예산 =================
+# 시계 주입: PATH 앞의 date 가 +%s 에 $TMP/clock/offset 초를 더한다(감시자·훅이 실제 예산 상수로 같은 경계 경로를 탄다 — 실시간으로 기다리지 않는다).
+# $TMP/clock/on-date.sh 가 있으면 다음 date 호출에서 한 번 실행한다(읽기와 마감 확인 사이에 결과를 끼워 넣는 용도).
+mkdir -p "$TMP/clock/bin"; echo 0 > "$TMP/clock/offset"
+cat > "$TMP/clock/bin/date" <<EOS
+#!/usr/bin/env bash
+[ "\$*" = +%s ] || exec /bin/date "\$@"
+if [ -f "$TMP/clock/on-date.sh" ] && mv "$TMP/clock/on-date.sh" "$TMP/clock/fired.\$\$" 2>/dev/null; then bash "$TMP/clock/fired.\$\$"; fi
+off="\$(cat "$TMP/clock/offset")"; [ -z "\${CLOCK_WHO:-}" ] || echo "\$off" >> "$TMP/clock/\$CLOCK_WHO.calls"
+echo \$(( \$(/bin/date +%s) + off ))
+EOS
+# $TMP/clock/on-rm.sh 가 있으면 다음 rm 직전에 한 번 실행한다(깨우기가 표식을 놓는 순간에 세대 교체를 끼워 넣는 용도).
+cat > "$TMP/clock/bin/rm" <<EOS
+#!/usr/bin/env bash
+if [ -f "$TMP/clock/on-rm.sh" ] && mv "$TMP/clock/on-rm.sh" "$TMP/clock/fired-rm.\$\$" 2>/dev/null; then bash "$TMP/clock/fired-rm.\$\$"; fi
+exec /bin/rm "\$@"
+EOS
+chmod +x "$TMP/clock/bin/date" "$TMP/clock/bin/rm"; CLOCK_PATH="$TMP/clock/bin:$PATH"
+clock() { printf '%s\n' "$1" > "$TMP/clock/offset.tmp" && mv "$TMP/clock/offset.tmp" "$TMP/clock/offset"; }
+# 지금 시각(offset)으로 깨우기가 확인을 두 바퀴 이상 돌 때까지 본다 — 기계가 바빠도 아직 확인하지 않은 것을 '기다린다'로 보지 않는다. 대상은 CLOCK_WHO=w 로 띄운다
+still_waiting() { # pid name stderr
+  local i=0 off; off="$(cat "$TMP/clock/offset")"; : > "$TMP/clock/w.calls"
+  until [ "$(grep -cx -- "$off" "$TMP/clock/w.calls")" -ge 5 ]; do
+    kill -0 "$1" 2>/dev/null || fail "$2: 깨우기가 먼저 끝남: $(cat "$3")"
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "$2: 깨우기가 확인을 돌지 않음(시계 주입 실패)"; sleep 0.1
+  done
+}
+wait_for() { local i=0; until eval "$1"; do i=$((i + 1)); [ "$i" -lt 150 ] || fail "$2"; sleep 0.1; done; } # 조건 이름
+
+# --- C18. R02·R03: 워커 대기 21600, 훅은 러너의 환경 변수를 모른다. 4000s 를 넘긴 완료, 상한 직전 완료 + 긴 락 대기 뒤에도 NEXT_NATIVE 전달 ---
+to_reviewer_r1 C18
+sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "C18: 리뷰어 R1 dispatch 실패"
+PATH="$CLOCK_PATH" FEATURE_NATIVE_WAIT_MAX_SEC=21600 RUN_MODE=auto run; expect_req FIXER "|impl-fix-a01-round-01" NEW "C18/수정자"
+r="$(rid_now)"; wait_phase "$r" WAIT_NATIVE "C18/감시"; note_supervisor "$r"
+jq -e '.version == 2 and (.limits | .wait_max_sec == 21600 and .lock_wait_sec == 300 and .resume_wait_sec == 7200 and .wake_margin_sec == 120 and .wake_budget_sec == 29220
+      and .hook_timeout_sec == {Agent:43200, SendMessage:43200}) and .limits.wake_deadline_epoch == .started_epoch + 29220' "$(rec_of "$r")" >/dev/null \
+  || fail "C18(R02): 요청 기록의 예산이 다름: $(jq -c '{version, started_epoch, limits}' "$(rec_of "$r")")"
+env -u FEATURE_NATIVE_WAIT_MAX_SEC CLOCK_WHO=w PATH="$CLOCK_PATH" "$WAKE" < <(post_payload "$r") 2> "$TMP/wake18.err" & wake_pid=$!
+clock 4300; still_waiting "$wake_pid" "C18(R02): 종전 절단점(4000s)·종전 외부 timeout(4200s) 뒤" "$TMP/wake18.err"
+clock 21590; still_waiting "$wake_pid" "C18(R03): 워커 상한 직전" "$TMP/wake18.err"
+[ "$(phase_of "$r")" = WAIT_NATIVE ] || fail "C18(R03): 워커 상한 전에 감시가 끝남: $(outcome_of "$r")"
+mkdir .agent-work/.runner.lock; sleep 600 & holder=$!; printf '%s\n' "$holder" > .agent-work/.runner.lock/pid
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했다." || fail "C18: 수정자 dispatch 실패"
+wait_phase "$r" RESUMING "C18/락 대기"
+clock 21870; still_waiting "$wake_pid" "C18(R03): 워커 상한을 넘긴 락 대기" "$TMP/wake18.err"
+[ "$(phase_of "$r")" = RESUMING ] && [ "$(jq -r '.resume.attempt // 0' "$(rec_of "$r")")" = 0 ] || fail "C18(R03): 락 대기 중이 아님: $(jq -c '{phase, resume, outcome}' "$(rec_of "$r")")"
+kill "$holder"; wait "$holder" 2>/dev/null
+wait "$wake_pid"; wrc=$?
+[ "$wrc" = 2 ] && [ "$(outcome_of "$r")" = NEXT_NATIVE ] && [ "$(jq -r '.resume.attempt' "$(rec_of "$r")")" = 1 ] || fail "C18: 깨우기가 NEXT_NATIVE 를 전달하지 않음 (rc $wrc, $(outcome_of "$r")): $(cat "$TMP/wake18.err")"
+check_next_envelope "$r" "$(cat "$TMP/wake18.err")" "C18(NEXT_NATIVE)" SendMessage
+r2="$(rid_now)"; wait_phase "$r2" WAIT_NATIVE "C18/다음 감시"; note_supervisor "$r2"
+[ "$(jq -r '.limits.wake_budget_sec' "$(rec_of "$r2")")" = 29220 ] || fail "C18: 재개 러너가 띄운 다음 감시에 6시간 설정이 이어지지 않음"
+bash "$CONT" cancel --dir "$ND" "$r2" >/dev/null; wait_phase "$r2" STOPPED "C18/정리" 10; clock 0
+pass "C18. R02·R03 — 워커 대기 21600(예산 29220)을 요청 기록에서 읽어, 4300s·상한 직전(21590s) 완료·280s 락 대기 뒤에도 깨우기 1회로 NEXT_NATIVE 전달, 다음 요청도 같은 예산"
+
+# --- C19. R04·R09: 재개 러너가 오래 돈다 / 전달 예산을 넘긴다 → WAKE_TIMEOUT + 후속 대기 등록 ---
+to_reviewer_r1 C19
+sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "C19: 리뷰어 R1 dispatch 실패"
+run; expect_req FIXER "|impl-fix-a01-round-01" NEW "C19/수정자"
+SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했다." || fail "C19: 수정자 dispatch 실패"
+r="$(rid_now)"; req_sum="$(cksum < "$(req_file)")"; n="$(req_count)"
+printf '%s\n' '#!/usr/bin/env bash' "echo run >> \"$TMP/gate.runs\"; until [ -f \"$TMP/gate.\$(wc -l < \"$TMP/gate.runs\" | tr -d ' ')\" ]; do sleep 0.1; done; exit 0" > "$TMP/gate-runner.sh"
+cp "$TMP/repo/.claude/skills/feature/scripts/native-envelope.sh" "$TMP/repo/.claude/skills/feature/scripts/native-wake-budget.sh" "$TMP/"   # 렌더러·예산 헬퍼는 기록의 runner 옆에서 찾는다
+start19() { PATH="$CLOCK_PATH" FEATURE_NATIVE_WAIT_MAX_SEC=21600 bash "$CONT" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo" --runner "$TMP/gate-runner.sh" --origin "$TMP/repo" > "$TMP/start19.log" 2>&1; }
+start19 || fail "C19: 감시자 시작 실패: $(cat "$TMP/start19.log")"
+note_supervisor "$r"
+CLOCK_WHO=w PATH="$CLOCK_PATH" "$WAKE" < <(post_payload "$r") 2> "$TMP/wake19.err" & wake_pid=$!
+wait_for '[ "$(jq -r ".resume.runner_pid // empty" "$(rec_of "$r")")" != "" ]' "C19: 재개 러너가 뜨지 않음"
+clock 29000; still_waiting "$wake_pid" "C19(R04): 재개 러너가 워커·락 상한(21900s)을 넘겨 실행 중" "$TMP/wake19.err"
+: > "$TMP/gate.1"; wait "$wake_pid"; wrc=$?
+[ "$wrc" = 2 ] && head -1 "$TMP/wake19.err" | grep -qF "id=$r:$(jq -r .generation "$(rec_of "$r")"):RUNNER_EXIT_0" || fail "C19(R04): 예산 안의 늦은 재개 결과가 전달되지 않음 (rc $wrc): $(cat "$TMP/wake19.err")"
+# R09: 새 세대 — 이미 결과가 준비된 요청이라 dispatch 의 PostToolUse 가 다시 오지 않는다. start 가 후속 대기 명령을 낸다
+clock 0; start19 || fail "C19: 새 세대 시작 실패: $(cat "$TMP/start19.log")"; note_supervisor "$r"; gen="$(jq -r .generation "$(rec_of "$r")")"
+grep -qF "WAKE_UNREGISTERED wait-command: " "$TMP/start19.log" && grep -qF -- "--wait" "$TMP/start19.log" && grep -qF "$gen" "$TMP/start19.log" || fail "C19: 깨울 훅이 없는 세대인데 후속 대기 명령이 없음: $(cat "$TMP/start19.log")"
+CLOCK_WHO=w PATH="$CLOCK_PATH" "$WAKE" < <(post_payload "$r") 2> "$TMP/wake19.err" & wake_pid=$!
+wait_for '[ -f "$ND/continuation/$r.waiter.lock/pid" ] && [ "$(jq -r ".resume.runner_pid // empty" "$(rec_of "$r")")" != "" ]' "C19: 깨우기·재개 러너가 준비되지 않음"
+runner_pid="$(jq -r .resume.runner_pid "$(rec_of "$r")")"
+clock 29230; wait "$wake_pid"; wrc=$?
+[ "$wrc" = 2 ] && head -1 "$TMP/wake19.err" | grep -qF "id=$r:$gen:WAKE_TIMEOUT" && grep -qF '관측 phase RESUMING, 요청 state RESULT_READY' "$TMP/wake19.err" && grep -qF '요청의 깨우기 예산 29220s' "$TMP/wake19.err" \
+  || fail "C19(R09): 예산 초과가 phase·세대를 담은 WAKE_TIMEOUT 이 아님 (rc $wrc): $(cat "$TMP/wake19.err")"
+kill -0 "$runner_pid" 2>/dev/null && [ "$(supervisors_alive)" = 1 ] && [ "$(phase_of "$r")" = RESUMING ] && [ "$(cksum < "$(req_file)")" = "$req_sum" ] && [ "$(wc -l < "$TMP/gate.runs" | tr -d ' ')" = 2 ] \
+  || fail "C19(R09): 예산 초과가 러너·감시자·요청을 건드림: $(jq -c '{phase, resume}' "$(rec_of "$r")")"
+wait_cmd="$(sed -n 's/^    \(bash .* --wait .*\)$/\1/p' "$TMP/wake19.err")"
+[ -n "$wait_cmd" ] || fail "C19(R09): envelope 에 후속 대기 명령이 없음: $(cat "$TMP/wake19.err")"
+CLOCK_WHO=w PATH="$CLOCK_PATH" FEATURE_WAKE_MAX_SEC=0 bash -c "$wait_cmd" > "$TMP/wait19.out" 2>&1 & wait_pid=$!
+wait_for '[ -f "$ND/continuation/$r.waiter.lock/pid" ]' "C19: 후속 대기가 등록되지 않음"
+PATH="$CLOCK_PATH" bash -c "$wait_cmd" > "$TMP/wait19b.out" 2>&1; wrc=$?
+[ "$wrc" = 0 ] && grep -qF '후속 대기를 더 걸지 않는다' "$TMP/wait19b.out" || fail "C19(R09): 후속 대기가 겹쳐 등록됨 (rc $wrc): $(cat "$TMP/wait19b.out")"
+CLAUDE_CODE_SESSION_ID=sess-other bash -c "$wait_cmd" > "$TMP/wait19b.out" 2>&1; wrc=$?
+[ "$wrc" = 1 ] && grep -qF '다른 세션(sess-main)' "$TMP/wait19b.out" || fail "C19(R11): 다른 세션이 후속 대기를 걸 수 있음 (rc $wrc): $(cat "$TMP/wait19b.out")"
+start19 && grep -q 'REUSED' "$TMP/start19.log" && ! grep -q 'WAKE_UNREGISTERED' "$TMP/start19.log" || fail "C19: 살아 있는 후속 대기가 있는데 또 등록하라고 함: $(cat "$TMP/start19.log")"
+still_waiting "$wait_pid" "C19(R09): 후속 대기(예산 초과 뒤, FEATURE_WAKE_MAX_SEC=0)" "$TMP/wait19.out"
+: > "$TMP/gate.2"; wait "$wait_pid"; wrc=$?
+[ "$wrc" = 0 ] && head -1 "$TMP/wait19.out" | grep -qF "id=$r:$gen:RUNNER_EXIT_0" && [ "$(req_count)" = "$n" ] && [ "$(wc -l < "$TMP/gate.runs" | tr -d ' ')" = 2 ] && [ "$(cksum < "$(req_file)")" = "$req_sum" ] \
+  || fail "C19(R09): 늦은 완료가 후속 대기로 회수되지 않거나 요청·러너가 바뀜 (rc $wrc): $(cat "$TMP/wait19.out")"
+[ ! -e "$ND/continuation/$r.waiter.lock" ] || fail "C19: 끝난 후속 대기의 표식이 남음"
+# 죽은 프로세스의 표식은 넘겨받고, 표식을 다른 대기에 빼앗긴 쪽은 물러난다
+mkdir "$ND/continuation/$r.waiter.lock"; printf '999999\n' > "$ND/continuation/$r.waiter.lock/pid"
+bash -c "$wait_cmd" > "$TMP/wait19b.out" 2>&1; head -1 "$TMP/wait19b.out" | grep -qF "id=$r:$gen:RUNNER_EXIT_0" || fail "C19(R11): 죽은 대기의 표식이 후속 대기를 막음: $(cat "$TMP/wait19b.out")"
+bash -c "${wait_cmd% *} other-generation" > "$TMP/wait19b.out" 2>&1; grep -qF '감시 세대가 바뀌었다(other-generation' "$TMP/wait19b.out" && grep -qF -- "    $wait_cmd" "$TMP/wait19b.out" || fail "C19(R11): 다른 세대의 후속 대기가 지금 세대의 결과를 받음: $(cat "$TMP/wait19b.out")"
+clock 0
+pass "C19. R04·R09 — 재개 러너가 29000s 까지 돌아도 전달, 예산 29220 초과는 WAKE_TIMEOUT(phase·세대·후속 대기 명령) + 러너·감시자·요청 무변경, 후속 대기가 늦은 결과를 1회 회수(중복 등록·다른 세션·다른 세대 거부)"
+
+# --- C20. R08: 마감 확인과 결과 기록의 경쟁 ---
+NR="$(ev_feature fr)"; ev_request "$NR" native-r1 NEW RESULT_READY sess-main
+ev_live() { # nd rid [jq-filter] — 이 스모크 프로세스를 감시자로 적은 살아 있는 기록
+  jq --argjson e "$(date +%s)" --arg p "$$" --arg l "$(ps -o lstart= -p $$ | sed 's/^ *//; s/ *$//')" '.supervisor = {pid:$p, lstart:$l, heartbeat_epoch:$e, heartbeat_at:"now"} | '"${3:-.}" \
+    "$1/continuation/$2.json" > "$TMP/live.json" && mv "$TMP/live.json" "$1/continuation/$2.json"
+}
+ev_record "$NR" native-r1 gr1 RESUMING "" ""; ev_live "$NR" native-r1
+ev_wake_bg() { # nd rid out [env...] → EV_PID
+  local nd="$1" id="$2" out="$3"; shift 3
+  jq -n --arg line "$(jq -r '.dispatch_line' "$nd/requests/$id.json")" '{hook_event_name:"PostToolUse", session_id:"sess-main", tool_name:"Agent", tool_use_id:"toolu_ev", tool_input:{prompt:$line}, tool_response:{}}' > "$TMP/payload.$id"
+  env CLOCK_WHO=w PATH="$CLOCK_PATH" "$@" "$WAKE" < "$TMP/payload.$id" 2> "$out" & EV_PID=$!
+  wait_for "[ -f '$nd/continuation/$id.waiter.lock/pid' ]" "$id: 깨우기가 시작되지 않음: $(cat "$out")"
+}
+ev_wake_bg "$NR" native-r1 "$TMP/wake20.err"
+jq '.phase = "TERMINAL" | .outcome = {code:"RUNNER_EXIT_0", detail:"마감과 겹친 결과"}' "$NR/continuation/native-r1.json" > "$TMP/r1.terminal"
+printf 'mv "%s" "%s"; echo 99999 > "%s"\n' "$TMP/r1.terminal" "$NR/continuation/native-r1.json" "$TMP/clock/offset" > "$TMP/clock/on-date.tmp" && mv "$TMP/clock/on-date.tmp" "$TMP/clock/on-date.sh"
+wait "$EV_PID"; wrc=$?; clock 0
+[ "$wrc" = 2 ] && head -1 "$TMP/wake20.err" | grep -qF 'id=native-r1:gr1:RUNNER_EXIT_0' && ! grep -q WAKE_TIMEOUT "$TMP/wake20.err" && [ "$(jq -r .kind "$NR/continuation/native-r1.wake.json")" = TERMINAL ] \
+  || fail "C20(R08): 마감과 겹친 결과가 timeout 진단으로 덮임 (rc $wrc): $(cat "$TMP/wake20.err")"
+# 감시자 쪽 경쟁: 워커 상한 확인 직전에 RESULT_READY 가 기록됐다 → 상한 초과가 아니라 재개
+to_reviewer_r1 C20
+sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "C20: 리뷰어 R1 dispatch 실패"
+run; expect_req FIXER "|impl-fix-a01-round-01" NEW "C20/수정자"; r="$(rid_now)"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$TMP/exit0-runner.sh"
+PATH="$CLOCK_PATH" bash "$CONT" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo" --runner "$TMP/exit0-runner.sh" > "$TMP/start20.log" 2>&1 || fail "C20: 감시자 시작 실패: $(cat "$TMP/start20.log")"
+note_supervisor "$r"
+jq '.state = "RESULT_READY"' "$(req_file)" > "$TMP/req.ready"
+printf 'mv "%s" "%s"; echo 3601 > "%s"\n' "$TMP/req.ready" "$(req_file)" "$TMP/clock/offset" > "$TMP/clock/on-date.tmp" && mv "$TMP/clock/on-date.tmp" "$TMP/clock/on-date.sh"
+wait_phase "$r" "TERMINAL|STOPPED" "C20/워커 상한 경쟁" 15; clock 0
+[ "$(outcome_of "$r")" = RUNNER_EXIT_0 ] || fail "C20(R08): 상한과 겹친 결과가 NATIVE_WAIT_TIMEOUT 으로 버려짐: $(jq -c .outcome "$(rec_of "$r")")"
+# 같은 경쟁을 감시 한 바퀴의 모든 시각 읽기에 한 번씩 끼운다 — 상한 확인이 시각을 두 번 읽으면 그 사이에 온 결과를 버린다
+for k in 1 2 3 4 5 6 7 8; do
+  jq '.state = "PREPARED"' "$(req_file)" > "$TMP/req.prep" && mv "$TMP/req.prep" "$(req_file)"
+  PATH="$CLOCK_PATH" bash "$CONT" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo" --runner "$TMP/exit0-runner.sh" > "$TMP/start20.log" 2>&1 || fail "C20($k): 감시자 시작 실패: $(cat "$TMP/start20.log")"
+  note_supervisor "$r"; jq '.state = "RESULT_READY"' "$(req_file)" > "$TMP/req.ready"; echo "$k" > "$TMP/clock/nth"
+  printf 'n="$(cat "%s")"; if [ "$n" -gt 1 ]; then echo $((n - 1)) > "%s"; mv "$0" "%s"; exit 0; fi\nmv "%s" "%s"; echo 3601 > "%s"\n' \
+    "$TMP/clock/nth" "$TMP/clock/nth" "$TMP/clock/on-date.sh" "$TMP/req.ready" "$(req_file)" "$TMP/clock/offset" > "$TMP/clock/on-date.tmp" && mv "$TMP/clock/on-date.tmp" "$TMP/clock/on-date.sh"
+  wait_phase "$r" "TERMINAL|STOPPED" "C20/상한 경쟁 $k" 15; clock 0
+  [ "$(outcome_of "$r")" = RUNNER_EXIT_0 ] || fail "C20(R08): $k 번째 시각 읽기에 겹친 결과가 버려짐: $(jq -c .outcome "$(rec_of "$r")")"
+done
+pass "C20. R08 — 읽기와 마감 확인 사이에 도착한 결과: 깨우기는 결과 envelope 을, 감시자는 재개를 고른다(timeout 으로 덮지 않음)"
+
+# --- C21. R05·R06·R07·R10: 시작 전 검증 ---
+to_reviewer_r1 C21   # pending = 리뷰어 R1(PREPARED)
+r="$(rid_now)"; O21="$TMP/origin21"; mk_origin "$O21"; SRC_SET="$PROJECT_SRC/.claude/settings.json"; mkdir -p "$HOME/.claude"
+start21() { bash "$CONT" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo" --runner "$TMP/repo/$RUN" --origin "$O21" > "$TMP/start21.log" 2>&1; }
+T='.hooks.PostToolUse |= map(if (.hooks[0].command | endswith("/feature_native_wake.sh")) then (%s) else . end)'
+refuse() { # name 코드 기대-문구 [jq-filter]
+  [ -z "${4:-}" ] || jq "$4" "$SRC_SET" > "$O21/.claude/settings.json"
+  local before; before="$(cksum < "$O21/.claude/settings.json")"
+  ! start21 && grep -qF "$2" "$TMP/start21.log" && grep -qF -- "$3" "$TMP/start21.log" && [ ! -e "$(rec_of "$r")" ] && [ "$(req_get .state)" = PREPARED ] && [ "$(cksum < "$O21/.claude/settings.json")" = "$before" ] \
+    || fail "C21($1): 시작 전에 $2 로 멈추지 않음: $(cat "$TMP/start21.log")"
+}
+accept() { # name [jq-filter]
+  [ -z "${2:-}" ] || jq "$2" "$SRC_SET" > "$O21/.claude/settings.json"
+  start21 || fail "C21($1): 유효한 등록을 거부함: $(cat "$TMP/start21.log")"
+  note_supervisor "$r"; bash "$CONT" cancel --dir "$ND" "$r" >/dev/null; wait_phase "$r" STOPPED "C21/$1 정리" 10; mv "$(rec_of "$r")" "$TMP/rec21.$RANDOM"
+}
+wake_set() { printf "$T" "$1"; } # 깨우기 항목에 적용할 필터
+refuse Agent-4200 WAKE_BUDGET_CONFLICT 'PostToolUse(Agent) feature_native_wake.sh 등록의 timeout 4200 이 필요한 11250 보다 짧다' "$(wake_set 'if .matcher == "Agent" then .hooks[0].timeout = 4200 else . end')"
+grep -qF 'PostToolUse(SendMessage)' "$TMP/start21.log" && fail "C21(R05): 정상인 SendMessage 까지 문제로 보고함"
+grep -qF "$O21/.claude/settings.json matcher \"Agent\" timeout 4200" "$TMP/start21.log" || fail "C21(R05): 감지한 설정 위치가 없음: $(cat "$TMP/start21.log")"
+refuse SendMessage-4200 WAKE_BUDGET_CONFLICT 'PostToolUse(SendMessage)' "$(wake_set 'if .matcher == "SendMessage" then .hooks[0].timeout = 4200 else . end')"
+refuse 기존-설치본-4200 WAKE_BUDGET_CONFLICT '필요 timeout 11250' "$(wake_set '.hooks[0].timeout = 4200')"
+refuse 경계-11249 WAKE_BUDGET_CONFLICT '11249' "$(wake_set '.hooks[0].timeout = 11249')"
+accept 경계-11250 "$(wake_set '.hooks[0].timeout = 11250')"
+refuse SendMessage-없음 DELIVERY_HOOKS_MISSING 'PostToolUse(SendMessage) feature_native_wake.sh 등록(async·asyncRewake·timeout 11250 이상)이 유효하지 않다 — 감지: 등록 없음' '.hooks.PostToolUse |= map(select((.matcher == "SendMessage" and (.hooks[0].command | endswith("/feature_native_wake.sh"))) | not))'
+refuse timeout-문자열 DELIVERY_HOOKS_MISSING 'timeout 이 양수가 아니다' "$(wake_set '.hooks[0].timeout = "99999"')"
+refuse timeout-범위초과 DELIVERY_HOOKS_MISSING '지원 범위(2147483)를 넘는다' "$(wake_set '.hooks[0].timeout = 2147484')"
+refuse timeout-생략 WAKE_BUDGET_CONFLICT 'timeout 600 이' "$(wake_set 'del(.hooks[0].timeout)')"
+refuse 동기-등록 DELIVERY_HOOKS_MISSING 'async·asyncRewake 가 둘 다 true 가 아니다' "$(wake_set 'del(.hooks[0].asyncRewake)')"
+refuse 조건부-if DELIVERY_HOOKS_MISSING 'if·args·shell 조건' "$(wake_set '.hooks[0].if = "Agent(x)"')"
+refuse 비활성-command DELIVERY_HOOKS_MISSING '확정할 수 없다' "$(wake_set '.hooks[0].command = "echo disabled " + .hooks[0].command')"
+# command 는 셸이 그 파일 하나로 해석하는 형태만 유효하다 — 공백이 있는 프로젝트 경로에서 실제 bash 의 실행 여부와 대조한다
+O21_PLAIN="$O21"; O21="$TMP/origin 21"; mk_origin "$O21"
+QUOTE_ALL='(.hooks[][].hooks[].command |= sub("^\\$CLAUDE_PROJECT_DIR"; "\"$CLAUDE_PROJECT_DIR\""))'
+runs21() { printf '{}' | CLAUDE_PROJECT_DIR="$O21" bash -c "$1" >/dev/null 2>&1; }
+HP='/.claude/hooks/feature_native_wake.sh'; i=0
+for c in '"$CLAUDE_PROJECT_DIR"'"$HP" '"${CLAUDE_PROJECT_DIR}'"$HP"'"' 'bash "$CLAUDE_PROJECT_DIR'"$HP"'"' "'$O21$HP'"; do
+  i=$((i + 1)); runs21 "$c" || fail "C21(R06): 픽스처 오류 — bash 가 실행하지 못하는 command: $c"
+  export HOOK_CMD21="$c"; accept "공백-경로-$i" "$QUOTE_ALL | $(wake_set '.hooks[0].command = env.HOOK_CMD21')"
+done
+for c in '$CLAUDE_PROJECT_DIR'"$HP" 'bash $CLAUDE_PROJECT_DIR'"$HP" "$O21$HP" '"$CLAUDE_PROJECT_DIR'"$HP" '"$CLAUDE_PROJECT_DIR"'"$HP'" "'"'$CLAUDE_PROJECT_DIR'"$HP'"; do
+  i=$((i + 1)); ! runs21 "$c" || fail "C21(R06): 픽스처 오류 — bash 가 실행하는 command: $c"
+  export HOOK_CMD21="$c"; refuse "공백·따옴표-$i" DELIVERY_HOOKS_MISSING '확정할 수 없다' "$QUOTE_ALL | $(wake_set '.hooks[0].command = env.HOOK_CMD21')"
+done
+unset HOOK_CMD21
+notice_set() { printf '%s' ".hooks.UserPromptSubmit |= map(if (.hooks[0].command | endswith(\"/feature_continuation_notice.sh\")) then ($1) else . end)"; } # 알림 항목에 적용할 필터
+refuse 알림-훅의-공백-경로 DELIVERY_HOOKS_MISSING 'UserPromptSubmit feature_continuation_notice.sh' "$QUOTE_ALL"' | .hooks.UserPromptSubmit[].hooks[].command |= sub("\"\\$CLAUDE_PROJECT_DIR\""; "$CLAUDE_PROJECT_DIR")'
+O21="$O21_PLAIN"
+# 다음 입력 알림은 일반 텍스트를 내므로 조건 없는 동기 등록만 유효하다
+refuse 알림-async DELIVERY_HOOKS_MISSING '일반 텍스트 출력이 세션에 전달되지 않는다' "$(notice_set '.hooks[0].async = true')"
+refuse 알림-asyncRewake DELIVERY_HOOKS_MISSING '일반 텍스트 출력이 세션에 전달되지 않는다' "$(notice_set '.hooks[0].asyncRewake = true')"
+for f in '.args = ["--unused"]' '.shell = "powershell"' '.if = "Bash(*)"'; do
+  refuse "알림-$f" DELIVERY_HOOKS_MISSING 'UserPromptSubmit feature_continuation_notice.sh 등록(동기, 조건 없음)이 유효하지 않다' "$(notice_set ".hooks[0] |= ($f)")"; grep -qF 'if·args·shell 조건' "$TMP/start21.log" || fail "C21(알림 $f): 사유가 없음: $(cat "$TMP/start21.log")"
+done
+refuse 알림-type DELIVERY_HOOKS_MISSING 'type 이 command 가 아니다' "$(notice_set '.hooks[0].type = "prompt"')"
+refuse 알림-timeout DELIVERY_HOOKS_MISSING 'timeout 이 양수가 아니다' "$(notice_set '.hooks[0].timeout = 0')"
+refuse 알림-없음 DELIVERY_HOOKS_MISSING 'feature_continuation_notice.sh 등록(동기, 조건 없음)이 유효하지 않다 — 감지: 등록 없음' 'del(.hooks.UserPromptSubmit)'
+accept 알림-동기 "$(notice_set '.hooks[0] += {async:false, shell:"bash", timeout:30}')"
+refuse 부분-일치-matcher DELIVERY_HOOKS_MISSING '등록 없음' "$(wake_set '.matcher = "My" + .matcher')"
+refuse 해석-못하는-정규식 DELIVERY_HOOKS_MISSING '맞는지 확정할 수 없다' "$(wake_set '.matcher = "(?<=x)\\p{L}"')"
+refuse 전체-비활성 DELIVERY_HOOKS_MISSING 'disableAllHooks' '.disableAllHooks = true'
+printf '{"disableAllHooks":false}\n' > "$O21/.claude/settings.local.json"; accept local-이-project-의-비활성을-덮음
+printf '{broken\n' > "$O21/.claude/settings.local.json"; refuse 깨진-설정 DELIVERY_HOOKS_MISSING '설정 파일을 읽을 수 없다' .
+printf '{}\n' > "$O21/.claude/settings.local.json"
+accept 목록-matcher '(.hooks.PostToolUse |= map(select((.matcher == "SendMessage" and (.hooks[0].command | endswith("/feature_native_wake.sh"))) | not))) | '"$(wake_set '.matcher = "Agent | SendMessage"')"
+accept 정규식-matcher '(.hooks.PostToolUse |= map(select((.matcher == "SendMessage" and (.hooks[0].command | endswith("/feature_native_wake.sh"))) | not))) | '"$(wake_set '.matcher = "^(Agent|SendMessage)$"')"
+# 사용자 설정의 중복 등록: 어느 쪽 timeout 이 쓰일지 정하지 않고 짧은 값으로 본다. CLAUDE_CONFIG_DIR 도 사용자 설정 위치다
+jq '{hooks:{PostToolUse:[.hooks.PostToolUse[] | select(.hooks[0].command | endswith("/feature_native_wake.sh")) | .hooks[0].timeout = 4200]}}' "$SRC_SET" > "$HOME/.claude/settings.json"
+refuse 사용자-설정-중복 WAKE_BUDGET_CONFLICT "$HOME/.claude/settings.json matcher" .
+mkdir -p "$TMP/cfgdir"; mv "$HOME/.claude/settings.json" "$TMP/cfgdir/settings.json"; CLAUDE_CONFIG_DIR="$TMP/cfgdir" refuse CLAUDE_CONFIG_DIR WAKE_BUDGET_CONFLICT "$TMP/cfgdir/settings.json matcher"
+mkdir -p "$TMP/managed"; printf '{"allowManagedHooksOnly":true}\n' > "$TMP/managed/managed-settings.json"; FEATURE_CLAUDE_MANAGED_DIR="$TMP/managed" refuse 관리-설정 DELIVERY_HOOKS_MISSING allowManagedHooksOnly
+cp "$O21/.claude/hooks/feature_native_wake.sh" "$TMP/hook21"; sed '/^WAKE_HOOK_CONTRACT=/d' "$TMP/hook21" > "$O21/.claude/hooks/feature_native_wake.sh"
+refuse 구버전-훅 DELIVERY_HOOKS_MISSING '구버전 훅'; cp "$TMP/hook21" "$O21/.claude/hooks/feature_native_wake.sh"
+# R06 수치: 잘못된 값·합산 범위 초과는 기록·감시자 없이 끝난다
+for v in 0 -1 1.5 08 abc 99999999999999999999 2147484; do
+  FEATURE_NATIVE_WAIT_MAX_SEC="$v" refuse "워커-대기-$v" '사용법 오류' "'$v'"; FEATURE_CONTINUATION_RESUME_WAIT_SEC="$v" refuse "재개-대기-$v" '사용법 오류' "'$v'"
+done
+FEATURE_NATIVE_WAIT_MAX_SEC=2147483 FEATURE_CONTINUATION_LOCK_WAIT_SEC=2147483 refuse 합산-초과 '사용법 오류' '지원 범위(2147483)를 넘는다'
+FEATURE_NATIVE_WAIT_MAX_SEC=35551 refuse 배포-설정의-최대+1 WAKE_BUDGET_CONFLICT '43201'
+FEATURE_NATIVE_WAIT_MAX_SEC=35550 accept 배포-설정의-최대
+FEATURE_WAKE_MAX_SEC=4000 refuse 짧은-override WAKE_BUDGET_CONFLICT "FEATURE_WAKE_MAX_SEC='4000'"
+FEATURE_WAKE_MAX_SEC=11220 accept 예산-이상-override
+# 러너 경로: 예산 충돌은 dispatch 안내 전에 멈춘다
+cp .claude/settings.json "$TMP/settings21"; jq "$(wake_set '.hooks[0].timeout = 4200')" "$TMP/settings21" > .claude/settings.json
+RUN_MODE=auto run
+[ "$RC" = 2 ] && [ "$(reason)" = NATIVE_CONTINUATION_UNAVAILABLE ] && grep -q WAKE_BUDGET_CONFLICT "$TMP/run.log" && ! grep -q 'FEATURE-NATIVE-DISPATCH' "$TMP/run.log" && [ "$(req_get .state)" = PREPARED ] && [ "$(rid_now)" = "$r" ] \
+  || fail "C21(R05): 러너가 예산 충돌을 dispatch 전에 멈추지 않음 (rc $RC/$(reason))"
+# R07 재사용: 새 환경이 아니라 살아 있는 세대의 예산으로 본다
+FEATURE_CONTINUATION_RESUME_WAIT_SEC=150 RUN_MODE=auto run   # 기존 4200 을 유지하려는 명시적 선택: 3600+300+150+120+30 = 4200
+[ "$RC" = 42 ] || fail "C21(R10): 재개 결과 대기를 줄여 기존 timeout 4200 에 맞췄는데 멈춤 (rc $RC/$(reason))"
+wait_phase "$r" WAIT_NATIVE "C21/재사용 전"; note_supervisor "$r"; gen="$(jq -r .generation "$(rec_of "$r")")"
+FEATURE_NATIVE_WAIT_MAX_SEC=21600 RUN_MODE=auto run
+[ "$RC" = 42 ] && grep -q 'REUSED request=' "$TMP/run.log" && grep -qF '살아 있는 세대의 예산(3600, 300, 150)을 쓴다' "$TMP/run.log" && [ "$(jq -r .generation "$(rec_of "$r")")" = "$gen" ] \
+  || fail "C21(R07): 재사용이 기존 세대 예산으로 판정되지 않음 (rc $RC): $(grep CONTINUATION "$TMP/run.log")"
+jq "$(wake_set '.hooks[0].timeout = 4199')" "$TMP/settings21" > .claude/settings.json; RUN_MODE=auto run
+[ "$RC" = 2 ] && grep -qF "세대 $gen 의 기록" "$TMP/run.log" && grep -qF 'cancel --dir' "$TMP/run.log" && [ "$(phase_of "$r")" = WAIT_NATIVE ] && [ "$(req_get .state)" = PREPARED ] \
+  || fail "C21(R07): 재사용 세대의 예산보다 짧아진 훅 timeout 을 복구 절차와 함께 멈추지 않음 (rc $RC): $(grep -A4 CONTINUATION "$TMP/run.log")"
+bash "$CONT" cancel --dir "$ND" "$r" >/dev/null; wait_phase "$r" STOPPED "C21/정리" 10; cp "$TMP/settings21" .claude/settings.json
+pass "C21. R05·R06·R07·R10 — 도구별 timeout·등록 오류·중복·비활성·구버전 훅·수치 오류를 dispatch 전에 거부(설정·요청 무변경), 경계 11249/11250·35550/35551, 재사용은 기존 세대 예산"
+
+# --- C22. R06·R10·R11: 훅의 기록 판독 — 손상·이전 버전·세대 교체·외부 timeout·pid 재사용 ---
+NV="$(ev_feature fv)"; ev_request "$NV" native-v1 NEW DISPATCHED sess-main
+ev_bad() { # name 기대-문구 jq-filter
+  ev_record "$NV" native-v1 gv1 WAIT_NATIVE "" ""; ev_live "$NV" native-v1 "$3"
+  w="$(ev_wake "$NV/requests/native-v1.json"; echo "$EV_WRC")"
+  [ "$(printf '%s\n' "$w" | tail -1)" = 2 ] && printf '%s' "$w" | grep -qF "$2" && printf '%s' "$w" | grep -qF '같은 feature-run 명령을 실행한다' || fail "C22($1): 읽을 수 없는 예산인데 이유를 알리고 바로 끝나지 않음: $w"
+}
+ev_bad limits-없음 '대기 예산을 확정할 수 없다' 'del(.limits)'
+ev_bad 예산-누락 '대기 예산을 확정할 수 없다' 'del(.limits.wake_budget_sec)'
+ev_bad 합-불일치 '합과 다름' '.limits.wait_max_sec = 21600'
+ev_bad 음수 '양의 정수가 아님' '.limits.lock_wait_sec = -300'
+ev_bad 문자열 '양의 정수가 아님' '.limits.resume_wait_sec = "7200"'
+ev_bad 마감-불일치 '시작 시각 + 예산과 다름' '.limits.wake_deadline_epoch += 1'
+ev_bad 모르는-버전 '지원하지 않는 기록 version 3' '.version = 3'
+ev_bad 모르는-phase "phase 'ODD'" '.phase = "ODD"'
+ev_record "$NV" native-v1 gv1 WAIT_NATIVE "" ""; printf '{broken' > "$NV/continuation/native-v1.json"
+w="$(ev_wake "$NV/requests/native-v1.json"; echo "$EV_WRC")"; [ "$(printf '%s\n' "$w" | tail -1)" = 2 ] && printf '%s' "$w" | grep -qF '감시' || fail "C22(깨진 JSON): $w"
+ev_record "$NV" native-v1 gv1 WAIT_NATIVE "" ""; ev_live "$NV" native-v1
+w="$(FEATURE_WAKE_MAX_SEC=4k ev_wake "$NV/requests/native-v1.json"; echo "$EV_WRC")"; [ "$(printf '%s\n' "$w" | tail -1)" = 2 ] && printf '%s' "$w" | grep -qF "FEATURE_WAKE_MAX_SEC='4k'" || fail "C22(잘못된 override): $w"
+w="$(FEATURE_WAKE_MAX_SEC=0 ev_wake "$NV/requests/native-v1.json"; echo "$EV_WRC")"
+printf '%s' "$w" | grep -qF 'FEATURE_WAKE_MAX_SEC=0 가 대기를 앞당겨 끝냈다' && printf '%s' "$w" | grep -qF '요청의 깨우기 예산 11220s' || fail "C22(짧은 override): 충돌 진단이 없음: $w"
+# 이미 마감이 지난 기록: 기다리지 않고 바로 알린다
+ev_live "$NV" native-v1 '.started_epoch -= 11220 | .limits.wake_deadline_epoch -= 11220'
+w="$(ev_wake "$NV/requests/native-v1.json"; echo "$EV_WRC")"; printf '%s\n' "$w" | head -1 | grep -qF ':WAKE_TIMEOUT' || fail "C22(이미 경과): $w"
+# 이전 버전 기록(version 1): 그 버전의 계약(훅 시작 뒤 4000s)
+v1='.version = 1 | .limits = {poll_sec:2, dispatch_diag_sec:60, capture_diag_sec:30, lock_wait_sec:300, wait_max_sec:21600}'
+ev_record "$NV" native-v1 gv1 WAIT_NATIVE "" ""; ev_live "$NV" native-v1 "$v1"; clock 0
+ev_wake_bg "$NV" native-v1 "$TMP/wake22.err"; clock 3900; still_waiting "$EV_PID" "C22(R10): 이전 버전 기록 3900s" "$TMP/wake22.err"
+clock 4001; wait "$EV_PID"; wrc=$?
+[ "$wrc" = 2 ] && grep -qF '이전 버전 감시 기록의 고정 대기 4000s' "$TMP/wake22.err" && grep -qF -- '--wait' "$TMP/wake22.err" || fail "C22(R10): 이전 버전 기록의 마감이 다름 (rc $wrc): $(cat "$TMP/wake22.err")"
+clock 0
+start22() { bash "$CONT" start --dir "$NV" --request "$NV/requests/native-v1.json" --launch-root "$TMP/repo" --runner "$TMP/repo/$RUN" --origin "$TMP/repo" > "$TMP/start22.log" 2>&1; }
+! start22 && grep -qF '고정 대기 4000 보다 워커·락 대기가 길다' "$TMP/start22.log" && grep -qF 'cancel --dir' "$TMP/start22.log" || fail "C22(R10): 전달을 보장할 수 없는 이전 버전 세대를 재사용함: $(cat "$TMP/start22.log")"
+ev_live "$NV" native-v1 '.limits.wait_max_sec = 3600'
+start22 && grep -q REUSED "$TMP/start22.log" && grep -q 'WAKE_UNREGISTERED' "$TMP/start22.log" && [ "$(jq -r .version "$NV/continuation/native-v1.json")" = 1 ] || fail "C22(R10): 기본값 이전 버전 세대를 그대로 재사용하지 않음: $(cat "$TMP/start22.log")"
+ev_live "$NV" native-v1 'del(.limits)'
+! start22 && grep -q WAKE_RECORD_INVALID "$TMP/start22.log" || fail "C22: 예산을 읽을 수 없는 세대를 재사용함: $(cat "$TMP/start22.log")"
+# 세대 교체: 이전 세대의 기록된 마감이 지나도 훅의 수명 안에서는 새 세대를 기다리고 새 세대의 결과를 전달한다
+ev_record "$NV" native-v1 gv1 WAIT_NATIVE "" ""; ev_live "$NV" native-v1 '.started_epoch -= 3000 | .limits.wake_deadline_epoch -= 3000'
+ev_wake_bg "$NV" native-v1 "$TMP/wake22.err"; still_waiting "$EV_PID" "C22(R11): 세대 교체 전" "$TMP/wake22.err"
+ev_live "$NV" native-v1 '.generation = "gv2" | .started_epoch += 10000 | .limits.wake_deadline_epoch += 10000'
+clock 10000; still_waiting "$EV_PID" "C22(R11): 세대 교체 뒤 이전 세대 마감" "$TMP/wake22.err"
+ev_live "$NV" native-v1 '.phase = "STOPPED" | .outcome = {code:"CANCELLED", detail:"x"}'; wait "$EV_PID"
+head -1 "$TMP/wake22.err" | grep -qF 'id=native-v1:gv2:CANCELLED' || fail "C22(R11): 세대 교체 뒤 결과가 새 세대의 것이 아님: $(cat "$TMP/wake22.err")"
+clock 0; ev_record "$NV" native-v1 gv3 WAIT_NATIVE "" ""; ev_live "$NV" native-v1
+# 감시를 시작한 뒤 설정의 timeout 이 짧아졌다(Claude Code 는 고친 설정을 다음 훅부터 적용한다) — 기록은 43200 이지만 훅이 시작할 때의 설정을 따른다
+root22() { mkdir -p "$TMP/root22/.claude"; jq "$(wake_set "if .matcher == \"Agent\" then .hooks[0].timeout = $1 else . end") | (.hooks[][].hooks[].command |= sub(\"^\\\\\$CLAUDE_PROJECT_DIR\"; \"$TMP/repo\"))" "$SRC_SET" > "$TMP/root22/.claude/settings.json"; } # Agent 항목의 timeout
+root22 5000; ev_wake_bg "$NV" native-v1 "$TMP/wake22.err" CLAUDE_PROJECT_DIR="$TMP/root22"; clock 4900; still_waiting "$EV_PID" "C22(R06): 외부 timeout 전" "$TMP/wake22.err"
+clock 4971; wait "$EV_PID"; grep -qF '이 훅이 시작할 때 설정 파일의 외부 timeout 5000s' "$TMP/wake22.err" || fail "C22(R06): 외부 timeout 30s 전에 스스로 끝내지 않음: $(cat "$TMP/wake22.err")"
+clock 0
+# 세대가 바뀌어 기록의 timeout 이 길어져도(또는 처음 기록에 timeout 이 없어도) 이미 뜬 훅의 외부 마감은 처음 그대로다 — 그 전에 새 세대의 후속 대기를 넘긴다
+swap22() { jq "$1" "$TMP/rec22.live" > "$TMP/rec22.next" && mv "$TMP/rec22.next" "$NV/continuation/native-v1.json"; } # filter — 한 번에 바꿔 쓴다
+ev_record "$NV" native-v1 gv6 WAIT_NATIVE "" ""; ev_live "$NV" native-v1; cp "$NV/continuation/native-v1.json" "$TMP/rec22.live"
+cap22() { # name 첫-기록-filter 마감-직전 마감 기대-문구 [설정-root]
+  clock 0; swap22 "$2"; ev_wake_bg "$NV" native-v1 "$TMP/wake22.err" CLAUDE_PROJECT_DIR="${6:-$TMP/repo}"; still_waiting "$EV_PID" "C22($1): 첫 세대" "$TMP/wake22.err"
+  clock 3601; swap22 '.generation = "gv7" | .started_epoch += 3601 | .limits.wake_deadline_epoch += 3601'
+  clock "$3"; still_waiting "$EV_PID" "C22($1): 세대 교체 뒤" "$TMP/wake22.err"
+  start22 && grep -q 'REUSED.*generation=gv7' "$TMP/start22.log" && ! grep -q WAKE_UNREGISTERED "$TMP/start22.log" || fail "C22($1): 이어 기다리는 훅이 있는 세대의 재사용이 다름: $(cat "$TMP/start22.log")"
+  clock "$4"; wait_for "! kill -0 $EV_PID 2>/dev/null" "C22($1): 세대 교체가 이미 뜬 훅의 외부 마감을 늘림(외부 timeout 에 무출력으로 죽는다)"; wait "$EV_PID"; wrc=$?
+  [ "$wrc" = 2 ] && head -1 "$TMP/wake22.err" | grep -qF 'id=native-v1:gv7:WAKE_TIMEOUT' && grep -qF "$5" "$TMP/wake22.err" || fail "C22($1): 외부 마감 전에 새 세대의 WAKE_TIMEOUT 을 내지 않음 (rc $wrc): $(cat "$TMP/wake22.err")"
+  wait_cmd="$(sed -n 's/^    \(bash .* --wait .*\)$/\1/p' "$TMP/wake22.err")"; [ -n "$wait_cmd" ] || fail "C22($1): 후속 대기 명령이 없음: $(cat "$TMP/wake22.err")"
+  swap22 '.generation = "gv7" | .phase = "STOPPED" | .outcome = {code:"CANCELLED", detail:"x"}'; bash -c "$wait_cmd" > "$TMP/wait22.out" 2>&1
+  head -1 "$TMP/wait22.out" | grep -qF 'id=native-v1:gv7:CANCELLED' || fail "C22($1): 후속 대기가 새 세대의 결과를 회수하지 못함: $(cat "$TMP/wait22.out")"
+}
+cap22 timeout-4200 '.limits.resume_wait_sec = 150 | .limits.wake_budget_sec = 4170 | .limits.wake_deadline_epoch = .started_epoch + 4170 | .limits.hook_timeout_sec = {Agent:4200, SendMessage:4200}' 4100 4171 '이 훅이 시작할 때 확인된 예산 4170s'
+# 기록은 43200 인데 재사용 전에 설정이 11250 으로 줄었다: 새 세대(3601s 시작)의 마감 14821s 까지 기다리면 11250s 에 무출력으로 죽는다
+root22 11250; cap22 기록보다-짧은-설정 . 11100 11221 '이 훅이 시작할 때 확인된 예산 11220s' "$TMP/root22"
+root22 5000; cap22 예산보다-짧은-설정 . 4900 4971 '이 훅이 시작할 때 설정 파일의 외부 timeout 5000s' "$TMP/root22"
+cap22 설정이-그대로여도 . 11100 11221 '이 훅이 시작할 때 확인된 예산 11220s'
+mkdir -p "$TMP/root22none"; cap22 설정을-모름 . 3900 4001 '확인할 수 없어 쓰는 상한 4000s' "$TMP/root22none"
+cap22 timeout-모름 '.limits.hook_timeout_sec = null' 3900 4001 '확인할 수 없어 쓰는 상한 4000s'
+cap22 이전-버전 "$v1" 3900 4001 '확인할 수 없어 쓰는 상한 4000s'
+# 이전 세대의 결과를 전달하려고 표식을 놓는 순간 새 세대가 시작됐다 — start 는 표식이 살아 있어 안내를 생략했으므로 훅이 이어 기다려야 한다
+clock 0; swap22 .; ev_wake_bg "$NV" native-v1 "$TMP/wake22.err"; still_waiting "$EV_PID" "C22(R11): 표식 경쟁 전" "$TMP/wake22.err"
+jq '.generation = "gv8"' "$TMP/rec22.live" > "$TMP/rec22.gv8"; printf 'mv "%s" "%s"\n' "$TMP/rec22.gv8" "$NV/continuation/native-v1.json" > "$TMP/clock/on-rm.sh"
+swap22 '.phase = "STOPPED" | .outcome = {code:"CANCELLED", detail:"x"}'; wait_for '[ ! -e "$TMP/clock/on-rm.sh" ]' "C22(R11): 표식 해제에 교체를 끼우지 못함"
+still_waiting "$EV_PID" "C22(R11): 표식을 놓는 순간의 세대 교체" "$TMP/wake22.err"; [ "$(cat "$NV/continuation/native-v1.waiter.lock/pid" 2>/dev/null)" = "$EV_PID" ] || fail "C22(R11): 이어 기다리는 훅이 표식을 다시 잡지 않음"
+swap22 '.generation = "gv8" | .phase = "STOPPED" | .outcome = {code:"CANCELLED", detail:"x"}'; wait "$EV_PID"
+head -1 "$TMP/wake22.err" | grep -qF 'id=native-v1:gv8:CANCELLED' || fail "C22(R11): 새 세대의 결과가 전달되지 않음: $(cat "$TMP/wake22.err")"
+# 교체 직후(STARTING — 새 감시자가 아직 기록하기 전)는 상실이 아니다. 시작이 거기서 끊겼으면 유예(30s) 뒤 상실로 알린다
+clock 0; swap22 .; ev_wake_bg "$NV" native-v1 "$TMP/wake22.err"; still_waiting "$EV_PID" "C22(R11): 교체 전" "$TMP/wake22.err"
+swap22 ".generation = \"gv9\" | .phase = \"STARTING\" | .supervisor = null | .started_epoch = $(date +%s) | .limits.wake_deadline_epoch = .started_epoch + .limits.wake_budget_sec"
+still_waiting "$EV_PID" "C22(R11): 감시자가 뜨기 전의 새 세대" "$TMP/wake22.err"
+clock 60; wait_for "! kill -0 $EV_PID 2>/dev/null" "C22(R11): 시작이 끊긴 세대를 알리지 않음"; head -1 "$TMP/wake22.err" | grep -qF 'id=native-v1:gv9:SUPERVISOR_LOST' || fail "C22(R11): 시작이 끊긴 세대의 전달이 다름: $(cat "$TMP/wake22.err")"
+clock 0; ev_record "$NV" native-v1 gv3 WAIT_NATIVE "" ""
+# 감시자 pid 를 다른 프로세스가 다시 쓴 경우(시작 시각 불일치)도 상실이다
+ev_live "$NV" native-v1 '.supervisor.lstart = "Thu Jan  1 00:00:00 1970" | .supervisor.heartbeat_epoch -= 100'
+w="$(ev_wake "$NV/requests/native-v1.json")"; printf '%s\n' "$w" | head -1 | grep -qF ':SUPERVISOR_LOST' || fail "C22(R11): pid 만 같은 다른 프로세스를 감시자로 봄: $w"
+# 중복 훅: 둘 다 기다리고 같은 envelope id 를 낸다
+ev_record "$NV" native-v1 gv4 WAIT_NATIVE "" ""; ev_live "$NV" native-v1
+ev_wake_bg "$NV" native-v1 "$TMP/wake22.err"; p1=$EV_PID; ev_wake_bg "$NV" native-v1 "$TMP/wake22b.err"; p2=$EV_PID; sleep 0.5
+ev_live "$NV" native-v1 '.phase = "STOPPED" | .outcome = {code:"CANCELLED", detail:"x"}'; wait "$p1"; w1=$?; wait "$p2"; w2=$?
+[ "$w1/$w2" = 2/2 ] && cmp -s "$TMP/wake22.err" "$TMP/wake22b.err" && [ ! -e "$NV/continuation/native-v1.waiter.lock" ] || fail "C22(R11): 중복 훅의 전달이 다르거나 표식이 남음 ($w1/$w2)"
+ev_record "$NV" native-v1 gv5 WAIT_NATIVE "" ""; ev_live "$NV" native-v1
+bash "$WAKE" --wait "$NV/continuation/native-v1.json" gv5 > "$TMP/wait22.out" 2>&1 & p1=$!
+wait_for '[ -f "$NV/continuation/native-v1.waiter.lock/pid" ]' "C22: 후속 대기가 등록되지 않음"
+printf '%s\n' "$$" > "$NV/continuation/native-v1.waiter.lock/pid"; wait "$p1"; wrc=$?
+[ "$wrc" = 0 ] && grep -qF "다른 후속 대기(pid $$)" "$TMP/wait22.out" && [ "$(cat "$NV/continuation/native-v1.waiter.lock/pid")" = "$$" ] || fail "C22(R11): 겹친 후속 대기에서 표식을 잃은 쪽이 물러나지 않거나 남의 표식을 지움 (rc $wrc): $(cat "$TMP/wait22.out")"
+pass "C22. R06·R10·R11 — 손상 기록은 기본값 대기 없이 사유 전달, version 1 은 4000s 계약·후속 대기, 세대 교체는 이어 기다리되 이미 뜬 훅의 수명은 그대로(처음 예산·시작할 때 설정 중 짧은 쪽, 모르면 4000s), 표식을 놓는 순간의 교체도 이어 대기, 외부 timeout 30s 전 자진 종료, pid 재사용 감지, 중복 훅 같은 id"
 
 sleep 0.5; [ "$(supervisors_alive)" = 0 ] || fail "끝난 사례의 감시자가 남아 있음(고아)"
 [ "$(cd "$TMP/repo/.claude" && ls ALLOW_* | tr '\n' ' ')" = "ALLOW_COMMIT ALLOW_RESTORE " ] && [ "$(cat "$TMP/repo/.claude/ALLOW_COMMIT" "$TMP/repo/.claude/ALLOW_RESTORE")" = "$(printf 'decoy\ndecoy')" ] \

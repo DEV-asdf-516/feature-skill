@@ -41,7 +41,7 @@ bash tests/smoke-review-output-contract.sh # 리뷰 출력 계약: fix_ref(수�
 bash tests/smoke-unit-contract.sh         # unit 유효 계약 스냅샷: 절 본문 변경 → stale·[UNIT TURN]/[CHANGED CONTRACT] diff, 테스트-only 재개 금지, 무관 unit 유지, 연쇄 stale, 전역 변경·해석 불가 references fail-closed, 영향 확정의 계약 지문 결속, 리뷰 DOC_GAP 예외의 unit·gap tag 절 한정, 연속 DOC_GAP 의 앞선 해결 기록(prior_gaps — 검증 근거 없는 기록 불인정)·tag 유일화, 범위 안 conventions.md 의 지문 고정과 최신본 전달, 결정 scope(최초 영향 단계). LLM 호출 없음
 bash tests/smoke-doc-gap-scope-extension.sh # unit 워커 gap 의 범위 확장(사용자가 확인한 파일만 projection 원본·lock 에 추가, 검증자·디자이너 0, [CHANGED CONTRACT] 전달, 무효·미승인·외부 변경·중복·중단 복구·후속 gap 승계). LLM 호출 없음
 bash tests/smoke-resolved-gap-context.sh  # unit 미결정 해결 후 재개 프롬프트(ID·질문·답), 동일 ID·질문·위치 재질문 → RESOLVED_GAP_REPEATED(세션 미수용, 턴 이전 tree 복구 후 재개), 다른 위치·새 질문 오탐 없음. LLM 호출 없음
-bash tests/run-smokes.sh smoke-native          # native Agent 전 구간: 브리지·훅, 자동 재개, 백그라운드 대기 중 중간 종료, 워커(unit·가드·세대 교체), 파이프라인 종단. LLM 호출 없음
+bash tests/run-smokes.sh smoke-native          # native Agent 전 구간: 브리지·훅, 자동 재개(깨우기 대기 예산 포함), 백그라운드 대기 중 중간 종료, 워커(unit·가드·세대 교체), 파이프라인 종단. LLM 호출 없음
 bash tests/run-smokes.sh smoke-runtime         # 런타임 로더, 실행 파일 검증, 업그레이드. LLM 호출 없음
 bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. LLM 호출 없음
 bash tests/smoke-contract-authoring.sh         # 계약 초안 작성·수용과 단계 진입. LLM 호출 없음
@@ -91,3 +91,24 @@ bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = �
 판정은 material 항목뿐이다. 지정 symbol 재사용, 재구현 없음, 상태 변경 순서, batch 1회, 새 파일/타입/public 메서드 없음·문서 밖 분기 없음·NEW 구조물의 public 계약을 본다. 지역 변수 이름·같은 클래스 private helper·for/stream 은 판정하지 않는다. 검증자, 리뷰어, 수정자는 부르지 않고 LLM 으로 채점하지도 않는다.
 
 워커 실패·잘못된 UNDECIDED(local 선택으로 DOC_GAP) 는 그대로 FAIL 이다. 사례와 판정 기준은 `tests/worker-cases.md`.
+
+## 깨우기 실환경 확인
+
+스모크는 깨우기 훅의 exit 코드·출력과 예산 경계를 시계 주입으로 본다. 실제 Claude Code 가 훅 timeout 을 적용하고 유휴 세션을 깨우는지는 스모크가 증명하지 않는다. 아래는 2026-12-11 에 한 번 확인한 범위다.
+
+환경: macOS, Claude Code 2.1.337 대화형 세션(pty), 격리된 사용자 설정, 로컬 모의 API(모델 호출·과금 없음). 첫 입력 뒤에는 아무 입력도 보내지 않았다.
+
+| 확인한 것 | 결과 |
+|---|---|
+| `asyncRewake` 훅 timeout 4200, 4380초 뒤 끝나는 훅 | 4200초에 TERM, 세션에 아무 출력도 전달되지 않음 |
+| 같은 훅, timeout 43200 | 4381초에 exit 2 로 유휴 세션이 깨어남 |
+| timeout 5 / 2147483 / 2147484 | 5 는 무출력 종료. 뒤의 둘은 12초 뒤의 exit 2 까지만 확인 |
+| 백그라운드 Bash 4440초 | 4441초에 완료 알림으로 유휴 세션이 깨어남. 알림에는 출력 파일 경로만 있음 |
+| 실제 `feature_native_wake.sh` 를 `Agent` 도구의 PostToolUse 로 실행(합성 감시 기록, 마감 약 25초 뒤) | `WAKE_TIMEOUT` 전달 → `--wait` 를 백그라운드 Bash 로 등록 → 늦은 결과에 세션이 다시 깨어남 |
+| 같은 command 가 사용자·프로젝트 설정에 다른 timeout 으로 등록 | 한 번만 실행되고 프로젝트 쪽 timeout 이 쓰임(문서에 없는 동작이라 검사는 짧은 쪽으로 본다) |
+| 세션이 떠 있는 동안 훅 timeout 을 60→5, 5→60 으로 수정 | 재시작 없이 다음 훅부터 새 값이 적용됨(5초에 TERM / 12초 훅이 끝까지 실행) |
+| `UserPromptSubmit` 훅이 일반 텍스트 출력 | 동기 등록만 모델 입력에 실림. `async`·`asyncRewake` 등록은 실행되지만 출력이 전달되지 않음 |
+
+확인하지 않은 것: 43200초까지의 실제 경과(4381초까지만), `SendMessage` 도구에서의 실행, 실제 모델이 후속 대기 명령을 따르는지, 2.1.337 이 아닌 버전, Linux. 공식 문서에는 `timeout` 의 최대값이 없다.
+
+Claude Code 를 올린 뒤에는 짧은 값으로 다시 본다: `PostToolUse` 에 `asyncRewake` 훅 둘(하나는 timeout 이 실행 시간보다 짧게)을 등록하고 세션을 유휴로 두어, 짧은 쪽은 조용히 끝나고 긴 쪽만 세션을 깨우는지 확인한다.

@@ -66,12 +66,17 @@ _project_settings() { # config-file project version-dir → stdout: {work_dir, m
 # 이벤트와 command 문자열이 기본 버전의 settings.json 과 정확히 같아야 등록이다(비활성 문자열이나 다른 이벤트는 등록이 아니다). 템플릿이 matcher 를 지정한 항목은
 # 그 matcher 로 실행되는 항목이 matcher 마다 있어야 한다("a|b" 목록 허용) — command 만 보면 다른 matcher 로 등록돼 실행되지 않는 훅도 정상으로 보인다.
 project_registrations() { # project → stdout: 빠지거나 다른 등록마다 JSON 한 줄 {file, message, entries}. entries 는 추가할 항목 그대로다(없으면 null)
-  local template settings="$1/.claude/settings.json" codex="$1/.codex/hooks.json" file found
-  template="$(store_current)/templates/project" || return 1
+  local template settings="$1/.claude/settings.json" codex="$1/.codex/hooks.json" file found version wake_need
+  version="$(store_current)" && template="$version/templates/project" || return 1
+  # 깨우기 훅의 timeout 은 기본 대기 예산 + 여유 이상이어야 한다 — 러너가 dispatch 전에 같은 값으로 검사한다(scripts/native-wake-budget.sh)
+  # 예산 헬퍼가 없는 기본 버전의 훅은 시작 뒤 4000초까지만 기다린다
+  if [ -f "$version/scripts/native-wake-budget.sh" ]; then
+    wake_need="$(source "$version/scripts/native-wake-budget.sh" && echo $(( $(wake_budget_sum 3600 300 "$WAKE_RESUME_WAIT_DEFAULT") + WAKE_SAFETY_SEC )))" || return 1
+  else wake_need=4001; fi
   for file in "$settings" "$codex"; do
     if [ ! -f "$file" ]; then jq -cn --arg f "$file" '{file: $f, message: "파일이 없습니다 — feature-skill init 이 만듭니다", entries: null}'; continue; fi
     if [ "$file" = "$settings" ]; then
-      found="$(jq -cn --arg f "$file" --slurpfile want "$template/settings.json" --slurpfile have "$file" '
+      found="$(jq -cn --arg f "$file" --argjson need "$wake_need" --slurpfile want "$template/settings.json" --slurpfile have "$file" '
         def commands: .hooks[]? | select(.type == "command") | .command // "";
         $want[0].hooks as $wanted | ($have[0].hooks // {}) as $registered
         | ([$registered.UserPromptSubmit[]? | commands | select(endswith("/.claude/hooks/inject_core_rules.sh"))] | select(length > 0)
@@ -86,8 +91,8 @@ project_registrations() { # project → stdout: 빠지거나 다른 등록마다
                 | select($matcher != "" and ($same | any((.matcher // "") | split("|") | index($matcher) != null) | not))
                 | {file: $f, message: "\($event) 에 \($script) 가 있지만 matcher \"\($matcher)\" 로 실행되는 항목이 없습니다", entries: {hooks: {($event): [.]}}} end),
           ([$registered.PostToolUse[]?.hooks[]? | select(.type == "command" and (.command // "" | endswith("/feature_native_wake.sh")))] as $wake
-            | select($wake != [] and ($wake | any(.async == true and .asyncRewake == true and ((.timeout // 0) > 4000)) | not))
-            | {file: $f, message: "feature_native_wake.sh 등록에 \"async\": true, \"asyncRewake\": true, \"timeout\": 4200 이 없습니다(dispatch 뒤 메인 세션이 막히거나 결과 알림이 끊깁니다)",
+            | select($wake != [] and ($wake | all(.async == true and .asyncRewake == true and ((.timeout // 0) >= $need)) | not))
+            | {file: $f, message: "feature_native_wake.sh 등록에 \"async\": true, \"asyncRewake\": true 와 \($need)초 이상의 \"timeout\" 이 없는 항목이 있습니다(dispatch 뒤 메인 세션이 막히거나, 러너가 NATIVE_CONTINUATION_UNAVAILABLE 로 멈춥니다). 고친 뒤 Claude Code 세션을 다시 시작합니다",
                entries: {hooks: {PostToolUse: [$wanted.PostToolUse[] | select(any(commands; endswith("/feature_native_wake.sh")))]}}})' 2>/dev/null)"
     else
       found="$(jq -cn --arg f "$file" --slurpfile want "$template/hooks.json" --slurpfile have "$file" '
@@ -235,9 +240,10 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
     return 0
   fi
   # 복구·이관·파일 놓기를 다른 init 과 겹치지 않게 한다 — 이관 중에 놓은 기본 파일은 그 이관과 되돌리기를 모두 막는다. --plan 은 읽기만 한다
+  # 잠금은 공용 저장소 안에 만든다 — 기본 버전이 없으면 저장소에도 아무것도 만들지 않고 멈춘다
+  version="$(store_current)" || store_fail "기본 버전이 없다: $STORE_HOME/current — feature-skill update 를 먼저 실행한다"
   # --plan 은 복구하지 않는다 — 위의 저널 확인 뒤에 다른 init 이 이관을 열었다가 끊겨도 되돌리지 않는다
   [ -n "$plan" ] || { migrate_lock "$project"; migrate_recover "$project"; }
-  version="$(store_current)" || store_fail "기본 버전이 없다: $STORE_HOME/current — feature-skill update 를 먼저 실행한다"
   release_verify "$version" || store_fail "RUNTIME_VERSION_INVALID: $RELEASE_DETAIL (런타임 $version) — 아무것도 바꾸지 않았다"
 
   if [ -n "$(_project_copy_files "$project")" ]; then

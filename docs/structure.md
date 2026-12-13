@@ -79,6 +79,7 @@
         ├── codex-app-server.sh  # Codex App Server backend 연결부(로더가 source) — 모델 0회 사전 검사·재전송 차단 게이트·호출 기록·세션 원장·사용량 행, 직접 실행하면 status/reconcile/discard/preflight
         ├── native-agent-bridge.sh # native Agent 요청 발행·결과 검증·수용, prepare-agents/redispatch/discard
         ├── native-continuation.sh # native 결과가 준비되면 같은 피처의 러너를 재개하는 감시자
+        ├── native-wake-budget.sh # 깨우기 대기 예산 계산·감시 기록 판독·훅 등록(외부 timeout) 검사 — 감시자·깨우기 훅·init(필요 timeout) 이 source
         ├── native-envelope.sh   # dispatch 안내·자동 재개 envelope·러너 종료 결과 블록 렌더러
         ├── runner-watch.sh      # 러너 무진행 감시(알림만, 신호를 보내지 않는다)
         ├── notify-done.sh       # DONE 완료 ntfy 푸시 알림

@@ -573,6 +573,10 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 
 러너가 exit 42 전에 띄우는 자동 재개 감시자(`scripts/native-continuation.sh`)가 시작 확인을 하지 않았다. dispatch 안내는 출력되지 않았고 요청은 `PREPARED` 그대로다(모델 호출 0회). detail 의 원인과 감시자 로그(`.agent-work/native-agent/continuation/<id>.supervisor.log`)를 사용자에게 보고하고, 해소한 뒤 같은 명령을 재실행한다. 감시 없이 진행하려면 사용자 결정 뒤 `FEATURE_NATIVE_CONTINUATION=manual` 로 실행한다(`references/native-agent.md` "자동 재개").
 
+- `WAKE_BUDGET_CONFLICT`: 깨우기 훅의 timeout 이 이 요청의 대기 예산보다 짧다. detail 에 필요한 값과 감지한 설정 파일·matcher·timeout 이 있다. 사용자에게 `.claude/settings.json` 의 `PostToolUse` `Agent`·`SendMessage` 두 항목을 고치게 하거나(배포 값 43200) 대기 설정을 낮춘다. 설정을 대신 고치지 않는다.
+- `DELIVERY_HOOKS_MISSING`: 훅이 등록되지 않았거나 유효하지 않다(깨우기 훅의 동기 등록, 알림 훅의 `async` 등록, 조건부, 비활성, 구버전 훅, 읽을 수 없는 설정 파일).
+- `WAKE_RECORD_INVALID`: 살아 있는 감시자의 기록에서 예산을 읽지 못했다. detail 의 `cancel` 명령으로 그 세대를 멈춘 뒤 같은 명령을 재실행한다.
+
 ### `NATIVE_PENDING_CONTRACT_STALE` — 남은 native 워커 요청 위에서 합의가 무효가 됐다
 
 native 워커 요청(unit 워커·verify worker-fix·check-fix·review-gap)이 처리되지 않은 채, 계약 정본·결정 원장·요청 출처가 바뀌어 design 또는 impl 합의 PASS 가 무효가 됐다. 러너는 그 요청을 dispatch·수용하지 않고, 재합의 검증자도 부르지 않았다(모델 호출 0회, 요청 state 그대로). 재합의 게이트를 건너뛰고 옛 계약으로 만든 요청을 이어 가지 않기 위해서다. 결정 원장은 append-only 라 되돌릴 수 없다(지우면 `DECISION_JOURNAL_TAMPERED`). 새 계약으로 가려면 사용자 결정 뒤 그 요청을 `discard` 한다 — `PREPARED` 는 바로, `DISPATCHING` 이후면 Agent 가 멈췄는지와 작업 트리가 호출 전 tree 인지 먼저 확인한다(`references/native-agent.md`). 그다음 재실행하면 무효가 된 단계부터 다시 합의한다. 요청을 자동으로 버리거나 바뀐 계약을 옛 요청에 덮어쓰지 않는다.

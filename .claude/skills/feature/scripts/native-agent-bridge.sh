@@ -582,7 +582,8 @@ native_dispatch_unconfirmed() {
 # 결과 준비 뒤 다음 단계: 자동 재개 감시자가 있으면 메인은 재실행하지 않는다(완료 알림을 기다리는 것이 재개 조건이 아니다).
 native_after_dispatch_text() {
   case "${NATIVE_CONTINUATION_STATUS:-}" in
-    armed) printf '%s' "결과가 준비되면(RESULT_READY) 러너가 자동으로 재개한다(감시자: $(native_dir)/continuation/$(native_request_field '.request_id').json). 메인은 완료 알림을 기다려 재실행할 의무가 없고, 재개 결과(다음 dispatch·NEED_USER·DONE 등)는 [FEATURE-CONTINUATION] 알림으로 온다. 같은 명령을 직접 재실행해도 안전하다(중복 재개·중복 dispatch 없음).";;
+    armed) printf '%s' "결과가 준비되면(RESULT_READY) 러너가 자동으로 재개한다(감시자: $(native_dir)/continuation/$(native_request_field '.request_id').json). 메인은 완료 알림을 기다려 재실행할 의무가 없고, 재개 결과(다음 dispatch·NEED_USER·DONE 등)는 [FEATURE-CONTINUATION] 알림으로 온다. 같은 명령을 직접 재실행해도 안전하다(중복 재개·중복 dispatch 없음)."
+      [ -z "${NATIVE_CONTINUATION_WAIT_CMD:-}" ] || printf '\n  [후속 대기 필요] 이 요청은 이미 dispatch 됐고 지금 감시 세대를 기다리는 깨우기가 없다 — 아래 명령을 Bash 도구로 run_in_background: true 로 한 번 실행한다(결과를 기다리기만 한다. 완료 알림이 오면 알림이 가리키는 출력 파일을 읽고 그 안내를 따른다. 실행하지 않으면 유휴 중에는 알림이 없고 다음 입력 때 알린다).\n    %s' "$NATIVE_CONTINUATION_WAIT_CMD";;
     no_progress) printf '%s' "[주의] 이 실행은 자동 재개였는데 같은 요청에서 다시 멈췄다 — 감시자를 다시 띄우지 않는다. 사용자에게 이 출력과 요청 상태를 보고한다.";;
     *) printf '%s' "자동 재개 감시가 없는 실행이다(${NATIVE_CONTINUATION_STATUS:-하위 루프·단독 실행}) — Agent 가 끝나면(완료 알림 또는 foreground 완료) 같은 명령을 재실행한다.";;
   esac

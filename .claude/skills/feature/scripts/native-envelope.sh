@@ -8,6 +8,7 @@
 # 사용:
 #   dispatch <request.json>                                              PREPARED 요청의 도구·인자·dispatch 한 줄·금지 줄
 #   render <continuation.json> [--session <sid>] [--kind SUPERVISOR_LOST|WAKE_TIMEOUT]   자동 재개 결과 envelope
+#          [--wait-command <명령>] [--note <한 줄>]                      WAKE_TIMEOUT 의 후속 대기 명령과 마감 근거
 #   result <result.json>                                                 러너 종료 결과 블록([FEATURE-RESULT v1])
 # 종료 코드: 0 출력함 / 1 입력을 읽지 못함 / 2 사용법 오류. 기록을 쓰지 않는다.
 # 진단 꼬리 줄 수: FEATURE_ENVELOPE_DIAG_LINES(기본 40) — 오류·중단 결과에만 붙인다.
@@ -42,12 +43,14 @@ diag_tail() { # runner-log
 }
 
 cmd_render() {
-  local rec="" sid="" kind=""
+  local rec="" sid="" kind="" wait_cmd="" note=""
   rec="${1:-}"; shift || true
   while [ $# -gt 0 ]; do
     case "$1" in
       --session) sid="${2:-}"; shift;;
       --kind) kind="${2:-}"; shift;;
+      --wait-command) wait_cmd="${2:-}"; shift;;
+      --note) note="${2:-}"; shift;;
       *) usage_error "render: 알 수 없는 인자 '$1'";;
     esac
     shift
@@ -103,7 +106,13 @@ cmd_render() {
       case "$code" in
         RUNNER_ERROR) echo "  다음 행동: 러너의 종료 상태와 [SKILL REFERENCE] 를 따른다(아래 진단).";;
         SUPERVISOR_LOST) echo "  다음 행동: 자동 재개 감시자가 사라졌다 — 자동 재개되지 않는다. 사용자에게 보고하고, 결과가 준비됐으면(RESULT_READY) 같은 feature-run 명령을 실행한다.";;
-        WAKE_TIMEOUT) echo "  다음 행동: 깨우기 대기 상한에 닿았다 — 감시는 계속된다. 결과는 다음 입력 때 알린다.";;
+        WAKE_TIMEOUT)
+          [ -z "$note" ] || echo "  $note"
+          echo "  워커 실패가 아니다 — 감시는 계속된다(감시자·재개 러너 실행 중, generation $gen). 종료·재전송·재dispatch·러너 재실행을 하지 않는다."
+          if [ -n "$wait_cmd" ]; then
+            echo "  다음 행동: 아래 명령을 Bash 도구로 run_in_background: true 로 한 번 실행한다(결과를 기다리기만 한다). 완료 알림이 오면 알림이 가리키는 출력 파일을 읽고 그 안내를 따른다. 실행하지 않으면 유휴 중에는 알림이 없고 다음 입력 때 알린다."
+            echo "    $wait_cmd"
+          else echo "  다음 행동: 사용자에게 보고한다 — 유휴 중에는 알림이 없고 결과는 다음 입력 때 알린다."; fi;;
         *) echo "  다음 행동: 자동 재개가 멈췄다 — 위 사유를 사용자에게 보고한다. 요청·결과는 보존돼 있고 재전송·원복하지 않는다.";;
       esac
       diag_tail "$log";;

@@ -25,17 +25,18 @@
 # 종료 코드: 0 성공 / 1 시작 실패·기록 실패 / 2 사용법 오류.
 # 시간 설정(환경 변수, 단위 초, 모두 유한 양수): FEATURE_CONTINUATION_POLL_SEC(기본 2, 최대 5) FEATURE_CONTINUATION_START_TIMEOUT_SEC(10)
 #   FEATURE_CONTINUATION_DISPATCH_DIAG_SEC(60) FEATURE_CONTINUATION_CAPTURE_DIAG_SEC(30) FEATURE_CONTINUATION_LOCK_WAIT_SEC(300) FEATURE_NATIVE_WAIT_MAX_SEC(3600)
+#   FEATURE_CONTINUATION_RESUME_WAIT_SEC(7200 — 재개한 러너의 결과를 깨우기 훅이 기다려 주는 시간. 러너의 실행 시간 제한이 아니다)
+# 깨우기 예산: 위 세 대기 + 여유를 기록의 limits 에 확정하고(scripts/native-wake-budget.sh), 훅 등록의 timeout 이 그보다 짧으면 dispatch 전에 시작을 거부한다. 재사용하는 감시자는 그 세대의 기록 값으로 본다.
 # 감시자는 어떤 Agent 도 부르지 않고, 요청 파일을 쓰지 않으며, 신호로 다른 프로세스를 정리하지 않는다(시작 실패 시 자신이 띄운 감시자 하나만 예외).
 # =============================================================
 set -u
-CONT_VERSION=1
 SELF="${BASH_SOURCE[0]}"
+source "$(dirname "$SELF")/native-wake-budget.sh" || { echo "[CONTINUATION] scripts/native-wake-budget.sh 를 읽지 못했다 — scripts/ 가 서로 다른 버전이다(혼합 설치). 공용 런타임은 feature-skill update 를, 프로젝트 사본은 feature-skill init 으로 공용 런타임으로 옮긴다" >&2; exit 1; }
 
 usage_error() { echo "[CONTINUATION] 사용법 오류: $1" >&2; exit 2; }
 now_epoch() { date +%s; }
 now_iso() { date '+%FT%T%z'; }
 num_ok() { case "$1" in ''|*[!0-9.]*|.*|*.*.*) return 1;; esac; awk -v x="$1" 'BEGIN{exit !(x > 0)}'; }
-int_ok() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -gt 0 ]; }
 
 POLL="${FEATURE_CONTINUATION_POLL_SEC:-2}"
 START_TIMEOUT="${FEATURE_CONTINUATION_START_TIMEOUT_SEC:-10}"
@@ -43,12 +44,15 @@ DISPATCH_DIAG="${FEATURE_CONTINUATION_DISPATCH_DIAG_SEC:-60}"
 CAPTURE_DIAG="${FEATURE_CONTINUATION_CAPTURE_DIAG_SEC:-30}"
 LOCK_WAIT="${FEATURE_CONTINUATION_LOCK_WAIT_SEC:-300}"
 WAIT_MAX="${FEATURE_NATIVE_WAIT_MAX_SEC:-3600}"
+RESUME_WAIT="${FEATURE_CONTINUATION_RESUME_WAIT_SEC:-$WAKE_RESUME_WAIT_DEFAULT}"
 limits_check() {
   num_ok "$POLL" && awk -v x="$POLL" 'BEGIN{exit !(x <= 5)}' || usage_error "FEATURE_CONTINUATION_POLL_SEC 는 0 초과 5 이하의 수: '$POLL'"
   local v
-  for v in START_TIMEOUT DISPATCH_DIAG CAPTURE_DIAG LOCK_WAIT WAIT_MAX; do
-    int_ok "${!v}" || usage_error "$v 는 양의 정수(초)여야 한다: '${!v}'"
+  for v in START_TIMEOUT DISPATCH_DIAG CAPTURE_DIAG LOCK_WAIT WAIT_MAX RESUME_WAIT; do
+    wake_int_ok "${!v}" || usage_error "$v 는 1 이상 $WAKE_TIMEOUT_MAX 이하의 정수(초, 앞자리 0 없음)여야 한다: '${!v}'"
   done
+  wake_budget_sum "$WAIT_MAX" "$LOCK_WAIT" "$RESUME_WAIT" >/dev/null \
+    || usage_error "대기 예산의 합(워커 $WAIT_MAX + 락 $LOCK_WAIT + 재개 결과 $RESUME_WAIT + 여유 $WAKE_MARGIN_SEC)이 지원 범위($WAKE_TIMEOUT_MAX)를 넘는다"
 }
 
 # 프로세스 정체성: pid 만으로는 재사용을 구별하지 못한다 — 시작 시각(ps lstart)을 함께 본다.
@@ -79,29 +83,46 @@ runtime_owner_check() { # <묶인 런타임 id|빈 값> <무엇> — 빈 값(프
   return 1
 }
 
-# 결과 전달 경로: 재개는 감시자가 하지만 부모 세션에 알리는 것은 훅이다. 등록이 없으면 재개 결과가 아무에게도 전달되지 않는다 — 감시를 시작하지 않는다.
-delivery_hooks_check() { # origin runtime-id
-  local origin="$1" f files=() missing="" setup
-  if [ -n "${2:-}" ]; then setup="feature-skill init 을 다시 실행하면 빠진 등록 항목을 출력한다"
-  else setup="$(source "$(dirname "$SELF")/lib/paths.sh" && feature_paths_runtime "$(dirname "$SELF")/.." && runtime_repair_hint) — 두 명령 모두 빠진 등록 항목을 출력한다"; fi
-  for f in "$origin/.claude/settings.json" "$origin/.claude/settings.local.json" "${HOME:-}/.claude/settings.json"; do
-    [ ! -f "$f" ] || files+=("$f")
-  done
-  [ -x "$origin/.claude/hooks/feature_native_wake.sh" ] || missing="$missing .claude/hooks/feature_native_wake.sh(실행 파일);"
-  [ -x "$origin/.claude/hooks/feature_continuation_notice.sh" ] || missing="$missing .claude/hooks/feature_continuation_notice.sh(실행 파일);"
-  if [ ${#files[@]} -eq 0 ]; then
-    missing="$missing Claude Code 설정 파일(.claude/settings.json) 없음;"
+# 결과 전달 경로: 재개는 감시자가 하지만 부모 세션에 알리는 것은 훅이다. 등록이 없거나 그 timeout 이 예산보다 짧으면 재개 결과가 무음으로 사라진다 — 감시를 시작하지 않는다.
+HOOK_TIMEOUTS=null   # 통과하면 {Agent, SendMessage} 의 외부 timeout
+delivery_hooks_check() { # origin 예산 예산-설명 runtime-id(프로젝트 사본이면 빈 값)
+  local origin="$1" need=$(( $2 + WAKE_SAFETY_SEC )) missing="" inspect problem setup
+  if [ -n "${4:-}" ]; then setup="feature-skill init 을 다시 실행하면 고칠 등록 항목을 출력한다"
+  else setup="$(source "$(dirname "$SELF")/lib/paths.sh" && feature_paths_runtime "$(dirname "$SELF")/.." && runtime_repair_hint) — 두 명령 모두 고칠 등록 항목을 출력한다"; fi
+  inspect="$(wake_hooks_inspect "$origin")" && [ -n "$inspect" ] || { echo "[CONTINUATION] DELIVERY_HOOKS_MISSING: 훅 등록을 검사하지 못했다($origin)" >&2; return 1; }
+  [ -x "$origin/.claude/hooks/feature_continuation_notice.sh" ] || missing=" .claude/hooks/feature_continuation_notice.sh(실행 파일) 없음;"
+  jq -e '.files | length > 0' <<< "$inspect" >/dev/null || missing="$missing Claude Code 설정 파일(.claude/settings.json) 없음;"
+  problem="$(wake_hooks_problem "$inspect" "$need")"
+  if [ -z "$missing$problem" ]; then HOOK_TIMEOUTS="$(jq -c '.tools | map_values(.timeout)' <<< "$inspect")"; return 0; fi
+  if [ -z "$missing" ] && jq -e '.blocked == null and .notice.ok and all(.tools[]; .timeout != null)' <<< "$inspect" >/dev/null; then
+    echo "[CONTINUATION] WAKE_BUDGET_CONFLICT: 깨우기 훅이 결과보다 먼저 끝난다($origin). 예산: $3 + 안전 여유 $WAKE_SAFETY_SEC = 필요 timeout $need." >&2
   else
-    jq -se '[.[] | .hooks.PostToolUse[]? | select(any(.hooks[]?; .type == "command" and ((.command // "") | endswith("/feature_native_wake.sh"))
-              and .async == true and .asyncRewake == true and ((.timeout // 0) > 4000))) | (.matcher // "")] as $m
-            | ($m | any(. == "" or . == "*")) or (($m | any(test("Agent"))) and ($m | any(test("SendMessage"))))' "${files[@]}" >/dev/null 2>&1 \
-      || missing="$missing PostToolUse(Agent·SendMessage) feature_native_wake.sh 등록(async·asyncRewake·timeout 4000 초과);"
-    jq -se '[.[] | .hooks.UserPromptSubmit[]?.hooks[]? | select(.type == "command" and ((.command // "") | endswith("/feature_continuation_notice.sh")))] | length > 0' "${files[@]}" >/dev/null 2>&1 \
-      || missing="$missing UserPromptSubmit feature_continuation_notice.sh 등록;"
+    echo "[CONTINUATION] DELIVERY_HOOKS_MISSING: 자동 재개 결과를 메인 세션에 전달할 훅이 없거나 유효하지 않다($origin):$missing 필요 timeout $need($3 + 안전 여유 $WAKE_SAFETY_SEC)." >&2
   fi
-  [ -n "$missing" ] || return 0
-  echo "[CONTINUATION] DELIVERY_HOOKS_MISSING: 자동 재개 결과를 메인 세션에 전달할 훅이 없다($origin):$missing $setup(기존 settings.json 은 고치지 않는다) — 그 항목을 hooks 에 추가하고 Claude Code 세션을 다시 시작한다" >&2
+  [ -z "$problem" ] || printf '%s\n' "$problem" | sed 's/^/  - /' >&2
+  echo "  조치: $origin/.claude/settings.json 의 PostToolUse 에서 matcher Agent·SendMessage 두 항목의 feature_native_wake.sh 를 \"async\": true, \"asyncRewake\": true, \"timeout\": $need 이상(배포 값 43200)으로 고친다. 알림 훅(feature_continuation_notice.sh)은 UserPromptSubmit 에 async·if·args 없이 등록한다. $setup(기존 settings.json 은 고치지 않는다). 예산을 줄이려면 FEATURE_NATIVE_WAIT_MAX_SEC·FEATURE_CONTINUATION_LOCK_WAIT_SEC·FEATURE_CONTINUATION_RESUME_WAIT_SEC 를 낮춘다" >&2
   return 1
+}
+# FEATURE_WAKE_MAX_SEC 는 훅의 대기를 줄이기만 한다. 러너에서도 보이면 예산보다 짧은 값을 dispatch 전에 거른다(훅에만 준 값은 훅이 대기를 끝낼 때 알린다).
+wake_override_check() { # 예산
+  local v="${FEATURE_WAKE_MAX_SEC:-}"
+  [ -n "$v" ] || return 0
+  wake_int_ok "$v" && [ "$v" -ge "$1" ] && return 0
+  echo "[CONTINUATION] WAKE_BUDGET_CONFLICT: FEATURE_WAKE_MAX_SEC='$v' 가 정수가 아니거나 이 요청의 깨우기 예산 ${1}s 보다 짧다 — 이 변수를 지우거나 예산 이상으로 올린다" >&2
+  return 1
+}
+# 후속 대기: dispatch 의 PostToolUse 가 띄운 깨우기가 이미 끝난 요청(새 세대 감시·대기 상한 뒤)은 메인 세션이 이 명령을 Bash run_in_background 로 띄워야 유휴 중에 알림을 받는다
+waiter_alive() { # rec
+  local d="${1%.json}.waiter.lock"
+  proc_alive "$(cat "$d/pid" 2>/dev/null)" "$(cat "$d/lstart" 2>/dev/null)"
+}
+wait_hint() { # rec request-state origin generation
+  case "$2" in DISPATCHING|DISPATCHED|RESULT_READY) ;; *) return 0;; esac
+  [ -n "$3" ] && ! waiter_alive "$1" || return 0
+  # 공용 런타임 프로젝트의 훅 파일은 인자를 넘기지 않는 위임 파일이다 — --wait 는 이 런타임의 훅으로 직접 실행한다
+  local hook="$3/.claude/hooks/feature_native_wake.sh"
+  [ -z "$(own_runtime_id)" ] || hook="$(cd "$(dirname "$SELF")/.." && pwd -P)/hooks/feature_native_wake.sh"
+  printf '[CONTINUATION] WAKE_UNREGISTERED wait-command: bash %q --wait %q %q\n' "$hook" "$1" "$4"
 }
 
 # ---------- start ----------
@@ -145,8 +166,31 @@ cmd_start() {
   rid="$(jq -r '.request_id // empty' "$req" 2>/dev/null)"; [ -n "$rid" ] || { echo "[CONTINUATION] 요청 id 를 읽지 못했다: $req" >&2; return 1; }
   state="$(jq -r '.state // empty' "$req" 2>/dev/null)"
   case "$state" in PREPARED|DISPATCHING|DISPATCHED|RESULT_READY) ;; *) echo "[CONTINUATION] 감시 대상이 아닌 요청 state: ${state:-?}" >&2; return 1;; esac
-  [ -z "$origin" ] || delivery_hooks_check "$origin" "$runtime_id" || return 1
   cdir="$dir/continuation"; rec="$cdir/$rid.json"
+  # 같은 요청의 살아 있는 감시자가 있으면 그것을 쓴다(결과 없는 재실행이 감시자를 겹쳐 띄우지 않는다) — 예산도 이번 환경이 아니라 그 세대의 기록으로 본다
+  local reuse="" budget budget_text contract r_gen r_budget r_wait r_lock r_resume reuse_note="" skip
+  if [ -f "$rec" ] && proc_alive "$(rec_get "$rec" '.supervisor.pid // empty')" "$(rec_get "$rec" '.supervisor.lstart // empty')" \
+     && case "$(rec_get "$rec" '.phase')" in WAIT_NATIVE|RESUMING) true;; *) false;; esac; then reuse=1; fi
+  if [ -n "$reuse" ]; then
+    IFS=$'\x1f' read -r skip r_gen skip skip skip contract skip r_budget r_wait r_lock r_resume skip <<< "$(wake_record_read "$rec")"
+    local recover="요청·감시자는 그대로다. 새 예산으로 다시 감시하려면 bash $(printf '%q' "$SELF") cancel --dir $(printf '%q' "$dir") $rid 로 이 세대를 멈춘 뒤(재개 러너가 떠 있지 않을 때) 같은 feature-run 명령을 실행한다"
+    case "$contract" in
+      v2) budget="$r_budget"; budget_text="세대 $r_gen 의 기록: 워커 $r_wait + 락 $r_lock + 재개 결과 $r_resume + 여유 $WAKE_MARGIN_SEC = $budget"
+        [ "$r_wait/$r_lock/$r_resume" = "$WAIT_MAX/$LOCK_WAIT/$RESUME_WAIT" ] \
+          || reuse_note="[CONTINUATION] 이번 환경의 대기 설정(워커 $WAIT_MAX, 락 $LOCK_WAIT, 재개 결과 $RESUME_WAIT)은 적용되지 않는다 — 살아 있는 세대의 예산($r_wait, $r_lock, $r_resume)을 쓴다. $recover";;
+      legacy) budget="$WAKE_LEGACY_SEC"; budget_text="이전 버전 기록(세대 $r_gen, 워커 $r_wait + 락 $r_lock)의 고정 대기 $budget"
+        [ $(( r_wait + r_lock )) -lt "$WAKE_LEGACY_SEC" ] \
+          || { echo "[CONTINUATION] WAKE_BUDGET_CONFLICT: $budget_text 보다 워커·락 대기가 길다 — 깨우기가 결과보다 먼저 끝난다. $recover" >&2; return 1; };;
+      *) echo "[CONTINUATION] WAKE_RECORD_INVALID: 살아 있는 감시자의 기록에서 예산을 읽지 못했다($rec: ${contract:-JSON 아님}). $recover" >&2; return 1;;
+    esac
+  else
+    budget="$(wake_budget_sum "$WAIT_MAX" "$LOCK_WAIT" "$RESUME_WAIT")"
+    budget_text="워커 $WAIT_MAX + 락 $LOCK_WAIT + 재개 결과 $RESUME_WAIT + 여유 $WAKE_MARGIN_SEC = $budget"
+  fi
+  if [ -n "$origin" ]; then
+    wake_override_check "$budget" && delivery_hooks_check "$origin" "$budget" "$budget_text" "$runtime_id" \
+      || { [ -z "$reuse" ] || echo "  $recover" >&2; return 1; }
+  fi
   mkdir -p "$cdir" || { echo "[CONTINUATION] 디렉터리를 만들지 못했다: $cdir" >&2; return 1; }
   # 원본 저장소의 색인: 부모 세션 쪽 훅(다음 입력·세션 시작)이 피처 worktree 의 기록을 찾는다. 색인 실패는 시작 실패다(전달 경로가 없다).
   # 감시자를 띄우기 전에, 기존 감시자를 재사용할 때도 쓴다 — 색인 없이 살아 있는 감시자가 남지 않는다.
@@ -154,10 +198,10 @@ cmd_start() {
     mkdir -p "$origin/.agent-work/native-continuations" && printf '%s\n' "$rec" > "$origin/.agent-work/native-continuations/$rid.path" \
       || { echo "[CONTINUATION] 원본 색인을 쓰지 못했다: $origin/.agent-work/native-continuations" >&2; return 1; }
   fi
-  # 같은 요청의 살아 있는 감시자가 있으면 그것을 쓴다(결과 없는 재실행이 감시자를 겹쳐 띄우지 않는다)
-  if [ -f "$rec" ] && proc_alive "$(rec_get "$rec" '.supervisor.pid // empty')" "$(rec_get "$rec" '.supervisor.lstart // empty')" \
-     && case "$(rec_get "$rec" '.phase')" in WAIT_NATIVE|RESUMING) true;; *) false;; esac; then
-    echo "[CONTINUATION] REUSED request=$rid generation=$(rec_get "$rec" '.generation') pid=$(rec_get "$rec" '.supervisor.pid')"
+  if [ -n "$reuse" ]; then
+    echo "[CONTINUATION] REUSED request=$rid generation=$r_gen pid=$(rec_get "$rec" '.supervisor.pid')"
+    [ -z "$reuse_note" ] || echo "$reuse_note"
+    wait_hint "$rec" "$state" "$origin" "$r_gen"
     return 0
   fi
   gen="$(date +%s)-$$-$RANDOM"
@@ -165,14 +209,16 @@ cmd_start() {
   elif [ -n "$feature" ]; then argv="$(jq -cn --arg f "$feature" '["--feature", $f]')"; else argv='[]'; fi
   # 이전 세대 기록은 events 로 남기고 새로 쓴다(이전 세대의 결과를 이번 세대의 결과로 읽지 않는다)
   [ ! -f "$rec" ] || event "$rec" SUPERSEDED_GENERATION "$(jq -c '{generation, phase, outcome}' "$rec" 2>/dev/null || echo null)"
-  jq -n --argjson v "$CONT_VERSION" --arg rid "$rid" --arg req "$req" --arg dir "$dir" --arg lr "$launch_root" --arg runner "$runner" --arg feature "$feature" \
+  jq -n --argjson v "$WAKE_RECORD_VERSION" --arg rid "$rid" --arg req "$req" --arg dir "$dir" --arg lr "$launch_root" --arg runner "$runner" --arg feature "$feature" \
      --argjson argv "$argv" --argjson lenv "$launch_env" --argjson lnames "${launch_env_names:-null}" --arg gen "$gen" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" --arg cpid "${CLAUDE_PID:-}" \
      --arg clstart "$( [ -z "${CLAUDE_PID:-}" ] || proc_start "$CLAUDE_PID")" --arg now "$(now_iso)" --argjson e "$(now_epoch)" \
-     --argjson poll "$POLL" --argjson dd "$DISPATCH_DIAG" --argjson cd "$CAPTURE_DIAG" --argjson lw "$LOCK_WAIT" --argjson wm "$WAIT_MAX" --arg rtid "$runtime_id" \
+     --argjson poll "$POLL" --argjson dd "$DISPATCH_DIAG" --argjson cd "$CAPTURE_DIAG" --argjson lw "$LOCK_WAIT" --argjson wm "$WAIT_MAX" \
+     --argjson rw "$RESUME_WAIT" --argjson mg "$WAKE_MARGIN_SEC" --argjson wb "$budget" --argjson ht "$HOOK_TIMEOUTS" --arg rtid "$runtime_id" \
     '{version:$v, request_id:$rid, request_path:$req, native_dir:$dir, launch_root:$lr, runner:$runner, feature:(if $feature=="" then null else $feature end),
       argv:$argv, launch_env:$lenv, launch_env_names:$lnames, generation:$gen, phase:"STARTING",
       owner:{session_id:(if $sid=="" then null else $sid end), claude_pid:(if $cpid=="" then null else $cpid end), claude_lstart:(if $clstart=="" then null else $clstart end)},
-      limits:{poll_sec:$poll, dispatch_diag_sec:$dd, capture_diag_sec:$cd, lock_wait_sec:$lw, wait_max_sec:$wm},
+      limits:{poll_sec:$poll, dispatch_diag_sec:$dd, capture_diag_sec:$cd, lock_wait_sec:$lw, wait_max_sec:$wm,
+              resume_wait_sec:$rw, wake_margin_sec:$mg, wake_budget_sec:$wb, wake_deadline_epoch:($e + $wb), hook_timeout_sec:$ht},
       started_at:$now, started_epoch:$e, supervisor:null, observed:null, diagnostics:[], resume:null, outcome:null}
      + (if $rtid == "" then {} else {runtime_id:$rtid} end)' \
     > "$rec.tmp.$$" && mv "$rec.tmp.$$" "$rec" || { echo "[CONTINUATION] 기록을 쓰지 못했다: $rec" >&2; return 1; }
@@ -199,6 +245,7 @@ cmd_start() {
     sleep 0.1
   done
   echo "[CONTINUATION] STARTED request=$rid generation=$gen pid=$pid"
+  wait_hint "$rec" "$state" "$origin" "$gen"
 }
 
 # ---------- run (감시자 본체) ----------
@@ -327,7 +374,7 @@ cmd_run() {
   printf '%s\n' "$$" > "$SUP_LOCK/pid"; proc_start "$$" > "$SUP_LOCK/lstart"
   trap 'rm -rf "$SUP_LOCK" 2>/dev/null' EXIT
   trap 'stop_with STOPPED SUPERVISOR_SIGNALED "감시자가 신호를 받았다 — 요청과 결과는 그대로 남는다"' TERM INT HUP
-  local req ndir started st pend_path seen_disp="" cap first_cap=""
+  local req ndir started st pend_path seen_disp="" cap first_cap="" now
   req="$(rec_get "$REC" '.request_path')"; ndir="$(rec_get "$REC" '.native_dir')"; started="$(rec_get "$REC" '.started_epoch')"
   rec_set "$REC" '.phase="WAIT_NATIVE" | .supervisor={pid:$p, lstart:$l, generation:$g, started_at:$now, heartbeat_at:$now, heartbeat_epoch:$e}' \
     --arg p "$$" --arg l "$(proc_start "$$")" --arg g "$GEN" --arg now "$(now_iso)" --argjson e "$(now_epoch)" || exit 1
@@ -362,8 +409,12 @@ cmd_run() {
         fi;;
       *) stop_with STOPPED REQUEST_STATE_UNKNOWN "알 수 없는 요청 state: $st";;
     esac
-    [ $(( $(now_epoch) - started )) -lt "$WAIT_MAX" ] \
-      || stop_with STOPPED NATIVE_WAIT_TIMEOUT "native 대기 상한(${WAIT_MAX}s) 초과 — 요청 state $st 그대로 보존. Agent 실패로 보지 않으며 재전송·정리하지 않는다. 같은 feature-run 명령을 다시 실행하면 새 감시자가 이어서 본다"
+    # 상한 확인과 결과 기록이 겹치면 결과가 이긴다 — state 를 읽은 뒤 바뀌었으면 한 번 더 본다
+    now="$(now_epoch)"
+    if [ $(( now - started )) -ge "$WAIT_MAX" ]; then
+      [ "$(jq -r '.state // empty' "$req" 2>/dev/null)" = "$st" ] || continue
+      stop_with STOPPED NATIVE_WAIT_TIMEOUT "native 대기 상한(${WAIT_MAX}s) 초과 — 요청 state $st 그대로 보존. Agent 실패로 보지 않으며 재전송·정리하지 않는다. 같은 feature-run 명령을 다시 실행하면 새 감시자가 이어서 본다"
+    fi
     sleep "$POLL"
   done
 }
