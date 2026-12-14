@@ -13,6 +13,7 @@
 
 # --- 역할별 모델 + reasoning effort ---
 # 모델별 지원 effort가 다르므로 역할마다 함께 설정한다. 실제 허용 여부는 각 CLI가 검증한다.
+# 공용 런타임에서는 이 절의 줄이 없으면 피처가 쓰는 버전의 이 템플릿 값을 쓴다. init 이 만든 프로젝트 설정에는 주석으로 들어가며, 고정하려면 주석을 푼다.
 # 어느 CLI 로 돌릴지는 모델 ID 로 정한다(claude* → claude, gpt-*/o*/codex* → codex). 아래 "역할 → CLI 라우팅" 참고.
 # DESIGN_REVISION_MODEL: 검증자가 BLOCK 한 합의 문서(design/implementation/approach)를 수정하는 하위 실행(consensus-loop 의 DESIGNER 역할) 전용.
 #   초안 작성은 interactive 오케스트레이터 세션이 직접 하며 그 모델은 이 설정으로 제어되지 않는다.

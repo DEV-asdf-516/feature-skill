@@ -290,7 +290,7 @@ reset_config
 pass "V3: 시작 검증 뒤 교체·실행 권한 제거 → RUNTIME_ARTIFACT_INVALID, 바뀐 바이너리는 실행되지 않음(러너·App Server 도구)"
 
 # ===== C1 =====
-OPTIONAL="CLAUDE_BIN CODEX_BIN MAX_SPEC_ROUNDS MAX_IMPL_ROUNDS MAX_TEST_RETRIES NTFY_URL NTFY_TIMEOUT NTFY_CURL_BIN WORK_DIR CORE_RULES_FILE"
+OPTIONAL="CLAUDE_BIN CODEX_BIN MAX_SPEC_ROUNDS MAX_IMPL_ROUNDS MAX_TEST_RETRIES NTFY_URL NTFY_TIMEOUT NTFY_CURL_BIN WORK_DIR CORE_RULES_FILE DESIGN_REVISION_MODEL DESIGNER_EFFORT VALIDATOR_MODEL VALIDATOR_EFFORT VALIDATOR_PROFILE WORKER_MODEL WORKER_EFFORT REVIEWER_MODEL REVIEWER_EFFORT FIXER_MODEL FIXER_EFFORT"
 drop() { local name; for name in "$@"; do grep -v "^$name=" "$CFG" > "$CFG.tmp"; mv "$CFG.tmp" "$CFG"; done; }
 settings() { # names [env…] → NAME=값 줄(정의되지 않았으면 NAME!)
   local names="$1"; shift
@@ -317,7 +317,7 @@ missing_setting() { # label names…
   local label="$1"; shift
   refused "C2($label)" "$PROJ" "필수 설정이 없거나 비었거나 CHANGE_ME 다: $* — 프로젝트 설정 $CFG .*$V/templates/project/config.sh" bash "$RUN" --feature c2
 }
-drop WORKER_MODEL; missing_setting "빠진 줄" WORKER_MODEL; reset_config
+drop TEST_CMD; missing_setting "빠진 줄" TEST_CMD; reset_config
 shared_layout_set "$CFG" REVIEWER_EFFORT ""; shared_layout_set "$CFG" LINT_CMD CHANGE_ME; missing_setting "빈 값과 CHANGE_ME" REVIEWER_EFFORT LINT_CMD
 shared_layout_set "$CFG" REVIEWER_EFFORT high; run_in "$PROJ" bash "$APP" status; [ "$RC" = 0 ] || fail "C2: 조회 명령이 LINT_CMD 의 CHANGE_ME 에 막힘(rc $RC)"
 refused "C2(상태를 바꾸는 단독 명령)" "$PROJ" "필수 설정이 .*: LINT_CMD " bash "$BRIDGE" discard x

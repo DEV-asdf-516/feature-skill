@@ -176,6 +176,13 @@ _project_templates() { # → stdout: init 이 만드는 파일마다 "<템플릿
     'settings.json .claude/settings.json 644' 'worker_guard.sh .codex/hooks/worker_guard.sh 755' 'hooks.json .codex/hooks.json 644' "config.sh $PROJECT_CONFIG 644"
 }
 
+_project_template_text() { # version-dir 템플릿-이름 → stdout: 프로젝트에 놓을 내용. 설정은 버전 기본값을 따르도록 역할 설정 줄을 주석으로 둔다
+  [ "$2" = config.sh ] || { cat "$1/templates/project/$2"; return; }
+  local names
+  names="$(source "$1/scripts/lib/config-defaults.sh" && echo "$FEATURE_CONFIG_TEMPLATE_DEFAULTS" | tr ' ' '|')" || return 1
+  sed -E "s/^($names)=/# \1=/" "$1/templates/project/config.sh"
+}
+
 _project_check_inside() { # project path — 쓸 디렉터리가 링크를 지나 프로젝트 밖이면 exit 1
   local dir="$1/$2"
   while dir="${dir%/*}"; [ ! -d "$dir" ]; do :; done
@@ -286,7 +293,7 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
 
   for name in ${create[@]+"${create[@]}"}; do
     read -r name path mode <<< "$name"
-    mkdir -p "$project/${path%/*}" && _store_write "$project/$path" "$mode" < "$version/templates/project/$name" || store_fail "파일을 만들지 못했다: $project/$path — 고친 뒤 init 을 다시 실행하면 나머지를 만든다"
+    mkdir -p "$project/${path%/*}" && _project_template_text "$version" "$name" | _store_write "$project/$path" "$mode" || store_fail "파일을 만들지 못했다: $project/$path — 고친 뒤 init 을 다시 실행하면 나머지를 만든다"
   done
   if [ -n "$gitignore" ]; then
     # WORK_DIR 과 무관하게 필요하다 — 피처의 런타임 결속은 늘 .agent-work/ 에 있다
