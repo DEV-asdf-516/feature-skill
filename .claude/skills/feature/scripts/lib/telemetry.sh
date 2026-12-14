@@ -46,6 +46,7 @@ USAGE_SCHEMA_VERSION=6
 #   그 요청 전체에 적용, long 단가 = 입력·캐시 입력·캐시 쓰기 short×2 / 출력 short×1.5, 30분 캐시 쓰기 = 구간 입력 단가×1.25, 12시간 = ×2.5
 #   (캐시 쓰기는 입력 단가 위에 더하는 할증이 아니라 배타적 입력 토큰 분류). 정확한 모델 ID 만 매칭한다(gpt-6-sol ≠ gpt-6.1-sol).
 #   gpt-6.2-astra 는 2026-11-18 같은 페이지에서 추가 조회했다(같은 규칙을 따른다 — 캐시 입력만 입력의 5%).
+#   gpt-6.3-astra 는 gpt-6.2-astra 와 같은 표준 API 단가다(입력 8·캐시 입력 0.4·출력 40, 2026-12-14 사용자 제공 자료로 확인).
 #   gpt-5.6-sol 단가는 2026-11-30 까지 최소 유지 예정인 프로모션 단가다(2026-11-24 확인 — 종료일이 11-21 에서 연장됐고 단가는 그대로다) — 이 날짜 뒤에는 요금표 재확인이 필요하다.
 CODEX_PRICING_BASIS="openai-api-standard-2026-10-30"
 # Claude 모델 가격표 — native Agent(claude_native) 호출의 비용 추정에만 쓴다. claude -p 는 CLI 가 보고한 total_cost_usd(reported)를 그대로 쓴다.
@@ -123,7 +124,7 @@ claude_native_estimate_cost() {
 }
 codex_model_pricing() { # model → 가격 JSON / 가격표에 없으면 1
   case "$1" in
-    gpt-6.2-astra)
+    gpt-6.2-astra|gpt-6.3-astra)
       printf '%s' '{"input":8,"cached":0.4,"cache_write_30m":10,"cache_write_12h":20,"output":40,"long_context_input_tokens":272000,"long":{"input":16,"cached":0.8,"cache_write_30m":20,"cache_write_12h":40,"output":60}}' ;;
     gpt-6-astra)
       printf '%s' '{"input":10,"cached":1,"cache_write_30m":12.5,"cache_write_12h":25,"output":50,"long_context_input_tokens":272000,"long":{"input":20,"cached":2,"cache_write_30m":25,"cache_write_12h":50,"output":75}}' ;;

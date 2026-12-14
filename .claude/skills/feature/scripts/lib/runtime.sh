@@ -150,7 +150,8 @@ validator_profile() {
     gpt-5.6-sol)   printf 'compact' ;;
     gpt-6-astra)   printf 'guided' ;;
     gpt-6.2-astra) printf 'guided' ;;
-    *)             printf 'conservative' ;;
+    gpt-6.3-astra) printf 'guided' ;;
+    *)            printf 'conservative' ;;
   esac
 }
 

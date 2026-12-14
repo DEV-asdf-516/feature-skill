@@ -38,6 +38,7 @@
 - 컨벤션이 워커에 안 닿았다는 보고를 받으면 워커 주입을 의심하기 전에 오케스트레이터 세션의 도구 호출 기록부터 본다.
 - 커밋이 하나도 없는 저장소는 러너가 HEAD 없음으로 worktree 생성을 거부한다(exit 1). 사용자에게 빈 초기 커밋 여부를 묻고, 커밋 가드 플래그는 사용자 허락 뒤에 만든다.
 - `~/.claude/settings.json` 에 `advisorModel` 이 있으면 agent 정의의 `tools:` 허용 목록과 상관없이 native Agent 도 advisor 를 부른다. 그래서 정의 템플릿에 `disallowedTools: advisor` 를 둔다. 자식 전사에 `advisor_message` 가 보이면 이 금지가 빠진 것이다.
+- 데스크톱 앱이 `.claude/worktrees/<이름>` worktree 로 세션을 열면 gitignore 된 `.claude/`(agents·hooks·skills)를 세션 시작과 같은 초에 복사한다. 정의 수정 시각이 `CLAUDE_PID` 시작보다 앞서지 않아 첫 실행이 `NATIVE_AGENT_RESTART_REQUIRED` 로 멈춘다(모델 호출 0회). 그 세션의 Agent 목록에 `feature-*` 가 보여도 게이트는 통과하지 않으니, 초안 수용까지 끝낸 뒤 세션 재시작을 한 번에 요청한다.
 
 ## 3. 스킬 문서 크기
 
@@ -58,6 +59,7 @@
 - 함수를 `if recheck` 처럼 조건으로 부르면 그 호출 트리에서 `set -e` 가 꺼진다. 항상 0 을 돌려주는 검사는 일반 문장으로 부른다.
 - 사용자 결정으로 goal 의 요구 일부를 빼거나 대체하면, 첫 설계 실행 전에 초안의 `request.amendments`(대체하는 원 요구·범위·유지되는 것 — `supersedes`·`excluded_subjects`)를 scope=design 결정과 함께 쓴다. 해석을 REQ 문장에만 적으면 설계 검증자가 막는다.
 - `evidence.path` 는 저장소 루트 기준 상대 경로로 쓰고 `start_line`·`end_line` 을 분리한다. 셀프 호스팅 시 스킬 내부 파일도 `.claude/skills/feature/scripts/…` 로 인용한다.
+- `evidence.path` 는 워커 진입 기준선 tree 에 든 파일만 쓴다. 초안 수용은 파일시스템으로 확인해 gitignore 된 `node_modules/`·`.agent-work/`(스파이크 결과 등)를 통과시키지만, 워커 진입 게이트(`check --stage IMPL --baseline-tree`)는 `EVIDENCE_MISSING_FILE` 로 `CONTRACT_INVALID` 를 낸다. design 절에 들어 있으면 design·impl 검증자가 다시 돈다. 그런 사실은 `reason` 이나 문장에 적는다.
 - 테스트 결정에 "기존 기대값은 이 목록일 때만 바꾼다"를 둘 때는 REQUIRED 결정(문구·동작·적용 backend)이 깨는 기존 단언까지 목록에 미리 넣는다. 빠지면 워커가 맞게 구현하고도 `UNDECIDED` 로 멈춘다.
 - 워커 gap 답을 approach 에 동기화할 때는 그 unit closure 에만 있는 DEC 에 적는다. 완료 unit 도 closure 로 가진 공용 레코드(공용 DEC·TST 등)를 고치면 그 unit 들이 다시 돈다. 고친 뒤 `--contract-impact` 요약의 재실행 unit 을 확인한다.
 - 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
@@ -109,6 +111,7 @@
 - 외부 리뷰용 `*.patch` 는 수정할 때마다 같은 턴에 다시 만든다. 실제 index 를 건드리지 않게 임시 index 로 만든다.
 - 절차: `.git/index` 를 scratchpad 로 복사 → `GIT_INDEX_FILE=<사본> git add -A -- . ':!*.patch' ':!*.DS_Store'` → `GIT_INDEX_FILE=<사본> git diff --cached HEAD > <patch>` → `git apply --check -R` 로 확인.
 - 어느 patch 가 현재 작업 것인지는 추정이므로 새 작업이면 파일명을 사용자에게 확인한다.
+- 피처의 `source_root` 가 linked worktree(데스크톱 앱의 `.claude/worktrees/<이름>`)면 finalize archive 는 그 worktree 의 `.agent-work/archive/` 에 남지만, `feature-patch.sh` 는 `feature_main_root`(메인 체크아웃) 아래만 찾아 "finalize 기록도 없다" 로 실패한다. 고쳐지기 전에는 스크립트의 archive 분기와 같은 명령을 `source_root` 기준으로 돌리고, 게시 파일은 세션이 읽을 수 있는 폴더로 복사해 올린다.
 
 ## 9. 구현 문서와 worker 환경
 
