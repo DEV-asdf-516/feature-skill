@@ -50,7 +50,7 @@ VALIDATOR_CONTRACT_VERSION=25
 # 18: 리뷰어 입력 변경 — [REFERENCE CODE] 가 합친 블록·지문 형식이 되고, 같은 attempt 세션의 Round 2 이상은 이미 전달한 같은 지문의 블록을 생략 안내로 대신한다.
 # 19: 계약 정본 전환 — 리뷰어·수정자는 [FEATURE CONTRACT] TOON 을 받고(Markdown 경로 지시 없음), basis_refs 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며
 #     러너가 실재를 검사한다(refs --stage review). 수정자 판정은 decisions.md 가 아니라 라운드별 disposition 파일(fixer-dispositions-round-NN.jsonl)이다.
-REVIEWER_CONTRACT_VERSION=20
+REVIEWER_CONTRACT_VERSION=21
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을
@@ -210,6 +210,24 @@ load_worker_skills() {
     strip_frontmatter "$file"
   done
 }
+# 워커 규칙을 블록별로 낸다(전달 기록의 kind·key 단위) — 본문은 load_worker_rules 와 같은 머리말 + 작업 트리의 현재 파일. 스킬이 없으면 load_worker_skills 와 같은 실패.
+worker_rule_blocks_json() { # → stdout [{kind,key,text}]
+  local name file text out=""
+  text="$(printf '[CORE RULES]\n'; cat "$CORE_RULES_FILE")" || return 1
+  out="$(printf '%s' "$text" | jq -Rsc --arg key "${CORE_RULES_FILE#"$PROJECT_ROOT"/}" '{kind:"CORE_RULES", key:$key, text:.}')" || return 1
+  if [ -f "$CONVENTIONS_FILE" ]; then
+    text="$(printf '[PROJECT CONVENTIONS]\n'; cat "$CONVENTIONS_FILE")" || return 1
+    out="$out"$'\n'"$(printf '%s' "$text" | jq -Rsc --arg key "${CONVENTIONS_FILE#"$PROJECT_ROOT"/}" '{kind:"CONVENTIONS", key:$key, text:.}')" || return 1
+  fi
+  if [ "${#WORKER_SKILLS[@]}" -gt 0 ]; then
+    for name in "${WORKER_SKILLS[@]}"; do
+      file="$(worker_skill_file "$name")" || { echo "[FAIL] 필수 워커 스킬 '$name' 없음 — .claude/skills/, .agents/skills/ 어디에도 SKILL.md 가 없다. npx skills add 로 설치하거나 config.sh WORKER_SKILLS 에서 제거" >&2; return 1; }
+      text="$(printf '[WORKER SKILL: %s]\n' "$name"; strip_frontmatter "$file")" || return 1
+      out="$out"$'\n'"$(printf '%s' "$text" | jq -Rsc --arg key "$name" '{kind:"WORKER_SKILL", key:$key, text:.}')" || return 1
+    done
+  fi
+  printf '%s\n' "$out" | jq -sc .
+}
 
 # 계약 결정(DEC)의 evidence 가 가리키는 기존 코드 `path:L40-L68` 의 해당 줄 범위만 워커 프롬프트에 붙인다.
 # "가서 읽어라"는 codex 비대화형 실행에서 자주 무시되므로 러너가 결정론적으로 눈앞에 둔다.
@@ -329,7 +347,7 @@ $trunc_lines}"
      missing:[$items[] | select(has("missing")) | {cite, reason:.missing}],
      blocks:$blocks, overflow:[$specs[$max:][] | {key, cites:[.cites[].cite]}], dedup_bytes:$dedup}'
 }
-# ${REFERENCE_CODE} 자리의 텍스트. omit-json([{key,sha}])에 key·sha 가 모두 같은 블록은 본문 대신 안내 목록에만 적는다. 후보가 없으면 빈 문자열.
+# ${REFERENCE_CODE} 자리의 텍스트. omit-json([{key,sha,copy?}])에 key·sha 가 모두 같은 블록은 본문 대신 안내 목록에만 적는다(copy 가 있으면 그 경로를 복구 경로로 적는다). 후보가 없으면 빈 문자열.
 reference_code_render() { # blocks-json [omit-json]
   jq -r --argjson omit "${2:-[]}" '
     def omitted: . as $b | any($omit[]; .key == $b.key and .sha == $b.sha);
@@ -337,9 +355,10 @@ reference_code_render() { # blocks-json [omit-json]
       . as $r
       | ["[REFERENCE CODE — existing code that the evidence of contract decisions (DEC) points at. For checking REQUIRED behavior · structure · reuse contracts]",
          "(\(.candidates) candidate citations → \(.blocks | length) blocks · truncated \(.truncated) · over limit \(.overflow | length) · missing \(.missing | length). Full source: \(.archive))"]
-      + ([.blocks[] | select(omitted)] | if length > 0 then
-           ["[BLOCKS ALREADY DELIVERED IN THIS SESSION — same content fingerprint, so not resent. If you do not remember them or are unsure, read them from the full source file (\($r.archive))]"]
-           + map("- \(.key) (sha \(.sha[0:12]))") else [] end)
+      + ([.blocks[] | . as $b | {key, sha, copy:(first($omit[] | select(.key == $b.key and .sha == $b.sha) | .copy) // null)} | select(omitted)] | if length > 0 then
+           ["[BLOCKS ALREADY DELIVERED IN THIS SESSION — same content fingerprint, so not resent. If you do not remember them or are unsure, read the copy listed next to each block"
+            + (if all(.[]; .copy != null) then "]" else " (no copy listed: the full source file \($r.archive))]" end)]
+           + map("- \(.key) (sha \(.sha[0:12]))" + (if .copy != null then ": \(.copy)" else "" end)) else [] end)
       + [.blocks[] | select(omitted | not) | "\n" + .text]
       + (if (.overflow | length) > 0 then ["\n[OVER LIMIT — body not included; it is in the full source file: \([.overflow[].key] | join(", "))]"] else [] end)
       + (if (.missing | length) > 0 then [""] + [.missing[] | "[REFERENCE MISSING: \(.cite) — \(.reason)]"] else [] end)

@@ -118,7 +118,11 @@ rc="$(FAKE_USAGE_MODE=one run_runner)"
 # 모든 행의 공통 필드(backend·effort·prompt_bytes)와 워커 행의 전달 기록(delivery) — bytes 는 토큰 필드에 섞이지 않는다
 [ "$(rowf WORKER '[.backend, (.prompt_bytes > 0), (.prompt_bytes == .delivery.prompt_bytes), .delivery.call.reason, .delivery.call.attempt, .delivery.call.native_resume_pass, .delivery.rules.mode, .delivery.context.mode, .delivery.check_plan.mode]|@csv')" \
   = '"codex_cli",true,true,"unit_implement",1,false,"full","full","none"' ] || fail "A: 워커 행의 공통 필드·delivery 가 다름: $(row WORKER)"
-[ "$(rowf REVIEWER '[.backend, (.prompt_bytes > 0), has("delivery")]|@csv')" = '"claude_cli",true,false' ] || fail "A: 리뷰어 행의 공통 필드가 다르거나 delivery 가 붙음: $(row REVIEWER)"
+# 규칙 블록별 전달(fresh 세션 → CORE_RULES 전문, bytes 는 렌더링 본문 바이트)과 계획(base 없음)
+[ "$(row WORKER | jq -c '[.delivery.rules.plan.base, [.delivery.rules.blocks[] | [.kind, .mode, (.bytes > 0), .reason]]]')" \
+  = '[null,[["CORE_RULES","full",true,"fresh session"]]]' ] || fail "A: 워커 행의 delivery.rules 블록·계획이 다름: $(row WORKER | jq -c '.delivery.rules')"
+[ "$(rowf REVIEWER '[.backend, (.prompt_bytes > 0), .delivery.call.round, .delivery.call.native_resume_pass, ([.delivery.blocks[] | select(.kind == "FEATURE_CONTRACT" or .kind == "ROLE_RULES") | .mode] | join("+")), (.delivery.prompt_bytes > 0)]|@csv')" \
+  = '"claude_cli",true,1,false,"full+full",true' ] || fail "A: 리뷰어 행의 공통 필드·delivery(Round 1 은 계약·고정 지시 전문)가 다름: $(row REVIEWER)"
 [ "$(rowf WORKER '[.input_uncached,.cache_read,.cache_write,.input_effective,.output,.reasoning_output,.tokens_total]|@csv')" = '3000,6000,1000,10000,500,300,10500' ] || fail "A: 토큰 매핑 불일치: $(row WORKER)"
 [ "$(rowf WORKER '[.cost_usd,.cost_kind,((.estimated_cost_usd*100000000)|round),.pricing_basis,.exit_code,.success]|@csv')" = ',"estimated",157000,"openai-api-standard-2026-10-30",0,true' ] || fail "A: 비용 필드 불일치(luna 5.6: 3000*0.20 + 6000*0.02 + 1000*0.25(30분 캐시 쓰기) + 500*1.20 = 1570/1M): $(row WORKER)"
 [ "$(rowf WORKER '.pricing_assumptions | (index("cache_write_ttl=30m(assumed; TTL not observable in events)") != null) and (any(startswith("cache_write_rate=")) | not)')" = true ] || fail "A: luna 행의 가정 목록 불일치(TTL 30분 가정 있어야 하고 단가 미등록 가정은 없어야 함): $(row WORKER)"

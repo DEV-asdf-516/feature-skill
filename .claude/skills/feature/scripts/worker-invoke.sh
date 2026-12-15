@@ -204,107 +204,153 @@ run_worker() { # prompt-file [unit-dir]
   # unit 템플릿 본문(턴별 필수 계약)은 매 턴 그대로 간다.
   local resumed_turn=0
   session_exists "$FEATURE_WORKER_SESSION" && resumed_turn=1
-  # [Added: GOAL-44] 규칙 원문 재전달 경계 — 최초 턴에 넣은 [CORE RULES]/[PROJECT CONVENTIONS]/[WORKER SKILL] 를 모델 기억만으로 신뢰하지 않는다.
-  # 같은 세션을 잇는 턴이라도 아래 경계에서는 지금 디스크의 원문(load_worker_rules — worktree 의 현재 파일)을 다시 싣는다:
-  #   ① 이 러너 실행의 첫 워커 턴(중단 뒤 재실행·장기 재개)  ② 작업 단위가 바뀜(새 unit 시작, unit → verify worker-fix / review-gap)
-  #   ③ 직전 워커 호출의 이벤트 로그에서 컨텍스트 압축이 관측됨
-  # 같은 unit 의 test-fix 반복처럼 경계가 아닌 턴은 짧은 필수 불변식 + 원문 경로만 받는다(매 턴 전문 중복 삽입 없음).
-  # 판단 근거는 프로세스 메모리뿐이다(새 상태 파일 없음) — 러너가 다시 뜨면 ① 이 되므로 과소 전달 방향으로는 틀리지 않는다.
-  # 세션·저널·handoff·계약 지문·Shell 게이트는 건드리지 않는다: 재전달은 프롬프트 본문일 뿐이고 fresh 세션을 만들지 않는다.
-  # ④ epoch 를 세운 뒤 저널 세대가 바뀜. 사슬 단절(chain_break — 세대 변경·압축 관측)은 규칙 사유 우선순위와 따로 정한다: 작업 단위가 바뀌어도 문맥 사슬은 끊겼을 수 있다.
-  # 두 값 모두 아래 epoch·세대 덮어쓰기와 압축 플래그 초기화 전에 읽은 전역으로 정한다.
-  local rules_epoch="${unit_id:-$tag}" rules_recheck="" rules_recheck_en="" rules_boundary="" chain_break="" chain_break_reason="" journal_gen
+  # 규칙 블록(CORE_RULES·CONVENTIONS·WORKER_SKILL)은 전달 기록($WORK_DIR/worker-delivered.json — lib/state/delivery-record.sh)으로 정한다:
+  # 같은 실제 세션의 마지막 수용 호출이 압축 없이(false) 같은 내용을 실었다고 기록이 보여 줄 때만 생략하고, 바뀐 블록은 대체 머리말과 함께, 사라진 블록은 철회 줄로 알린다.
+  # 새 unit·러너 재실행은 그 판정의 입력이 아니다. fresh 세션·다른 세대·압축 true/unknown·기록 없음·손상·불일치면 전문이다.
+  # 문맥(unit 호출)도 같은 계획의 수용 세션 항목 extras(unit_id·context_sha·context_copy·check_plan_sha)로 정한다 — 프로세스 메모리는 판단 입력이 아니다.
+  local journal_gen
   journal_gen="$(worker_journal_generation)"
-  if [ "$resumed_turn" -eq 1 ]; then
-    if [ -z "${_WORKER_RULES_EPOCH:-}" ]; then rules_boundary=first; rules_recheck="러너 (재)실행 뒤 첫 워커 턴"; rules_recheck_en="first worker turn after a runner (re)start"
-    elif [ "$_WORKER_RULES_EPOCH" != "$rules_epoch" ]; then rules_boundary=unit; rules_recheck="작업 단위 변경 ($_WORKER_RULES_EPOCH → $rules_epoch)"; rules_recheck_en="work unit changed ($_WORKER_RULES_EPOCH → $rules_epoch)"
-    elif [ "${_WORKER_RULES_GEN:-}" != "$journal_gen" ]; then rules_boundary=generation; rules_recheck="워커 세션 세대 변경 (${_WORKER_RULES_GEN:-} → $journal_gen)"; rules_recheck_en="worker session generation changed (${_WORKER_RULES_GEN:-} → $journal_gen)"
-    elif [ "${_WORKER_COMPACTION_SEEN:-0}" = 1 ]; then rules_boundary=compaction; rules_recheck="직전 워커 호출에서 컨텍스트 압축 관측"; rules_recheck_en="context compaction observed in the previous worker call"
-    fi
-    if [ -n "${_WORKER_RULES_EPOCH:-}" ]; then
-      if [ "${_WORKER_RULES_GEN:-}" != "$journal_gen" ]; then chain_break=generation; chain_break_reason="워커 세션 세대 변경 (${_WORKER_RULES_GEN:-} → $journal_gen)"
-      elif [ "${_WORKER_COMPACTION_SEEN:-0}" = 1 ]; then chain_break=compaction; chain_break_reason="직전 워커 호출에서 컨텍스트 압축 관측"
-      fi
+  # 환경 변수 대입 안의 command substitution 실패는 뒤의 render_prompt 가 성공하면 묻힌다 — 먼저 별도 변수로 받아 실패를 확정한다
+  local rule_texts rule_shas='[]' rule_blocks delivery_plan='{"base":null,"omit":[],"changed":[],"withdrawn":[]}' delivery_blocks rule_i rule_text rule_notice
+  rule_texts="$(worker_rule_blocks_json)" || env_error "워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패 — 워커를 실행하지 않음"
+  for rule_i in $(jq -r 'keys[]' <<< "$rule_texts"); do
+    rule_text="$(jq -r --argjson i "$rule_i" '.[$i].text' <<< "$rule_texts")" \
+      && rule_shas="$(jq -c --arg s "$(printf '%s' "$rule_text" | sha256_stdin)" '. + [$s]' <<< "$rule_shas")" \
+      || env_error "워커 규칙 블록 지문 계산 실패"
+  done
+  rule_blocks="$(jq -c --argjson s "$rule_shas" '[to_entries[] | .value + {sha:$s[.key]}]' <<< "$rule_texts")" || env_error "워커 규칙 블록 구성 실패"
+  # 고정 역할 지시(prompts/role-rules/<템플릿 이름>) — 템플릿과 같은 변수 목록으로 렌더링한 블록(kind ROLE_RULES, key = 템플릿 이름)
+  local prompt_vars='${WORKER_RULES} ${REFERENCE_CODE} ${ROLE_RULES} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN}'
+  local role_text role_block role_rules role_mode
+  role_text="$(WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" render_prompt "$SKILL_DIR/prompts/role-rules/$prompt_file" "$prompt_vars")" \
+    || env_error "워커 고정 역할 지시 렌더링 실패: $SKILL_DIR/prompts/role-rules/$prompt_file"
+  role_block="$(printf '%s' "$role_text" | jq -Rsc --arg key "$prompt_file" --arg sha "$(printf '%s' "$role_text" | sha256_stdin)" '{kind:"ROLE_RULES", key:$key, sha:$sha, text:.}')" \
+    || env_error "워커 고정 역할 지시 블록 구성 실패"
+  # 참조 블록: 지문은 렌더링한 블록 본문(머리 포함)의 sha — 리뷰어 참조 전달과 같은 방식
+  local ref_shas='[]' ref_i ref_text ref_delivery ref_omit='[]' ref_reason
+  ref_blocks="$(reference_blocks_json "$unit_id")" || env_error "REFERENCE CODE 로드 실패"
+  for ref_i in $(jq -r '.blocks | keys[]' <<< "$ref_blocks"); do
+    ref_text="$(jq -r --argjson i "$ref_i" '.blocks[$i].text' <<< "$ref_blocks")" \
+      && ref_shas="$(jq -c --arg s "$(printf '%s' "$ref_text" | sha256_stdin)" '. + [$s]' <<< "$ref_shas")" \
+      || env_error "참조 블록 지문 계산 실패"
+  done
+  ref_delivery="$(jq -c --argjson s "$ref_shas" '[.blocks | to_entries[] | {kind:"REFERENCE", key:.value.key, sha:$s[.key], text:.value.text}]' <<< "$ref_blocks")" \
+    || env_error "참조 블록 구성 실패"
+  # ---------- 검사 계획(check plan — scripts/fast-check.sh): 이 턴 뒤에 하네스가 돌릴 결정론적 검사를 워커가 코드를 쓰기 전에 알게 한다 ----------
+  # 설정과 작업 트리만으로 만든다(검사 명령·모델 호출 0회). 검사·안내 문서가 전부 미설정이면 파일도 프롬프트 블록도 없다(종전 프롬프트 그대로).
+  # CHECK_GUIDE_FILE 이 틀렸으면 여기서 멈춘다 — 모델 호출 전이다. 전달은 전달 기록으로 정한다(kind CHECK_PLAN, key = WORK_DIR 기준 계획 파일 경로):
+  #   full  = 전문 블록의 sha 가 수용된 세션 항목에 없음(fresh·기록 없음·계획 변경 포함) / short = 같은 sha 를 이미 실음(경로·지문·변경 없음만)
+  # 블록은 ${CHECK_PLAN} 자리가 있는 템플릿(worker-unit.md · worker-unit-fix.md · worker-implement.md)에만 들어간다. check-fix 템플릿은 계획 파일 경로를 고정 문장으로 가리킨다.
+  # 러너 밖(tests/worker-regression.sh — fast-check.sh 를 읽지 않는다)에서는 이 구간이 통째로 빠진다.
+  local check_plan="" check_plan_mode="" check_plan_full="" check_plan_delivery='[]'
+  if declare -F check_plan_prepare >/dev/null; then
+    check_plan_prepare "$check_plan_file" "$unit_id" "$unit_dir" \
+      || env_error "검사 계획(check plan)을 만들 수 없다 — ${CHECK_PLAN_ERROR:-원인 불명}. 워커를 부르지 않았다(모델·검사 명령 호출 0회)"
+    if [ "$CHECK_PLAN_STATUS" = enabled ] && grep -qF '${CHECK_PLAN}' "$SKILL_DIR/prompts/$prompt_file"; then
+      check_plan_full="$(check_plan_prompt_block "$check_plan_file" full)" || env_error "검사 계획 프롬프트 블록 구성 실패: $check_plan_file"
+      check_plan_delivery="$(printf '%s' "$check_plan_full" | jq -Rsc --arg key "${check_plan_file#"$WORK_DIR"/}" --arg sha "$(printf '%s' "$check_plan_full" | sha256_stdin)" \
+        '[{kind:"CHECK_PLAN", key:$key, sha:$sha, text:.}]')" || env_error "검사 계획 블록 구성 실패"
     fi
   fi
+  delivery_blocks="$(printf '%s\n%s\n%s\n%s\n' "$rule_blocks" "[$role_block]" "$ref_delivery" "$check_plan_delivery" | jq -sc 'add')" || env_error "워커 전달 블록 구성 실패"
+  if [ "$resumed_turn" -eq 1 ]; then
+    delivery_plan="$(delivery_record_plan "$WORK_DIR/worker-delivered.json" "$FEATURE_WORKER_SESSION" "$journal_gen" "$delivery_blocks")" || env_error "워커 전달 계획 계산 실패"
+  fi
+  # 철회는 규칙 블록(CORE_RULES·CONVENTIONS·WORKER_SKILL)만이다 — 역할 지시·참조·검사 계획은 작업마다 고르는 블록이라 이번 호출에 없다는 것이 철회가 아니다(세션 항목에 남아 다시 쓰일 때 생략된다)
+  delivery_plan="$(jq -c '.withdrawn |= map(select(.kind == "CORE_RULES" or .kind == "CONVENTIONS" or .kind == "WORKER_SKILL"))' <<< "$delivery_plan")" || env_error "워커 전달 계획 계산 실패"
+  worker_rules=""
   if [ "$resumed_turn" -eq 1 ]; then
     worker_rules="[CORE RULES]
-(The [CORE RULES]/[PROJECT CONVENTIONS]/[WORKER SKILL] blocks delivered in the first turn of this Feature Worker session remain the contract for this turn. Mandatory constraints restated: no edits outside the current unit scope · no implementing later units in advance · no out-of-scope refactoring or cleanup · no git commit/push · no git index operations · no file deletion · no full test-suite runs · final output only as the result JSON schema. If session memory conflicts with the documents or current code, judge in the order agreed documents → current code → session memory; if the context was compacted or resumed, reread $WORK_DIR/implementation-context.json and the agreed documents. If you do not remember the rule text or are unsure, do not guess; reread it from disk: $(worker_rules_source_paths))"
-    if [ -n "$rules_recheck" ]; then
-      # 경계 턴: 현재 파일 원문 전체. conventions 가 기준선과 달라졌어도 여기 실리는 것이 현재 파일이므로 아래 drift 블록은 따로 붙이지 않는다.
-      local rules_full drift_note=""
-      rules_full="$(load_worker_rules)" || env_error "워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패 — 워커를 실행하지 않음"
-      if conventions_drifted_from_contract; then drift_note=" This feature changed conventions.md — the current full file is the [PROJECT CONVENTIONS] block below, and it replaces the first-turn block."; fi
-      worker_rules="$worker_rules
-
-[RULES RECHECK — rules resent: $rules_recheck_en]
-(Below is the rule text currently on disk. If it differs from the first-turn blocks or your session memory, the text below is the contract for this turn.$drift_note Read it to the end before starting work.)
-$rules_full
-[/RULES RECHECK]"
-    # 범위 안 conventions.md 를 이 피처가 바꿨으면 최초 턴의 [PROJECT CONVENTIONS] 블록은 옛 내용이다 — 현재 파일 전문을 다시 싣는다(세션 지문은 기준선 내용이라 그대로)
-    elif conventions_drifted_from_contract; then
-      worker_rules="$worker_rules
-
-[PROJECT CONVENTIONS — current full file]
-(This feature changed conventions.md. The current content below, not the first-turn [PROJECT CONVENTIONS] block, is the contract for this turn.)
-$(if [ -f "$CONVENTIONS_FILE" ]; then cat "$CONVENTIONS_FILE"; else printf '(conventions.md does not exist now)'; fi)"
-    fi
-  else
-    # 환경 변수 대입 안의 command substitution 실패는 뒤의 render_prompt 가 성공하면 묻힌다 — 먼저 별도 변수로 받아 실패를 확정한다
-    worker_rules="$(load_worker_rules)" || env_error "워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패 — 워커를 실행하지 않음"
+(This prompt carries the complete, authoritative rule set for this turn: the [CORE RULES]/[PROJECT CONVENTIONS]/[WORKER SKILL] blocks below, each delivered in full or listed as already delivered with a copy path. A rule block delivered earlier in this Feature Worker session that is neither below nor listed no longer applies, and where an earlier version differs from the one here, the one here wins. Mandatory constraints restated: no edits outside the current unit scope · no implementing later units in advance · no out-of-scope refactoring or cleanup · no git commit/push · no git index operations · no file deletion · no full test-suite runs · final output only as the result JSON schema. If session memory conflicts with the documents or current code, judge in the order agreed documents → current code → session memory; if the context was compacted or resumed, reread $WORK_DIR/implementation-context.json and the agreed documents. If you do not remember the rule text or are unsure, do not guess; reread it from disk: $(worker_rules_source_paths))"
   fi
-  # ---------- 참조 블록 전달: 이 세션에 이미 전달된 것이 확인된 블록(key·sha 같음)만 생략한다 ----------
-  # 확인 집합(_WORKER_REFERENCE_KNOWN, [{key,sha}], 미설정 = 모름)은 규칙·문맥 사슬과 같은 프로세스 메모리다(새 상태 파일 없음).
-  # fresh 최초 턴·러너 재실행 뒤 첫 턴·사슬 단절(세대 변경·압축 관측)·사슬 없음이면 후보 전체를 싣는다.
-  local ref_omit='[]' ref_known='[]' ref_reason ref_known_after
-  ref_blocks="$(reference_blocks_json "$unit_id")" || env_error "REFERENCE CODE 로드 실패"
-  if [ "$resumed_turn" -eq 1 ] && [ "$rules_boundary" != first ] && [ -z "$chain_break" ] && [ -n "${_WORKER_REFERENCE_KNOWN+x}" ]; then ref_known="$_WORKER_REFERENCE_KNOWN"; fi
+  for rule_i in $(jq -r --argjson p "$delivery_plan" 'to_entries[] | select(.value as $b | any($p.omit[]; .kind == $b.kind and .key == $b.key and .sha == $b.sha) | not) | .key' <<< "$rule_blocks"); do
+    rule_text="$(jq -r --argjson i "$rule_i" --argjson p "$delivery_plan" '.[$i] as $b
+        | (if any($p.changed[]; .kind == $b.kind and .key == $b.key) then "[\($b.kind) \($b.key) — replaces the version delivered earlier in this session]\n" else "" end) + $b.text' <<< "$rule_blocks")" \
+      || env_error "워커 규칙 블록 렌더링 실패"
+    worker_rules="${worker_rules:+$worker_rules
+
+}$rule_text"
+  done
+  rule_notice="$(delivery_blocks_notice "$delivery_plan" "$rule_blocks")" || env_error "워커 규칙 생략 안내 구성 실패"
+  [ -z "$rule_notice" ] || worker_rules="${worker_rules:+$worker_rules
+
+}$rule_notice"
+  # 고정 역할 지시: 같은 수용 세션에 같은 내용을 실었으면 안내(사본 경로)만, 바뀌었으면 대체 머리말과 전문
+  if jq -e --argjson p "$delivery_plan" '. as $b | any($p.omit[]; .kind == $b.kind and .key == $b.key and .sha == $b.sha)' <<< "$role_block" >/dev/null; then
+    role_mode=omitted; role_rules="$(delivery_blocks_notice "$(jq -c '.withdrawn = []' <<< "$delivery_plan")" "[$role_block]")" || env_error "워커 고정 역할 지시 안내 구성 실패"
+  elif jq -e --argjson p "$delivery_plan" '. as $b | any($p.changed[]; .kind == $b.kind and .key == $b.key)' <<< "$role_block" >/dev/null; then
+    role_mode=changed; role_rules="[ROLE_RULES $prompt_file — replaces the version delivered earlier in this session]
+$role_text"
+  else
+    role_mode=full; role_rules="$role_text"
+  fi
+  # ---------- 참조 블록 전달: 같은 수용 세션에 이미 실은 블록(kind·key·sha 같음, 사본 확인)만 생략한다 ----------
+  ref_omit="$(jq -c --argjson p "$delivery_plan" --arg dir "$WORK_DIR/delivered" '[.blocks[] | . as $b | first($p.omit[] | select(.kind == "REFERENCE" and .key == $b.key)) as $o
+      | {key, sha, copy:"\($dir)/\($o.sha[0:12]).txt"}]' <<< "$ref_blocks")" \
+    || env_error "참조 블록 생략 집합 계산 실패"
   if [ "$(jq -r '.candidates' <<< "$ref_blocks")" = 0 ]; then ref_reason="후보 없음"
   elif [ "$resumed_turn" -eq 0 ]; then ref_reason="fresh 세션 최초 턴"
-  elif [ "$rules_boundary" = first ]; then ref_reason="확인 집합 없음 — $rules_recheck"
-  elif [ -n "$chain_break" ]; then ref_reason="사슬 단절 — $chain_break_reason"
-  elif [ -z "${_WORKER_REFERENCE_KNOWN+x}" ]; then ref_reason="확인 집합 없음 — 이 프로세스의 사슬 없음"
-  else
-    ref_omit="$(jq -c --argjson k "$ref_known" '[.blocks[] | {key, sha} | select(. as $b | any($k[]; .key == $b.key and .sha == $b.sha))]' <<< "$ref_blocks")" \
-      || env_error "참조 블록 생략 집합 계산 실패"
-    ref_reason="확인 집합 대비 생략 $(jq 'length' <<< "$ref_omit")개"
+  elif [ "$(jq -r '.base // ""' <<< "$delivery_plan")" = "" ]; then ref_reason="재사용할 수용 전달 기록 없음"
+  else ref_reason="수용 호출 $(jq -r '.base' <<< "$delivery_plan") 대비 생략 $(jq 'length' <<< "$ref_omit")개"
   fi
   reference_code="$(reference_code_render "$ref_blocks" "$ref_omit")" || env_error "REFERENCE CODE 로드 실패"
-  ref_known_after="$(jq -c --argjson k "$ref_known" 'reduce (.blocks[] | {key, sha}) as $b ($k;
-      if any(.[]; .key == $b.key) then map(if .key == $b.key then $b else . end) else . + [$b] end)' <<< "$ref_blocks")" \
-    || env_error "참조 블록 확인 집합 계산 실패"
+  if [ -n "$check_plan_full" ]; then
+    check_plan_mode=full; check_plan="$check_plan_full"
+    if jq -e --argjson p "$delivery_plan" '.[0] as $b | any($p.omit[]; .kind == $b.kind and .key == $b.key and .sha == $b.sha)' <<< "$check_plan_delivery" >/dev/null; then
+      check_plan_mode=short; check_plan="$(check_plan_prompt_block "$check_plan_file" short)" || env_error "검사 계획 프롬프트 블록 구성 실패: $check_plan_file"
+    fi
+  fi
+  [ "${CHECK_PLAN_STATUS:-}" != enabled ] || log "검사 계획${unit_id:+ (unit $unit_id)} [$tag]: $check_plan_file (지문 ${CHECK_PLAN_FP:0:12}$([ "$CHECK_PLAN_CHANGED" != 1 ] || printf ', 직전 계획에서 바뀜')) — 프롬프트 전달 ${check_plan:+$check_plan_mode, }$(printf '%s' "$check_plan" | wc -c | tr -d ' ') bytes"
   # 전달 범위를 로그에 남긴다(비용 점검·회귀 근거): full = 규칙 원문 전체, short = 필수 불변식 재명시(+ conventions drift 블록)
-  local rules_mode="short — 같은 작업 단위의 후속 턴"
-  if [ "$resumed_turn" -eq 0 ]; then rules_mode="full — fresh 세션 최초 턴"; elif [ -n "$rules_recheck" ]; then rules_mode="full — $rules_recheck"; fi
-  log "워커 규칙 전달${unit_id:+ (unit $unit_id)} [$tag]: $rules_mode, $(printf '%s' "$worker_rules" | wc -c | tr -d ' ') bytes"
-  # ---------- 문맥 전달 모드(unit 호출): full = 파일 전문의 compact JSON(설계 4.12) / same = 같은 작업 단위에서 직전 턴과 같은 문맥(식별·경로만) / delta = 새 unit 에서 사슬 snapshot 대비 변화분 ----------
-  # same·delta 는 이 프로세스가 직전 호출을 준비했거나 native 결과를 수용해 세운 사슬 snapshot(_WORKER_CONTEXT_SNAPSHOT)이 있을 때만이다. 근거가 없으면 full.
-  local impl_context="" context_mode=none context_reason="" context_text="" context_compact="" context_sha="" context_base_sha="" context_delta=""
+  # 블록별 전달 모드(DEC-007): full·omitted·changed·removed(계획의 withdrawn). bytes 는 렌더링 본문의 바이트 수(removed 는 예전 크기를 기록하지 않아 null)
+  local rules_delivery all_blocks_delivery block_modes_jq
+  block_modes_jq='(if $fresh == "1" then "fresh session" elif $p.base == null then "no reusable accepted delivery record" else "not delivered on accepted call \($p.base)" end) as $why
+      | [.[] | . as $b
+         | {kind, key, sha, bytes:(.text | utf8bytelength)}
+           + (if any($p.omit[]; .kind == $b.kind and .key == $b.key and .sha == $b.sha) then {mode:"omitted", reason:"same content delivered on accepted call \($p.base)"}
+              elif any($p.changed[]; .kind == $b.kind and .key == $b.key) then {mode:"changed", reason:"content differs from accepted call \($p.base)"}
+              else {mode:"full", reason:$why} end)]
+      | . + [$p.withdrawn[] | {kind, key, sha:null, bytes:null, mode:"removed", reason:"no longer present since accepted call \($p.base)"}]'
+  rules_delivery="$(jq -c --argjson p "$delivery_plan" --arg fresh "$([ "$resumed_turn" -eq 0 ] && echo 1 || echo 0)" "$block_modes_jq"'
+      | {mode:([.[] | select(.mode != "removed") | .mode == "omitted"] | if all then (if length > 0 then "omitted" else "full" end) elif any then "partial" else "full" end),
+         reason:$why, plan:$p, blocks:.}' <<< "$rule_blocks")" || env_error "워커 규칙 전달 기록 구성 실패"
+  # DEC-007 최상위 blocks: 이 호출이 계획한 모든 종류(규칙·ROLE_RULES·REFERENCE·CHECK_PLAN)의 블록별 모드·바이트 — 보고서(post-run-report)가 역할·종류별로 합친다
+  all_blocks_delivery="$(jq -c --argjson p "$delivery_plan" --arg fresh "$([ "$resumed_turn" -eq 0 ] && echo 1 || echo 0)" "$block_modes_jq" <<< "$delivery_blocks")" \
+    || env_error "워커 블록 전달 기록 구성 실패"
+  log "워커 규칙 전달${unit_id:+ (unit $unit_id)} [$tag]: $(jq -r '.mode' <<< "$rules_delivery") — $(jq -r '[.blocks[] | "\(.kind) \(.key) \(.mode)"] | join(", ")' <<< "$rules_delivery"), $(printf '%s' "$worker_rules" | wc -c | tr -d ' ') bytes"
+  # ---------- 문맥 전달 모드(unit 호출): full = 파일 전문의 compact JSON(설계 4.12) / same = 수용 호출에 전달한 문맥과 같음(식별·경로만) / delta = 다른 unit 에서 받은 문맥 대비 변화분 ----------
+  # 근거는 delivery_record_plan 이 돌려준 extras 뿐이다(재사용 조건이 맞을 때만 값이 있다 — 기록 파일은 모듈만 읽는다). 사본이 없거나 지문이 다르면 same·delta 보다 먼저 full.
+  local impl_context="" context_mode=none context_reason="" context_text="" context_compact="" context_sha="" context_base_sha="" context_delta="" context_copy=""
+  local prev_extras prev_copy="" prev_sha="" prev_text=""
+  prev_extras="$(jq -c '.extras // null' <<< "$delivery_plan" 2>/dev/null)" || prev_extras="null"
+  [ -n "$prev_extras" ] || prev_extras="null"
   if [ -n "$unit_dir" ]; then
     context_text="$(cat "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 읽기 실패"
     context_compact="$(impl_context_compact "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 을 compact JSON 으로 보낼 수 없다(단일 객체·중복 key 없음·정수 절댓값 < 2^53 검증 실패, $IMPL_CONTEXT_FILE) — 워커를 부르지 않았다"
     context_sha="$(printf '%s' "$context_text" | sha256_stdin)"
     context_mode=full
+    prev_copy="$(jq -r '.context_copy // ""' <<< "$prev_extras" 2>/dev/null)" || prev_copy=""
+    prev_sha="$(jq -r '.context_sha // ""' <<< "$prev_extras" 2>/dev/null)" || prev_sha=""
     if [ "$resumed_turn" -eq 0 ]; then context_reason="fresh 세션 최초 턴"
-    elif [ "$rules_boundary" = first ]; then context_reason="$rules_recheck"
-    elif [ -n "$chain_break" ]; then context_reason="$chain_break_reason"
-    elif [ -z "${_WORKER_CONTEXT_SNAPSHOT:-}" ]; then context_reason="문맥 사슬 없음"
-    elif [ "$rules_boundary" = unit ]; then
-      if context_delta="$(impl_context_delta "$_WORKER_CONTEXT_SNAPSHOT" 2>&1)"; then
-        context_mode=delta; context_reason="새 작업 단위 — 문맥 사슬 snapshot 대비 변화분"
+    elif [ "$prev_extras" = null ]; then context_reason="재사용할 수용 전달 기록 없음"
+    elif [ -z "$prev_copy" ] || [ ! -f "$prev_copy" ] || ! prev_text="$(cat "$prev_copy")" || [ "$(printf '%s' "$prev_text" | sha256_stdin)" != "$prev_sha" ]; then
+      context_reason="수용 호출의 문맥 사본이 없거나 지문이 다름"
+    elif [ "$prev_sha" = "$context_sha" ]; then
+      context_mode=same; context_reason="수용 호출에 전달한 문맥과 같음"
+    elif [ "$(jq -r '.unit_id // ""' <<< "$prev_extras")" != "$unit_id" ]; then
+      if context_delta="$(impl_context_delta "$prev_text" 2>&1)"; then
+        context_mode=delta; context_reason="새 작업 단위 — 수용 호출의 문맥 사본 대비 변화분"
         context_base_sha="$(printf '%s' "$context_delta" | jq -r '.base_sha')"
       else
         context_reason="delta 검증 실패: $(printf '%s' "$context_delta" | tail -1)"
       fi
-    elif [ "$(printf '%s' "$_WORKER_CONTEXT_SNAPSHOT" | sha256_stdin)" = "$context_sha" ]; then
-      context_mode=same; context_reason="같은 작업 단위 — 직전 턴에 전달한 문맥과 같음"
     else
       context_reason="같은 작업 단위 안에서 문맥 파일이 바뀜"
     fi
     case "$context_mode" in
       full) impl_context="$context_compact";;
       same) impl_context="[CONTEXT OMITTED — same as previous turn] snapshot ${context_sha:0:12}
-The implementation context is identical to what the previous worker turn of this work unit received, so it is not resent. Source: $IMPL_CONTEXT_FILE. If you do not remember the content or are unsure, reread this file.";;
+The implementation context is identical to what the previous accepted worker turn of this session received, so it is not resent. Source: $IMPL_CONTEXT_FILE. If you do not remember the content or are unsure, reread this file.";;
       delta) impl_context="$(printf '%s' "$context_delta" | jq -r --arg f "$IMPL_CONTEXT_FILE" '
 "[CONTEXT DELTA] base \(.base_sha[0:12]) (context already delivered in this session) → target \(.target_sha[0:12]), newly completed units: \(.added_units | join(", "))
 Applying the updates below to base in unit order (within each update remove → upsert; the same kind·subject is replaced in place) yields the source \($f). If you do not remember base or are unsure, reread the source.
@@ -331,28 +377,6 @@ $context_compact
 The block above (same as $IMPL_CONTEXT_FILE) is a compressed index of the implementation context the implementation units fixed in actual code — it is NOT a source of truth. The judgment priority is the contract (design · implementation · approach sections) > current code > this block, and you MUST still check the actual code even when the block exists."
     log "워커 문맥 전달 [$tag]: $context_mode — $context_reason, $(printf '%s' "$impl_context" | wc -c | tr -d ' ') bytes"
   fi
-  # ---------- 검사 계획(check plan — scripts/fast-check.sh): 이 턴 뒤에 하네스가 돌릴 결정론적 검사를 워커가 코드를 쓰기 전에 알게 한다 ----------
-  # 설정과 작업 트리만으로 만든다(검사 명령·모델 호출 0회). 검사·안내 문서가 전부 미설정이면 파일도 프롬프트 블록도 없다(종전 프롬프트 그대로).
-  # CHECK_GUIDE_FILE 이 틀렸으면 여기서 멈춘다 — 모델 호출 전이다. 전달 범위는 규칙 재전달과 같은 경계를 쓴다(새 상태 파일 없음):
-  #   full  = fresh 세션 최초 턴 · 규칙 재전달 경계(러너 재실행 뒤 첫 턴·작업 단위 변경·압축 관측) · unit 구현 턴 · 직전 계획에서 지문이 바뀜
-  #   short = 같은 작업 단위의 후속 턴(경로·지문·변경 없음만)
-  # 블록은 ${CHECK_PLAN} 자리가 있는 템플릿(worker-unit.md · worker-unit-fix.md · worker-implement.md)에만 들어간다. unit 수정 턴은 보통 short 한 줄(경로·변경 없음)이고,
-  # 계획 지문이 바뀌었거나 규칙 재전달 경계면 전문이다. check-fix 템플릿은 계획 파일 경로를 고정 문장으로 가리킨다.
-  # 러너 밖(tests/worker-regression.sh — fast-check.sh 를 읽지 않는다)에서는 이 구간이 통째로 빠진다.
-  local check_plan="" check_plan_mode=""
-  if declare -F check_plan_prepare >/dev/null; then
-    check_plan_prepare "$check_plan_file" "$unit_id" "$unit_dir" \
-      || env_error "검사 계획(check plan)을 만들 수 없다 — ${CHECK_PLAN_ERROR:-원인 불명}. 워커를 부르지 않았다(모델·검사 명령 호출 0회)"
-    if [ "$CHECK_PLAN_STATUS" = enabled ]; then
-      check_plan_mode=short
-      if [ "$resumed_turn" -eq 0 ] || [ -n "$rules_recheck" ] || [ "$tag" = worker ] || [ "$CHECK_PLAN_CHANGED" = 1 ]; then check_plan_mode=full; fi
-      if grep -qF '${CHECK_PLAN}' "$SKILL_DIR/prompts/$prompt_file"; then
-        check_plan="$(check_plan_prompt_block "$check_plan_file" "$check_plan_mode")" || env_error "검사 계획 프롬프트 블록 구성 실패: $check_plan_file"
-      fi
-      log "검사 계획${unit_id:+ (unit $unit_id)} [$tag]: $check_plan_file (지문 ${CHECK_PLAN_FP:0:12}$([ "$CHECK_PLAN_CHANGED" != 1 ] || printf ', 직전 계획에서 바뀜')) — 프롬프트 전달 ${check_plan:+$check_plan_mode, }$(printf '%s' "$check_plan" | wc -c | tr -d ' ') bytes"
-    fi
-  fi
-  _WORKER_RULES_EPOCH="$rules_epoch"; _WORKER_RULES_GEN="$journal_gen"; _WORKER_COMPACTION_SEEN=0
   # REVIEW_FILE / GAP_CONTEXT 는 review-gap 호출(worker-review-gap.md)에서 호출자가 채운다. [Modified] unit 워커 턴(worker-unit.md)에서는
   # 이 unit 의 해결된 미결정(doc-gap-resume.json ↔ 원장 USER_DECISION, gap key 연결)만 GAP_CONTEXT 로 들어가고 그 외(정상 최초 호출)는 빈 문자열이다.
   local unit_turn="" changed_contract="" uc_rc=0
@@ -397,10 +421,10 @@ $unit_contract
 $feature_contract
 [/FEATURE CONTRACT]"
   fi
-  prompt="$(WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
+  prompt="$(WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" ROLE_RULES="$role_rules" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
     UNIT_CONTRACT="$unit_contract" UNIT_SCOPE="$unit_scope_block" FEATURE_CONTRACT="$feature_contract" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
     UNIT_TURN="$unit_turn" CHANGED_CONTRACT="$changed_contract" CHECK_PLAN="$check_plan" \
-    render_prompt "$SKILL_DIR/prompts/$prompt_file" '${WORKER_RULES} ${REFERENCE_CODE} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN}')" \
+    render_prompt "$SKILL_DIR/prompts/$prompt_file" "$prompt_vars")" \
     || env_error "워커 프롬프트 렌더링 실패"
   # 전달 기록(delivery): 이 호출의 식별·재호출 사유와 블록별 전달 모드·bytes(계약 TOON 블록은 contract — 블록이 없으면 생략) — usage 행에만 남고 프롬프트 원문은 복사하지 않는다(bytes 는 토큰이 아니다).
   # 참조 블록은 본문을 뺀 메타데이터만 인자로 넘긴다(인자 크기 한도).
@@ -408,11 +432,12 @@ $feature_contract
   ref_meta="$(jq -c 'del(.blocks[].text)' <<< "$ref_blocks")" || env_error "참조 블록 메타데이터 계산 실패"
   delivery="$(jq -nc --arg stage "$tag" --arg site "$(if [ -n "$unit_dir" ]; then printf unit; else printf '%s' "${NATIVE_WORKER_SITE:-feature}"; fi)" \
     --arg unit "$unit_id" --arg gen "$journal_gen" --arg cr "${WORKER_CALL_REASON:-}" --arg tr "${TEST_RETRIES:-}" \
-    --arg rmode "${rules_mode%% —*}" --arg rreason "$rules_mode" --argjson rb "$(printf '%s' "$worker_rules" | LC_ALL=C wc -c | tr -d ' ')" \
+    --argjson rd "$rules_delivery" --argjson rb "$(printf '%s' "$worker_rules" | LC_ALL=C wc -c | tr -d ' ')" --argjson ab "$all_blocks_delivery" \
     --arg cm "$context_mode" --arg crs "$context_reason" --argjson cb "$(printf '%s' "$impl_context" | LC_ALL=C wc -c | tr -d ' ')" \
     --arg cs "$context_sha" --arg cbs "$context_base_sha" \
     --argjson refb "$(printf '%s' "$reference_code" | LC_ALL=C wc -c | tr -d ' ')" --arg refj "$ref_meta" \
-    --arg refr "$ref_reason" --argjson refo "$ref_omit" --argjson refk "$ref_known_after" \
+    --arg refr "$ref_reason" --argjson refo "$ref_omit" \
+    --arg rlk "$prompt_file" --arg rlm "$role_mode" --argjson rlb "$(printf '%s' "$role_rules" | LC_ALL=C wc -c | tr -d ' ')" \
     --arg cpm "$(if [ -n "$check_plan" ]; then printf '%s' "$check_plan_mode"; else printf none; fi)" --argjson cpb "$(printf '%s' "$check_plan" | LC_ALL=C wc -c | tr -d ' ')" \
     --arg ctk "$(if [ -n "$unit_dir" ]; then printf unit; else printf feature; fi)" --argjson ctb "$(printf '%s' "$unit_contract$feature_contract" | LC_ALL=C wc -c | tr -d ' ')" \
     --argjson pb "$(printf '%s' "$prompt" | LC_ALL=C wc -c | tr -d ' ')" '
@@ -427,23 +452,33 @@ $feature_contract
              attempt:(if $m != null then ($m.n | tonumber) elif $reason == "unit_implement" or $reason == "review_gap" then 1
                       elif $site == "verify-fix" then (if ($tr | test("^[0-9]+$")) then ($tr | tonumber) else null end) else null end),
              native_resume_pass:false},
-       rules:{mode:$rmode, reason:$rreason, bytes:$rb},
+       blocks:$ab,
+       rules:($rd + {bytes:$rb}),
        context:{mode:$cm, reason:($crs | nn), bytes:$cb, snapshot_sha:($cs | nn), base_sha:(if $cm == "delta" then ($cbs | nn) else null end)},
        reference:({mode:(($refj | fromjson) as $r | ($r.blocks | length) as $n
                          | if $n == 0 then "none" elif ($refo | length) == 0 then "full" elif ($refo | length) == $n then "omitted" else "partial" end),
                    bytes:$refb, reason:$refr, omitted:($refo | length),
                    omitted_bytes:(($refj | fromjson) as $r | [$r.blocks[] | select(. as $b | any($refo[]; .key == $b.key and .sha == $b.sha)) | .bytes] | add // 0),
-                   known_after:$refk} + (if $refj == "" then {candidates:null, blocks:null, truncated:null, overflow:null, missing:null, dedup_bytes:null, archive:null, block_keys:null}
+                   } + (if $refj == "" then {candidates:null, blocks:null, truncated:null, overflow:null, missing:null, dedup_bytes:null, archive:null, block_keys:null}
          else ($refj | fromjson) as $r | {candidates:$r.candidates, blocks:($r.blocks | length), truncated:$r.truncated, overflow:($r.overflow | length),
            missing:($r.missing | length), dedup_bytes:$r.dedup_bytes, archive:$r.archive, block_keys:[$r.blocks[] | {key, sha}]} end)),
+       role_rules:{key:$rlk, mode:$rlm, bytes:$rlb},
        check_plan:{mode:$cpm, bytes:$cpb},
        prompt_bytes:$pb}
     + (if $ctb > 0 then {contract:{format:"toon", block:$ctk, bytes:$ctb}} else {} end)')" || env_error "워커 전달 기록(delivery) 구성 실패"
-  # 문맥 사슬 갱신: 이 호출이 Agent 에게 남기는 문맥 — unit 호출과 문맥 블록을 실은 unit 밖 fresh 호출은 지금 파일 내용(그 밖엔 그대로)
-  if [ -n "$unit_dir" ] || [ "$resumed_turn" -eq 0 ]; then _WORKER_CONTEXT_SNAPSHOT="$context_text"; fi
-  _WORKER_REFERENCE_KNOWN="$ref_known_after"
+  # 수용 뒤 세션 항목에 남길 extras: 이 호출이 Agent 에게 남기는 문맥(unit 호출과 문맥 블록을 실은 unit 밖 fresh 호출)의 지문·작업 영역 사본, 검사 계획 지문
+  if [ -n "$unit_dir" ] || [ "$resumed_turn" -eq 0 ]; then
+    context_copy="$(delivery_copy_put "$context_text")" || env_error "문맥 사본 기록 실패"
+  fi
+  delivery="$(jq -c --arg u "$unit_id" --arg cs "$(if [ -n "$context_copy" ]; then printf '%s' "$context_sha"; fi)" --arg cc "$context_copy" \
+      --arg cp "$(jq -r '.[0].sha // ""' <<< "$check_plan_delivery")" \
+      'def nn: if . == "" then null else . end; .record_extras = {unit_id:($u | nn), context_sha:($cs | nn), context_copy:($cc | nn), check_plan_sha:($cp | nn)}' <<< "$delivery")" \
+    || env_error "워커 전달 기록(delivery) 구성 실패"
   stamp="$(date '+%Y%m%d-%H%M%S')"; raw="$out_dir/$tag-$stamp.log"
   mkdir -p "$out_dir"
+  # 전달 결정은 호출 발행 전에 한 번만 기록한다(calls·bases). native 재실행 pass 는 이 구간을 건너뛰고 다시 정하지 않는다 — 세션 항목은 수용 뒤에만 바뀐다
+  delivery_record_issue "$WORK_DIR/worker-delivered.json" "$tag-$stamp" "$FEATURE_WORKER_SESSION" "$delivery_plan" "$delivery_blocks" \
+    || env_error "워커 전달 기록(worker-delivered.json) 발행 기록 실패"
   rm -f "$result"
   index_before="$(compute_index_fingerprint)" || env_error "워커 호출 전 git index 지문 계산 실패"
   scope_hash_before="$(feature_scope_hash)"
@@ -479,6 +514,12 @@ $feature_contract
   NATIVE_INPUT_FP=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""
   if [ "$(role_backend WORKER)" = claude_native ]; then
     NATIVE_INPUT_FP="$(worker_native_input_fingerprint "$unit_dir")" || env_error "워커 native 요청의 입력 지문 계산 실패"
+    # 재실행 pass 는 프롬프트를 다시 조립하지 않으므로, 생략한 블록의 사본이 그 사이 없어지거나 바뀌어도 payload 대조로 드러나지 않는다 — 사본 상태를 지문에 넣는다
+    local worker_copies_state
+    worker_copies_state="$(delivery_copies_state "$(jq -c '.rules.plan // {omit: []}' <<< "${delivery:-null}")")" || env_error "워커 생략 블록 사본 확인 실패"
+    NATIVE_INPUT_FP="$NATIVE_INPUT_FP|$(printf '%s' "$worker_copies_state" | sha256_stdin)"
+    NATIVE_INPUT_FP_DETAIL="$(sed -n 's/^\(.\{12\}\).*:missing$/\1/p' <<< "$worker_copies_state" | tr '\n' ' ')"
+    [ -z "$NATIVE_INPUT_FP_DETAIL" ] || NATIVE_INPUT_FP_DETAIL="생략한 블록의 사본이 없거나 바뀜: ${NATIVE_INPUT_FP_DETAIL% }"
     NATIVE_USAGE_UNIT_ID="$unit_id"
     NATIVE_USAGE_WORKER_GENERATION="$(worker_journal_generation)"
   fi
@@ -488,7 +529,7 @@ $feature_contract
   run_edit_role WORKER "$session" "$tag-$stamp" "$raw" "$prompt" "" "$WORKER_SCHEMA" "$result" --allowedTools "Bash"
   worker_rc=$?
   set -e
-  NATIVE_INPUT_FP=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""; USAGE_DELIVERY_JSON=""
+  NATIVE_INPUT_FP=""; NATIVE_INPUT_FP_DETAIL=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""; USAGE_DELIVERY_JSON=""
   # [Added] CLI 의 실제 종료 코드와 claude result 판정 진단은 따로 보존한다 — result 가 유일하지 않으면 worker_rc 는 실패지만 cli_rc 는 CLI 값 그대로다
   local cli_rc="${RUN_EDIT_ROLE_CLI_RC:-$worker_rc}" result_diag="${RUN_EDIT_ROLE_RESULT_DIAG:-}"
   # 세션 교체 판단이 '이 unit 의 이 호출' usage 행만 보도록 label 을 남긴다(usage.jsonl 의 마지막 WORKER 행 = 이전 unit 일 수 있다)
@@ -497,7 +538,6 @@ $feature_contract
   printf '%s\n' "$tag-$stamp" > "$WORK_DIR/last-worker-usage-label"
   # [Added: GOAL-44] 이 호출 중 컨텍스트가 압축됐으면 다음 워커 턴(같은 러너 실행)에서 규칙 원문을 다시 싣는다
   if worker_log_shows_compaction "$raw"; then
-    _WORKER_COMPACTION_SEEN=1
     log "워커 호출 $tag-$stamp 에서 컨텍스트 압축 관측 — 다음 워커 턴에 규칙 원문 재전달$([ ! -f "$raw.capture.json" ] || printf ' (캡처의 compaction_observed=%s)' "$(jq -c '.compaction_observed' "$raw.capture.json" 2>/dev/null || printf '읽기 실패')")"
   fi
   # codex resume marker 는 "호출이 스레드에 도달했는지 모른다"를 막는 장치다 — CLI 가 반환된 지금은 그 불확실성이 해소됐다.
@@ -628,23 +668,19 @@ $feature_contract
   # 세션 확정은 어댑터 공용 role_session_accept 가 한다 — claude 는 .new 세션 ID 커밋, codex 는 원장 .new 확정 + resume marker 해제.
   # 워커는 세션 재사용이 계약이므로 수용 실패(codex thread.started 미확정 등)는 조용히 fresh 로 돌지 않고 명시적으로 멈춘다.
   # UNDECIDED 결과도 유효한 턴이다(사용자 결정 뒤 같은 세션이 이어 받는다) — 수용은 status 와 무관하게 여기서 한다.
-  role_session_accept WORKER "$FEATURE_WORKER_SESSION" "$tag-$stamp${unit_id:+ (unit $unit_id)}" \
+  # 수용 label 은 전달 기록의 호출 label 과 같아야 한다 — 다음 호출의 생략 판정이 기록의 call 과 원장의 마지막 수용 label 을 대조한다
+  role_session_accept WORKER "$FEATURE_WORKER_SESSION" "$tag-$stamp" \
     || env_error "워커 세션 수용(role_session_accept) 실패 — 이번 호출의 세션을 확정하지 못했다(codex 면 thread.started.thread_id 미확정). 자동 fresh 전환 없음"
+  # 이 호출의 압축 관측(true/false/unknown — backend 별 의미는 readonly_role_compaction_state)과 함께 실은 블록을 세션 항목에 합친다. false 만 다음 호출의 생략을 허용한다
+  local worker_compaction record_extras
+  worker_compaction="$(readonly_role_compaction_state WORKER "$raw" "$FEATURE_WORKER_SESSION" "$raw.capture.json")"
+  record_extras="$(printf '%s' "$delivery" | jq -c '.record_extras // null' 2>/dev/null)" || record_extras=null
+  delivery_record_accept "$WORK_DIR/worker-delivered.json" "$FEATURE_WORKER_SESSION" "$tag-$stamp" "$worker_compaction" "$(worker_journal_generation)" "${record_extras:-null}" \
+    || env_error "워커 전달 기록(worker-delivered.json) 수용 기록 실패"
   # 수용 뒤 저널 갱신: claude 는 세션 ID 동기화(+결속), codex 는 결속 여부만 — thread_id 는 원장에만 둔다
   worker_session_sync_id || env_error "worker-session.json 세션 ID 동기화 실패"
   worker_session_mark_bound || env_error "worker-session.json 세션 결속(session_bound) 기록 실패"
   log "워커${unit_id:+ (unit $unit_id)} status: $status / undecided: $n / delegated_choices: $(jq '.delegated_choices|length' "$result")"
-  # native 재실행 pass 의 정상 수용(DONE): 이 프로세스가 결과를 직접 받았으므로 같은 작업 단위의 다음 호출이 이어 받을 사슬을 세운다(압축 관측 플래그는 위 판정 그대로).
-  # UNDECIDED·게이트 중단·수용 실패는 곧 실행이 끝나므로 세우지 않는다 — 다음 실행은 full 이다.
-  if [ "$native_resume" -eq 1 ] && [ "$status" = DONE ]; then
-    _WORKER_RULES_EPOCH="${unit_id:-$tag}"; _WORKER_RULES_GEN="$(worker_journal_generation)"
-    # unit 밖 호출은 문맥 블록 전문을 실었던 요청(복원한 delivery 의 context.mode full)일 때만 snapshot 을 세운다(옛 요청 — delivery 없음 — 은 그대로)
-    if [ -n "$unit_dir" ] || [ "$(printf '%s' "$delivery" | jq -r '.context.mode // ""' 2>/dev/null)" = full ]; then
-      _WORKER_CONTEXT_SNAPSHOT="$(cat "$IMPL_CONTEXT_FILE")" || env_error "implementation-context.json 읽기 실패"
-    fi
-    # 참조 확인 집합: 요청 발행 때 기록한 호출 뒤 확인 집합(delivery.reference.known_after). 없으면(옛 요청) 모름
-    _WORKER_REFERENCE_KNOWN="$(printf '%s' "$delivery" | jq -ce '.reference.known_after | arrays' 2>/dev/null)" || unset _WORKER_REFERENCE_KNOWN
-  fi
   jq -r '.undecided[]? | "  [UNDECIDED] \(.location) [paths: \(.paths | join(", "))]: \(.decision_needed)"' "$result"
   if [ "$status" = UNDECIDED ]; then
     # DOC_GAP 이든 USER_DECISION 이든 구현 시점에 워커가 정할 권한이 없는 solution-shape 선택이다 — 둘 다 사용자 판단으로 간다(kind 는 진단 정보).

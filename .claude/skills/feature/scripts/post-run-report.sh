@@ -66,6 +66,42 @@ _prr_rule_signatures() { # source history.jsonl... → [{source, unit_id, seq, l
   done | jq -cs '.'
 }
 
+# 역할별 도구 출력 요약(DEC-013): native usage 행(source claude-native-transcript)의 raw_log 가 가리키는 Agent 전사를 읽는다(읽기 전용, 모델 0회).
+# 같은 전사는 그 Agent 의 모든 호출을 담으므로 역할마다 경로당 한 번만 센다. 읽을 수 없거나 비었거나 JSON 객체 줄이 하나도 없는 전사는 transcripts_unavailable 로 세고 합계에 0 으로 넣지 않는다.
+# 일부 줄만 해석되지 않은 전사는 합계에 넣되 transcripts_partial 로 센다 — 그 역할의 합계는 하한이다.
+_prr_tool_output() { # usage-rows-json → stdout {ROLE: {transcripts, transcripts_partial, transcripts_unavailable, tool_result_bytes, by_tool, by_bash_command, read_repeats}}
+  local role path one out='[]'
+  while IFS=$'\t' read -r role path; do
+    [ -n "$role" ] || continue
+    one=null
+    if [ -n "$path" ] && [ -r "$path" ]; then
+      one="$(jq -Rcn '
+        [inputs | select(test("\\S"))] as $lines | [$lines[] | fromjson? | objects] as $rows
+        | if ($rows | length) == 0 then null else
+        ($rows | [.[] | .message.content? | arrays | .[]]) as $c
+        | (reduce ($c[] | select(.type? == "tool_use")) as $u ({}; .[$u.id] = {name: $u.name, cmd: ($u.input.command? // ""), file: ($u.input.file_path? // null)})) as $uses
+        | [$c[] | select(.type? == "tool_result") | . as $r | ($uses[$r.tool_use_id] // {name: "unknown", cmd: "", file: null}) as $u
+            | {name: $u.name, file: $u.file,
+               word: (if $u.name == "Bash" then (($u.cmd | sub("^\\s*cd\\s+\\S+\\s*&&\\s*"; "") | split(" ")[0]) // "") else null end),
+               bytes: (if ($r.content | type) == "string" then ($r.content | utf8bytelength) else ($r.content | tojson | utf8bytelength) end)}] as $res
+        | {partial: (($lines | length) > ($rows | length)),
+           tool_result_bytes: ([$res[].bytes] | add // 0),
+           by_tool: (reduce $res[] as $x ({}; .[$x.name] += $x.bytes)),
+           by_bash_command: (reduce ($res[] | select(.name == "Bash")) as $x ({}; .[$x.word] += $x.bytes)),
+           read_repeats: ([$res[] | select(.name == "Read" and .file != null) | .file] | group_by(.) | map(select(length > 1)) | length)} end' "$path" 2>/dev/null)" || one=null
+      [ -n "$one" ] || one=null
+    fi
+    out="$(jq -c --arg r "$role" --argjson o "$one" '. + [{role: $r, s: $o}]' <<< "$out")" || return 1
+  done < <(jq -r '[.[] | select(.source == "claude-native-transcript") | [(.role // "legacy"), (.raw_log // "")]] | unique[] | @tsv' <<< "$1")
+  jq -c 'def addm(a; b): reduce (b | to_entries[]) as $e (a; .[$e.key] += $e.value);
+    group_by(.role) | map({key: .[0].role, value: ((map(.s | objects)) as $ok
+      | {transcripts: ($ok | length), transcripts_partial: ([$ok[] | select(.partial)] | length), transcripts_unavailable: (map(select(.s == null)) | length),
+         tool_result_bytes: (if ($ok | length) == 0 then null else ([$ok[].tool_result_bytes] | add) end),
+         by_tool: (if ($ok | length) == 0 then null else (reduce $ok[] as $s ({}; addm(.; $s.by_tool))) end),
+         by_bash_command: (if ($ok | length) == 0 then null else (reduce $ok[] as $s ({}; addm(.; $s.by_bash_command))) end),
+         read_repeats: (if ($ok | length) == 0 then null else ([$ok[].read_repeats] | add) end)})}) | from_entries' <<< "$out"
+}
+
 post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약 출력, 이미 있으면 무출력), 실패하면 1(사유는 stderr)
   local state="$WORK_DIR/run-state.json" fp="" rs=ABSENT ua=ABSENT ua_json=null status done_at
   status="$(jq -r '.status // ""' "$state" 2>/dev/null)"
@@ -173,12 +209,15 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
                   policy_status: ($cps // {status: "unobserved", reason: "compact-policy.sh status 를 실행하지 못했다(0 이나 미설정이 아니라 미관측)"})},
      note: "null = 설정 없음(기본 동작). 이 값은 비교 조건 기록이고 효과·절감의 근거가 아니다"}')" || return 1
 
+  local tool_output
+  tool_output="$(_prr_tool_output "$usage_rows")" && [ -n "$tool_output" ] || tool_output='null'
   jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg pu "$pu" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
     --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --arg run_status "$status" --arg ua "$ua" --argjson ua_json "$ua_json" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
-    --argjson risk_on "$(risk_verify_configured && echo true || echo false)" --argjson parent "$parent_sum" --argjson pcol "$pcol" --argjson opt_settings "$opt_settings" "$USAGE_JQ_DEFS"'
+    --argjson risk_on "$(risk_verify_configured && echo true || echo false)" --argjson parent "$parent_sum" --argjson pcol "$pcol" --argjson opt_settings "$opt_settings" \
+    --argjson tool_output "$tool_output" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
     def cost(rows): {
       invocations: (rows | length),
@@ -323,7 +362,19 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
                                   reference: ($d | map(.reference.mode // "none") | group_by(.) | map({key: .[0], value: length}) | from_entries),
                                   reference_omitted_blocks: ($d | map(.reference.omitted | numbers) | add // 0),
                                   context: ($d | map(.context.mode // "none") | group_by(.) | map({key: .[0], value: length}) | from_entries)}})
-                  else {} end))}] | from_entries)
+                  else {} end)
+               # 블록 종류별 전달(delivery.blocks — DEC-007·DEC-011): 모드별 개수와 실은·생략한 바이트. 더할 숫자가 없으면 null(0 아님)
+               + (if $role == "WORKER" or $role == "REVIEWER" then
+                    {blocks_by_kind: ([.[] | .delivery.blocks? | arrays | .[]] | group_by(.kind)
+                      | map({key: .[0].kind,
+                             value: {full: (map(select(.mode == "full")) | length), omitted: (map(select(.mode == "omitted")) | length),
+                                     changed: (map(select(.mode == "changed")) | length), removed: (map(select(.mode == "removed")) | length),
+                                     delivered_bytes: ([.[] | select(.mode == "full" or .mode == "changed") | .bytes | numbers] | if length == 0 then null else add end),
+                                     omitted_bytes: ([.[] | select(.mode == "omitted") | .bytes | numbers] | if length == 0 then null else add end)}})
+                      | from_entries)}
+                  else {} end))}] | from_entries),
+          # 역할별 도구 출력(native 전사 — 읽을 수 없는 전사는 transcripts_unavailable 로 세고 0 으로 채우지 않는다). bytes 는 토큰이 아니다
+          tool_output: $tool_output
         },
         optimization_settings: $opt_settings,
         worker_sessions: {

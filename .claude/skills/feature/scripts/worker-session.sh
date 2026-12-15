@@ -6,7 +6,7 @@
 # 전제 전역: FEATURE_WORKER_SESSION·WORKER_SESSION_VERSION(worker-invoke.sh), WORK_DIR 등 러너·테스트가 정한 값.
 # =============================================================
 
-# 세션 계약 지문: 워커 규칙(core_rules + conventions + WORKER_SKILLS) + 워커 프롬프트 템플릿 + 결과 스키마.
+# 세션 계약 지문: 워커 규칙(core_rules + conventions + WORKER_SKILLS) + 워커 프롬프트 템플릿(+ 그 고정 역할 지시 prompts/role-rules/) + 결과 스키마.
 # 이 중 하나라도 피처 도중 바뀌면 같은 세션을 이어 쓰지 않는다(WORKER_SESSION_MISMATCH — 사용자가 재시작 방식을 명시).
 worker_contract_fingerprint() {
   local rules p
@@ -15,12 +15,14 @@ worker_contract_fingerprint() {
     printf 'worker-session-v%s\0%s\0' "$WORKER_SESSION_VERSION" "$rules"
     for p in worker-unit.md worker-unit-fix.md worker-fix.md worker-review-gap.md; do
       printf '%s\0' "$p"; cat "$SKILL_DIR/prompts/$p"; printf '\0'
+      printf 'role-rules/%s\0' "$p"; cat "$SKILL_DIR/prompts/role-rules/$p"; printf '\0'
     done
     # worker-check-fix.md(프로젝트 빠른 검사 위반 수정)는 FAST_CHECK_CMD 가 설정된 설치에서만 워커에게 간다 — 그때만 세션 계약에 넣는다.
     # 미설정 설치의 지문은 이 프롬프트가 생기기 전과 같아서, 진행 중인 피처가 스킬 업데이트만으로 WORKER_SESSION_MISMATCH 가 되지 않는다.
     # (피처 도중 검사를 새로 설정하면 워커가 받을 수 있는 프롬프트 집합이 달라진 것이므로 기존 규칙대로 세션 전제 불일치다.)
     if [ -n "${FAST_CHECK_CMD:-}" ] && [ -n "${FAST_CHECK_CMD//[[:space:]]/}" ]; then
       printf '%s\0' worker-check-fix.md; cat "$SKILL_DIR/prompts/worker-check-fix.md"; printf '\0'
+      printf '%s\0' role-rules/worker-check-fix.md; cat "$SKILL_DIR/prompts/role-rules/worker-check-fix.md"; printf '\0'
     fi
     cat "$WORKER_SCHEMA"
   } | sha256_stdin
@@ -193,11 +195,13 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     if [ "$cli" = claude_native ] && [ "$mode" != recheck ]; then
       log "세션 교체 조건 충족($basis) — 다음 unit 이 없어 교체하지 않는다(마지막 unit $1)"
     fi
+    [ -z "$WORKER_ROTATION_COST_DECISION" ] || worker_rotation_cost_log "$WORKER_ROTATION_COST_DECISION" keep "rotation_prevented: no next unit"
     return 0
   fi
   if [ "$mode" = recheck ] && [ -z "$2" ]; then
     # 경계 재평가인데 직전 unit 의 완료 시점 tree 가 없다 — 재실행 시점에 잰 tree 를 이관 기준으로 삼으면 중단 뒤의 외부 변경까지 인정된다
     log "[WARN] 세션 교체 경계 재평가: 직전 unit $1 의 교체 조건은 충족($basis)했지만 완료 시점 tree 증거(units/$1/done-tree.json 또는 저널의 완료 기록)가 없다 — 자동 교체하지 않고 세션을 유지한다"
+    [ -z "$WORKER_ROTATION_COST_DECISION" ] || worker_rotation_cost_log "$WORKER_ROTATION_COST_DECISION" keep "rotation_prevented: missing done tree"
     return 0
   fi
   # native: 원장을 은퇴시키기 전에(첫 쓰기 전) 요청 발행과 같은 원장 검사를 한다 — 정상 완료 경계는 대개 native 요청 재실행 pass 라
@@ -243,6 +247,7 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
     '.generation=$gen | .session_id=null | .session_bound=false | if $entry == null then . else .rotations = ((.rotations // []) + [$entry]) end' \
     "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal" \
     || env_error "worker-session.json 세대 갱신 실패"
+  [ -z "$WORKER_ROTATION_COST_DECISION" ] || worker_rotation_cost_log "$WORKER_ROTATION_COST_DECISION" rotate
   local from_where="unit $next 부터" settings_note=""
   [ "$mode" != followup ] || from_where="$next 부터"
   if [ -n "$settings_json" ]; then
@@ -318,19 +323,25 @@ worker_rotation_cost_decision() {
                      "추정치는 관측값으로 계산한 예상이며 실제 다음 세대 비용은 보고서의 worker_generation 별 비용으로 확인한다"],
        keep_estimate: $keep, rotate_estimate: $rot}'
 }
-# 비용 정책의 경계 판단 한 번: 정책이 cost 일 때만 판단하고 그 결과를 <WORK_DIR>/worker-rotation-decisions.jsonl 에 한 줄 남긴다.
+# 비용 정책의 경계 판단 한 번: 정책이 cost 일 때만 판단한다. 경계마다 <WORK_DIR>/worker-rotation-decisions.jsonl 에 실제 결과로 한 줄 남긴다 —
+# 유지는 여기서, 교체 판단은 호출자가 세대를 실제로 올린 뒤 rotate 로, 뒤 검사(다음 unit 없음·완료 tree 없음·원장 게이트)가 막으면 그 사유의 keep 으로 쓴다.
 # 반환 0 = 교체(WORKER_ROTATION_COST_DECISION 에 판단 JSON — 호출자의 동적 범위 변수) / 1 = 유지(정책 threshold 포함).
 worker_rotation_cost_gate() { # unit-or-site generation
   local d
   worker_rotation_policy_check
   [ "${WORKER_SESSION_ROTATE_POLICY:-threshold}" = cost ] || return 1
   d="$(worker_rotation_cost_decision "$1" "$2")" && [ -n "$d" ] || env_error "세션 교체 비용 판단 실패(usage.jsonl·가격표 읽기)"
-  jq -c --arg now "$(date '+%FT%T%z')" \
-    '{policy: "cost", policy_reason: "WORKER_SESSION_ROTATE_POLICY=cost — 임계치 규칙의 결과가 유지인 경계", outcome: (if .rotate then "rotate" else "keep" end), recorded_at: $now} + .' \
-    <<< "$d" >> "$WORK_DIR/worker-rotation-decisions.jsonl" || env_error "worker-rotation-decisions.jsonl 기록 실패"
   if [ "$(jq -r '.rotate' <<< "$d")" = true ]; then WORKER_ROTATION_COST_DECISION="$d"; return 0; fi
+  worker_rotation_cost_log "$d" keep
   log "비용 기반 세션 교체 판단: 유지 — $(jq -r '.reason' <<< "$d") (기록 $WORK_DIR/worker-rotation-decisions.jsonl)"
   return 1
+}
+# 비용 판단 한 줄 기록: outcome 은 실제 결과(rotate·keep). 셋째 인자(막힌 사유)가 있으면 reason 을 그 사유로 두고 판단 당시 사유는 decision_reason 으로 남긴다.
+worker_rotation_cost_log() { # decision-json outcome [prevented-reason]
+  jq -c --arg now "$(date '+%FT%T%z')" --arg o "$2" --arg why "${3:-}" \
+    '{policy: "cost", policy_reason: "WORKER_SESSION_ROTATE_POLICY=cost — 임계치 규칙의 결과가 유지인 경계", outcome: $o, recorded_at: $now} + .
+     + (if $why == "" then {} else {reason: $why, decision_reason: .reason} end)' \
+    <<< "$1" >> "$WORK_DIR/worker-rotation-decisions.jsonl" || env_error "worker-rotation-decisions.jsonl 기록 실패"
 }
 worker_rotation_cost_basis() { # 교체 로그 문구
   jq -r '"비용 비교(WORKER_SESSION_ROTATE_POLICY=cost, generation \(.inputs.generation)) — 유지 예상 $\(.keep_estimate) > 새 세션 예상 $\(.rotate_estimate)(여유 \(.inputs.margin) 포함, C \(.inputs.C)tok · F \(.ranges.F.min)-\(.ranges.F.max) · E \(.ranges.E.min)-\(.ranges.E.max) · R \(.ranges.R.min)-\(.ranges.R.max))"' \
@@ -346,6 +357,7 @@ worker_native_ledger_gate() { # 맥락 문구
   effort="$(role_effort WORKER)" || env_error "WORKER effort 라우팅 실패"
   native_definition_expected WORKER "$model" "$effort" || env_error "$1: native 워커 agent 정의 해시 계산 실패"
   if ! msg="$(native_session_ledger_check WORKER "$FEATURE_WORKER_SESSION" "$model" "$effort" "$NATIVE_DEF_EXPECTED_SHA" 2>&1)"; then
+    [ -z "${WORKER_ROTATION_COST_DECISION:-}" ] || worker_rotation_cost_log "$WORKER_ROTATION_COST_DECISION" keep "rotation_prevented: ledger gate"
     stop_need_user WORKER_SESSION_MISMATCH "$1: Feature Worker native Agent 원장($(native_session_ledger "$FEATURE_WORKER_SESSION"))이 현재 세션 전제와 다르다 — ${msg} — 원장·저널·handoff 를 바꾸지 않았고 묵시적 fresh Agent 를 만들지 않는다. 원래 설정·메인 세션으로 되돌려 재실행하거나, 사용자가 재시작 방식(--new 등)을 명시하라"
   fi
 }

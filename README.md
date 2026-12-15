@@ -251,7 +251,7 @@ MAX_TEST_RETRIES=1   # 최종 테스트 실패 시 워커 재수정 횟수
 
 - **비용 예산**: `FEATURE_MAX_COST_USD`, `ROLE_MAX_COST_USD` 를 넘으면 다음 유료 호출 전에 멈춘다. 이미 진행 중인 호출은 막지 못하므로 지출이 예산을 넘을 수 있다. 금액은 API 표준 요금 환산 추정치이며 실제 청구액과 다를 수 있다.
 - **워커 세션 교체**: 컨텍스트가 상한에 닿으면 unit 경계에서 새 세션으로 바꾼다. `WORKER_SESSION_ROTATE_POLICY=cost` 는 예상 비용도 비교한다.
-- **전달량 절약**: 같은 세션에 이미 전달된 참조 코드 블록은 생략한다. 세션 교체나 컨텍스트 압축 뒤에는 다시 보낸다.
+- **전달량 절약**: 워커와 리뷰어가 같은 세션에서 이미 받은 규칙·conventions·역할 고정 지시·참조 코드·검사 계획(리뷰어는 계약 payload 포함)은 새 unit·새 라운드·러너 재실행에도 다시 보내지 않고 사본 경로만 알린다. 판단 근거는 수용된 호출의 전달 기록이며, 세션 교체·압축(또는 압축 여부를 알 수 없음)·내용 변경 뒤에는 다시 보낸다. 리뷰 Round 2+ 는 직전 리뷰·처분·수정 diff 를 먼저 읽는다. 블록별 전달량과 역할별 도구 출력은 `post-run-report.json` 에 남는다(bytes 는 토큰이 아니다).
 
 사용량 기록의 형식, 예산 정책, 조기 압축은 [telemetry.md](docs/telemetry.md), 교체 기준은 [design.md](docs/design.md#구현-단위implementation-unit-직렬-실행), 교체 상한의 비용 비교 실험은 [worker-rotation-cost.md](docs/experiments/worker-rotation-cost.md)에 있다.
 

@@ -280,6 +280,16 @@ run; cp "$TMP/worker-unit.md.orig" "$N_PROMPT"
   || fail "N-재평가-계약: 계약 변경으로 멈추지 않음 (rc $RC, $(reason))"
 n_untouched "N-재평가-계약"
 pass "N-재평가-계약. 세션 계약 변경 + 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음"
+# 고정 역할 지시(prompts/role-rules/)도 세션 계약이다 — 역할 지시 파일만 바뀌어도 같은 사유로 멈춘다
+n_recheck_setup "N-재평가-역할지시"
+n_snapshot
+N_ROLE="$TMP/repo/.claude/skills/feature/prompts/role-rules/worker-unit-fix.md"; cp "$N_ROLE" "$TMP/role-unit-fix.md.orig"
+printf '\n(changed role rules)\n' >> "$N_ROLE"
+run; cp "$TMP/role-unit-fix.md.orig" "$N_ROLE"
+[ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && grep -qF '워커 규칙·프롬프트 계약 지문' "$TMP/run.log" \
+  || fail "N-재평가-역할지시: 역할 지시 변경으로 멈추지 않음 (rc $RC, $(reason))"
+n_untouched "N-재평가-역할지시"
+pass "N-재평가-역할지시. 역할 지시 파일 변경 → 세션 계약 지문이 바뀌어 WORKER_SESSION_MISMATCH"
 
 # (경계 재평가 — 원장 상세 불일치) 부모 세션은 같고 원장의 project_root·agent 정의 해시·형식 버전 중 하나가 현재 전제와 다름 + 교체 조건 충족
 # → 요청 발행과 같은 원장 검사로 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음
@@ -474,5 +484,17 @@ r="$(c14_direct "$(c14_r claude-opus-5-5 x 1110 1115; c14_r claude-opus-5-5 y nu
 jq -e '.rotate == false and (.inputs.missing | index("R")) != null and (.inputs.missing | index("E")) != null' <<< "$r" >/dev/null || fail "C14-직접: 완료 unit 호출이 없는데 missing R·E 가 아님: $r"
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_SESSION_ROTATE_POLICY WORKER_SESSION_ROTATE_MIN_CALLS
 pass "C14-직접. 가격표 없는 모델·F·E·R 누락 → 교체 안 함(missing 사유), 기준 픽스처는 교체"
+
+# (막힌 교체 기록) 비용 판단이 교체인데 뒤 검사(다음 unit 없음·완료 tree 없음·원장 게이트)가 막으면 그 경계의 행은 keep 과 막힌 사유다 — rotate 행은 세대를 올린 뒤에만
+c14_log_dir="$TMP/c14-log"; mkdir -p "$c14_log_dir"
+( cd "$TMP/repo" && source "$LOADER" && source "$TMP/repo/.claude/skills/feature/scripts/worker-session.sh" && WORK_DIR="$c14_log_dir" \
+  && worker_rotation_cost_log '{"rotate":true,"reason":"cost — 유지 예상 비용이 더 크다","inputs":{"at":"c"}}' keep "rotation_prevented: no next unit" ) \
+  || fail "C14-막힘: 기록 함수 실패"
+jq -se 'length == 1 and (.[0] | .policy == "cost" and .outcome == "keep" and .reason == "rotation_prevented: no next unit"
+  and (.decision_reason | startswith("cost")) and .rotate == true)' "$c14_log_dir/worker-rotation-decisions.jsonl" >/dev/null \
+  || fail "C14-막힘: 막힌 교체의 판단 행이 keep·막힌 사유가 아님: $(cat "$c14_log_dir/worker-rotation-decisions.jsonl")"
+! grep -n 'outcome: (if .rotate then "rotate"' "$TMP/repo/.claude/skills/feature/scripts/worker-session.sh" >/dev/null \
+  || fail "C14-막힘: 비용 게이트가 아직 판단 시점에 rotate 행을 쓴다"
+pass "C14-막힘. 비용 교체 판단이 뒤 검사로 막히면 keep(rotation_prevented 사유·판단 사유 보존), rotate 행은 세대 갱신 뒤에만"
 
 echo "[SMOKE OK] native worker rotation (E2·N·C14)"

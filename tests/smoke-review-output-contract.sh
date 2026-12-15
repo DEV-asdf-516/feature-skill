@@ -254,7 +254,7 @@ rc="$(FAKE_EDIT_CMD="$FIX_LINE8" run_loop)"
 [ "$rc" -eq 4 ] && inv '.errors[0].observed' | grep -q 'simulated checker bug' || { tail -20 "$TMP/loop.log"; fail "R6: 전제(버그 있는 검사기가 유효한 출력을 거부) 실패 (rc $rc)"; }
 [ -f "$MARKER" ] || fail "R6: 전제 — 미수용 marker 없음"
 # 거부된 Round 2 호출의 블록(수정자가 L8 을 바꿔 sha 가 다름)은 calls 에만 있고 세션 기록에는 합쳐지지 않는다
-jq -e '(.calls["impl-review-a01-round-01"][0].sha) as $s1 | (.calls["impl-review-a01-round-02"][0].sha) as $s2
+jq -e '([.calls["impl-review-a01-round-01"].blocks[] | select(.kind == "REFERENCE")][0].sha) as $s1 | ([.calls["impl-review-a01-round-02"].blocks[] | select(.kind == "REFERENCE")][0].sha) as $s2
   | $s1 != null and $s2 != null and $s1 != $s2
     and (.sessions["reviewer-a01"] | .call == "impl-review-a01-round-01" and (.session_id | startswith("codex:")) and .compaction == "unknown" and .blocks == [])' "$REF_REC" >/dev/null \
   || fail "R6: 거부된 출력의 블록이 세션 기록에 합쳐졌거나 호출 기록이 없음: $(cat "$REF_REC")"

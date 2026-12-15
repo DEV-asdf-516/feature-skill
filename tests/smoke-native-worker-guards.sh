@@ -202,10 +202,10 @@ mv .agent-work/doc-gap-resume.json "$TMP/doc-gap-resume.M.json"   # 체크포인
 run; expect_req 02-drop worker RESUME "M/답 뒤 unit02"
 [ "$(req_get '.resume_agent_id')" = "$agentm" ] || fail "M: 답 뒤 unit02 가 같은 Agent 재개가 아님"
 grep -q '^kind=RESUME$' "$(req_get '.prompt_path')" || fail "M: 재개 턴이 kind=RESUME 이 아님"
-# G2-3(V3): UNDECIDED 수용 → 재실행의 재개 턴은 사슬이 없어 규칙·문맥 full(러너 (재)실행 뒤 첫 워커 턴)
-grep -q '^\[RULES RECHECK — rules resent: first worker turn after a runner (re)start' "$(req_get '.prompt_path')" && ctx_block "$(req_get '.prompt_path')" | grep -q '"completed_units"' \
-  && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 러너 (재)실행 뒤 첫 워커 턴' "$TMP/run.log" \
-  || fail "G2-3/M: UNDECIDED 뒤 재개 턴이 규칙·문맥 full 이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
+# G2-3(V3): UNDECIDED 수용 → 재실행의 재개 턴은 수용 기록대로 규칙 생략, 문맥은 same 후보(작은 문맥이라 전문)
+grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$(req_get '.prompt_path')" && grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: omitted — ' "$TMP/run.log" && ctx_block "$(req_get '.prompt_path')" | grep -q '"completed_units"' \
+  && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 수용 호출에 전달한 문맥과 같음 — 후보(same [0-9]* bytes)가 전문' "$TMP/run.log" \
+  || fail "G2-3/M: UNDECIDED 뒤 재개 턴이 규칙 생략·문맥 full 이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
 ! grep -q '^codex validator\|^codex other' "$CLI_LOG" || fail "M: 재개 뒤 검증자·디자이너가 호출됨: $(cat "$CLI_LOG")"
 SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "M: 재개 unit02 dispatch 실패"
 run; expect_req 03-reassign worker RESUME "M/unit03"

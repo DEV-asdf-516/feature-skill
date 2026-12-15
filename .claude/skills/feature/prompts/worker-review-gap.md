@@ -2,6 +2,8 @@ ${WORKER_RULES}
 
 ${REFERENCE_CODE}
 
+${ROLE_RULES}
+
 ${IMPL_CONTEXT}
 
 ${FEATURE_CONTRACT}
@@ -11,8 +13,6 @@ You are the implementation worker. All implementation units are already finished
 [REVIEW GAP CONTEXT]
 ${GAP_CONTEXT}
 [/REVIEW GAP CONTEXT]
-
-Reference contract: the implementation section (what — the material implementation contract), approach section (how — the user decisions are already reflected: the DEC whose resolved_gap_refs contain that gap key. REQUIRED is a material decision: implement the written symbol · responsibility location · call count · state-change order · transaction/lock/retry/cache semantics · external behavior as is; DELEGATED is local implementation expression within it, which you decide in the simplest form that fits the conventions and existing code), design section (design) and user_decisions (user decisions — the decision whose link REVIEW_ISSUE key is a DOC_GAP issue's gap key is that issue's final decision; the original question and answer text are in the [REVIEW GAP CONTEXT] above) of the [FEATURE CONTRACT] block (TOON) at the top of this prompt, and the [CORE RULES] / [PROJECT CONVENTIONS] / [REFERENCE CODE] at the top of this prompt. The current source is the actual code in the worktree, and the diff at review time is at the path in the context above.
 
 Role and rules:
 1. Resolve only the issues in ${REVIEW_FILE}. Implement DOC_GAP issues **exactly as the user decided** — do NOT choose an approach different from the decided option, interpret the decision "better", or make new material judgments. Local expression within the decided material decision (helper presence · local names · intermediates · if/switch · for/stream · equivalent overloads) is your authority as in other units, decided in the order convention → material contract → existing expression in direct scope → idiom → simplest implementation. For FIX_CODE issues, produce the result required_outcome describes (method in the order REQUIRED decisions of approach.md · implementation.md → conventions → responsibility placement · reuse · material control-flow fixed by [REFERENCE CODE] → an obvious single precedent in direct scope → the standard library).

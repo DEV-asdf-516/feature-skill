@@ -150,8 +150,11 @@ t="$(render "$b" "$omit")"
   && grep -qxF -- "- src/a.txt:L1-L2 (sha $(jq -r '.blocks[0].sha[0:12]' <<< "$b"))" <<< "$t" || fail "R8: 같은 key·sha 블록이 생략되지 않음: $t"
 t="$(render "$b" "$(jq -c '[.blocks[0] | {key, sha:"0000"}]' <<< "$b")")"
 grep -q '^a-line-1$' <<< "$t" && ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' <<< "$t" || fail "R8: sha 가 다른데 본문이 생략됨"
+t="$(render "$b" "$(jq -c '[.blocks[0] | {key, sha, copy:"/w/delivered/abc.txt"}]' <<< "$b")")"
+grep -qxF -- "- src/a.txt:L1-L2 (sha $(jq -r '.blocks[0].sha[0:12]' <<< "$b")): /w/delivered/abc.txt" <<< "$t" \
+  && grep -qF 'read the copy listed next to each block]' <<< "$t" && ! grep -q '^a-line-1$' <<< "$t" || fail "R8: copy 가 있는 생략 블록의 안내에 사본 경로가 없음: $t"
 [ "$(render "$b")" = "$( ( source "$LOADER" && load_reference_code ) 2>/dev/null)" ] || fail "R8: load_reference_code 가 생략 없는 렌더링과 다름"
-pass "R8. omit-json 같은 key·sha → 본문 생략·안내 목록 / sha 다름 → 본문 유지 / load_reference_code = 생략 없는 렌더링"
+pass "R8. omit-json 같은 key·sha → 본문 생략·안내 목록(copy 있으면 사본 경로) / sha 다름 → 본문 유지 / load_reference_code = 생략 없는 렌더링"
 
 # ---- R9 보관 파일 ----
 arch="$(jq -r '.archive' <<< "$b")"

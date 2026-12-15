@@ -114,16 +114,16 @@ run_readonly_json_role() { # ROLE session_name usage_label schema_file out_json 
 
 # 읽기 전용 역할 호출 하나(결과 JSON $out, 세션 key)의 컨텍스트 압축 관측: true / false / unknown. 세션 수용(role_session_accept) 뒤에 부른다.
 # false 는 그 backend 의 기록이 압축 없음을 증명할 때만 낸다:
-#   native     — 캡처($out.raw)의 boolean compaction_observed.
+#   native     — 캡처(기본 $out.raw, 워커는 넷째 인자로 준 캡처 파일)의 boolean compaction_observed.
 #   App Server — preflight 가 서버의 thread/compacted 알림 지원을 확인했고(capabilities.compaction_notify), 이 key 의 호출 기록이 수용(ACCEPTED)된
 #                재조정 아닌 호출이며 그 기록의 로그·thread 가 이 결과·확정 원장과 같고, 로그의 모든 줄이 JSON 이고, 그 thread·turn 의 turn/completed 가 있을 때.
 #                그 thread 의 압축 알림(thread/compacted 또는 contextCompaction item)이 보이면 true.
 #   claude CLI json·codex exec — 압축 이벤트가 보이면 true, 아니면 unknown(압축 없음을 증명하지 못한다).
-readonly_role_compaction_state() { # ROLE out_json key
-  local out="$2" key="${3:-}" state rec log thr turn
+readonly_role_compaction_state() { # ROLE out_json key [native-capture-file]
+  local out="$2" key="${3:-}" capture="${4:-$2.raw}" state rec log thr turn
   case "$(role_backend "$1")" in
     claude_native)
-      state="$(jq -r 'if (.compaction_observed | type) == "boolean" then (.compaction_observed | tostring) else "unknown" end' "$out.raw" 2>/dev/null)" || state=unknown
+      state="$(jq -r 'if (.compaction_observed | type) == "boolean" then (.compaction_observed | tostring) else "unknown" end' "$capture" 2>/dev/null)" || state=unknown
       printf '%s' "${state:-unknown}" ;;
     codex_app_server)
       log="$out.appserver.jsonl"; rec="$WORK_DIR/.session-$key.codex-turn.json"

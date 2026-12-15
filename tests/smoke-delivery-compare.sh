@@ -68,7 +68,8 @@ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
   jq -nc --argjson cb "$((u_contract - 1))" '{request_id:"req-1", role:"WORKER", delivery:{context:{mode:"full", reason:"fresh 세션 최초 턴"},
     reference:{mode:"full", reason:"첫 전달", dedup_bytes:12, omitted_bytes:0}, contract:{format:"toon", block:"unit", bytes:$cb}}}'
   jq -nc --argjson cb "$((f_contract - 1))" '{request_id:"req-2", role:"WORKER", delivery:{context:{mode:"full", reason:"fresh 세션 최초 턴(후속 단계)"},
-    reference:{mode:"none", reason:"", dedup_bytes:0, omitted_bytes:0}, contract:{format:"toon", block:"feature", bytes:$cb}}}'
+    reference:{mode:"none", reason:"", dedup_bytes:0, omitted_bytes:0}, contract:{format:"toon", block:"feature", bytes:$cb},
+    blocks:[{kind:"CORE_RULES", key:"core_rules.md", mode:"omitted"}, {kind:"ROLE_RULES", key:"worker-fix.md", mode:"full"}]}}'
   jq -nc '{request_id:"req-3", role:"REVIEWER"}'
 } > "$TMP/usage.jsonl"
 
@@ -78,19 +79,19 @@ rc=0; bash "$ROOT/tests/delivery-compare.sh" --rows "$TMP/requests.tsv" "$TMP/us
 row() { sed -n "${1}p" "$TMP/rows.tsv"; }
 tab() { local IFS=$'\t'; printf '%s' "$*"; }
 
-expect1="$(tab small current 1 WORKER '01-a:worker' "$u_total" "$u_core" 0 "$u_ctx" "$u_ref" "$u_plan" "$u_out" "$u_contract" '' full 'fresh 세션 최초 턴' full '첫 전달' 12 0 "$((u_contract - 1))")"
+expect1="$(tab small current 1 WORKER '01-a:worker' "$u_total" "$u_core" 0 "$u_ctx" "$u_ref" "$u_plan" "$u_out" "$u_contract" '' full 'fresh 세션 최초 턴' full '첫 전달' 12 0 "$((u_contract - 1))" '')"
 [ "$(row 1)" = "$expect1" ] || fail "R1: unit 워커 행이 다름
   기대: $expect1
   실제: $(row 1)"
 pass "R1. unit 워커 — [UNIT CONTRACT] 는 본문 시작 뒤에서도 닫는 표식까지만 feature_contract, 블록·mode 열·contract_bytes 는 같은 요청의 마지막 usage 행"
 
-expect2="$(tab small current 2 WORKER ':verify-fix' "$f_total" "$f_core" "$f_recheck" 0 0 0 "$f_out" "$f_contract" 4096 full 'fresh 세션 최초 턴(후속 단계)' none '' 0 0 "$((f_contract - 1))")"
+expect2="$(tab small current 2 WORKER ':verify-fix' "$f_total" "$f_core" "$f_recheck" 0 0 0 "$f_out" "$f_contract" 4096 full 'fresh 세션 최초 턴(후속 단계)' none '' 0 0 "$((f_contract - 1))" 'CORE_RULES:omitted,ROLE_RULES:full')"
 [ "$(row 2)" = "$expect2" ] || fail "R2: unit 없는 워커 행이 다름
   기대: $expect2
   실제: $(row 2)"
 pass "R2. unit 없는 워커 — 본문 시작 앞의 [FEATURE CONTRACT]·[RULES RECHECK] 블록, test log bytes 열"
 
-expect3="$(tab small current 3 REVIEWER ':impl-review' "$r_total" 0 0 0 0 0 0 "$r_contract" '' '' '' '' '' '' '' '')"
+expect3="$(tab small current 3 REVIEWER ':impl-review' "$r_total" 0 0 0 0 0 0 "$r_contract" '' '' '' '' '' '' '' '' '')"
 [ "$(row 3)" = "$expect3" ] || fail "R3: 리뷰어 행이 다름
   기대: $expect3
   실제: $(row 3)"

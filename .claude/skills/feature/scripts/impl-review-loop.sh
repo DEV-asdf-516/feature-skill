@@ -623,7 +623,64 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
     exit 1
   fi
 
-  # Round 1 은 입장 조건을 만족하는 issue 를 전부 낸다. Round 2+ 는 재감사가 아니라 종결 검토다.
+  # ---------- 리뷰어 전달 블록(lib/state/delivery-record.sh): FEATURE_CONTRACT · ROLE_RULES · CONVENTIONS · REFERENCE ----------
+  # 같은 attempt 의 수용된 리뷰어 세션이 압축 없이(false) 같은 내용을 받았다고 기록이 보여 줄 때만 생략한다. 기록은 세션 수용 뒤에만 그 세션 key 에 합쳐진다(거부된 출력의 블록은 남지 않는다).
+  # native 재실행 pass 는 계획을 다시 세우지 않는다 — 요청 발행 때 pre-state 에 저장한 계획으로 같은 프롬프트를 렌더링한다(브리지의 payload 지문 대조가 그대로 지킨다).
+  review_label="impl-review-a$attempt_tag-round-$tag"
+  ref_record="$ATTEMPT_DIR/reference-delivered.json"
+  ref_blocks="$(reference_blocks_json)" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
+  ref_shas='[]'
+  for ref_i in $(jq -r '.blocks | keys[]' <<< "$ref_blocks"); do
+    ref_text="$(jq -r --argjson i "$ref_i" '.blocks[$i].text' <<< "$ref_blocks")" \
+      && ref_shas="$(jq -c --arg s "$(printf '%s' "$ref_text" | sha256_stdin)" '. + [$s]' <<< "$ref_shas")" \
+      || { echo "[FAIL] 참조 블록 지문 계산 실패" >&2; exit 1; }
+  done
+  ref_delivery="$(jq -c --argjson s "$ref_shas" '[.blocks | to_entries[] | {kind:"REFERENCE", key:.value.key, sha:$s[.key], text:.value.text}]' <<< "$ref_blocks")" \
+    || { echo "[FAIL] 참조 블록 지문 계산 실패" >&2; exit 1; }
+  # 리뷰어의 계약 입력(설계 4.12): 전체 IMPL 계약 + scope=design·impl 사용자 결정 TOON 한 번 — Markdown 문서 경로를 주지 않는다
+  feature_contract_block="$(contract_feature_payload reviewer)" || { echo "[FAIL] [FEATURE CONTRACT] payload 를 만들 수 없다(정본 $CONTRACT_FILE)" >&2; exit 1; }
+  feature_contract_text="[FEATURE CONTRACT]
+$feature_contract_block
+[/FEATURE CONTRACT]"
+  review_role_text="$(WORK_DIR="$WORK_DIR" CONVENTIONS_FILE="$CONVENTIONS_REF" render_prompt "$SKILL_DIR/prompts/role-rules/reviewer.md" '${WORK_DIR} ${CONVENTIONS_FILE}')" \
+    || { echo "[FAIL] 리뷰어 고정 역할 지시 렌더링 실패: $SKILL_DIR/prompts/role-rules/reviewer.md" >&2; exit 1; }
+  review_blocks="$( { printf '%s' "$feature_contract_text" | jq -Rsc --arg sha "$(printf '%s' "$feature_contract_text" | sha256_stdin)" '{kind:"FEATURE_CONTRACT", key:"feature-contract", sha:$sha, text:.}'
+                      printf '%s' "$review_role_text" | jq -Rsc --arg sha "$(printf '%s' "$review_role_text" | sha256_stdin)" '{kind:"ROLE_RULES", key:"reviewer.md", sha:$sha, text:.}'
+                      [ -z "$PROJECT_CONVENTIONS" ] || printf '%s' "$PROJECT_CONVENTIONS" | jq -Rsc --arg key "${CONVENTIONS_REF#"$PROJECT_ROOT"/}" --arg sha "$(printf '%s' "$PROJECT_CONVENTIONS" | sha256_stdin)" '{kind:"CONVENTIONS", key:$key, sha:$sha, text:.}'
+                      jq -c '.[]' <<< "$ref_delivery"; } | jq -sc '.')" || { echo "[FAIL] 리뷰어 전달 블록 구성 실패" >&2; exit 1; }
+  review_rerun=0
+  if [ "$reuse_review" != 1 ] && native_resume_active REVIEWER "$review_label"; then review_rerun=1; fi
+  if [ "$review_rerun" = 1 ]; then
+    review_plan="$(native_pre_get delivery_plan)" || { echo "[FAIL] 리뷰어 native 요청에 호출 전 상태(전달 계획)가 없음: $(native_request_file)" >&2; exit 1; }
+  else
+    # 철회는 CONVENTIONS 뿐이다 — 참조 블록은 라운드마다 고르는 블록이라 이번 라운드에 없다는 것이 철회가 아니다
+    review_plan="$(delivery_record_plan "$ref_record" "reviewer-a$attempt_tag" "" "$review_blocks" | jq -c '.withdrawn |= map(select(.kind == "CONVENTIONS"))')" \
+      || { echo "[FAIL] 리뷰어 전달 계획 계산 실패: $ref_record" >&2; exit 1; }
+  fi
+  # 계획은 발행 때 것을 다시 쓰지만(기록 유실과 무관), 생략한 블록의 사본이 지금 없거나 바뀌었으면 리뷰어가 그 블록을 복원할 근거가 없었다 —
+  # 입력 지문에 넣어 재실행 pass 에서 NATIVE_STALE_REQUEST 로 불수용한다. 아래 delivery_copy_put 이 사본을 다시 쓰기 전에 본다.
+  review_copies_state="$(delivery_copies_state "$review_plan")" || { echo "[FAIL] 리뷰어 생략 블록 사본 확인 실패" >&2; exit 1; }
+  ref_omit="$(jq -c --argjson p "$review_plan" --arg dir "$WORK_DIR/delivered" '[.blocks[] | . as $b | first($p.omit[] | select(.kind == "REFERENCE" and .key == $b.key)) as $o
+      | {key, sha, copy:"\($dir)/\($o.sha[0:12]).txt"}]' <<< "$ref_blocks")" \
+    || { echo "[FAIL] 참조 블록 생략 집합 계산 실패" >&2; exit 1; }
+  reviewer_reference="$(reference_code_render "$ref_blocks" "$ref_omit")" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
+  # 블록별 자리: 생략이면 빈 값(안내가 대신), 바뀌었으면 대체 머리말 + 전문, 아니면 전문
+  for review_kind in FEATURE_CONTRACT ROLE_RULES CONVENTIONS; do
+    review_slot="$(jq -r --arg k "$review_kind" --argjson p "$review_plan" '.[] | select(.kind == $k) | . as $b
+        | if any($p.omit[]; .kind == $b.kind and .key == $b.key and .sha == $b.sha) then empty
+          elif any($p.changed[]; .kind == $b.kind and .key == $b.key) then "[\($b.kind) \($b.key) — replaces the version delivered earlier in this session]\n" + $b.text
+          else $b.text end' <<< "$review_blocks")" || { echo "[FAIL] 리뷰어 전달 블록 렌더링 실패" >&2; exit 1; }
+    printf -v "review_slot_$review_kind" '%s' "$review_slot"
+  done
+  review_notice="$(delivery_blocks_notice "$(jq -c '.withdrawn = []' <<< "$review_plan")" "$(jq -c '[.[] | select(.kind == "FEATURE_CONTRACT" or .kind == "ROLE_RULES")]' <<< "$review_blocks")")" \
+    && review_conv_notice="$(delivery_blocks_notice "$review_plan" "$(jq -c '[.[] | select(.kind == "CONVENTIONS")]' <<< "$review_blocks")")" \
+    || { echo "[FAIL] 리뷰어 생략 안내 구성 실패" >&2; exit 1; }
+  review_contract="${review_notice:+$review_notice
+}$review_slot_FEATURE_CONTRACT"
+  review_conv="$review_slot_CONVENTIONS${review_conv_notice:+${review_slot_CONVENTIONS:+
+}$review_conv_notice}"
+
+  # Round 1 은 입장 조건을 만족하는 issue 를 전부 낸다. Round 2+ 는 재감사가 아니라 종결 검토다 — 직전 결과·처분·수정 diff 를 먼저 읽고, 누적 diff·전체 계약·직접 의존 코드는 필요할 때 연다.
   prev_context="This is Round 1. Emit every issue that meets the admission conditions in this round — do not defer any to a later round. Every issue has origin ROUND_1."
   if [ -n "$prev_review" ]; then
     fix_diff="$ATTEMPT_DIR/fix-diff-round-$tag.patch"
@@ -633,56 +690,53 @@ while [ "$round" -le $((MAX_IMPL_ROUNDS + 1)) ]; do
     fixer_dispositions="$ATTEMPT_DIR/fixer-dispositions-round-$(printf '%02d' "$((round - 1))").jsonl"
     if [ -f "$fixer_dispositions" ]; then fixer_decisions_ref="$fixer_dispositions (the Round $((round - 1)) fixer dispositions of this attempt — one {issue_id, disposition: ACCEPT|REJECT|DEFER, reason} per line. Other DISPOSITION records in the ledger (decisions.jsonl) belong to other attempts or rounds and are not a judgment basis)"
     else fixer_decisions_ref="none (the fixer was not called in the previous round of this attempt — DISPOSITION records in the ledger belong to other attempts and are not a judgment basis)"; fi
-    prev_context="This is Round $round (closing review). Inputs: previous review JSON = $prev_review, the fixer ACCEPT/REJECT record = $fixer_decisions_ref, the diff the fixer made since the previous review = $fix_diff (for reading what changed), the list of source files that fix actually changed = $fix_files, the current full diff = $diff_file. ONLY three kinds of issue are allowed in this round, marked by origin: UNRESOLVED_PREVIOUS (the previous issue is unresolved — the same id from the previous review in id and previous_issue_id, fix_ref an empty string) / FIX_REGRESSION (a direct regression the fix created — previous_issue_id an empty string, fix_ref required) / NEWLY_EXPOSED_BY_FIX (a problem not visible in the previous round, first exposed by the fix — previous_issue_id an empty string, fix_ref required). $REVIEW_FIX_REF_RULE. The fix_ref path MUST equal one line of $fix_files exactly; if it points at $fix_diff itself or a line number inside it, the runner rejects the output. Do NOT raise separate problems that were already visible in the previous round. Drop resolved issues. Do NOT re-raise a REJECTed issue unless there is a new evidence location."
+    review_changes="$(jq -r 'if .base == null then "not tracked — this prompt carries the full current contract and rules; a contract, rule or conventions block from an earlier round that is not in this prompt no longer applies"
+        else ([.changed[] | select(.kind != "REFERENCE") | "\(.kind) \(.key) (changed — its current text is in this prompt)"] + [.withdrawn[] | "\(.kind) \(.key) (withdrawn)"])
+             | if length == 0 then "none" else join("; ") end end' <<< "$review_plan")" || { echo "[FAIL] 리뷰어 계약 변경 요약 실패" >&2; exit 1; }
+    contract_copy="$(delivery_copy_put "$feature_contract_text")" || { echo "[FAIL] 계약 사본 기록 실패" >&2; exit 1; }
+    prev_context="This is Round $round (closing review). Primary inputs (read these first): previous review JSON = $prev_review; the fixer ACCEPT/REJECT record = $fixer_decisions_ref; the diff the fixer made since the previous review = $fix_diff (for reading what changed); the list of source files that fix actually changed = $fix_files; contract or rule change since the previous round = $review_changes. On-demand evidence (read when needed to check unresolved issues, regressions in callers or shared state, deletions, renames, moves, an empty fix diff or a verdict change): the current full diff = $diff_file, the changed file list = $status_file, the feature contract copy = $contract_copy, and directly dependent code. ONLY three kinds of issue are allowed in this round, marked by origin: UNRESOLVED_PREVIOUS (the previous issue is unresolved — the same id from the previous review in id and previous_issue_id, fix_ref an empty string) / FIX_REGRESSION (a direct regression the fix created — previous_issue_id an empty string, fix_ref required) / NEWLY_EXPOSED_BY_FIX (a problem not visible in the previous round, first exposed by the fix — previous_issue_id an empty string, fix_ref required). $REVIEW_FIX_REF_RULE. The fix_ref path MUST equal one line of $fix_files exactly; if it points at $fix_diff itself or a line number inside it, the runner rejects the output. Do NOT raise separate problems that were already visible in the previous round. Drop resolved issues. Do NOT re-raise a REJECTed issue unless there is a new evidence location."
   fi
   [ "$rr_linked" = 0 ] || prev_context="$prev_context $(review_resolution_context "$ATTEMPT_DIR" "$round")"
   [ "$rr_carried" = 0 ] || prev_context="$prev_context $(review_resolution_carry_context "$ATTEMPT_DIR")"
 
-  # 참조 블록: 같은 attempt 의 수용된 세션에 이미 실은 블록(key·sha 같음)은 생략한다. 기록은 세션 수용 뒤에만 그 세션 key 에 합쳐진다(거부된 출력의 블록은 남지 않는다)
-  # 생략은 기록의 실제 세션 ID 가 지금 확정된 세션과 같고, 기록의 호출이 원장의 마지막 수용 호출과 같고, 그 기록 이후 압축이 없었다고 확인된(compaction false) 블록만 — 압축·불명·다른 대화면 전문을 싣는다.
-  # 판정은 수용 시점에 남긴 기록과 확정된 세션 원장만 읽는다(이번 라운드의 원문 로그를 보지 않는다) — native 재실행 pass 가 요청 발행 때와 같은 프롬프트를 렌더링해야 한다.
-  ref_record="$ATTEMPT_DIR/reference-delivered.json"
-  ref_blocks="$(reference_blocks_json)" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
-  ref_keys="$(jq -c '[.blocks[] | {key, sha}]' <<< "$ref_blocks")" || { echo "[FAIL] 참조 블록 지문 계산 실패" >&2; exit 1; }
-  ref_omit='[]'; ref_base=""
-  if [ -f "$ref_record" ] && ref_sid="$(session_identity "reviewer-a$attempt_tag")" && ref_accepted="$(session_last_accepted_label "reviewer-a$attempt_tag")"; then
-    ref_base="$(jq -r --arg k "reviewer-a$attempt_tag" --arg sid "$ref_sid" --arg acc "$ref_accepted" '
-        (.sessions[$k] // null) | if type == "object" and .session_id == $sid and .call == $acc and .compaction == "false" then .call else empty end' "$ref_record")" \
-      || { echo "[FAIL] 참조 전달 기록 읽기 실패: $ref_record" >&2; exit 1; }
-    [ -z "$ref_base" ] || ref_omit="$(jq -c --arg k "reviewer-a$attempt_tag" '.sessions[$k].blocks // []' "$ref_record")" \
-      || { echo "[FAIL] 참조 전달 기록 읽기 실패: $ref_record" >&2; exit 1; }
-  fi
-  reviewer_reference="$(reference_code_render "$ref_blocks" "$ref_omit")" || { echo "[FAIL] 참조 코드 로드 실패" >&2; exit 1; }
-  # 리뷰어의 계약 입력(설계 4.12): 전체 IMPL 계약 + scope=design·impl 사용자 결정 TOON 한 번 — Markdown 문서 경로를 주지 않는다
-  feature_contract_block="$(contract_feature_payload reviewer)" || { echo "[FAIL] [FEATURE CONTRACT] payload 를 만들 수 없다(정본 $CONTRACT_FILE)" >&2; exit 1; }
-  reviewer_prompt="$(REFERENCE_CODE="$reviewer_reference" DIFF_FILE="$diff_file" STATUS_FILE="$status_file" WORK_DIR="$WORK_DIR" \
+  reviewer_prompt="$(REFERENCE_CODE="$reviewer_reference" ROLE_RULES="$review_slot_ROLE_RULES" DIFF_FILE="$diff_file" STATUS_FILE="$status_file" WORK_DIR="$WORK_DIR" \
        WORKER_RESULT="$WORK_DIR/worker-result.json" PREV_CONTEXT="$prev_context" REVIEWER_CONTRACT_VERSION="$REVIEWER_CONTRACT_VERSION" CONVENTIONS_FILE="$CONVENTIONS_REF" \
-       FEATURE_CONTRACT="[FEATURE CONTRACT]
-$feature_contract_block
-[/FEATURE CONTRACT]" \
-      render_prompt "$SKILL_DIR/prompts/reviewer.md" '${REFERENCE_CODE} ${FEATURE_CONTRACT} ${DIFF_FILE} ${STATUS_FILE} ${WORK_DIR} ${WORKER_RESULT} ${PREV_CONTEXT} ${REVIEWER_CONTRACT_VERSION} ${CONVENTIONS_FILE}')"
+       FEATURE_CONTRACT="$review_contract" \
+      render_prompt "$SKILL_DIR/prompts/reviewer.md" '${REFERENCE_CODE} ${ROLE_RULES} ${FEATURE_CONTRACT} ${DIFF_FILE} ${STATUS_FILE} ${WORK_DIR} ${WORKER_RESULT} ${PREV_CONTEXT} ${REVIEWER_CONTRACT_VERSION} ${CONVENTIONS_FILE}')"
+  # 리뷰어 usage 행의 전달 기록(DEC-011): 블록별 모드·바이트(bytes 는 토큰이 아니다)
+  review_delivery="$(jq -c --argjson p "$review_plan" --arg l "$review_label" --argjson a "$attempt" --argjson r "$round" --arg rr "$review_rerun" \
+      --argjson pb "$(printf '%s%s' "$reviewer_prompt" "$review_conv" | LC_ALL=C wc -c | tr -d ' ')" '
+      (if $p.base == null then "no reusable accepted delivery record" else "not delivered on accepted call \($p.base)" end) as $why
+      | {call:{label:$l, attempt:$a, round:$r, native_resume_pass:($rr == "1")},
+         blocks:([.[] | . as $b | {kind, key, sha, bytes:(.text | utf8bytelength)}
+                   + (if any($p.omit[]; .kind == $b.kind and .key == $b.key and .sha == $b.sha) then {mode:"omitted", reason:"same content delivered on accepted call \($p.base)"}
+                      elif any($p.changed[]; .kind == $b.kind and .key == $b.key) then {mode:"changed", reason:"content differs from accepted call \($p.base)"}
+                      else {mode:"full", reason:$why} end)]
+                 + [$p.withdrawn[] | {kind, key, sha:null, bytes:null, mode:"removed", reason:"no longer present since accepted call \($p.base)"}]),
+         prompt_bytes:$pb}' <<< "$review_blocks")" || { echo "[FAIL] 리뷰어 전달 기록 구성 실패" >&2; exit 1; }
   # 리뷰어 CLI 는 REVIEWER_MODEL 로 라우팅. 결과 JSON 은 $review, 원문은 $review.raw(claude) / $review.events.jsonl + $review.stderr.log(codex).
   if [ "$reuse_review" = 1 ]; then
     echo "--- 리뷰어 호출 생략: 저장된 출력 재사용 ($review, invocation $(invalid_review_field '.invocation_id')) ---"
   else
     # native Agent: 1차는 요청 발행 후 exit 42, 재실행 pass 는 캡처된 결과를 물질화해 돌아온다. 요청 발행 뒤 리뷰 입력(승인 지문·계약 문서)이 바뀌었으면 브리지가 불수용한다.
-    NATIVE_INPUT_FP="$review_fingerprint|$(printf '%s' "$review_docs" | sha256_stdin)"
-    { if [ -f "$ref_record" ]; then cat "$ref_record"; else printf '{}'; fi; } \
-      | jq --arg l "impl-review-a$attempt_tag-round-$tag" --argjson b "$ref_keys" --argjson o "$ref_omit" --arg base "$ref_base" '
-          .version = 2 | .sessions = (.sessions // {})
-          | .calls[$l] = [$b[] | select(. as $x | any($o[]; .key == $x.key and .sha == $x.sha) | not)]
-          | .bases[$l] = (if $base == "" then null else $base end)' > "$ref_record.tmp" \
-      && mv "$ref_record.tmp" "$ref_record" || { echo "[FAIL] 참조 전달 기록 실패: $ref_record" >&2; exit 1; }
-    # G3: 호출 전 정본 sha·원장. native 재실행 pass 에서는 요청 발행 때 저장한 값을 쓴다.
-    if native_resume_active REVIEWER "impl-review-a$attempt_tag-round-$tag"; then
+    NATIVE_INPUT_FP="$review_fingerprint|$(printf '%s' "$review_docs" | sha256_stdin)|$(printf '%s' "$review_copies_state" | sha256_stdin)"
+    NATIVE_INPUT_FP_DETAIL="$(sed -n 's/^\(.\{12\}\).*:missing$/\1/p' <<< "$review_copies_state" | tr '\n' ' ')"
+    [ -z "$NATIVE_INPUT_FP_DETAIL" ] || NATIVE_INPUT_FP_DETAIL="생략한 블록의 사본이 없거나 바뀜: ${NATIVE_INPUT_FP_DETAIL% }"
+    # G3: 호출 전 정본 sha·원장. native 재실행 pass 에서는 요청 발행 때 저장한 값을 쓴다. 전달 기록의 calls 는 발행 pass 에서만 쓴다.
+    if [ "$review_rerun" = 1 ]; then
       reviewer_guard_before="$(native_pre_get contract_guard_before)" || { echo "[FAIL] 리뷰어 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }
     else
+      delivery_record_issue "$ref_record" "$review_label" "reviewer-a$attempt_tag" "$review_plan" "$review_blocks" \
+        || { echo "[FAIL] 리뷰어 전달 기록 실패: $ref_record" >&2; exit 1; }
       reviewer_guard_before="$(contract_guard_snapshot)"
-      native_pre_begin REVIEWER && native_pre_put contract_guard_before "$reviewer_guard_before" || { echo "[FAIL] 리뷰어 호출 전 상태 기록 실패" >&2; exit 1; }
+      native_pre_begin REVIEWER && native_pre_put contract_guard_before "$reviewer_guard_before" && native_pre_put delivery_plan "$review_plan" \
+        || { echo "[FAIL] 리뷰어 호출 전 상태 기록 실패" >&2; exit 1; }
     fi
-    run_readonly_json_role REVIEWER "reviewer-a$attempt_tag" "impl-review-a$attempt_tag-round-$tag" "$SCHEMA_FILE" "$review" "$reviewer_prompt" "$PROJECT_CONVENTIONS" \
+    USAGE_DELIVERY_JSON="$review_delivery"
+    run_readonly_json_role REVIEWER "reviewer-a$attempt_tag" "$review_label" "$SCHEMA_FILE" "$review" "$reviewer_prompt" "$review_conv" \
       || exit 1
-    NATIVE_INPUT_FP=""
+    USAGE_DELIVERY_JSON=""
+    NATIVE_INPUT_FP=""; NATIVE_INPUT_FP_DETAIL=""
     contract_guard_stop "리뷰어 attempt $attempt round $round" "$reviewer_guard_before"
   fi
   # 출력 계약 검사: 스키마 → 버전 → origin/ref → verdict 일관성. 위반은 '재리뷰 예약'이 아니라 REVIEW_OUTPUT_INVALID 다 —
@@ -719,16 +773,9 @@ $feature_contract_block
   if [ -f "$ref_record" ] && jq -e --arg l "impl-review-a$attempt_tag-round-$tag" '.calls | has($l)' "$ref_record" >/dev/null 2>&1; then
     ref_sid="$(session_identity "reviewer-a$attempt_tag")" || ref_sid=""
     ref_compaction="$(readonly_role_compaction_state REVIEWER "$review" "reviewer-a$attempt_tag")"
-    jq --arg k "reviewer-a$attempt_tag" --arg l "impl-review-a$attempt_tag-round-$tag" --arg sid "$ref_sid" --arg comp "$ref_compaction" '
-        .version = 2
-        | (.sessions[$k] // null) as $prev
-        | (if ($prev | type) == "object" and $prev.session_id == $sid and $prev.compaction == "false" and (.bases[$l] // null) == $prev.call then ($prev.blocks // []) else [] end) as $kept
-        | .sessions[$k] = {session_id:(if $sid == "" then null else $sid end), compaction:$comp, call:$l,
-            blocks:(if $sid == "" or $comp != "false" then []
-                    else reduce .calls[$l][] as $c ($kept; if any(.[]; .key == $c.key) then map(if .key == $c.key then $c else . end) else . + [$c] end) end)}' \
-      "$ref_record" > "$ref_record.tmp" \
-      && mv "$ref_record.tmp" "$ref_record" || { echo "[FAIL] 참조 전달 기록 실패: $ref_record" >&2; exit 1; }
-    echo "참조 전달 기록: 세션 ${ref_sid:-불명} · 압축 $ref_compaction$([ "$ref_compaction" = false ] && [ -n "$ref_sid" ] || printf ' — 다음 라운드는 참조 전문을 싣는다')"
+    delivery_record_accept "$ref_record" "reviewer-a$attempt_tag" "impl-review-a$attempt_tag-round-$tag" "$ref_compaction" "" \
+      || { echo "[FAIL] 참조 전달 기록 실패: $ref_record" >&2; exit 1; }
+    echo "리뷰어 전달 기록: 세션 ${ref_sid:-불명} · 압축 $ref_compaction$([ "$ref_compaction" = false ] && [ -n "$ref_sid" ] || printf ' — 다음 라운드는 계약·지시·참조 전문을 싣는다')"
   fi
 
   # 승인은 verdict 와 issues 가 일치할 때만 인정 (조건부 스키마는 validate_review_output 이 강제) — 저장된 출력을 재사용한 경우에도

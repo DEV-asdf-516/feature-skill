@@ -16,7 +16,7 @@
 #   P4. 수정자 실행 중 계약 정본·사용자 결정·리뷰 JSON 변경, 수정자 disposition 파일의 계약 위반(이번 리뷰에 없는 id·enum 밖·중복·필드) → NATIVE_STALE_REQUEST.
 #       정상 판정(ACCEPT/REJECT/DEFER)·판정 없음은 수용되고 원장에 DISPOSITION 으로 붙는다.
 # 계약 fixture: unit 01-core(IMP-001·DEC-001 — evidence src/a.txt:L1-L2, src/a.txt) — tests/contract-fixture.sh
-#   P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false) 과 기록의 Agent 불일치 → Round 2 참조 전문 / 전문 / 생략 / 전문, 전달 기록은 실제 Agent ID·압축 상태에 결속, 재실행 pass 수용.
+#   P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false) 과 기록의 Agent 불일치 → Round 2 참조 전문 / 전문 / 생략 / 전문, 전달 기록은 실제 Agent ID·압축 상태에 결속, 재실행 pass 수용.  재실행 전 기록·사본 소실(lost-record·lost-copy)에도 저장된 계획으로 같은 payload 수용.
 #   P9. R22(goal 71) — 워커 요청 PREPARED·RESULT_READY 위에 재합의가 필요한 결정 → NATIVE_PENDING_CONTRACT_STALE(요청 보존·재합의 우회 없음), 되돌리면 같은 요청이 이어짐.
 # R21(codex resume thread id·marker)은 이 변경이 건드리지 않는 codex 경로다 — tests/smoke-codex-resume.sh 가 그대로 본다.
 # =============================================================
@@ -185,9 +185,13 @@ SIM_SIDE="echo 'fixed by fixer' >> src/a.txt; $FIX_ACCEPT" sim_agent "수정했�
 run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P1/리뷰어 R2"
 [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "P1: 리뷰어 Round 2 가 같은 Agent 재개가 아님"
 # Round 2(같은 attempt 세션 RESUME): Round 1 이 실은 같은 지문의 블록은 생략 안내만 — 기록은 Round 1 세션 수용 뒤에 세션 key 로 합쳐졌다
-! grep -q '^--- src/a.txt:L1-L2 ' "$(req_get '.prompt_path')" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$(req_get '.prompt_path')" \
-  || fail "P1: 리뷰어 Round 2 payload 가 같은 블록을 생략 안내로 대신하지 않음"
-jq -e --arg sid "native:$reviewer_agent" '.sessions["reviewer-a01"] | .session_id == $sid and .compaction == "false" and (.blocks | map(.key)) == ["src/a.txt:L1-L2"]' .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null \
+pp="$(req_get '.prompt_path')"
+! grep -q '^--- src/a.txt:L1-L2 ' "$pp" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\}): .*\/delivered\/[0-9a-f]\{12\}\.txt$' "$pp" \
+  && grep -q '^- FEATURE_CONTRACT feature-contract (sha [0-9a-f]\{12\}): ' "$pp" && grep -q '^- ROLE_RULES reviewer.md (sha [0-9a-f]\{12\}): ' "$pp" \
+  && ! grep -qx '\[FEATURE CONTRACT\]' "$pp" && grep -qF 'Primary inputs (read these first)' "$pp" && grep -qF 'On-demand evidence' "$pp" \
+  || fail "P1: 리뷰어 Round 2 payload 가 같은 참조·계약·고정 지시를 생략 안내로 대신하지 않거나 종결 검토 입력이 없음"
+jq -e --arg sid "native:$reviewer_agent" '.sessions["reviewer-a01"] | .session_id == $sid and .compaction == "false" and ([.blocks[] | select(.kind == "REFERENCE") | .key]) == ["src/a.txt:L1-L2"]
+      and ([.blocks[] | .kind] | index("FEATURE_CONTRACT") != null and index("ROLE_RULES") != null)' .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null \
   || fail "P1: reference-delivered.json 의 세션 기록에 Round 1 블록이 없음: $(cat .agent-work/reviews/impl-attempt-01/reference-delivered.json)"
 grep -q '수정자 호출 중 작업 트리 변경 흔적 감지' "$TMP/run.log" && fail "P1: 수정자의 native 재실행 pass 가 '호출 중 죽음'으로 오판됨"
 sim_agent "$APPROVE_JSON" || fail "P1: 리뷰어 R2 dispatch 실패"
@@ -232,16 +236,16 @@ pass "P2. R20 — native 리뷰어의 계약 위반 출력 → REVIEW_OUTPUT_INV
 
 # ================= P7. 리뷰어 Round 1 의 압축 관측(true / 캡처에 없음 / false)에 따른 Round 2 참조 전달 =================
 # 판정은 Round 1 수용 때 남긴 기록과 확정된 세션 원장으로만 한다 — Round 2 는 재실행 pass 에서 요청 발행 때와 같은 프롬프트로 수용돼야 한다(NATIVE_STALE_REQUEST 없음).
-for mode in true missing false other-session stale-call; do
+for mode in true missing false other-session stale-call lost-record lost-copy; do
   to_reviewer_r1 "P7/$mode"
   SIM_COMPACT="$([ "$mode" != true ] || echo 1)" sim_agent "$(issue FIX_CODE CONTRACT_VIOLATION "" "[]")" || fail "P7/$mode: 리뷰어 R1 dispatch 실패"; reviewer_agent="$SIM_LAST_AGENT"
   cap=".agent-work/native-agent/results/$(req_get '.request_id').capture.json"
   jq -e --argjson c "$([ "$mode" = true ] && echo true || echo false)" '.compaction_observed == $c' "$cap" >/dev/null || fail "P7/$mode: 캡처의 compaction_observed 전제가 다름: $(jq -c '.compaction_observed' "$cap")"
   if [ "$mode" = missing ]; then jq 'del(.compaction_observed)' "$cap" > "$cap.tmp" && mv "$cap.tmp" "$cap"; fi
   run; expect_req FIXER "|impl-fix-a01-round-01" NEW "P7/$mode/수정자"
-  want="$mode"; [ "$mode" != missing ] || want=unknown; case "$mode" in other-session|stale-call) want=false;; esac
+  want="$mode"; [ "$mode" != missing ] || want=unknown; case "$mode" in other-session|stale-call|lost-record|lost-copy) want=false;; esac
   jq -e --arg sid "native:$reviewer_agent" --arg c "$want" '.sessions["reviewer-a01"] | .session_id == $sid and .compaction == $c
-      and (.blocks | map(.key)) == (if $c == "false" then ["src/a.txt:L1-L2"] else [] end)' .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null \
+      and ([.blocks[] | select(.kind == "REFERENCE") | .key]) == (if $c == "false" then ["src/a.txt:L1-L2"] else [] end)' .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null \
     || fail "P7/$mode: 참조 전달 기록이 다름(기대 Agent $reviewer_agent, 압축 $want): $(jq -c '.sessions' .agent-work/reviews/impl-attempt-01/reference-delivered.json)"
   # other-session: 기록이 다른 대화(같은 key 에 결속된 이전 Agent)의 것이면 압축이 없었어도 생략하지 않는다
   if [ "$mode" = other-session ]; then rec=.agent-work/reviews/impl-attempt-01/reference-delivered.json; jq '.sessions["reviewer-a01"].session_id = "native:agent-previous"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"; fi
@@ -251,16 +255,30 @@ for mode in true missing false other-session stale-call; do
   run; expect_req REVIEWER "|impl-review-a01-round-02" RESUME "P7/$mode/리뷰어 R2"
   [ "$(req_get '.resume_agent_id')" = "$reviewer_agent" ] || fail "P7/$mode: 리뷰어 Round 2 가 같은 Agent 재개가 아님"
   pp="$(req_get '.prompt_path')"
-  if [ "$mode" = false ]; then
-    ! grep -q '^--- src/a.txt:L1-L2 ' "$pp" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$pp" || fail "P7/false: 압축 없음이 확인됐는데 Round 2 가 같은 블록을 다시 실음"
+  if [ "$mode" = false ] || [ "$mode" = lost-record ] || [ "$mode" = lost-copy ]; then
+    ! grep -q '^--- src/a.txt:L1-L2 ' "$pp" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\}): .*\/delivered\/[0-9a-f]\{12\}\.txt$' "$pp" && grep -q '^- FEATURE_CONTRACT feature-contract (sha ' "$pp" \
+      || fail "P7/$mode: 압축 없음이 확인됐는데 Round 2 가 같은 블록을 다시 실음"
+    # AC-016: 재실행 pass 전에 기록이 사라져도 발행 때 저장한 계획으로 같은 payload 를 렌더링해 수용한다.
+    # 생략한 블록의 사본이 사라지면 리뷰어가 그 블록을 복원할 근거가 없었으므로 불수용(NATIVE_STALE_REQUEST)이다 — 기록 유실과 증거 유실은 다르다
+    rec=.agent-work/reviews/impl-attempt-01/reference-delivered.json
+    [ "$mode" != lost-record ] || rm -f "$rec"
+    [ "$mode" != lost-copy ] || rm -f .agent-work/delivered/"$(grep '^- FEATURE_CONTRACT feature-contract (sha ' "$pp" | sed 's/.*(sha \([0-9a-f]*\)).*/\1/')".txt
   else
     grep -q '^--- src/a.txt:L1-L2 \[cited: src/a.txt:L1-L2\]' "$pp" && ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$pp" || fail "P7/$mode: 압축·불명인데 Round 2 가 참조 전문을 싣지 않음"
   fi
   sim_agent "$APPROVE_JSON" || fail "P7/$mode: 리뷰어 R2 dispatch 실패"
+  if [ "$mode" = lost-copy ]; then
+    run; [ "$RC" != 0 ] && grep -qF 'NATIVE_RESULT_REJECTED(NATIVE_STALE_REQUEST)' "$TMP/run.log" && grep -qF '생략한 블록의 사본이 없거나 바뀜' "$TMP/run.log" \
+      && [ ! -e .agent-work/approved.fingerprint ] || fail "P7/lost-copy: 생략한 계약 사본이 사라졌는데 Round 2 를 수용함 (rc $RC): $(tail -3 "$TMP/run.log")"
+    continue
+  fi
   run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "P7/$mode: Round 2 가 재실행 pass 에서 수용되지 않음 (rc $RC, $(status) / $(reason))"
   ! grep -q 'NATIVE_STALE_REQUEST' "$TMP/run.log" || fail "P7/$mode: 재실행 pass 가 다른 프롬프트를 렌더링함(NATIVE_STALE_REQUEST)"
+  if [ "$mode" = lost-record ]; then
+    [ ! -f "$rec" ] || ! jq -e '.sessions["reviewer-a01"].call == "impl-review-a01-round-02"' "$rec" >/dev/null || fail "P7/lost-record: 발행 기록이 사라졌는데 Round 2 블록을 수용 기록에 올림"
+  fi
 done
-pass "P7. 리뷰어 R1 압축 true·캡처에 없음·기록이 다른 Agent 의 것·기록의 호출이 마지막 수용 호출과 다름 → R2 참조 전문 / false → 생략 안내, 기록은 실제 Agent ID 와 압축 상태에 결속, R2 는 재실행 pass 에서 그대로 수용"
+pass "P7. 리뷰어 R1 압축 true·캡처에 없음·기록이 다른 Agent 의 것·기록의 호출이 마지막 수용 호출과 다름 → R2 참조 전문 / false → 생략 안내, 기록은 실제 Agent ID 와 압축 상태에 결속, R2 는 재실행 pass 에서 그대로 수용, 재실행 전 기록 소실에도 같은 payload 로 수용하고 발행 기록 없는 블록은 올리지 않음, 생략 사본 소실은 불수용"
 
 
 # ================= P4. 수정자 실행 중 계약 입력·판정 파일 변경 =================

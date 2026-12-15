@@ -205,7 +205,8 @@ def main():
     for case in sorted(RCASES.glob('case-*')):
         if (case / 'prev-review.json').is_file():
             assert json.loads((case / 'prev-review.json').read_text())['schema_version'] == review_schema['properties']['schema_version']['enum'][0], case
-    reviewer = (ROOT / '.claude/skills/feature/prompts/reviewer.md').read_text()
+    # 리뷰어 지시 전체 = 라운드 템플릿 + 고정 지시(prompts/role-rules/reviewer.md — 같은 세션에서는 한 번만 전달된다)
+    reviewer = (ROOT / '.claude/skills/feature/prompts/reviewer.md').read_text() + (ROOT / '.claude/skills/feature/prompts/role-rules/reviewer.md').read_text()
     assert 'Rules on reusing existing computation · judgment results' in reviewer and 'user escalation' in reviewer and 'document author' not in reviewer
     # 리뷰어·워커 사례 계약: 구조 위반은 모델 전에 막히므로 모든 계약이 사례 기준선(base/) 기준 검사를 통과해야 한다
     for cases_dir, fid in ((RCASES, 'reviewer-case'), (ROOT / 'tests/worker-cases', 'worker-case')):

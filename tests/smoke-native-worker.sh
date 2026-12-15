@@ -147,24 +147,25 @@ run; expect_req 01-intake test-fix-01 RESUME "G2-1/test-fix"
 p="$(req_get '.prompt_path')"
 ! grep -q '\[RULES RECHECK' "$p" && ! grep -q '\[CONTEXT OMITTED' "$p" && ctx_block "$p" | grep -q '"completed_units"' \
   || fail "G2-1: test-fix-01 payload 가 규칙 short·문맥 전문이 아님: $(ctx_block "$p")"
-grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: short — 같은 작업 단위의 후속 턴' "$TMP/run.log" \
-  && grep -q '워커 문맥 전달 (unit 01-intake) \[test-fix-01\]: full — 같은 작업 단위 — 직전 턴에 전달한 문맥과 같음 — 후보(same [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
-  || fail "G2-1: 규칙·문맥 전달 로그가 short·full(same 후보가 작지 않음)이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
+grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: omitted — ' "$TMP/run.log" && grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$p" \
+  && grep -q '워커 문맥 전달 (unit 01-intake) \[test-fix-01\]: full — 수용 호출에 전달한 문맥과 같음 — 후보(same [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
+  || fail "G2-1: 규칙·문맥 전달 로그가 omitted·full(same 후보가 작지 않음)이 아님: $(grep '워커 규칙 전달\|워커 문맥 전달' "$TMP/run.log")"
 [ "$(req_count)" = 2 ] || fail "G2-1: 자식 요청 수가 사례 D 와 다름($(req_count))"
 # 크기 비교의 전문은 실제로 보낼 compact 블록이다 — 사유의 전문 bytes == delivery.context.bytes == payload 문맥 블록 bytes == jq -c 바이트
 g2_compact_b="$(jq -c . .agent-work/implementation-context.json | tr -d '\n' | LC_ALL=C wc -c | tr -d ' ')"
 [ "$(printf '%s' "$(ctx_block "$p")" | LC_ALL=C wc -c | tr -d ' ')" = "$g2_compact_b" ] \
   && [ "$(req_get '.pre_state.delivery' | jq -r '.context | [.mode, .bytes, (.reason | capture("전문\\((?<n>[0-9]+) bytes\\)보다").n)] | join(",")')" = "full,$g2_compact_b,$g2_compact_b" ] \
   || fail "G2-1: same 후보와 비교한 전문 bytes·delivery.context.bytes 가 compact 블록 bytes($g2_compact_b)가 아님: $(req_get '.pre_state.delivery' | jq -c '.context')"
-# G2-2(V2·V7·V12): 수용 뒤 unit 02 는 규칙 full(작업 단위 변경) + 문맥 delta 후보 → 전문이 더 작아 전문 — 전문의 facts == canonical(같은 키 교체·remove 반영)
+# G2-2(V2·V7·V12): 수용 뒤 unit 02 는 규칙 생략(같은 수용 세션·압축 없음) + 문맥 delta 후보 → 전문이 더 작아 전문 — 전문의 facts == canonical(같은 키 교체·remove 반영)
 SIM_SIDE='echo "fix 01" >> src/u01.txt' sim_agent "$G2_F01" || fail "G2-2: test-fix dispatch 실패"
 run; expect_req 02-drop worker RESUME "G2-2"
 p="$(req_get '.prompt_path')"
-grep -q '^\[RULES RECHECK — rules resent: work unit changed' "$p" && ! grep -q '\[CONTEXT DELTA\]' "$p" \
-  && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 새 작업 단위 — 문맥 사슬 snapshot 대비 변화분 — 후보(delta [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
-  || fail "G2-2: unit 02 payload 가 규칙 full + 문맥 전문(delta 후보가 작지 않음)이 아님: $(ctx_block "$p")"
+grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$p" && ! grep -q '\[RULES RECHECK' "$p" && ! grep -q '\[CONTEXT DELTA\]' "$p" \
+  && grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: omitted — ' "$TMP/run.log" \
+  && grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 새 작업 단위 — 수용 호출의 문맥 사본 대비 변화분 — 후보(delta [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
+  || fail "G2-2: unit 02 payload 가 규칙 생략(같은 수용 세션) + 문맥 전문(delta 후보가 작지 않음)이 아님: $(ctx_block "$p")"
 hangul_free "$(sed -n '/^FEATURE-NATIVE-REQUEST /,/^\[\/FEATURE-NATIVE-REQUEST\]$/p' "$p")" && hangul_free "$(sed -n '/^\[OUTPUT CONTRACT\]$/,/^\[\/OUTPUT CONTRACT\]$/p' "$p")" \
-  && hangul_free "$(grep -A1 '^\[RULES RECHECK — ' "$p")" && hangul_free "$(grep '^(The \[CORE RULES\]' "$p")" \
+  && hangul_free "$(grep -A3 '^\[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$p")" && hangul_free "$(grep '^(The \[CORE RULES\]' "$p")" \
   && hangul_free "$(sed -n '/^\[UNIT TURN\]$/,/^\[\/CHANGED CONTRACT\]$/p' "$p")" && [ -n "$(grep '^\[UNIT TURN\]$' "$p")" ] \
   || fail "G2-2: native wrapper·OUTPUT CONTRACT·규칙 재확인·[UNIT TURN]·[CHANGED CONTRACT] 블록에 한글이 남음"
 g2_full="$(ctx_block "$p" | jq -Sc '.facts')"
@@ -182,7 +183,7 @@ g2_full="$(ctx_block "$p" | jq -Sc '.facts')"
 # delivery.context 는 실제로 보낸 모드다(test-fix-01 은 same 후보가 작지 않아 full)
 [ "$(jq -sc '[.[] | select(.role == "WORKER") | [.backend, (.prompt_bytes > 0), .delivery.call.stage, .delivery.call.reason, .delivery.call.attempt, .delivery.call.native_resume_pass,
     .delivery.rules.mode, .delivery.context.mode, .delivery.reference.mode, (.delivery.context.bytes > 0), (.prompt_bytes > .delivery.prompt_bytes)]]' .agent-work/usage.jsonl)" \
-  = '[["claude_native",true,"worker","unit_implement",1,true,"full","full","none",true,true],["claude_native",true,"test-fix-01","unit_test_fix",1,true,"short","full","none",true,true]]' ] \
+  = '[["claude_native",true,"worker","unit_implement",1,true,"full","full","none",true,true],["claude_native",true,"test-fix-01","unit_test_fix",1,true,"omitted","full","none",true,true]]' ] \
   || fail "G0: 워커 행의 backend·prompt_bytes·delivery 가 다름: $(jq -sc '[.[] | select(.role == "WORKER") | {backend, prompt_bytes, delivery}]' .agent-work/usage.jsonl)"
 [ "$(jq -sc '[.[] | select(.role == "WORKER") | .delivery.context | [(.reason | test("후보\\(same [0-9]+ bytes\\)가 전문\\([0-9]+ bytes\\)보다 작지 않아 전문$")), .base_sha]][1]' .agent-work/usage.jsonl)" = '[true,null]' ] \
   || fail "G0: test-fix-01 행의 delivery.context 사유·base_sha 가 실제로 보낸 전문을 기록하지 않음: $(jq -sc '[.[] | select(.role == "WORKER") | .delivery.context]' .agent-work/usage.jsonl)"
@@ -205,7 +206,7 @@ SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$G2L_W02" || fail "G2-L: u
 run; expect_req 02-drop test-fix-01 RESUME "G2-L/test-fix"
 p="$(req_get '.prompt_path')"
 ctx_block "$p" | head -1 | grep -q '^\[CONTEXT OMITTED — same as previous turn\] snapshot [0-9a-f]\{12\}$' && ! ctx_block "$p" | grep -q '"completed_units"' \
-  && grep -q '워커 문맥 전달 (unit 02-drop) \[test-fix-01\]: same — 같은 작업 단위 — 직전 턴에 전달한 문맥과 같음, [0-9]* bytes$' "$TMP/run.log" \
+  && grep -q '워커 문맥 전달 (unit 02-drop) \[test-fix-01\]: same — 수용 호출에 전달한 문맥과 같음, [0-9]* bytes$' "$TMP/run.log" \
   || fail "G2-L: 큰 문맥의 같은 unit test-fix 가 same 이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
 hangul_free "$(ctx_block "$p" | head -2)" || fail "G2-L: 문맥 same 머리에 한글이 남음: $(ctx_block "$p" | head -2)"
 [ "$(req_get '.pre_state.delivery' | jq -r '.context.bytes')" = "$(printf '%s' "$(ctx_block "$p")" | LC_ALL=C wc -c | tr -d ' ')" ] \
@@ -215,7 +216,7 @@ SIM_SIDE='echo "fix 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "G2-L: te
 run; expect_req 03-reassign worker RESUME "G2-L/unit03"
 p="$(req_get '.prompt_path')"
 ctx_block "$p" | head -1 | grep -q '^\[CONTEXT DELTA\] base ' && ! ctx_block "$p" | grep -qF "$g2l_big" \
-  && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: delta — 새 작업 단위 — 문맥 사슬 snapshot 대비 변화분, [0-9]* bytes$' "$TMP/run.log" \
+  && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: delta — 새 작업 단위 — 수용 호출의 문맥 사본 대비 변화분, [0-9]* bytes$' "$TMP/run.log" \
   || fail "G2-L: 큰 문맥의 다음 unit 이 delta 가 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
 hangul_free "$(ctx_block "$p" | head -2)" || fail "G2-L: 문맥 delta 머리에 한글이 남음: $(ctx_block "$p" | head -2)"
 [ "$(req_get '.pre_state.delivery' | jq -r '.context.bytes')" = "$(printf '%s' "$(ctx_block "$p")" | LC_ALL=C wc -c | tr -d ' ')" ] \
@@ -247,14 +248,14 @@ for g2_next in test-fix next-unit; do
     run
     if [ "$g2_next" = test-fix ]; then
       expect_req 01-intake test-fix-01 RESUME "$g2"
-      grep -q '^\[RULES RECHECK — rules resent: context compaction observed in the previous worker call' "$(req_get '.prompt_path')" \
-        || fail "$g2: test-fix 에 규칙 원문(압축 관측)이 재전달되지 않음"
-      g2_log='워커 문맥 전달 (unit 01-intake) \[test-fix-01\]: full — 직전 워커 호출에서 컨텍스트 압축 관측'
+      ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$(req_get '.prompt_path')" && grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: full — ' "$TMP/run.log" \
+        || fail "$g2: test-fix 에 규칙 원문(압축 true·불명)이 재전달되지 않음"
+      g2_log='워커 문맥 전달 (unit 01-intake) \[test-fix-01\]: full — 재사용할 수용 전달 기록 없음'
     else
       expect_req 02-drop worker RESUME "$g2"
       [ ! -e .agent-work/worker-handoff.json ] || fail "$g2: 픽스처 — 압축 사례에서 세션이 교체됨"
-      grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "$g2: 다음 unit 의 규칙 사유가 작업 단위 변경이 아님"
-      g2_log='워커 문맥 전달 (unit 02-drop) \[worker\]: full — 직전 워커 호출에서 컨텍스트 압축 관측'
+      ! grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$(req_get '.prompt_path')" && grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: full — ' "$TMP/run.log" || fail "$g2: 압축 true·불명 뒤 다음 unit 이 규칙 전문을 받지 않음"
+      g2_log='워커 문맥 전달 (unit 02-drop) \[worker\]: full — 재사용할 수용 전달 기록 없음'
     fi
     p="$(req_get '.prompt_path')"
     ! grep -q '\[CONTEXT DELTA\]\|\[CONTEXT OMITTED' "$p" && ctx_block "$p" | grep -q '"completed_units"' || fail "$g2: 문맥이 전문이 아님: $(ctx_block "$p")"
@@ -280,7 +281,7 @@ jq --argjson e1 "$(g3_ev docs/ref.txt:L1-L3 docs/ref.txt:L20-L22 docs/ref.txt:L3
 reset_tree; contract_accept_file "$TMP/contract.g3.json"
 consensus_pass
 refs_of() { grep -o '^--- [^ ]* \[cited' "$1" | sed 's/^--- //; s/ \[cited$//' | paste -sd' ' -; }   # payload 에 본문이 실린 블록 key(순서대로)
-omits_of() { sed -n '/^\[BLOCKS ALREADY DELIVERED IN THIS SESSION/,/^$/p' "$1" | grep '^- ' | sed 's/^- //; s/ (sha [0-9a-f]*)$//' | paste -sd' ' -; }
+omits_of() { sed -n '/^\[BLOCKS ALREADY DELIVERED IN THIS SESSION.*read the copy listed next to each block/,/^$/p' "$1" | grep '^- ' | grep '/delivered/[0-9a-f]\{12\}\.txt$' | sed 's/^- //; s/ (sha [0-9a-f]*): .*$//' | paste -sd' ' -; }
 reset_tree; touch "$MOCK_STATE/fail-test-01" "$MOCK_STATE/fail-test-02"
 run; expect_req 01-intake worker NEW "G3/unit01"
 p="$(req_get '.prompt_path')"
@@ -293,7 +294,7 @@ p="$(req_get '.prompt_path')"
 [ -z "$(refs_of "$p")" ] && [ "$(omits_of "$p")" = "docs/ref.txt:L1-L3 docs/ref.txt:L20-L22 docs/ref.txt:L30-L33" ] || fail "G3: 같은 unit test-fix 가 생략 안내만이 아님: 본문 [$(refs_of "$p")] / 생략 [$(omits_of "$p")]"
 hangul_free "$(grep '^\[BLOCKS ALREADY DELIVERED IN THIS SESSION' "$p")" || fail "G3: 참조 생략 안내에 한글이 남음"
 SIM_SIDE='echo "fix 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "G3: test-fix dispatch 실패"
-# 블록을 싣지 않은 test-fix 를 수용한 뒤에도 사슬(known_after)이 이어진다 — 다른 Agent 프로세스가 아니라 러너 재실행 pass 가 복원한다
+# 블록을 싣지 않은 test-fix 를 수용한 뒤에도 생략이 이어진다 — 수용된 전달 기록(worker-delivered.json)의 세션 항목이 앞서 실은 블록을 유지한다
 run; expect_req 02-drop worker RESUME "G3/unit02"
 p="$(req_get '.prompt_path')"
 [ "$(refs_of "$p")" = "docs/ref.txt:L10-L12 docs/ref.txt:L32-L33 src/u02.txt:L1-L1" ] && [ "$(omits_of "$p")" = "docs/ref.txt:L20-L22" ] \
@@ -307,9 +308,9 @@ SIM_MID="$G2_COMPACT" SIM_SIDE='echo "fix 02" >> src/u02.txt' sim_agent "$DONE_J
 run; expect_req 03-reassign worker RESUME "G3/unit03(압축 관측 뒤)"
 p="$(req_get '.prompt_path')"
 [ "$(refs_of "$p")" = "docs/ref.txt:L1-L3" ] && [ -z "$(omits_of "$p")" ] || fail "G3: 압축 관측 뒤 호출이 후보 전체를 싣지 않음: 본문 [$(refs_of "$p")] / 생략 [$(omits_of "$p")]"
-[ "$(jq -sc '[.[] | select(.role == "WORKER") | .delivery.reference | [.mode, .reason, .omitted, (.known_after | length)]]' .agent-work/usage.jsonl)" \
-  = '[["full","fresh 세션 최초 턴",0,3],["omitted","확인 집합 대비 생략 3개",3,3],["partial","확인 집합 대비 생략 1개",1,6],["partial","확인 집합 대비 생략 3개",3,6]]' ] \
-  || fail "G3: 워커 행의 delivery.reference(mode·reason·omitted·known_after)가 다름: $(jq -sc '[.[] | select(.role == "WORKER") | .delivery.reference | del(.block_keys, .known_after)]' .agent-work/usage.jsonl)"
+[ "$(jq -sc '[.[] | select(.role == "WORKER") | .delivery.reference | [.mode, (.reason | sub("수용 호출 [^ ]+ 대비"; "수용 호출 대비")), .omitted]]' .agent-work/usage.jsonl)" \
+  = '[["full","fresh 세션 최초 턴",0],["omitted","수용 호출 대비 생략 3개",3],["partial","수용 호출 대비 생략 1개",1],["partial","수용 호출 대비 생략 3개",3]]' ] \
+  || fail "G3: 워커 행의 delivery.reference(mode·reason·omitted)가 다름: $(jq -sc '[.[] | select(.role == "WORKER") | .delivery.reference | del(.block_keys)]' .agent-work/usage.jsonl)"
 jq -se '[.[] | select(.role == "WORKER")][1].delivery.reference | .omitted_bytes > 0 and .bytes > 0 and .blocks == 3' .agent-work/usage.jsonl >/dev/null \
   || fail "G3: 생략 행의 omitted_bytes·bytes·blocks 가 다름"
 pass "G3. 참조 사슬 — unit 01 은 그 절 블록만, 같은 unit test-fix 는 생략 안내, 블록 없는 test-fix 수용 뒤에도 사슬 유지, unit 02 는 새 블록만(합쳐짐이 달라진 같은 인용은 다시), 바뀐 파일 블록은 다시, 압축 관측 뒤 전부"
@@ -409,4 +410,19 @@ done
 rm -f "$MOCK_STATE/ctx-inject"; cp "$TMP/test-01.orig" "$TMP/bin/test-01"
 pass "K. 문맥 파일 다중 JSON·빈 파일·손상·중복 key·2^53 이상 정수 → test-fix 워커 호출 전 env_error(새 요청·CLI 0회)"
 
-echo "[SMOKE OK] native worker (A·B·C·D·G2·G3·E·G7·K) — check-fix·review-gap 호출 지점은 tests/smoke-native-pipeline.sh"
+# ================= L. 생략한 블록의 사본이 재실행 pass 전에 사라짐 → 불수용 =================
+# 재실행 pass 는 프롬프트를 다시 조립하지 않는다 — 사본 상태를 입력 지문에 넣어, 생략 안내가 가리키던 사본이 없어졌으면 결과를 수용하지 않는다(기록 유실과 다르다)
+reset_tree; touch "$MOCK_STATE/fail-test-01"
+run; expect_req 01-intake worker NEW "L"
+SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "L: dispatch 실패"
+run; expect_req 01-intake test-fix-01 RESUME "L/test-fix"
+p="$(req_get '.prompt_path')"
+l_copy="$(grep -m1 '^- CORE_RULES .*(sha [0-9a-f]\{12\}): .*/delivered/[0-9a-f]\{12\}\.txt$' "$p" | sed 's/.*): //')"
+[ -n "$l_copy" ] && [ -f "$l_copy" ] || fail "L: test-fix-01 이 규칙을 생략하지 않았거나 사본이 없음: $(grep -A3 '^\[BLOCKS ALREADY DELIVERED' "$p")"
+rm -f "$l_copy"
+SIM_SIDE='echo "fix 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "L: test-fix dispatch 실패"
+run; [ "$RC" != 0 ] && grep -qF 'NATIVE_RESULT_REJECTED(NATIVE_STALE_REQUEST)' "$TMP/run.log" && grep -qF '생략한 블록의 사본이 없거나 바뀜' "$TMP/run.log" \
+  && [ ! -f .agent-work/units/01-intake/test-fix-01-result.json ] || fail "L: 생략한 규칙 사본이 사라졌는데 test-fix-01 결과를 수용함 (rc $RC): $(tail -3 "$TMP/run.log")"
+pass "L. 생략한 규칙 블록의 사본이 재실행 pass 전에 사라짐 → NATIVE_STALE_REQUEST 불수용"
+
+echo "[SMOKE OK] native worker (A·B·C·D·G2·G3·E·G7·K·L) — check-fix·review-gap 호출 지점은 tests/smoke-native-pipeline.sh"

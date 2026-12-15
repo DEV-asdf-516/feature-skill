@@ -389,14 +389,14 @@ log_codex_usage() { # label role model events_jsonl [exit_code] [invocation_id]
     }' >> "$WORK_DIR/usage.jsonl"
 }
 
-# usage 행 공통 필드(backend·effort·prompt_bytes, WORKER 면 delivery) — router 가 호출 직전에 만들어 지역 변수 USAGE_ROW_EXTRA_JSON 으로 둔다.
+# usage 행 공통 필드(backend·effort·prompt_bytes, WORKER·REVIEWER 면 delivery) — router 가 호출 직전에 만들어 지역 변수 USAGE_ROW_EXTRA_JSON 으로 둔다.
 # 여섯 기록 함수(claude CLI·codex exec·app server·native)는 그 값을 행 앞에 합친다(같은 키는 행 값이 이긴다). bytes 는 토큰이 아니다. 실패하면 {} (호출을 막지 않는다).
 usage_row_extra_json() { # ROLE effort prompt conventions
   local bytes=null
   if [ -n "$3" ] || [ -n "$4" ]; then bytes="$(printf '%s%s' "$3" "$4" | LC_ALL=C wc -c | tr -d ' ')"; fi
   jq -nc --arg b "$(role_backend "$1" 2>/dev/null)" --arg e "$2" --argjson pb "$bytes" --arg role "$1" --arg d "${USAGE_DELIVERY_JSON:-}" '
     {backend:(if $b == "" then null else $b end), effort:(if $e == "" then null else $e end), prompt_bytes:$pb}
-    + (if $role == "WORKER" and $d != "" then {delivery:($d | fromjson)} else {} end)' 2>/dev/null || printf '{}'
+    + (if ($role == "WORKER" or $role == "REVIEWER") and $d != "" then {delivery:($d | fromjson)} else {} end)' 2>/dev/null || printf '{}'
 }
 # usage 행 jq 정의 한 벌 — 쓰기 측 중복 검사(native)·usage_summary·사후 보고서가 같이 쓴다(따로 다시 정의하지 않는다). 끝은 ';' 라 뒤에 프로그램을 바로 붙인다.
 #   usage_obs_rank    : usage_observation_status 가 없거나 complete·transcript 2, partial 1, 그 밖 0

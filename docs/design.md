@@ -87,11 +87,15 @@
   - 추정값으로 판단하므로 실제 비용은 줄지 않을 수 있다.
 - 경계 재평가: unit 완료(done.json)와 경계 판단 사이에 러너가 중단되면, 다음 unit 을 시작할 때(그 unit 에서 세션이 아직 쓰이지 않았을 때) 직전 unit 의 증거로 같은 판단을 다시 한다. 기존 세션 전제(계약 지문, 그리고 요청 발행과 같은 native 원장 검사: 형식, 모델, effort, project_root, agent 정의 해시, 부모 세션)를 먼저 검증하고(원장을 은퇴시키는 교체 직전에도 같은 검사를 한다), 이관 기준 tree 는 직전 unit 완료 시점에 기록된 것(`units/<id>/done-tree.json`, 없으면 저널의 완료 기록)만 쓴다. 둘 다 없으면 교체하지 않는다.
 - native 교체는 `worker-session.json` 의 `rotations` 배열에 기록된다(세대, unit, Agent, 충족 사유, 임계치, 관측값, 경계 종류, 설정 출처 `thresholds_source`). claude CLI·codex 교체는 기록하지 않는다. 세 교체 설정의 출처(env/config/default)와 읽은 config.sh 경로는 교체 로그에도 남는다.
-- **워커 규칙 원문의 재전달 경계**: 같은 세션을 잇는 턴이라도 ① 러너 (재)실행 뒤 첫 워커 턴 ② 작업 단위가 바뀌는 턴(새 unit 의 첫 턴, unit → verify worker-fix / review-gap) ③ 직전 워커 호출의 이벤트 로그에서 컨텍스트 압축이 관측된 다음 턴에는 `core_rules.md` + 현재 worktree 의 `conventions.md` + `WORKER_SKILLS` 원문을 `[RULES RECHECK]` 블록으로 다시 싣는다(최초 턴의 블록을 모델 기억만으로 신뢰하지 않는다).
-  - 같은 unit 의 test-fix 반복 같은 그 밖의 턴은 짧은 필수 불변식 + 규칙 원문 경로만 받는다.
-  - handoff 뒤 fresh 세대는 종전대로 최초 턴 전문이다.
-  - 재전달은 프롬프트 본문일 뿐이다. 세션, 저널, handoff, 계약 지문, Shell 게이트의 의미는 바뀌지 않고, 규칙이 바뀌었다는 이유로 fresh 세션을 만들지 않는다(규칙 변경은 기존 `WORKER_SESSION_MISMATCH`/`UNIT_CONTRACT_IMPACT_REQUIRED` 게이트가 그대로 멈춘다).
-  - 전달 범위는 `live.log` 의 `워커 규칙 전달 … full|short, N bytes` 줄로 확인한다.
+- **워커·리뷰어 고정 블록의 전달(수용된 전달 기록)**: `core_rules.md`·`conventions.md`·`WORKER_SKILLS`·역할 고정 지시(`prompts/role-rules/<템플릿>`)·참조 코드·검사 계획(리뷰어는 계약 payload·conventions·고정 지시·참조 코드)은 블록마다 kind·key·렌더링 바이트 SHA-256 으로 기록한다(`scripts/lib/state/delivery-record.sh` — 워커 `.agent-work/worker-delivered.json`, 리뷰어 `reviews/impl-attempt-NN/reference-delivered.json`).
+  - 생략은 기록의 세션 ID·마지막 수용 호출·런타임·(워커) 세대가 지금 확정된 세션과 같고 그 호출의 압축 관측이 `false` 일 때, 같은 sha 의 작업 영역 사본(`.agent-work/delivered/<sha12>.txt`)이 있을 때만이다. 생략한 블록은 kind·key·sha·사본 경로 안내로 대신한다. 참조 코드 블록도 그 사본 경로를 안내한다(복구 경로와 사본 검사 대상이 같다. 참조 원문 보관 파일 `reference-code/` 는 사본이 아니다).
+  - 전문으로 실은 블록은 사본을 매번 다시 쓴다. 사본이 없거나 바뀌어 전문으로 다시 실은 블록은 사본이 복원되어, 그 호출이 수용되면 다음 호출에서 다시 생략된다.
+  - 기록은 필수 필드·자료형까지 검증하고, 틀리면 없는 기록(전문)으로 다룬다. 수용 갱신이 실패해도 경고만 남기고 세션 수용·저널 동기화는 계속한다. 그 세션의 다음 호출은 기록의 호출이 원장의 마지막 수용 호출과 달라 전문이다.
+  - 새 unit·새 리뷰 round·러너 재실행은 판단 입력이 아니다. fresh 세션·다른 세대·압축 true/unknown(claude CLI·codex exec 는 압축 없음을 증명하지 못해 항상 unknown)·기록 없음·손상·불일치면 전문이다. 바뀐 블록은 대체 머리말과 전문, 사라진 규칙 블록은 철회 줄로 한 번 알린다.
+  - 기록은 호출 전(calls)과 세션 수용 뒤(sessions)에만 쓴다. native 재실행 pass 는 발행 때 요청 pre-state 에 저장한 계획을 쓰고 다시 정하지 않는다(기록이 그 사이 사라져도 같다). 생략한 블록의 사본 상태는 입력 지문에 들어가, 그 사이 사본이 없어지거나 바뀌었으면 `NATIVE_STALE_REQUEST` 로 불수용한다.
+  - 현재 unit 계약·scope·사용자 결정·변경 계약·필수 불변식 문단은 매 호출 전문이다. 문맥(same/delta/full)·참조·검사 계획도 같은 기록(세션 항목의 extras·블록)으로 정한다 — 프로세스 메모리는 판단 입력이 아니다.
+  - 전달은 프롬프트 본문일 뿐이다. 세션, 저널, handoff, 계약 지문, Shell 게이트의 의미는 바뀌지 않는다(규칙 변경은 기존 `WORKER_SESSION_MISMATCH`/`UNIT_CONTRACT_IMPACT_REQUIRED` 게이트가 그대로 멈춘다). 어떤 게이트도 전달 기록을 읽지 않는다.
+  - 전달 범위는 `live.log` 의 `워커 규칙 전달 …` 줄과 usage 행의 `delivery.blocks`(블록별 full·omitted·changed·removed 와 bytes — 토큰이 아니다)로 확인한다.
 - **완료 unit 사슬**: 다시 실행해야 하는 unit 뒤에 완료 체크포인트가 있는 unit 이 있으면 워커를 부르기 전에 `UNIT_CHECKPOINT_CHAIN_STALE` 로 멈춘다. 뒤 unit 은 앞 unit 의 옛 결과 위에 작성됐고 그 코드가 worktree 에 남아 있으므로, 뒤 unit 의 계약이 그대로여도 재사용하지 않는다. 자동 원복이나 자동 재실행은 없다.
 - **참조 코드 전달**: `[REFERENCE CODE]` 블록은 그 세션에 전달된 것이 확인된 블록(key·sha 가 같은 것)만 생략한다. 러너 재실행 뒤 첫 턴, 세대 교체, 컨텍스트 압축이 관측된 다음 턴에는 전부 다시 싣는다. 리뷰어도 같은 attempt 세션의 Round 2 이상에서, 세션 ID 가 같고 압축이 없었음이 확인될 때만 같은 지문의 블록을 생략한다.
 - 재실행은 첫 미완료 unit 부터(완료 체크포인트 + spec 지문 대조). 모든 unit 완료 후 기존 전체 review 와 verify(TEST_CMD/LINT_CMD)를 그대로 수행한다. unit gate 는 조기 품질 장치이고 최종 승인은 이 전체 review 가 한다.

@@ -967,7 +967,8 @@ jq -e --slurpfile s .agent-work/usage-summary.json '.cost_summary as $c | $s[0] 
   and $c.parent.status == "unobserved" and $c.combined_known_cost_usd_estimate == $c.observed.combined_cost_usd_estimate
   and (.optimization_settings | type) == "object" and (.optimization_settings | has("FEATURE_DELIVERY_MODE") and has("budget") and has("compaction"))
   and $c.role_prompt_delivery.WORKER.invocations == $c.by_role.WORKER.invocations and ($c.role_prompt_delivery.WORKER.prompt_bytes_total > 0)
-  and ($c.role_prompt_delivery.REVIEWER | has("prompt_bytes_mean"))' "$REPORT" >/dev/null \
+  and ($c.role_prompt_delivery.REVIEWER | has("prompt_bytes_mean"))
+  and ($c.role_prompt_delivery.WORKER | has("blocks_by_kind")) and ($c.role_prompt_delivery.REVIEWER | has("blocks_by_kind")) and ($c.tool_output | type) == "object"' "$REPORT" >/dev/null \
   || fail "D16: 원장 없는 보고서의 부모·설정·프롬프트 전달 블록 불일치: $(jq -c '.cost_summary | {main_orchestrator, parent, combined_known_cost_usd_estimate, role_prompt_delivery}' "$REPORT")"
 grep -q '자식 호출 [0-9]*건 — 메인 오케스트레이터 미관측' "$TMP/run.log" || fail "D16: 원장이 없는데 비용 줄의 메인 미관측 문구가 바뀜"
 cp "$REPORT" "$TMP/report.no-parent"

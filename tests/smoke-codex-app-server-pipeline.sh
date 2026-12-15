@@ -164,7 +164,8 @@ jq -e '.backend=="app_server" and .role=="WORKER" and .sandbox=="workspace-write
 [ "$(jq -r .state .agent-work/.session-feature-worker.codex-turn.json)" = ACCEPTED ] || fail "E1: 워커 호출 기록이 ACCEPTED 가 아님"
 # 결과 없는 재실행: native 요청을 재제시할 뿐 Codex turn 을 다시 보내지 않는다
 # 리뷰어 R1 수용 기록: 실제 thread ID 와 App Server 로그의 압축 관측(압축 알림 없음 + turn/completed → false)에 결속
-jq -e '.sessions["reviewer-a01"] | .session_id == "codex:thr-4" and .compaction == "false" and .call == "impl-review-a01-round-01" and (.blocks | map(.key)) == ["src/a.txt:L1-L2", "src/big-ref.txt:L1-L100"]' \
+jq -e '.sessions["reviewer-a01"] | .session_id == "codex:thr-4" and .compaction == "false" and .call == "impl-review-a01-round-01" and ([.blocks[] | select(.kind == "REFERENCE") | .key]) == ["src/a.txt:L1-L2", "src/big-ref.txt:L1-L100"]
+  and ([.blocks[] | .kind] | index("FEATURE_CONTRACT") != null and index("ROLE_RULES") != null)' \
   .agent-work/reviews/impl-attempt-01/reference-delivered.json >/dev/null || fail "E1: 리뷰어 참조 전달 기록이 thread·압축 관측에 결속되지 않음: $(jq -c '.sessions' .agent-work/reviews/impl-attempt-01/reference-delivered.json)"
 id="$(req_get '.request_id')"
 run
@@ -181,7 +182,7 @@ printf '%s\n' "$big_prompts" | grep -q 'reviews/impl-attempt-01/' && printf '%s\
   || fail "E1: 워커·리뷰어 프롬프트가 1MiB 를 넘지 않음(큰 참조 블록이 실리지 않음): $(find .agent-work -name '*.invocation-*.prompt.txt' -exec wc -c {} + | sort -n | tail -6)"
 r2p="$(grep -l 'impl-review-a01-round-02' .agent-work/reviews/impl-attempt-01/*.invocation-*.prompt.txt 2>/dev/null | head -1)"
 [ -z "$r2p" ] && r2p="$(ls -t .agent-work/reviews/impl-attempt-01/*.invocation-*.prompt.txt | head -1)"
-! grep -q '^--- src/a.txt:L1-L2 ' "$r2p" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\})$' "$r2p" && grep -q '^- src/big-ref.txt:L1-L100 (sha [0-9a-f]\{12\})$' "$r2p" || fail "E1: App Server 리뷰어 Round 2 가 압축 없이 이어진 세션에 같은 블록을 다시 실음: $r2p"
+! grep -q '^--- src/a.txt:L1-L2 ' "$r2p" && grep -q '^- src/a.txt:L1-L2 (sha [0-9a-f]\{12\}): .*\/delivered\/[0-9a-f]\{12\}\.txt$' "$r2p" && grep -q '^- src/big-ref.txt:L1-L100 (sha [0-9a-f]\{12\}): .*\/delivered\/[0-9a-f]\{12\}\.txt$' "$r2p" || fail "E1: App Server 리뷰어 Round 2 가 압축 없이 이어진 세션에 같은 블록을 다시 실음: $r2p"
 grep -q '^rpc thread/resume thread=thr-4 .*sandbox=read-only' "$FAKE_LOG" && grep '^rpc turn/start ' "$FAKE_LOG" | tail -1 | grep -q 'thread=thr-4 ' || fail "E1: 리뷰어 Round 2 가 Round 1 의 thread 를 재개하지 않음: $(grep '^rpc thread/resume' "$FAKE_LOG")"
 jq -e '.backend=="app_server" and .thread_id=="thr-4" and .last_accepted_label=="impl-review-a01-round-02"' .agent-work/.session-reviewer-a01.codex.json >/dev/null || fail "E1: 리뷰어 원장 불일치"
 [ -f .agent-work/.session-fixer-a01.native.json ] || fail "E1: 수정자 native 세션이 확정되지 않음"

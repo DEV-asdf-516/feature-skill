@@ -12,7 +12,7 @@
 #       규칙 경로가 선언되지 않은 명령은 unknown 으로 남는다(명령 문자열에서 규칙을 지어내지 않는다)
 #   P5. 큰 로그(10,000줄, 오류는 마지막 줄): 원본 보존, 요약 8 KiB 이하·생략 표시·오류 줄 포함, 수정 턴 진단 묶음에 원본이 통째로 들어가지 않는다.
 #       판정은 종료 코드다 — 출력에 ERROR 가 있어도 exit 0 이면 PASS(요약 없음), 요약이 잘려도 VIOLATION 그대로
-#   P6. 같은 unit 의 후속(수정) 턴은 전문 대신 경로·변경 없음 한 줄을 받고(계획이 바뀌면 변경 표시 + 전문), 다른 unit 의 첫 턴은 그 unit 의 계획을 받는다. 워커 세션은 하나 그대로(세대 1).
+#   P6. legacy CLI 워커(압축 unknown)의 후속(수정) 턴은 전달 기록이 생략을 허용하지 않아 계획 전문을 받고(계획이 바뀌면 변경 표시 + 전문), 다른 unit 의 첫 턴은 그 unit 의 계획을 받는다. 워커 세션은 하나 그대로(세대 1).
 #       검사 설정이 바뀌면 다음 계획에 changed_since_previous 가 선다
 #   P7. check-fix 수정 턴: 프롬프트의 진단 경로는 종전 그대로(원본 로그)이고 요약 파일이 그 옆에 있다. 새 수정 턴·새 리뷰어 호출이 생기지 않는다
 #   P9. 계약 작성 계획(contract-plan.json): 선택 검사 없음·선언 없음·검사별 선언(없는 경로 포함)의 skipped/unknown/declared/present, 역할 표(삭제 금지·unknown),
@@ -373,11 +373,11 @@ reset_tree; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; flag worker-bad-01
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "worker:01|ucheck:01|test-01|unit-fix:01|ucheck:01|test-01|worker:02|ucheck:02|test-02|reviewer|full-test" ] || fail "P6: 호출 순서 불일치(exit $rc): $(seq_all)"
 p6fix="$(prompt_of unit-fix-01)"
-grep -q '^\[CHECK PLAN — ' "$p6fix" && fail "P6: 같은 unit 의 수정 턴이 검사 계획 전문을 다시 받음"
-grep -q '^\[CHECK PLAN\] Same check plan already delivered to this work unit (unchanged) — .agent-work/units/01-a/check-plan.json (fingerprint ' "$p6fix" || fail "P6: 같은 unit 의 수정 턴이 계획 경로·변경 없음 한 줄을 받지 못함"
+# legacy CLI 워커는 압축 없음을 증명하지 못해(compaction unknown) 수용 기록이 생략을 허용하지 않는다 — 같은 unit 의 수정 턴도 계획 전문을 받는다(short 는 tests/smoke-worker-delivery.sh 의 native 사례)
+grep -q '^\[CHECK PLAN — ' "$p6fix" && ! grep -q '^\[CHECK PLAN\] Same check plan already delivered' "$p6fix" || fail "P6: legacy CLI 수정 턴이 계획 전문을 받지 못함"
 [ -z "$(grep '^\[CHECK PLAN\] ' "$p6fix" | perl -CSD -ne 'print if /\p{Hangul}/')" ] || fail "P6: [CHECK PLAN] 한 줄 안내에 한글이 남음"
 grep -q 'unit-verify-01.diag.log' "$p6fix" || fail "P6: 수정 턴 프롬프트에 진단 묶음 경로가 없음"
-grep -q '검사 계획 (unit 01-a) \[test-fix-01\]: .agent-work/units/01-a/check-plan.json .* 프롬프트 전달 short, ' "$TMP/run.log" || fail "P6: 수정 턴의 계획 전달(short)이 로그에 없음"
+grep -q '검사 계획 (unit 01-a) \[test-fix-01\]: .agent-work/units/01-a/check-plan.json .* 프롬프트 전달 full, ' "$TMP/run.log" || fail "P6: 수정 턴의 계획 전달(full)이 로그에 없음"
 grep -q '^\[CHECK PLAN — ' "$(prompt_of worker-02)" || fail "P6: 다른 unit 의 첫 턴이 계획 전문을 받지 못함"
 jq -e '.changed_since_previous==false' .agent-work/units/01-a/check-plan.json >/dev/null || fail "P6: 설정이 그대로인데 계획이 바뀐 것으로 표시됨"
 jq -e '.generation==1 and .session_bound==true' .agent-work/worker-session.json >/dev/null && [ "$(grep -c '^session:new$' "$MOCK_STATE/sessions.log")" = 1 ] && [ "$(grep -c '^session:resume$' "$MOCK_STATE/sessions.log")" = 2 ] \
@@ -395,7 +395,7 @@ reset_tree; set_cfg UNIT_CHECK_CMD "tools/unit-check.sh"; set_cfg UNIT_CHECK_POL
 run_runner > /dev/null
 p6c="$(prompt_of unit-fix-01)"
 [ -n "$p6c" ] && grep -q '^\[CHECK PLAN — .*changed since previous plan\]' "$p6c" && grep -q 'Rule/config paths (declared): tools/rules.txt, tools/unit-check.sh' "$p6c" || fail "P6: 계획이 바뀐 뒤의 수정 턴이 변경 표시가 붙은 전문을 받지 못함: $(seq_all)"
-pass "P6: 같은 unit 의 수정 턴은 경로·변경 없음 한 줄(전문 재전달 없음), 계획이 바뀌면 변경 표시 + 전문, 다른 unit 첫 턴은 전문, 워커 세션 1개(세대 1)·호출 전 기준 불변, 설정 변경은 다음 계획에 표시"
+pass "P6: legacy CLI(압축 unknown) 수정 턴은 계획 전문, 계획이 바뀌면 변경 표시 + 전문, 다른 unit 첫 턴은 전문, 워커 세션 1개(세대 1)·호출 전 기준 불변, 설정 변경은 다음 계획에 표시"
 
 # ===== P7: check-fix — 진단 경로는 종전 그대로, 요약은 그 옆, 새 턴·새 리뷰 없음 =====
 reset_tree; set_cfg FAST_CHECK_CMD "tools/fast-check.sh"; flag worker-fastbad-01

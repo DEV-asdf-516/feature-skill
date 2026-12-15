@@ -40,13 +40,14 @@ block_bytes() { # payload-file
     END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", total, sum[1] + 0, sum[2] + 0, sum[3] + 0, sum[4] + 0, sum[5] + 0, sum[6] + 0, sum[7] + 0 }' "$1"
 }
 # 요청별 행: requests.tsv(scenario side seq role label request_id payload-file test-log-bytes)의 각 요청에 블록 bytes 와
-# 그 요청의 usage 행 delivery(워커만 있다 — 없는 필드는 빈 값: 문맥·참조 전달 모드, 계약 블록 bytes)를 붙인다
+# 그 요청의 usage 행 delivery(워커·리뷰어 — 없는 필드는 빈 값: 문맥·참조 전달 모드, 계약 블록 bytes, 블록별 전달 모드 kind:mode 목록)를 붙인다
 request_rows() { # requests.tsv usage.jsonl
   local sc sd seq rrole rlabel rid rfile rlog
   while IFS=$'\t' read -r sc sd seq rrole rlabel rid rfile rlog; do
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sc" "$sd" "$seq" "$rrole" "$rlabel" "$(block_bytes "$rfile")" "$rlog" \
       "$(jq -rs --arg id "$rid" '([.[] | select(.request_id == $id) | .delivery // empty] | last) // {}
-        | [.context.mode, .context.reason, .reference.mode, .reference.reason, .reference.dedup_bytes, .reference.omitted_bytes, .contract.bytes]
+        | [.context.mode, .context.reason, .reference.mode, .reference.reason, .reference.dedup_bytes, .reference.omitted_bytes, .contract.bytes,
+           ((.blocks // []) | map("\(.kind):\(.mode)") | join(","))]
         | map(if . == null then "" else tostring end) | @tsv' "$2")"
   done < "$1"
 }

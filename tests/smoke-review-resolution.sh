@@ -48,7 +48,7 @@ fix_rule="$(sed -n "s/^REVIEW_FIX_REF_RULE='\(.*\)'\$/\1/p" "$SKILL_SRC/scripts/
   && [ "$(jq -r '.properties.issues.items.properties.fix_ref.description' "$SKILL_SRC/schemas/impl-review.schema.json" | grep -cF -- "$fix_rule")" = 1 ] \
   || fail "0: REVIEW_FIX_REF_RULE 이 review.sh·reviewer.md·impl-review 스키마 설명에서 바이트 동일하지 않음"
 for pair in 'worker-unit.md:[IMPLEMENTATION CONTEXT]' 'worker-unit.md:[UNIT TURN]' 'worker-unit.md:[CHANGED CONTRACT]' 'worker-unit.md:[RESOLVED GAPS]' \
-            'worker-unit.md:[CHECK PLAN]' 'worker-unit.md:[CORE RULES]' 'worker-unit.md:[PROJECT CONVENTIONS]' 'worker-unit.md:[REFERENCE CODE]' \
+            'worker-unit.md:${ROLE_RULES}' 'role-rules/worker-unit.md:[CHECK PLAN]' 'role-rules/worker-unit.md:[CORE RULES]' 'role-rules/worker-unit.md:[PROJECT CONVENTIONS]' 'role-rules/worker-unit.md:[REFERENCE CODE]' \
             'worker-unit-fix.md:[IMPLEMENTATION CONTEXT]' 'worker-review-gap.md:[REVIEW GAP CONTEXT]' 'validator-review-design.md:[USER DECISIONS]' \
             'validator-review-impl.md:[REQUEST SOURCES]' 'reviewer.md:[FEATURE CONTRACT]' 'reviewer.md:[PROJECT CONVENTIONS]'; do
   grep -qF -- "${pair#*:}" "$SKILL_SRC/prompts/${pair%%:*}" || fail "0: 보존 표지 ${pair#*:} 가 ${pair%%:*} 에서 사라짐"

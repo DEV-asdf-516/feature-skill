@@ -172,11 +172,12 @@ if [ "$cli" = codex ]; then   # 사례 Y 전용 계측
 fi
 [ ! -f "$MOCK_STATE/concurrency-probe" ] || sleep 0.2   # 사례 B 만 동시 실행 감지 창이 필요하다
 n="${unit%%-*}"
-# 사례 P: 워커 프롬프트 전문과 규칙 전달 형태(recheck=경계 재전달 / short=짧은 재명시 / fresh=최초 턴 전문)를 호출 순서대로 남긴다
+# 사례 P: 워커 프롬프트 전문과 규칙 전달 형태(fresh=최초 턴 전문 / full=재개 턴의 짧은 불변식 + 규칙 전문 / omitted=재개 턴의 짧은 불변식 + 생략 안내)를 호출 순서대로 남긴다
 printf '%s' "$prompt" > "$MOCK_STATE/prompt-$kind-$n.txt"
 rules_mode=fresh
-if printf '%s' "$prompt" | grep -q '^\[RULES RECHECK — '; then rules_mode=recheck
-elif printf '%s' "$prompt" | grep -q 'blocks delivered in the first turn of this Feature Worker session'; then rules_mode=short; fi
+if printf '%s' "$prompt" | grep -q 'complete, authoritative rule set for this turn'; then
+  rules_mode=full; printf '%s' "$prompt" | grep -qF '[BLOCKS ALREADY DELIVERED IN THIS SESSION' && rules_mode=omitted
+fi
 echo "$kind $n $rules_mode" >> "$MOCK_STATE/rules-seq.log"
 [ ! -f "$MOCK_STATE/compact-$kind-$n" ] || { rm -f "$MOCK_STATE/compact-$kind-$n"; : > "$MOCK_STATE/compact-next"; }
 # 프롬프트의 [IMPLEMENTATION CONTEXT] 블록을 보존해 사례 X 가 검사한다
@@ -728,7 +729,7 @@ grep -q '^worker ' "$MOCK_LOG" && fail "Z: 이관 검증 실패인데 워커가 
 sed -i.bak 's|^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*|WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}"|' "$CFG" && rm -f "$CFG.bak"
 pass "Z: codex 워커 임계치 교체 — 원장 세대 은퇴·새 exec·handoff 검증, 교체 세대 handoff 부재 시 fresh 거부"
 
-# ===== 사례 P: 워커 규칙 원문 전달 범위 (GOAL-44) — 경계에서만 전문, 그 밖에는 짧은 불변식. 세션·게이트는 그대로 =====
+# ===== 사례 P: 워커 규칙 원문 전달 범위 — claude CLI 워커는 압축 없음을 증명하지 못해(unknown) 재개 턴마다 규칙 전문을 다시 받는다(생략은 native·App Server 만). 세션·게이트는 그대로 =====
 # 워커 CLI 는 명시 고정(claude) — 모델 이름 추론에 의존하지 않는다. conventions.md 는 범위 밖 파일이라 합의 PASS 를 다시 만든다.
 sed -i.bak 's/^WORKER_CLI=.*/WORKER_CLI="claude"/' "$CFG" && rm -f "$CFG.bak"
 printf '# conventions\n- CONV-SENTINEL-V1 규칙\n' > conventions.md
@@ -737,44 +738,44 @@ fake_pass design; fake_pass impl
 rules_seq() { paste -sd'|' "$MOCK_STATE/rules-seq.log"; }
 p_reset() { reset_tree; rm -f "$MOCK_STATE"/prompt-*.txt "$MOCK_STATE/rules-seq.log" "$MOCK_STATE/compact-next" "$MOCK_STATE"/compact-worker-* "$MOCK_STATE"/compact-test-fix-*; }
 has_full_rules() { grep -q 'CORE-SENTINEL' "$1" && grep -q 'CONV-SENTINEL-V1' "$1"; }
-# P-1: 01(fresh) → 01 test-fix(short) → 02(recheck) → 03(recheck), 세션 1개
+# P-1: 01(fresh) → 01 test-fix(full) → 02(full) → 03(full), 세션 1개
 p_reset; touch "$MOCK_STATE/fail-test-01"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-1: exit 0 기대, 실제 $rc ($(reason))"; }
-[ "$(rules_seq)" = "worker 01 fresh|test-fix 01 short|worker 02 recheck|worker 03 recheck" ] || fail "P-1: 규칙 전달 형태 순서 불일치: $(rules_seq)"
+[ "$(rules_seq)" = "worker 01 fresh|test-fix 01 full|worker 02 full|worker 03 full" ] || fail "P-1: 규칙 전달 형태 순서 불일치: $(rules_seq)"
 has_full_rules "$MOCK_STATE/prompt-worker-01.txt" || fail "P-1: 최초 unit 워커가 core_rules·conventions 원문을 받지 못함"
-grep -q 'RULES RECHECK' "$MOCK_STATE/prompt-worker-01.txt" && fail "P-1: fresh 세션 최초 턴에 재전달 블록이 붙음(중복)"
-grep -q 'CORE-SENTINEL\|CONV-SENTINEL-V1' "$MOCK_STATE/prompt-test-fix-01.txt" && fail "P-1: 같은 unit 의 test-fix 턴에 규칙 전문이 중복 삽입됨"
+grep -q 'Mandatory constraints restated\|BLOCKS ALREADY DELIVERED' "$MOCK_STATE/prompt-worker-01.txt" && fail "P-1: fresh 세션 최초 턴에 재개 턴 문단이 붙음"
+has_full_rules "$MOCK_STATE/prompt-test-fix-01.txt" || fail "P-1: claude CLI(압축 unknown) 뒤 test-fix 턴이 규칙 전문을 받지 못함"
 grep -q 'Mandatory constraints restated' "$MOCK_STATE/prompt-test-fix-01.txt" && grep -q "reread it from disk: .*core_rules.md, .*conventions.md" "$MOCK_STATE/prompt-test-fix-01.txt" \
   || fail "P-1: test-fix 턴에 짧은 필수 불변식·규칙 원문 경로가 없음"
 for u in 02 03; do
   has_full_rules "$MOCK_STATE/prompt-worker-$u.txt" || fail "P-1: 후속 unit $u 첫 턴에 규칙 원문이 재전달되지 않음"
-  grep -q '^\[RULES RECHECK — rules resent: work unit changed' "$MOCK_STATE/prompt-worker-$u.txt" && grep -q 'Mandatory constraints restated' "$MOCK_STATE/prompt-worker-$u.txt" \
-    || fail "P-1: 후속 unit $u 첫 턴의 재전달 사유(작업 단위 변경)·짧은 불변식이 없음"
+  ! grep -qF '[BLOCKS ALREADY DELIVERED' "$MOCK_STATE/prompt-worker-$u.txt" && grep -q 'Mandatory constraints restated' "$MOCK_STATE/prompt-worker-$u.txt" \
+    || fail "P-1: 후속 unit $u 첫 턴에 짧은 불변식이 없거나 규칙이 생략됨"
 done
 [ "$(awk '{print $4}' "$MOCK_LOG.sessions" | sort -u | grep -c .)" -eq 1 ] && [ "$(grep -c -- '--resume' "$MOCK_LOG.sessions")" -eq 3 ] \
   || fail "P-1: 규칙 재전달이 세션을 바꿈(기대: 세션 1개, resume 3회): $(cat "$MOCK_LOG.sessions")"
-[ "$(grep -c '워커 규칙 전달' "$TMP/run.log")" -eq 4 ] && grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: short' "$TMP/run.log" \
-  && grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "P-1: 전달 범위 로그 불일치: $(grep '워커 규칙 전달' "$TMP/run.log")"
-short_bytes="$(sed -n 's/.*\[test-fix-01\]: short.*, \([0-9]*\) bytes$/\1/p' "$TMP/run.log")"; full_bytes="$(sed -n 's/.*워커 규칙 전달 (unit 02-drop) \[worker\]: full.*, \([0-9]*\) bytes$/\1/p' "$TMP/run.log")"
-[ -n "$short_bytes" ] && [ -n "$full_bytes" ] && [ "$short_bytes" -lt "$full_bytes" ] || fail "P-1: short($short_bytes) 가 full($full_bytes) 보다 작지 않음"
-pass "P-1: 최초 unit 전문 / 같은 unit test-fix 는 짧은 불변식+원문 경로(${short_bytes}B) / 후속 unit 첫 턴 전문 재전달(${full_bytes}B) / 세션 1개 유지"
-# P-2: 러너 재실행(03 재개) — 같은 세션 resume 이지만 이 실행의 첫 워커 턴이라 원문 재전달
+[ "$(grep -c '워커 규칙 전달' "$TMP/run.log")" -eq 4 ] && grep -q '워커 규칙 전달 (unit 01-intake) \[test-fix-01\]: full — ' "$TMP/run.log" \
+  && grep -q '워커 규칙 전달 (unit 02-drop) \[worker\]: full — ' "$TMP/run.log" || fail "P-1: 전달 범위 로그 불일치: $(grep '워커 규칙 전달' "$TMP/run.log")"
+jq -e '.sessions["feature-worker"] | .compaction == "unknown" and .blocks == []' .agent-work/worker-delivered.json >/dev/null \
+  || fail "P-1: claude CLI 수용 기록이 압축 unknown·빈 블록이 아님: $(jq -c .sessions .agent-work/worker-delivered.json)"
+pass "P-1: 최초 unit 전문 / claude CLI 는 압축 unknown 이라 재개 턴마다 짧은 불변식+규칙 전문 / 세션 1개 유지"
+# P-2: 러너 재실행(03 재개) — 같은 세션 resume, 수용 기록이 압축 unknown 이라 원문 재전달
 prep_rerun_03; rm -f "$MOCK_STATE/rules-seq.log" "$MOCK_STATE"/prompt-*.txt
 sid_before="$(cat .agent-work/.session-feature-worker)"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-2: exit 0 기대, 실제 $rc ($(reason))"; }
-[ "$(rules_seq)" = "worker 03 recheck" ] && grep -q '^\[RULES RECHECK — rules resent: first worker turn after a runner (re)start' "$MOCK_STATE/prompt-worker-03.txt" && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" \
+[ "$(rules_seq)" = "worker 03 full" ] && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" \
   || fail "P-2: 재개 뒤 첫 워커 턴에 규칙 원문이 재전달되지 않음: $(rules_seq)"
 [ "$(cat "$MOCK_LOG.sessions")" = "claude-worker 03-reassign --resume $sid_before" ] || fail "P-2: 재개가 같은 세션 resume 이 아님: $(cat "$MOCK_LOG.sessions")"
 snap_save "$TMP/snap-p-done"   # P 설정(conventions V1)에서 03 까지 끝난 상태 — P-5 의 전제
 pass "P-2: 러너 재실행 뒤 첫 워커 턴 — 같은 세션 resume + 규칙 원문 재전달"
-# P-3: 압축 관측 — 02 워커 호출의 stream 에 compact_boundary → 같은 unit 의 다음 턴(test-fix)이 원문을 다시 받는다(압축 없던 P-1 의 test-fix 는 short)
+# P-3: 압축 관측 — 02 워커 호출의 stream 에 compact_boundary → 같은 unit 의 다음 턴(test-fix)이 원문을 다시 받는다(수용 기록의 압축은 true)
 p_reset; echo "7" > "$MOCK_STATE/stream-ctx"; touch "$MOCK_STATE/compact-worker-02" "$MOCK_STATE/fail-test-02"
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-3: exit 0 기대, 실제 $rc ($(reason))"; }
-[ "$(rules_seq)" = "worker 01 fresh|worker 02 recheck|test-fix 02 recheck|worker 03 recheck" ] || fail "P-3: 압축 뒤 규칙 전달 순서 불일치: $(rules_seq)"
-grep -q '^\[RULES RECHECK — rules resent: context compaction observed in the previous worker call' "$MOCK_STATE/prompt-test-fix-02.txt" && has_full_rules "$MOCK_STATE/prompt-test-fix-02.txt" \
+[ "$(rules_seq)" = "worker 01 fresh|worker 02 full|test-fix 02 full|worker 03 full" ] || fail "P-3: 압축 뒤 규칙 전달 순서 불일치: $(rules_seq)"
+has_full_rules "$MOCK_STATE/prompt-test-fix-02.txt" && jq -e '.sessions["feature-worker"].compaction != "false"' .agent-work/worker-delivered.json >/dev/null \
   || fail "P-3: 압축 관측 뒤 턴에 규칙 원문이 재전달되지 않음"
 grep -q '컨텍스트 압축 관측 — 다음 워커 턴에 규칙 원문 재전달' "$TMP/run.log" || fail "P-3: 압축 관측 로그가 없음"
 [ "$(awk '{print $4}' "$MOCK_LOG.sessions" | sort -u | grep -c .)" -eq 1 ] || fail "P-3: 압축 관측이 세션을 바꿈: $(cat "$MOCK_LOG.sessions")"
@@ -805,11 +806,11 @@ p5_reason="$(reason)"
 printf '# conventions\n- CONV-SENTINEL-V1 규칙\n' > conventions.md
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-5: 규칙 복구 뒤 exit 0 기대, 실제 $rc ($(reason))"; }
-[ "$(rules_seq)" = "worker 03 recheck" ] && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" && [ "$(grep '^claude-worker' "$MOCK_LOG.sessions")" = "claude-worker 03-reassign --resume $sid_before" ] \
+[ "$(rules_seq)" = "worker 03 full" ] && has_full_rules "$MOCK_STATE/prompt-worker-03.txt" && [ "$(grep '^claude-worker' "$MOCK_LOG.sessions")" = "claude-worker 03-reassign --resume $sid_before" ] \
   || fail "P-5: 복구 뒤 같은 세션 재개·규칙 원문 재전달이 아님: $(rules_seq) / $(cat "$MOCK_LOG.sessions")"
 pass "P-5: 범위 밖 conventions 변경 → 기존 게이트($p5_reason, 워커 0회·세션 불변), 복구 뒤 같은 세션 재개 + 현재 규칙 원문 재전달"
-# P-6: 문맥 delta 검증 실패 — unit 02 진행 중(targeted test)에 완료된 unit 01 의 context-updates.json 이 바뀌면, 사슬 snapshot(02 호출 때 문맥)에
-# 02 의 updates 를 적용한 결과가 재구성된 implementation-context.json 과 달라진다 → unit 03 은 변화분이 아니라 문맥 전문을 받는다
+# P-6: unit 02 진행 중(targeted test)에 완료된 unit 01 의 context-updates.json 이 바뀌어도 unit 03 은 재구성된 문맥 전문을 받는다
+# (claude CLI 워커는 압축 없음을 증명하지 못해 수용 기록이 문맥 생략을 허용하지 않는다 — 사본·지문 불일치 경로는 tests/smoke-worker-delivery.sh W7·W8 이 본다)
 p_reset
 cat > "$MOCK_STATE/tamper-02.sh" <<'EOF'
 f=.agent-work/units/01-intake/context-updates.json
@@ -819,13 +820,12 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] || { tail -30 "$TMP/run.log"; fail "P-6: exit 0 기대, 실제 $rc ($(reason))"; }
 [ ! -f "$MOCK_STATE/tamper-02.sh" ] && jq -e '[.facts[] | select(.subject=="tampered-after-snapshot")] | length == 1' .agent-work/implementation-context.json >/dev/null \
   || fail "P-6: 픽스처 — unit 02 targeted test 의 변조가 canonical 문맥에 반영되지 않음"
-# 02 는 delta 후보를 만들었지만 이 fixture 의 작은 문맥에서는 전문이 더 작아 전문을 보낸다(사슬 snapshot 은 그대로 선다)
-grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 새 작업 단위 — 문맥 사슬 snapshot 대비 변화분 — 후보(delta [0-9]* bytes)가 전문([0-9]* bytes)보다 작지 않아 전문' "$TMP/run.log" \
-  && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: full — delta 검증 실패: ' "$TMP/run.log" \
-  || fail "P-6: 변조 전 02 는 delta 후보(크기로 전문), 변조 뒤 03 은 full(delta 검증 실패)이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
+grep -q '워커 문맥 전달 (unit 02-drop) \[worker\]: full — 재사용할 수용 전달 기록 없음' "$TMP/run.log" \
+  && grep -q '워커 문맥 전달 (unit 03-reassign) \[worker\]: full — 재사용할 수용 전달 기록 없음' "$TMP/run.log" \
+  || fail "P-6: claude CLI(압축 unknown) 워커의 02·03 문맥이 수용 기록 없음 full 이 아님: $(grep '워커 문맥 전달' "$TMP/run.log")"
 grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '"completed_units"' "$MOCK_STATE/ctx-worker-03.txt" && ! grep -q 'CONTEXT DELTA' "$MOCK_STATE/ctx-worker-03.txt" \
   || fail "P-6: unit 03 프롬프트가 문맥 전문이 아님: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
-grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — 작업 단위 변경' "$TMP/run.log" || fail "P-6: 규칙 경계 로그가 기존(작업 단위 변경)과 다름"
-pass "P-6: 완료 unit 의 context-updates 가 사슬 snapshot 뒤 바뀜 → 다음 unit 은 delta 대신 문맥 전문(사유 delta 검증 실패), 규칙 경계는 그대로"
+grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — ' "$TMP/run.log" || fail "P-6: 규칙 전달 로그가 전문(claude CLI 압축 unknown)이 아님"
+pass "P-6: 완료 unit 의 context-updates 가 바뀐 뒤 다음 unit 은 재구성된 문맥 전문(claude CLI — 수용 기록 없음), 규칙 전문"
 
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"
