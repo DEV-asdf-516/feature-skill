@@ -18,6 +18,7 @@
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-defs-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
@@ -31,7 +32,7 @@ pass() { echo "[SMOKE PASS] $*"; }
 unset CLAUDE_PID CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_NATIVE_AGENTS_DIR FEATURE_CONFIG_QUERY_ONLY_PID
 export CLAUDE_CODE_SESSION_ID="sess-main" FEATURE_LIVE_TEE=1
 
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 cp "$PROJECT_SRC/.claude/hooks/feature_native_agent.sh" "$TMP/repo/.claude/hooks/" || fail "훅 복사 실패"
 SK="$TMP/repo/.claude/skills/feature"
@@ -337,7 +338,7 @@ VA="$(shared_layout_version "$W/store" 1111111111111111111111111111111111111111 
 PROJ="$W/proj"; shared_layout_project "$PROJ" "$VA" || fail "N: 프로젝트 준비 실패"
 CFG="$PROJ/.claude/feature/config.sh"; DEFS="$PROJ/.claude/agents"
 for pair in CLAUDE_BACKEND=native VALIDATOR_MODEL=claude-opus-5-5 VALIDATOR_EFFORT=medium WORKER_MODEL=claude-opus-5-5 REVIEWER_MODEL=gpt-5.6-sol FIXER_MODEL=claude-sonnet-5-5 DESIGN_REVISION_MODEL=claude-fable-5-2 \
-  VALIDATOR_PROFILE=none "CLAUDE_BIN=$TMP/bin/claude" "CODEX_BIN=$TMP/bin/codex"; do shared_layout_set "$CFG" "${pair%%=*}" "${pair#*=}"; done
+  VALIDATOR_PROFILE=none "CLAUDE_BIN=$TMP/bin/claude" "CODEX_BIN=$TMP/bin/codex"; do config_fixture_set "$CFG" "${pair%%=*}" "${pair#*=}"; done
 : > "$CLI_LOG"
 shared_run() { # version id — 메인 프로세스(FAKE_PID)가 있는 세션에서 그 버전의 러너
   RC=0; (cd "$PROJ" && CLAUDE_PID="$FAKE_PID" bash "$1/scripts/feature-run.sh" --feature "$2") > "$TMP/last.log" 2>&1 < /dev/null || RC=$?
@@ -380,9 +381,9 @@ after_b="$(defs_state)"; TREE="$PROJ-feature-n1"; shared_run "$VA" n1
 age "$DEFS"/*.md; TREE="$PROJ-feature-n3"; shared_run "$VB" n3; [ "$RC" = 42 ] || fail "N3: 재시작 뒤 요청을 발행하지 않음(rc $RC)"
 pass "N3: 템플릿이 다른 버전은 새 파일을 더하고 요청 전에 멈춘다 — 앞 버전의 정의와 PREPARED 요청은 그대로다"
 
-before="$(defs_state)"; shared_layout_set "$CFG" VALIDATOR_MODEL claude-sonnet-5-5; shared_start "$VA" n4; shared_run "$VA" n4; stopped "N4(모델 변경)"
+before="$(defs_state)"; config_fixture_set "$CFG" VALIDATOR_MODEL claude-sonnet-5-5; shared_start "$VA" n4; shared_run "$VA" n4; stopped "N4(모델 변경)"
 [ "$(defs_state | grep -Fxf <(printf '%s\n' "$before"))" = "$before" ] && [ "$(definition_of validator | wc -l | tr -d ' ')" = 2 ] || fail "N4: 모델 변경이 옛 정의를 고쳐 썼거나 새 정의를 더하지 않음"
-shared_layout_set "$CFG" VALIDATOR_MODEL claude-opus-5-5
+config_fixture_set "$CFG" VALIDATOR_MODEL claude-opus-5-5
 pass "N4: config.sh 의 모델 변경도 새 파일이다 — 옛 정의는 내용·수정 시각이 그대로다"
 
 PREP="$VA/scripts/native-agent-bridge.sh"; target="$DEFS/$validator"; cp "$target" "$TMP/validator.good"

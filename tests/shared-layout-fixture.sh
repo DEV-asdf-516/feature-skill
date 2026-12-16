@@ -8,7 +8,6 @@
 #   shared_layout_project <dir> <version-dir>         git 저장소 + .claude/feature/config.sh(버전의 템플릿에 명령·backend 를 채운 것) + 위임 훅·프로젝트 소유 훅·설정. 커밋까지 한다
 #   shared_layout_initialized <dir> [NAME=value...]   운영 명령으로 만든 프로젝트: git 저장소를 만들고 $FEATURE_SKILL_HOME 의 feature-skill init 을 실행한 뒤 설정 줄을 채우고 커밋한다
 #   shared_layout_delegators <dir> <version-dir>      그 버전의 위임 파일을 등록된 훅 경로 여섯 곳에 둔다(shared_layout_project 가 부른다)
-#   shared_layout_set <config-file> <NAME> <value>    설정 줄 하나를 NAME="value" 로 바꾼다(없으면 끝에 더한다)
 #   shared_layout_feature <project> <id> <version-dir>  그 버전의 러너로 피처를 처음 시작해(DESIGN_MISSING 에서 멈춘다) 결속된 worktree 의 경로를 stdout 에 낸다
 #   shared_layout_repository <dir>                    임시 소스 저장소(install.sh 와 소스 저장소 표식 포함, Rust 소스는 없다) — 커밋마다 태그: unsupported(관리 명령 없음) → A → B. main 은 A, 체크아웃은 B(브랜치 next)다
 #   shared_layout_home <dir>                          HOME·저장소·Claude 설정 위치를 <dir> 아래로 돌린다(export). 관리 명령을 쓰는 스모크는 맨 앞에서 부른다
@@ -25,6 +24,7 @@ x-terminal-emulator() { _shared_layout_viewer "$@"; }
 gnome-terminal() { _shared_layout_viewer "$@"; }
 export -f _shared_layout_viewer osascript x-terminal-emulator gnome-terminal
 _shared_layout_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$_shared_layout_root/tests/config-fixture.sh"   # config_fixture_set·config_fixture_reset
 SHARED_LAYOUT_COMMIT="1111111111111111111111111111111111111111"
 for _shared_layout_lib in paths runtime-artifact release; do source "$_shared_layout_root/.claude/skills/feature/scripts/lib/$_shared_layout_lib.sh"; done
 
@@ -33,7 +33,8 @@ shared_layout_source() { # dest
   (cd "$_shared_layout_root" && git ls-files -z -co --exclude-standard -- .claude .codex feature-live install.sh \
     | while IFS= read -r -d '' file; do
         [ ! -f "$file" ] || { mkdir -p "$1/$(dirname "$file")" && cp "$file" "$1/$file"; } || exit 1
-      done)
+      done) || return 1
+  config_fixture_reset "$1/.claude/skills/feature/config.sh"
 }
 
 shared_layout_generation() { # source runtime-dir
@@ -61,11 +62,6 @@ shared_layout_version() { # store [commit] [source]
   printf '%s\n' "$version"
 }
 
-shared_layout_set() { # config-file NAME value
-  awk -v name="$2" -v line="$2=\"$3\"" 'index($0, name "=") == 1 { print line; found = 1; next } { print } END { if (!found) print line }' "$1" > "$1.tmp" \
-    && mv "$1.tmp" "$1"
-}
-
 SHARED_LAYOUT_DELEGATED=".claude/hooks/feature_native_agent.sh .claude/hooks/feature_native_wake.sh .claude/hooks/feature_continuation_notice.sh .claude/hooks/compact_recovery.sh \
   .claude/skills/feature/scripts/hooks/tool-output.sh .claude/skills/feature/scripts/hooks/precompact.sh"
 shared_layout_delegators() { # dir version-dir
@@ -85,7 +81,7 @@ shared_layout_project() { # dir version-dir
     && cat "$template/pre_bash_guard.sh" > "$1/.claude/hooks/pre_bash_guard.sh" && chmod 755 "$1/.claude/hooks/pre_bash_guard.sh" \
     && shared_layout_delegators "$1" "$2" || return 1
   for pair in TEST_CMD=true LINT_CMD=true CLAUDE_BACKEND=legacy_cli CODEX_BACKEND=legacy_exec; do
-    shared_layout_set "$config" "${pair%%=*}" "${pair#*=}" || return 1
+    config_fixture_set "$config" "${pair%%=*}" "${pair#*=}" || return 1
   done
   printf '.agent-work/\n' > "$1/.gitignore" && echo base > "$1/base.txt" \
     && (cd "$1" && git init -q -b main && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline)
@@ -94,7 +90,7 @@ shared_layout_project() { # dir version-dir
 shared_layout_initialized() { # dir [NAME=value...]
   local dir="$1" pair; shift
   git init -q -b main "$dir" && (cd "$dir" && shared_layout_manage "$FEATURE_SKILL_HOME/bin/feature-skill" init) || return 1
-  for pair in "$@"; do shared_layout_set "$dir/.claude/feature/config.sh" "${pair%%=*}" "${pair#*=}" || return 1; done
+  for pair in "$@"; do config_fixture_set "$dir/.claude/feature/config.sh" "${pair%%=*}" "${pair#*=}" || return 1; done
   (cd "$dir" && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm init)
 }
 

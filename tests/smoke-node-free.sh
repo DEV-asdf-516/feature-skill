@@ -19,6 +19,7 @@
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/tests/config-fixture.sh"
 source "$ROOT/tests/runtime-fixture.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/feature-smoke-node-free-XXXXXX")"; WORK="$(cd "$WORK" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
@@ -52,12 +53,12 @@ FAKE="$ROOT/tests/fake-codex-app-server.py"
 setup_project() { # name claude-backend codex-backend codex-bin → $WORK/<name>
   local proj="$WORK/$1" skill
   mkdir -p "$proj/.claude/hooks" "$proj/.claude/skills"
-  cp -R "$ROOT/.claude/skills/feature" "$proj/.claude/skills/feature" || die "스킬 복사 실패"
+  cp -R "$ROOT/.claude/skills/feature" "$proj/.claude/skills/feature" && config_fixture_reset "$proj/.claude/skills/feature/config.sh" || die "스킬 복사 실패"
   skill="$proj/.claude/skills/feature"
   runtime_artifact_copy "$FEATURE_SMOKE_RUNTIME_DIR" "$skill/bin" || die "런타임 복사 실패: $RUNTIME_ARTIFACT_DETAIL"
   echo "core rules" > "$proj/.claude/hooks/core_rules.md"; printf '{"hooks":{}}\n' > "$proj/.claude/settings.json"
   sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"$2\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$WORK/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"$3\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$4\"|; \
-    s/^TEST_CMD=\"CHANGE_ME\"/TEST_CMD=\"true\"/; s/^LINT_CMD=\"CHANGE_ME\"/LINT_CMD=\"true\"/; \
+    s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; \
     s/^REVIEWER_CLI=.*/REVIEWER_CLI=\"codex\"/; s/^REVIEWER_MODEL=.*/REVIEWER_MODEL=\"gpt-5.6-sol\"/" "$skill/config.sh" && rm -f "$skill/config.sh.bak"
   printf 'CODEX_APP_SERVER_NODE_BIN="%s"\n' "$WORK/no-such-node" >> "$skill/config.sh"   # 남은 옛 설정(없는 경로) — 읽히지 않아야 한다(막지도 않는다)
   mkdir -p "$proj/.codex/hooks" && cp "$ROOT/.codex/hooks/worker_guard.sh" "$proj/.codex/hooks/worker_guard.sh"

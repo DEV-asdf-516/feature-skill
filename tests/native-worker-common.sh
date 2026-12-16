@@ -31,6 +31,7 @@
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-worker-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/transcripts" "$TMP/state"
@@ -42,7 +43,7 @@ unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL NTFY_TOPIC WORKE
 unset CLAUDE_PID
 export CLAUDE_CODE_SESSION_ID="sess-main" FEATURE_LIVE_TEE=1
 
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 cp "$PROJECT_SRC/.claude/hooks/feature_native_agent.sh" "$TMP/repo/.claude/hooks/" || fail "훅 복사 실패"
 HOOK="$TMP/repo/.claude/hooks/feature_native_agent.sh"
@@ -81,9 +82,11 @@ echo full-test >> "$MOCK_LOG"
 [ ! -f "$MOCK_STATE/fail-full" ] || { rm -f "$MOCK_STATE/fail-full"; [ ! -f "$MOCK_STATE/touch-on-fail" ] || { rm -f "$MOCK_STATE/touch-on-fail"; echo "touched by test" >> src/u03.txt; }; echo "full test failed"; exit 1; }
 EOS
 chmod +x "$TMP/bin/claude" "$TMP/bin/codex" "$TMP/bin/full-test"
-sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|; \
+sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|; \
   s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"native\"|; s|^WORKER_MODEL=.*|WORKER_MODEL=\"claude-opus-5-5\"|; s|^DESIGN_REVISION_MODEL=.*|DESIGN_REVISION_MODEL=\"gpt-6-sol\"|; \
-  s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"gpt-6.2-astra\"|; s|^REVIEWER_MODEL=.*|REVIEWER_MODEL=\"gpt-5.6-sol\"|; s|^FIXER_MODEL=.*|FIXER_MODEL=\"gpt-5.6-sol\"|" "$CFG" && rm -f "$CFG.bak"
+  s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"gpt-6.2-astra\"|; s|^REVIEWER_MODEL=.*|REVIEWER_MODEL=\"gpt-5.6-sol\"|; s|^FIXER_MODEL=.*|FIXER_MODEL=\"gpt-5.6-sol\"|; \
+  s|^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*|WORKER_SESSION_ROTATE_INPUT_TOKENS=\"\${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}\"|; \
+  s|^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=.*|WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=\"\${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-400000}\"|" "$CFG" && rm -f "$CFG.bak"
 
 cd "$TMP/repo" || exit 1
 git init -q

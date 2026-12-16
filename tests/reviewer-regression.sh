@@ -22,6 +22,7 @@ CASES_DIR="$SOURCE_ROOT/tests/reviewer-cases"
 REVIEWER_FEATURE_ID="reviewer-case"   # 모든 사례 contract.toon 의 feature_id
 source "$SOURCE_ROOT/tests/contract-fixture.sh"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
+source "$SOURCE_ROOT/tests/config-fixture.sh"
 # 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
 source "$SOURCE_ROOT/tests/regression-pool.sh"
 regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
@@ -204,8 +205,8 @@ run_reviewer_case() { # case_dir
   cp "$SRC_CONFIG" "$cfg"   # 실제 모델 설정 그대로
   { read -r claude_bin; read -r codex_bin; } < <(write_fakes "$target" "$case_dir" "$round")
   if [ "$round" = 2 ]; then max_rounds=1; else max_rounds=0; fi   # Round 1 사례는 리뷰 1회, 수정자 없음
-  sed -i.bak "s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; s/^MAX_IMPL_ROUNDS=.*/MAX_IMPL_ROUNDS=$max_rounds/; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$claude_bin\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$codex_bin\"|" "$cfg"
-  rm -f "$cfg.bak"
+  config_fixture_set "$cfg" TEST_CMD true LINT_CMD true MAX_IMPL_ROUNDS "$max_rounds" CLAUDE_BACKEND legacy_cli CLAUDE_BIN "$claude_bin" \
+    CODEX_BACKEND legacy_exec CODEX_BIN "$codex_bin"
   cp -R "$case_dir/base/." "$target/"
   (cd "$target" && git add -A && git -c user.email=t@t -c user.name=t commit -qm fixture)
   mkdir -p "$target/.agent-work"

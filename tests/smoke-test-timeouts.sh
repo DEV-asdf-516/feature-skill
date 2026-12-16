@@ -30,6 +30,7 @@
 set -u
 unset NTFY_TOPIC NTFY_TOKEN TARGETED_TEST_TIMEOUT_SEC VERIFY_TIMEOUT_SEC SMOKE_TIMEOUT_SEC
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 # 중첩 run-smokes 사본(T2·T6)은 런타임을 빌드하지 않고 물려받는다 — 단독 실행도 run-smokes 아래와 같은 런타임을 쓴다
 source "$PROJECT_SRC/tests/runtime-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
@@ -40,11 +41,11 @@ fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/run.log" ] || tail -25 "$TMP/r
 pass() { echo "[SMOKE PASS] $*"; }
 
 # --- fixture 프로젝트: 스킬 복사 + CHANGE_ME 채움 ---
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 RUNTIME_LIB="$TMP/repo/.claude/skills/feature/scripts/lib/runtime.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"$TMP/bin/full-lint\"|" "$CFG" && rm -f "$CFG.bak"
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=.*|LINT_CMD=\"$TMP/bin/full-lint\"|" "$CFG" && rm -f "$CFG.bak"
 grep -q '^TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"' "$CFG" || fail "픽스처: 소스 config.sh 에 TARGETED_TEST_TIMEOUT_SEC 템플릿 줄이 없음"
 cd "$TMP/repo" || exit 1
 git init -q

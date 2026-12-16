@@ -19,6 +19,7 @@ set -u
 export TZ=UTC
 unset CLAUDE_CODE_SESSION_ID   # 직접 실행해도 실제 세션을 결속하지 않는다(CLAUDE_CONFIG_DIR 는 아래에서 fixture 로 고정)
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-parent-usage-$$"
 mkdir -p "$TMP"
@@ -30,10 +31,10 @@ pass() { echo "[SMOKE PASS] $*"; }
 # --- fixture 저장소: main + 피처 worktree 둘(feature/fa · feature/fb). 스킬 사본은 러너(--cost-report) 실행용 ---
 REPO="$TMP/repo"
 mkdir -p "$REPO/.claude/hooks" "$REPO/.claude/skills" "$REPO/src"
-cp -R "$SKILL_SRC" "$REPO/.claude/skills/feature" || fail "스킬 복사 실패"
+cp -R "$SKILL_SRC" "$REPO/.claude/skills/feature" && config_fixture_reset "$REPO/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 echo "core rules" > "$REPO/.claude/hooks/core_rules.md"
 CFG="$REPO/.claude/skills/feature/config.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"true\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"true\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
 mkdir -p "$TMP/bin"
 for b in claude codex; do printf '%s\n' '#!/usr/bin/env bash' "echo $b >> \"$TMP/model-calls.log\"" 'exit 1' > "$TMP/bin/$b"; chmod +x "$TMP/bin/$b"; done
 printf '.claude/skills/\n.agent-work/\n' > "$REPO/.gitignore"

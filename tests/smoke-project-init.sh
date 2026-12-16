@@ -129,7 +129,7 @@ jq -s '.[0:2]' "$TMP/entries" > "$TMP/claude-entries"; jq -s '.[2:]' "$TMP/entri
 jq --slurpfile a "$TMP/claude-entries" '$a[0] as $add | '"$merge" "$P/.claude/settings.json" > "$TMP/merged" && cat "$TMP/merged" > "$P/.claude/settings.json"
 jq --slurpfile a "$TMP/codex-entries" '$a[0] as $add | '"$merge" "$P/.codex/hooks.json" > "$TMP/merged" && cat "$TMP/merged" > "$P/.codex/hooks.json"
 grep -q 'Codex 가드가 이 버전의 배포본과 다르고' "$TMP/out" || fail "I4: 고친 가드를 알리지 않음"
-shared_layout_set "$P/.claude/feature/config.sh" CODEX_APP_GUARD_REVIEWED_SHA256 "$(shasum -a 256 < "$P/.codex/hooks/worker_guard.sh" | cut -d' ' -f1)"
+config_fixture_set "$P/.claude/feature/config.sh" CODEX_APP_GUARD_REVIEWED_SHA256 "$(shasum -a 256 < "$P/.codex/hooks/worker_guard.sh" | cut -d' ' -f1)"
 run_at "$P" init
 [ "$RC" = 0 ] && ! grep -q 'WARN' "$TMP/out" || fail "I4: 출력한 항목을 더하고 가드 지문을 등록했는데 경고가 남음(rc $RC)"
 pass "I4: 있는 파일은 바이트·시각 그대로, 빠진 등록 셋은 그대로 더하면 완성되는 항목으로 출력, 고친 Codex 가드는 지문을 등록할 때까지 알린다"
@@ -207,7 +207,7 @@ expect_mismatch() { # label 문구 — $P 의 status 가 exit 2 이고 그 문�
 healthy() { run_at "$P" status; [ "$RC" = 0 ] || fail "S2: $1 을 되돌렸는데 불일치가 남음(rc $RC)"; }
 CFG="$P/.claude/feature/config.sh"; HOOK="$P/.claude/hooks/feature_native_wake.sh"; SETTINGS="$P/.claude/settings.json"
 cp "$CFG" "$TMP/cfg"; cp "$HOOK" "$TMP/hook"; cp "$SETTINGS" "$TMP/settings"
-shared_layout_set "$CFG" LINT_CMD CHANGE_ME; expect_mismatch "필수 설정" "CHANGE_ME 다: LINT_CMD ($CFG)"; cat "$TMP/cfg" > "$CFG"
+config_fixture_set "$CFG" LINT_CMD CHANGE_ME; expect_mismatch "필수 설정" "CHANGE_ME 다: LINT_CMD ($CFG)"; cat "$TMP/cfg" > "$CFG"
 echo 'return 3' >> "$CFG"; expect_mismatch "읽히지 않는 설정" "설정 파일을 평가하지 못했다: $CFG"; cat "$TMP/cfg" > "$CFG"; healthy 설정
 mv "$HOOK" "$TMP/held"; expect_mismatch "위임 없음" "위임 파일이 없다: $HOOK"; mv "$TMP/held" "$HOOK"
 echo '# 고침' >> "$HOOK"; expect_mismatch "다른 위임" "기본 버전의 것과 다르다: $HOOK"; before="$(digest "$P")"; run_at "$P" init
@@ -223,7 +223,7 @@ mv "$P/.codex/hooks.json" "$TMP/held-json"; expect_mismatch "등록 파일 없�
 DEFINITION="$(ls "$P"/.claude/agents/feature-worker-*.md)"
 mv "$DEFINITION" "$TMP/definition"; expect_mismatch "정의 없음" "정의가 없거나 내용이 다르다: $DEFINITION"
 echo x > "$DEFINITION"; expect_mismatch "다른 정의" "정의가 없거나 내용이 다르다: $DEFINITION"; mv "$TMP/definition" "$DEFINITION"
-shared_layout_set "$CFG" WORKER_EFFORT low; run_at "$P" init; run_at "$P" status --json
+config_fixture_set "$CFG" WORKER_EFFORT low; run_at "$P" init; run_at "$P" status --json
 [ "$RC" = 0 ] && jq -e --arg n "${DEFINITION##*/}" '.project.unused_definitions == [$n]' "$TMP/out" >/dev/null && [ -f "$DEFINITION" ] || fail "S2: 쓰지 않게 된 정의를 알리지 않거나 불일치로 봄(rc $RC)"
 cat "$TMP/cfg" > "$CFG"; healthy 정의
 

@@ -76,8 +76,17 @@ old_runner() { # dir args… → RC, $OUT. 프로젝트 사본(또는 그 자리
   RC=0; (cd "$dir" && bash $SKILL/scripts/feature-run.sh "$@") > "$OUT" 2>&1 < /dev/null || RC=$?
 }
 
+# 임시 소스의 작업 트리에만 표식을 둬서, 같은 저장소의 링크가 HEAD 템플릿을 썼는지 구별한다.
+SAME_SOURCE="$TMP/source-alias"
+mkdir -p "$SOURCE/tests" && cp "$PROJECT_SRC/tests/"{embedded-install,runtime-fixture,config-fixture}.sh "$SOURCE/tests/" \
+  && ln -s "$SOURCE" "$SAME_SOURCE" && git -C "$SOURCE" show "HEAD:$OLD_CONFIG" > "$TMP/same-template" \
+  && printf '%s\n' 'LOCAL_FIXTURE_MARKER=not-a-template' >> "$SOURCE/$OLD_CONFIG" || fail "소스 링크 준비 실패"
+SAME_TARGET="$TMP/alias-target"; git init -q -b main "$SAME_TARGET" \
+  && bash "$SOURCE/tests/embedded-install.sh" "$SAME_TARGET" "$SAME_SOURCE" > "$OUT" 2>&1 \
+  && cmp -s "$TMP/same-template" "$SAME_TARGET/$OLD_CONFIG" || fail "같은 소스의 링크 경로는 HEAD 설정 템플릿을 써야 함"
+cp "$TMP/same-template" "$SOURCE/$OLD_CONFIG" || fail "임시 소스 설정 복구 실패"
 BASE="$TMP/base"; git init -q -b main "$BASE" && bash "$PROJECT_SRC/tests/embedded-install.sh" "$BASE" "$TMP/tree-a" > "$OUT" 2>&1 || fail "종전 설치 준비 실패"
-for pair in TEST_CMD=true LINT_CMD=true CODEX_BACKEND=legacy_exec; do shared_layout_set "$BASE/$OLD_CONFIG" "${pair%%=*}" "${pair#*=}"; done
+for pair in TEST_CMD=true LINT_CMD=true CODEX_BACKEND=legacy_exec; do config_fixture_set "$BASE/$OLD_CONFIG" "${pair%%=*}" "${pair#*=}"; done
 echo base > "$BASE/base.txt"; echo '# 컨벤션' > "$BASE/conventions.md"; save "$BASE" baseline || fail "종전 설치 커밋 실패"
 project() { cp -Rp "$BASE" "$W/$1" && P="$W/$1" && git -C "$P" update-index -q --refresh || fail "프로젝트 $1 준비 실패"; } # name → P
 
@@ -219,8 +228,18 @@ for name in feature-run feature-patch feature-recovery native-agent-bridge nativ
   [ "$RC" = "$want" ] && cmp -s "$OUT" "$TMP/want" || fail "M1: 옛 경로의 $name.sh 가 버전의 것과 다르게 끝남(rc $RC / $want)"
 done
 (cd / && exec "$P/feature-live") > "$OUT" 2>&1 < /dev/null &
-for _ in $(seq 1 100); do [ ! -f "$P/.agent-work/.feature-live.lock/viewer.pid" ] || break; sleep 0.1; done
-viewer="$(cat "$P/.agent-work/.feature-live.lock/viewer.pid" 2>/dev/null)" && kill "$viewer" && grep -q '대기 중' "$OUT" || fail "M1: 저장소 밖에서 부른 feature-live 가 이 프로젝트를 보지 않음"
+viewer_job=$!
+viewer_pid="$P/.agent-work/.feature-live.lock/viewer.pid"
+# PID 가 먼저 기록된다. 대기 문구까지 보인 뒤에만 종료해 초기화 도중에 끊지 않는다.
+for _ in $(seq 1 100); do
+  if [ -s "$viewer_pid" ] && grep -q '대기 중' "$OUT"; then break; fi
+  kill -0 "$viewer_job" 2>/dev/null || break
+  sleep 0.1
+done
+[ -s "$viewer_pid" ] && [ "$(cat "$viewer_pid")" = "$viewer_job" ] && grep -q '대기 중' "$OUT" \
+  || fail "M1: 저장소 밖에서 부른 feature-live 가 이 프로젝트를 보지 않음"
+kill "$viewer_job" || fail "M1: 준비된 feature-live 를 끝내지 못함"
+wait "$viewer_job" 2>/dev/null || :
 # 손으로 고친 agent 정의도 고친 관리 파일이다
 project agent-edit; AGENT=".claude/agents/$(ls "$P/.claude/agents" | head -1)"; echo "우리 팀의 지시" >> "$P/$AGENT"; save "$P" agent; cp "$P/$AGENT" "$TMP/agent.edited"
 refused "M1(고친 agent 정의)" "$P" 1 "         $P/$AGENT" init; [ "$(grep -c "^         $P/" "$OUT")" = 1 ] || fail "M1: 고친 agent 정의 하나만 알리지 않음"
@@ -438,15 +457,15 @@ if smoke_case M5; then
 project partial; for path in "$OLD_CONFIG" .claude/skills/feature-patch feature-live .claude/hooks/feature_native_wake.sh; do mkdir -p "$TMP/removed"; mv "$P/$path" "$TMP/removed/${path//\//_}"; done
 run_at "$P" init
 [ "$RC" = 0 ] && cmp -s "$P/$CONFIG" "$TEMPLATE/config.sh" && [ ! -e "$P/feature-live" ] && [ ! -e "$P/$OLD_CONFIG" ] && [ -x "$P/.claude/hooks/feature_native_wake.sh" ] || fail "M5: 일부만 있는 설치를 옮기지 못함(rc $RC)"
-project work-dir; mkdir -p "$P/.state/native-agent"; shared_layout_set "$P/$OLD_CONFIG" WORK_DIR .state; echo '{}' > "$P/.state/native-agent/pending.json"
+project work-dir; mkdir -p "$P/.state/native-agent"; config_fixture_set "$P/$OLD_CONFIG" WORK_DIR .state; echo '{}' > "$P/.state/native-agent/pending.json"
 refused "M5(다른 WORK_DIR)" "$P" 2 "수용하지 않은 native 요청이 있다" init
 mv "$P/.state/native-agent/pending.json" "$TMP/pending"; run_at "$P" init; [ "$RC" = 0 ] || fail "M5: 다른 WORK_DIR 의 설치를 옮기지 못함(rc $RC)"; healthy "M5(다른 WORK_DIR)" "$P"
 project main; git -C "$P" worktree add -q -b side "$W/side" || fail "M5: worktree 준비 실패"
 side="$(digest "$W/side")"; run_at "$P" init; [ "$RC" = 0 ] && [ "$(digest "$W/side")" = "$side" ] || fail "M5: 원본의 이관이 다른 worktree 를 바꿨거나 실패함(rc $RC)"
-shared_layout_set "$W/side/$OLD_CONFIG" WORKER_MODEL claude-side-1; run_at "$W/side" init
+config_fixture_set "$W/side/$OLD_CONFIG" WORKER_MODEL claude-side-1; run_at "$W/side" init
 [ "$RC" = 0 ] && grep -q '^WORKER_MODEL="claude-side-1"' "$W/side/$CONFIG" || fail "M5: linked worktree 의 사본이 자기 설정으로 옮겨지지 않음(rc $RC)"; healthy "M5(linked worktree)" "$W/side"
 # 공용이 된 프로젝트에 사본의 문서가 다시 생겼다: 지금 설정을 지키고 그 파일만 옮긴다
-shared_layout_set "$P/$CONFIG" WORKER_MODEL claude-now-1; cp "$TMP/tree-a/$SKILL/SKILL.md" "$P/$SKILL/SKILL.md"; cp "$P/$CONFIG" "$TMP/config"
+config_fixture_set "$P/$CONFIG" WORKER_MODEL claude-now-1; cp "$TMP/tree-a/$SKILL/SKILL.md" "$P/$SKILL/SKILL.md"; cp "$P/$CONFIG" "$TMP/config"
 run_at "$P" status; [ "$RC" = 2 ] || fail "M5: 되살아난 스킬 문서를 status 가 알리지 않음(rc $RC)"
 run_at "$P" init; [ "$RC" = 0 ] && cmp -s "$P/$CONFIG" "$TMP/config" && [ ! -e "$P/$SKILL/SKILL.md" ] && grep -q "$SKILL/scripts/feature-run.sh" <(cd "$P" && find "$SKILL/scripts") || fail "M5: 남은 사본만 옮기지 않음(rc $RC)"; healthy "M5(남은 사본)" "$P"
 # 설정 없이 호환 진입점만 있는 저장소에서 진입점이 자기 자신을 다시 부르지 않는다

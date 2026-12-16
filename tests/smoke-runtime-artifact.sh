@@ -23,6 +23,7 @@
 # =============================================================
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/tests/config-fixture.sh"
 source "$ROOT/tests/runtime-fixture.sh"
 RT="$FEATURE_SMOKE_RUNTIME_DIR"
 ARTIFACT_LIB="$ROOT/.claude/skills/feature/scripts/lib/runtime-artifact.sh"
@@ -214,12 +215,12 @@ out="$(env -u FEATURE_SMOKE_RUNTIME_DIR PATH="$LONE/fakebin:$PATH" bash "$LONE/t
 # ---- R6. 러너 G0 — 실제 feature-run.sh 를 스킬 사본으로 돌린다(모델 CLI 는 호출 기록만 남기는 stub)
 PROJ="$WORK/g0/proj"; mkdir -p "$PROJ/.claude/hooks" "$PROJ/.claude/skills" "$WORK/g0/bin"
 PROJ="$(cd "$PROJ" && pwd -P)"
-cp -R "$ROOT/.claude/skills/feature" "$PROJ/.claude/skills/feature"
+cp -R "$ROOT/.claude/skills/feature" "$PROJ/.claude/skills/feature" && config_fixture_reset "$PROJ/.claude/skills/feature/config.sh"
 G0_SKILL="$PROJ/.claude/skills/feature"
 mkdir -p "$G0_SKILL/bin" && cp -p "$RT"/* "$G0_SKILL/bin/"
 echo "core rules" > "$PROJ/.claude/hooks/core_rules.md"; printf '{"hooks":{}}\n' > "$PROJ/.claude/settings.json"
 for cli in claude codex node; do printf '#!/bin/sh\necho "%s $*" >> %q\nexit 1\n' "$cli" "$WORK/g0/calls" > "$WORK/g0/bin/$cli"; chmod +x "$WORK/g0/bin/$cli"; done
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$WORK/g0/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$WORK/g0/bin/codex\"|; s/^TEST_CMD=\"CHANGE_ME\"/TEST_CMD=\"true\"/; s/^LINT_CMD=\"CHANGE_ME\"/LINT_CMD=\"true\"/" "$G0_SKILL/config.sh"
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$WORK/g0/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$WORK/g0/bin/codex\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/" "$G0_SKILL/config.sh"
 ( cd "$PROJ" && git init -q -b main && printf '.agent-work/\n.claude/\n' > .gitignore && echo base > a.txt && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline )
 g0_run() { # → exit, 로그 $WORK/g0/run.log. PATH 앞의 node 는 호출 기록만 남기는 stub 이다
   (cd "$PROJ" && env CODEX_APP_SERVER_NODE_BIN="$WORK/g0/no-such-node" PATH="$WORK/g0/bin:$PATH" bash "$G0_SKILL/scripts/feature-run.sh" --feature g0) > "$WORK/g0/run.log" 2>&1

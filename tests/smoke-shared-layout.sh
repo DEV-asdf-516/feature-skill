@@ -108,7 +108,7 @@ run_in "$OUTSIDE" env FEATURE_PROJECT_ROOT="$PROJ" bash "$RUN" --feature f1
 [ "$RC" = 3 ] && [ "$(jq -r .worktree "$WT/.agent-work/last-result.json")" = "$WT" ] || fail "P2: 저장소 밖에서 명시 루트로 띄운 러너가 같은 피처를 열지 못함(rc $RC)"
 : > "$PROBE"
 # 하위 루프: 예산 0 이면 루프가 검증자를 부르기 직전에 멈춘다(모델 0회) — 러너가 넘긴 두 루트를 루프의 관측으로 본다
-shared_layout_set "$CFG" FEATURE_MAX_COST_USD 0
+config_fixture_set "$CFG" FEATURE_MAX_COST_USD 0
 contract_fixture_design "$WT" f1 || fail "P2: 설계 초안 준비 실패"
 run_in "$PROJ" bash "$RUN" --feature f1
 [ "$RC" = 2 ] && grep -q COST_BUDGET "$WT/.agent-work/run-state.json" || fail "P2: 합의 루프가 비용 예산 멈춤(2)으로 끝나지 않음(rc $RC)"
@@ -124,7 +124,7 @@ for where in "$PROJ" "$WT"; do
   [ "$RC" = 0 ] || fail "P2: App Server status 실패(rc $RC)"
   probed "P2(App Server 도구)" codex-app-server.sh "$PROJ" "$where"
 done
-shared_layout_set "$CFG" CLAUDE_BACKEND native
+config_fixture_set "$CFG" CLAUDE_BACKEND native
 run_in "$WT" bash "$BRIDGE" prepare-agents
 [ "$RC" = 0 ] && grep -qF "agent 정의 디렉터리: $PROJ/.claude/agents " "$TMP/out" && ls "$PROJ/.claude/agents" | grep -qE "^feature-worker-[0-9a-f]{12}\.md\$" && [ ! -e "$WT/.claude/agents" ] \
   || fail "P2: agent 정의가 원본에 쓰이지 않음(rc $RC)"
@@ -169,7 +169,7 @@ refused "P3(current 를 가리키는 다른 링크)" "$PROJ" "PROJECT_PATH_INVAL
 printf 'not json' > "$W/fw/.agent-work/runtime.json"
 refused "P3(읽을 수 없는 원본 기록)" "$W/fw" "PROJECT_PATH_INVALID: 원본 기록을 읽을 수 없다: $W/fw/.agent-work/runtime.json" bash "$RUN"
 rm "$W/fw/.agent-work/runtime.json"
-shared_layout_set "$CFG" WORK_DIR .work && mkdir -p "$W/fw/.work" && jq -n --arg s "$W/own" '{source_root:$s}' > "$W/fw/.work/feature.json"
+config_fixture_set "$CFG" WORK_DIR .work && mkdir -p "$W/fw/.work" && jq -n --arg s "$W/own" '{source_root:$s}' > "$W/fw/.work/feature.json"
 refused "P3(설정된 WORK_DIR 의 기록)" "$W/fw" "PROJECT_PATH_INVALID: $W/fw/.work/feature.json 에 기록된 원본\($W/own\)" bash "$BRIDGE" discard x
 reset_config; rm -r "$W/fw/.work"
 pass "P3: 저장소 밖·설정 없음·루트 아님·다른 저장소·기록과 다른 원본·current 링크 → exit 1 PROJECT_PATH_INVALID, 쓰기·모델 호출 없음"
@@ -283,7 +283,7 @@ case "\$*" in *generate-json-schema*) chmod 755 "$LIVE/bin"; cp -f "$TMP/evil" "
 exec node "$PROJECT_SRC/tests/fake-codex-app-server.mjs" "\$@"
 SWAPPING
 chmod +x "$TMP/bin/codex-swapping"; mkdir -p "$TMP/fake-state"
-shared_layout_set "$CFG" CODEX_BIN "$TMP/bin/codex-swapping"
+config_fixture_set "$CFG" CODEX_BIN "$TMP/bin/codex-swapping"
 export FAKE_LOG="$TMP/fake.log" FAKE_STATE="$TMP/fake-state"
 swapped "App Server 사전 검사 뒤 교체" "" "sha256: .*실행하지 않는다" bash "$LIVE/scripts/codex-app-server.sh" hooks
 reset_config
@@ -318,10 +318,10 @@ missing_setting() { # label names…
   refused "C2($label)" "$PROJ" "필수 설정이 없거나 비었거나 CHANGE_ME 다: $* — 프로젝트 설정 $CFG .*$V/templates/project/config.sh" bash "$RUN" --feature c2
 }
 drop TEST_CMD; missing_setting "빠진 줄" TEST_CMD; reset_config
-shared_layout_set "$CFG" REVIEWER_EFFORT ""; shared_layout_set "$CFG" LINT_CMD CHANGE_ME; missing_setting "빈 값과 CHANGE_ME" REVIEWER_EFFORT LINT_CMD
-shared_layout_set "$CFG" REVIEWER_EFFORT high; run_in "$PROJ" bash "$APP" status; [ "$RC" = 0 ] || fail "C2: 조회 명령이 LINT_CMD 의 CHANGE_ME 에 막힘(rc $RC)"
+config_fixture_set "$CFG" REVIEWER_EFFORT ""; config_fixture_set "$CFG" LINT_CMD CHANGE_ME; missing_setting "빈 값과 CHANGE_ME" REVIEWER_EFFORT LINT_CMD
+config_fixture_set "$CFG" REVIEWER_EFFORT high; run_in "$PROJ" bash "$APP" status; [ "$RC" = 0 ] || fail "C2: 조회 명령이 LINT_CMD 의 CHANGE_ME 에 막힘(rc $RC)"
 refused "C2(상태를 바꾸는 단독 명령)" "$PROJ" "필수 설정이 .*: LINT_CMD " bash "$BRIDGE" discard x
-shared_layout_set "$CFG" LINT_CMD "run lint:"; run_in "$PROJ" bash "$APP" status; [ "$RC" = 0 ] || fail "C2: 콜론으로 끝나는 값이 빈 값으로 판정됨"
+config_fixture_set "$CFG" LINT_CMD "run lint:"; run_in "$PROJ" bash "$APP" status; [ "$RC" = 0 ] || fail "C2: 콜론으로 끝나는 값이 빈 값으로 판정됨"
 reset_config
 pass "C2: 필수 설정 누락·빈 값·CHANGE_ME → 이름·프로젝트 설정 파일·버전 템플릿을 알리고 쓰기 전에 멈춤, 조회 명령 예외 유지"
 
@@ -352,7 +352,7 @@ read_row() { # path → 그 파일을 Read 한 요청의 reference_reads
 }
 reads="$(read_row "$V/SKILL.md")|$(read_row "$V/references/impl-docs.md")|$(read_row "$V/prompts/fixer.md")|$(read_row "$PROJ/versions/notes/SKILL.md")|$(read_row "$PROJ/.claude/skills/feature/SKILL.md")"
 [ "$reads" = '["SKILL.md"]|["references/impl-docs.md"]|[]|[]|["SKILL.md"]' ] || fail "H1: 참조 문서 읽기 분류가 다름: $reads"
-shared_layout_set "$CFG" ORCHESTRATOR_AUTO_COMPACT_WINDOW 150000
+config_fixture_set "$CFG" ORCHESTRATOR_AUTO_COMPACT_WINDOW 150000
 run_in "$WT" env CLAUDE_BIN=false bash "$V/scripts/compact-policy.sh" status
 [ "$RC" = 0 ] && grep -q '후보 — 적용하지 않는다): 150000' "$TMP/out" || fail "H1: 압축 후보를 원본의 설정에서 읽지 않음(rc $RC)"
 reset_config

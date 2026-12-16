@@ -22,6 +22,7 @@ CASES_DIR="$SOURCE_ROOT/tests/validator-cases"
 VALIDATOR_FEATURE_ID="validator-case"   # 모든 사례 contract.toon 의 feature_id
 source "$SOURCE_ROOT/tests/contract-fixture.sh"
 SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
+source "$SOURCE_ROOT/tests/config-fixture.sh"
 # 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
 source "$SOURCE_ROOT/tests/regression-pool.sh"
 regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
@@ -142,7 +143,7 @@ run_validator_case() { # case_dir
   bash "$SOURCE_ROOT/tests/embedded-install.sh" "$target" >/dev/null
   cfg="$target/.claude/skills/feature/config.sh"
   cp "$SRC_CONFIG" "$cfg"   # 실제 모델 설정 그대로
-  sed -i.bak 's/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$cfg"
+  config_fixture_set "$cfg" TEST_CMD true LINT_CMD true
   mkdir -p "$target/.agent-work"
   cp "$case_dir/input/request.txt" "$target/.agent-work/request.txt"
   cp "$case_dir/input/contract.toon" "$target/.agent-work/contract-draft.toon"

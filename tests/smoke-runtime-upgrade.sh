@@ -19,6 +19,7 @@
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 source "$PROJECT_SRC/tests/runtime-fixture.sh"
 REF_DIR="$PROJECT_SRC/tests/reference-js/e596faf"
@@ -65,7 +66,7 @@ chmod +x "$TMP/bin/claude" "$TMP/bin/codex" "$TMP/bin/full-test" "$TMP/bin/unit-
 new_repo() { # dir → 스킬 사본·훅·가드가 있는 git 저장소
   local repo="$1"
   mkdir -p "$repo/.claude/hooks" "$repo/.claude/skills"
-  cp -R "$SKILL_SRC" "$repo/.claude/skills/feature" || fail "스킬 복사 실패"
+  cp -R "$SKILL_SRC" "$repo/.claude/skills/feature" && config_fixture_reset "$repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
   runtime_artifact_copy "$FEATURE_SMOKE_RUNTIME_DIR" "$repo/.claude/skills/feature/bin" || fail "런타임 복사 실패: $RUNTIME_ARTIFACT_DETAIL"
   cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$repo/.claude/hooks/core_rules.md"
   cp "$PROJECT_SRC/.claude/hooks/feature_native_agent.sh" "$repo/.claude/hooks/" || fail "훅 복사 실패"
@@ -78,7 +79,7 @@ REPO="$TMP/repo"; new_repo "$REPO"
 SKILL="$REPO/.claude/skills/feature"; CFG="$SKILL/config.sh"; LOADER="$SKILL/scripts/lib/bootstrap.sh"; HOOK="$REPO/.claude/hooks/feature_native_agent.sh"
 V="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$SKILL/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
 RV="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$SKILL/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
-sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|; \
+sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|; \
   s|^DESIGN_REVISION_MODEL=.*|DESIGN_REVISION_MODEL=\"claude-fable-5-2\"|; s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"gpt-6-astra\"|; s|^WORKER_MODEL=.*|WORKER_MODEL=\"gpt-6-luna\"|; \
   s|^REVIEWER_MODEL=.*|REVIEWER_MODEL=\"gpt-5.6-sol\"|; s|^FIXER_MODEL=.*|FIXER_MODEL=\"claude-sonnet-5-5\"|; s|^VALIDATOR_PROFILE=.*|VALIDATOR_PROFILE=\"none\"|" "$CFG" && rm -f "$CFG.bak"
 export FAKE_LOG="$TMP/fake.log" FAKE_STATE="$TMP/state"; : > "$FAKE_LOG"; mkdir -p "$FAKE_STATE"
@@ -178,7 +179,7 @@ pass "U1: 버전 1 계약 위의 대기 요청 — 같은 런타임이 발행한
 # ================= U2. 호출 기록 =================
 REPO2="$TMP/repo2"; new_repo "$REPO2"
 SKILL2="$REPO2/.claude/skills/feature"; CFG2="$SKILL2/config.sh"; LOADER2="$SKILL2/scripts/lib/bootstrap.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"true\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|; \
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"true\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|; \
   s/^REVIEWER_CLI=.*/REVIEWER_CLI=\"codex\"/; s/^REVIEWER_MODEL=.*/REVIEWER_MODEL=\"gpt-5.6-sol\"/" "$CFG2" && rm -f "$CFG2.bak"
 export FAKE_LOG="$TMP/fake2.log" FAKE_STATE="$TMP/state2"; : > "$FAKE_LOG"; mkdir -p "$FAKE_STATE"
 REPLY='{"ok":true}'; printf '%s' "$REPLY" > "$FAKE_STATE/reply-default.txt"
@@ -233,7 +234,7 @@ pass "U2: JS 시절 호출 기록 — ACCEPTED 는 같은 thread 로 재개, 수
 SRC3="$TMP/proj3"; new_repo "$SRC3"
 SKILL3="$SRC3/.claude/skills/feature"; CFG3="$SKILL3/config.sh"
 sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/claude\"|; \
-  s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"true\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|" "$CFG3" && rm -f "$CFG3.bak"
+  s|^TEST_CMD=.*|TEST_CMD=\"true\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|" "$CFG3" && rm -f "$CFG3.bak"
 cd "$SRC3" || exit 1
 git init -q -b main && printf '.agent-work/\n.claude/\n.codex/\n' > .gitignore && mkdir -p src && echo base > src/a.txt && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 WT3="$TMP/proj3-feature-f3"; AW3="$WT3/.agent-work"

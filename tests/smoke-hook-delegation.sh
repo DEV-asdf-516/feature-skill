@@ -59,7 +59,7 @@ done
 VA="$(release_version_id "$(git -C "$SOURCE" rev-parse A)")"; VB="$(release_version_id "$(git -C "$SOURCE" rev-parse B)")"; A="$STORE/versions/$VA"; B="$STORE/versions/$VB"
 for project in "$PROJ" "$OTHER"; do
   shared_layout_project "$project" "$A" || fail "프로젝트 준비 실패"
-  for pair in CLAUDE_BACKEND=native VALIDATOR_MODEL=claude-opus-5-5 VALIDATOR_PROFILE=none WORKER_MODEL=claude-opus-5-5; do shared_layout_set "$project/.claude/feature/config.sh" "${pair%%=*}" "${pair#*=}"; done
+  for pair in CLAUDE_BACKEND=native VALIDATOR_MODEL=claude-opus-5-5 VALIDATOR_PROFILE=none WORKER_MODEL=claude-opus-5-5; do config_fixture_set "$project/.claude/feature/config.sh" "${pair%%=*}" "${pair#*=}"; done
 done
 if stat -c %Y / >/dev/null 2>&1; then STAT=(-c '%Y %a %n'); else STAT=(-f '%m %Lp %N'); fi
 # 살아 있는 감시자의 heartbeat(continuation/)는 뺀다
@@ -227,7 +227,7 @@ fire "$PROJ" .claude/skills/feature/scripts/hooks/precompact.sh "$precompact"; h
 fire "$PROJ" "$HOOKS/compact_recovery.sh" "$(jq -c '.session_id = "sess-one"' <<< "$compact")"; [ -z "$OUT" ] && [ "$RC" = 0 ] || fail "R2: 결속된 피처가 없는 세션에 출력이 있음: $OUT"
 [ "$(digest "$W")" = "$before" ] || fail "R2: 복구·요약 훅이 무언가를 씀"
 # WORK_DIR 을 바꾼 프로젝트 — 설정의 값으로 세션 결속을 찾고, 설정을 읽지 않는 복구 스크립트에도 그 값을 준다
-shared_layout_set "$OTHER/.claude/feature/config.sh" WORK_DIR .state && echo ".state/" >> "$OTHER/.gitignore"
+config_fixture_set "$OTHER/.claude/feature/config.sh" WORK_DIR .state && echo ".state/" >> "$OTHER/.gitignore"
 run_feature "$OTHER" fw "$A"; [ "$RC" = 3 ] && [ -f "$(tree_of "$OTHER" fw)/.state/run-state.json" ] || fail "R2(WORK_DIR): 피처 준비 실패(rc $RC)"
 jq -nc '{session_id: "sess-work", claude_pid: null, kind: "run", continuation_parent_request_id: null, started_at: "2026-01-01T00:00:00Z"}' >> "$(tree_of "$OTHER" fw)/.state/parent-sessions.jsonl"
 fire "$OTHER" "$HOOKS/compact_recovery.sh" "$(jq -c '.session_id = "sess-work"' <<< "$compact")"; handled_by "R2(WORK_DIR)" "$A"

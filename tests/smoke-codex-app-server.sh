@@ -21,6 +21,7 @@
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-appserver-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks" "$TMP/side" "$TMP/state"
@@ -30,7 +31,7 @@ command -v node >/dev/null 2>&1 || fail "node 가 없다 — 이 스모크의 �
 source "$PROJECT_SRC/tests/runtime-fixture.sh"   # run-smokes 가 스테이징한 Rust 런타임 — 스킬 사본의 bin/ 으로 복사한다(I2 의 프로젝트 사본은 tests/embedded-install.sh 가 만든다)
 unset CODEX_APP_GUARD_REVIEWED_SHA256   # 사용자 환경에 등록된 가드 지문이 사례(배포본 지문 하나만 통과)를 흐리지 않게 한다
 
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 runtime_artifact_copy "$FEATURE_SMOKE_RUNTIME_DIR" "$TMP/repo/.claude/skills/feature/bin" || fail "런타임 복사 실패: $RUNTIME_ARTIFACT_DETAIL"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
@@ -38,7 +39,7 @@ LOADER="$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh"
 RUNTIME_LIB="$TMP/repo/.claude/skills/feature/scripts/lib/runtime.sh"
 # 새 설치의 기본값을 검증한다 — CODEX_BACKEND 줄은 건드리지 않는다(소스 config.sh 의 기본값이 app_server 여야 한다).
 grep -q '^CODEX_BACKEND="app_server"' "$CFG" || fail "소스 config.sh 의 CODEX_BACKEND 기본값이 app_server 가 아니다"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"true\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"true\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
 # 역할 CLI 고정: 이 스모크는 Codex 어댑터 규약을 검증한다 — production config 의 모델→CLI 매핑이 바뀌어도 사례 의미가 유지된다.
 sed -i.bak 's/^REVIEWER_CLI=.*/REVIEWER_CLI="codex"/; s/^VALIDATOR_CLI=.*/VALIDATOR_CLI="codex"/; s/^FIXER_CLI=.*/FIXER_CLI="claude"/; s/^DESIGNER_CLI=.*/DESIGNER_CLI="claude"/; s/^WORKER_CLI=.*/WORKER_CLI="codex"/; s/^WORKER_MODEL=.*/WORKER_MODEL="gpt-6-luna"/; s/^REVIEWER_MODEL=.*/REVIEWER_MODEL="gpt-5.6-sol"/' "$CFG" && rm -f "$CFG.bak"
 cd "$TMP/repo" || exit 1
@@ -506,7 +507,7 @@ bash "$PROJECT_SRC/tests/embedded-install.sh" "$INST" > "$TMP/i2.log" 2>&1 || { 
 ICFG="$INST/.claude/skills/feature/config.sh"
 grep -q '^CODEX_BACKEND="app_server"' "$ICFG" && [ -f "$INST/.claude/skills/feature/scripts/codex-app-server.sh" ] && [ -x "$INST/.claude/skills/feature/bin/feature-codex-app-server" ] \
   || fail "I2: 사본의 기본 backend·런타임 파일 불일치"
-sed -i.bak '/^CODEX_BACKEND=/d; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$ICFG" && rm -f "$ICFG.bak"
+sed -i.bak '/^CODEX_BACKEND=/d; s/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$ICFG" && rm -f "$ICFG.bak"
 [ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: CODEX_BACKEND 줄이 없는 기존 설정이 기본값 app_server 로 라우팅되지 않음"
 [ "$( cd "$INST" && source "$INST/.claude/skills/feature/scripts/lib/bootstrap.sh" && CODEX_BACKEND="" && role_backend REVIEWER )" = codex_app_server ] || fail "I2: 빈 CODEX_BACKEND 가 app_server 로 라우팅되지 않음"
 printf 'FEATURE_RUNTIME_CONTRACT_VERSION=2\n' >> "$ICFG"   # 구 설정: 런타임 소유 줄(분리 이전의 런타임 계약 표식)이 남은 config.sh

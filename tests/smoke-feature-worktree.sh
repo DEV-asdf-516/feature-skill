@@ -40,6 +40,7 @@
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-worktree-$$"
 WORK="$TMP/work"
@@ -50,7 +51,7 @@ fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 
 # --- 임시 저장소: 스킬 복사 + CLI/명령을 true 로 ---
-cp -R "$SKILL_SRC" "$SRC/.claude/skills/feature" || fail "스킬 복사 실패"
+cp -R "$SKILL_SRC" "$SRC/.claude/skills/feature" && config_fixture_reset "$SRC/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$SRC/.claude/hooks/" 2>/dev/null || echo "core rules" > "$SRC/.claude/hooks/core_rules.md"
 printf '{"hooks":{}}\n' > "$SRC/.claude/settings.json"
 mkdir -p "$SRC/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$SRC/.codex/hooks/worker_guard.sh"
@@ -59,7 +60,7 @@ LOADER="$SRC/.claude/skills/feature/scripts/lib/bootstrap.sh"
 # 모델 CLI 는 실패하는 스텁이다 — 이 스모크는 모델을 부르지 않는다. 부르면 조용히 성공하지 않고 기록이 남는다(끝에서 0회 확인)
 MODEL_LOG="$TMP/model-calls.log"; : > "$MODEL_LOG"
 printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 97\n' "$MODEL_LOG" > "$TMP/model-must-not-run" && chmod +x "$TMP/model-must-not-run"
-sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="'"$TMP"'/model-must-not-run"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="'"$TMP"'/model-must-not-run"|; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="'"$TMP"'/model-must-not-run"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="'"$TMP"'/model-must-not-run"|; s/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
 RUN="$SRC/.claude/skills/feature/scripts/feature-run.sh"
 GIT="git -c user.email=smoke@test -c user.name=smoke"
 

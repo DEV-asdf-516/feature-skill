@@ -12,6 +12,8 @@
 # =============================================================
 set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$SOURCE_ROOT/tests/config-fixture.sh"
+unset REGRESSION_CONFIG_FILE  # E~G만 각 사례의 덮어쓰기를 명시한다
 TMP="$(mktemp -d)"
 COPY="$TMP/re po"; mkdir -p "$COPY" "$TMP/bin" "$TMP/state"   # 저장소 경로에 공백 — 하네스의 사례 경로 목록이 경로를 가르지 않는다(옛 공백 구분 목록은 여기서 ERROR)
 fail() { echo "[FAIL] $1" >&2; echo "   작업 디렉터리: $TMP" >&2; exit 1; }
@@ -51,10 +53,14 @@ export FAKE_WORKER_LOG="$TMP/state/worker.log"
 
 CFG="$COPY/.claude/skills/feature/config.sh"
 RUNTIME_LIB="$COPY/.claude/skills/feature/scripts/lib/runtime.sh"
+config_fixture_reset "$CFG"
 sed -i.bak "s|^WORKER_MODEL=.*|WORKER_MODEL=\"gpt-6-luna\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/fake-codex-worker\"|; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/stub-claude\"|" "$CFG"
 grep -q "fake-codex-worker" "$CFG" || fail "사본 config.sh 에 가짜 워커 CLI 를 고정하지 못함"
 # 저장소의 회귀 전용 설정(tests/regression.config.sh)이 워커 모델·CLI 를 바꾸면 위 고정이 무너진다 — 사본에서는 덮어쓰기 없음으로 고정(사례 E·F 는 REGRESSION_CONFIG_FILE 로 따로 준다)
-: > "$COPY/tests/regression.config.sh"
+config_fixture_write "$COPY/tests/regression.config.sh" printf '%s\n' '# worker smoke: no regression overrides'
+# embedded-install 은 같은 소스에서 HEAD 템플릿을 읽는다. 가짜 CLI 만 담은 설정을 임시 저장소의 첫 커밋에 둔다.
+git -C "$COPY" add -f -- .claude/skills/feature/config.sh
+git -C "$COPY" -c user.email=smoke@test -c user.name=smoke commit -qm 'seed worker smoke config'
 
 run_harness() { # mode case → stdout 을 $TMP/state/<mode>.out 에, rc 반환
   local mode="$1" case="$2" rc=0

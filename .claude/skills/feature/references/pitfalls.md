@@ -87,6 +87,7 @@
 - native 경로를 타는 스모크는 `CLAUDE_PID` 를 unset 한다. 안 하면 세션 안에서 돌릴 때 방금 만든 임시 정의가 등록 증거 게이트에 걸린다.
 - Claude Code 전사·훅 입력을 흉내 내는 fixture 는 실제 전사에서 모양을 먼저 확인한다. 부모 전사는 같은 `message.id` 의 assistant 레코드마다 content 블록이 하나씩이고, 한 요청에 tool_use 가 여럿일 수 있다. 구현의 가정을 기대값으로 굳힌 fixture 는 결함을 정답으로 고정한다.
 - 스모크는 `NTFY_*` 환경을 물려받지 않게 한다. `tests/run-smokes.sh` 가 이미 제거하므로 새 스모크를 직접 돌릴 때도 같은 방식으로 실행한다.
+- 작업 트리에서 스킬을 복사한 스모크는 `config_fixture_reset` 으로 사본의 `config.sh` 를 HEAD 템플릿으로 통째로 바꾸고, 작업 트리 `config.sh` 를 기대값으로 읽지 않는다(`config_fixture_template`). 사용자가 그 파일에 둔 명령 치환·알림 토픽이 사본에서 실행·발송되기 때문이다. 그래서 커밋 전 템플릿 변경(새 설정 줄)은 일반 스모크 사본에 없으니, 그 설정을 쓰는 스모크는 `config_fixture_set` 으로 줄을 넣는다. 실제 사용자 설정을 복사하는 것은 유료 회귀뿐이다.
 - 저장소 사본에서 회귀 스크립트를 돌리는 스모크는 `tests/regression.config.sh` 를 비워 고정한다. 회귀 설정 변경이 `CHANGE_ME` 거부나 가짜 CLI 고정을 우회하지 않는지 먼저 본다.
 - 유료 실모델 회귀는 사용자 승인 뒤 `ALLOW_REAL_LLM_REGRESSION` 으로만 돌린다. 프롬프트·스키마를 고친 뒤에는 회귀가 필요하다고 보고하고 명령만 알려 준다.
 - 실모델 회귀가 깨지면 이슈별로 문서 줄 근거를 들어 검증자 과잉(OVERREACH)·fixture 이관(FIXTURE_MIGRATION)·둘 다(BOTH)로 분류한 뒤 고친다. fixture 이관은 원래 쟁점을 그대로 둔다.

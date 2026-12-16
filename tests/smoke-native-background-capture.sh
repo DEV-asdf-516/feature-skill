@@ -12,6 +12,7 @@
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-bg-$$"
 mkdir -p "$TMP"
@@ -398,7 +399,7 @@ pass "G13. 백그라운드가 없던 요청의 final_message·NO_REPORT 경로�
 # =============================================================
 R="$TMP/runner"
 mkdir -p "$R/bin" "$R/repo/.claude/hooks" "$R/repo/.claude/skills" "$R/transcripts"
-cp -R "$SKILL_SRC" "$R/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+cp -R "$SKILL_SRC" "$R/repo/.claude/skills/feature" && config_fixture_reset "$R/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$R/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$R/repo/.claude/hooks/core_rules.md"
 cp "$HOOK" "$R/repo/.claude/hooks/" || fail "훅 복사 실패"
 RHOOK="$R/repo/.claude/hooks/feature_native_agent.sh"
@@ -414,7 +415,7 @@ chmod +x "$R/bin/claude" "$R/bin/codex"
 export CLI_LOG="$R/cli.log"; : > "$CLI_LOG"
 CFG="$R/repo/.claude/skills/feature/config.sh"
 for e in "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$R/bin/claude\"|" "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$R/bin/codex\"|" \
-         's|^TEST_CMD="CHANGE_ME"|TEST_CMD="true"|' 's|^LINT_CMD="CHANGE_ME"|LINT_CMD="true"|' 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="native"|' \
+         's|^TEST_CMD=.*|TEST_CMD="true"|' 's|^LINT_CMD=.*|LINT_CMD="true"|' 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="native"|' \
          's|^DESIGN_REVISION_MODEL=.*|DESIGN_REVISION_MODEL="claude-fable-5-2"|' 's|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL="claude-opus-5-5"|' \
          's|^WORKER_MODEL=.*|WORKER_MODEL="claude-opus-5-5"|' 's|^REVIEWER_MODEL=.*|REVIEWER_MODEL="claude-sonnet-5-5"|' 's|^FIXER_MODEL=.*|FIXER_MODEL="claude-sonnet-5-5"|' \
          's|^VALIDATOR_PROFILE=.*|VALIDATOR_PROFILE="none"|'; do

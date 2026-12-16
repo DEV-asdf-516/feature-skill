@@ -17,6 +17,7 @@
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT CLAUDE_PID
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-delivery-record-$$"
 mkdir -p "$TMP/repo/.claude/hooks"
@@ -25,7 +26,7 @@ fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/out.log" ] || tail -20 "$TMP/o
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 LOADER="$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh"

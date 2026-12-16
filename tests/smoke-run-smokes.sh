@@ -21,7 +21,9 @@
 #      bounded_group_run(유예 10초)의 TERM 무시 테스트 그룹 잔존 없음
 #  14. Rust 런타임 빌드 단계(가짜 cargo) — cargo fmt·clippy·test·release 빌드를 실행마다 한 번 순서대로, 스테이징한 런타임을 스모크·중첩 실행기가 같이 받음,
 #      cargo 단계 실패 → exit 1·스모크 미실행
-#  15. 호출 쪽 NTFY_*(주제·서버·토큰·curl 경로)·CLAUDE_PID·모델/effort 강제 변수 → 스모크에 전달되지 않음, 다른 변수는 그대로
+#  15. 호출 쪽 NTFY_*(주제·서버·토큰·curl 경로)·CLAUDE_PID·모델/effort 강제 변수 → 스모크에 전달되지 않음, 다른 변수는 그대로.
+#      하네스 설정(고정 목록 — config.sh 줄 모양·유무와 무관)과 CODEX_APP_SERVER_* 도 전달되지 않고, PATH·HOME 은 그대로, 설정 파일이 없어도 오류 출력이 없다.
+#      격리 목록은 배포 설정 템플릿(HEAD 의 config.sh — 작업 트리의 사용자 설정이 아니다)과 어긋나지 않는다(템플릿의 모든 설정 이름이 목록에 있다)
 #  16. 실제 홈 보호(가짜 홈) — 위치를 돌리지 않고 feature-skill update 를 부르는 스모크 → 그 명령이 실패하고 홈에 파일이 생기지 않음,
 #      감시하는 위치를 바꾸는 스모크 → 스모크는 통과해도 exit 1 과 그 위치, 바꾸지 않으면 exit 0
 #  17. 사례 묶음(# smoke-shards) → 묶음마다 작업 하나가 같은 예산에서 동시에, 파일 결과 줄은 하나(묶음 줄은 들여 씀), summary.txt 는 파일 단위, plan.json·run.json
@@ -62,6 +64,7 @@
 set -u
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run-smokes.sh"
 source "$(dirname "$SRC")/runtime-fixture.sh"
+source "$(dirname "$SRC")/config-fixture.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-run-smokes-XXXXXX")"
 unset SMOKE_TIMEOUT_SEC
 fails=0
@@ -353,6 +356,33 @@ smoke smoke-env.sh 'env | grep -oE "^(NTFY_[A-Z_]*|CLAUDE_PID|CLAUDE_CODE_SUBAGE
 run_case NTFY_TOPIC=leak NTFY_URL=https://example.invalid NTFY_TOKEN=secret NTFY_CURL_BIN=/bin/false CLAUDE_PID=1 CLAUDE_CODE_SUBAGENT_MODEL_FORCE=x CLAUDE_CODE_EFFORT_LEVEL=max KEEP_ME=1
 [ "$RC" = 0 ] && [ "$(cat "$CASE/pids/env.txt" 2>/dev/null)" = KEEP_ME ] \
   && ok "15: NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 스모크에 전달되지 않고 다른 변수는 그대로" || fail "15: 스모크가 받은 변수 '$(tr '\n' ' ' < "$CASE/pids/env.txt" 2>/dev/null)' — exit $RC — $OUT"
+[ -z "$(grep -iE 'no such file|sed:' <<< "$OUT")" ] && ok "15: 설정 파일이 없는 저장소에서도 오류 출력이 없음" || fail "15: 설정 파일이 없을 때 오류 출력 — $OUT"
+# 하네스 설정은 저장소 config.sh 의 줄 모양(앞 공백·export)이나 줄의 유무와 무관하게 스모크에 전달되지 않고, config.sh 가 PATH·HOME 을 대입해도 일반 환경 변수는 그대로다
+new_case env-isolation-config
+mkdir -p "$CASE/.claude/skills/feature"
+printf '%s\n' '  WORKER_MODEL="claude-opus-5-5"' '  export TEST_CMD="CHANGE_ME"' 'PATH="/nonexistent"' 'HOME="/nonexistent"' > "$CASE/.claude/skills/feature/config.sh"
+smoke smoke-env.sh 'env | grep -oE "^(WORKER_MODEL|TEST_CMD|REVIEWER_MODEL|WORKER_SESSION_ROTATE_INPUT_TOKENS|CODEX_APP_SERVER_[A-Z_]*|KEEP_ME)=" | tr -d = | sort > "$PIDS/env.txt"; printf "%s\n" "${HOME-unset}" "${PATH:+path-set}" > "$PIDS/general.txt"'
+run_case WORKER_MODEL=claude-override TEST_CMD=false REVIEWER_MODEL=leak WORKER_SESSION_ROTATE_INPUT_TOKENS=1 CODEX_APP_SERVER_RPC_TIMEOUT_SEC=1 CODEX_APP_SERVER_NODE_BIN=/bin/false KEEP_ME=1
+[ "$RC" = 0 ] && [ "$(cat "$CASE/pids/env.txt" 2>/dev/null)" = KEEP_ME ] \
+  && ok "15: 하네스 설정(들여쓴 대입·들여쓴 export·설정 줄 없음)과 App Server 변수는 스모크에 전달되지 않고 다른 변수는 그대로" || fail "15: 스모크가 받은 변수 '$(tr '\n' ' ' < "$CASE/pids/env.txt" 2>/dev/null)' — exit $RC — $OUT"
+[ "$(cat "$CASE/pids/general.txt" 2>/dev/null)" = "$(printf '%s\npath-set' "$HOME")" ] \
+  && ok "15: config.sh 가 PATH·HOME 을 대입해도 일반 환경 변수는 스모크에 그대로 전달" || fail "15: 일반 환경 변수가 바뀜 — $(tr '\n' ' ' < "$CASE/pids/general.txt" 2>/dev/null)"
+# 격리 목록과 배포 설정 템플릿의 어긋남 — 로더와 같은 줄 모양(앞 공백·export 허용)으로 읽은 설정 이름이 모두 격리 목록(또는 NTFY_·CODEX_APP_SERVER_ 접두어)에 있어야 한다.
+# 템플릿은 작업 트리의 config.sh 가 아니라 배포본과 같은 HEAD 의 것이다 — 사용자가 그 파일에 둔 줄(PATH·HOME 등)은 설정이 아니다
+isolated_settings="$(sed -n '/local harness_settings="/,/"$/p' "$SRC" | sed 's/local harness_settings=//' | tr -d '"\\')"
+unlisted_settings() { # config-file → 격리 목록에 없는 설정 이름
+  local name
+  for name in $(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$1"); do
+    case "$name" in NTFY_*|CODEX_APP_SERVER_*) continue;; esac
+    case " $(echo $isolated_settings) " in *" $name "*) ;; *) printf '%s\n' "$name";; esac
+  done
+}
+config_fixture_template > "$WORK/template-config.sh" && grep -q '^TEST_CMD=' "$WORK/template-config.sh" || fail "15: 배포 설정 템플릿을 읽지 못함"
+[ -n "$isolated_settings" ] && [ -z "$(unlisted_settings "$WORK/template-config.sh")" ] \
+  && ok "15: 배포 설정 템플릿의 설정 이름이 모두 격리 목록에 있음" || fail "15: 격리 목록에 없는 템플릿 설정: $(unlisted_settings "$WORK/template-config.sh" | tr '\n' ' ')"
+printf '%s\n' 'WORKER_MODEL="x"' '  export NEW_HARNESS_SETTING=1' 'NTFY_NEW=1' > "$WORK/drift-config.sh"
+[ "$(unlisted_settings "$WORK/drift-config.sh")" = NEW_HARNESS_SETTING ] \
+  && ok "15: 템플릿에 새 설정(들여쓴 export 줄)이 생기면 어긋남 검사가 잡음" || fail "15: 어긋남 검사가 새 설정을 놓침: $(unlisted_settings "$WORK/drift-config.sh")"
 
 # ---- 16. 실제 홈의 공용 런타임 위치 — 만들 수 없는 저장소 경로와 실행 전후 비교
 home_case() { # name — 관리 위치 넷 중 셋이 있는 가짜 홈(feature-patch 는 링크, 명령 링크는 없음)

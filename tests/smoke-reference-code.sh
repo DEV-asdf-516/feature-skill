@@ -22,6 +22,7 @@
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT CLAUDE_PID REF_MAX_REFS REF_MAX_LINES
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-reference-code-$$"
 mkdir -p "$TMP/repo/.claude/hooks"
@@ -30,11 +31,11 @@ fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/out.log" ] || tail -20 "$TMP/o
 pass() { echo "[SMOKE PASS] $*"; }
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 LOADER="$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh"
-sed -i.bak 's|^TEST_CMD="CHANGE_ME"|TEST_CMD="true"|; s|^LINT_CMD="CHANGE_ME"|LINT_CMD="true"|' "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's|^TEST_CMD=.*|TEST_CMD="true"|; s|^LINT_CMD=.*|LINT_CMD="true"|' "$CFG" && rm -f "$CFG.bak"
 
 cd "$TMP/repo" || exit 1
 git init -q

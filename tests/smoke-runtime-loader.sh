@@ -28,6 +28,7 @@
 set -u
 unset FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_CONFIG_QUERY_ONLY_PID
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-loader-$$"
 mkdir -p "$TMP/repo/.claude/hooks" "$TMP/good"
@@ -37,12 +38,12 @@ trap 'rm -rf "$TMP"' EXIT
 
 ROOT="$(cd "$TMP/repo" && pwd)"   # 논리 경로 — 임시 디렉터리의 심볼릭 링크를 물리 경로로 바꾸지 않는다
 SK="$ROOT/.claude/skills/feature"
-mkdir -p "$ROOT/.claude/skills" && cp -R "$SKILL_SRC" "$SK" || fail "스킬 복사 실패"
+mkdir -p "$ROOT/.claude/skills" && cp -R "$SKILL_SRC" "$SK" && config_fixture_reset "$SK/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$ROOT/.claude/hooks/" 2>/dev/null || echo "core rules" > "$ROOT/.claude/hooks/core_rules.md"
 CFG="$SK/config.sh"
 LOADER="$SK/scripts/lib/bootstrap.sh"
 RUNTIME_LIB="$SK/scripts/lib/runtime.sh"
-sed -i.bak 's/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
 cp "$CFG" "$TMP/good/config.sh"
 MARK="$TMP/old-config-ran"
 reset_case() { cp "$TMP/good/config.sh" "$CFG"; rm -f "$MARK"; }
@@ -52,9 +53,10 @@ cd "$ROOT" || exit 1
 git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm init || fail "임시 저장소 준비 실패"
 
 # ===== L1 =====
-l1="$(bash -c 'source "$1"; feature_config_runtime_lines "$2"' _ "$SKILL_SRC/scripts/lib/config-layout.sh" "$SKILL_SRC/config.sh")"; rc=$?
-[ "$rc" -eq 0 ] && [ -z "$l1" ] || fail "L1: 소스 config.sh 가 소유권 규칙을 통과하지 못함(rc $rc): $l1"
-pass "L1: 소스 config.sh 는 사용자 설정 전용(feature_config_runtime_lines 반환 0·출력 없음)"
+config_fixture_template > "$TMP/template-config.sh" || fail "L1: 배포 설정 템플릿을 읽지 못함"   # 작업 트리의 config.sh 는 사용자 편집 파일이다
+l1="$(bash -c 'source "$1"; feature_config_runtime_lines "$2"' _ "$SKILL_SRC/scripts/lib/config-layout.sh" "$TMP/template-config.sh")"; rc=$?
+[ "$rc" -eq 0 ] && [ -z "$l1" ] || fail "L1: 배포 설정 템플릿이 소유권 규칙을 통과하지 못함(rc $rc): $l1"
+pass "L1: 배포 설정 템플릿은 사용자 설정 전용(feature_config_runtime_lines 반환 0·출력 없음)"
 
 # ===== L2 =====
 reset_case

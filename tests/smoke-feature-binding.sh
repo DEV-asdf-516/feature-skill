@@ -249,13 +249,13 @@ on_a "경로로 가리킨 사용량 수집" "$PROJ" 0 bash "$LAUNCHER" exec pare
 on_a "경로로 가리킨 러너 감시" "$PROJ" 3 bash "$LAUNCHER" exec runner-watch.sh "$WF" --startup-sec 1 --interval 1
 mkdir -p "$WF/.agent-work/native-agent"; on_a "--dir 로 가리킨 이어가기 조회" "$PROJ" 0 bash "$LAUNCHER" exec native-continuation.sh status --dir "$WF/.agent-work/native-agent"
 contract_fixture_design "$WF" s1 || fail "S1: 설계 초안 준비 실패"
-shared_layout_set "$CFG" FEATURE_MAX_COST_USD 0   # 예산 0 이면 합의 루프가 검증자를 부르기 직전에 멈춘다(모델 0회)
+config_fixture_set "$CFG" FEATURE_MAX_COST_USD 0   # 예산 0 이면 합의 루프가 검증자를 부르기 직전에 멈춘다(모델 0회)
 on_a "하위 루프" "$PROJ" 2 bash "$LAUNCHER" run --feature s1
 grep -q "|$A/scripts/consensus-loop.sh" "$MARKS" || fail "S1: 하위 루프가 돌지 않음"
 cp "$WF/.agent-work/contract-state.json" "$TMP/contract-state.json"
 on_a "이어서 실행" "$PROJ" 2 bash "$LAUNCHER" run --feature s1
 [ "$(jq -S .canonical_sha256 "$WF/.agent-work/contract-state.json")" = "$(jq -S .canonical_sha256 "$TMP/contract-state.json")" ] || fail "S1: 이어서 실행이 수용을 되풀이함"
-shared_layout_set "$CFG" FEATURE_MAX_COST_USD ""
+config_fixture_set "$CFG" FEATURE_MAX_COST_USD ""
 echo "피처의 변경" > "$WF/new.txt"
 on_a "finalize 전 patch" "$PROJ" 0 bash "$LAUNCHER" exec feature-patch.sh --feature s1
 mark_done "$WF" "$A"
@@ -288,7 +288,7 @@ default_to "$VB"
 pass "S1: B 가 기본이어도 A 피처의 모든 진입·조회·반영은 A 로 돌고, archive 가 결속을 보존하며, 새 id 는 기본 버전을 쓴다"
 
 # ===== W1 =====
-STATE="$W/state"; shared_layout_project "$STATE" "$A" && shared_layout_set "$STATE/.claude/feature/config.sh" WORK_DIR .state && echo ".state/" >> "$STATE/.gitignore" || fail "W1: 프로젝트 준비 실패"
+STATE="$W/state"; shared_layout_project "$STATE" "$A" && config_fixture_set "$STATE/.claude/feature/config.sh" WORK_DIR .state && echo ".state/" >> "$STATE/.gitignore" || fail "W1: 프로젝트 준비 실패"
 CUSTOM="$W/custom-tree"; PLAIN="$W/state-feature-w2"
 run_in "$STATE" bash "$A/scripts/feature-run.sh" --feature w1 --branch topic/w1 --worktree "$CUSTOM"; [ "$RC" = 3 ] && bound_to "$CUSTOM" "$VA" && [ -f "$CUSTOM/.state/feature.json" ] || fail "W1: 지정한 경로의 피처 준비 실패(rc $RC)"
 run_in "$STATE" bash "$A/scripts/feature-run.sh" --feature w2; [ "$RC" = 3 ] && bound_to "$PLAIN" "$VA" && [ -f "$PLAIN/.state/run-state.json" ] || fail "W1: 관례 경로의 피처 준비 실패(rc $RC)"
@@ -318,7 +318,7 @@ git init -q "$W/custom"; mkdir -p "$W/custom/.claude/feature" "$W/custom/.state/
 entry_is "S2(설정된 WORK_DIR 의 archive)" "$W/custom" "$A" "$VA" --skill feature-patch --feature done
 # 프로젝트 사본·초기화 안 된 저장소
 EMB="$W/embedded"; git init -q -b main "$EMB"; mkdir -p "$EMB/.claude/skills"
-cp -R "$PROJECT_SRC/.claude/skills/feature" "$EMB/.claude/skills/feature" && cp -R "$PROJECT_SRC/.claude/skills/feature-patch" "$EMB/.claude/skills/feature-patch" || fail "S2: 프로젝트 사본 준비 실패"
+cp -R "$PROJECT_SRC/.claude/skills/feature" "$EMB/.claude/skills/feature" && config_fixture_reset "$EMB/.claude/skills/feature/config.sh" && cp -R "$PROJECT_SRC/.claude/skills/feature-patch" "$EMB/.claude/skills/feature-patch" || fail "S2: 프로젝트 사본 준비 실패"
 RC=0; (cd "$EMB" && bash "$LAUNCHER" entry --skill feature-patch --feature x) > "$TMP/entry" 2> "$TMP/out" || RC=$?
 [ "$RC" = 0 ] && [ "$(cat "$TMP/entry")" = "$(printf 'skill_dir=%s\nlayout=embedded\nruntime=embedded\ndocument=%s' "$EMB/.claude/skills/feature" "$EMB/.claude/skills/feature-patch/SKILL.md")" ] || fail "S2: 프로젝트 사본의 entry 가 다름(rc $RC): $(cat "$TMP/entry")"
 run_in "$EMB" bash "$LAUNCHER" run --no-such-option
@@ -342,7 +342,7 @@ run_in "$PROJ" bash "$LAUNCHER" exec native-envelope.sh; direct=0; bash "$B/scri
 pass "S2: 결속 없는 archive·바뀐 WORK_DIR·프로젝트 사본·초기화 안 된 저장소·저장소 밖·다른 저장소·exec 이름, 인자·입력·종료 코드 전달"
 
 # ===== S3 =====
-shared_layout_set "$CFG" CLAUDE_BACKEND native; shared_layout_set "$CFG" VALIDATOR_CLI claude; shared_layout_set "$CFG" VALIDATOR_MODEL claude-opus-5-5; shared_layout_set "$CFG" FEATURE_MAX_COST_USD ""
+config_fixture_set "$CFG" CLAUDE_BACKEND native; config_fixture_set "$CFG" VALIDATOR_CLI claude; config_fixture_set "$CFG" VALIDATOR_MODEL claude-opus-5-5; config_fixture_set "$CFG" FEATURE_MAX_COST_USD ""
 run_in "$PROJ" bash "$A/scripts/native-agent-bridge.sh" prepare-agents; [ "$RC" = 0 ] || fail "S3: agent 정의 준비 실패(rc $RC)"
 WN="$(shared_layout_feature "$PROJ" s3 "$A")" && contract_fixture_design "$WN" s3 || fail "S3: 준비 실패"
 native_run() { run_in "$PROJ" env CLAUDE_CODE_SESSION_ID=sess-main FEATURE_CONTINUATION_POLL_SEC=0.2 bash "$LAUNCHER" run --feature s3; }
@@ -435,7 +435,7 @@ kill "$viewer"; wait "$viewer" 2>/dev/null
 pass "L1: 뷰어는 결속 버전의 것이고 로그·잠금은 --root 아래다"
 
 # ===== B5 =====
-shared_layout_set "$CFG" CLAUDE_BACKEND legacy_cli
+config_fixture_set "$CFG" CLAUDE_BACKEND legacy_cli
 for round in 1 2 3; do
   pids=""
   for ref in A B A; do (MARKS= shared_layout_manage "$LAUNCHER" update "$ref") > "$TMP/b5-update-$ref.log" 2>&1 < /dev/null & pids="$pids $!"; done

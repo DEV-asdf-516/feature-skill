@@ -61,6 +61,7 @@ usage() { echo "사용: bash tests/delivery-compare.sh <기준 러너 사본 루
 [ -d "$1/.claude/skills/feature" ] && [ -d "$1/.claude/hooks" ] || { usage; echo "기준 사본에 .claude/skills/feature 또는 .claude/hooks 가 없음: $1" >&2; exit 2; }
 BASE_ROOT="$(cd "$1" && pwd)"
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/feature-delivery-compare.XXXXXX")" || exit 2
 trap 'rm -rf "$TMP"' EXIT
 if [ "$#" -ge 2 ] && [ -n "$2" ]; then OUT="$2"; else OUT="$(mktemp -d "${TMPDIR:-/tmp}/feature-delivery-compare-out.XXXXXX")" || exit 2; fi
@@ -118,7 +119,7 @@ run_side() {
   SIDE_DIR="$TMP/$SCENARIO/$( [ "$side" = base ] && echo base || echo curr )"
   local bin="$SIDE_DIR/bin" repo="$SIDE_DIR/repo" payload_dir="$OUT/$side/$SCENARIO"
   mkdir -p "$bin" "$repo/.claude/hooks" "$repo/.claude/skills" "$SIDE_DIR/transcripts" "$SIDE_DIR/state" "$payload_dir"
-  cp -R "$skill_src" "$repo/.claude/skills/feature" || die "$SCENARIO/$side: 스킬 복사 실패"
+  cp -R "$skill_src" "$repo/.claude/skills/feature" && config_fixture_reset "$repo/.claude/skills/feature/config.sh" || die "$SCENARIO/$side: 스킬 복사 실패"
   cp "$hooks_src/core_rules.md" "$repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$repo/.claude/hooks/core_rules.md"
   cp "$hooks_src/feature_native_agent.sh" "$repo/.claude/hooks/" || die "$SCENARIO/$side: 훅 복사 실패"
   HOOK="$repo/.claude/hooks/feature_native_agent.sh"

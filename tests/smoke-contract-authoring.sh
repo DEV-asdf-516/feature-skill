@@ -31,6 +31,7 @@
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIVE_TEE CLAUDE_PID
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-contract-authoring-$$"
 mkdir -p "$TMP/work/proj/.claude/hooks" "$TMP/work/proj/.claude/skills"
@@ -42,12 +43,12 @@ FC_BIN="$SKILL_SRC/bin/feature-contract"
 fc() { "$FC_BIN" "$@"; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | awk '{print $1}'; }
 
-cp -R "$SKILL_SRC" "$SRC/.claude/skills/feature" || fail "스킬 복사 실패"
+cp -R "$SKILL_SRC" "$SRC/.claude/skills/feature" && config_fixture_reset "$SRC/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$SRC/.claude/hooks/" 2>/dev/null || echo "core rules" > "$SRC/.claude/hooks/core_rules.md"
 printf '{"hooks":{}}\n' > "$SRC/.claude/settings.json"
 mkdir -p "$SRC/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$SRC/.codex/hooks/worker_guard.sh"
 CFG="$SRC/.claude/skills/feature/config.sh"
-sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="true"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="true"|; s/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="true"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="true"|; s/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
 RUN="$SRC/.claude/skills/feature/scripts/feature-run.sh"
 cd "$SRC" || exit 1
 git init -q -b main
@@ -276,11 +277,11 @@ pass "A11: 가짜 검증자 PASS 로 design 합의 exit 0(impl 진입), request_
 # 계약 버전 2 — 구조 규칙(B)과 버전 경계(V). 거부 사례의 초안은 contract_fixture_write 의 정규화를 거치지 않고 직접 쓴다(put2)
 # =============================================================
 P2="$WORK/p2"; mkdir -p "$P2/.claude/hooks" "$P2/.claude/skills" "$P2/src/gen" "$TMP/bin" "$TMP/mock"
-cp -R "$SKILL_SRC" "$P2/.claude/skills/feature" && cp "$SRC/.claude/hooks/core_rules.md" "$P2/.claude/hooks/" || fail "B: 스킬 복사 실패"
+cp -R "$SKILL_SRC" "$P2/.claude/skills/feature" && config_fixture_reset "$P2/.claude/skills/feature/config.sh" && cp "$SRC/.claude/hooks/core_rules.md" "$P2/.claude/hooks/" || fail "B: 스킬 복사 실패"
 printf '{"hooks":{}}\n' > "$P2/.claude/settings.json"
 mkdir -p "$P2/.codex/hooks" && cp "$SRC/.codex/hooks/worker_guard.sh" "$P2/.codex/hooks/"
 CFG2="$P2/.claude/skills/feature/config.sh"; LOADER2="$P2/.claude/skills/feature/scripts/lib/bootstrap.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=\"CHANGE_ME\"/TEST_CMD=\"true\"/; s/^LINT_CMD=\"CHANGE_ME\"/LINT_CMD=\"true\"/; \
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; \
   s|^DESIGNER_CLI=.*|DESIGNER_CLI=\"claude\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^REVIEWER_CLI=.*|REVIEWER_CLI=\"codex\"|; s|^FIXER_CLI=.*|FIXER_CLI=\"claude\"|" "$CFG2" && rm -f "$CFG2.bak"
 printf '.agent-work/\n.claude/\n.codex/\nlocal/\n' > "$P2/.gitignore"
 echo "base a" > "$P2/src/a.txt"; echo "base b" > "$P2/src/b.txt"; echo "old" > "$P2/src/gen/old.txt"

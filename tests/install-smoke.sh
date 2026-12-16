@@ -71,11 +71,11 @@ TARGET="$SCRATCH/target"
 TARGET_SKILL="$TARGET/.claude/skills/feature"
 TARGET_LOADER="$TARGET_SKILL/scripts/lib/bootstrap.sh"
 git init -q "$TARGET"
-# 로더는 항상 <스킬>/config.sh 를 읽는다 — 가드(CHANGE_ME)를 지나려면 스킬 디렉터리 사본의 config.sh 를 채우고 그 사본의 로더를 source 한다.
+# 로더는 항상 <스킬>/config.sh 를 읽는다 — 가드(CHANGE_ME)를 지나려면 스킬 디렉터리 사본의 config.sh 를 배포 템플릿으로 바꿔 채우고 그 사본의 로더를 source 한다.
 # 대상 config.sh 는 건드리지 않는다. 대상 프로젝트를 봐야 하면 호출 쪽이 FEATURE_PROJECT_ROOT=<대상 루트> 를 준다.
 filled_skill_copy() { # skill-dir copy-dir(없는 경로) → stdout: 사본 로더 경로
   mkdir -p "$(dirname "$2")" && cp -R "$1" "$2"
-  sed -i.sedbak 's/^TEST_CMD="CHANGE_ME"/TEST_CMD="true"/; s/^LINT_CMD="CHANGE_ME"/LINT_CMD="true"/' "$2/config.sh" && rm -f "$2/config.sh.sedbak"
+  config_fixture_reset "$2/config.sh" && config_fixture_set "$2/config.sh" TEST_CMD true LINT_CMD true
   printf '%s' "$2/scripts/lib/bootstrap.sh"
 }
 
@@ -131,6 +131,8 @@ for name in feature feature-patch; do grep -qF "$STORE/bin/feature-skill" "$CLAU
 # 참조 문서(references/): SKILL.md 가 분기 직전에 읽으라고 가리키는 파일이 전부 설치돼야 한다.
 # 목록의 세 출처(SKILL.md 언급 / 소스 references/ 실제 파일 / 러너의 SKILL_REFERENCE_FILES)가 서로 같아야 한다 — 하나만 고치면 여기서 실패한다.
 SRC_SKILL="$SOURCE_ROOT/.claude/skills/feature"
+SRC_TEMPLATE="$SCRATCH/template-config.sh"   # 배포 기본값은 작업 트리의 config.sh(사용자 편집 파일)가 아니라 HEAD 템플릿에서 읽는다
+config_fixture_template > "$SRC_TEMPLATE" || fail "배포 설정 템플릿을 읽지 못함"
 refs_in_skill="$(grep -oE 'references/[A-Za-z0-9._-]+\.md' "$SRC_SKILL/SKILL.md" | sed 's|references/||' | sort -u | paste -sd' ' -)"
 refs_on_disk="$(cd "$SRC_SKILL/references" && ls *.md | sort | paste -sd' ' -)"
 refs_in_runner="$(sed -n 's/^SKILL_REFERENCE_FILES="\(.*\)"$/\1/p' "$SRC_SKILL/scripts/feature-run.sh" | tr ' ' '\n' | sort | paste -sd' ' -)"
@@ -317,14 +319,14 @@ echo "[OK] B1. 훅 등록 — 이벤트·command·matcher·async 마다 판정, 
 
 # ---------- B2. native Agent 정의 — backend 는 로더가 읽은 값으로 판정(설정 표기 무관)·프로젝트 루트에서 실행·호출 쪽 경로/세션 변수 격리 ----------
 # init 은 다른 프로젝트의 Claude Code 세션에서 실행되기도 한다 — 그 세션의 경로 변수·CLAUDE_PID 가 대상 프로젝트의 판정에 섞이면 안 된다.
-expected_defs="$(for m in DESIGN_REVISION_MODEL VALIDATOR_MODEL WORKER_MODEL REVIEWER_MODEL FIXER_MODEL; do sed -n "s/^$m=\"\([^\"]*\)\".*/\1/p" "$SRC_SKILL/config.sh"; done | grep -c '^claude' || true)"
+expected_defs="$(for m in DESIGN_REVISION_MODEL VALIDATOR_MODEL WORKER_MODEL REVIEWER_MODEL FIXER_MODEL; do sed -n "s/^$m=\"\([^\"]*\)\".*/\1/p" "$SRC_TEMPLATE"; done | grep -c '^claude' || true)"
 [ "$expected_defs" -gt 0 ] || fail "B2: 소스 템플릿에 claude 모델 역할이 없어 검사할 수 없음"
 defs_count() { find "$1/.claude/agents" -maxdepth 1 -name 'feature-*.md' 2>/dev/null | wc -l | tr -d ' '; }
 BACKEND_COUNT=0
 init_with_backend_line() { # line(빈 값 = 줄 없음)
   BACKEND_COUNT=$((BACKEND_COUNT + 1)); DEFS="$SCRATCH/backend-$BACKEND_COUNT"; git init -q "$DEFS"; mkdir -p "$DEFS/.claude/feature"
-  if [ -n "$1" ]; then awk -v l="$1" '/^CLAUDE_BACKEND=/{print l; next} {print}' "$SRC_SKILL/config.sh" > "$DEFS/.claude/feature/config.sh"
-  else grep -v '^CLAUDE_BACKEND=' "$SRC_SKILL/config.sh" > "$DEFS/.claude/feature/config.sh"; fi
+  if [ -n "$1" ]; then awk -v l="$1" '/^CLAUDE_BACKEND=/{print l; next} {print}' "$SRC_TEMPLATE" > "$DEFS/.claude/feature/config.sh"
+  else grep -v '^CLAUDE_BACKEND=' "$SRC_TEMPLATE" > "$DEFS/.claude/feature/config.sh"; fi
   printf 'native\n' > "$DEFS/.smoke-native-backend"
   init_at "$DEFS"
   [ "$RC" = 0 ] && ! grep -q 'effective CLAUDE_BACKEND' "$OUT" || fail "B2: [$1] init 실패 또는 내부 줄 노출(rc $RC): $(cat "$OUT")"
@@ -416,9 +418,9 @@ sed -i.sedbak 's/^WORKER_EFFORT=.*/WORKER_EFFORT="high"/' "$TARGET_SKILL/config.
 sed -i.sedbak 's/^REVIEWER_EFFORT=.*/REVIEWER_EFFORT="low"/' "$TARGET_SKILL/config.sh" && rm -f "$TARGET_SKILL/config.sh.sedbak"
 sed -i.sedbak 's/^FIXER_EFFORT=.*/FIXER_EFFORT="high"/' "$TARGET_SKILL/config.sh" && rm -f "$TARGET_SKILL/config.sh.sedbak"
 role_efforts="$(bash -c 'source "$1"; printf "%s|%s|%s|%s|%s" "$DESIGNER_EFFORT" "$VALIDATOR_EFFORT" "$WORKER_EFFORT" "$REVIEWER_EFFORT" "$FIXER_EFFORT"' _ "$TARGET_LOADER")"
-# 디자이너·검증자 effort 는 소스 config.sh 값을 그대로 기대한다(프로젝트별로 바꾸는 값이라 고정 문자열로 두지 않는다)
-src_designer_effort="$(sed -n 's/^DESIGNER_EFFORT="\([^"]*\)".*/\1/p' "$SOURCE_ROOT/.claude/skills/feature/config.sh")"
-src_validator_effort="$(sed -n 's/^VALIDATOR_EFFORT="\([^"]*\)".*/\1/p' "$SOURCE_ROOT/.claude/skills/feature/config.sh")"
+# 디자이너·검증자 effort 는 배포 템플릿 값을 그대로 기대한다(프로젝트별로 바꾸는 값이라 고정 문자열로 두지 않는다)
+src_designer_effort="$(sed -n 's/^DESIGNER_EFFORT="\([^"]*\)".*/\1/p' "$SRC_TEMPLATE")"
+src_validator_effort="$(sed -n 's/^VALIDATOR_EFFORT="\([^"]*\)".*/\1/p' "$SRC_TEMPLATE")"
 [ "$role_efforts" = "$src_designer_effort|$src_validator_effort|high|low|high" ] || fail "역할별 effort: config 값이 독립적으로 적용되지 않음 ($role_efforts, 기대 $src_designer_effort|$src_validator_effort|high|low|high)"
 conventions_without_file="$(bash -c 'source "$1"; load_project_conventions' _ "$TARGET_LOADER")"
 [ -z "$conventions_without_file" ] || fail "규칙 병합: conventions.md가 없는데 내용이 생성됨"
@@ -523,10 +525,10 @@ grep -q '^\[VALIDATOR PROFILE: compact\]$' <<< "$overlay_sol" || fail "검증자
 [ "$(bash -c 'source "$1"; VALIDATOR_MODEL=gpt-6.3-astra VALIDATOR_PROFILE=""; validator_profile' _ "$TARGET_LOADER")" = guided ] || fail "검증자 프로필: gpt-6.3-astra 기본값이 guided 가 아님"
 [ "$(bash -c 'source "$1"; VALIDATOR_MODEL=some-unknown-model VALIDATOR_PROFILE=""; validator_profile' _ "$TARGET_LOADER")" = conservative ] || fail "검증자 프로필: 매핑에 없는 모델의 기본값이 conservative 가 아님"
 # 배포 기본값: 명시 프로필 guided · effort medium, 그리고 명시 프로필과 그 모델의 매핑 기본값이 서로 모순되지 않는다
-src_validator_profile="$(sed -n 's/^VALIDATOR_PROFILE="\([^"]*\)".*/\1/p' "$SOURCE_ROOT/.claude/skills/feature/config.sh")"
+src_validator_profile="$(sed -n 's/^VALIDATOR_PROFILE="\([^"]*\)".*/\1/p' "$SRC_TEMPLATE")"
 [ "$src_validator_effort" = medium ] || fail "검증자 설정: 배포 VALIDATOR_EFFORT 가 medium 이 아님 ($src_validator_effort)"
 [ "$src_validator_profile" = guided ] || fail "검증자 설정: 배포 VALIDATOR_PROFILE 이 guided 가 아님 ($src_validator_profile)"
-src_validator_model="$(sed -n 's/^VALIDATOR_MODEL="\([^"]*\)".*/\1/p' "$SOURCE_ROOT/.claude/skills/feature/config.sh")"
+src_validator_model="$(sed -n 's/^VALIDATOR_MODEL="\([^"]*\)".*/\1/p' "$SRC_TEMPLATE")"
 [ "$(bash -c 'source "$1"; VALIDATOR_MODEL="$2" VALIDATOR_PROFILE=""; validator_profile' _ "$TARGET_LOADER" "$src_validator_model")" = "$src_validator_profile" ] \
   || fail "검증자 설정: 배포 VALIDATOR_MODEL($src_validator_model)의 매핑 기본값이 명시 VALIDATOR_PROFILE($src_validator_profile)과 다름"
 overlay_explicit="$(bash -c 'source "$1"; VALIDATOR_MODEL=gpt-5.6-sol VALIDATOR_PROFILE=guided; load_validator_overlay' _ "$TARGET_LOADER")"
@@ -1194,9 +1196,12 @@ ref_hint_ok "$VFIX_SIDE/run3.log" 'DONE' done-finalize.md || fail "로딩 경로
 echo "[OK] 11d. verify worker-fix 기준선 변조 → 미복구 재진입은 테스트·codex 0회로 재중단, 복구 후에만 DONE"
 
 # ---------- 12. 유료 회귀 승인 게이트 (실제 LLM 호출 없음) ----------
+unset REGRESSION_CONFIG_FILE  # 외부 설정 경로가 이 사례의 전용 설정을 덮어쓰지 않게 한다
 GATE_SOURCE="$SCRATCH/gate-source"
 source_copy "$SOURCE_ROOT" "$GATE_SOURCE"
-: > "$GATE_SOURCE/tests/regression.config.sh"   # 저장소의 회귀 전용 설정이 아래 CHANGE_ME 정지를 덮어 실제 호출로 넘어가지 않게 비워 고정한다
+# 작업 트리의 회귀 전용 설정을 쓰지 않는다. 사본에 링크가 있어도 원본은 건드리지 않는다.
+config_fixture_write "$GATE_SOURCE/tests/regression.config.sh" printf '%s\n' '# gate smoke: no regression overrides' \
+  || fail "승인 게이트: 회귀 설정 격리 실패"
 rm -f "$GATE_SOURCE/.claude/ALLOW_REAL_LLM_REGRESSION"
 for script in reviewer-regression.sh validator-regression.sh; do
   set +e; bash "$GATE_SOURCE/tests/$script" > "$SCRATCH/gate.log" 2>&1; gate_rc=$?; set -e
@@ -1204,11 +1209,18 @@ for script in reviewer-regression.sh validator-regression.sh; do
   grep -q 'ALLOW_REAL_LLM_REGRESSION' "$SCRATCH/gate.log" || fail "승인 게이트($script): 안내 메시지 누락"
 done
 # 허용 파일이 있으면 게이트를 지나 소모된다 — 실제 호출 전에 CHANGE_ME 검사에서 멈추도록 모델을 비워 둔다
-sed -i.sedbak 's/^REVIEWER_MODEL=.*/REVIEWER_MODEL="CHANGE_ME"/' "$GATE_SOURCE/.claude/skills/feature/config.sh" && rm -f "$GATE_SOURCE/.claude/skills/feature/config.sh.sedbak"
+GATE_CFG="$GATE_SOURCE/.claude/skills/feature/config.sh"
+GATE_NO_MODEL="$SCRATCH/gate-no-model"
+printf '%s\n' '#!/bin/sh' ': > "$GATE_MODEL_CALLED"' 'exit 97' > "$GATE_NO_MODEL"
+chmod +x "$GATE_NO_MODEL"
+export GATE_MODEL_CALLED="$SCRATCH/gate-model-called"
+# 이 사례는 사용자 설정을 읽을 이유가 없다. 승인 뒤에도 모델 금지와 가짜 CLI를 동시에 고정한다.
+config_fixture_write "$GATE_CFG" printf '%s\n' 'REVIEWER_MODEL="CHANGE_ME"' "CLAUDE_BIN=\"$GATE_NO_MODEL\"" "CODEX_BIN=\"$GATE_NO_MODEL\"" \
+  || fail "승인 게이트: 전용 설정 준비 실패"
 touch "$GATE_SOURCE/.claude/ALLOW_REAL_LLM_REGRESSION"
 set +e; bash "$GATE_SOURCE/tests/reviewer-regression.sh" > "$SCRATCH/gate.log" 2>&1; gate_rc=$?; set -e
 [ "$gate_rc" = 1 ] || fail "승인 게이트: 허용 파일이 있는데 게이트를 통과하지 못함 (exit $gate_rc)"
-grep -q 'CHANGE_ME' "$SCRATCH/gate.log" || fail "승인 게이트: 게이트 다음 단계(CHANGE_ME 검사)에 도달하지 않음"
+grep -q 'CHANGE_ME' "$SCRATCH/gate.log" && [ ! -e "$GATE_MODEL_CALLED" ] || fail "승인 게이트: CHANGE_ME 검사 이전에 CLI 에 도달함"
 [ ! -f "$GATE_SOURCE/.claude/ALLOW_REAL_LLM_REGRESSION" ] || fail "승인 게이트: 허용 파일이 1회용으로 소모되지 않음"
 ls "$GATE_SOURCE/.agent-work"/ALLOW_REAL_LLM_REGRESSION.used.* >/dev/null 2>&1 || fail "승인 게이트: 소모된 허용 파일 기록이 없음"
 echo "[OK] 12. 유료 회귀 승인 게이트 (차단 / 1회용 소모)"

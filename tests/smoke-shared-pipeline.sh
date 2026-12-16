@@ -113,7 +113,7 @@ project() { # 세 세계가 같은 프로젝트 — 배치만 다르다
     config="$P/.claude/feature/config.sh"
   fi
   for pair in "CLAUDE_BIN=$D/bin/claude" "CODEX_BIN=$D/bin/codex" "TEST_CMD=$D/bin/full-test" LINT_CMD=true FAST_CHECK_CMD=tools/check.sh CLAUDE_BACKEND=native CODEX_BACKEND=app_server VALIDATOR_PROFILE=none \
-    VALIDATOR_MODEL=gpt-6-astra WORKER_MODEL=claude-opus-5-5 REVIEWER_MODEL=gpt-5.6-sol FIXER_MODEL=gpt-6-luna DESIGN_REVISION_MODEL=gpt-6-sol; do shared_layout_set "$config" "${pair%%=*}" "${pair#*=}"; done
+    VALIDATOR_MODEL=gpt-6-astra WORKER_MODEL=claude-opus-5-5 REVIEWER_MODEL=gpt-5.6-sol FIXER_MODEL=gpt-6-luna DESIGN_REVISION_MODEL=gpt-6-sol; do config_fixture_set "$config" "${pair%%=*}" "${pair#*=}"; done
   printf '.agent-work/\n.claude/\n.codex/\n' > "$P/.gitignore"; mkdir -p "$P/src" "$P/tools"
   for name in a b c d outside; do echo "base $name" > "$P/src/$name.txt"; done
   printf '%s\n' '#!/usr/bin/env bash' 'if grep -n BAD src/*.txt; then echo "[no-bad-token] 금지 토큰"; exit 1; fi' > "$P/tools/check.sh"; chmod +x "$P/tools/check.sh"

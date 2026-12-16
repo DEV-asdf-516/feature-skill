@@ -9,7 +9,7 @@
 #      project/feature/DONE/completed_at/finalize — uname 이 미지의 OS(SmokeOS)를 돌려줘도 발송된다
 #      (OS 분기 없음), live.log 에 topic 미노출, notify-done.sent 마커 생성
 #   B. NTFY_TOKEN 설정 → Authorization 은 argv 가 아니라 stdin(curl --config)으로 전달, live.log·run-state 에 토큰 없음
-#   C. NTFY_TOPIC 미설정 → curl 0회 + "완료 알림 미설정" 로그 + exit 0 / DONE 유지
+#   C. NTFY_TOPIC 미설정 → curl 0회 + "완료 알림 미설정" 로그 + exit 0 / DONE 유지(복사한 config.sh 에 토픽 기본값이 있었어도 reset 뒤에는 미설정)
 #   D. HTTP 500 / curl 자체 실패(exit 7) → exit 0, DONE 유지, [WARN] 로그, 마커 없음, 재시도 없음(1회 호출)
 #   E. 이미 DONE 인 재실행 → curl 0회 (조기 종료) / done stage 재진입(stage 힌트 done·status RUNNING) → 마커가 재발송 차단
 #   F. DONE 이전 종료(워커 UNDECIDED, exit 2) → curl 0회
@@ -17,6 +17,7 @@
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-ntfy-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
@@ -27,15 +28,19 @@ pass() { echo "[SMOKE PASS] $*"; }
 NOTIFY_SRC="$SKILL_SRC/scripts/notify-done.sh"
 [ -f "$NOTIFY_SRC" ] || fail "G: notify-done.sh 없음"
 grep -vE '^[[:space:]]*#' "$NOTIFY_SRC" | grep -nE 'uname|OSTYPE|Darwin|MINGW|Windows' && fail "G: notify-done.sh 에 OS 분기가 있음"
-grep -nE 'NTFY_TOPIC="[^$]|NTFY_TOKEN="[^$]' "$NOTIFY_SRC" "$SKILL_SRC/config.sh" | grep -v ':-' && fail "G: 토픽/토큰이 하드코딩됨"
+config_fixture_template > "$TMP/template-config.sh" || fail "G: 배포 설정 템플릿을 읽지 못함"   # 작업 트리의 config.sh 는 사용자 편집 파일이다
+grep -nE 'NTFY_TOPIC="[^$]|NTFY_TOKEN="[^$]' "$NOTIFY_SRC" "$TMP/template-config.sh" | grep -v ':-' && fail "G: 토픽/토큰이 하드코딩됨"
 pass "G: 발송 경로에 uname/OS 조건문 없음, 토픽·토큰 하드코딩 없음"
 
 # --- 임시 저장소: 스킬 복사 + CHANGE_ME 채움 ---
-mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" || fail "스킬 복사 실패"
+# 사본의 config.sh 에 사용자가 작업 트리에 둘 법한 토픽 기본값을 넣어 둔다 — reset 이 그것까지 지워야 사례 C(미설정)가 발송 0회다
+mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/skills/feature" \
+  && config_fixture_write "$TMP/repo/.claude/skills/feature/config.sh" printf '%s\n' 'NTFY_TOPIC="${NTFY_TOPIC:-fixture-demo}"' \
+  && config_fixture_reset "$TMP/repo/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 RUNTIME_LIB="$TMP/repo/.claude/skills/feature/scripts/lib/runtime.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=\"CHANGE_ME\"|TEST_CMD=\"true\"|; s|^LINT_CMD=\"CHANGE_ME\"|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"true\"|; s|^LINT_CMD=.*|LINT_CMD=\"true\"|" "$CFG" && rm -f "$CFG.bak"
 cd "$TMP/repo" || exit 1
 git init -q
 printf '.agent-work/\n.claude/\n' > .gitignore
