@@ -238,7 +238,7 @@ unit_contract_drift_json() { # unit-id
     | def keys_of($i): [$recs[] | select(.id == $i) | ((.resolved_gap_refs // []) + (if .link then [.link.key] else [] end))[]];
     {unit:$id, global_changed:(($d.global | length) > 0), linked_tags:$tags,
      changed:[$d.local[] | keys_of(.id) as $k
-       | {block:("=== " + .id + .path + " ==="), approach:((.id | startswith("DEC-")) or (.id | startswith("UD-"))) and .op != "REMOVE",
+       | {block:("=== " + .id + .path + " ==="), approach:(((.id | startswith("DEC-")) or (.id | startswith("UD-"))) and .op != "REMOVE"),
           tagged:any($k[]; . as $x | $tags | index($x) != null),
           mentions:[$links[].key | select(. as $x | $k | index($x) != null)]}]}'
 }

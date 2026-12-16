@@ -17,10 +17,16 @@
 #   M6. 종전 러너와의 경계: 조사 뒤·잠금 전에 시작한 러너는 보류(exit 2), 잠금 뒤에 시작하는 새 피처는 종전 러너가 거부하고 이관은 끝난다,
 #       첫 조사 뒤에 생긴 worktree 는 상태가 없어도 옮기기 전이면 보류, 옮긴 뒤면 되돌리고, 중단된 이관의 복구도 러너가 잠금을 쥐고 있으면 하지 않는다
 #   M5. 일부만 있는 설치·다른 WORK_DIR·linked worktree 의 사본·이미 공용인 프로젝트에 남은 사본, 설정 없는 호환 진입점
+# 분할: 아래 묶음마다 run-smokes 의 작业 하나(tests/case-select.sh). M4 의 지점 행렬(지점마다 일반 실패·강제 종료, 기대 2 × (S + 4) 건)은 지점 순서로 네 몫(M4P1~M4P4)으로 나눠
+#   공통 대기열에서 돈다. 각 몫은 정상 이관(S 를 정하는 기준)을 스스로 다시 만들고, 지점·유형별 결과 기록이 그 몫의 기대 집합과 정확히 같아야 통과다.
+#   직접 실행(사례 선택 없음)은 네 몫을 동시에 돌린 뒤 전체 2 × (S + 4) 건을 대조한다.
+#   묶음마다 준비(버전 A·B 설치, 종전 설치 기준)를 다시 하므로 짧은 사례(M1~M3, M6·M5)는 한 묶음으로 둔다.
+# smoke-shards: M1 M2 M3 | M4 | M4P1 | M4P2 | M4P3 | M4P4 | M6 M5
 # =============================================================
 set -u
 unset FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_SKILL_DEBUG_HOOK FEATURE_SKILL_DEBUG_AT FEATURE_WORKTREE_PARENT FEATURE_BRANCH_PREFIX WORK_DIR CLAUDE_PID CLAUDE_PROJECT_DIR CLAUDE_CODE_SESSION_ID NTFY_TOPIC NTFY_URL NTFY_TOKEN
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_SRC/tests/case-select.sh"
 source "$PROJECT_SRC/tests/runtime-fixture.sh"
 source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/smoke-install-migration-XXXXXX")" && TMP="$(cd "$TMP" && pwd -P)" || exit 1
@@ -75,6 +81,77 @@ for pair in TEST_CMD=true LINT_CMD=true CODEX_BACKEND=legacy_exec; do shared_lay
 echo base > "$BASE/base.txt"; echo '# 컨벤션' > "$BASE/conventions.md"; save "$BASE" baseline || fail "종전 설치 커밋 실패"
 project() { cp -Rp "$BASE" "$W/$1" && P="$W/$1" && git -C "$P" update-index -q --refresh || fail "프로젝트 $1 준비 실패"; } # name → P
 
+# 여러 사례가 쓰는 도우미(묶음으로 나눠 돌아도 있어야 한다)
+held() { # label 피처 문구 — 어떤 옵션으로도 exit 2 이고 아무것도 바뀌지 않으며 entry 는 프로젝트 사본을 낸다
+  local args
+  for args in "init" "init --replace-modified" "init --plan"; do
+    # shellcheck disable=SC2086 # 인자 문자열을 나눈다
+    refused "M3($1: $args)" "$P" 2 "$3" $args
+    grep -q 'MIGRATION_HELD' "$OUT" && grep -qF -- "  - $2 (" "$OUT" && grep -q '이어가기: cd ' "$OUT" || fail "M3($1): 피처 $2 와 이어 가는 명령을 알리지 않음"
+  done
+  entry_embedded "M3($1)" "$P"
+}
+reversed() { [ "$RC" = 1 ] && grep -q '종전 설치로 되돌렸다' "$OUT" && grep -qF -- "$2" "$OUT" && [ "$(tree_digest "$P")" = "$ORIGINAL" ] || fail "M4($1): '$2' 로 되돌리지 않음(rc $RC)"; } # label 문구
+interrupted_at() { # point — 그 지점의 실패와 강제 종료. 몫끼리 동시에 돌 수 있어 출력과 프로젝트가 따로다. 끝낸 유형을 $M4_DONE 에 적는다
+  local point="$1" OUT="$TMP/out-$1" P RC
+  project "fail-$point"
+  (export FEATURE_SKILL_DEBUG_AT="$point" FEATURE_SKILL_DEBUG_HOOK=false; run_at "$P" init; exit "$RC"); RC=$?
+  if [ "$point" = migrate-checked ]; then
+    [ "$RC" = 1 ] && grep -q '저널을 닫지 못했다' "$OUT" && [ -e "$P/$JOURNAL" ] || fail "M4($point 실패): 검사 뒤의 실패를 알리지 않음(rc $RC)"
+    run_at "$P" init; [ "$RC" = 0 ] && grep -q '마지막 단계를 마쳤다' "$OUT" || fail "M4($point 실패): 다음 init 이 마무리하지 않음(rc $RC)"
+    healthy "M4($point 실패)" "$P"
+  else
+    [ "$RC" = 1 ] && [ "$(tree_digest "$P")" = "$ORIGINAL" ] && [ "$(git -C "$P" ls-files -s | shasum)" = "$BASE_INDEX" ] || fail "M4($point 실패): exit 1 로 종전 설치가 그대로 돌아오지 않음(rc $RC)"
+    entry_embedded "M4($point 실패)" "$P"
+  fi
+  echo "$point fail" >> "$M4_DONE"
+  project "kill-$point"
+  (export FEATURE_SKILL_DEBUG_AT="$point" FEATURE_SKILL_DEBUG_HOOK='kill -KILL $$'; run_at "$P" init; exit "$RC") 2>/dev/null; RC=$?
+  [ "$RC" = 137 ] || fail "M4($point 종료): 강제 종료되지 않음(rc $RC)"
+  if [ "$point" != migrate-stage ]; then
+    run_at "$P" status --json; [ "$RC" = 2 ] && [ "$(jq -r .project.layout "$OUT")" = interrupted ] || fail "M4($point 종료): status 가 중단을 알리지 않음(rc $RC)"
+    refused "M4($point 종료: entry)" "$P" 1 "MIGRATION_INTERRUPTED" entry --feature x
+    refused "M4($point 종료: run)" "$P" 1 "MIGRATION_INTERRUPTED" run --feature x
+    refused "M4($point 종료: 계획)" "$P" 0 "중단된 이관이 있다" init --plan
+  else entry_embedded "M4($point 종료)" "$P"; fi
+  run_at "$P" init
+  [ "$RC" = 0 ] && grep -q '이미 준비된 프로젝트다' "$OUT" || fail "M4($point 종료): 다음 init 이 끝내지 못함(rc $RC)"
+  healthy "M4($point 종료)" "$P"
+  [ "$(ls -d "$P"/.agent-work/archive/embedded-install/* | wc -l | tr -d ' ')" = 1 ] && [ "$(sums "$P")" = "$STEPS_SUMS" ] || fail "M4($point 종료): 결과가 중단 없는 이관과 다름: $(ls "$P/.agent-work/archive/embedded-install") $(diff <(sums "$W/steps") <(sums "$P"))"
+  echo "$point kill" >> "$M4_DONE"
+}
+# M4 기준: 정상 이관 한 번으로 지점 집합(S = migration.json 의 실제 단계 수)과 비교 기준을 정한다. 한 프로세스에서 한 번
+M4_DONE="$TMP/m4-done"
+m4_base() {
+  [ -z "${STEPS:-}" ] || return 0
+  project steps; run_at "$P" init; [ "$RC" = 0 ] || fail "M4: 기준 이관 실패(rc $RC)"
+  STEPS="$(jq '.steps | length' "$P"/.agent-work/archive/embedded-install/*/migration.json)"; [ "$STEPS" -gt 10 ] || fail "M4: 단계 수가 이상함: $STEPS"
+  STEPS_SUMS="$(sums "$W/steps")"   # 정상 이관의 결과 — 이 뒤로 $W/steps 는 아무도 바꾸지 않으므로 지점마다 다시 계산하지 않는다(대상 쪽은 매번 실제로 잰다)
+  ORIGINAL="$(tree_digest "$BASE")"; BASE_INDEX="$(git -C "$BASE" ls-files -s | shasum)"
+  M4_POINTS="migrate-stage migrate-journal $(seq -f 'migrate-step-%g' 1 "$STEPS") migrate-check migrate-checked"
+  [ "$(printf '%s\n' $M4_POINTS | sort -u | grep -c .)" = "$((STEPS + 4))" ] || fail "M4: 지점 집합이 S + 4 개가 아님: $M4_POINTS"
+}
+m4_points_of() { # 몫(1~4) → 그 몫의 지점(지점 순서로 돌아가며 나눈다)
+  local i=0 point
+  for point in $M4_POINTS; do i=$((i + 1)); [ "$(( (i - 1) % 4 + 1 ))" != "$1" ] || echo "$point"; done
+}
+m4_part() { # 몫 — 그 몫의 지점을 차례로
+  local point
+  for point in $(m4_points_of "$1"); do interrupted_at "$point"; done
+}
+m4_check() { # 기록-파일 몫… — 기록이 그 몫들의 기대 집합(지점 × 실패·종료)과 정확히 같다(누락·중복·남의 지점 없이)
+  local rec="$1" want got k; shift
+  want="$(for k in "$@"; do m4_points_of "$k"; done | awk '{ print $0 " fail"; print $0 " kill" }' | LC_ALL=C sort)"
+  got="$(LC_ALL=C sort "$rec" 2>/dev/null)"
+  [ "$got" = "$want" ] || fail "M4 행렬(몫 $*): 지점·유형별 결과가 기대와 다름 — 누락 $(comm -23 <(echo "$want") <(echo "$got") | tr '\n' ',') 남는 것 $(comm -13 <(echo "$want") <(echo "$got") | tr '\n' ',')"
+}
+m4_check_strict() { # 몫… — 기록 대조 + 대조가 결과 하나의 누락·중복을 실제로 잡는지
+  m4_check "$M4_DONE" "$@"
+  sed 1d "$M4_DONE" > "$TMP/m4-missing"; { cat "$M4_DONE"; head -1 "$M4_DONE"; } > "$TMP/m4-dup"
+  ! (m4_check "$TMP/m4-missing" "$@") 2>/dev/null && ! (m4_check "$TMP/m4-dup" "$@") 2>/dev/null || fail "M4 행렬: 결과 하나를 빼거나 겹쳐도 대조가 통과함"
+}
+
+if smoke_case M1; then
 # ===== M1 =====
 settings_of() { # dir runtime-dir [env…] — 실제 로더가 읽은 뒤의 값(설정 파일에 나오는 이름 전부). 줄이 없던 MAX_TEST_RETRIES 는 따로 본다
   local dir="$1" runtime="$2"; shift 2
@@ -151,7 +228,9 @@ run_at "$P" init --replace-modified
 [ "$RC" = 0 ] && [ ! -e "$P/$AGENT" ] && cmp -s "$(ls -d "$P"/.agent-work/archive/embedded-install/*)/$AGENT" "$TMP/agent.edited" || fail "M1: 고친 agent 정의를 보관하고 옮기지 못함(rc $RC)"
 healthy "M1(고친 agent 정의)" "$P"; P="$W/custom-tracked"
 pass "M1: 고친 관리 파일은 동의 뒤에만 보관되고, 사용자 파일·설정 값·등록·index·HEAD 는 그대로이고, 옛 경로가 결속 버전에 닿고, 두 번째 init 은 쓰지 않는다(추적·비추적 설치)"
+smoke_case_done M1; fi
 
+if smoke_case M2; then
 # ===== M2 =====
 project settings; cp "$P/$OLD_CONFIG" "$TMP/config"
 echo 'TEAM=1' > "$P/$OLD_CONFIG.team"
@@ -170,18 +249,11 @@ refused "M2(런타임 코드)" "$P" 1 "render_prompt() { :; }" init
 run_at "$P" init
 [ "$RC" = 0 ] && healthy "M2(위치로 찾지만 같은 값)" "$P" || fail "M2: 새 위치에서도 값이 같은 설정을 거부함(rc $RC)"
 pass "M2: 달라지는 값은 설정 이름과 두 값을, 런타임 코드는 그 줄을 알리며 실행·변경 없이 멈추고, 값이 같은 설정은 옮긴다"
+smoke_case_done M2; fi
 
+if smoke_case M3; then
 # ===== M3 =====
 project holds; STATE="$P/.agent-work"; mkdir -p "$STATE/native-agent"
-held() { # label 피처 문구 — 어떤 옵션으로도 exit 2 이고 아무것도 바뀌지 않으며 entry 는 프로젝트 사본을 낸다
-  local args
-  for args in "init" "init --replace-modified" "init --plan"; do
-    # shellcheck disable=SC2086 # 인자 문자열을 나눈다
-    refused "M3($1: $args)" "$P" 2 "$3" $args
-    grep -q 'MIGRATION_HELD' "$OUT" && grep -qF -- "  - $2 (" "$OUT" && grep -q '이어가기: cd ' "$OUT" || fail "M3($1): 피처 $2 와 이어 가는 명령을 알리지 않음"
-  done
-  entry_embedded "M3($1)" "$P"
-}
 sleep 600 & live=$!
 mkdir "$STATE/.runner.lock"; echo "$live" > "$STATE/.runner.lock/pid"; held "실행 중인 러너" holds "러너가 실행 중이다(pid $live)"
 mv "$STATE/.runner.lock/pid" "$TMP/pid"; held "소유자를 모르는 잠금" holds "러너 잠금의 소유자를 읽을 수 없다"; mv "$STATE/.runner.lock" "$TMP/held-lock"; kill "$live"; wait "$live" 2>/dev/null
@@ -233,44 +305,30 @@ before="$(digest "$P")"; run_at "$P" init; [ "$RC" = 0 ] && [ "$(digest "$P")" =
 old_runner "$P" --feature next; [ "$RC" = 3 ] && [ "$(jq -r .runtime_id "$W/holds-feature-next/.agent-work/runtime.json")" = "$VB" ] || fail "M3: 이관 뒤의 새 피처가 공용 버전에 결속되지 않음(rc $RC)"
 run_at "$P" exec feature-patch.sh --feature "done"; [ "$RC" = 0 ] || fail "M3: 종전 설치가 남긴 archive 를 읽지 못함(rc $RC)"
 pass "M3: 막는 상태 전부가 exit 2 로 목록·이어 가는 명령을 내고 아무것도 바꾸지 않으며, 종전 설치로 계속 실행되고, 모두 마치거나 지운 뒤에만 옮긴다"
+smoke_case_done M3; fi
 
+
+# ===== M4 행렬 =====
+if [ -z "${SMOKE_CASES:-}" ]; then
+  # 직접 실행: 네 몫을 동시에(종전처럼 4개) 돌리고 전체 2 × (S + 4) 건을 대조한다
+  m4_base; m4_pids=()
+  for k in 1 2 3 4; do m4_part "$k" & m4_pids+=("$!"); done
+  for pid in "${m4_pids[@]}"; do wait "$pid" || fail "M4: 중단 사례 실패(위 출력)"; done
+  m4_check_strict 1 2 3 4; [ "$(grep -c . "$M4_DONE")" = "$((2 * (STEPS + 4)))" ] || fail "M4 행렬: 결과 수가 2 × (S + 4) 가 아님"
+  pass "M4 행렬: 지점 $((STEPS + 4))개 × 일반 실패·강제 종료 = $((2 * (STEPS + 4)))건이 기대 집합과 정확히 같다(누락·중복 대조 포함)"
+  for k in 1 2 3 4; do smoke_case_done "M4P$k"; done
+else
+  for k in 1 2 3 4; do
+    smoke_case "M4P$k" || continue
+    m4_base; m4_part "$k"; m4_check_strict "$k"
+    pass "M4 행렬 몫 $k/4: 지점 $(m4_points_of "$k" | grep -c .)개 × 일반 실패·강제 종료가 기대 집합과 정확히 같다(전체 S = $STEPS, 지점 $((STEPS + 4))개)"
+    smoke_case_done "M4P$k"
+  done
+fi
+
+if smoke_case M4; then
 # ===== M4 =====
-project steps; run_at "$P" init; [ "$RC" = 0 ] || fail "M4: 기준 이관 실패(rc $RC)"
-STEPS="$(jq '.steps | length' "$P"/.agent-work/archive/embedded-install/*/migration.json)"; [ "$STEPS" -gt 10 ] || fail "M4: 단계 수가 이상함: $STEPS"
-ORIGINAL="$(tree_digest "$BASE")"; BASE_INDEX="$(git -C "$BASE" ls-files -s | shasum)"
-interrupted_at() { # point — 그 지점의 실패와 강제 종료. 병렬로 돌므로 출력과 프로젝트가 따로다
-  local point="$1" OUT="$TMP/out-$1" P RC
-  project "fail-$point"
-  (export FEATURE_SKILL_DEBUG_AT="$point" FEATURE_SKILL_DEBUG_HOOK=false; run_at "$P" init; exit "$RC"); RC=$?
-  if [ "$point" = migrate-checked ]; then
-    [ "$RC" = 1 ] && grep -q '저널을 닫지 못했다' "$OUT" && [ -e "$P/$JOURNAL" ] || fail "M4($point 실패): 검사 뒤의 실패를 알리지 않음(rc $RC)"
-    run_at "$P" init; [ "$RC" = 0 ] && grep -q '마지막 단계를 마쳤다' "$OUT" || fail "M4($point 실패): 다음 init 이 마무리하지 않음(rc $RC)"
-    healthy "M4($point 실패)" "$P"
-  else
-    [ "$RC" = 1 ] && [ "$(tree_digest "$P")" = "$ORIGINAL" ] && [ "$(git -C "$P" ls-files -s | shasum)" = "$BASE_INDEX" ] || fail "M4($point 실패): exit 1 로 종전 설치가 그대로 돌아오지 않음(rc $RC)"
-    entry_embedded "M4($point 실패)" "$P"
-  fi
-  project "kill-$point"
-  (export FEATURE_SKILL_DEBUG_AT="$point" FEATURE_SKILL_DEBUG_HOOK='kill -KILL $$'; run_at "$P" init; exit "$RC") 2>/dev/null; RC=$?
-  [ "$RC" = 137 ] || fail "M4($point 종료): 강제 종료되지 않음(rc $RC)"
-  if [ "$point" != migrate-stage ]; then
-    run_at "$P" status --json; [ "$RC" = 2 ] && [ "$(jq -r .project.layout "$OUT")" = interrupted ] || fail "M4($point 종료): status 가 중단을 알리지 않음(rc $RC)"
-    refused "M4($point 종료: entry)" "$P" 1 "MIGRATION_INTERRUPTED" entry --feature x
-    refused "M4($point 종료: run)" "$P" 1 "MIGRATION_INTERRUPTED" run --feature x
-    refused "M4($point 종료: 계획)" "$P" 0 "중단된 이관이 있다" init --plan
-  else entry_embedded "M4($point 종료)" "$P"; fi
-  run_at "$P" init
-  [ "$RC" = 0 ] && grep -q '이미 준비된 프로젝트다' "$OUT" || fail "M4($point 종료): 다음 init 이 끝내지 못함(rc $RC)"
-  healthy "M4($point 종료)" "$P"
-  [ "$(ls -d "$P"/.agent-work/archive/embedded-install/* | wc -l | tr -d ' ')" = 1 ] && [ "$(sums "$P")" = "$(sums "$W/steps")" ] || fail "M4($point 종료): 결과가 중단 없는 이관과 다름: $(ls "$P/.agent-work/archive/embedded-install") $(diff <(sums "$W/steps") <(sums "$P"))"
-}
-points="migrate-stage migrate-journal $(seq -f 'migrate-step-%g' 1 "$STEPS") migrate-check migrate-checked"; running=()
-for point in $points; do
-  interrupted_at "$point" & running+=("$!")
-  if [ "${#running[@]}" = 4 ]; then for pid in "${running[@]}"; do wait "$pid" || fail "M4: 중단 사례 실패(위 출력)"; done; running=(); fi
-done
-for pid in ${running[@]+"${running[@]}"}; do wait "$pid" || fail "M4: 중단 사례 실패(위 출력)"; done
-
+m4_base
 # 중단 뒤에 막는 피처가 생기면 종전 설치로만 돌아간다
 project recovered
 (export FEATURE_SKILL_DEBUG_AT="migrate-step-$((STEPS - 2))" FEATURE_SKILL_DEBUG_HOOK='kill -KILL $$'; run_at "$P" init) 2>/dev/null
@@ -285,7 +343,6 @@ echo mine > "$P/$SKILL/scripts/late.txt"; run_at "$P" init
 [ "$RC" = 1 ] && grep -q "이관이 만들지 않은 파일이 있다.*$SKILL/scripts/late.txt" "$OUT" && [ "$(cat "$P/$SKILL/scripts/late.txt")" = mine ] && [ -e "$P/$JOURNAL" ] || fail "M4: 중단된 사이에 생긴 파일을 지키지 않음(rc $RC)"
 mv "$P/$SKILL/scripts/late.txt" "$TMP/late.txt"; run_at "$P" init; [ "$RC" = 0 ] || fail "M4: 파일을 치운 뒤에도 복구하지 못함(rc $RC)"; healthy "M4(남의 파일)" "$P"
 # 최종 검사 실패와 실제 rename 실패
-reversed() { [ "$RC" = 1 ] && grep -q '종전 설치로 되돌렸다' "$OUT" && grep -qF -- "$2" "$OUT" && [ "$(tree_digest "$P")" = "$ORIGINAL" ] || fail "M4($1): '$2' 로 되돌리지 않음(rc $RC)"; } # label 문구
 project check; mv "$CLAUDE_CONFIG_DIR/skills/feature" "$TMP/held-entry"; run_at "$P" init; mv "$TMP/held-entry" "$CLAUDE_CONFIG_DIR/skills/feature"; reversed "공용 진입 문서 없음" "공용 /feature 진입 문서가 설치돼 있지 않다"
 for broken in "위임:chmod -x '$P/.claude/hooks/compact_recovery.sh':위임 파일이 준비되지 않았다" "정의:for f in '$P'/.claude/agents/feature-worker-*; do mv \"\$f\" '$TMP/held-definition'; done:agent 정의가 없거나 다르다"; do
   rest="${broken#*:}"; (export FEATURE_SKILL_DEBUG_AT="migrate-step-$STEPS" FEATURE_SKILL_DEBUG_HOOK="${rest%:*}"; run_at "$P" init; exit "$RC"); RC=$?
@@ -334,7 +391,10 @@ for dir in / "$TMP/sha256-repo" "$P"; do
   [ "$got" = "$lock" ] || fail "M4(잠금 이름): $dir 에서 실행하면 잠금 이름이 다름: $got (기대 $lock)"
 done
 pass "M4: 단계 $STEPS 개와 그 앞뒤의 실패·강제 종료, 최종 검사·rename 실패, 동시 init 에서 종전 설치나 완성된 이관만 남고, 놓은 뒤에 고친 파일은 지우지 않는다"
+smoke_case_done M4; fi
 
+if smoke_case M6; then
+m4_base
 # ===== M6 =====
 # 조사를 지난 뒤 잠금을 잡기 전에 시작한 러너(살아 있는 잠금): 빼앗지 않고 보류한다
 project raced; sleep 60 & runner=$!
@@ -371,7 +431,9 @@ journal="$(shasum -a 256 < "$P/$JOURNAL")"; files="$(sums "$P")"; run_at "$P" in
 kill "$runner" 2>/dev/null; wait "$runner" 2>/dev/null
 run_at "$P" init; [ "$RC" = 0 ] && grep -q '종전 설치를 복원했다' "$OUT" || fail "M6: 러너가 끝난 뒤 복구하지 못함(rc $RC)"; healthy "M6(잠금을 쥔 러너가 있는 복구)" "$P"
 pass "M6: 잠금 전에 시작한 러너와 첫 조사 뒤에 생긴 worktree 는 보류하고, 잠금 뒤의 새 피처는 종전 러너가 거부하며, 옮긴 뒤에 생긴 worktree 는 되돌리고, 러너가 잠금을 쥔 동안에는 복구하지 않는다"
+smoke_case_done M6; fi
 
+if smoke_case M5; then
 # ===== M5 =====
 project partial; for path in "$OLD_CONFIG" .claude/skills/feature-patch feature-live .claude/hooks/feature_native_wake.sh; do mkdir -p "$TMP/removed"; mv "$P/$path" "$TMP/removed/${path//\//_}"; done
 run_at "$P" init
@@ -392,5 +454,8 @@ mv "$P/$CONFIG" "$TMP/config"; RC=0; (cd "$P" && bash $SKILL/scripts/feature-run
 [ "$RC" = 1 ] && grep -q 'PROJECT_PATH_INVALID: 프로젝트 설정이 없다' "$OUT" || fail "M5: 설정 없는 진입점이 init 을 안내하지 않음(rc $RC)"
 mv "$P/.claude/skills/feature" "$TMP/real-skill"; ln -s "$TMP/real-skill" "$P/.claude/skills/feature"; cp "$TMP/tree-a/$SKILL/SKILL.md" "$TMP/real-skill/SKILL.md"
 refused "M5(링크인 스킬 디렉터리)" "$P" 1 "스킬 디렉터리가 링크다" init
-[ ! -s "$CALLS" ] || fail "모델·빌드 명령이 불렸다: $(cat "$CALLS")"
 pass "M5: 일부만 있는 설치·다른 WORK_DIR·linked worktree·남은 사본을 각자의 설정으로 옮기고, 링크는 거부하고, 설정 없는 진입점은 init 을 안내한다"
+smoke_case_done M5; fi
+
+# 어느 묶음이든 끝에서 본다 — 이 실행이 돈 사례 중 하나라도 모델·빌드 명령을 불렀으면 실패다
+[ ! -s "$CALLS" ] || fail "모델·빌드 명령이 불렸다: $(cat "$CALLS")"

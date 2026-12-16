@@ -773,7 +773,10 @@ arch_d="$(find "$SRC/.agent-work/archive" -type f | sort | shasum)"
 rc="$(diagnose f23)"; [ "$rc" = 0 ] && grep -q '수동 archive' "$TMP/diag-f23.log" && grep -q '판정 UNDETERMINED' "$TMP/diag-f23.log" && grep -q '달라짐.*src/b.txt' "$TMP/diag-f23.log" \
   || { cat "$TMP/diag-f23.log"; fail "사례32: 수동 archive·F 도 B 도 아닌 내용 — UNDETERMINED 기대 (exit $rc)"; }
 diag_guard "manual"
-rc="$(diagnose nope)"; [ "$rc" = 1 ] || fail "사례32: archive 없는 피처 진단이 실패하지 않음"
+rc="$(diagnose nope)"
+[ "$rc" = 1 ] && grep -q 'feature nope 의 archive 가 없다' "$TMP/diag-nope.log" \
+  || fail "사례32: archive 없음의 종료 코드 1·진단 메시지 기대 (exit $rc)"
+diag_guard "missing"
 echo "f23" > src/b.txt; git show HEAD:src/c.txt > src/c.txt
 pass "사례32: --finalize-diagnose — 반영 그대로·반영 뒤 다른 변경·되돌림·수동 archive 를 읽기 전용으로 구분(원본·실제 index·archive 불변, 재적용 없음)"
 

@@ -709,7 +709,9 @@ feature_finalize_resume() { # id record
 feature_finalize_diagnose() { # id [archive-dir] [source-root]
   local id="$1" dir="${2:-}" src="${3:-}" man base feat merge cur p fb bb cb delta present="" absent="" diverged="" later="" verdict t
   [ -n "$src" ] || src="$(git rev-parse --show-toplevel)" || return 1
-  if [ -z "$dir" ]; then dir="$(ls -1d "$(feature_finalize_archive_dir "$src" "$id")"/*/ 2>/dev/null | sed 's|/$||' | sort | tail -1)"; fi
+  if [ -z "$dir" ]; then
+    dir="$(ls -1d "$(feature_finalize_archive_dir "$src" "$id")"/*/ 2>/dev/null | sed 's|/$||' | sort | tail -1)" || dir=""
+  fi
   [ -n "$dir" ] && [ -d "$dir" ] || { echo "[FAIL] feature $id 의 archive 가 없다: $(feature_finalize_archive_dir "$src" "$id")" >&2; return 1; }
   man="$dir/finalize.json"; [ -f "$man" ] || man="$dir/manifest.json"
   [ -f "$man" ] || { echo "[FAIL] archive 에 finalize.json·manifest.json 이 없다: $dir" >&2; return 1; }

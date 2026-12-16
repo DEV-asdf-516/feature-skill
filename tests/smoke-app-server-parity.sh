@@ -12,7 +12,7 @@
 #   P0 기준 JS 사본의 SHA256SUMS 검증과 e596faf git blob 대조
 #   P1 run — 정상·출력 스키마·재개(되살림)·보관 실패/미지원·사용량(누락·손상·중복·되감김)·결과 선택(중복 item·final 없음·delta 만)·외부 이벤트·순서 뒤바뀜·
 #      thread 유일성·설정 불일치·초기화 실패·잡음 줄·서버 비정상 종료(응답 전·시작 뒤·완료 전·부분 줄·완료 직후)·재라우팅·turn 실패/중단
-#   P2 프레이밍 — CRLF·빈 줄·줄 가운데에서 나뉜 조각·여러 메시지 한 번에 쓰기·64 MiB 초과 줄·파이프를 쥔 손자 프로세스
+#   P2 프레이밍 — CRLF·빈 줄·줄 가운데에서 나뉜 조각·여러 메시지 한 번에 쓰기·파이프를 쥔 손자 프로세스·초과 줄 폐기(Rust 계약 별도 검사)
 #   P3 감시기 — 공백 폭주(중단·완료·짧은 덩어리·조각 안쪽·조각 경계·다른 turn)·승인 거절(응답 전/같은 write/뒤·2개·외부 id·스스로 완료·interrupt 무시/오류/무응답)·
 #      turn 시간 한도·하위 Agent(item·thread)
 #   P4 게이트 — 하위 Agent 금지 확인(설정 조회 오류·null·덮어쓰기 무시·끝없는 목록·thread 기준 v2), 필수 훅(사양 없음·목록 미지원·스크립트 없음/옛 세대/미검토·
@@ -192,7 +192,29 @@ echo "ok: P1 run 기본 경로"
 # ---- P2. 프레이밍·종료 경계
 for fr in crlf blank split; do pcase "framing $fr" "FAKE_FRAMING=$fr" '.'; done
 pcase "merged write" "FAKE_SCENARIO=approval_self_complete" '.'
-pcase "oversize line" "FAKE_SCENARIO=frame_oversize" '.'
+# 기준 JS는 초과 줄의 일부를 events 로그에 남길 수 있다. 이 사례만 기존 버그와의
+# 바이트 동일성이 아니라 Rust의 폐기·후속 프레임 계약을 검증한다.
+oversize="$WORK/c/oversize"
+mkdir -p "$oversize/state"
+mkrec "$oversize" '.'
+run_side rs "$oversize" run "$oversize/rec.json" FAKE_SCENARIO=frame_oversize
+# 완료 통지는 읽되, 파싱 오류가 있으면 결과는 확정하지 않고 reconcile 경로로 남긴다.
+[ "$(cat "$oversize/rc")" = 30 ] && [ ! -e "$oversize/result.tmp" ] &&
+  jq -e '.state == "UNKNOWN" and .outcome.code == "CODEX_APP_SERVER_EVENT_PARSE" and .turn_status == "completed"' \
+    "$oversize/rec.json" >/dev/null \
+  || fail "oversize line: 완료 수신 뒤 UNKNOWN·EVENT_PARSE·결과 없음 기대"
+jq -se '
+  ([.[] | select(.feature_skill_note? == "line over size limit dropped")] | length) == 1
+  and ([.[] | select(.method? == "warning")] | length) == 0
+  and ([.[] | select(.method? == "turn/completed")] | length) == 1
+' "$oversize/events.jsonl" >/dev/null \
+  || fail "oversize line: 폐기 표식 1개·유효한 JSONL·다음 완료 프레임 기대"
+for pid in $(cat "$oversize/state/pids" 2>/dev/null); do
+  if kill -0 "$pid" 2>/dev/null; then
+    fail "oversize line: 가짜 서버(pid $pid)가 남았다"; kill -9 "$pid" 2>/dev/null
+  fi
+done
+cases=$((cases + 1))
 pcase "grandchild holds pipe" "FAKE_SCENARIO=grandchild_pipe" '.'
 echo "ok: P2 프레이밍·종료 경계"
 

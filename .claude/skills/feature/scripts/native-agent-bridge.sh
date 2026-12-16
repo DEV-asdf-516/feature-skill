@@ -61,6 +61,26 @@ native_pending_field() { jq -r "$1" "$(native_pending_file)" 2>/dev/null; }
 native_request_file() { native_pending_field '.request_path // empty'; }
 native_request_field() { local f; f="$(native_request_file)"; [ -n "$f" ] && [ -f "$f" ] && jq -r "$1" "$f" 2>/dev/null; }
 native_pending_present() { [ -f "$(native_pending_file)" ]; }
+# 파일 하나의 여러 필드를 jq 한 번으로 읽는다(결과 대조처럼 필드마다 jq 를 띄우던 곳용). 각 값은 `$(jq -r <필터> 파일)` 과 같은 모양이다 — 줄바꿈·NUL 없는 문자열과
+# 숫자·불리언·null 만 받는다. 그 밖(줄바꿈 문자열·배열·객체·값이 하나가 아닌 파일·읽기 실패)이면 1 — 부르는 쪽은 종전처럼 필드마다 읽는다. 결과는 NATIVE_FIELDS 배열
+native_scalar_fields() { # file filter…
+  local file="$1" prog="" f v; shift
+  for f in "$@"; do prog="${prog:+$prog, }(($f) | flat)"; done
+  NATIVE_FIELDS=()
+  while IFS= read -r -d '' v; do NATIVE_FIELDS+=("$v"); done < <(jq -nj '
+    def flat: if type == "string" then (if test("\n") or test("\u0000") then error("complex") else . end) elif type == "array" or type == "object" then error("complex") else tojson end;
+    [inputs] | if length != 1 then error("count") else .[0] end | ['"$prog"'] | map(. + "\u0000") | add // ""' "$file" 2>/dev/null)
+  [ "${#NATIVE_FIELDS[@]}" = "$#" ]
+}
+native_bind_fields() { # file prefix name=filter… — 이름마다 `$(jq -r <필터> 파일)` 과 같은 값을 <prefix><이름> 변수에 둔다(되면 jq 한 번, 아니면 필드마다)
+  local file="$1" pre="$2" kv names=() filters=() i; shift 2
+  for kv in "$@"; do names+=("${kv%%=*}"); filters+=("${kv#*=}"); done
+  if native_scalar_fields "$file" "${filters[@]}"; then
+    for i in "${!names[@]}"; do printf -v "$pre${names[$i]}" '%s' "${NATIVE_FIELDS[$i]}"; done
+  else
+    for i in "${!names[@]}"; do printf -v "$pre${names[$i]}" '%s' "$(jq -r "${filters[$i]}" "$file")"; done
+  fi
+}
 
 # 이 호출 지점의 요청이 진행 중인가(재실행 pass) — 편집 역할 호출자가 호출 전 상태를 다시 계산하지 않고 요청에 저장된 값(native_pre_get)을 쓰게 한다.
 native_resume_active() { # ROLE label
@@ -761,42 +781,51 @@ native_verify_binding() { # mode ROLE session label prompt conv schema
   [ -f "$cap" ] || native_reject NATIVE_CAPTURE_MISSING "요청 state 는 RESULT_READY 인데 캡처 파일($cap)이 없다"
   jq -e '.version==1 and (.request_id|type=="string") and (.agent_id|type=="string" and length>0)' "$cap" >/dev/null 2>&1 \
     || native_reject NATIVE_CAPTURE_INVALID "캡처 파일 형식이 다르거나 agent id 가 없다: $cap"
-  [ "$(jq -r '.request_id' "$cap")" = "$(jq -r '.request_id' "$req")" ] || native_reject NATIVE_REQUEST_ID_MISMATCH "캡처의 request_id 가 pending 요청과 다르다"
-  [ "$(jq -r '.dispatch_sha256_observed' "$cap")" = "$(jq -r '.dispatch_sha256' "$req")" ] \
+  # 대조에 쓰는 요청·캡처 필드는 파일마다 jq 한 번으로 읽는다(native_bind_fields — 값은 같은 `jq -r` 출력). 실패 문구만 필요한 값은 그 자리에서 읽는다
+  local r_request_id r_dispatch_sha256 r_prompt_path r_worktree_root r_role r_session_key r_agent_definition r_owner_session_id r_session_intent \
+    r_resume_agent_id r_post_tool_agent_id r_model r_effort r_definition_path r_definition_sha256 r_skill_fingerprint r_input_fingerprint r_prompt_sha256 \
+    c_request_id c_dispatch_observed c_agent_type c_session_id c_agent_id
+  native_bind_fields "$req" r_ request_id=.request_id dispatch_sha256=.dispatch_sha256 prompt_path=.prompt_path worktree_root=.worktree_root role=.role \
+    session_key=.session_key agent_definition=.agent_definition 'owner_session_id=.owner_session_id // ""' session_intent=.session_intent \
+    resume_agent_id=.resume_agent_id 'post_tool_agent_id=.post_tool.agent_id // ""' model=.model effort=.effort definition_path=.agent_definition_path \
+    definition_sha256=.agent_definition_sha256 skill_fingerprint=.skill_fingerprint input_fingerprint=.input_fingerprint prompt_sha256=.prompt_sha256
+  native_bind_fields "$cap" c_ request_id=.request_id dispatch_observed=.dispatch_sha256_observed agent_type=.agent_type session_id=.session_id agent_id=.agent_id
+  [ "$c_request_id" = "$r_request_id" ] || native_reject NATIVE_REQUEST_ID_MISMATCH "캡처의 request_id 가 pending 요청과 다르다"
+  [ "$c_dispatch_observed" = "$r_dispatch_sha256" ] \
     || native_reject NATIVE_PROMPT_HASH_MISMATCH "Agent 가 실제로 받은 프롬프트의 해시($(jq -r '.dispatch_sha256_observed' "$cap"))가 요청의 payload 해시와 다르다 — 프롬프트가 바뀌거나 옮겨 적혔다"
-  [ "$(native_sha256_file "$(jq -r '.prompt_path' "$req")")" = "$(jq -r '.dispatch_sha256' "$req")" ] \
+  [ "$(native_sha256_file "$r_prompt_path")" = "$r_dispatch_sha256" ] \
     || native_reject NATIVE_PROMPT_HASH_MISMATCH "요청의 payload 파일이 발행 뒤 바뀌었다: $(jq -r '.prompt_path' "$req")"
-  [ "$(jq -r '.worktree_root' "$req")" = "$PROJECT_ROOT" ] || native_reject NATIVE_WORKTREE_MISMATCH "요청의 worktree_root($(jq -r '.worktree_root' "$req"))가 지금 러너의 작업 트리($PROJECT_ROOT)와 다르다"
-  [ "$(jq -r '.role' "$req")" = "$role" ] && [ "$(jq -r '.session_key' "$req")" = "$session" -o "$role" = VALIDATOR ] \
+  [ "$r_worktree_root" = "$PROJECT_ROOT" ] || native_reject NATIVE_WORKTREE_MISMATCH "요청의 worktree_root($(jq -r '.worktree_root' "$req"))가 지금 러너의 작업 트리($PROJECT_ROOT)와 다르다"
+  [ "$r_role" = "$role" ] && [ "$r_session_key" = "$session" -o "$role" = VALIDATOR ] \
     || native_reject NATIVE_SESSION_MISMATCH "요청의 role/session key($(jq -r '.role + "/" + .session_key' "$req"))가 이 호출($role/$session)과 다르다"
-  [ "$(jq -r '.agent_type' "$cap")" = "$(jq -r '.agent_definition' "$req")" ] || native_reject NATIVE_AGENT_TYPE_MISMATCH "결과를 낸 Agent 종류($(jq -r '.agent_type' "$cap"))가 요청($(jq -r '.agent_definition' "$req"))과 다르다"
-  v="$(jq -r '.owner_session_id // ""' "$req")"
-  [ -n "$v" ] && [ "$(jq -r '.session_id' "$cap")" = "$v" ] || native_reject NATIVE_OWNER_SESSION_MISMATCH "결과를 낸 메인 세션($(jq -r '.session_id' "$cap"))이 요청을 소유한 세션(${v:-미기록})과 다르다"
+  [ "$c_agent_type" = "$r_agent_definition" ] || native_reject NATIVE_AGENT_TYPE_MISMATCH "결과를 낸 Agent 종류($(jq -r '.agent_type' "$cap"))가 요청($(jq -r '.agent_definition' "$req"))과 다르다"
+  v="$r_owner_session_id"
+  [ -n "$v" ] && [ "$c_session_id" = "$v" ] || native_reject NATIVE_OWNER_SESSION_MISMATCH "결과를 낸 메인 세션($(jq -r '.session_id' "$cap"))이 요청을 소유한 세션(${v:-미기록})과 다르다"
   [ -z "${CLAUDE_CODE_SESSION_ID:-}" ] || [ "$CLAUDE_CODE_SESSION_ID" = "$v" ] || native_reject NATIVE_OWNER_SESSION_MISMATCH "지금 러너를 실행한 메인 세션($CLAUDE_CODE_SESSION_ID)이 요청을 소유한 세션($v)과 다르다 — 다른 세션의 결과를 가져오지 않는다"
-  if [ "$(jq -r '.session_intent' "$req")" = RESUME ]; then
-    [ "$(jq -r '.agent_id' "$cap")" = "$(jq -r '.resume_agent_id' "$req")" ] || native_reject NATIVE_SESSION_MISMATCH "재개 요청인데 결과를 낸 agent id($(jq -r '.agent_id' "$cap"))가 결속된 Agent($(jq -r '.resume_agent_id' "$req"))와 다르다"
+  if [ "$r_session_intent" = RESUME ]; then
+    [ "$c_agent_id" = "$r_resume_agent_id" ] || native_reject NATIVE_SESSION_MISMATCH "재개 요청인데 결과를 낸 agent id($(jq -r '.agent_id' "$cap"))가 결속된 Agent($(jq -r '.resume_agent_id' "$req"))와 다르다"
   fi
-  v="$(jq -r '.post_tool.agent_id // ""' "$req")"
-  [ -z "$v" ] || [ "$v" = "$(jq -r '.agent_id' "$cap")" ] || native_reject NATIVE_SESSION_MISMATCH "PostToolUse 가 보고한 agent id($v)와 전사의 agent id($(jq -r '.agent_id' "$cap"))가 다르다"
+  v="$r_post_tool_agent_id"
+  [ -z "$v" ] || [ "$v" = "$c_agent_id" ] || native_reject NATIVE_SESSION_MISMATCH "PostToolUse 가 보고한 agent id($v)와 전사의 agent id($(jq -r '.agent_id' "$cap"))가 다르다"
   NATIVE_SOURCE_BOUND=1
   # 실제 모델·effort: 전사에서 관측한 값이 요청과 정확히 같아야 한다. 관측하지 못했으면 정확성을 보장할 수 없으므로 수용하지 않는다.
-  jq -e --arg m "$(jq -r '.model' "$req")" '(.models_observed|type=="array" and length==1) and .models_observed[0]==$m' "$cap" >/dev/null 2>&1 \
+  jq -e --arg m "$r_model" '(.models_observed|type=="array" and length==1) and .models_observed[0]==$m' "$cap" >/dev/null 2>&1 \
     || native_reject NATIVE_MODEL_MISMATCH "요청 모델 $(jq -r '.model' "$req") / 전사에서 관측한 모델 $(jq -c '.models_observed' "$cap") — fallback·전역 override·정의 미적용 가능성. 관측 불가도 불수용이다"
-  jq -e --arg e "$(jq -r '.effort' "$req")" '(.efforts_observed|type=="array" and length==1) and .efforts_observed[0]==$e' "$cap" >/dev/null 2>&1 \
+  jq -e --arg e "$r_effort" '(.efforts_observed|type=="array" and length==1) and .efforts_observed[0]==$e' "$cap" >/dev/null 2>&1 \
     || native_reject NATIVE_EFFORT_MISMATCH "요청 effort $(jq -r '.effort' "$req") / 전사에서 관측한 effort $(jq -c '.efforts_observed' "$cap")"
-  [ "$(jq -r '.model' "$req")" = "$(role_model "$role")" ] && [ "$(jq -r '.effort' "$req")" = "$(role_effort "$role")" ] \
+  [ "$r_model" = "$(role_model "$role")" ] && [ "$r_effort" = "$(role_effort "$role")" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 config.sh 의 $role 모델/effort 가 바뀌었다(요청 $(jq -r '.model + "/" + .effort' "$req") → 현재 $(role_model "$role")/$(role_effort "$role"))"
-  [ -f "$(jq -r '.agent_definition_path' "$req")" ] && [ "$(native_sha256_file "$(jq -r '.agent_definition_path' "$req")")" = "$(jq -r '.agent_definition_sha256' "$req")" ] \
+  [ -f "$r_definition_path" ] && [ "$(native_sha256_file "$r_definition_path")" = "$r_definition_sha256" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 agent 정의 파일($(jq -r '.agent_definition_path' "$req"))이 바뀌었다"
-  [ "$(native_skill_fingerprint)" = "$(jq -r '.skill_fingerprint' "$req")" ] \
+  [ "$(native_skill_fingerprint)" = "$r_skill_fingerprint" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 스킬(프롬프트·스키마·agent 템플릿·브리지·계약 버전)이 바뀌었다 — 낡은 계약의 결과다"
-  [ "${NATIVE_INPUT_FP:-}" = "$(jq -r '.input_fingerprint' "$req")" ] \
+  [ "${NATIVE_INPUT_FP:-}" = "$r_input_fingerprint" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 이 호출의 입력 지문(문서·작업 트리)이 바뀌었다 — 낡은 입력에 대한 결과다${NATIVE_INPUT_FP_DETAIL:+ ($NATIVE_INPUT_FP_DETAIL)}"
   if [ -n "$prompt" ]; then
     local role_payload
     role_payload="$(native_role_payload "$prompt" "$conv" "$schema")" \
       || native_reject NATIVE_STALE_REQUEST "출력 계약 스키마를 읽을 수 없음: $schema — 지금 역할 프롬프트를 렌더링하지 못해 요청과 대조하지 않는다"
-    [ "$(printf '%s' "$role_payload" | sha256_stdin)" = "$(jq -r '.prompt_sha256' "$req")" ] \
+    [ "$(printf '%s' "$role_payload" | sha256_stdin)" = "$r_prompt_sha256" ] \
       || native_reject NATIVE_STALE_REQUEST "지금 렌더링한 역할 프롬프트가 요청에 실린 것과 다르다 — 요청 발행 뒤 프롬프트 입력(템플릿·문서 경로·라운드 문맥)이 바뀌었다"
   fi
   native_origin_check accept   # 원본 저장소 변경은 경고·기록만 한다(불수용 아님 — native_origin_check 주석)

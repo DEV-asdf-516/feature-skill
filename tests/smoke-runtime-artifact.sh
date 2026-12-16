@@ -14,6 +14,9 @@
 #   R7 한 프로세스에서 통과한 뒤 바이너리가 바뀌거나(같은 inode 수정·교체) 실행 권한이 빠지면 다시 검사해 거부하고, runtime_artifact_sha 는 검증한 내용의 sha 만 보고,
 #      runtime_bin 은 검증한 읽기 전용 사본(.runtime-gen-<id>/)을 가리켜 검증 뒤 bin/ 이 교체돼도 검증한 바이트를 실행
 #   R7s 공용 버전 디렉터리(release-manifest.json 이 있음)의 bin/ 은 사본 없이 제자리에서 실행하고, 처음 통과한 뒤의 다른 내용은 그 자체로 유효해도 changed 로 거부해 실행하지 않는다
+#   R7c R7s 의 고정은 프로세스마다 다시 선다 — 부모가 통과시킨 뒤 띄운 자식도 자기 첫 검증에서 내용을 고정해, 그 뒤 manifest 까지 맞춘 교체를 changed 로 거부한다
+#   R8 해시 명령이 실패하면(exit 7 — 출력 없음·형식이 틀린 해시·형식이 맞는 해시) 셸 옵션(pipefail·errexit) 네 조합 모두에서 generation 은 거부, 사본 id 는 1·값 없음,
+#      검증은 통과하지 않는다. 실제 호출부처럼 조건문으로 부른 셸은 끝나지 않는다
 #   R6 러너 G0 — 유효한 런타임은 G0 를 지나고(DESIGN_MISSING), manifest 없음·바이너리 없음·한 바이트 변경·실행 권한 없음·다른 arch manifest·
 #      다른 기능 세대를 보고하는 바이너리(새 scripts/ + 옛 바이너리)·다른 세대를 기대하는 scripts/(옛 scripts/ + 새 바이너리)는 모델 호출 0회로
 #      exit 1 ENV_ERROR RUNTIME_ARTIFACT_INVALID(실패한 검사 이름·사본의 복구 방법 안내), CODEX_APP_SERVER_NODE_BIN 이 없는 경로여도 막히지 않고 node 를 실행하지 않는다
@@ -152,6 +155,42 @@ r7s="$(FEATURE_SKILL_DIR="$R7S_VERSION" bash -c '
 [ ! -e "$WORK/r7s-ran" ] || fail "R7s: 처음 통과한 뒤 바꿔 넣은 바이너리가 실행됨"
 [ "$r7s" = OK ] && [ -z "$(find "$R7S_VERSION" -name '.runtime-gen-*')" ] \
   && ok "R7s: 공용 버전 — 제자리 실행·사본 없음, 실행 권한 제거(executable)·교체(sha256)·manifest 까지 맞춘 교체(changed)를 실행 없이 거부, 되돌리면 통과" || fail "R7s: $r7s $(ls -A "$R7S_VERSION")"
+
+# ---- R7c. 자식 프로세스의 세대 고정 — 부모의 통과가 자식의 첫 고정을 대신하지 않는다
+R7C_VERSION="$WORK/r7c-version"; mkdir -p "$R7C_VERSION/bin" && cp -p "$RT"/* "$R7C_VERSION/bin/" && echo '{}' > "$R7C_VERSION/release-manifest.json"
+r7c="$(FEATURE_SKILL_DIR="$R7C_VERSION" bash -c '
+  source "$(dirname "$1")/paths.sh"; source "$1"
+  runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" || { echo "parent: $RUNTIME_ARTIFACT_DETAIL"; exit; }
+  bash -c '"'"'
+    source "$(dirname "$1")/paths.sh"; source "$1"; d="$FEATURE_SKILL_DIR/bin"
+    runtime_artifact_verify "$d" || { echo "child first: $RUNTIME_ARTIFACT_DETAIL"; exit; }
+    cp -p "$2/feature-contract" "$2/runtime-manifest.json" "$d/"
+    if runtime_artifact_verify "$d"; then echo "child swap: passed"; exit; fi
+    case "$RUNTIME_ARTIFACT_DETAIL" in changed:*) echo OK;; *) echo "child swap: $RUNTIME_ARTIFACT_DETAIL";; esac
+  '"'"' _ "$1" "$2"' _ "$ARTIFACT_LIB" "$R7S_SWAP")"
+[ "$r7c" = OK ] && ok "R7c: 부모가 통과시킨 뒤 띄운 자식도 자기 첫 내용에 고정해 manifest 까지 맞춘 교체를 changed 로 거부" || fail "R7c: $r7c"
+
+# ---- R8. 해시 명령 실패(exit 7 — 출력 없음·형식이 틀린 해시·형식이 맞는 해시) × 셸 옵션 네 조합에서 실패 쪽으로 닫힌다:
+#      generation 은 거부, 사본 id 는 1 을 돌려주고 값을 남기지 않는다, 검증은 통과하지 않는다(조건문으로 부른 셸은 계속 돈다). 정상 해시면 사본 id 는 16자 hex
+mkdir -p "$WORK/r8"
+printf '%s\n' '#!/bin/sh' '[ $# -eq 0 ] && cat >/dev/null' 'H=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' \
+  'case "$R8_MODE" in none) exit 7;; short) h=deadbeef;; *) h=$H;; esac' \
+  'if [ $# -eq 0 ]; then echo "$h  -"; else for f; do echo "$h  $f"; done; fi; exit 7' > "$WORK/r8/sha256sum"
+chmod +x "$WORK/r8/sha256sum"; cp -p "$WORK/r8/sha256sum" "$WORK/r8/shasum"
+r8=""
+for mode in none short valid; do for opts in : "set -o pipefail" "set -e" "set -e -o pipefail"; do
+  got="$(R8_MODE=$mode PATH="$WORK/r8:$PATH" bash -c "$opts"'
+    source "$(dirname "$1")/paths.sh"; source "$1"
+    _runtime_artifact_generation "$2" > /dev/null && echo gen-accepted
+    _runtime_artifact_snapshot_id "some-generation" && echo id-accepted
+    [ -z "$_RUNTIME_ARTIFACT_ID" ] || echo id-left
+    runtime_artifact_verify "$2" && echo verify-passed
+    echo alive' _ "$ARTIFACT_LIB" "$RT" 2>/dev/null)"
+  [ "$got" = alive ] || r8="$r8 [$mode/$opts: $(echo $got)]"
+done; done
+id_ok="$(bash -c 'source "$(dirname "$1")/paths.sh"; source "$1"; _runtime_artifact_snapshot_id "some-generation" && printf %s "$_RUNTIME_ARTIFACT_ID"' _ "$ARTIFACT_LIB")"
+[[ "$id_ok" =~ ^[0-9a-f]{16}$ ]] || r8="$r8 [정상 해시의 사본 id: '$id_ok']"
+[ -z "$r8" ] && ok "R8: 해시 명령 실패 × 셸 옵션 12조합에서 generation 거부·사본 id 1·검증 미통과, 조건문으로 부른 셸은 계속 돎. 정상 해시의 사본 id 는 16자 hex" || fail "R8:$r8"
 
 # ---- R4. 공급망·추적
 [ -f "$ROOT/rust/Cargo.lock" ] && ! git -C "$ROOT" check-ignore -q rust/Cargo.lock && ok "R4: rust/Cargo.lock 이 있고 무시되지 않음" || fail "R4: rust/Cargo.lock 없음 또는 git 무시"

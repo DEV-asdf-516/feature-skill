@@ -466,6 +466,7 @@ impl Server {
         let out_tx = tx.clone();
         self.tasks.push(tokio::spawn(async move {
             let mut partial: Vec<u8> = Vec::new();
+            let mut discarding = false;
             let mut buf = vec![0u8; READ_CHUNK];
             loop {
                 let n = match stdout.read(&mut buf).await {
@@ -477,6 +478,11 @@ impl Server {
                 let mut start = 0;
                 while let Some(nl) = chunk[start..].iter().position(|&b| b == b'\n') {
                     let piece = &chunk[start..start + nl];
+                    start += nl + 1;
+                    if discarding {
+                        discarding = false;
+                        continue;
+                    }
                     let line = if partial.len() + piece.len() > MAX_LINE_BYTES {
                         partial = Vec::new();
                         Line::Oversize
@@ -488,12 +494,13 @@ impl Server {
                         Line::Bytes(l)
                     };
                     lines.push(line);
-                    start += nl + 1;
                 }
-                if start < chunk.len() {
+                if !discarding && start < chunk.len() {
                     let rest = &chunk[start..];
                     if partial.len() + rest.len() > MAX_LINE_BYTES {
                         partial = Vec::new();
+                        // Dropping a frame also drops its remainder up to the delimiter.
+                        discarding = true;
                         lines.push(Line::Oversize);
                     } else {
                         partial.extend_from_slice(rest);

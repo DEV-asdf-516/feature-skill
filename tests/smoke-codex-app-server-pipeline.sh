@@ -63,7 +63,8 @@ mkdir -p .codex/hooks && cp "$PROJECT_SRC/.codex/hooks/worker_guard.sh" .codex/h
 printf '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"bash .codex/hooks/worker_guard.sh"}]}]}}\n' > .codex/hooks.json
 mkdir -p src tools && printf 'line 1\nline 2\n' > src/a.txt && printf 'b 1\n' > src/b.txt
 # 인자·환경 크기 한도 확인용: 블록 하나가 1MiB 를 넘는 참조(100줄 × 약 11KB). 워커·리뷰어 프롬프트에 그대로 실린다
-awk 'BEGIN { s = sprintf("%11000s", ""); gsub(/ /, "z", s); for (n = 1; n <= 100; n++) print "ref-" n " ${WORK_DIR} " s }' > src/big-ref.txt
+python3 -c 'for n in range(1, 101): print(f"ref-{n} ${{WORK_DIR}} " + "z" * 11000)' > src/big-ref.txt \
+  || fail "픽스처: 긴 참조 파일 생성 실패"
 cat > tools/unit-check.sh <<EOS
 #!/usr/bin/env bash
 echo unit-check >> "$MOCK_LOG"

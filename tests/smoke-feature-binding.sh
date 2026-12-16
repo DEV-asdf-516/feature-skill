@@ -54,7 +54,12 @@ default_to() { manage "$LAUNCHER" rollback "$1" > "$TMP/switch.out" 2>&1 || fail
 shared_layout_project "$PROJ" "$A" || fail "프로젝트 준비 실패"
 CFG="$PROJ/.claude/feature/config.sh"
 
-if stat -c %Y / >/dev/null 2>&1; then STAT=(-c '%Y %a %n'); else STAT=(-f '%m %Lp %N'); fi
+if stat -c %Y / >/dev/null 2>&1; then
+  STAT=(-c '%Y %a %n'); STAT_MODE=(-c '%a')
+else
+  STAT=(-f '%m %Lp %N'); STAT_MODE=(-f '%Lp')
+fi
+file_mode() { stat "${STAT_MODE[@]}" "$1"; }
 digest() { (cd "$1" && { find . -path '*/.git' -prune -o -exec stat "${STAT[@]}" {} + ; find . -path '*/.git' -prune -o -type f -exec shasum -a 256 {} + ; } | LC_ALL=C sort | shasum -a 256); }
 run_in() { # cwd cmd… → RC, 출력 $TMP/out, 표식 $MARKS
   local cwd="$1"; shift
@@ -369,15 +374,17 @@ s3_wait "결속 버전의 후속 대기" "$TMP/s3wait/ok.json" 0 "^\[FEATURE-CON
 s3_wait "다른 버전의 기록" "$TMP/s3wait/forged.json" 1 "RUNTIME_BINDING_MISMATCH: 감시 기록 .* 는 런타임 '$VB' 의 것이다"
 budget="$A/scripts/native-wake-budget.sh"; cp -p "$budget" "$TMP/s3wait/budget.saved"; chmod u+w "$budget"; echo '# 변조' >> "$budget"
 s3_wait "손상된 결속 버전" "$TMP/s3wait/broken.json" 1 "RUNTIME_VERSION_INVALID"
-cat "$TMP/s3wait/budget.saved" > "$budget"; chmod "$(stat -f %Lp "$TMP/s3wait/budget.saved" 2>/dev/null || stat -c %a "$TMP/s3wait/budget.saved")" "$budget"
+mode="$(file_mode "$TMP/s3wait/budget.saved")" &&
+  cat "$TMP/s3wait/budget.saved" > "$budget" && chmod "$mode" "$budget" || fail "S3: budget mode 복구 실패"
 # 기록의 러너 경로가 다른 버전을 가리켜도 보조 스크립트는 검증한 버전의 것만 읽는다
 jq --arg r "$B/scripts/feature-run.sh" '.runner = $r' "$continuation" > "$TMP/s3wait/runner.json"
 budget_b="$B/scripts/native-wake-budget.sh"; cp -p "$budget_b" "$TMP/s3wait/budget-b.saved"; chmod u+w "$budget_b"; echo "touch '$TMP/s3wait/b-helper-ran'" >> "$budget_b"
 s3_wait "기록의 러너가 다른 버전" "$TMP/s3wait/runner.json" 0 "^\[FEATURE-CONTINUATION\] request $rid → "
-cat "$TMP/s3wait/budget-b.saved" > "$budget_b"; chmod "$(stat -f %Lp "$TMP/s3wait/budget-b.saved" 2>/dev/null || stat -c %a "$TMP/s3wait/budget-b.saved")" "$budget_b"
+mode="$(file_mode "$TMP/s3wait/budget-b.saved")" &&
+  cat "$TMP/s3wait/budget-b.saved" > "$budget_b" && chmod "$mode" "$budget_b" || fail "S3: budget_b mode 복구 실패"
 [ ! -e "$TMP/s3wait/b-helper-ran" ] || fail "S3: 후속 대기가 기록의 러너 경로에서 다른 버전의 예산 헬퍼를 실행함"
 # manifest 가 없어진 버전의 훅을 직접 실행해도 프로젝트 사본으로 보지 않는다 — 관리 명령이 그 버전을 거부한다
-cp "$continuation" "$TMP/s3wait/no-manifest.json"; mode_a="$(stat -f %Lp "$A" 2>/dev/null || stat -c %a "$A")"; chmod u+w "$A"
+cp "$continuation" "$TMP/s3wait/no-manifest.json"; mode_a="$(file_mode "$A")" || fail "S3: A mode 읽기 실패"; chmod u+w "$A"
 mv "$A/release-manifest.json" "$TMP/s3wait/manifest.saved" || fail "S3: manifest 를 옮기지 못함"
 RC=0; (cd "$PROJ" && CLAUDE_CODE_SESSION_ID=sess-main FEATURE_DELIVERY_MODE=legacy bash "$A/hooks/feature_native_wake.sh" --wait "$TMP/s3wait/no-manifest.json" "$(jq -r .generation "$continuation")") > "$TMP/out" 2>&1 < /dev/null || RC=$?
 mv "$TMP/s3wait/manifest.saved" "$A/release-manifest.json"; chmod "$mode_a" "$A"
