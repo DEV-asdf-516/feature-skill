@@ -181,6 +181,11 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 | `--contract-show` | 계약 정본을 TOON 으로 출력 (읽기 전용) |
 | `--contract-draft` | 정본을 수정용 초안 `contract-draft.toon` 으로 내보냄. 다음 실행이 수용 |
 | `--contract-impact` | 지금 재실행하면 다시 도는 합의와 unit, 초안의 구조 오류, 결정이 미치는 unit 을 미리 보기 (모델 호출과 프로젝트 검사 없음) |
+| `--contract-impact --json` | 위 미리 보기와 같은 계산의 변경 계획(판정·계획 ID·영향·조치)만 JSON 으로 출력 |
+| `--contract-change-apply <계획 ID>` | 워커 진입 뒤 계약 변경을 사용자가 승인한 계획대로 적용 (모델 호출 없음, `.claude/ALLOW_CONTRACT_CHANGE` 에 그 ID 필요) |
+| `--contract-change-hold` | 차단된 변경 후보(초안과 ledger 뒤 원장 줄)를 `contract-change/held/` 로 보관 |
+| `--contract-change-restore <보관본>` | 보관 뒤 원장·ledger·초안·기준 sha 가 그대로이고 보관본 파일이 보관 기록과 같을 때만 보관본을 되돌림(충돌하면 아무것도 바꾸지 않음, 한 보관본은 한 번만) |
+| `--supersede-doc-gap <피처:gap event_id:체크포인트 sha>` | 대기 중인 DOC_GAP 체크포인트 하나를 옮기지 않고 SUPERSEDED 로 닫기 (기록 보존, `.claude/ALLOW_CONTRACT_CHANGE` 에 그 대상 — 사용자 승인 뒤) |
 | `--record-decision <파일>` | 러너가 물은 질문(합의 쟁점, 구현 중 미결정)에 대한 사용자 답을 원장에 기록 (모델 호출 없음). 채울 입력은 멈출 때 출력된다 |
 | `--cost-report [--json]` | 피처 비용 조회 (읽기 전용) |
 | `--review-resolution <파일>` | 구현 리뷰 교착에 대한 사용자 결정 제출 |

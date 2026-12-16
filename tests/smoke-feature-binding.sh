@@ -356,9 +356,10 @@ recovery="$(cd "$PROJ" && bash "$A/scripts/feature-recovery.sh" project sess-mai
 # 다른 버전의 이어가기 명령은 이 기록을 쓰지 않는다(감시자가 갱신하는 기록 자체는 heartbeat 가 바뀐다)
 foreign() { # 하위 명령과 인자…
   RC=0; (cd "$PROJ" && MARKS= bash "$B/scripts/native-continuation.sh" "$@") > "$TMP/out" 2>&1 < /dev/null || RC=$?
-  [ "$RC" = 1 ] && grep -q "^\[FAIL\] RUNTIME_BINDING_MISMATCH: .*$VA" "$TMP/out" && [ "$(ls "${continuation%/*}")" = "$listed" ] && [ "$(jq -r .generation "$continuation")" = "$generation" ] || fail "S3: 다른 버전의 이어가기 $1 이 거부되지 않았거나 기록을 바꿈(rc $RC)"
+  [ "$RC" = 1 ] && grep -q "^\[FAIL\] RUNTIME_BINDING_MISMATCH: .*$VA" "$TMP/out" && [ "$(ls "${continuation%/*}" | grep -v "\.tmp\.")" = "$listed" ] && [ "$(jq -r .generation "$continuation")" = "$generation" ] || fail "S3: 다른 버전의 이어가기 $1 이 거부되지 않았거나 기록을 바꿈(rc $RC)"
 }
-listed="$(ls "${continuation%/*}")"; generation="$(jq -r .generation "$continuation")"
+listed="$(ls "${continuation%/*}" | grep -v "\.tmp\.")";   # 살아 있는 감시자의 heartbeat 원자 쓰기 임시 파일(<id>.json.tmp.<pid>)은 비교에서 뺀다
+ generation="$(jq -r .generation "$continuation")"
 foreign status --dir "$WN/.agent-work/native-agent"; foreign cancel --dir "$WN/.agent-work/native-agent" "$rid"
 foreign start --dir "$WN/.agent-work/native-agent" --request "$request" --launch-root "$PROJ" --runner "$B/scripts/feature-run.sh" --origin "$PROJ" --runtime-id "$VB"
 MARKS= bash "$A/scripts/native-continuation.sh" cancel --dir "$WN/.agent-work/native-agent" "$rid" > /dev/null 2>&1

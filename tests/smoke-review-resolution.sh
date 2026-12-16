@@ -239,9 +239,10 @@ cp -R "$TMP/repo" "$TMP/repo-oldpath"
   [ "$(cfg consensus_pass_fingerprint impl)" != "$impl_before" ] || exit 11
   bash "$RUN" --contract-impact > ../oldpath-impact.log 2>&1 || exit 12
   grep -q 'impl: 무효' ../oldpath-impact.log && grep -q 'UNIT_CONTRACT_IMPACT_REQUIRED' ../oldpath-impact.log || exit 13
-  # 새 게이트: 대기 중 계약 변경은 합의·영향 확정 판정 전에 리뷰 결정 게이트가 이유와 선택지를 준다(모델 0회)
+  # 계약 변경 수용 전 게이트(feature_007): 워커 진입 뒤 원장에 붙인 새 결정은 동기화 전에 변경 계획으로 멈추고, 대기 중인 리뷰 결정은 --review-resolution 이라고 알린다(모델 0회)
   : > "$MOCK_LOG"; bash "$RUN" > ../oldpath-run.log 2>&1; [ $? -eq 2 ] || exit 14
-  [ "$(jq -r .reason .agent-work/run-state.json)" = REVIEW_ESCALATION ] && jq -r .detail .agent-work/run-state.json | grep -q 'impl 합의 입력' || exit 15
+  case "$(jq -r .reason .agent-work/run-state.json)" in CONTRACT_CHANGE_APPROVAL_REQUIRED|CONTRACT_CHANGE_UNKNOWN) ;; *) exit 15;; esac
+  jq -r .detail .agent-work/run-state.json | grep -q -- '--review-resolution' && jq -r .detail .agent-work/run-state.json | grep -q 'impl 합의 입력' || exit 15
   [ ! -s "$MOCK_LOG" ] || exit 16 ) || fail "1(옛 경로 재현): 단계 $? 실패 — $(tail -5 "$TMP/oldpath-impact.log" 2>/dev/null)"
 grep -q '■ 리뷰 결정' "$TMP/oldpath-impact.log" && grep -q '에스컬레이션 이후 바뀐 계약 입력' "$TMP/oldpath-impact.log" || fail "1(옛 경로): contract-impact 가 리뷰 결정과 계약 변경을 구분하지 않음"
 # (새 경로) FIX 결정
@@ -434,6 +435,11 @@ pass "2: DISPUTE 만 → 수정자 0회·근거 전달·기각 시 새 에스컬
 # ===== 사례 4: 실제 계약 변경 =====
 to_deadlock 4
 user_decision 'R-01 지적에 맞게 구현 계약을 바꾼다' '바꾼다'
+# feature_007: 원장 끝의 새 결정은 수용 전 게이트가 먼저 계획으로 멈추고 리뷰 결정 경로(--review-resolution)를 알린다(모델 0회) — 사용자 승인 뒤 적용하면 기존 리뷰 결정 게이트로 이어진다
+rc="$(run_runner)"; case "$rc/$(reason)" in 2/CONTRACT_CHANGE_APPROVAL_REQUIRED|2/CONTRACT_CHANGE_UNKNOWN) ;; *) fail "4: 대기 중 새 결정이 수용 전 게이트에서 멈추지 않음 ($rc/$(reason))";; esac
+jq -r .detail .agent-work/run-state.json | grep -q -- '--review-resolution' || fail "4: 게이트 안내에 리뷰 결정 경로가 없음"
+no_models "4(수용 전 게이트)"
+bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$(ls -t .agent-work/contract-change/plans/*.json | head -1)")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "4: 승인 계획 적용 실패"; }
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_ESCALATION ] && jq -r .detail .agent-work/run-state.json | grep -q 'CONTRACT_CHANGE 로 답하고' || fail "4: 대기 중 계약 변경 안내가 없음 ($(reason))"
 no_models "4(대기 중 계약 변경)"
 answer_file "$TMP/c.json" R-01=FIX R-02=FIX

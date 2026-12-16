@@ -130,8 +130,10 @@ _doc_gap_write() { # gaps-json origin review attempt round unit_id result source
   # 지금 체크포인트가 해결된 상태로 유효하면(해결 사슬이 이어진다) 그 gap 들을 prior_gaps 로 넘긴다 — 새 gap 이 앞 해결 기록을 덮어쓰지 않는다.
   # 유효하지 않은 체크포인트(SUPERSEDED·지문 불일치)의 gap 은 넘기지 않는다: 그 위의 문서는 정상 재합의로 다시 확정됐다.
   local prior='[]' gaps review_sha="" prior_ext='[]'
-  # 범위 확장 기록도 같은 조건으로 승계한다(prior_scope_extensions) — 새 체크포인트의 frozen 기준은 앞 확장이 적용된 manifest 이므로 그 근거를 잃지 않는다.
-  if doc_gap_resolved_current; then prior="$(_doc_gap_carry_prior)" || return 1; prior_ext="$(_doc_gap_ext_carry_prior)" || return 1; fi
+  # 범위 확장 기록(prior_scope_extensions)은 질문과 따로 승계한다 — 새 체크포인트의 frozen 기준은 앞 확장이 적용된 manifest 이므로 그 근거를 잃지 않는다.
+  #   해결 사슬이 이어지면 전부, 이어지지 않으면(SUPERSEDED·지문 불일치 — 질문은 다시 살리지 않는다) 경로가 지금 실행 lock 에 모두 들어 있는(완료 작업의 범위가 된) 적용 확장만 넘긴다.
+  if doc_gap_resolved_current; then prior="$(_doc_gap_carry_prior)" || return 1; prior_ext="$(_doc_gap_ext_carry_prior)" || return 1
+  elif [ -f "$DOC_GAP_RESUME" ]; then prior_ext="$(_doc_gap_ext_carry_locked)" || return 1; fi
   gaps="$(_doc_gap_unique_tags "$1" "$prior")" || return 1
   if [ -n "$3" ] && [ -f "$3" ]; then review_sha="$(sha256_stdin < "$3")" || return 1; fi
   # 동기화·해결 범위의 기준: gap 기록 때의 정본 바이트 그대로의 스냅샷(design 4.11)
@@ -686,17 +688,42 @@ doc_gap_scope_extension_apply() {
   return 0
 }
 # 승계된 확장 기록의 사슬: 전부 APPLIED, [i].approved_frozen_hash == [i+1].base_frozen_hash, 마지막 approved == 이 체크포인트의 manifests_hash. 기록이 없으면 통과.
+#   두 지문이 다르면 그 사이에 사용자가 승인한 계약 변경의 lock 재확정(RELOCK_PROJECTION)이 있을 때만 잇는다 — 러너가 그 적용 때 남긴
+#   contract-change/applied/<계획 ID>/manifests-rebase.json 의 {before, after}(적용 전 manifest 지문 → 다음 워커 진입이 확정한 manifest 지문)를 따라
+#   앞 지문에서 뒤 지문에 닿아야 한다(연달아 승인한 재확정은 기록을 차례로 건넌다). 기록의 계획 ID 는 적용 완료 기록(applied.jsonl)에 있어야 하고,
+#   before == after 인 기록은 쓰지 않는다(순환은 방문한 지문 집합으로 끊는다). 과거 지문은 덮어쓰지 않는다.
+_doc_gap_manifest_rebases() { # → [{plan_id, before, after}] (적용 완료 기록에 있고 after 가 채워진 것)
+  local dir="$WORK_DIR/contract-change" f ids out
+  ids="$(jq -r '.plan_id' "$dir/applied.jsonl" 2>/dev/null || true)"
+  # 러너는 pipefail 로 돈다 — 루프의 마지막 검사 실패가 파이프 실패가 되지 않게 if 로 쓰고, 출력은 한 번만 낸다
+  out="$(for f in "$dir"/applied/*/manifests-rebase.json; do if [ -f "$f" ]; then cat "$f"; fi; done | jq -cs --arg ids "$ids" \
+    '($ids | split("\n")) as $ok | [.[] | select(type == "object" and (.after // "") != "" and ((.plan_id // "") as $p | $ok | index($p) != null))]' 2>/dev/null)" || out='[]'
+  printf '%s' "${out:-[]}"
+}
 _doc_gap_ext_chain_ok() {
-  jq -e '(.prior_scope_extensions // []) as $p
+  jq -e --argjson rb "$(_doc_gap_manifest_rebases)" '
+    ([$rb[] | select(.before != .after)]) as $e
+    | def reach($a): reduce range(0; ($e | length) + 1) as $_ ([$a]; . as $s | ($s + [$e[] | .before as $x | select($s | index($x) != null) | .after]) | unique);
+      def link($a; $b): $a == $b or (reach($a) | index($b) != null);
+    (.prior_scope_extensions // []) as $p
     | if ($p | length) == 0 then true
       else all($p[]; .state == "APPLIED")
-        and all(range(0; ($p | length) - 1); $p[.].approved_frozen_hash == $p[. + 1].base_frozen_hash)
-        and ($p[-1].approved_frozen_hash == .manifests_hash) end' "$DOC_GAP_RESUME" >/dev/null 2>&1
+        and all(range(0; ($p | length) - 1); link($p[.].approved_frozen_hash; $p[. + 1].base_frozen_hash))
+        and link($p[-1].approved_frozen_hash; .manifests_hash) end' "$DOC_GAP_RESUME" >/dev/null 2>&1
 }
 # 다음 gap 체크포인트로 넘길 확장 기록(JSON 배열): 기존 prior_scope_extensions + 지금 체크포인트의 APPLIED 확장(그 해결 지문·gap tag 와 함께).
 _doc_gap_ext_carry_prior() {
   jq -c '(.prior_scope_extensions // []) + (if (.scope_extension.state // "") == "APPLIED"
     then [.scope_extension + {resolved_impl_fingerprint, gap_tags:[.gaps[].tag], origin_unit_id:.unit_id}] else [] end)' "$DOC_GAP_RESUME"
+}
+# 해결 사슬이 끊긴 체크포인트(SUPERSEDED 등)에서 넘길 확장: 적용 확장 가운데 모든 경로가 지금 feature-scope lock 에 있고, 구현 단위 lock 이 있으면
+#   그 경로가 같은 unit 의 scope 에도 그대로 있는 것(lock 이 없으면 없음) — 새 범위에 그대로 귀속된 승인만 넘긴다
+_doc_gap_ext_carry_locked() {
+  [ -f "$FEATURE_SCOPE_LOCK" ] || { printf '[]'; return 0; }
+  local units='null'; [ ! -f "$UNITS_MANIFEST_LOCK" ] || units="$(cat "$UNITS_MANIFEST_LOCK")"
+  _doc_gap_ext_carry_prior | jq -c --slurpfile lock "$FEATURE_SCOPE_LOCK" --argjson um "$units" '($lock[0].files // []) as $l
+    | [.[] | select(all(.unit_files | to_entries[]; .key as $u | all(.value[]; . as $p | ($l | index($p) != null)
+        and ($um == null or any($um.units[]; .id == $u and ((.scope.files // []) | index($p) != null))))))]'
 }
 # 사용자 안내(중단 사유에 덧붙인다): unit 워커 gap 일 때만 요청 파일 형식과 이 체크포인트의 값을 낸다. 그 밖에는 빈 출력.
 doc_gap_scope_extension_hint() {

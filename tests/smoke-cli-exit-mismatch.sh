@@ -305,7 +305,8 @@ pass "G: read-only codex exit 1 → 이번 -o 결과 있으면 사용(anomaly·u
 blocker_h='{"id":"B-01","action":"REVISE_DOC","category":"REQUIREMENT_MISSING","change_relation":"INTRODUCED_BY_FEATURE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:REQ-001"],"conflict_refs":["contract:DES-001"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}'
 # ===== 사례 H: designer 가 합의 문서 밖 source 파일을 변경 → DESIGNER_SCOPE_VIOLATION (rc 0 / rc 5), 원복·재호출·검증자 전달 없음 =====
 for drc in 0 5; do
-  reset_consensus; git checkout -q -- src
+  # 앞 사례의 워커 산출물(완료 unit·lock·기준선)을 치운다 — 남아 있으면 워커 진입 뒤 재합의가 돼 디자이너 candidate 영향 게이트(feature_007)가 먼저 판정한다
+  reset_tree; reset_consensus
   printf '%s' "$blocker_h" | jq -c --argjson v "$CONTRACT" '{schema_version:$v,verdict:"BLOCK",blocking_issues:[.]}' > "$MOCK_STATE/validator-1.json"
   printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}\n' "$CONTRACT" > "$MOCK_STATE/validator-2.json"
   # rc 0: source 만 변경(candidate 불변) / rc 5: candidate·disposition + source 변경 — 어느 쪽이든 source 변경이 먼저 잡혀야 한다

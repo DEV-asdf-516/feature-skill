@@ -38,7 +38,7 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 - **사용자 결정 원장 `decisions.jsonl` 은 append 만 한다.** 러너가 물은 질문(합의 blocker·gap)의 답은 출력된 입력에 사용자의 실제 답만 채워 `--record-decision` 으로 기록한다 — 원장 줄을 손으로 만들지 않는다. 러너에 질문이 없는 새 결정만 USER_DECISION 한 줄을 직접 append 한다(scope = 처음 영향을 주는 단계: 요구·외부 동작·설계 → `design`, 구현 수단만 → `impl`). 기존 줄 수정·삭제 금지(DISPOSITION 은 러너만 쓴다). 요구가 바뀌면 gap 답으로 우회하지 않고 scope=design 결정 + 초안의 `request.amendments` 로 한다. 구현 리뷰 교착(`REVIEW_ESCALATION`)의 답은 원장에 쓰지 않는다(`--review-resolution`).
 - **`USER_RESOLVED` 는 검증자 PASS 가 아니다.** 사용자 결정으로 단계를 넘어가도 리뷰 JSON 의 BLOCK 과 review/verify/DONE 게이트는 그대로다.
 - **`DOC_GAP` 은 사용자 결정으로 종결된다.** 답을 approach DEC 에 최소한으로 동기화하고(`resolved_gap_refs` 에 gap key), 검증자·디자이너 재승인을 요청하지 않으며, gap 과 무관한 레코드를 고치지 않는다.
-- **워커가 진입한 뒤에는 계약을 임의로 고치지 않는다.** unit closure 의 레코드가 바뀌면 그 unit 과 뒤 unit 을 다시 실행해야 하고(`UNIT_CONTRACT_STALE`·`UNIT_CHECKPOINT_CHAIN_STALE`), 단계 절 안이면 검증자 재합의가 돈다. 메모는 `.agent-work/notes.md` 에 적는다. 고친 초안은 재실행 전에 `--contract-impact` 로 구조 오류와 재실행 범위를 확인하고, 범위를 사용자에게 알려 결정을 받는다.
+- **워커가 진입한 뒤의 계약 변경은 계획 승인 뒤에만 적용한다.** 초안·원장 끝의 새 결정은 러너가 수용 전에 계획으로 멈춘다(`CONTRACT_CHANGE_*`). 계획을 그대로 보이고 승인받은 뒤에만 그 ID 를 `.claude/ALLOW_CONTRACT_CHANGE` 에 쓰고 `--contract-change-apply` 를 실행한다(`exit-states-resume.md`). 메모는 `.agent-work/notes.md` 에 적는다.
 - **체크포인트·지문을 손으로 고치지 않는다.** `contract-state.json`·`consensus-*.json`·`review-impl.json`·`doc-gap-resume.json`·`*-escalation-resume*.json`·`review-resolutions.jsonl`·`*.lock.json`·`worker-baseline.tree`·`worker-session.json`·세션·가드 파일을 수정·재계산·삭제해 진행시키지 않는다. 참조 문서가 허용한 조작만, 사용자 확인 뒤에.
 - **자동 원복 금지(변경 소유권).** 범위 밖 변경·불확실한 워커 결과·기준선/projection 변조는 보존하고 사용자에게 보고한다. `git restore`/`checkout --`/`reset --hard` 로 되돌리지 않는다. 어떤 역할도 파일을 삭제하지 못한다 — 계약에도 넣지 않고(`CHANGE_DELETE_DENIED`) 누가 언제 지울지 사용자가 정한다(`references/impl-docs.md`).
 - **자동 승인·임의 복구 금지.** 판정은 스키마 검증된 JSON(PASS/BLOCK, APPROVE/REQUEST_CHANGES, DONE/UNDECIDED)만 신뢰한다. "대충 통과 간주"·같은 프롬프트 재전송·세션 초기화·fresh 세션 강제를 하지 않는다. 마지막 APPROVE 뒤 코드가 바뀌면 재리뷰 없이 끝내지 않는다.
@@ -57,7 +57,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft       # 
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --record-decision <f>  # 대기 중인 질문의 사용자 답 기록(모델 0회)
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # REVIEW_OUTPUT_INVALID·REVIEW_ESCALATION 뒤 승인 시
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize             # DONE 뒤, 사용자 승인 시에만(원본에서)
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 읽기 전용(모델·검사 0회): 초안 오류와 다시 도는 합의·unit
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 읽기 전용(모델·검사 0회): 초안 오류와 다시 도는 합의·unit, 변경 계획
 ```
 
 - **worktree 기준.** 러너가 `--feature <id>` 로 전용 worktree(`<저장소 옆>/<repo>-feature-<id>`, branch `feature/<id>`)를 정한다. request.txt·초안·원장과 `.agent-work/` 는 전부 **그 worktree 안에서만** 다룬다.

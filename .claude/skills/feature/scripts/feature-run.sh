@@ -48,6 +48,7 @@
 #                 다시 실행되는지(바뀐 참조 절·뒤 unit 사슬 포함)와, 진행된 unit 이 참조해 고치면 안 되는 절의 목록을 출력하고 끝낸다. 파이프라인 stage 가 아니다.
 #                 워커 진입 뒤 합의 문서를 고치기 전(동결 절 확인)·고친 뒤 재실행 전(영향 확인)에 쓴다. 기존 worktree 를 찾아 검증만 한다 — 부트스트랩하지 않고
 #                 안전 게이트 설정도 복사하지 않는다(누락은 보고만). run-state 가 DONE 이면 일반 재실행은 아무것도 다시 돌리지 않으므로 '잠재적 영향'으로 구분해 보고한다.
+#                 끝나지 않은 계약 변경 적용·보관·복원 기록이 있으면 복구·계획 없이 CONTRACT_CHANGE_INTERRUPTED(exit 2)로 멈춘다(복구는 일반 실행의 G0).
 #   인자 없이 다시 실행하면 run-state.json 의 stage 에서 재개한다. 합의·리뷰 루프는 자체 체크포인트
 #   (consensus-<target>.json, review-impl.json)로 round/substep 까지 이어가며, stage 결정은 consensus_stage_accepted(검증자 PASS 또는
 #   합의 에스컬레이션의 유효한 사용자 수리 USER_RESOLVED)로 교차 확인한다.
@@ -120,10 +121,13 @@
 #                 SCOPE_MANIFEST_CHANGED | SCOPE_BASELINE_CHANGED | UNITS_MANIFEST_CHANGED | UNIT_SCOPE_VIOLATION |
 #                 UNIT_TEST_RETRIES_EXHAUSTED | UNIT_TEST_TIMEOUT(targeted test 가 한도 초과·exit 124 — 수정 턴 없음) |
 #                 UNIT_TEST_INCONCLUSIVE(targeted test 가 exit 125·신호로 끝나 결과를 확정할 수 없음 — 수정 턴 없음) | UNIT_CHECKPOINT_CHAIN_STALE | UNIT_CONTRACT_IMPACT_REQUIRED | UNIT_CONTRACT_STALE | WORKER_OUTCOME_UNCERTAIN | DESIGNER_SCOPE_VIOLATION |
-#                 CONTRACT_TAMPERED | DECISION_JOURNAL_TAMPERED | REQUEST_SOURCE_CHANGED | LEGACY_FEATURE_CONTRACT | DESIGNER_CANDIDATE_REJECTED(합의 루프 state) |
+#                 CONTRACT_TAMPERED | DECISION_JOURNAL_TAMPERED | REQUEST_SOURCE_CHANGED | LEGACY_FEATURE_CONTRACT | DESIGNER_CANDIDATE_REJECTED(합의 루프 state) | DESIGNER_CANDIDATE_APPROVAL_REQUIRED(워커 진입 뒤 candidate 가 완료 작업을 새로 무효화 — 초안으로 넘김) |
 #                 CONTRACT_PREFLIGHT_ERROR(프로젝트 계약 preflight 실행 오류 — 초안·디자이너 candidate 모두 수용 없음) |
 #                 RESOLVED_GAP_REPEATED(이미 사용자가 결정한 unit 미결정을 워커가 같은 질문으로 재반환 — 자동 재시도 없음) |
-#                 WORKER_SESSION_MISMATCH(세션 전제 불일치 — 자동 resume·자동 fresh 금지) | WORKER_SESSION_MISSING(이전 fresh-워커 실행의 묵시적 마이그레이션 금지))
+#                 WORKER_SESSION_MISMATCH(세션 전제 불일치 — 자동 resume·자동 fresh 금지) | WORKER_SESSION_MISSING(이전 fresh-워커 실행의 묵시적 마이그레이션 금지) |
+#                 CONTRACT_CHANGE_APPROVAL_REQUIRED | CONTRACT_CHANGE_UNKNOWN | CONTRACT_CHANGE_BLOCKED(보호 상태의 계약 변경 후보 — 수용 전 계획, scripts/contract-change.sh) |
+#                 CONTRACT_CHANGE_PLAN_STALE | CONTRACT_CHANGE_NOT_APPLICABLE | CONTRACT_CHANGE_PLAN_UNKNOWN(--contract-change-apply 거부 — 아무것도 바꾸지 않음) |
+#                 CONTRACT_CHANGE_INTERRUPTED(적용 기록이 남았는데 정본이 적용 전·후 어느 쪽도 아니거나 기록이 승인 계획과 다름 · 적용 이력이 온전하지 않아 적용을 시작하지 않음) | CHECKPOINT_MISSING(완료 작업이 기대는 체크포인트 근거 유실))
 #   3 NEED_DOCS   오케스트레이터가 계약 초안을 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | CONTRACT_DRAFT_INVALID | CONTRACT_INVALID | DECISION_JOURNAL_INVALID |
 #                 DECISION_INPUT_INVALID(--record-decision 입력 거부 — 원장 불변))
 #   1 ENV_ERROR   환경·CLI 오류(RUNTIME_ARTIFACT_INVALID 포함)
@@ -305,7 +309,7 @@ feature_result_block() { # exit_code status reason detail
 
 # ---------- 인자 ----------
 NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""; RECORD_DECISION_INPUT=""
-APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""; COST_REPORT=0; COST_REPORT_JSON=0
+APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""; COST_REPORT=0; COST_REPORT_JSON=0; CONTRACT_CHANGE_APPLY=""; SUPERSEDE_DOC_GAP=0; SUPERSEDE_DOC_GAP_TARGET=""; CONTRACT_CHANGE_HOLD=0; CONTRACT_CHANGE_RESTORE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -316,6 +320,16 @@ while [ $# -gt 0 ]; do
     --finalize) FINALIZE=1;;
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
+    --supersede-doc-gap)
+      printf '%s' "${2:-}" | grep -qE '^[^:[:space:]]+:[^:[:space:]]+:[0-9a-f]{64}$' || { echo "[FAIL] --supersede-doc-gap 은 닫을 체크포인트 하나(<피처 id>:<gap event_id>:<체크포인트 sha256> — --contract-impact 가 보여 준다)를 받는다: '${2:-}'" >&2; exit 1; }
+      SUPERSEDE_DOC_GAP=1; SUPERSEDE_DOC_GAP_TARGET="$2"; shift;;
+    --contract-change-hold) CONTRACT_CHANGE_HOLD=1;;
+    --contract-change-restore)
+      [ -n "${2:-}" ] || { echo "[FAIL] --contract-change-restore 는 --contract-change-hold 결과가 보인 보관본 디렉터리(contract-change/held/<시각>)를 받는다" >&2; exit 1; }
+      CONTRACT_CHANGE_RESTORE="$2"; shift;;
+    --contract-change-apply)
+      printf '%s' "${2:-}" | grep -qE '^[0-9a-f]{64}$' || { echo "[FAIL] --contract-change-apply 는 일반 실행·--contract-impact 가 보여 준 계획 ID(sha256 64자) 전체를 받는다: '${2:-}'" >&2; exit 1; }
+      CONTRACT_CHANGE_APPLY="$2"; shift;;
     --cost-report) COST_REPORT=1;;
     --json) COST_REPORT_JSON=1;;
     --reapprove) REAPPROVE=1;;
@@ -339,6 +353,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# --contract-impact --json: stdout 에는 계획 JSON 하나만 낸다 — 나머지 출력(부트스트랩·로그)은 stderr 로 돌리고 계획은 원래 stdout(fd 3)으로 낸다
+if [ "$CONTRACT_IMPACT" = 1 ] && [ "$COST_REPORT_JSON" = 1 ]; then exec 3>&1 1>&2; fi
 # native 자동 재개 인자 — 수동 재실행과 같은 피처·브랜치·worktree 를 연다. worktree 는 지금 디렉터리 기준으로 고정한다(재개는 LAUNCH_ROOT 에서 뜬다).
 resume_worktree="$WORKTREE"
 [ -z "$resume_worktree" ] || [ "${resume_worktree#/}" != "$resume_worktree" ] || resume_worktree="$PWD/$resume_worktree"
@@ -378,6 +394,15 @@ if [ -n "$RECORD_DECISION_INPUT" ]; then
   [ "$NEW$FINALIZE$CONTRACT_IMPACT$REAPPROVE$NEW_REVIEW_ATTEMPT$APPLY_UNAPPROVED$APPLY_PLAN$FINALIZE_DIAGNOSE$COST_REPORT$COST_REPORT_JSON" = 0000000000 ] \
     && [ -z "$ARCHIVE_AS$REVIEW_RESOLUTION_INPUT$CONTRACT_READONLY$ACCEPT_MERGE$RESOLVE_CONFLICTS$DIAGNOSE_ARCHIVE" ] \
     || { echo "[FAIL] --record-decision 은 사용자 답만 기록하는 모드다 — 다른 동작 옵션과 함께 쓸 수 없다(--feature·--branch·--worktree 만 함께 쓴다)" >&2; exit 1; }
+fi
+
+# ---------- --contract-change-apply: 승인된 계약 변경 계획의 적용 — 인자 조합 검사 ----------
+if [ -n "$CONTRACT_CHANGE_APPLY$CONTRACT_CHANGE_RESTORE" ] || [ "$SUPERSEDE_DOC_GAP" = 1 ] || [ "$CONTRACT_CHANGE_HOLD" = 1 ]; then
+  [ $(( (${#CONTRACT_CHANGE_APPLY} > 0) + SUPERSEDE_DOC_GAP + CONTRACT_CHANGE_HOLD + (${#CONTRACT_CHANGE_RESTORE} > 0) )) = 1 ] \
+    || { echo "[FAIL] --contract-change-apply · --supersede-doc-gap · --contract-change-hold · --contract-change-restore 는 함께 쓸 수 없다" >&2; exit 1; }
+  [ "$NEW$FINALIZE$CONTRACT_IMPACT$REAPPROVE$NEW_REVIEW_ATTEMPT$APPLY_UNAPPROVED$APPLY_PLAN$FINALIZE_DIAGNOSE$COST_REPORT$COST_REPORT_JSON" = 0000000000 ] \
+    && [ -z "$ARCHIVE_AS$REVIEW_RESOLUTION_INPUT$CONTRACT_READONLY$ACCEPT_MERGE$RESOLVE_CONFLICTS$DIAGNOSE_ARCHIVE$RECORD_DECISION_INPUT" ] \
+    || { echo "[FAIL] --contract-change-apply·--supersede-doc-gap·--contract-change-hold·--contract-change-restore 는 상태 전이 하나만 하는 모드다 — 다른 동작 옵션과 함께 쓸 수 없다(--feature·--branch·--worktree 만 함께 쓴다)" >&2; exit 1; }
 fi
 
 # ---------- --reapprove: 인자 조합 검사 (worktree·로그·run-state 어느 것도 만들거나 바꾸기 전) ----------
@@ -453,8 +478,8 @@ if [ "$COST_REPORT" = 1 ]; then
   feature_worktree_locate_readonly "$FEATURE_ID" "$BRANCH" "$WORKTREE" || { echo "[FAIL] --cost-report: 기존 피처 worktree 를 확인하지 못함 (--feature $FEATURE_ID)" >&2; exit 1; }
   cd "$FEATURE_ROOT"
   parent_usage_cost_report "$FEATURE_ROOT" "$FEATURE_ID" "$COST_REPORT_JSON"; exit $?
-elif [ "$COST_REPORT_JSON" = 1 ]; then
-  echo "[FAIL] --json 은 --cost-report 와 함께만 쓴다" >&2; exit 1
+elif [ "$COST_REPORT_JSON" = 1 ] && [ "$CONTRACT_IMPACT" = 0 ]; then
+  echo "[FAIL] --json 은 --cost-report 또는 --contract-impact 와 함께만 쓴다" >&2; exit 1
 fi
 
 # ---------- --feature <id> --finalize-diagnose: 기존 반영 archive 와 지금 원본의 읽기 전용 대조 (모델 0회, 쓰기 0) ----------
@@ -517,6 +542,14 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
   LOCATE_ONLY=--contract-impact
 elif [ -n "$RECORD_DECISION_INPUT" ]; then
   LOCATE_ONLY=--record-decision
+elif [ -n "$CONTRACT_CHANGE_APPLY" ]; then
+  LOCATE_ONLY=--contract-change-apply
+elif [ "$SUPERSEDE_DOC_GAP" = 1 ]; then
+  LOCATE_ONLY=--supersede-doc-gap
+elif [ "$CONTRACT_CHANGE_HOLD" = 1 ]; then
+  LOCATE_ONLY=--contract-change-hold
+elif [ -n "$CONTRACT_CHANGE_RESTORE" ]; then
+  LOCATE_ONLY=--contract-change-restore
 fi
 if [ -n "$LOCATE_ONLY" ]; then
   source "$SKILL_DIR/scripts/feature-worktree.sh"
@@ -673,13 +706,20 @@ export FEATURE_LIVE_TEE=1
 
 # ---------- 상태 기록 (임시 파일 + mv 원자 교체) ----------
 # state 는 재개 '힌트'다. 각 stage 진입 시 필요한 산출물 존재·지문을 별도로 확인한다.
+# 재개 지점(아래 '재개 지점 결정')에서 run-state 를 읽기 전의 기록(G0·G1 의 멈춤 — 계약 변경 게이트·변조 탐지 등)은 아직 읽지 않은 누적 값을 0 으로 덮지 않는다:
+#   test_retries·fast_check_retries·stale_count 와 stage 힌트는 기존 run-state 의 값을 그대로 잇는다(멈춤·보관만으로 유료 수정 한도가 초기화되지 않는다).
+RUN_STATE_LOADED=0
 write_state() { # stage status reason detail
   [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || return 0
   local now; now="$(date '+%F %T')"
-  local history='[]'
+  local history='[]' stage="$1" retries="${TEST_RETRIES:-0}" stale="${STALE_COUNT:-0}" fcr="${FAST_CHECK_RETRIES:-0}"
   [ -f "$STATE" ] && history="$(jq -c '.history // []' "$STATE")"
-  jq -n --arg stage "$1" --arg status "$2" --arg reason "$3" --arg detail "$4" --arg now "$now" \
-    --argjson retries "${TEST_RETRIES:-0}" --argjson stale "${STALE_COUNT:-0}" --argjson fast_check_retries "${FAST_CHECK_RETRIES:-0}" --argjson history "$history" \
+  if [ "$RUN_STATE_LOADED" != 1 ] && [ -f "$STATE" ]; then
+    retries="$(jq -r '.test_retries // 0' "$STATE")"; stale="$(jq -r '.stale_count // 0' "$STATE")"; fcr="$(jq -r '.fast_check_retries // 0' "$STATE")"
+    stage="$(jq -r --arg s "$1" '.stage // $s' "$STATE")"
+  fi
+  jq -n --arg stage "$stage" --arg status "$2" --arg reason "$3" --arg detail "$4" --arg now "$now" \
+    --argjson retries "$retries" --argjson stale "$stale" --argjson fast_check_retries "$fcr" --argjson history "$history" \
     '{version:1, stage:$stage, status:$status, reason:(if $reason=="" then null else $reason end),
       detail:(if $detail=="" then null else $detail end), test_retries:$retries, stale_count:$stale, fast_check_retries:$fast_check_retries,
       updated_at:$now, history:($history + [{stage:$stage,status:$status,reason:(if $reason=="" then null else $reason end),at:$now}])}' \
@@ -813,6 +853,8 @@ on_unexpected_exit() { # rc
 if [ "$CONTRACT_IMPACT" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; feature_result_block() { :; }; fi
 # 답 기록도 run-state·usage-summary·last-result.json 을 쓰지 않는다 — 대기 중인 반환이 다음 일반 실행의 재개 근거다. 결과 블록은 출력만 한다.
 if [ -n "$RECORD_DECISION_INPUT" ]; then write_state() { :; }; report_usage_on_exit() { :; }; FEATURE_RESULT_NO_PERSIST=1; fi
+# 계약 변경 적용도 run-state 를 쓰지 않는다 — 적용 뒤 일반 실행이 산출물로 재개 지점을 정한다
+if [ -n "$CONTRACT_CHANGE_APPLY$CONTRACT_CHANGE_RESTORE" ] || [ "$SUPERSEDE_DOC_GAP" = 1 ] || [ "$CONTRACT_CHANGE_HOLD" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; FEATURE_RESULT_NO_PERSIST=1; fi
 # DONE 피처의 재실행(옵션 없음·--reapprove)은 run-state·usage-summary 를 쓰지 않는다. DONE 분기 앞의 기존 중단점(결정 태그 검사·환경 오류)도
 # stop_need_user·env_error·EXIT trap 으로 상태를 쓰는데, DONE 이 NEED_USER·ENV_ERROR 로 바뀌면 다음 옵션 없는 재실행이 유료 단계로 이어진다.
 # --new 는 산출물을 옮기고 상태를 새로 시작하므로 제외한다. 해제는 reapprove_start 의 review RUNNING 전이만 한다.
@@ -837,6 +879,9 @@ UNIT_CONTRACT_IMPACT_REQUEST="$WORK_DIR/unit-contract-impact.request.json"
 # unit 계약 영향 확정·미리 보기(scripts/contract-impact.sh)
 [ -f "$SKILL_DIR/scripts/contract-impact.sh" ] || env_error "스크립트 없음: contract-impact.sh (unit 계약 영향 확정·미리 보기) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/contract-impact.sh"
+# 실행 중 계약 변경의 수용 전 게이트·승인 결속 적용·중단 복구(scripts/contract-change.sh)
+[ -f "$SKILL_DIR/scripts/contract-change.sh" ] || env_error "스크립트 없음: contract-change.sh (계약 변경 수용 전 게이트) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
+source "$SKILL_DIR/scripts/contract-change.sh"
 
 # ---------- preflight ----------
 STAGE=preflight
@@ -897,7 +942,39 @@ done
 # run-state 가 DONE 이면 일반 재실행은 재개 지점 결정에서 곧장 끝난다(합의·unit 을 다시 보지 않는다). 그 동작은 그대로 두고, 여기서는 아래 판정이
 # '재실행하면 일어날 일'이 아니라 '문서 변경의 잠재적 영향'임을 구분해 알린다.
 if [ "$CONTRACT_IMPACT" = 1 ]; then
+  CONTRACT_FEATURE_ID="${FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)}"
+  # 미리 보기는 G0 보다 앞이다 — 끝나지 않은 적용·보관·복원의 중간 상태를 계획으로 보이지 않고, 복구도 하지 않는다(복구는 일반 실행의 G0)
+  for impact_txn in "$CONTRACT_CHANGE_TXN" "$CONTRACT_CHANGE_HOLD_TXN" "$CONTRACT_CHANGE_RESTORE_TXN"; do
+    [ -f "$impact_txn" ] || continue
+    impact_detail="끝나지 않은 계약 변경 기록($ROOT/$impact_txn)이 있다 — 미리 보기는 그 중간 상태로 계획하지 않고 복구도 하지 않는다. 일반 실행이 계획 전에 기록대로 마저 한다(G0). 그 뒤 --contract-impact 로 다시 본다"
+    [ "$COST_REPORT_JSON" != 1 ] || jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" --arg d "$impact_detail" '{version:$v, verdict:"INTERRUPTED", reason:"CONTRACT_CHANGE_INTERRUPTED", detail:$d}' >&3
+    stop_need_user CONTRACT_CHANGE_INTERRUPTED "$impact_detail"
+  done
+  impact_rc=0; contract_change_plan_resolved include || impact_rc=$?
+  if [ "$COST_REPORT_JSON" = 1 ]; then
+    case "$impact_rc" in
+      0) [ "$(jq -r '.verdict' "$CONTRACT_CHANGE_PLAN")" = DEFER ] || contract_change_plan_keep > /dev/null || exit 1
+         cat "$CONTRACT_CHANGE_PLAN" >&3; contract_change_plan_drop; exit 0;;
+      10) jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" '{version:$v, verdict:"NO_CANDIDATE"}' >&3; exit 0;;
+      *) echo "[FAIL] 변경 계획을 계산하지 못함: $CONTRACT_CHANGE_DETAIL" >&2; exit 1;;
+    esac
+  fi
   contract_impact_report
+  # 변경 계획은 후보가 있을 때만 정본 기준 보고와 미수용 초안 기준 보고 사이에 낸다(초안 기준 절은 끝까지가 '수용 뒤 판정'과 같아야 한다)
+  case "$impact_rc" in
+    0) [ "$(jq -r '.verdict' "$CONTRACT_CHANGE_PLAN")" = DEFER ] || contract_change_plan_keep > /dev/null || exit 1
+       echo "■■ 변경 계획(수용 전 게이트가 쓰는 같은 판정 — --json 으로 기계 판독용 출력)"
+       contract_change_plan_text "$CONTRACT_CHANGE_PLAN"
+       case "$(jq -r '.verdict' "$CONTRACT_CHANGE_PLAN")" in
+         APPROVAL_REQUIRED|UNKNOWN) echo "  적용(사용자 승인 뒤에만, .claude/ALLOW_CONTRACT_CHANGE 에 계획 ID): bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-change-apply $(jq -r '.plan_id' "$CONTRACT_CHANGE_PLAN")";;
+       esac
+       contract_change_plan_drop;;
+    10) ;;
+    *) echo "■■ 변경 계획: 계산하지 못함 — $CONTRACT_CHANGE_DETAIL";;
+  esac
+  if doc_gap_pending && impact_gap_target="$(contract_doc_gap_supersede_target)"; then
+    echo "■■ 대기 중인 DOC_GAP 체크포인트($(doc_gap_next_step)) — 파일을 옮기지 않고 닫기(사용자 승인 뒤에만, .claude/ALLOW_CONTRACT_CHANGE 에 아래 대상): bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --supersede-doc-gap $impact_gap_target"
+  fi
   contract_impact_draft_report
   exit 0
 fi
@@ -913,7 +990,7 @@ if [ "$NEW" = 1 ]; then
     mkdir -p "$archive_dir"; mv "$item" "$archive_dir/"; moved=1
   done
   [ "$moved" = 1 ] && log "이전 산출물 → $archive_dir"
-  TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0
+  TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0; RUN_STATE_LOADED=1   # --new: 새 피처의 누적 값은 0 이다
   write_state preflight RUNNING "" ""
 fi
 
@@ -938,6 +1015,67 @@ esac
 contract_request_sha="$(contract_state_get '.request_txt_sha256 // ""')"
 [ -z "$contract_request_sha" ] || [ "$(contract_file_sha "$CONTRACT_REQUEST_TXT")" = "$contract_request_sha" ] \
   || stop_need_user REQUEST_SOURCE_CHANGED "사용자 요구 원문($ROOT/$CONTRACT_REQUEST_TXT)이 수용 때 기록한 sha 와 다르다 — request.txt 는 최초 1회 뒤 불변이다. 원문으로 되돌리고, 요구 변경은 사용자 결정(decisions.jsonl, scope=design) + 초안의 amendment 로 한다"
+# 중단된 계약 변경 적용의 복구 → 승인된 적용(--contract-change-apply) → 수용 전 게이트. 모두 원장 동기화·초안 수용보다 먼저다(scripts/contract-change.sh).
+contract_rc=0; contract_change_recover || contract_rc=$?
+case "$contract_rc" in
+  0) ;;
+  1) stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL";;   # 되돌릴 대상·방법은 멈춘 기록(적용·보관·복원)마다 detail 이 말한다
+  *) env_error "계약 변경 적용 기록 복구 실패($CONTRACT_CHANGE_TXN)";;
+esac
+# 승인된 lock 재확정 기록은 범위 확장 사슬의 근거다 — 비었거나 깨졌으면 답 수리·워커 진입 전에 멈춘다
+contract_rc=0; contract_change_rebase_check || contract_rc=$?
+[ "$contract_rc" = 0 ] || stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL"
+# 러너가 만든 체크포인트의 이동·삭제(증거는 남았는데 파일이 없음)는 최초 실행으로 보지 않는다
+contract_checkpoint_integrity || stop_need_user "$CONTRACT_CHANGE_REASON" "$CONTRACT_CHANGE_DETAIL"
+if [ "$CONTRACT_CHANGE_HOLD" = 1 ]; then
+  contract_rc=0; contract_change_hold || contract_rc=$?
+  case "$contract_rc" in
+    0) log "CONTRACT_CHANGE_HELD: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 CONTRACT_CHANGE_HELD "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
+    1) [ ! -f "$CONTRACT_CHANGE_HOLD_TXN" ] || stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL"   # 보관을 시작한 뒤 멈췄다 — 기록이 남는다
+       echo "[FAIL] --contract-change-hold: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
+    *) env_error "변경 후보 보관 실패($ROOT/$CONTRACT_CHANGE_DIR/held/)";;
+  esac
+fi
+if [ -n "$CONTRACT_CHANGE_RESTORE" ]; then
+  contract_rc=0; contract_change_restore "$CONTRACT_CHANGE_RESTORE" || contract_rc=$?
+  case "$contract_rc" in
+    0) log "CONTRACT_CHANGE_RESTORED: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 CONTRACT_CHANGE_RESTORED "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
+    1) [ ! -f "$CONTRACT_CHANGE_RESTORE_TXN" ] || stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL"   # 복원을 시작한 뒤 멈췄다 — 기록이 남는다
+       echo "[FAIL] --contract-change-restore: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
+    *) env_error "보관본 복원 실패($CONTRACT_CHANGE_RESTORE)";;
+  esac
+fi
+if [ "$SUPERSEDE_DOC_GAP" = 1 ]; then
+  contract_rc=0; contract_doc_gap_supersede "$SUPERSEDE_DOC_GAP_TARGET" || contract_rc=$?
+  case "$contract_rc" in
+    0) log "DOC_GAP_SUPERSEDED: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 DOC_GAP_SUPERSEDED "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
+    1) echo "[FAIL] --supersede-doc-gap: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
+    *) env_error "DOC_GAP 체크포인트 갱신 실패($DOC_GAP_RESUME)";;
+  esac
+fi
+if [ -n "$CONTRACT_CHANGE_APPLY" ]; then
+  contract_feature_id_required
+  contract_rc=0; contract_change_apply "$CONTRACT_CHANGE_APPLY" || contract_rc=$?
+  case "$contract_rc" in
+    0) log "CONTRACT_CHANGE_APPLIED: 계획 $CONTRACT_CHANGE_APPLY — 정본 sha $(contract_file_sha "$CONTRACT_FILE" | cut -c1-12), 기록 $ROOT/$CONTRACT_CHANGE_DIR/applied/$CONTRACT_CHANGE_APPLY/ (모델 호출 0회)"
+       feature_result_block 0 CONTRACT_CHANGE_APPLIED "" "승인된 계획 $CONTRACT_CHANGE_APPLY 를 적용했다. 다음: 옵션 없는 일반 실행이 계획에 적힌 재합의·unit 재실행·리뷰를 기존 게이트로 진행한다"; exit 0;;
+    1) stop_need_user "${CONTRACT_CHANGE_REASON:-CONTRACT_CHANGE_PLAN_STALE}" "$CONTRACT_CHANGE_DETAIL";;
+    3) stop_need_user CONTRACT_PREFLIGHT_ERROR "프로젝트 계약 preflight 를 끝까지 실행하지 못해 계획 $CONTRACT_CHANGE_APPLY 를 적용하지 않았다(정본·원장·요청 불변, 자동 원복 없음): $CONTRACT_CHANGE_DETAIL. 원인을 고친 뒤 같은 명령을 다시 실행";;
+    *) env_error "계약 변경 적용 실패(계획 $CONTRACT_CHANGE_APPLY) — 기록 $ROOT/$CONTRACT_CHANGE_TXN 이 남았으면 다음 실행이 복구한다";;
+  esac
+fi
+[ ! -f "$CONTRACT_DRAFT" ] || contract_feature_id_required   # 종전과 같이 초안이 있을 때만 피처 id 가 필요하다
+contract_rc=0; contract_change_gate "$([ -n "$RECORD_DECISION_INPUT" ] && echo exclude || echo include)" || contract_rc=$?
+case "$contract_rc" in
+  0) ;;
+  1) if [ "$CONTRACT_CHANGE_REASON" = CONTRACT_CHANGE_BLOCKED ]; then
+       contract_change_next="차단 사유를 해소한 뒤 다시 계획한다. 후보(초안·ledger 뒤 새 결정 줄)를 거두려면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-change-hold 로 보관한다(파일을 손으로 옮기거나 원장 줄을 지우지 않는다)"
+     else
+       contract_change_next="위 계획을 사용자에게 보이고 승인을 받으면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-change-apply $(jq -r '.plan_id' "$CONTRACT_CHANGE_PLAN") 로 적용한다(적용 직전 같은 계산을 다시 해 ID 가 다르면 적용하지 않는다). 거절하면 초안을 고치거나 거둔다"
+     fi
+     stop_need_user "$CONTRACT_CHANGE_REASON" "$CONTRACT_CHANGE_DETAIL. $contract_change_next";;
+  *) env_error "계약 변경 계획 계산 실패: $CONTRACT_CHANGE_DETAIL";;
+esac
 contract_rc=0; contract_journal_sync || contract_rc=$?
 case "$contract_rc" in
   0) ;;
@@ -1128,7 +1266,7 @@ reapprove_start() {
 }
 
 # ---------- 재개 지점 결정: state 힌트 + 산출물 교차 확인 ----------
-TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0; STAGE=design
+TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0; STAGE=design; RUN_STATE_LOADED=1
 if [ -f "$STATE" ]; then
   TEST_RETRIES="$(jq -r '.test_retries // 0' "$STATE")"
   FAST_CHECK_RETRIES="$(jq -r '.fast_check_retries // 0' "$STATE")"   # 필드 없는 옛 run-state = 0
@@ -1590,6 +1728,12 @@ while :; do
         esac
       fi
       log "구현 단위 lock: $UNITS_MANIFEST_LOCK ($(jq -r '[.units[].id] | length' "$UNITS_MANIFEST_LOCK") units: $(unit_ids | paste -sd' ' -))"
+      contract_rc=0; contract_change_rebase_complete || contract_rc=$?
+      case "$contract_rc" in
+        0) ;;
+        3) stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL";;
+        *) env_error "승인된 lock 재확정 기록(contract-change/applied/*/manifests-rebase.json) 갱신 실패";;
+      esac
       # G2: 워커 진입 전 계약 전체를 기준선 tree 위에서 다시 검사하고(근거 줄 범위·targeted test argv 경로), 영향 확정이 필요한 unit 을 워커 호출 전에 정리한다 — 모델 0회
       contract_rc=0; contract_stage_gate IMPL "$CONTRACT_FEATURE_ID" "$(cat "$WORK_DIR/worker-baseline.tree")" || contract_rc=$?
       case "$contract_rc" in
@@ -1619,7 +1763,7 @@ while :; do
       gap_reason=UNDECIDED; [ "$(doc_gap_field '.origin')" != review ] || gap_reason=REVIEW_DOC_GAP
       # 수리된 단계(WORKER_PENDING/REVIEW_PENDING)라도 provenance 다섯 조건이 지금 깨져 있으면(답 삭제·frozen 문서 변경·밑바탕 PASS 무효) 모델 0회로 멈춘다
       if [ "$gap_step" != WAITING_USER ] && ! doc_gap_resolved_current; then
-        stop_need_user DOC_GAP_SCOPE_EXCEEDED "사용자 해결 체크포인트($gap_step)의 provenance 가 현재 상태와 맞지 않는다 — 수리 뒤 계약 정본을 다시 고침(수리 시점에 고정한 지문과 불일치), 답 결정 없음, gap 해결 범위(현재 gap key 를 가진 DEC 의 추가·수정) 밖의 정본 변경, 원장 기존 줄 변경, 또는 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED) 무효. 이미 고정된 체크포인트에는 새 승인 지문을 묵시적으로 발급하지 않는다 — 해당 변경을 수리 시점 상태로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 치우고 재실행(impl 재합의). 자동 복구 없음"
+        stop_need_user DOC_GAP_SCOPE_EXCEEDED "사용자 해결 체크포인트($gap_step)의 provenance 가 현재 상태와 맞지 않는다 — 수리 뒤 계약 정본을 다시 고침(수리 시점에 고정한 지문과 불일치), 답 결정 없음, gap 해결 범위(현재 gap key 를 가진 DEC 의 추가·수정) 밖의 정본 변경, 원장 기존 줄 변경, 또는 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED) 무효. 이미 고정된 체크포인트에는 새 승인 지문을 묵시적으로 발급하지 않는다 — 해당 변경을 수리 시점 상태로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 파일을 옮기지 말고 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --supersede-doc-gap $(contract_doc_gap_supersede_target) 로 이 체크포인트를 닫고(승인 플래그 .claude/ALLOW_CONTRACT_CHANGE 에 그 대상) 재실행(impl 재합의). 자동 복구 없음"
       fi
       # 범위 확장 요청은 사용자 답을 기다리는(WAITING_USER) unit 워커 gap 에만 받는다 — 이미 수리된 체크포인트 위의 요청을 조용히 무시하거나 적용하지 않는다(모델 0회)
       if [ "$gap_step" != WAITING_USER ] && [ -f "$DOC_GAP_SCOPE_EXT_FILE" ]; then
@@ -1636,7 +1780,7 @@ while :; do
           doc_gap_approach_synced \
             || stop_need_user "$gap_reason" "모든 gap 에 답은 있지만 정본에 반영되지 않았다 — gap key($(doc_gap_field '[.gaps[].key] | join(", ")'))마다 그 key 를 resolved_gap_refs 에 가진 approach DEC 가 gap 기록 뒤 추가·수정돼야 한다($(_doc_gap_sync_json | jq -r '[.violations[] | select(.rule == "DOC_GAP_UNSYNCED") | .message] | join(" ; ")')). 사용자 결정을 DEC 에 반영한 초안을 수용(동기화)한 뒤 재실행. 러너·디자이너가 대신 쓰지 않는다"
           doc_gap_source_unchanged \
-            || stop_need_user DOC_GAP_SOURCE_CHANGED "사용자 결정을 기다리는 동안 source worktree 가 DOC_GAP 발생 시점 tree($(doc_gap_field '.source_tree'))와 달라졌다 — 기존 리뷰·워커 결과를 조용히 재사용하지 않는다. 변경을 확인한 뒤 ① 그 tree 로 명시적으로 되돌리고 재실행하거나 ② 변경을 유지하려면 doc-gap-resume.json 을 치우고 재실행(새 리뷰가 필요). 자동 원복 없음"
+            || stop_need_user DOC_GAP_SOURCE_CHANGED "사용자 결정을 기다리는 동안 source worktree 가 DOC_GAP 발생 시점 tree($(doc_gap_field '.source_tree'))와 달라졌다 — 기존 리뷰·워커 결과를 조용히 재사용하지 않는다. 변경을 확인한 뒤 ① 그 tree 로 명시적으로 되돌리고 재실행하거나 ② 변경을 유지하려면 $(contract_doc_gap_keep_hint) 재실행(새 리뷰가 필요). 자동 원복 없음"
           # unit 워커 gap 의 범위 확장(요청 파일 또는 적용 중인 기록): 답·동기화·source tree 확인 뒤, 해결 범위 검사 전에 러너가 manifest 를 고친다(모델 0회).
           # 적용은 journal(APPLYING) → 네 manifest tmp+mv → APPLIED 이고, 중간에 죽으면 여기서 이어 간다. 요청이 없으면 아무것도 하지 않는다.
           if doc_gap_scope_extension_apply; then
@@ -1653,7 +1797,7 @@ while :; do
           # 여기부터 확정(doc_gap_accept) 전까지는 체크포인트를 바꾸지 않는다: 어느 검사에서 멈추든 WAITING_USER 그대로라 사용자가 고친 뒤 같은 체크포인트로 재실행할 수 있다.
           if doc_gap_accept_precheck; then :; else
             case $? in
-              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "gap 해결 범위(현재 gap key 를 가진 approach DEC 의 추가·수정 + 원장 append + 러너가 적용한 범위 확장) 밖의 정본 변경이 있다($(_doc_gap_sync_json | jq -r '[.violations[] | select(.rule == "DOC_GAP_SCOPE_EXCEEDED") | .message] | join(" ; ")') — 기준 스냅샷 $(doc_gap_field '.contract_base')) 또는 원장 기존 줄이 바뀌었다. 사용자 해결 경로로는 impl 재합의를 우회할 수 없다 — 의도한 새 구현 제안이면 doc-gap-resume.json 을 치우고 재실행(impl 재합의), 아니면 정본을 gap 발생 시점으로 되돌리는 초안을 수용한 뒤 재실행.$(doc_gap_scope_extension_hint)";;
+              2) stop_need_user DOC_GAP_SCOPE_EXCEEDED "gap 해결 범위(현재 gap key 를 가진 approach DEC 의 추가·수정 + 원장 append + 러너가 적용한 범위 확장) 밖의 정본 변경이 있다($(_doc_gap_sync_json | jq -r '[.violations[] | select(.rule == "DOC_GAP_SCOPE_EXCEEDED") | .message] | join(" ; ")') — 기준 스냅샷 $(doc_gap_field '.contract_base')) 또는 원장 기존 줄이 바뀌었다. 사용자 해결 경로로는 impl 재합의를 우회할 수 없다 — 의도한 새 구현 제안이면 사용자 확인 뒤 파일을 옮기지 말고 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --supersede-doc-gap $(contract_doc_gap_supersede_target) 로 닫고(승인 플래그 .claude/ALLOW_CONTRACT_CHANGE 에 그 대상) 재실행(impl 재합의), 아니면 정본을 gap 발생 시점으로 되돌리는 초안을 수용한 뒤 재실행.$(doc_gap_scope_extension_hint)";;
               *) env_error "doc-gap-resume.json 의 밑바탕(impl consensus PASS 또는 impl 사용자 수리 USER_RESOLVED)이 유효하지 않음 — 체크포인트·consensus-impl.json·user-escalation-resume-impl.json 을 손으로 고치지 않는다";;
             esac
           fi
@@ -1719,7 +1863,7 @@ while :; do
             10)
               log "review-gap 워커 결과 재사용 — 같은 실행 식별자(${gap_identity:0:12}…)의 DONE 기록·결과 파일·after tree 가 현재와 일치 — 재호출 없이 리뷰로"
               doc_gap_set_step REVIEW_PENDING "$cur_tree" || env_error "doc-gap-resume.json 갱신 실패"; STAGE=review; continue;;
-            11) stop_need_user DOC_GAP_SOURCE_CHANGED "review-gap 워커 단계의 source worktree 가 기록된 tree($gap_why)와 다르다(현재 $cur_tree) — 조용히 진행하지 않는다. 그 tree 로 되돌리고 재실행하거나 doc-gap-resume.json 을 치우고 새 리뷰. 자동 원복 없음";;
+            11) stop_need_user DOC_GAP_SOURCE_CHANGED "review-gap 워커 단계의 source worktree 가 기록된 tree($gap_why)와 다르다(현재 $cur_tree) — 조용히 진행하지 않는다. 그 tree 로 되돌리고 재실행하거나, 변경을 유지하려면 $(contract_doc_gap_keep_hint) 새 리뷰. 자동 원복 없음";;
             12) stop_need_user WORKER_OUTCOME_UNCERTAIN "review-gap 워커($(basename "$gap_review"))의 기존 결과를 이 gap 의 완료로 확정할 수 없다 — $gap_why. 같은 워커를 자동 재호출하지 않고 결과도 재사용하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 doc-gap-resume.json 을 치우고 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
             *) env_error "review-gap 워커 실행 기록 판정 실패 (verdict $gap_verdict)";;
           esac
@@ -1746,7 +1890,7 @@ while :; do
           gap_why="$(doc_gap_review_entry_verdict "$gap_identity" "$cur_tree")" && gap_verdict=0 || gap_verdict=$?
           case "$gap_verdict" in
             0) ;;
-            11) stop_need_user DOC_GAP_SOURCE_CHANGED "review-gap 워커 완료 뒤 리뷰가 시작되기 전에 source worktree 가 기록된 after tree($gap_why)와 달라졌다(현재 $cur_tree) — 워커 결과를 그 위의 리뷰로 조용히 잇지 않는다. 그 tree 로 되돌리고 재실행하거나 doc-gap-resume.json 을 치우고 새 리뷰. 자동 원복 없음";;
+            11) stop_need_user DOC_GAP_SOURCE_CHANGED "review-gap 워커 완료 뒤 리뷰가 시작되기 전에 source worktree 가 기록된 after tree($gap_why)와 달라졌다(현재 $cur_tree) — 워커 결과를 그 위의 리뷰로 조용히 잇지 않는다. 그 tree 로 되돌리고 재실행하거나, 변경을 유지하려면 $(contract_doc_gap_keep_hint) 새 리뷰. 자동 원복 없음";;
             12) stop_need_user WORKER_OUTCOME_UNCERTAIN "리뷰 대기(REVIEW_PENDING) 중인 review-gap 워커($(basename "$gap_review"))의 완료를 확정할 수 없다 — $gap_why. 리뷰로 진행하지 않고 워커도 자동 재호출하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 doc-gap-resume.json 을 치우고 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
             *) env_error "review-gap 워커 완료 기록 판정 실패 (verdict $gap_verdict)";;
           esac

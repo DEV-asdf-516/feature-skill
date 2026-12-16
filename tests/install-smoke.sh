@@ -278,7 +278,7 @@ missing_count() { grep -c '^  - \[WARN\] .*settings.json 의 ' "$OUT" || true; }
 registered_as '.'; [ "$(missing_count)" = 0 ] || fail "B1: 등록이 완전한데 경고함: $(cat "$OUT")"
 registered_as '{hooks: {UserPromptSubmit: [{hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/hooks/pre_bash_guard.sh"}]}]}}'
 grep -q 'PreToolUse 에 pre_bash_guard.sh 미등록' "$OUT" || fail "B1: 잘못된 이벤트 등록을 등록으로 봄"
-registered_as '.hooks.PreToolUse[0].hooks[0].command = "echo disabled pre_bash_guard.sh"'
+registered_as '.hooks.PreToolUse |= map(.hooks |= map(if (.command // "") | endswith("/pre_bash_guard.sh") then .command = "echo disabled pre_bash_guard.sh" else . end))'
 grep -q 'PreToolUse 에 pre_bash_guard.sh 미등록' "$OUT" && [ "$(missing_count)" = 1 ] || fail "B1: 비활성 문자열(echo disabled ...)을 등록으로 봄"
 registered_as '.hooks.UserPromptSubmit[0].hooks[0].command = "$CLAUDE_PROJECT_DIR/.claude/hooks/inject_core_rules.sh"'
 grep -q '레거시 inject_core_rules.sh' "$OUT" && grep -q 'inject_conventions.sh로 교체' "$OUT" || fail "B1: 레거시 core rules 주입 훅의 교체 안내 누락"

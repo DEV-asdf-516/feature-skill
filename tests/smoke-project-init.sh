@@ -113,7 +113,7 @@ pass "I3: 설정이 다른 두 저장소가 버전 하나를 쓰고 설정·컨�
 P="$W/existing"; git init -q -b main "$P"; mkdir -p "$P/.claude/hooks" "$P/.codex/hooks"
 jq 'del(.hooks.PreCompact) | .hooks.SessionStart[0].matcher = "startup" | .permissions = {allow: ["Bash(ls:*)"]} | .hooks.Stop = [{hooks: [{type: "command", command: "./mine.sh"}]}]' "$TEMPLATE/settings.json" > "$P/.claude/settings.json"
 echo '{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "./other.sh"}]}]}}' > "$P/.codex/hooks.json"
-echo '# 프로젝트 규칙' > "$P/.claude/hooks/core_rules.md"; printf '#!/bin/sh\nexit 0\n' > "$P/.claude/hooks/pre_bash_guard.sh"; echo '# 내 훅' > "$P/.claude/hooks/mine.sh"; echo '# 고친 가드' > "$P/.codex/hooks/worker_guard.sh"
+echo '# 프로젝트 규칙' > "$P/.claude/hooks/core_rules.md"; printf '#!/bin/sh\nexit 0\n' > "$P/.claude/hooks/pre_bash_guard.sh"; chmod 755 "$P/.claude/hooks/pre_bash_guard.sh"; echo '# 내 훅' > "$P/.claude/hooks/mine.sh"; echo '# 고친 가드' > "$P/.codex/hooks/worker_guard.sh"
 printf '/build\n.agent-work\n' > "$P/.gitignore"
 kept=".claude/settings.json .codex/hooks.json .claude/hooks/core_rules.md .claude/hooks/pre_bash_guard.sh .claude/hooks/mine.sh .codex/hooks/worker_guard.sh .gitignore"
 kept_state() { (cd "$P" && stat "${STAT[@]}" $kept && shasum -a 256 $kept); }
@@ -131,8 +131,10 @@ jq --slurpfile a "$TMP/codex-entries" '$a[0] as $add | '"$merge" "$P/.codex/hook
 grep -q 'Codex 가드가 이 버전의 배포본과 다르고' "$TMP/out" || fail "I4: 고친 가드를 알리지 않음"
 config_fixture_set "$P/.claude/feature/config.sh" CODEX_APP_GUARD_REVIEWED_SHA256 "$(shasum -a 256 < "$P/.codex/hooks/worker_guard.sh" | cut -d' ' -f1)"
 run_at "$P" init
-[ "$RC" = 0 ] && ! grep -q 'WARN' "$TMP/out" || fail "I4: 출력한 항목을 더하고 가드 지문을 등록했는데 경고가 남음(rc $RC)"
-pass "I4: 있는 파일은 바이트·시각 그대로, 빠진 등록 셋은 그대로 더하면 완성되는 항목으로 출력, 고친 Codex 가드는 지문을 등록할 때까지 알린다"
+# 사용자가 고친 pre_bash_guard.sh 에는 이 버전의 승인 가드 표식이 없다 — 등록을 다 채워도 그 사실 하나는 남는다(고친 파일이라 init 은 바꾸지 않는다)
+[ "$RC" = 0 ] && [ "$(grep -c 'WARN' "$TMP/out")" = 1 ] && grep -q 'pre_bash_guard.sh 의 훅 파일에 이 버전의 기능(contract-change-approval-v1)이 없다 .*고친 파일이다' "$TMP/out" \
+  && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" <(printf '#!/bin/sh\nexit 0\n') || fail "I4: 출력한 항목을 더하고 가드 지문을 등록한 뒤 남는 경고가 고친 승인 가드 하나가 아님(rc $RC)"
+pass "I4: 있는 파일은 바이트·시각 그대로, 빠진 등록 셋은 그대로 더하면 완성되는 항목으로 출력, 고친 Codex 가드는 지문을 등록할 때까지 알린다, 승인 가드가 없는 고친 훅은 알리기만 한다"
 
 # ===== I5 =====
 git -C "$ONE" worktree add -q -b linked "$W/linked" || fail "I5: worktree 준비 실패"
@@ -282,3 +284,78 @@ done
 hint="$(bash -c 'source "$1/scripts/lib/paths.sh" && feature_paths_runtime "$1" && runtime_repair_hint' _ "$VERSION")"
 case "$hint" in *"feature-skill update ${VB%%-*}") ;; *) fail "E1: 버전 디렉터리의 복구 안내가 그 커밋의 update 가 아님: $hint" ;; esac
 pass "E1: 호환 진입점은 같은 이름의 공용 스크립트를 실행하고, 공용 런타임이 없으면 알린다 / 버전의 복구 안내는 그 커밋의 feature-skill update"
+
+# ===== I7 ===== 이전 배포본의 pre_bash_guard.sh(승인 가드 없음) — 등록(matcher)만 맞춘 경우와 훅까지 갱신한 경우
+# 소스 저장소에 이전 배포본(main 7814bdb 의 훅)을 한 번 커밋한 뒤 지금 훅으로 되돌린 버전 C 를 설치한다 — C 의 shipped-files.tsv 가 그 이전 배포본을 안다
+OLD="$TMP/old-guard.sh"; git -C "$PROJECT_SRC" show 7814bdb:.claude/hooks/pre_bash_guard.sh > "$OLD" || fail "I7: 이전 배포본을 읽지 못함"
+NEW_GUARD="$SOURCE/.claude/hooks/pre_bash_guard.sh"; cp "$NEW_GUARD" "$TMP/new-guard.sh"
+cp "$OLD" "$NEW_GUARD" && _shared_layout_commit "$SOURCE" C0 "2026-01-04T00:00:00+00:00" && cp "$TMP/new-guard.sh" "$NEW_GUARD" && _shared_layout_commit "$SOURCE" C "2026-01-05T00:00:00+00:00" || fail "I7: 소스 저장소 준비 실패"
+shared_layout_manage "$SOURCE/.claude/skills/feature/scripts/feature-skill.sh" update --source "$SOURCE" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" C > "$TMP/out" 2>&1 || fail "I7: 버전 C 설치 실패"
+VC="$(readlink "$STORE/current")"; VC="${VC##*/}"; TC="$STORE/versions/$VC/templates/project"
+grep -q '^# feature-skill-capability: contract-change-approval-v1$' "$TC/pre_bash_guard.sh" || fail "I7: 버전 C 의 배포본에 표식이 없음"
+P="$W/old-guard"; git init -q -b main "$P"; run_at "$P" init; [ "$RC" = 0 ] || fail "I7: 첫 init 실패(rc $RC)"
+config_fixture_set "$P/.claude/feature/config.sh" TEST_CMD true && config_fixture_set "$P/.claude/feature/config.sh" LINT_CMD true || fail "I7: 설정 fixture 준비 실패"
+cp "$OLD" "$P/.claude/hooks/pre_bash_guard.sh"   # 이전 버전 설치의 훅(그 뒤 settings.json 만 새 matcher 로 맞췄다)
+guard_cmd() { # 훅 입력 JSON → rc. 설정(settings.json)과 같은 방식 — 등록된 경로를 그대로 실행한다(bash 로 감싸지 않는다: 실행 권한이 없으면 126)
+  local rc=0; printf '%s' "$1" | CLAUDE_PROJECT_DIR="$P" "$P/.claude/hooks/pre_bash_guard.sh" > /dev/null 2>&1 || rc=$?; echo "$rc"
+}
+jq -e '[.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[].command] == ["$CLAUDE_PROJECT_DIR/.claude/hooks/pre_bash_guard.sh"]' "$P/.claude/settings.json" >/dev/null || fail "I7 전제: 설정의 훅 명령이 경로 직접 실행이 아님"
+apply_in="$(jq -cn --arg d "$P" '{cwd:$d, tool_input:{command:("bash run.sh --feature f --contract-change-apply " + ("a" * 64))}}')"
+edit_in="$(jq -cn --arg p "$P/.agent-work/feature-contract.json" '{tool_name:"Edit", tool_input:{file_path:$p}}')"
+[ "$(guard_cmd "$apply_in")/$(guard_cmd "$edit_in")" = 0/0 ] || fail "I7 전제: 이전 배포본 훅이 승인 없는 적용·정본 Edit 를 막는다"
+run_at "$P" status --json
+[ "$RC" = 2 ] && jq -r '.mismatches[]' "$TMP/out" | grep -q 'pre_bash_guard.sh: 훅 파일에 이 버전의 기능(contract-change-approval-v1)이 없다 .*배포본 그대로였던 이전 버전' \
+  || fail "I7: 등록(matcher)만 맞고 훅이 이전 배포본인데 status 가 불일치로 알리지 않음(rc $RC)"
+run_at "$P" init --plan
+[ "$RC" = 0 ] && grep -qF "갱신한다(배포본 그대로였던 이전 버전): $P/.claude/hooks/pre_bash_guard.sh" "$TMP/out" && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" "$OLD" || fail "I7: --plan 이 갱신을 알리지 않았거나 파일을 바꿈"
+run_at "$P" init
+[ "$RC" = 0 ] && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" "$TC/pre_bash_guard.sh" && [ -x "$P/.claude/hooks/pre_bash_guard.sh" ] || fail "I7: init 이 이전 배포본 훅을 이 버전으로 갱신하지 않음(rc $RC)"
+[ "$(guard_cmd "$apply_in")/$(guard_cmd "$edit_in")" = 2/2 ] || fail "I7: 갱신한 훅이 승인 없는 적용·정본 Edit 를 막지 않음"
+run_at "$P" status; [ "$RC" = 0 ] || fail "I7: 훅을 갱신했는데 불일치가 남음(rc $RC)"
+# 고친 이전 버전(배포본에 없는 내용)은 바꾸지 않고 병합을 안내한다
+{ cat "$OLD"; echo '# 내 규칙'; } > "$P/.claude/hooks/pre_bash_guard.sh"; cp "$P/.claude/hooks/pre_bash_guard.sh" "$TMP/mine.sh"
+run_at "$P" init
+[ "$RC" = 0 ] && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" "$TMP/mine.sh" && grep -q 'pre_bash_guard.sh 의 훅 파일에 이 버전의 기능(contract-change-approval-v1)이 없다 .*고친 파일이다' "$TMP/out" \
+  || fail "I7: 고친 훅을 바꿨거나 병합 안내가 없음(rc $RC)"
+run_at "$P" status; [ "$RC" = 2 ] || fail "I7: 고친 이전 훅인데 status 가 불일치를 알리지 않음(rc $RC)"
+# 4차 P2-3: 등록이 맞아도 훅 파일이 없거나 실행 권한이 없으면 설정이 실행하지 못한다 — status 가 각각 불일치로 알리고, 복구 뒤 가드가 작동한다
+cp "$TC/pre_bash_guard.sh" "$P/.claude/hooks/pre_bash_guard.sh" && chmod 755 "$P/.claude/hooks/pre_bash_guard.sh"
+run_at "$P" status; [ "$RC" = 0 ] || fail "I7(P2-3 전제): 배포본 훅인데 불일치(rc $RC)"
+chmod 644 "$P/.claude/hooks/pre_bash_guard.sh"
+[ "$(guard_cmd "$apply_in")" = 126 ] || fail "I7(P2-3): 실행 권한 없는 훅을 설정 방식으로 실행했는데 126 이 아님"
+run_at "$P" status --json
+[ "$RC" = 2 ] && jq -r '.mismatches[]' "$TMP/out" | grep -q 'pre_bash_guard.sh: 훅 파일에 실행 권한이 없다' || fail "I7(P2-3): 실행 권한 없는 훅을 status 가 알리지 않음(rc $RC)"
+chmod 755 "$P/.claude/hooks/pre_bash_guard.sh"; mv "$P/.claude/hooks/pre_bash_guard.sh" "$TMP/guard.moved"
+[ "$(guard_cmd "$apply_in")" = 127 ] || fail "I7(P2-3): 없는 훅을 설정 방식으로 실행했는데 127 이 아님"
+run_at "$P" status --json
+[ "$RC" = 2 ] && jq -r '.mismatches[]' "$TMP/out" | grep -q 'pre_bash_guard.sh: 등록된 훅 파일이 없다' || fail "I7(P2-3): 없는 훅을 status 가 알리지 않음(rc $RC)"
+run_at "$P" init
+[ "$RC" = 0 ] && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" "$TC/pre_bash_guard.sh" && [ "$(guard_cmd "$apply_in")/$(guard_cmd "$edit_in")" = 2/2 ] \
+  || fail "I7(P2-3): init 이 없는 훅을 만들지 않았거나 복구 뒤 가드가 작동하지 않음(rc $RC)"
+# 4차 P1-2: .claude/hooks 가 프로젝트 밖(다른 프로젝트와 함께 쓰는 폴더)을 가리키면 이전 배포본이라도 init 이 바꾸지 않고 알린다
+SHARED="$TMP/shared-hooks"; mkdir -p "$SHARED" && cp -p "$P"/.claude/hooks/* "$SHARED/" && cp "$OLD" "$SHARED/pre_bash_guard.sh" && chmod 755 "$SHARED/pre_bash_guard.sh"
+mv "$P/.claude/hooks" "$TMP/hooks.inside" && ln -s "$SHARED" "$P/.claude/hooks"
+shared_before="$(cd "$SHARED" && shasum -a 256 *)"
+run_at "$P" init --plan
+[ "$RC" = 0 ] && ! grep -q '갱신한다(배포본 그대로였던 이전 버전)' "$TMP/out" && grep -q '프로젝트 밖' "$TMP/out" || fail "I7(P1-2): --plan 이 프로젝트 밖 훅의 갱신을 예고했거나 알리지 않음(rc $RC)"
+run_at "$P" init
+[ "$RC" = 0 ] && [ "$(cd "$SHARED" && shasum -a 256 *)" = "$shared_before" ] && grep -q '프로젝트 밖' "$TMP/out" || fail "I7(P1-2): init 이 프로젝트 밖 공유 훅을 바꿨거나 알리지 않음(rc $RC)"
+run_at "$P" status --json
+[ "$RC" = 2 ] && jq -r '.mismatches[]' "$TMP/out" | grep -q '프로젝트 밖' || fail "I7(P1-2): status 가 프로젝트 밖 이전 훅을 알리지 않음(rc $RC)"
+rm "$P/.claude/hooks" && mv "$TMP/hooks.inside" "$P/.claude/hooks"
+# 훅 파일 자체가 링크(프로젝트 안)이고 내용이 이전 배포본 — init 은 링크를 바꾸지 않으므로 status 도 "init 이 갱신한다"가 아니라 직접 병합을 안내한다
+cp "$OLD" "$TMP/linked-guard.sh" && chmod 755 "$TMP/linked-guard.sh" && mkdir -p "$P/hooks-store" && cp -p "$TMP/linked-guard.sh" "$P/hooks-store/pre_bash_guard.sh"
+mv "$P/.claude/hooks/pre_bash_guard.sh" "$TMP/guard.inside" && ln -s ../../hooks-store/pre_bash_guard.sh "$P/.claude/hooks/pre_bash_guard.sh"
+run_at "$P" status --json
+[ "$RC" = 2 ] && jq -r '.mismatches[]' "$TMP/out" | grep -q 'pre_bash_guard.sh: .*이 파일은 링크다 — init 은 링크와 그 대상을 바꾸지 않는다' && ! jq -r '.mismatches[]' "$TMP/out" | grep -q 'init 이 이 버전으로 갱신한다' \
+  || fail "I7(링크 훅): status 가 init 이 하지 않을 갱신을 안내하거나 링크임을 알리지 않음(rc $RC): $(jq -c .mismatches "$TMP/out")"
+run_at "$P" init; [ "$RC" = 0 ] && [ -L "$P/.claude/hooks/pre_bash_guard.sh" ] && cmp -s "$P/hooks-store/pre_bash_guard.sh" "$TMP/linked-guard.sh" || fail "I7(링크 훅): init 이 링크나 그 대상을 바꿈(rc $RC)"
+rm "$P/.claude/hooks/pre_bash_guard.sh" && mv "$TMP/guard.inside" "$P/.claude/hooks/pre_bash_guard.sh"
+# .claude/hooks 가 프로젝트 밖이고 승인 훅 파일이 없다 — init 은 밖에 만들지 않으므로 status 도 "init 이 만든다"가 아니라 그 사실을 안내한다
+SHARED2="$TMP/shared-hooks2"; mkdir -p "$SHARED2" && cp -p "$P"/.claude/hooks/* "$SHARED2/" && rm -f "$SHARED2/pre_bash_guard.sh"
+mv "$P/.claude/hooks" "$TMP/hooks.inside" && ln -s "$SHARED2" "$P/.claude/hooks"
+run_at "$P" status --json
+[ "$RC" = 2 ] && jq -r '.mismatches[]' "$TMP/out" | grep -q 'pre_bash_guard.sh: 등록된 훅 파일이 없다.*프로젝트 밖' && ! jq -r '.mismatches[]' "$TMP/out" | grep -q 'init 이 이 버전의 배포본으로 만든다' \
+  || fail "I7(밖 + 없음): status 가 init 이 하지 않을 생성을 안내함(rc $RC): $(jq -c .mismatches "$TMP/out")"
+rm "$P/.claude/hooks" && mv "$TMP/hooks.inside" "$P/.claude/hooks"
+pass "I7: 이전 배포본 훅 — 등록만 맞춘 상태는 status 가 불일치로 알리고(승인 가드 미작동), init 이 배포본 그대로인 훅만 갱신해 가드가 작동한다. 고친 훅은 그대로 두고 병합을 안내한다. 없는·실행 불가 훅은 status 가 알리고 init 이 만든다. 프로젝트 밖 공유 훅·링크 훅은 바꾸지 않고, status 도 init 이 하지 않을 일을 안내하지 않는다"

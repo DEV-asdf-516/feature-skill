@@ -40,7 +40,9 @@ for change in contract journal; do
   esac
   # 두 변경 모두 impl 합의 입력이라 impl PASS 를 무효로 만든다 — 러너는 수용 직전 지문 대조(NATIVE_STALE_REQUEST)보다 앞에서, 남은 워커 요청 위로 stage 를 올리지 않고
   # NATIVE_PENDING_CONTRACT_STALE 로 멈춘다(goal 71 R22). 수용 직전 대조는 그 뒤의 방어선이다(합의 루프 단독 실행 사례: smoke-native-pipeline P4).
-  run; [ "$RC" = 2 ] && [ "$(reason)" = NATIVE_PENDING_CONTRACT_STALE ] && [ "$(req_get '.state')" = RESULT_READY ] \
+  # journal: 원장 끝에 붙인 결정은 아직 후보다 — 수용 전 게이트(feature_007 AC-03)가 결과 대기(RESULT_READY) 요청 위의 변경을 CONTRACT_CHANGE_BLOCKED 로 먼저 막는다
+  want=NATIVE_PENDING_CONTRACT_STALE; [ "$change" != journal ] || want=CONTRACT_CHANGE_BLOCKED
+  run; [ "$RC" = 2 ] && [ "$(reason)" = "$want" ] && [ "$(req_get '.state')" = RESULT_READY ] \
     || fail "H/$change: 워커 실행 중 바뀐 계약 위에서 재합의 게이트를 건너뛰고 진행함 (rc $RC, $(status) / $(reason))"
   [ ! -e .agent-work/units/01-intake/done.json ] && [ ! -e .agent-work/.session-feature-worker.native.json ] && [ ! -s "$MOCK_LOG" ] && [ ! -s "$CLI_LOG" ] \
     || fail "H/$change: 불수용인데 unit 완료·세션 확정·테스트·CLI 호출이 생김"

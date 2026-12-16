@@ -593,12 +593,17 @@ bash "$CONT" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo"
   || fail "C13: 색인 해소 뒤 재시도 실패: $(cat "$TMP/start13.log")"
 note_supervisor "$r"; grep -q 'STARTED' "$TMP/start13.log" && [ "$(cat "$TMP/origin2/.agent-work/native-continuations/$r.path")" = "$(rec_of "$r")" ] \
   || fail "C13: 재시도 뒤 색인이 없음: $(cat "$TMP/start13.log")"
+gen13="$(jq -r '.generation' "$(rec_of "$r")")"
+wait_phase "$r" RESUMING "C13/락 대기"
 mk_origin "$TMP/origin3"
 bash "$CONT" start --dir "$ND" --request "$(req_file)" --launch-root "$TMP/repo" --runner "$TMP/repo/$RUN" --origin "$TMP/origin3" > "$TMP/start13.log" 2>&1 \
   && grep -q REUSED "$TMP/start13.log" && [ -f "$TMP/origin3/.agent-work/native-continuations/$r.path" ] || fail "C13: 감시자 재사용(REUSED) 때 색인을 확인·작성하지 않음: $(cat "$TMP/start13.log")"
-bash "$CONT" cancel --dir "$ND" "$r" >/dev/null; wait_phase "$r" "TERMINAL|STOPPED" "C13/정리" 10
+bash "$CONT" cancel --dir "$ND" "$r" >/dev/null || fail "C13: cancel 실패"
+wait_phase "$r" STOPPED "C13/정리" 10
+[ "$(jq -r '.generation' "$(rec_of "$r")")" = "$gen13" ] && [ "$(outcome_of "$r")" = CANCELLED ] && [ "$(jq -r '.resume.attempt // 0' "$(rec_of "$r")")" = 0 ] && [ "$(req_get '.state')" = RESULT_READY ] \
+   || fail "C13: 락 대기 중 취소가 이 세대를 러너 없이 멈추지 않음(세대 $gen13): $(jq -c '{generation, outcome, resume}' "$(rec_of "$r")") / $(req_get '.state')"
 kill "$holder13"; wait "$holder13" 2>/dev/null; rm -rf .agent-work/.runner.lock
-pass "C13. 색인 실패 → 감시자 없이 start 실패, 재시도 STARTED·REUSED 모두 색인 작성"
+pass "C13. 색인 실패 → 감시자 없이 start 실패, 재시도 STARTED·REUSED 모두 색인 작성, 락 대기 중 취소는 그 세대만 멈춤"
 smoke_case_done C13; fi
 
 if smoke_case C14; then

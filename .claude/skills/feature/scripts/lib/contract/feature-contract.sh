@@ -36,11 +36,15 @@ contract_state_get() { # jq-filter → 값(-r). state 가 없으면 기본값(�
 contract_state_update() { # jq-filter [jq 인자…] — 현재 state(없으면 기본값) 위에 적용하고 updated_at 을 갱신해 tmp+mv 로 쓴다
   local filter="$1" base
   shift
-  base="$(cat "$CONTRACT_STATE" 2>/dev/null)" \
-    || base="$(jq -nc --arg e "$(printf '' | sha256_stdin)" '{version:1, canonical_sha256:null, request_txt_sha256:null, request_frozen:null,
+  # 기본값은 state 가 없을 때만 쓴다 — 있는 state 를 읽다 실패하면 ledger 를 기본값으로 덮지 않고 실패한다
+  if [ -e "$CONTRACT_STATE" ]; then
+    base="$(cat "$CONTRACT_STATE")" || return 1
+  else
+    base="$(jq -nc --arg e "$(printf '' | sha256_stdin)" '{version:1, canonical_sha256:null, request_txt_sha256:null, request_frozen:null,
          journal:{lines:0, prefix_sha256:$e}, pending:null}')" || return 1
+  fi
   printf '%s' "$base" | jq "$@" --arg now "$(date '+%FT%T%z')" "$filter | .updated_at = \$now" > "$CONTRACT_STATE.tmp.$$" \
-    && mv "$CONTRACT_STATE.tmp.$$" "$CONTRACT_STATE"
+    && [ "$(jq -s 'length' "$CONTRACT_STATE.tmp.$$" 2>/dev/null)" = 1 ] && mv "$CONTRACT_STATE.tmp.$$" "$CONTRACT_STATE"
 }
 
 contract_stage() { # → 정본의 stage(정본이 없으면 빈 문자열)

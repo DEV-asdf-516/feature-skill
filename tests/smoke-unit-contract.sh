@@ -140,6 +140,15 @@ impact() { # affected-json unaffected-json
   jq -n --arg fp "$(jq -r .target_fingerprint .agent-work/unit-contract-impact.request.json)" --argjson a "$1" --argjson u "$2" \
     '{version:2, target_fingerprint:$fp, affected_units:$a, unaffected_units:$u}' > .agent-work/unit-contract-impact.json
 }
+# 워커 진입 뒤 원장 끝에 붙인 결정은 수용 전 게이트(feature_007)가 먼저 계획으로 멈춘다 — 사용자 승인 뒤 적용하면 기존 경로(영향 확정 등)가 이어진다
+gate_apply() { # 이름
+  local rc plan
+  rc="$(run_runner)"
+  case "$rc/$(reason)" in 2/CONTRACT_CHANGE_UNKNOWN|2/CONTRACT_CHANGE_APPROVAL_REQUIRED) ;; *) tail -20 "$TMP/run.log"; fail "$1: 원장 끝 결정이 수용 전 게이트에서 멈추지 않음 (rc $rc/$(reason))";; esac
+  [ ! -s "$MOCK_LOG" ] || fail "$1: 수용 전 게이트가 모델을 불렀다"
+  plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
+  bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "$1: 승인 계획 적용 실패"; }
+}
 decision() { # UD-id question answer [link-kind link-key] — 사용자 결정 원장에 한 줄
   CONTRACT_FIXTURE_QUESTION="$2" CONTRACT_FIXTURE_ANSWER="$3" contract_fixture_decision "$TMP/repo" "$1" impl ${4:+"$4"} ${5:+"$5"}
 }
@@ -172,6 +181,12 @@ fp03="$(done_fp 03)"
 mkdir -p .agent-work/archive && mv .agent-work/doc-gap-resume.json .agent-work/archive/doc-gap-resume.archived.json   # scope 변경 등으로 체크포인트를 치운 상황
 decision UD-001 policy 'a 로 한다' WORKER_GAP '04-unit#1'
 contract_edit '.approach.decisions[3].contract = "Local naming; user decided policy a." | .approach.decisions[3].resolved_gap_refs = ["04-unit#1"]'
+# 워커 진입 뒤 원장에 붙인 결정(gap 체크포인트를 치웠으므로 대기 중 질문의 답이 아니다)은 수용 전 게이트가 계획으로 멈춘다(feature_007 AC-01) — 사용자 승인 뒤 적용하고 재개한다
+rc="$(run_runner)"
+case "$rc/$(reason)" in 2/CONTRACT_CHANGE_APPROVAL_REQUIRED|2/CONTRACT_CHANGE_UNKNOWN) ;; *) tail -20 "$TMP/run.log"; fail "R11: 원장 끝 결정이 수용 전 게이트에서 멈추지 않음 (rc $rc/$(reason))";; esac
+[ ! -s "$MOCK_LOG" ] || fail "R11: 게이트가 모델을 불렀다: $(paste -sd'|' "$MOCK_LOG")"
+r11_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
+bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$r11_plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "R11: 승인 계획 적용 실패"; }
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -30 "$TMP/run.log"; fail "R11: 재개 실행이 DONE 이 아님 (rc $rc/$(reason))"; }
 [ "$(workers)" = "worker 04-unit" ] || fail "R9: unit 04 의 레코드만 바뀌었는데 다른 unit 워커가 다시 호출됨: $(workers)"
@@ -267,7 +282,7 @@ cmp -s "$TMP/contract.before" .agent-work/feature-contract.json || fail "C3: 표
 pass "C3: TOON 표현·key 순서만 다른 초안 → canonical 정본 불변, 모든 unit CURRENT"
 
 # ===== R18: --contract-impact — 계약 변경의 영향 미리 보기(읽기 전용: 모델 0회, run-state·체크포인트 불변) =====
-state_sum() { find .agent-work -type f ! -name live.log ! -path '.agent-work/.unit-contract/*' ! -path '.agent-work/.projection/*' | sort | xargs shasum | shasum | cut -d' ' -f1; }
+state_sum() { find .agent-work -type f ! -name live.log ! -path '.agent-work/.unit-contract/*' ! -path '.agent-work/.projection/*' ! -path '.agent-work/contract-change/plans/*' | sort | xargs shasum | shasum | cut -d' ' -f1; }
 preview() { : > "$MOCK_LOG"; bash "$RUN" --contract-impact "$@" > "$TMP/impact.log" 2>&1; echo $?; }
 preview_has() { grep -q -- "$1" "$TMP/impact.log"; }
 restore_rv; sum0="$(state_sum)"
@@ -375,6 +390,7 @@ pass "R18h: 형식이 깨진 초안 — 진단을 보이고 확산·unit 영향�
 # ===== R10: 미결속 USER_DECISION(전역 입력) 추가 → 영향 없음으로 넘어가지 않고 모델 0회 =====
 restore_rv
 decision UD-001 '공통 오류 응답 형식은?' '기존 형식 유지'
+gate_apply R10
 [ "$(statuses)" = "01=IMPACT_REQUIRED 02=IMPACT_REQUIRED 03=IMPACT_REQUIRED 04=IMPACT_REQUIRED" ] || fail "R10: 미결속 USER_DECISION 이 완료 unit 을 IMPACT_REQUIRED 로 만들지 않음: $(statuses)"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_CONTRACT_IMPACT_REQUIRED ] && [ ! -s "$MOCK_LOG" ] || { tail -20 "$TMP/run.log"; fail "R10: 전역 결정 변경이 0회 중단이 아님 (rc $rc/$(reason)): $(paste -sd'|' "$MOCK_LOG")"; }
@@ -389,6 +405,7 @@ rc="$(run_runner)"
 impact '["04-unit"]' '["01-unit","02-unit","03-unit"]'
 fp01="$(done_fp 01)"
 decision UD-002 '공통 로그 형식은?' 'JSON 한 줄'
+gate_apply R10e
 rc="$(run_runner --new-review-attempt)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_CONTRACT_IMPACT_REQUIRED ] && [ ! -s "$MOCK_LOG" ] || { tail -20 "$TMP/run.log"; fail "R10e: 확정 뒤 계약이 바뀌었는데 옛 확정이 적용됐거나 모델이 호출됨 (rc $rc/$(reason))"; }
 [ -f .agent-work/unit-contract-impact.json ] && ! ls .agent-work/unit-contract-impact.used.*.json >/dev/null 2>&1 && [ "$(done_fp 01)" = "$fp01" ] || fail "R10e: 지문이 다른 확정 파일이 소비됐거나 완료 체크포인트가 갱신됨"

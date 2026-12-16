@@ -17,6 +17,14 @@
 - 새 결정을 `decisions.jsonl` 에 직접 append 할 때(`exit-states-resume.md` 의 "사용자 답 기록")는 먼저 원장을 다시 읽는다(러너가 DISPOSITION 을 추가할 수 있다).
 - 가드 동작을 바꾸면 `tests/smoke-bash-guard.sh`(커밋·푸시·저장소 결속·삭제·원복·플래그 소모)와 `tests/install-smoke.sh` 의 훅 항목(프로젝트에 둔 삭제·대기 가드, codex `worker_guard.sh`)으로 회귀를 확인한다.
 
+- 워커 진입 뒤 계약 변경은 러너가 수용 전에 계획으로 멈춘다(`CONTRACT_CHANGE_*`). 계획 ID 는 변경 대상의 식별자이지 승인 증거가 아니다 — 사용자에게 계획을 보이고 승인받은 뒤에만 `.claude/ALLOW_CONTRACT_CHANGE` 에 그 ID 를 쓰고 `--contract-change-apply` 를 실행한다. 계획 파일을 고쳐 조치를 바꾸면 적용이 거부된다.
+- DOC_GAP 범위 확장을 적용한 뒤 gap 체크포인트를 옮기면 완료 unit 이 다시 돈다(`CHECKPOINT_MISSING` 으로 멈춘다). pending gap 을 닫을 때는 파일을 옮기지 말고 `--supersede-doc-gap <피처:gap event_id:체크포인트 sha>` 를 쓴다(대상은 `--contract-impact` 가 보여 준다).
+- gap 답 대기 중이라도 그 gap 의 key·`link.kind` 와 다른 답 모양 줄은 답이 아니라 새 결정이다(`CONTRACT_CHANGE_*` 로 멈춘다). 답은 `--record-decision` 으로 기록한다.
+- DONE 피처의 계약은 바꾸지 않는다(`CONTRACT_CHANGE_BLOCKED`/`FEATURE_FINISHED`). 변경은 새 피처로 한다.
+- `pre_bash_guard.sh` 의 계약 변경 승인 가드도 명령 문자열을 그대로 본다. `rg -- '--contract-change-apply' README.md` 처럼 옵션 이름을 찾기만 하는 명령도 대상 없는 적용으로 막힌다. 실행 경로(러너·launcher·`feature-skill exec`)로 좁히면 우회로가 생기므로 넓게 막는다 — 옵션 이름 검색은 `rg -- 'contract-change-apply'` 처럼 앞의 `--` 를 빼고 한다.
+- 프로젝트의 `.claude/hooks/pre_bash_guard.sh` 는 프로젝트 소유 파일이라 업데이트가 바꾸지 않는다. settings.json 의 matcher 만 맞추면 이전 훅이 그대로 돈다. `feature-skill status` 가 능력 표식(`# feature-skill-capability: …`)이 없는 훅을 불일치로 알리고, `feature-skill init` 은 배포본 그대로였던 이전 훅만 갱신한다(고친 훅은 병합 안내만). 링크인 훅 파일과 `.claude/hooks` 가 링크를 지나 프로젝트 밖(공유 폴더)을 가리키는 훅은 init 이 만들거나 바꾸지 않는다 — status 안내대로 직접 병합한다. 존재·실행 권한 검사는 능력 표식이 있는 훅(지금은 `pre_bash_guard.sh`)만 한다.
+- 승인된 계약 변경이 lock 을 재확정하면(RELOCK_PROJECTION) 그 전·후 manifest 지문이 `contract-change/applied/<계획 ID>/manifests-rebase.json` 에 남고, 범위 확장 사슬 검사는 그 기록을 따라 앞 확장의 승인 지문과 새 체크포인트를 잇는다. 이 기록이나 `applied.jsonl` 의 그 줄을 지우면 확장이 붙은 답이 거부된다. 확장이 걸린 unit 의 id 를 바꾸거나 없애는 변경은 계획(초안)과 디자이너 candidate 판정이 `SCOPE_EXTENSION_UNATTRIBUTED` 로 수용 전에 막는다. 두 lock 이 보관된 재확정 창에서도 확장 귀속은 lock 유무와 무관하게 검사한다. 승인 하나에 여러 unit 이 들어 있으면 승계가 승인 단위라 같은 승인의 다른 완료 unit 확장까지 잃기 때문이다. id 변경 승계는 지원하지 않으니 id 를 유지하고 범위만 바꾼다.
+
 ## 2. 설정과 설치
 
 - 프로젝트 설정 `config.sh` 는 사용자 편집 파일이라 어떤 관리 명령도 고치지 않는다(`init` 은 없을 때만 만든다). 헬퍼나 판정 로직은 `config.sh` 가 아니라 `scripts/` 나 브리지에 둔다. 그래야 모든 프로젝트의 새 피처가 `feature-skill update` 한 번으로 받는다.

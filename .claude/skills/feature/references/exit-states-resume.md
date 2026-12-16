@@ -163,7 +163,7 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 
 사용자 답을 기다리는 동안(또는 review-gap 워커 호출 직전, 또는 완료 기록된 review-gap 워커 결과를 재사용하려는데 현재 tree 가 그 after tree 와 다름, 또는 REVIEW_PENDING 재개인데 리뷰가 아직 진행되지 않은 상태에서 tree 가 그 after tree 와 다름
 — 리뷰 루프가 이미 진행됐으면(수정자 등) tree 는 `review-impl.json` 의 지문이 판정한다, 또는 해결된 미결정을 전달하는 unit 워커 재개 턴 직전) source worktree 가 DOC_GAP 발생 시점 tree 와 달라짐. 기존 리뷰·워커 결과를 조용히 재사용하지 않고 멈춘다(자동 restore 없음).
-`.agent-work` 의 원장·정본 변경은 source 변경이 아니다. 사용자가 ① 그 tree 로 명시적으로 되돌리고 재실행하거나 ② 변경을 유지하려면 `doc-gap-resume.json` 을 치우고 재실행(새 리뷰 필요 — 이때 impl 지문이 stale 이면 impl 재합의를 거친다)
+`.agent-work` 의 원장·정본 변경은 source 변경이 아니다. 사용자가 ① 그 tree 로 명시적으로 되돌리고 재실행하거나 ② 변경을 유지하려면 사용자 승인 뒤 `--supersede-doc-gap <대상>`(detail 이 그대로 보인다 — `--contract-impact` 로도 확인)으로 체크포인트를 닫고 재실행한다(새 리뷰 필요 — 이때 impl 지문이 stale 이면 impl 재합의를 거친다). `doc-gap-resume.json` 을 옮기지 않는다 — 적용된 범위 확장이 있으면 그 근거가 사라져 다음 실행이 `CHECKPOINT_MISSING` 으로 되돌리라고 한다
 
 ### `CONTRACT_DRAFT_INVALID` — exit 3 `NEED_DOCS`
 
@@ -220,6 +220,152 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 - 디자이너 candidate 면 candidate·disposition 파일과 그 옆의 기록(`reviews/designer-candidate-<target>-round-NN.preflight.json`)이 남아 있다. 세 파일을 고치지 않고 원인만 고친 뒤 재실행하면 **디자이너를 다시 부르지 않고** 그 candidate 의 수용부터 한다. 정본·candidate·disposition 중 하나라도 바뀌면 디자이너부터 다시 돈다.
 
 하지 않는 것: 사용자 지시 없이 `CONTRACT_PREFLIGHT_CMD` 를 비우기, 결과 JSON·`contract-preflight/`·preflight 기록을 고쳐서 넘기기.
+
+### `CONTRACT_CHANGE_APPROVAL_REQUIRED` / `CONTRACT_CHANGE_UNKNOWN` — exit 2 `NEED_USER`
+
+보호 상태(워커 진입·처리 중인 native 요청·DONE)에서 변경 후보가 들어왔다. 러너는 원장 동기화·초안 수용 **전에** 변경 계획을 계산하고 멈췄다. 모델 호출은 0회다. 계획은 `.agent-work/contract-change/plans/<계획 ID>.json` 에 있다.
+
+- 변경 후보는 둘이다.
+  - 미수용 초안 `contract-draft.toon`.
+  - 원장 ledger 뒤에 직접 붙인 `USER_DECISION` 줄.
+- 다음은 후보가 아니다. 기존 경로가 판정한다.
+  - 지금 기다리는 질문의 답 줄. 그 이벤트를 기록한 뒤(체크포인트의 `journal_lines` 뒤)에 붙었고, 질문의 key·`link.kind`·scope 가 같아야 한다.
+    - DOC_GAP: 단계가 `WAITING_USER` 이거나, 수리로 고정한 지문(`WORKER_PENDING`·`REVIEW_PENDING`)이 지금도 유효해야 한다. 고정 뒤 붙인 줄은 새 결정이다.
+    - 합의 에스컬레이션: 그 target 이 `WAITING_USER` 이고, key 가 그 에스컬레이션의 issue id 다.
+  - 답 대기(`WAITING_USER`) 중 gap key 에 결속된 DEC 초안. 결속은 수용 함수의 ownership 검사(gap 기록 때 정본 대비 현재 gap key 의 DEC 추가·수정만)가 본다. 그 밖의 변경이 섞인 초안은 거부되고, 함께 붙인 새 결정은 결정만의 계획으로 멈춘다.
+- 다른 key·kind 의 답 모양 줄, 대기 단계가 끝난 뒤의 줄은 대기 중이라도 새 결정 후보다.
+- gap 이 대기 중일 때 그 gap 에 결속되지 않은 DEC 를 고친 초안은 기존 수용 검사가 거부한다(`CONTRACT_DRAFT_INVALID`, `OWNERSHIP_DOC_GAP`). 그런 변경이 필요하면 먼저 `--supersede-doc-gap <대상>` 으로 gap 을 닫고(사용자 승인) 다시 초안을 낸다.
+- 정본·원장 ledger·체크포인트·요청·작업 트리는 그대로다.
+- 계획은 기존 판정 함수로 계산한다. 담는 항목:
+  - 무효가 되는 합의, 리뷰 재승인
+  - 다시 도는 완료 unit 과 진행 중 unit
+  - 첫 재실행 뒤의 완료 unit 사슬. 기존 `UNIT_CHECKPOINT_CHAIN_STALE` 정책이 적용된다.
+  - 영향을 증명할 수 없는 unit(`UNKNOWN`)
+  - 변경 전부터 유효하지 않던 완료 unit
+  - projection lock 재확정, native 요청 조치, 예정 모델 호출
+  - 대기 중인 DOC_GAP 체크포인트를 닫는 조치(`SUPERSEDE_DOC_GAP`). 지문이 고정된 gap(`WORKER_PENDING`·`REVIEW_PENDING`)이나 답이 아닌 변경이 온 `WAITING_USER` gap 위의 변경을 승인하면 그 gap 은 밑바탕이 바뀌어 재개할 수 없다. 적용이 그 체크포인트(대상 문자열 — 피처:event_id:체크포인트 sha)를 SUPERSEDED 로 닫고, 다음 실행은 impl 재합의부터다. 이 조치가 없는 계획을 적용한 뒤 gap 사유로 멈추면 계획 이후 체크포인트가 바뀐 것이다.
+  - 토큰·시간은 `UNKNOWN` 으로 둔다.
+- 오케스트레이터는 detail 의 계획 요약을 사용자에게 **그대로** 보이고 승인 여부를 묻는다. `--contract-impact` 로 다시 봐도 된다. 비용을 줄여 말하거나 '영향 없음'으로 바꾸지 않는다.
+- 사용자가 승인한 경우:
+  1. `printf '%s\n' <계획 ID 전체> > .claude/ALLOW_CONTRACT_CHANGE` 로 1회용 승인 플래그를 만든다. `pre_bash_guard.sh` 가 플래그 내용과 명령의 계획 ID 가 같을 때만 한 번 통과시킨다.
+  2. 출력된 `bash <스킬>/scripts/feature-run.sh --feature <id> --contract-change-apply <계획 ID>` 를 실행한다.
+  3. 적용 명령은 같은 계산을 다시 하고, ID 가 같을 때만 적용한다(모델 0회). 적용 전 멈춤·보관은 run-state 의 누적 재시도 횟수와 stage 힌트를 바꾸지 않는다. 실제 수용 경로와 프로젝트 preflight 로 초안을 수용하고 원장을 ledger 한다. 승인된 조치도 수행한다: 미전송 PREPARED 요청을 보존한 채 폐기하고, lock 을 보관한다.
+  4. 그다음 옵션 없는 일반 실행이 기존 재합의·unit 재실행·리뷰 게이트로 진행한다. `UNKNOWN` unit 은 적용 뒤 기존 `UNIT_CONTRACT_IMPACT_REQUIRED` 확정을 따로 받는다.
+- 사용자가 거절한 경우: 초안을 고치거나 `--contract-change-hold` 로 후보를 보관한다. 원장 기존 줄은 건드리지 않는다.
+- 사용자에게 묻지 않고 플래그를 만들거나 적용 명령을 실행하지 않는다. 승인 플래그는 Claude Code 도구 경로의 경계일 뿐이다. 같은 OS 계정의 프로그램이 러너를 직접 실행하는 것까지 막는 보안 경계는 아니다.
+- 러너 권위 파일(`.agent-work` 의 정본·`contract-state.json`·합의·gap·에스컬레이션 체크포인트·lock·projection·`run-state.json`·`units/`·`native-agent/`·`contract-change/`)은 Edit·Write·MultiEdit·NotebookEdit 로 고치지 못한다. `pre_bash_guard.sh` 가 그 도구들의 PreToolUse 에서도 돈다. 셸 리디렉션 같은 다른 경로의 변경은 러너가 수용 때 정본 sha·ledger prefix·체크포인트 지문으로 잡아 멈춘다(`CONTRACT_TAMPERED`·`DECISION_JOURNAL_TAMPERED`·`CHECKPOINT_MISSING`).
+
+### `DESIGNER_CANDIDATE_APPROVAL_REQUIRED` — exit 2 `NEED_USER`
+
+워커가 진입한 뒤의 재합의(보통 승인된 계약 변경을 적용한 뒤)에서 디자이너 candidate 가 지금 유효한 완료 unit·진행 중 워커 계약·실행 lock 을 새로 무효화한다. 러너는 candidate 를 수용하지 않았다. 정본·원장·완료 기록은 그대로다.
+
+- 이미 무효인 unit(승인된 변경이 예고한 재실행)만 건드리는 candidate 는 이 사유 없이 그대로 수용된다.
+- candidate 는 계약 초안(`contract-draft.toon`)으로 옮겨졌다. disposition 은 원장에 붙지 않고 `reviews/` 에 남는다. 이미 초안이 있으면 옮기지 않고, detail 이 그 사실을 적는다.
+- 다음 옵션 없는 일반 실행은 그 초안의 계약 변경 계획(`CONTRACT_CHANGE_*`)으로 멈춘다(모델 0회). 아래 절차대로 계획을 사용자에게 그대로 보이고 승인받아 `--contract-change-apply` 로 적용한다.
+- 사용자가 거절하면 `--contract-change-hold` 로 초안을 보관한다. 그 뒤 재실행은 같은 검증자 리뷰로 디자이너를 다시 부른다(유료).
+
+### `CONTRACT_CHANGE_BLOCKED` — exit 2 `NEED_USER`
+
+변경 후보를 지금 적용할 수 없다. 정본·원장·요청·작업 트리는 그대로이고 모델 호출은 0회다. 적용 명령도 거부된다. detail 의 `[차단]` 코드대로 처리한다.
+
+- `NATIVE_REQUEST_ACTIVE`: native 요청이 `DISPATCHING`·`DISPATCHED`·`RESULT_READY` 다. 그 요청은 지금 계약으로 만들어졌으므로, 결과를 새 계약에 귀속하지 않는다.
+  1. `--contract-change-hold` 로 후보를 `contract-change/held/<시각>/` 에 보관한다. 초안과 ledger 뒤 원장 줄이 함께 옮겨지고, ledger 앞부분은 그대로다.
+  2. 일반 실행으로 결과를 처리한다. `DISPATCHING` 은 `references/native-agent.md` 의 기존 복구 절차를 따른다.
+  3. 보관 결과(detail)가 보인 `--contract-change-restore <보관본>` 으로 되돌린다. 파일을 손으로 옮기거나 원장에 붙이지 않는다. 러너 락 안에서 보관 뒤 ledger·원장이 그대로이고 활성 초안·기준 sha 가 없을 때만 초안·기준 sha·원장 끝 줄을 함께 되돌린다. 2단계에서 새 결정을 기록했거나 새 초안을 만들었으면 아무것도 바꾸지 않고 거부한다. 그때는 보관본의 변경이 아직 필요한지 사용자와 확인하고, 필요하면 지금 초안·결정으로 새로 옮긴다(보관한 결정 ID 를 다시 매기지 않는다). 한 보관본은 한 번만 복원된다. 그 뒤 다시 계획한다.
+  - 요청을 자동으로 버리거나 다시 보내지 않는다.
+- `NATIVE_REQUEST_TREE_CHANGED`: 미전송 요청의 호출 전 tree 와 지금 작업 트리가 다르다. 기존 `discard` 와 같은 조건으로 폐기하지 않는다. 변경을 확인·정리한 뒤 다시 계획한다.
+- `RECOVERY_ACTIVE`: 비파괴 복구(`.agent-work/recovery/active.json`)가 진행 중이다. 복구를 끝내거나 중단한 뒤 다시 계획한다.
+- `SCOPE_EXTENSION_EVIDENCE_MISSING`: 원장의 DOC_GAP 범위 확장이 이미 lock 에 들어가 있는데, 그 근거가 gap 체크포인트에 없다. 아래 `CHECKPOINT_MISSING` 과 같게 처리한다.
+- `SCOPE_EXTENSION_UNATTRIBUTED`: 후보 계약에서 적용된 DOC_GAP 범위 확장이 같은 unit·경로에 귀속되지 않는다(확장이 걸린 unit 의 id 변경·삭제). 그대로 두면 다음 gap 기록이 그 승인 전체를 승계하지 못해 같은 승인의 다른 완료 unit 확장 근거까지 잃는다. 확장이 걸린 unit 의 id 는 유지하고 범위만 바꾸는 초안으로 고친다. id 변경은 지원하지 않는다. lock 재확정으로 두 lock 이 보관된 뒤에도 같다. 워커 진입 뒤 디자이너 candidate 가 같은 변경을 하면 `DESIGNER_CANDIDATE_REJECTED` 로 멈추고(정본·원장 불변, 초안으로 넘기지 않는다) 재실행 때 디자이너가 이 진단을 받는다.
+- `NATIVE_REQUEST_STATE_UNKNOWN`: 요청 state 를 판정할 수 없다. 요청 파일을 사용자와 확인한다.
+- `FEATURE_FINISHED`: 피처가 이미 끝났다(run-state `DONE`·`USER_ACCEPTED_UNAPPROVED`). 끝난 피처를 재합의·재검증으로 되돌리는 재개 경로는 없으므로 이 피처에서는 계약을 바꾸지 않는다. 후보는 `--contract-change-hold` 로 보관하고, 변경은 `--new` 로 새 피처에서 한다.
+
+### `CONTRACT_CHANGE_PLAN_STALE` / `CONTRACT_CHANGE_NOT_APPLICABLE` / `CONTRACT_CHANGE_PLAN_UNKNOWN` — exit 2 `NEED_USER`
+
+`--contract-change-apply` 가 아무것도 바꾸지 않고 거부됐다.
+
+- `CONTRACT_CHANGE_PLAN_STALE`: 다음 셋 중 하나다. 승인을 새 계획으로 옮기지 않는다. detail 의 새 계획을 사용자에게 다시 보이고 다시 승인받는다.
+  - 승인 뒤 후보·원장·체크포인트·lock·요청 state·작업 트리·실제 Git index(staged 상태)·HEAD·검사 설정(`CONTRACT_PREFLIGHT_*`·검사 명령·정책 경로) 가운데 하나가 바뀌어, 다시 계산한 계획 ID 가 다르다. 로그·메모(`notes.md`)·시각·run-state 는 ID 에 들어가지 않는다.
+  - ID 를 확인한 뒤 원장·초안·기준 sha 가 바뀌었다. 적용은 그것들을 `contract-change/txn-input/` 에 고정하고(초안은 옮긴다) 계획의 지문과 대조한 뒤 그 사본만 수용한다.
+  - 보관된 계획 파일 내용이 그 ID 와 맞지 않는다.
+  - 요청 폐기 직전 조건(호출 전 tree·`PREPARED`·pending 포인터가 그 요청의 고정 경로 `native-agent/requests/<요청 ID>.json` 을 가리키는 온전한 객체 하나)이 깨졌다. 같은 ID 의 다른 파일을 가리키거나 뒤에 쓰레기가 붙은 pending 은 따라가지 않는다.
+- `CONTRACT_CHANGE_NOT_APPLICABLE`: 계획 판정이 승인 대상이 아니다.
+  - `BLOCKED` 면 적용할 수 없다.
+  - `NO_EFFECT`·`SAFE` 면 승인이 필요 없고, 일반 실행이 기존 경로로 수용한다.
+- `CONTRACT_CHANGE_PLAN_UNKNOWN`: 그 ID 의 계획 파일이 없다. 일반 실행이나 `--contract-impact` 가 보인 ID 전체를 쓴다.
+
+`--contract-impact --json` 의 판정: 후보가 없으면 `NO_CANDIDATE`, 거부되는 초안만 있으면 `DEFER`(`defer_reason` `DRAFT_REJECTED` — 일반 실행은 `CONTRACT_DRAFT_INVALID`), 거부되는 초안과 새 결정이 함께면 결정만의 계획에 `draft_rejected` 가 붙는다(계획 ID 는 게이트와 같다). 끝나지 않은 적용·보관·복원 기록이 있으면 `INTERRUPTED`(`reason` `CONTRACT_CHANGE_INTERRUPTED`, exit 2)다. 미리 보기는 그 중간 상태로 계획하지 않고 복구도 하지 않는다. 일반 실행이 G0 에서 기록대로 마저 한 뒤 다시 본다.
+
+### `CONTRACT_CHANGE_INTERRUPTED` — exit 2 `NEED_USER`
+
+적용 트랜잭션 기록(`.agent-work/contract-change/txn.json`)이나 보관 기록(`contract-change/hold.json`)·복원 기록(`contract-change/restore.json`)이 남아 있는데, 기록만으로 앞뒤를 정할 수 없다.
+
+다음 실행은 보통 기록만으로 복구한다. 적용은 (정본 sha, ledger) 쌍으로 판정한다. 기록에는 적용 전 ledger(`ledger_before`)와 적용 뒤 ledger(`ledger_after`)가 있다. 정본이 그대로인 적용(내용이 같은 초안 + 새 결정)도 ledger 로 가린다.
+
+- (적용 전 정본, 적용 전 ledger): 되돌린다. 보류한 요청을 `PREPARED` 로, 고정한 초안과 기준 sha 를 함께 제자리로 되돌리고(그 자리에 새 초안이 있으면 둘 다 입력 사본에 남긴다) 기록을 `aborted-*` 로 옮긴다.
+- (후보 정본, 적용 뒤 ledger): 커밋됐다. 남은 단계를 한 번만 마저 한다(재확정 기록, lock 보관, 요청 `ABANDONED`, DOC_GAP 닫기, 계획·입력 사본 보관, `applied.jsonl`). lock 재확정 기록(`manifests-rebase.json`)은 트랜잭션에 고정한 적용 전 지문과 같은 온전한 객체 하나일 때만 그대로 둔다. 형식만 맞거나 뒤에 다른 내용이 붙었으면 그 값으로 다시 쓴다.
+- (후보 정본, 적용 전 ledger): 정본만 바뀌었다. 고정한 원장 사본으로 ledger 를 마저 쓴다. 라이브 원장의 앞부분이 사본과 다르면 멈춘다.
+- 보관: 원장이 기록 때 그대로면 원장에서 보관본의 원장 줄 사본을 다시 떠 기록의 지문과 대조한 뒤 잘라 낸다. 이미 잘렸으면 사본이 지문과 같을 때만 넘어가고, 사본이 없거나 다르면 멈춘다. 그다음 지문이 같은 초안·기준 sha 를 옮긴다.
+- 복원: 보관본 복원(`--contract-change-restore`)이 중단됐으면 일반 실행도 계획 전에 기록대로 마저 한다(원장 덧붙임·초안·기준 sha 이동). 보관 뒤 생긴 변경이나 보관본 변조로 마저 할 수 없으면 멈춘다.
+- 적용 기록의 단계가 `DONE` 이면 완료 기록까지 쓰고 마커 보관 이동만 남았다. 다음 실행이 같은 완료 대조를 다시 거친 뒤 마저 옮긴다. `applied.jsonl` 은 다시 쓰지 않는다 — 이 계획의 줄이 없으면 멈춘다.
+
+적용 기록은 어느 단계보다 먼저 승인 계획(계획 ID 의 내용 그대로인 `plans/<ID>.json` 또는 `applied/<ID>/plan.json`)과 대조한다. 기록의 `request_id`·`doc_gap_target`·`relock` 은 계획의 요청 폐기·DOC_GAP 닫기·lock 재확정 조치와, 정본 지문·`draft`·`inputs` 는 계획의 결속과, `input_dir` 는 고정 입력 경로(`contract-change/txn-input`)와 같아야 하고, `request_path` 는 그 요청의 고정 경로여야 한다. 커밋된 lock 재확정이면 `manifests_before`·`relock_locks` 도 있어야 한다. 키가 없는 것과 명시적인 `null`(조치 없음)은 다르다. 하나라도 다르거나 승인 계획이 없으면 아무 단계도 하지 않고 이 사유로 멈춘다. 다른 필드를 detail 이 말하고, 기록을 승인 계획의 값으로 되돌리면 다음 실행이 마저 한다. 요청을 바꾸는 단계(보류·폐기·보류 해제)는 활성 pending 을 따라가지 않는다. 기록의 요청 경로를 쓰고, pending 이 그 요청·그 경로를 가리키는 온전한 객체일 때만(요청 락 밖과 안에서 모두) 바꾼다. 아니면 요청과 pending 을 그대로 두고 완료 대조가 멈춘다.
+
+`--contract-change-apply` 는 아무것도 바꾸기 전에 적용 이력(`contract-change/applied.jsonl`)을 한 번 떠서 확정한다. 줄바꿈으로 끝나는 온전한 JSON 객체 줄의 모음이 아니거나 이 계획의 줄이 이미 있으면 적용을 시작하지 않고 이 사유로 멈춘다(정본·ledger·요청·초안·이력 불변). 앞선 적용의 끊긴 쓰기일 수 있으니 이력을 사용자와 확인한다. 이력을 읽지 못하면 환경 오류다. 적용 기록은 복구가 받는 형식(위 필드와 지문 형식)일 때만 설치한다.
+
+네 트랜잭션 모두 순서가 같다. 완료 증거를 기록과 대조하고, 완료 기록을 남긴 뒤, 활성 기록(마커)을 치운다. 대조가 어긋나면 마커를 남기고 완료 기록을 쓰지 않은 채 이 사유로 멈춘다. detail 이 어긋난 파일·상태와 경로를 말한다.
+
+기록의 지문 `MISSING` 은 대조를 건너뛰라는 뜻이 아니다. 그 경로에 파일이 없어야 한다는 뜻이다. 보관 때 없던 초안·기준 sha 가 생겼으면 완료가 아니다.
+
+권위 기록은 온전한 JSON 객체 하나일 때만 읽는다. 트랜잭션·보관·복원 기록, 계획 사본, 체크포인트, native 요청과 pending, 완료 표시, `applied.jsonl` 의 각 줄이 여기에 든다. 뒤에 쓰레기가 붙었거나, 두 번째 값이 있거나, 쓰다 끊긴 줄이 있거나, 판정에 쓰는 필드의 형식이 다르면 완료가 아니다. 활성 기록(마커)이 그렇게 손상됐으면 기록만으로 앞뒤를 정할 수 없어 이 사유로 멈춘다.
+
+기록을 바꾸는 쓰기는 임시 파일에 쓰고, 그 내용을 기대값과 대조한 뒤에만 교체한다. 기대값은 원장이면 기록의 지문, `applied.jsonl` 이면 적용 전 이력 그대로에 이 계획의 줄 하나를 더한 것, 계획 사본이면 계획 ID, 체크포인트 사본이면 승인 대상 지문이다. 읽기나 복사가 실패하면 있던 기록을 그대로 두고 오류로 끝난다. 다음 실행이 같은 단계를 다시 한다.
+
+- **보관**: `hold.json` → `held/<시각>/hold.json`
+  - 완료 대조: ledger 가 보관 때 그대로, 원장이 ledger 의 줄 그대로(보관한 후보 모양과 무관), 보관본의 원장 줄 사본·초안·기준 sha 가 기록 지문, 기록에 없는 보관본
+    파일 없음, 활성 경로에 초안·기준 sha 가 없음(결정만 보관했어도 같다. 보관 때와 다르거나 보관 뒤 생긴 초안은 옮기지 않고 멈춘다). 초안 없이 기준 sha 만 있으면 보관을
+    시작하지 않는다. 원장 줄 사본을 다시 뜨거나 원장을 자를 때는 임시 파일이 기록 지문과 같을 때만 바꾼다
+- **복원**: `restore.json` → `held/<시각>/restored.json`
+  - 완료 대조: ledger 가 보관 때 그대로, 원장이 보관 전 전체, 초안·기준 sha 가 보관 때 상태(보관 때 없었으면 지금도 없음)이고 보관본에서 빠짐. 원장은 붙인 결과가 보관 전
+    전체 지문과 같을 때만 바꾼다. 완료 표시(`restored.json`)는 그 보관본 경로와 보관 기록 지문(`hold_sha256`)을 가진 객체다. 완료 표시만 있고 마커가 남았으면
+    다시 대조하고, 표시가 온전하지 않으면 대조를 마친 뒤 다시 쓴다. 마커 없이 표시만 손상됐으면 복원했는지 확정할 수 없어 다시 붙이지 않는다
+- **적용 완료**: `txn.json`(COMMITTED → 완료 기록 뒤 DONE) → `applied.jsonl` 줄 + `applied/<ID>/txn.json`
+  - 완료 대조: 기록의 조치가 승인 계획과 같음(어느 단계보다 먼저), 승인 계획 사본이 계획 ID 의 JSON 객체 하나, 정본이 후보, ledger 가 `ledger_after`, 활성
+    원장의 앞 줄이 `ledger_after` 지문, 수용 marker 없음, 요청이 이 계획의 `ABANDONED`(`superseded_by_plan`)이고 그 pending 이 보관됨,
+    재확정 기록, 보관한 lock 지문과 활성 lock 없음, 입력 원장 사본 지문, DOC_GAP 체크포인트가 닫기 전 사본(`applied/<ID>/doc-gap-before.json`,
+    승인 대상 지문)과 내용이 같고 이 계획의 사유로 닫힘, `applied.jsonl` 이 온전한 JSON 줄의 모음이고 적용 전 이력(기록의 `applied_before` 줄 수·지문)이
+    바이트 그대로 앞에 있으며 그 뒤에 이 계획의 줄 하나만 있음(DONE 이면 그 줄이 이미 있어야 한다). 요청 종결은 기록에 고정한 요청 파일이 그 요청의 이 계획 `ABANDONED`
+    이고 보관한 pending 이 그 요청 파일 경로를 가리킨다
+- **되돌림**: `txn.json`(PREPARED) → `aborted-<ID>-<시각>.json`
+  - 완료 대조: 기록의 조치가 승인 계획과 같음(어느 단계보다 먼저 — 보류한 요청을 놓치지 않는다), 정본이 적용 전, ledger 가 `ledger_before`, 활성 원장의 앞 줄이
+    `ledger_before` 지문, 수용 marker 없음, 요청이 `PREPARED` 이고 pending 포인터가 그 요청 파일을 가리킴. 훅이 dispatch 를 시작한
+    상태(`DISPATCHING`·`DISPATCHED`·`RESULT_READY`)는 이 계획이 보류하지 않았거나 보류를 푼 기록이 있고 포인터가 남았을 때만 받는다. 보류 그대로, 종결,
+    알 수 없는 상태, 포인터 없는 진행 상태는 멈춘다. 고정한 초안과 기준 sha 가 한곳에 함께(제자리 또는 입력 사본). 활성 경로로는 고정 기록과 지문이 같은 초안·기준 sha 만
+    옮긴다. 고정한 초안이 없었으면 아무것도 옮기지 않고, 입력 사본에도 없어야 한다
+
+적용 기록이 위 세 쌍 어느 쪽도 아니면 기록의 `base_canonical_sha256`·`candidate_canonical_sha256`·`ledger_before`·`ledger_after` 와 지금 상태를 사용자와 대조하고, 둘 중 하나로 되돌린 뒤 재실행한다. 완료 대조로 멈췄으면 정본을 건드리지 않는다. detail 이 말하는 파일을 그 내용·상태로 그 경로에 되돌리면 다음 실행이 마저 한다. 자동 원복은 없다. 이전 형식(ledger 결속 없는 `version` 1) 기록도 자동으로 판정하지 않는다. `--contract-change-hold`·`--contract-change-restore` 가 시작한 뒤 멈추면 그 명령도 `[FAIL]` 이 아니라 이 사유로 끝난다(기록이 남는다).
+
+승인된 lock 재확정 기록(`contract-change/applied/<계획 ID>/manifests-rebase.json`)이 비었거나 형식이 다를 때도 이 사유로 멈춘다. 이 기록은 범위 확장 사슬의 근거라 답 수리·워커 진입 전에 확인한다.
+
+- 적용이 커밋된 뒤 기록을 쓰다 중단됐으면 다음 실행이 트랜잭션에 고정한 적용 전 지문(`manifests_before`)으로 다시 쓴다. 이 경우는 멈추지 않는다.
+- 트랜잭션이 이미 보관됐거나 지문이 없어 확정할 수 없으면 추정값으로 채우지 않는다. `applied/<계획 ID>/txn.json` 의 `manifests_before` 와 기록을 사용자와 대조해 바로잡은 뒤 재실행한다.
+
+### `CHECKPOINT_MISSING` — exit 2 `NEED_USER`
+
+러너가 만든 체크포인트가 사라져 완료 작업이 기대는 증거가 끊겼다. 최초 실행으로 보지 않는다(모델 0회, 상태 불변). 경우는 둘이다:
+
+- **적용된 범위 확장의 근거 유실.** 원장의 DOC_GAP 범위 확장 경로가 이미 lock 에 들어가 완료 unit 의 범위가 됐는데, gap 체크포인트에 그 근거가 없다.
+  - 이대로 진행하면 실행 projection 에서 그 경로가 빠져 완료 unit 이 다시 실행된다.
+  - 옮긴 체크포인트를 같은 경로로 되돌린 뒤 재실행한다.
+- **impl 합의 체크포인트 없음.** 워커 진입 lock 이 있는데 `consensus-impl.json`·`user-escalation-resume-impl.json` 이 둘 다 없다. 옮긴 파일을 되돌린다.
+
+확장이 없는 gap 체크포인트를 치우는 명시 재시작은 이 사유에 걸리지 않는다. 그 뒤 붙이는 결정·초안은 위 계약 변경 게이트를 지난다.
+
+pending gap 을 파일 이동 없이 닫으려면 `--supersede-doc-gap <대상>` 을 쓴다. 이 명령은 SUPERSEDED 로 닫고 gap·적용된 확장 기록을 보존한다.
+
+- 대상은 체크포인트 하나다: `<피처 id>:<gap event_id>:<doc-gap-resume.json sha256>`. `--contract-impact` 가 대기 중인 체크포인트의 대상과 명령을 보여 준다.
+- 사용자 승인 뒤 그 대상 문자열을 `.claude/ALLOW_CONTRACT_CHANGE` 에 쓴다(1회용). 훅은 플래그와 명령의 대상이 같은지를, 러너는 대상이 지금 체크포인트와 같은지를 본다. 다른 피처·다른 gap 이벤트·승인 뒤 바뀐 체크포인트는 거부된다. 한 명령에 닫기를 두 번 넣어도 막힌다.
+- 처리 중인 native 요청이 있으면 거부된다.
 
 ### `UNIT_TEST_COMMAND_INVALID` — exit 2 `NEED_USER`
 
@@ -324,7 +470,7 @@ unit 완료 확정 직전 또는 review/verify/DONE 진입 직전에, 완료 체
 - 고치기 전·고친 뒤 재실행 전: `feature-run.sh --feature <id> --contract-impact` 로 확인한다(모델·검사 명령 0회, run-state·체크포인트·합의 지문 불변 — 파일 시스템 전체가 불변인 것은 아니다: 계약 렌더링 파생물 `.agent-work/.unit-contract/` 를 갱신하고 `live.log` 에 출력을 덧붙이며 실행 동안 러너 락을 잡는다). 지금 정본·원장 상태로 재실행하면 어느 합의가 무효가 되고 어느 unit 이 다시 실행되는지(바뀐 레코드·되돌릴 원래 값·뒤 unit 사슬), 진행된 unit 의 closure 라 고치면 안 되는 레코드가 무엇인지 출력한다. 러너의 판정을 그대로 보여 줄 뿐 의미가 같은 변경인지는 판단하지 않는다. 기존 worktree 를 찾아 검증만 한다 — 부트스트랩하지 않고 누락된 안전 게이트 설정(`.codex`·`.claude/settings.json`·`.claude/hooks`)도 복사하지 않으며(`[주의]` 로 보고만), 실패해도 run-state 를 쓰지 않는다. run-state 가 이미 `DONE` 이면 일반 재실행은 합의·unit 을 다시 보지 않고 즉시 끝나므로, 출력의 `[DONE]` 줄대로 위 판정은 재실행 결과가 아니라 **문서 변경의 잠재적 영향**이다 — DONE 뒤 계약 변경은 재실행으로 구현에 반영되지 않는다(되돌리거나, 반영이 필요하면 사용자에게 알려 결정을 받는다).
 - 미수용 초안(`contract-draft.toon`)이 있으면 다음 일반 실행은 그 초안부터 수용한다. 출력은 정본 기준(`[초안 있음]` 표시)과 끝의 "■■ 미수용 초안 기준" 을 나눈다. 초안 기준은 실제 수용과 같은 함수·같은 입력(base·기준선 tree·DOC_GAP base·gap key·소유권)으로 임시 사본에서 계산한다 — 수용 거부면 그 사유(다음 실행의 `CONTRACT_DRAFT_INVALID` 와 같다)를, 수용되면 그 뒤의 합의·unit 판정을 보인다. 정본·초안·state·원장·거부 진단 파일은 바꾸지 않는다. 초안을 미리 검사하는 정식 경로가 이것이다.
 - 참조 레코드를 실수로 고쳤다: `--contract-draft` 초안에서 레코드를 원래 값으로 되돌려 수용하고 재실행 — 지문이 다시 맞아 완료 체크포인트가 그대로 쓰인다(워커 0회). 원래 값은 `units/<id>/contract/baseline/local.json`(전역 입력은 `global.json`)에 있다.
-- 구현 계약을 실제로 바꿔야 한다: 그 unit 과 뒤의 완료 unit 이 다시 실행된다. 고치기 **전에** 영향 unit·재실행 범위(`--contract-impact` 의 요약)를 사용자에게 알리고 결정을 받는다.
+- 구현 계약을 실제로 바꿔야 한다: 그 unit 과 뒤의 완료 unit 이 다시 실행된다. 워커 진입 뒤에는 러너가 초안·새 결정을 수용 전에 계획으로 멈춘다(`CONTRACT_CHANGE_APPROVAL_REQUIRED`·`CONTRACT_CHANGE_UNKNOWN`) — 오케스트레이터가 미리 보기를 건너뛰어도 그렇다. 계획을 사용자에게 보이고 승인받은 뒤 `--contract-change-apply` 로 적용한다(`--contract-impact --json` 은 같은 계획을 기계 판독용으로 낸다).
 - 영향을 판단할 수 없다: 임의로 '영향 없음'으로 두지 않는다 — 재실행 비용을 알리고 사용자가 정한다.
 
 계약 변경을 유지할 때만 뒤 unit 재실행이 필요하다. 자동으로 뒤 unit 을 다시 돌리거나 모델에게 변경의 무해성을 판정시키지 않는다.

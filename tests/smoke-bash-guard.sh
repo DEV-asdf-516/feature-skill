@@ -162,4 +162,63 @@ pass "G5. 차단 출력이 이유와 다음 행동(플래그·보고)을 담는�
 # ---------- G6 ----------
 expect "G6 인자 속 문자열" 2 "" "grep -n 'git commit' notes.md"
 pass "G6. KEEP_POLICY — 인자 속 'git commit' 도 차단(문자열 매칭 정책 유지)"
+
+# ---------- G8 ---------- 계약 변경 적용·DOC_GAP 닫기: 대상(계획 ID / supersede-doc-gap)을 담은 1회용 ALLOW_CONTRACT_CHANGE
+PID64="$(printf 'a%.0s' $(seq 1 64))"; OTHER64="$(printf 'b%.0s' $(seq 1 64))"
+change_guard() { # 플래그-내용(빈 값 = 없음) 명령 → RC·ERR, 플래그 남음 여부는 CHANGE_LEFT
+  rm -f "$TMP"/p/.claude/ALLOW_*
+  [ -z "$1" ] || printf '%s\n' "$1" > "$TMP/p/.claude/ALLOW_CONTRACT_CHANGE"
+  RC=0
+  jq -n --arg c "$2" --arg d "$GCWD" '{cwd:$d, tool_input:{command:$c}}' | CLAUDE_PROJECT_DIR="$TMP/p" "$G" 2> "$TMP/err" || RC=$?
+  ERR="$(cat "$TMP/err")"; CHANGE_LEFT=0; [ ! -f "$TMP/p/.claude/ALLOW_CONTRACT_CHANGE" ] || CHANGE_LEFT=1
+}
+change_guard "" "bash run.sh --feature f --contract-change-apply $PID64"
+[ "$RC" = 2 ] && printf '%s' "$ERR" | grep -q 'ALLOW_CONTRACT_CHANGE' || fail "G8: 승인 플래그 없는 적용이 통과(rc $RC)"
+change_guard "$OTHER64" "bash run.sh --feature f --contract-change-apply $PID64"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 다른 계획의 승인으로 적용이 통과했거나 플래그가 소모됨(rc $RC)"
+GAP_A="fa:ev-1:$PID64"; GAP_B="fb:ev-2:$PID64"
+change_guard "$PID64" "bash run.sh --feature fa --supersede-doc-gap $GAP_A"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 계획 승인이 DOC_GAP 닫기에 쓰임(rc $RC)"
+change_guard "supersede-doc-gap" "bash run.sh --feature fa --supersede-doc-gap $GAP_A"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 고정 문자열 승인이 특정 체크포인트 닫기에 쓰임(rc $RC)"
+change_guard "$GAP_A" "bash run.sh --feature fb --supersede-doc-gap $GAP_B"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 다른 피처 체크포인트의 승인으로 닫기가 통과(rc $RC)"
+change_guard "$GAP_A" "bash run.sh --feature fa --supersede-doc-gap"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 대상 없는 닫기가 통과(rc $RC)"
+change_guard "$PID64" "bash run.sh --feature f --contract-change-apply $PID64"
+[ "$RC" = 0 ] && [ "$CHANGE_LEFT" = 0 ] || fail "G8: 맞는 승인으로 통과·소모되지 않음(rc $RC, 남음 $CHANGE_LEFT)"
+change_guard "$GAP_A" "bash run.sh --feature fa --supersede-doc-gap $GAP_A"
+[ "$RC" = 0 ] && [ "$CHANGE_LEFT" = 0 ] || fail "G8: DOC_GAP 닫기 승인으로 통과·소모되지 않음(rc $RC)"
+change_guard "$GAP_A" "bash run.sh --feature fa --supersede-doc-gap $GAP_A; bash run.sh --feature fb --supersede-doc-gap $GAP_A"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 같은 대상의 두 실행이 하나의 승인으로 통과(rc $RC)"
+change_guard "$PID64" "bash run.sh --contract-change-apply $PID64 && bash run.sh --contract-change-apply $OTHER64"
+[ "$RC" = 2 ] && [ "$CHANGE_LEFT" = 1 ] || fail "G8: 한 명령의 두 대상이 하나의 승인으로 통과(rc $RC)"
+change_guard "" "bash run.sh --feature f --contract-impact --json"
+[ "$RC" = 0 ] || fail "G8: 읽기 전용 미리 보기가 막힘(rc $RC)"
+pass "G8. 계약 변경 적용·DOC_GAP 닫기 — 대상(계획 ID / 피처:gap 이벤트:체크포인트 sha)이 같은 1회용 ALLOW_CONTRACT_CHANGE 가 있을 때만 통과(다른 계획·다른 피처·고정 문자열·두 실행은 차단, 미리 보기는 영향 없음)"
+# ---------- G9 ---------- 편집 도구(Edit·Write·MultiEdit·NotebookEdit)로 러너 권위 파일 직접 변경 차단(AC-10)
+edit_guard() { # 도구 경로 → RC·ERR
+  RC=0
+  jq -n --arg t "$1" --arg p "$2" --arg d "$GCWD" '{cwd:$d, tool_name:$t, tool_input:(if $t == "NotebookEdit" then {notebook_path:$p} else {file_path:$p, content:"x"} end)}' \
+    | CLAUDE_PROJECT_DIR="$TMP/p" "$G" 2> "$TMP/err" || RC=$?
+  ERR="$(cat "$TMP/err")"
+}
+W="$TMP/p/../p-feature-f1/.agent-work"
+for f in feature-contract.json contract-state.json consensus-impl.json doc-gap-resume.json implementation-units.lock.json run-state.json units/01-core/done.json native-agent/pending.json contract-change/plans/x.json contract-change/txn.json; do
+  for t in Edit Write MultiEdit; do
+    edit_guard "$t" "$W/$f"; [ "$RC" = 2 ] && printf '%s' "$ERR" | grep -q '권위 파일' || fail "G9: $t 로 $f 직접 변경이 통과(rc $RC)"
+  done
+done
+edit_guard NotebookEdit "$TMP/p/.agent-work/units/01-core/n.ipynb"; [ "$RC" = 2 ] || fail "G9: NotebookEdit 로 unit 기록 변경이 통과"
+for f in contract-draft.toon decisions.jsonl notes.md request.txt record-decision.json reviews/designer-candidate-impl-round-02.toon reviews/designer-dispositions-impl-round-02.jsonl; do
+  edit_guard Write "$W/$f"; [ "$RC" = 0 ] || fail "G9: 오케스트레이터·디자이너가 쓰는 파일 $f 쓰기가 막힘(rc $RC: $ERR)"
+done
+edit_guard Edit "$TMP/p/src/feature-contract.json"; [ "$RC" = 0 ] || fail "G9: .agent-work 밖의 같은 이름 파일이 막힘"
+for rel in .agent-work/run-state.json ./.agent-work/run-state.json .agent-work/units/01-core/done.json ../p-feature-f1/.agent-work/feature-contract.json; do
+  edit_guard Write "$rel"; [ "$RC" = 2 ] || fail "G9: 상대 경로 $rel 직접 변경이 통과(rc $RC)"
+done
+for rel in .agent-work/contract-draft.toon ./.agent-work/decisions.jsonl; do
+  edit_guard Write "$rel"; [ "$RC" = 0 ] || fail "G9: 상대 경로 $rel 의 오케스트레이터 입력 쓰기가 막힘"
+done
+pass "G9. 편집 도구로 러너 권위 파일(정본·상태·체크포인트·lock·unit 기록·요청·계약 변경 기록) 직접 변경 차단 — 초안·원장·메모·답 입력은 통과"
 echo "[SMOKE OK] bash guard"

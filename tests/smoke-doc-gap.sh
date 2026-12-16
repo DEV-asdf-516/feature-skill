@@ -227,8 +227,12 @@ answer REVIEW_ISSUE R-01 '질문' '<선택한 option>'
 rc="$(run_runner)"; [ "$rc" -eq 3 ] && [ "$(reason)" = DECISION_JOURNAL_INVALID ] && [ ! -s "$MOCK_LOG" ] && grep -q 'JOURNAL_PLACEHOLDER' .agent-work/run-state.json && [ "$(gap .next_step)" = WAITING_USER ] \
   || fail "A(플레이스홀더): 플레이스홀더 답 줄이 원장 진입에서 거부되지 않음 ($rc/$(reason))"
 awk -v n="$journal_n" 'NR <= n' .agent-work/decisions.jsonl > "$TMP/journal.fixed" && mv "$TMP/journal.fixed" .agent-work/decisions.jsonl   # 오케스트레이터가 자기 새 줄을 고친다
+# 다른 kind·key 의 줄은 이 gap 의 답이 아니다 — 대기 중 gap 과 결속되지 않은 새 결정이므로 수용 전 계약 변경 게이트가 승인 계획으로 멈춘다(feature_007 AC-06)
 answer WORKER_GAP review-gap#1 '다른 gap' '다른 답'
-rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] && [ ! -s "$MOCK_LOG" ] && grep -q '답 없는 gap: R-01' .agent-work/run-state.json || fail "A(다른 kind): 답이 아닌 결정이 resolved 로 처리됨 ($rc/$(reason))"
+rc="$(run_runner)"
+case "$rc/$(reason)" in 2/CONTRACT_CHANGE_APPROVAL_REQUIRED|2/CONTRACT_CHANGE_UNKNOWN) ;; *) tail -20 "$TMP/run.log"; fail "A(다른 kind): 답이 아닌 결정이 대기 중 gap 의 답으로 지나감 ($rc/$(reason))";; esac
+[ ! -s "$MOCK_LOG" ] && [ "$(gap .next_step)" = WAITING_USER ] || fail "A(다른 kind): 모델 호출 또는 체크포인트 변경"
+awk -v n="$journal_n" 'NR <= n' .agent-work/decisions.jsonl > "$TMP/journal.fixed" && mv "$TMP/journal.fixed" .agent-work/decisions.jsonl   # 오케스트레이터가 결속되지 않은 줄을 거둔다
 answer REVIEW_ISSUE R-01 'Map 사전 인덱스와 항목별 선형 탐색 중 무엇인가' 'Map 사전 인덱스'
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] && [ ! -s "$MOCK_LOG" ] && grep -q '정본에 반영되지 않았다' .agent-work/run-state.json && grep -q 'R-01' .agent-work/run-state.json \
   || fail "A(미동기화): DEC 반영 없이 진행됨 ($rc/$(reason))"
@@ -366,9 +370,27 @@ rc="$(run_runner)"; [ "$rc" -eq 2 ] || fail "H: 전제 실패"; answer_review_ga
 rc="$(run_runner)"; [ "$rc" -eq 0 ] && [ "$(gap .next_step)" = RESOLVED ] || fail "H: 전제(RESOLVED) 실패"
 contract_fixture_edit "$TMP/repo" '.approach.decisions[0].contract = "Another local naming rule."'
 printf '{"stage":"review","test_retries":0,"stale_count":0,"history":[]}\n' > .agent-work/run-state.json
+# feature_007(AC-04): 워커 진입 뒤 정본 변경은 수용 전 게이트가 계획으로 멈춘다(모델 0회) — 승인 적용 뒤 기존대로 impl 재합의
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] && [ ! -s "$MOCK_LOG" ] || fail "H-1: 정본 변경이 수용 전 게이트에서 멈추지 않음 ($rc/$(reason))"
+h1_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
+bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$h1_plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "H-1: 승인 계획 적용 실패"; }
 rc="$(run_runner)"
 [ "$(calls validator)" -eq 1 ] && grep -q 'impl 부터' "$TMP/run.log" || fail "H-1: RESOLVED 뒤 정본 변경이 impl 재합의를 거치지 않음: $(paste -sd'|' "$MOCK_LOG")"
 ( source "$LOADER"; doc_gap_resolved_current ) && fail "H-1: 지문이 다른데 doc_gap_resolved_current 가 true"
+# H-3(feature_007 3차 P1-1): REVIEW_PENDING(수리로 지문 고정) 위에서 계약 변경을 승인 → 계획이 그 gap 을 닫는 조치를 보이고, 적용 뒤 옵션 없는 실행이 DOC_GAP_SCOPE_EXCEEDED 없이 impl 재합의
+reset_tree; printf 'DOCGAP' > "$MOCK_STATE/review-next"
+rc="$(run_runner)"; [ "$rc" -eq 2 ] || fail "H-3: 전제 실패"
+answer_review_gap; printf 'CRASH' > "$MOCK_STATE/review-next"
+rc="$(run_runner)"; [ "$rc" -eq 1 ] && [ "$(gap .next_step)" = REVIEW_PENDING ] || { tail -20 "$TMP/run.log"; fail "H-3: 전제(REVIEW_PENDING) 실패 ($rc)"; }
+contract_fixture_edit "$TMP/repo" '(.approach.decisions[] | select(.id == "DEC-901") | .contract) = "Map index, rebuilt per request (approved change)."'   # 고정된 gap 의 결정을 바꾼다(gap 밖 결정 변경은 대기 중 초안 수용이 OWNERSHIP_DOC_GAP 으로 거부한다)
+rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] && [ ! -s "$MOCK_LOG" ] || { tail -20 "$TMP/run.log"; fail "H-3: REVIEW_PENDING 위 변경이 승인 계획으로 멈추지 않음 ($rc/$(reason))"; }
+h3_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
+jq -e 'any(.actions[]; .action == "SUPERSEDE_DOC_GAP" and .step == "REVIEW_PENDING")' "$h3_plan" >/dev/null && grep -q 'SUPERSEDED 로 닫는다' .agent-work/run-state.json \
+  || fail "H-3: 계획·안내가 적용과 함께 gap 을 닫는다는 사실을 보이지 않음: $(jq -c .actions "$h3_plan")"
+bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$h3_plan")" > "$TMP/apply.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -20 "$TMP/apply.log"; fail "H-3: 적용이 gap 을 닫지 않음"; }
+rc="$(run_runner)"
+[ "$(reason)" != DOC_GAP_SCOPE_EXCEEDED ] && [ "$(calls validator)" -eq 1 ] && grep -q 'impl 부터' "$TMP/run.log" \
+  || { tail -20 "$TMP/run.log"; fail "H-3: 적용 뒤 재개가 DOC_GAP_SCOPE_EXCEEDED 로 막히거나 impl 재합의로 가지 않음 ($rc/$(reason) / $(paste -sd'|' "$MOCK_LOG"))"; }
 # H-2 위조: 체크포인트에 현재 지문을 손으로 써 넣어도(밑바탕 PASS 지문·review 불일치) 우회 불가
 reset_tree
 contract_fixture_edit "$TMP/repo" '.approach.decisions[0].contract = "Unreviewed change."' && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "H-2: 픽스처 정본 변경 실패"

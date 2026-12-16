@@ -37,6 +37,9 @@ binding_require "$PROJECT_ROOT" || exit 1
 # 디자이너 candidate 수용 직전의 프로젝트 계약 preflight 가 공용 검사 엔진을 쓴다
 [ -f "$SKILL_DIR/scripts/fast-check.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/fast-check.sh (공용 검사 엔진) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 source "$SKILL_DIR/scripts/fast-check.sh"
+# 워커 진입 뒤 디자이너 candidate 의 수용 전 영향 판정(계약 변경 게이트와 같은 판정 함수)
+[ -f "$SKILL_DIR/scripts/contract-change.sh" ] || { echo "[FAIL] 스크립트 없음: $SKILL_DIR/scripts/contract-change.sh (계약 변경 수용 전 게이트) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
+source "$SKILL_DIR/scripts/contract-change.sh"
 PROJECT_CONVENTIONS="$(load_project_conventions)"
 
 # stdin 원천 차단 — codex/claude 비대화형 실행은 stdin이 열린 채 상속되면
@@ -468,9 +471,43 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   review_resolution_stop_if_tampered "디자이너 $TARGET round $round"
   fi # 디자이너 호출
   # candidate·disposition 수용(정본 교체·disposition append 는 러너만 한다). 거부면 정본·원장 불변, 체크포인트 DESIGNER_PENDING 그대로 — 같은 실행에서 디자이너를 다시 부르지 않는다.
+  # 워커 진입 뒤의 candidate 가 지금 유효한 완료 unit·진행 중 워커 계약·실행 lock 을 새로 무효화하면 수용하지 않는다(feature_007, scripts/contract-change.sh).
+  #   이미 무효인 unit(승인된 계약 변경이 예고한 재실행)만 건드리는 candidate 는 그대로 수용한다. 넘길 때는 오케스트레이터 초안으로 옮겨 일반 계약 변경 경로(계획 → 사용자 승인 → 적용)를 탄다.
   accept_rc=0
-  contract_candidate_accept "$TARGET" "$CONTRACT_FEATURE_ID" "$candidate_file" "$candidate_base" "$dispositions_file" "$round" \
-    "$(jq -c '[.blocking_issues[].id]' "$prev_review")" "$candidate_rejection" || accept_rc=$?
+  if contract_change_worker_entered; then
+    effect_rc=0; candidate_effect="$(contract_change_candidate_effect "$candidate_file" "$dispositions_file")" || effect_rc=$?
+    case "$effect_rc" in
+      0) if jq -e '.unattributed_extensions != ""' <<< "$candidate_effect" >/dev/null; then
+           # 승인으로 해결할 수 없는 변경이다. 다음 디자이너에게 기존 거부 진단을 전달한다.
+           CONTRACT_GATE_DETAIL="SCOPE_EXTENSION_UNATTRIBUTED — 승인된 확장의 unit ID와 경로를 유지한다. $(jq -r .unattributed_extensions <<< "$candidate_effect")"
+           jq -n --arg at "$(date '+%FT%T%z')" --arg c "$candidate_file" --arg d "$dispositions_file" --arg m "$CONTRACT_GATE_DETAIL" \
+             '{version:1,rejected_at:$at,candidate:$c,dispositions:$d,diagnostics:[{rule:"SCOPE_EXTENSION_UNATTRIBUTED",pointer:"/units",message:$m}]}' \
+             > "$candidate_rejection.tmp.$$" && mv "$candidate_rejection.tmp.$$" "$candidate_rejection" || exit 1
+           accept_rc=1
+         elif jq -e '((.units_rerun + .units_in_progress_rerun) | length) > 0 or .projection_relock or .projection_unknown' <<< "$candidate_effect" >/dev/null; then
+           moved=0; contract_change_candidate_to_draft "$candidate_file" || moved=$?
+           [ "$moved" != 2 ] || { echo "[FAIL] 디자이너 candidate 를 계약 초안으로 옮기지 못함: $candidate_file" >&2; exit 1; }
+           candidate_preflight_retire "$candidate_preflight"
+           effect_text="$(jq -r 'def l(a): if (a | length) == 0 then "없음" else (a | join(", ")) end;
+             "새로 무효가 되는 완료 unit: \(l(.units_rerun)) / 진행 중 unit: \(l(.units_in_progress_rerun)) / 실행 lock 재확정: \(if .projection_relock then "필요" elif .projection_unknown then "판정 불가" else "없음" end)"' <<< "$candidate_effect")"
+           if [ "$moved" = 0 ]; then
+             next="candidate 를 계약 초안($CONTRACT_DRAFT)으로 옮겼다(disposition $dispositions_file 은 원장에 붙이지 않았다). 옵션 없는 일반 실행이 이 초안의 계약 변경 계획으로 멈춘다 — 계획을 사용자에게 그대로 보이고 승인받으면 --contract-change-apply 로 적용하고, 거절하면 --contract-change-hold 로 보관한다(디자이너를 다시 부르지 않는다)"
+           else
+             next="계약 초안($CONTRACT_DRAFT)이 이미 있어 candidate($candidate_file)를 옮기지 않았다 — 그 초안부터 일반 실행으로 처리한다"
+           fi
+           echo "[STOP] DESIGNER_CANDIDATE_APPROVAL_REQUIRED: 디자이너($TARGET round $round) candidate 가 워커 진입 뒤 완료 작업을 새로 무효화한다 — 수용하지 않았다(정본·원장·완료 기록 불변). $effect_text. $next" >&2
+           jq -n --arg t "$TARGET" --argjson r "$round" --argjson e "$candidate_effect" --arg d "$effect_text. $next" \
+             '{phase:$t, status:"DESIGNER_CANDIDATE_APPROVAL_REQUIRED", round:$r, effect:$e, detail:$d}' > "$WORK_DIR/state.json"
+           exit 2
+         fi;;
+      10) ;;   # candidate 를 풀 수 없다 — 아래 수용 함수가 같은 진단으로 거부한다
+      *) echo "[FAIL] 디자이너 candidate 의 수용 전 영향 판정 실패: $candidate_file" >&2; exit 1;;
+    esac
+  fi
+  if [ "$accept_rc" = 0 ]; then
+    contract_candidate_accept "$TARGET" "$CONTRACT_FEATURE_ID" "$candidate_file" "$candidate_base" "$dispositions_file" "$round" \
+      "$(jq -c '[.blocking_issues[].id]' "$prev_review")" "$candidate_rejection" || accept_rc=$?
+  fi
   if [ "$accept_rc" = 3 ]; then
     jq -n --arg t "$TARGET" --argjson r "$round" --arg b "$candidate_base" --arg c "$(contract_file_sha "$candidate_file")" --arg d "$(contract_file_sha "$dispositions_file")" \
       --argjson rc "$designer_rc" --arg docs "$designer_docs_before" --argjson lines "$journal_lines_before" --arg detail "$CONTRACT_GATE_DETAIL" --arg now "$(date '+%FT%T%z')" \

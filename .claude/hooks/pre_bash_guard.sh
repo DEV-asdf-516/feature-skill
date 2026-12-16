@@ -1,10 +1,29 @@
 #!/bin/bash
-# PreToolUse 훅 (matcher: Bash)
+# PreToolUse 훅 (matcher: Bash · Edit · Write · MultiEdit · NotebookEdit — 편집 도구는 러너 권위 파일만 본다)
 # "명시적 지시 전 커밋/푸시 금지"를 플래그 파일 방식으로 강제.
 # 사용자가 커밋을 지시하면 touch .claude/ALLOW_COMMIT, 푸시를 지시하면 touch .claude/ALLOW_PUSH 후 실행.
 # 플래그는 1회용이고 이 프로젝트 저장소(같은 저장소의 다른 worktree 포함)의 커밋·푸시에만 쓰인다.
+# 능력 표식(feature-skill status·init 이 프로젝트의 이 파일에 있는지 본다 — 없으면 이 가드를 쓰는 기능이 승인 경계 없이 열린다):
+# feature-skill-capability: contract-change-approval-v1
 
 INPUT=$(cat)
+# 파일 편집 도구(matcher Edit·Write·MultiEdit·NotebookEdit): 러너가 소유한 권위 파일(.agent-work 의 정본·상태·체크포인트·lock·unit 기록·요청·계약 변경 기록)은
+# 도구로 직접 고치지 않는다 — 계약은 초안(contract-draft.toon), 사용자 답은 --record-decision·원장 append, 승인된 변경은 --contract-change-apply 로만 바뀐다.
+# 같은 OS 계정의 다른 프로그램(셸 리디렉션 포함)은 이 훅이 막지 못한다. 그 경우는 러너가 수용 때 정본·ledger·체크포인트 지문으로 다시 검사해 멈춘다.
+# (reviews/ 는 막지 않는다 — 디자이너가 그 아래 candidate·disposition 파일을 고치는 역할이다. 경로는 .agent-work 이름으로만 본다 — WORK_DIR 을 바꾼 프로젝트는 이 목록 밖이다)
+case "$(echo "$INPUT" | jq -r '.tool_name // empty')" in
+  Edit|Write|MultiEdit|NotebookEdit)
+    FP="$(echo "$INPUT" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty')"
+    REL="/$FP"; case "$REL" in */.agent-work/*) REL="${REL##*/.agent-work/}";; *) exit 0;; esac   # 절대·상대(.agent-work/…, ./.agent-work/…) 경로를 같은 값으로
+    case "$REL" in
+      feature-contract.json|contract-state.json|consensus-*.json|user-escalation-resume-*.json|doc-gap-resume.json|review-impl.json|approved.fingerprint|\
+      implementation-units.json|implementation-units.lock.json|feature-scope.json|feature-scope.lock.json|worker-baseline.tree|feature.json|run-state.json|\
+      units/*|native-agent/*|contract-change/*|recovery/*)
+        echo "차단: $FP 는 러너가 소유한 권위 파일입니다. Edit/Write 로 직접 고치지 않습니다 — 계약은 초안(.agent-work/contract-draft.toon)을 쓰고 일반 실행으로 수용하고, 사용자 답은 --record-decision 으로 기록하며, 워커 진입 뒤 계약 변경은 사용자가 승인한 계획을 --contract-change-apply 로 적용합니다(references/exit-states-resume.md). 상태가 이상하면 고치지 말고 그대로 사용자에게 보고하세요." >&2
+        exit 2;;
+    esac
+    exit 0;;
+esac
 CMD=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
 [ -n "$CWD" ] || CWD="$PWD"
@@ -162,6 +181,25 @@ if echo "$CMD" | grep -qE "${GIT}"'(restore[[:space:]]|checkout[[:space:]]+[^[:s
     exit 2
   fi
   CONSUME+=("$RESTORE_FLAG")
+fi
+
+# 계약 변경 승인 가드: 승인된 계약 변경 적용(--contract-change-apply <계획 ID>)과 pending DOC_GAP 닫기(--supersede-doc-gap <피처:gap 이벤트:체크포인트 sha>)는 사용자의 승인이 있어야 한다.
+# 사용자에게 계획(또는 닫을 체크포인트)을 보이고 승인받은 오케스트레이터만 .claude/ALLOW_CONTRACT_CHANGE 에 그 대상 문자열 하나를 한 줄로 쓴 뒤 실행한다(1회용).
+# 플래그 내용이 명령의 대상과 다르면 막는다 — 다른 계획·다른 피처·다른 gap 이벤트에 승인을 옮기지 않는다. 한 명령에 그 옵션이 둘 이상이면(같은 대상이라도) 막는다.
+# 러너는 명령의 대상이 지금 계획·체크포인트와 같은지를 따로 본다. 같은 UID 의 직접 파일 쓰기는 이 훅이 막지 못한다(보안 경계가 아니라 정상 도구 경로의 승인 결속이다).
+CHANGE_FLAG="$CLAUDE_PROJECT_DIR/.claude/ALLOW_CONTRACT_CHANGE"
+if echo "$CMD" | grep -qE -- '--contract-change-apply|--supersede-doc-gap'; then
+  change_targets="$( { echo "$CMD" | grep -oE -- '--contract-change-apply([[:space:]]+[^[:space:];&|]*)?' | awk '{print ($2 == "" ? "?" : $2)}'
+                       echo "$CMD" | grep -oE -- '--supersede-doc-gap([[:space:]]+[^[:space:];&|]*)?' | awk '{print ($2 == "" ? "?" : $2)}'; } )"
+  if [ "$(printf '%s\n' "$change_targets" | grep -c .)" != 1 ] || ! printf '%s' "$change_targets" | grep -qE '^([0-9a-f]{64}|[^:[:space:]]+:[^:[:space:]]+:[0-9a-f]{64})$'; then
+    echo "차단: 계약 변경 적용·DOC_GAP 닫기는 한 명령에 대상 하나만 받습니다(--contract-change-apply <계획 ID 전체 64자> 또는 --supersede-doc-gap <피처 id>:<gap event_id>:<체크포인트 sha256>, 한 번만). 대상: $(printf '%s' "$change_targets" | paste -sd, -)" >&2
+    exit 2
+  fi
+  if [ "$(head -n 1 "$CHANGE_FLAG" 2>/dev/null | tr -d '[:space:]')" != "$change_targets" ]; then
+    echo "차단: 계약 변경 적용·DOC_GAP 닫기는 사용자의 명시적 승인이 필요합니다. 계획(또는 닫을 체크포인트)을 사용자에게 그대로 보이고 승인을 받았다면 'printf \"%s\\n\" $change_targets > .claude/ALLOW_CONTRACT_CHANGE' 후 재시도하세요(1회용, 이 대상에만 쓰인다). 파이프라인 워커·검증자·리뷰어·수정자는 승인과 무관하게 실행하지 않습니다." >&2
+    exit 2
+  fi
+  CONSUME+=("$CHANGE_FLAG")
 fi
 
 if echo "$CMD" | grep -qE '(^|[;&|({!`[:space:]])(pgrep|pkill)[^;&|]*[[:space:]](-[a-zA-Z]*f[a-zA-Z]*|--full)([[:space:]]|$)'; then

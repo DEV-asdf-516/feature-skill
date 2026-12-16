@@ -113,6 +113,42 @@ project_registrations() { # project → stdout: 빠지거나 다른 등록마다
     fi || found="$(jq -cn --arg f "$file" '{file: $f, message: "훅 등록을 읽을 수 없습니다(JSON 문법이나 hooks 의 모양을 확인하세요)", entries: null}')"
     [ -z "$found" ] || printf '%s\n' "$found"
   done
+  _project_hook_capabilities "$1" "$template"
+}
+# 프로젝트 소유 훅(.claude/hooks/*.sh)이 이 버전 배포본의 능력 표식(# feature-skill-capability: …)을 모두 갖는가. 등록(settings.json)이 맞아도 훅 파일이 이전 내용이면
+# 그 기능(예: 계약 변경 승인 가드)이 작동하지 않는다 — 작동한다고 보고하지 않는다. 배포본 그대로였던 이전 버전이면 init 이 갱신하고, 고친 파일이면 병합을 안내한다
+_project_hook_capabilities() { # project template-dir → stdout: 빠진 표식마다 JSON 한 줄 {file, message, entries:null}
+  local name want have file line
+  for name in $(cd "$2" && ls *.sh 2>/dev/null); do
+    case "$(_project_templates | awk -v n="$name" '$1 == n { print $2 }')" in .claude/hooks/*) ;; *) continue ;; esac
+    want="$(grep -E '^# feature-skill-capability: ' "$2/$name" || true)"; [ -n "$want" ] || continue
+    file="$1/.claude/hooks/$name"
+    # 설정은 이 경로를 그대로 실행한다 — 없거나 실행 권한이 없으면 등록이 맞아도 훅이 돌지 않는다(그 기능의 승인 경계가 없다)
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+      if _project_inside "$1" ".claude/hooks/$name"; then
+        jq -cn --arg f "$file" '{file: $f, message: "등록된 훅 파일이 없다 — 설정이 실행하지 못한다(승인 가드 없음). feature-skill init 이 이 버전의 배포본으로 만든다", entries: null}'
+      else
+        jq -cn --arg f "$file" --arg t "$2/$name" '{file: $f, message: "등록된 훅 파일이 없다 — 설정이 실행하지 못한다(승인 가드 없음). 이 경로는 링크를 지나 프로젝트 밖(다른 프로젝트와 함께 쓰는 폴더일 수 있다)이라 init 은 만들지 않는다 — 그 폴더를 쓰는 프로젝트를 확인한 뒤 배포본(\($t))을 직접 놓는다", entries: null}'
+      fi
+      continue
+    fi
+    if [ ! -x "$file" ]; then
+      jq -cn --arg f "$file" '{file: $f, message: "훅 파일에 실행 권한이 없다 — 설정이 실행하지 못한다(승인 가드 없음). chmod +x \($f | @sh)", entries: null}'
+    fi
+    have="$(grep -E '^# feature-skill-capability: ' "$file" || true)"
+    while IFS= read -r line; do
+      printf '%s\n' "$have" | grep -qxF -- "$line" && continue
+      jq -cn --arg f "$file" --arg cap "${line#\# feature-skill-capability: }" --arg t "$2/$name" --arg k "$(_project_hook_kind "$file" "$2" ".claude/hooks/$name")" \
+        --arg in "$(_project_inside "$1" ".claude/hooks/$name" && echo 1)" --arg ln "$([ -L "$file" ] && echo 1)" '
+        {file: $f, message: "훅 파일에 이 버전의 기능(\($cap))이 없다 — 등록이 맞아도 그 기능은 작동하지 않는다. \(if $in != "1" then "이 경로는 링크를 지나 프로젝트 밖(다른 프로젝트와 함께 쓰는 폴더일 수 있다)을 가리킨다 — init 은 바꾸지 않는다. 그 파일을 쓰는 프로젝트를 확인한 뒤 배포본(\($t))과 비교해 직접 병합한다" elif $ln == "1" then "이 파일은 링크다 — init 은 링크와 그 대상을 바꾸지 않는다. 대상 파일을 배포본(\($t))과 비교해 직접 병합한다" elif $k == "shipped" then "배포본 그대로였던 이전 버전이다 — feature-skill init 이 이 버전으로 갱신한다" else "고친 파일이다 — 배포본(\($t))과 비교해 병합한다(init 은 고친 파일을 바꾸지 않는다)" end)", entries: null}'
+    done <<< "$want"
+  done
+}
+# 프로젝트 파일이 이 버전이 아는 배포본(그 버전과 조상들이 그 경로에 둔 적 있는 내용 — templates/shipped-files.tsv)인가 → stdout: shipped | modified
+_project_hook_kind() { # file template-dir 원본-경로
+  local id
+  id="$(cd / && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_DEFAULT_HASH git hash-object --no-filters "$1" 2>/dev/null)" || { echo modified; return 0; }
+  if [ -f "$2/../shipped-files.tsv" ] && LC_ALL=C grep -qF "$(printf '%s\t%s' "$3" "$id")" "$2/../shipped-files.tsv"; then echo shipped; else echo modified; fi
 }
 
 _project_evaluate() { # config-file runtime-dir project 이름들 [env 인자...] → stdout: 그 설정이 정한 변수마다 declare 줄. 설정이 실패하면 그 사실 한 줄
@@ -183,6 +219,7 @@ _project_template_text() { # version-dir 템플릿-이름 → stdout: 프로젝�
   sed -E "s/^($names)=/# \1=/" "$1/templates/project/config.sh"
 }
 
+_project_inside() { ( _project_check_inside "$1" "$2" ) >/dev/null 2>&1; } # project path — _project_check_inside 를 멈추지 않고 판정만(0 안 / 1 밖)
 _project_check_inside() { # project path — 쓸 디렉터리가 링크를 지나 프로젝트 밖이면 exit 1
   local dir="$1/$2"
   while dir="${dir%/*}"; [ ! -d "$dir" ]; do :; done
@@ -237,7 +274,7 @@ _project_user_steps() { # project version-dir config-file — 사용자가 할 �
 }
 
 project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 공용 런타임용으로 준비한다. 다시 실행해도 이미 있는 것은 쓰지 않는다
-  local plan="" replace="" given="" project top version config create=() keep=() definitions name path mode gitignore="" output rc=0
+  local plan="" replace="" given="" project top version config create=() update=() outside=() keep=() definitions name path mode gitignore="" output rc=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --plan) plan=1 ;;
@@ -272,6 +309,11 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
   while read -r name path mode; do
     # main working tree 의 설정이 적용되는 linked worktree 에 빈 템플릿을 만들면 채워진 설정이 가려진다
     if [ "$path" = "$PROJECT_CONFIG" ] && [ -n "$config" ]; then keep+=("$config")
+    elif [ ! -L "$project/$path" ] && [ -f "$project/$path" ] && [[ "$path" == .claude/hooks/*.sh ]] && ! cmp -s "$project/$path" "$version/templates/project/$name" \
+      && _project_inside "$project" "$path" && [ "$(_project_hook_kind "$project/$path" "$version/templates/project" "$path")" = shipped ]; then
+      update+=("$name $path $mode")   # 배포본 그대로였던 이전 버전의 훅 — 이 버전의 배포본으로 바꾼다(고친 파일은 아래처럼 그대로 둔다)
+    elif [ -f "$project/$path" ] && [[ "$path" == .claude/hooks/*.sh ]] && ! cmp -s "$project/$path" "$version/templates/project/$name" && ! _project_inside "$project" "$path"; then
+      outside+=("$project/$path")   # 링크를 지나 프로젝트 밖(다른 프로젝트와 함께 쓰는 폴더일 수 있다) — 바꾸지 않는다
     elif [ -e "$project/$path" ] || [ -L "$project/$path" ]; then keep+=("$project/$path")
     else _project_check_inside "$project" "$path"; create+=("$name $path $mode"); fi
   done < <(_project_templates)
@@ -280,6 +322,7 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
 
   echo "[init] 프로젝트: $project (런타임 $(_store_short "$(basename "$version")"))"
   for name in ${create[@]+"${create[@]}"}; do read -r _ path _ <<< "$name"; echo "  만든다: $project/$path"; done
+  for name in ${update[@]+"${update[@]}"}; do read -r _ path _ <<< "$name"; echo "  갱신한다(배포본 그대로였던 이전 버전): $project/$path"; done
   if definitions="$(_project_plan_definitions "$project" "$version" "$config")"; then
     while IFS= read -r name; do
       [ -n "$name" ] || continue
@@ -289,9 +332,10 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
   else echo "  만든다: $project/.claude/agents/ 의 agent 정의(설정을 평가하지 못해 이름을 미리 알 수 없다)"; fi
   [ -z "$gitignore" ] || echo "  한 줄 더한다(.agent-work/): $project/.gitignore"
   for path in ${keep[@]+"${keep[@]}"}; do echo "  그대로 둔다: $path"; done
+  for path in ${outside[@]+"${outside[@]}"}; do echo "  그대로 둔다(링크를 지나 프로젝트 밖을 가리킨다 — 이 버전의 배포본과 다르지만 init 은 바꾸지 않는다. 그 파일을 쓰는 프로젝트를 확인한 뒤 직접 병합한다): $path"; done
   if [ -n "$plan" ]; then echo "[init] --plan 이라 아무것도 바꾸지 않았다"; return 0; fi
 
-  for name in ${create[@]+"${create[@]}"}; do
+  for name in ${create[@]+"${create[@]}"} ${update[@]+"${update[@]}"}; do
     read -r name path mode <<< "$name"
     mkdir -p "$project/${path%/*}" && _project_template_text "$version" "$name" | _store_write "$project/$path" "$mode" || store_fail "파일을 만들지 못했다: $project/$path — 고친 뒤 init 을 다시 실행하면 나머지를 만든다"
   done
@@ -304,7 +348,7 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
   printf '%s\n' "$output" | grep -v -e '^\[native\] ' -e '^\[native-agents\] effective ' | sed 's/^/  /'
   _project_user_steps "$project" "$version" "${config:-$project/$PROJECT_CONFIG}"
   [ "$rc" = 0 ] || store_fail "agent 정의를 준비하지 못했다(위 원인) — 나머지 파일은 준비됐다. 원인을 고친 뒤 feature-skill init 을 다시 실행한다"
-  if [ "${#create[@]}" = 0 ] && [ -z "$gitignore" ]; then echo "[OK] 이미 준비된 프로젝트다: $project"; else echo "[OK] 프로젝트 준비: $project"; fi
+  if [ "${#create[@]}" = 0 ] && [ "${#update[@]}" = 0 ] && [ -z "$gitignore" ]; then echo "[OK] 이미 준비된 프로젝트다: $project"; else echo "[OK] 프로젝트 준비: $project"; fi
 }
 
 # ---------- status ----------

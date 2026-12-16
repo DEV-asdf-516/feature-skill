@@ -474,20 +474,32 @@ pass "P8. native 리뷰 교착 → --review-resolution FIX → 새 attempt 수�
 # 워커 요청이 RESULT_READY·PREPARED 인 채 design 결정(scope=design)이 원장에 붙으면 design PASS 가 무효다. 러너는 그 요청으로 stage 를 올리지 않고 멈춘다 —
 # 옛 계약의 요청을 다시 내거나 결과를 받지 않고, 재합의 검증자도 부르지 않는다(요청 state 보존, 재실행도 같은 사유). 원장은 append-only 라 되돌릴 수 없으므로
 # 정식 경로는 사용자 결정 뒤 discard → 재실행이고, 그때 design 부터 다시 합의한다.
+# feature_007(AC-02·03): 원장 끝에 붙인 결정은 아직 후보라 수용 전 게이트가 먼저 멈춘다 — RESULT_READY 위는 CONTRACT_CHANGE_BLOCKED,
+#   PREPARED 위는 요청 폐기를 담은 승인 계획(CONTRACT_CHANGE_APPROVAL_REQUIRED). 승인 뒤 적용(--contract-change-apply)하면 design 부터 재합의한다.
+apply_latest_plan() { # name — 수용 전 게이트가 남긴 최신 계획을 적용한다(사용자 승인 뒤의 --contract-change-apply, 모델 0회)
+  local plan; plan="$(ls -t .agent-work/contract-change/plans/*.json 2>/dev/null | head -1)"
+  [ -n "$plan" ] || fail "$1: 변경 계획이 없음"
+  bash .claude/skills/feature/scripts/feature-run.sh --contract-change-apply "$(jq -r .plan_id "$plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "$1: 승인 계획 적용 실패"; }
+}
 p9_stale() { # name want-state ud-id
   contract_fixture_decision "$TMP/repo" "$3" design || fail "$1: 픽스처 결정 추가 실패"
   local id n; id="$(req_get '.request_id')"; n="$(req_count)"
   for pass_no in 1 2; do
     : > "$CLI_LOG"; run
-    [ "$RC" = 2 ] && [ "$(reason)" = NATIVE_PENDING_CONTRACT_STALE ] || fail "$1(실행 $pass_no): 재합의가 필요한 변경 뒤 NATIVE_PENDING_CONTRACT_STALE 로 멈추지 않음 (rc $RC, $(status) / $(reason))"
+    want=CONTRACT_CHANGE_BLOCKED; [ "$2" != PREPARED ] || want=CONTRACT_CHANGE_APPROVAL_REQUIRED
+    [ "$RC" = 2 ] && [ "$(reason)" = "$want" ] || fail "$1(실행 $pass_no): 재합의가 필요한 변경 뒤 수용 전 게이트($want)로 멈추지 않음 (rc $RC, $(status) / $(reason))"
     [ "$(req_get '.request_id')" = "$id" ] && [ "$(req_get '.state')" = "$2" ] && [ "$(req_count)" = "$n" ] && [ ! -s "$CLI_LOG" ] \
       || fail "$1(실행 $pass_no): 요청이 바뀌거나 새 요청·CLI 호출이 생김 ($(req_get '.request_id') $(req_get '.state'), 요청 $n→$(req_count)개)"
     ! grep -q 'FEATURE-NATIVE-DISPATCH' "$TMP/run.log" || fail "$1: 무효 합의 위에서 dispatch 안내가 나옴"
   done
 }
-p9_rediscuss() { # name — discard 뒤 재실행은 design 검증자부터
-  ( bash .claude/skills/feature/scripts/native-agent-bridge.sh discard "$(req_get '.request_id')" ) > "$TMP/discard.log" 2>&1 || { cat "$TMP/discard.log"; fail "$1: discard 실패"; }
-  run; expect_req VALIDATOR "|design-validator-round-01" NEW "$1/discard 뒤 재합의"
+p9_rediscuss() { # name discard|apply — 처리 중 요청은 사용자 결정 뒤 discard 하고 변경 계획을 승인·적용, PREPARED 요청은 계획의 폐기 조치로 적용. 그 뒤 재실행은 design 검증자부터
+  if [ "$2" = discard ]; then
+    ( bash .claude/skills/feature/scripts/native-agent-bridge.sh discard "$(req_get '.request_id')" ) > "$TMP/discard.log" 2>&1 || { cat "$TMP/discard.log"; fail "$1: discard 실패"; }
+    run; [ "$RC" = 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] || fail "$1: discard 뒤 변경 계획으로 멈추지 않음 (rc $RC, $(reason))"
+  fi
+  apply_latest_plan "$1"
+  run; expect_req VALIDATOR "|design-validator-round-01" NEW "$1/적용 뒤 재합의"
 }
 reset_pipeline_state
 run; expect_req WORKER "01-core|worker" NEW "P9/워커"
@@ -495,13 +507,13 @@ SIM_SIDE='echo "worker line" >> src/a.txt' sim_agent "$DONE_JSON" || fail "P9: �
 p9_stale "P9/RESULT_READY" RESULT_READY UD-900
 [ ! -f .agent-work/usage.jsonl ] || [ "$(jq -sr '[.[] | select(.role=="WORKER")] | length' .agent-work/usage.jsonl)" = 0 ] || fail "P9: 무효 합의 위에서 워커 결과가 소비됨"
 git checkout -q -- src   # 사용자 결정: 그 결과를 버린다 — discard 는 작업 트리가 호출 전 tree 일 때만 받는다
-p9_rediscuss "P9/RESULT_READY"
+p9_rediscuss "P9/RESULT_READY" discard
 sim_agent "$PASS_JSON" || fail "P9: design 재합의 dispatch 실패"
 run; expect_req VALIDATOR "|impl-validator-round-01" NEW "P9/impl 재합의"
 sim_agent "$PASS_JSON" || fail "P9: impl 재합의 dispatch 실패"
 run; expect_req WORKER "01-core|worker" NEW "P9/재합의 뒤 워커"
 p9_stale "P9/PREPARED" PREPARED UD-901
-p9_rediscuss "P9/PREPARED"
-pass "P9. R22 — 워커 요청 RESULT_READY·PREPARED 위의 design 결정 → NATIVE_PENDING_CONTRACT_STALE(요청·state 보존, 재실행도 같은 사유, dispatch·검증자·CLI·결과 소비 0), 사용자 discard 뒤 design 부터 재합의"
+p9_rediscuss "P9/PREPARED" apply
+pass "P9. R22·feature_007 — 워커 요청 RESULT_READY·PREPARED 위의 design 결정 → 수용 전 게이트(BLOCKED / 폐기 조치를 담은 승인 계획, 요청·state 보존, 재실행도 같은 사유, dispatch·검증자·CLI·결과 소비 0), 승인 적용 뒤 design 부터 재합의"
 
 echo "[SMOKE OK] native pipeline"
