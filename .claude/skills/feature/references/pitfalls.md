@@ -47,7 +47,7 @@
 - 컨벤션이 워커에 안 닿았다는 보고를 받으면 워커 주입을 의심하기 전에 오케스트레이터 세션의 도구 호출 기록부터 본다.
 - 커밋이 하나도 없는 저장소는 러너가 HEAD 없음으로 worktree 생성을 거부한다(exit 1). 사용자에게 빈 초기 커밋 여부를 묻고, 커밋 가드 플래그는 사용자 허락 뒤에 만든다.
 - `~/.claude/settings.json` 에 `advisorModel` 이 있으면 agent 정의의 `tools:` 허용 목록과 상관없이 native Agent 도 advisor 를 부른다. 그래서 정의 템플릿에 `disallowedTools: advisor` 를 둔다. 자식 전사에 `advisor_message` 가 보이면 이 금지가 빠진 것이다.
-- 데스크톱 앱이 `.claude/worktrees/<이름>` worktree 로 세션을 열면 gitignore 된 `.claude/`(agents·hooks·skills)를 세션 시작과 같은 초에 복사한다. 정의 수정 시각이 `CLAUDE_PID` 시작보다 앞서지 않아 첫 실행이 `NATIVE_AGENT_RESTART_REQUIRED` 로 멈춘다(모델 호출 0회). 그 세션의 Agent 목록에 `feature-*` 가 보여도 게이트는 통과하지 않으니, 초안 수용까지 끝낸 뒤 세션 재시작을 한 번에 요청한다.
+- 데스크톱 앱이 `.claude/worktrees/<이름>` worktree 로 세션을 열면 gitignore 된 `.claude/`(agents·hooks·skills)를 세션 시작과 같은 초에 복사한다. macOS 에서는 정밀 시각(마이크로초·나노초)으로 비교하므로 복사가 프로세스 시작보다 확실히 앞서면 첫 실행이 재시작 없이 진행한다. 재시작은 detail 이 실제 중단 사유(`시작 후 수정`, `정밀도 부족`, 이번 실행이 만들거나 고침, 시각 판독 실패)를 보일 때만 요청한다. 초 단위 규칙만 쓰는 환경에서는 같은 초의 복사가 `정밀도 부족` 으로 멈춘다(모델 호출 0회). 그 세션의 Agent 목록에 `feature-*` 가 보여도 게이트는 그것으로 통과하지 않으니, 멈췄으면 초안 수용까지 끝낸 뒤 세션 재시작을 한 번에 요청한다.
 
 ## 3. 스킬 문서 크기
 

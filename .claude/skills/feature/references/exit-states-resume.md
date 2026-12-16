@@ -708,11 +708,13 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 구현 리뷰의 `DEADLOCK`/`MAX_ROUNDS` 는 초기화 전에 `review-escalation-resume.json` 을 남기고, 결정 수용 전에는 리뷰어·수정자를 부르지 않는다(`REVIEW_ESCALATION`) — 재진입은 수용된 결정이 연결한 새 attempt 이거나, `--new-review-attempt` 로 대기를 닫은 새 attempt Round 1 이다.
 수용된 FIX/DISPUTE 는 새 attempt 로 이어지고, 그 attempt 의 승인 체크포인트 계약 문서 지문은 결정 식별 해시(`review-resolution`)를 함께 든다 — 연결 없는 attempt 의 지문은 종전과 같다. 리뷰 결정은 계약을 바꾸지 않으므로 위 두 사용자 결정 경로와 달리 합의 지문과 무관하다.
 
-### `NATIVE_AGENT_RESTART_REQUIRED` — agent 정의를 이 세션이 등록했다는 증거가 없다
+### `NATIVE_AGENT_RESTART_REQUIRED` — agent 정의를 이 세션이 등록했다는 근거가 부족하다
 
-`CLAUDE_BACKEND=native` 에서 러너가 native 역할의 agent 정의(`.claude/agents/` 의 파일)를 이번 실행에 썼거나, 그 정의가 메인 Claude Code 프로세스(`CLAUDE_PID`)보다 나중에 쓰였다. 러너는 요청을 만들지 않고 멈췄다. 피처 시작 때의 확인은 Codex 검증자 같은 유료 호출보다 먼저 한다. 모델 호출은 0회이고, dispatch 할 것도 없다. `PREPARED` 요청이 남아 있으면 그 요청은 그대로 둔다. 합의·리뷰 루프를 단독으로 실행했을 때는 같은 사유가 `NEED_USER` 가 아니라 exit 43 과 `[STOP] NATIVE_AGENT_RESTART_REQUIRED` 줄로 온다. 대응은 같다. 정의 이름은 공용 런타임에서 `feature-<역할>-<내용 id>`, 프로젝트 사본에서 `feature-<역할>` 이다. detail 이 "정의 파일이 없다" 또는 "내용이 요청 발행 때와 다르다" 면 재시작 전에 정의 복구가 먼저다. 사용자 결정 뒤 요청 발행 때 설정으로 `prepare-agents` 를 실행하거나, 설정 변경이 의도였다면 `discard` 한다(`references/native-agent.md`).
+`CLAUDE_BACKEND=native` 에서 러너가 native 역할의 agent 정의(`.claude/agents/` 의 파일)가 메인 Claude Code 프로세스(`CLAUDE_PID`) 시작 전에 있었다고 확인하지 못했다.
+detail 은 정의마다 사유 하나를 단다. `(이번 실행이 새로 만듦)`·`(이번 실행이 고쳐 씀)` 은 이번 실행이 정의를 썼다, `시작 후 수정` 은 정의가 그 프로세스 시작 뒤에 수정됐다, `수정 시각을 읽지 못함` 은 파일 시각을 읽지 못했다, `정밀도 부족: 선후 불명` 은 두 시각이 너무 가까워(같은 시각 포함, 또는 초 단위 추정만 있음) 선후를 정할 수 없다는 뜻이다. 시각 사유는 파일 수정 시각과 프로세스 시작 시각을 함께 보인다(`ps 추정 ±1초` 는 정밀 조회가 안 된 시작이다).
+러너는 요청을 만들지 않고 멈췄다. 피처 시작 때의 확인은 Codex 검증자 같은 유료 호출보다 먼저 한다. 모델 호출은 0회이고, dispatch 할 것도 없다. `PREPARED` 요청이 남아 있으면 그 요청은 그대로 둔다. 합의·리뷰 루프를 단독으로 실행했을 때는 같은 사유가 `NEED_USER` 가 아니라 exit 43 과 `[STOP] NATIVE_AGENT_RESTART_REQUIRED` 줄로 온다. 대응은 같다. 정의 이름은 공용 런타임에서 `feature-<역할>-<내용 id>`, 프로젝트 사본에서 `feature-<역할>` 이다. detail 이 "정의 파일이 없다" 또는 "내용이 요청 발행 때와 다르다" 면 재시작 전에 정의 복구가 먼저다. 사용자 결정 뒤 요청 발행 때 설정으로 `prepare-agents` 를 실행하거나, 설정 변경이 의도였다면 `discard` 한다(`references/native-agent.md`).
 
-- detail 의 정의 목록을 사용자에게 보여 주고 **Claude Code 세션 재시작(같은 대화 재개)** 을 요청한다. 재시작한 세션에서 같은 명령을 재실행한다. 재시작 없이 다시 돌리면 같은 사유로 멈춘다.
+- 네 사유 모두 대응은 같다. detail 의 정의와 사유를 사용자에게 보여 주고 **Claude Code 세션 재시작(같은 대화 재개)** 을 요청한다. 재시작한 세션에서 같은 명령을 재실행한다. 같은 세션에서 기다리거나 재시작 없이 다시 돌려도 두 시각의 순서는 바뀌지 않으므로 같은 사유로 멈춘다. `수정 시각을 읽지 못함` 이면 그 파일이 있고 읽을 수 있는지 먼저 확인한다.
 - 정의 파일을 손으로 고치거나 수정 시각을 바꾸지 않는다. 다른 Agent·`claude -p`·backend 변경으로 대체하지도 않는다. 예방과 판정 근거는 `references/native-agent.md` 의 "agent 정의 사전 준비" 가 기준이다.
 
 ### `NATIVE_CONTINUATION_UNAVAILABLE` — 결과 뒤 자동 재개 감시자를 띄우지 못했다

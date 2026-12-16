@@ -14,7 +14,7 @@
 - **`MIGRATION_HELD`**: 종전 설치로 시작한 피처가 남아 있어 이관을 미뤘다. 출력된 명령으로 그 피처를 마치거나 필요 없는 worktree 를 지운 뒤 `feature-skill init` 을 다시 실행한다. 그동안 종전 설치는 그대로 동작한다.
 - **`MIGRATION_INTERRUPTED`**: 이관이 도중에 끊겼다. 그 프로젝트에서 `feature-skill init` 을 다시 실행한다.
 - **업데이트했는데 진행 중인 피처가 옛 동작 그대로임**: 정상이다. 피처는 시작한 버전에 결속된다. 새 버전은 새 피처부터 쓴다.
-- **`NATIVE_AGENT_RESTART_REQUIRED`**: Agent 정의가 이 세션이 시작된 뒤에 만들어졌다. Claude Code 세션을 다시 시작하고(같은 대화 재개) 같은 명령을 재실행한다. 모델을 바꿨거나 새 버전의 역할 템플릿이 달라졌을 때 난다.
+- **`NATIVE_AGENT_RESTART_REQUIRED`**: 이 세션이 시작되기 전에 Agent 정의가 있었다고 확인하지 못했다. 출력의 정의마다 붙은 사유를 본다: 이번 실행이 새로 만듦·고쳐 씀(모델을 바꿨거나 새 버전의 역할 템플릿이 달라졌을 때), `시작 후 수정`(세션 시작 뒤에 정의가 바뀜), `수정 시각을 읽지 못함`, `정밀도 부족: 선후 불명`(두 시각이 너무 가깝거나 초 단위 추정만 있음). 어느 경우든 Claude Code 세션을 다시 시작하고(같은 대화 재개) 같은 명령을 재실행한다. 기다리기만 해서는 풀리지 않는다.
 - **`[FAIL] codex 실행 실패 (모델 '...' 확인)`**: codex 계정에서 해당 모델 ID가 유효한지 확인 (`codex -m` 후보 목록).
 - **`[FAIL] 모델 '...' 의 CLI 를 이름으로 정하지 못함`**: 모델 ID 가 `claude*`/`gpt-*`/`o*`/`codex*` 어디에도 맞지 않는다. `config.sh` 에 `<ROLE>_CLI=claude|codex` 를 지정한다.
 - **루프가 exit 2로 멈춤**: 설계된 에스컬레이션이다. `state.json`의 `ASK_USER`/`DEADLOCK`/`MAX_ROUNDS_EXCEEDED`와 마지막 리뷰 JSON(`state.json.review`)을 보고 사람이 결정한다. 그 리뷰의 blocker 마다 답을 `--record-decision` 으로 기록하고(초안 반영 포함) 재실행하면 검증자를 다시 부르지 않고 exit 0(`state.json.status=USER_RESOLVED`)이다. 답이 빠진 blocker 가 있으면 모델 호출 없이 다시 exit 2 다.

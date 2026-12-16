@@ -13,6 +13,8 @@
 #   N1~N6  공용 배치의 정의 이름(feature-<역할>-<내용 해시>): 같은 내용의 다른 버전은 파일·재시작 없음 / 템플릿·모델 변경은 새 파일과 요청 전 중단, 옛 파일 불변 /
 #          확인과 게시 사이에 다른 실행이 만든 파일은 같은 내용이면 그대로 쓰고 다르면 거부 · 동시 생성은 한 번 /
 #          같은 이름의 사용자 파일·표식은 있지만 내용이 다른 파일은 거부하고 그대로 둔다 / 요청은 등록 이름과 해시를 싣는다. 프로젝트 사본(P~R)은 고정 이름 그대로다
+#   T1~T11 고정 시각 회귀 [모의 입력]: 정의 파일에는 실제 수정 시각(나노초)을 심고, 프로세스 시작은 이 셸 안의 수집 함수 재정의 또는 사본 런타임의 대역(times 의 start 줄만 바꾼다)으로 준다 —
+#          실행 속도·sleep 에 판정이 좌우되지 않는다. T10 [실환경]: macOS 에서만 실제 자식 프로세스와 임시 파일로 정밀 조회를 확인한다(다른 OS 는 [SMOKE SKIP])
 # Claude Code 의 실제 등록 동작(세션 도중 만든 정의의 감지 여부)은 이 스모크가 검증하지 않는다 — 게이트는 그 동작에 기대지 않는 대리 증거다.
 # =============================================================
 set -u
@@ -23,8 +25,8 @@ SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-native-defs-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
 TMP="$(cd "$TMP" && pwd)"   # TMPDIR 끝의 '/' 로 생기는 '//' 를 없앤다 — 로더는 cd·pwd 로 정한 경로를 보고한다
-FAKE_PID=""
-cleanup() { [ -z "$FAKE_PID" ] || kill "$FAKE_PID" 2>/dev/null; chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"; }
+FAKE_PID=""; CHILD=""
+cleanup() { [ -z "$FAKE_PID" ] || kill "$FAKE_PID" 2>/dev/null; [ -z "$CHILD" ] || kill "$CHILD" 2>/dev/null; chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/last.log" ] || sed -n '1,40p' "$TMP/last.log" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
@@ -90,6 +92,40 @@ req_file() { jq -r '.request_path' "$ND/pending.json"; }
 req_count() { ls "$ND/requests"/*.json 2>/dev/null | wc -l | tr -d ' '; }
 reset_native() { rm -rf "$ND" .agent-work/.session-* .agent-work/usage.jsonl; }
 rejection_code() { cut -d: -f1 "$ND/last-rejection.txt" 2>/dev/null; }
+# 고정 시각 [모의 입력]: 한 날짜(지역 시각 2026-03-14 12:48:50 = S0)를 기준으로 정의 파일의 수정 시각을 나노초로 심는다.
+# 프로세스 시작은 이 셸 안의 호출이면 수집 함수(native_claude_start_collect)를 다시 정의하고, 별도 프로세스(러너·공용 배치)면 사본의 런타임을 대역으로 바꾼다.
+# 두 방법 모두 CLAUDE_PID 의 숫자·ps 확인 뒤에만 닿는다 — 빈·형식 오류·죽은 pid 는 그대로 판정 없음이다.
+source "$PROJECT_SRC/tests/runtime-fixture.sh"
+S0="$(python3 -c 'import time; print(int(time.mktime((2026, 3, 14, 12, 48, 50, 0, 0, -1))))')" || fail "고정 날짜 계산 실패"
+ts() { date -d "@$1" '+%F %T' 2>/dev/null || date -r "$1" '+%F %T'; }
+set_ns() { python3 -c 'import os,sys; n=int(sys.argv[1]); [os.utime(p, ns=(n, n)) for p in sys.argv[2:]]' "$@" || fail "수정 시각 조정 실패: $*"; }
+mtime_ns() { python3 -c 'import os,sys; print(" ".join(str(os.stat(p).st_mtime_ns) for p in sys.argv[1:]))' "$@"; }
+role_fix() { # key label — FIX_START('precise <us>'|'coarse <s>')를 시작 시각으로 판정한다(CLAUDE_PID 는 호출자가 붙인다)
+  RC=0; ( set -e; source "$LOADER"; native_claude_start_collect() { printf '%s' "$FIX_START"; }
+    run_readonly_json_role VALIDATOR "$1" "$2" "$SCHEMA" "$TMP/out.json" "smoke prompt for $2" "" ) > "$TMP/last.log" 2>&1 || RC=$?
+}
+pf_fix() { RC=0; ( set -e; source "$LOADER"; native_claude_start_collect() { printf '%s' "$FIX_START"; }; native_definitions_preflight ) > "$TMP/last.log" 2>&1 || RC=$?; }
+STANDIN_ANSWER="$TMP/standin-answer"
+standin_bin() { # dest — 실제 런타임 + feature-contract 대역(times 답의 start 줄만 $STANDIN_ANSWER 로 바꾼다), manifest 는 대역의 sha256·크기로 다시 쓴다
+  local real="$FEATURE_SMOKE_RUNTIME_DIR/feature-contract"
+  mkdir -p "$1" && cp -p "$FEATURE_SMOKE_RUNTIME_DIR/feature-codex-app-server" "$1/" || return 1
+  cat > "$1/feature-contract" <<EOS
+#!/usr/bin/env bash
+if [ "\${1:-}" = times ] && [ -f "$STANDIN_ANSWER" ]; then
+  out="\$("$real" "\$@")"; rc=\$?
+  printf '%s\n' "\$out" | awk -v a="\$(cat "$STANDIN_ANSWER")" '/^start\t/ { print a; next } { print }'
+  exit "\$rc"
+fi
+exec "$real" "\$@"
+EOS
+  chmod 755 "$1/feature-contract" || return 1
+  jq --arg sha "$(_runtime_artifact_sha256 "$1/feature-contract")" --argjson size "$(wc -c < "$1/feature-contract" | tr -d ' ')" \
+    '.binaries["feature-contract"] = {sha256: $sha, size: $size}' "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json" > "$1/runtime-manifest.json"
+}
+standin_bin "$TMP/standin" || fail "대역 런타임 준비 실패"
+standin_answer() { printf 'start\t%s\t%s\n' "$1" "$2" > "$STANDIN_ANSWER"; }   # sec usec
+standin_on() { mv "$SK/bin" "$TMP/sk-bin.real" && cp -R "$TMP/standin" "$SK/bin" || fail "대역 런타임 설치 실패"; }
+standin_off() { mv "$SK/bin" "$TMP/sk-bin.standin-$RANDOM" && mv "$TMP/sk-bin.real" "$SK/bin" || fail "실제 런타임 복원 실패"; }
 
 # ---------- P1~P6: prepare-agents ----------
 prep
@@ -215,6 +251,95 @@ CLAUDE_PID="abc" role_ro v-g6 smoke-g6
 reset_native
 pass "G6: 형식이 틀린 CLAUDE_PID 도 판정하지 않는다(발행)"
 
+# ---------- T3~T9: 고정 시각 회귀 [모의 입력] — 요청 발행 직전 게이트 ----------
+VDEF="$AGENTS/feature-validator.md"
+X=$((S0 + 100))
+set_ns "$((X * 1000000000 + 100000000))" "$VDEF"
+FIX_START="precise $((X * 1000000 + 900000))" CLAUDE_PID="$FAKE_PID" role_fix v-t3 smoke-t3
+[ "$RC" = 42 ] && [ "$(req_count)" = 1 ] && [ "$(jq -r '.state' "$(req_file)")" = PREPARED ] || fail "T3: 같은 초에 파일 .100, 시작 .900 인데 요청을 발행하지 않음(rc=$RC)"
+pass "T3 [모의 입력]: 같은 초에 파일 .100, 시작 .900 → 통과(exit 42, PREPARED 1건)"
+reset_native
+
+blocked_twice() { # label file-ns start want — 같은 CLAUDE_PID 로 두 번 시도해 둘 다 요청 없이 43
+  local try
+  set_ns "$2" "$VDEF"
+  for try in 1 2; do
+    FIX_START="$3" CLAUDE_PID="$FAKE_PID" role_fix v-t4 smoke-t4
+    [ "$RC" = 43 ] && [ "$(rejection_code)" = NATIVE_AGENT_RESTART_REQUIRED ] && [ ! -f "$ND/pending.json" ] && [ "$(req_count)" = 0 ] || fail "$1: 시도 $try 가 요청 없이 43 이 아님(rc=$RC)"
+    grep -Fq "$4" "$ND/last-rejection.txt" || fail "$1: 시도 $try 의 사유가 '$4' 가 아님: $(cat "$ND/last-rejection.txt" 2>/dev/null)"
+    grep -q "이 Claude Code 세션(CLAUDE_PID $FAKE_PID, 시작 .*)이 다음 native Agent 정의를 등록했다는 근거가 부족하다: " "$ND/last-rejection.txt" || fail "$1: 중단 상세의 머리말이 근거 부족을 말하지 않음"
+  done
+  reset_native
+}
+blocked_twice T4 "$((X * 1000000000 + 900000000))" "precise $((X * 1000000 + 100000))" "feature-validator.md(수정 $(ts "$X").900000000, 시작 $(ts "$X").100000 — 시작 후 수정)"
+blocked_twice T4 "$((X * 1000000000 + 500000000))" "precise $((X * 1000000 + 500000))" "feature-validator.md(수정 $(ts "$X").500000000, 시작 $(ts "$X").500000 — 정밀도 부족: 선후 불명)"
+pass "T4 [모의 입력]: 같은 초에 파일 .900·시작 .100 은 '시작 후 수정', 두 시각이 같으면 '정밀도 부족: 선후 불명' — 같은 PID 로 다시 해도 요청 0건(두 시각을 소수부까지 보인다)"
+
+T=$((S0 + 200))
+set_ns "$(((T - 1) * 1000000000))" "$VDEF"
+FIX_START="coarse $T" CLAUDE_PID="$FAKE_PID" role_fix v-t5 smoke-t5
+[ "$RC" = 43 ] && grep -Fq "feature-validator.md(수정 $(ts "$((T - 1))")(초 단위), 시작 $(ts "$T")(ps 추정 ±1초) — 정밀도 부족: 선후 불명)" "$ND/last-rejection.txt" \
+  || fail "T5: 정밀 조회 없이 1초 전 정의가 근거 부족으로 막히지 않음(rc=$RC, $(cat "$ND/last-rejection.txt" 2>/dev/null))"
+reset_native
+set_ns "$(((T - 2) * 1000000000))" "$VDEF"
+FIX_START="coarse $T" CLAUDE_PID="$FAKE_PID" role_fix v-t5 smoke-t5
+[ "$RC" = 42 ] && [ "$(req_count)" = 1 ] && [ "$(jq -r '.state' "$(req_file)")" = PREPARED ] || fail "T5: 정밀 조회 없이 2초 전 정의가 통과하지 않음(rc=$RC)"
+pass "T5 [모의 입력]: 정밀 조회가 없으면(ps 추정 시작) 1초 전 정의는 정밀도 부족으로 막고, 2초 전 정의는 통과한다(종전 2초 여유)"
+reset_native
+
+out="$( ( source "$LOADER"; native_order_verdict feature-validator.md "" "" "precise 1000000"; printf 'rc=%s|%s\n' "$?" "$NATIVE_REG_DETAIL" ) 2>/dev/null | tail -1 )"
+[ "$out" = "rc=1|feature-validator.md(수정 시각을 읽지 못함)" ] || fail "T8: 읽지 못한 수정 시각을 막지 않음: $out"
+pass "T8 [모의 입력]: 판정이 읽지 못한 파일 시각을 받으면 '수정 시각을 읽지 못함' 으로 막는다"
+
+freshen "$VDEF"; standin_answer "$S0" 0; standin_on
+for pid in "" "$dead_pid" abc; do
+  CLAUDE_PID="$pid" role_ro v-t9 smoke-t9
+  [ "$RC" = 42 ] && [ "$(req_count)" = 1 ] || { standin_off; fail "T9: 대역 런타임에서 CLAUDE_PID='$pid' 가 판정 없이 발행되지 않음(rc=$RC)"; }
+  reset_native
+done
+CLAUDE_PID="$FAKE_PID" role_ro v-t9 smoke-t9
+t9_rc="$RC"; t9_detail="$(cat "$ND/last-rejection.txt" 2>/dev/null)"
+standin_off; reset_native
+[ "$t9_rc" = 43 ] && grep -Fq "시작 $(ts "$S0").000000 — 시작 후 수정)" <<< "$t9_detail" || fail "T9: 살아 있는 pid 에서 대역의 시작 시각으로 판정하지 않음(rc=$t9_rc, $t9_detail)"
+freshen "$VDEF"
+CLAUDE_PID="$FAKE_PID" FEATURE_NATIVE_START_OVERRIDE="precise $((($(date +%s) + 3600) * 1000000))" role_ro v-t9b smoke-t9b
+[ "$RC" = 43 ] && grep -q 'feature-validator.md(수정 .* — 시작 후 수정)' "$ND/last-rejection.txt" || fail "T9: 실제 런타임에서 시작 후 수정한 정의가 환경 변수로 통과함(rc=$RC, $(cat "$ND/last-rejection.txt" 2>/dev/null))"
+! grep -q FEATURE_NATIVE_START_OVERRIDE "$BRIDGE" || fail "T9: 브리지에 시작 시각 대체 변수가 있다"
+reset_native
+age_all; CLAUDE_PID="$FAKE_PID" prep
+[ "$RC" = 0 ] && ! grep -q '^\[ACTION\]' "$TMP/last.log" && grep -q '재시작이 필요 없다' "$TMP/last.log" || fail "T9: 통과하는 정의에서 prepare-agents 가 rc=$RC 이거나 재시작을 안내함"
+freshen "$VDEF"; CLAUDE_PID="$FAKE_PID" prep
+[ "$RC" = 0 ] && grep -q "^\[ACTION\] 이 명령을 실행한 Claude Code 세션(CLAUDE_PID $FAKE_PID, 시작 .*)은 다음 정의를 등록했다는 근거가 부족하다: feature-validator.md(수정 .* — 시작 후 수정)" "$TMP/last.log" \
+  || fail "T9: 막히는 정의에서 prepare-agents 가 rc=$RC 이거나 [ACTION] 이 없음"
+age "$VDEF"
+pass "T9 [모의 입력]: 빈·죽은·형식 오류 CLAUDE_PID 는 대역 런타임에서도 판정 없이 발행하고, 실제 런타임의 살아 있는 pid 는 환경 변수로 시작 시각을 바꿀 수 없다 — prepare-agents 는 두 경우 모두 exit 0, 막힐 때만 [ACTION]"
+
+# ---------- T10: 실환경 — 실제 자식 프로세스와 임시 파일(대역·재정의 없음) ----------
+RT="$SK/bin/feature-contract"
+if [ "$(uname -s)" = Darwin ]; then
+  RE="$TMP/realenv"; mkdir -p "$RE"; echo a > "$RE/feature-a.md"
+  sleep 60 & CHILD=$!
+  disown "$CHILD" 2>/dev/null || true
+  IFS=$'\t' read -r tag csec cusec <<< "$("$RT" times --pid "$CHILD")"
+  [ "$tag" = start ] && [[ "$csec" =~ ^[0-9]+$ ]] && [[ "$cusec" =~ ^[0-9]+$ ]] && [ "$cusec" -lt 1000000 ] || fail "T10: 자식 프로세스의 정밀 시작을 읽지 못함($tag $csec $cusec)"
+  python3 -c 'import sys,time
+t = int(sys.argv[1]) * 10**6 + int(sys.argv[2]) + 100000
+while time.time_ns() // 1000 < t: time.sleep(0.01)' "$csec" "$cusec"
+  echo b > "$RE/feature-b.md"
+  coarse="$( ( source "$LOADER"; native_claude_start_collect() { printf 'coarse %s' "$2"; }; CLAUDE_PID="$CHILD" native_claude_start ) 2>/dev/null | tail -1 )"
+  coarse="${coarse##* }"; [[ "$coarse" =~ ^[0-9]+$ ]] && gap=$((csec - coarse)) && [ "${gap#-}" -le 1 ] || fail "T10: 정밀 시작($csec)이 ps 추정($coarse)과 1초 넘게 다름"
+  [ "$("$RT" times "$RE/feature-a.md" | cut -f3)" = "$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns % 10**9)' "$RE/feature-a.md")" ] || fail "T10: 런타임의 나노초가 파일 시스템 값과 다름"
+  ( source "$LOADER"; s="$(CLAUDE_PID="$CHILD" native_claude_start)" || exit 1; printf 'S %s\n' "$s"
+    if native_definition_registered "$RE/feature-a.md" "" "$s"; then echo "A pass"; else echo "A $NATIVE_REG_DETAIL"; fi
+    if native_definition_registered "$RE/feature-b.md" "" "$s"; then echo "B pass"; else echo "B $NATIVE_REG_DETAIL"; fi ) > "$TMP/last.log" 2>&1
+  kill "$CHILD" 2>/dev/null; CHILD=""
+  grep -q '^S precise [0-9]*$' "$TMP/last.log" && grep -qx 'A pass' "$TMP/last.log" && grep -q '^B feature-b.md(수정 .* — 시작 후 수정)$' "$TMP/last.log" || fail "T10: 실제 프로세스 앞뒤 파일의 판정이 틀림"
+  pass "T10 [실환경]: 커널 시작 시각(마이크로초)과 파일 나노초를 읽고, 자식 시작 전 파일은 통과·뒤 파일은 '시작 후 수정'"
+else
+  [ "$("$RT" times --pid "$$")" = "$(printf 'start\tunavailable')" ] || fail "T10: macOS 가 아닌데 정밀 시작을 답함"
+  echo "[SMOKE SKIP] T10 [실환경]: macOS 가 아니라 정밀 시작 조회가 없다(start unavailable) — 실환경 확인을 건너뛴다"
+fi
+
 # ---------- F1~F4: 피처 시작 일괄 준비 ----------
 age_all; before="$(mtimes)"
 CLAUDE_PID="$FAKE_PID" pf
@@ -315,6 +440,7 @@ reset_native
 setcfg 's|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL="gpt-6-astra"|'
 : > "$CLI_LOG"
 RUN=".claude/skills/feature/scripts/feature-run.sh"
+cp -R .agent-work "$TMP/agent-work.before-r"
 RC=0; CLAUDE_PID="$FAKE_PID" FEATURE_NATIVE_AGENTS_DIR="$TMP/agents-r" bash "$RUN" > "$TMP/last.log" 2>&1 || RC=$?
 [ "$RC" = 2 ] && [ "$(jq -r '.status' .agent-work/run-state.json)" = NEED_USER ] && [ "$(jq -r '.reason' .agent-work/run-state.json)" = NATIVE_AGENT_RESTART_REQUIRED ] \
   || fail "R1: 러너가 NEED_USER NATIVE_AGENT_RESTART_REQUIRED 로 멈추지 않음(rc=$RC, $(jq -c '{status,reason}' .agent-work/run-state.json 2>/dev/null))"
@@ -328,8 +454,50 @@ RC=0; CLAUDE_PID="$FAKE_PID" FEATURE_NATIVE_AGENTS_DIR="$TMP/agents-r" bash "$RU
 [ "$(jq -r '.reason' .agent-work/run-state.json)" != NATIVE_AGENT_RESTART_REQUIRED ] && grep -q codex "$CLI_LOG" \
   || fail "R2: 재시작 뒤에도 게이트를 지나지 못함(rc=$RC, $(jq -c '{status,reason}' .agent-work/run-state.json 2>/dev/null))"
 pass "R2: '재시작' 뒤(정의가 프로세스보다 먼저 있음) 같은 명령은 게이트를 지나 검증자를 부른다(rc=$RC, $(jq -r '.status' .agent-work/run-state.json))"
+
+# ---------- T1: 실제 러너 [모의 입력] — 세 정의 모두 12:48:49.950 에 있고 프로세스는 12:48:50.010 시작 ----------
+rm -rf .agent-work && cp -R "$TMP/agent-work.before-r" .agent-work
+T1D="$TMP/agents-t1"
+RC=0; FEATURE_NATIVE_AGENTS_DIR="$T1D" bash "$BRIDGE" prepare-agents > "$TMP/last.log" 2>&1 || RC=$?
+[ "$RC" = 0 ] && [ "$(ls "$T1D" | wc -l | tr -d ' ')" = 3 ] || fail "T1: 준비 — 세 정의를 쓰지 못함(rc=$RC)"
+set_ns "$(((S0 - 1) * 1000000000 + 950000000))" "$T1D"/*.md
+t1_before="$(mtime_ns "$T1D"/*.md) $(cat "$T1D"/*.md | shasum -a 256)"
+standin_answer "$S0" 10000; standin_on; : > "$CLI_LOG"
+RC=0; CLAUDE_PID="$FAKE_PID" FEATURE_NATIVE_AGENTS_DIR="$T1D" bash "$RUN" > "$TMP/last.log" 2>&1 || RC=$?
+standin_off
+[ "$(jq -r '.reason' .agent-work/run-state.json)" != NATIVE_AGENT_RESTART_REQUIRED ] && ! grep -q NATIVE_AGENT_RESTART_REQUIRED "$TMP/last.log" \
+  && ! grep -Eq '^\[(ACTION|STOP)\].*(재시작|RESTART)' "$TMP/last.log" && grep -q codex "$CLI_LOG" \
+  || fail "T1: 프로세스 시작 직전에 있던 정의인데 첫 실행이 검증자까지 가지 못함(rc=$RC, $(jq -c '{status,reason}' .agent-work/run-state.json 2>/dev/null))"
+[ "$(mtime_ns "$T1D"/*.md) $(cat "$T1D"/*.md | shasum -a 256)" = "$t1_before" ] || fail "T1: 정의의 내용·수정 시각이 바뀜"
+pass "T1 [모의 입력]: 실제 러너 — 세 정의가 12:48:49.950, 프로세스가 12:48:50.010 시작이면 정의를 다시 쓰지도 재시작을 안내하지도 않고 첫 실행에서 모의 검증자를 부른다"
+reset_native
+
+# ---------- T6: 세 정의 중 하나만 이번 실행이 만들거나 고침 [모의 입력] ----------
+T6D="$TMP/agents-t6"
+RC=0; FEATURE_NATIVE_AGENTS_DIR="$T6D" bash "$BRIDGE" prepare-agents > "$TMP/last.log" 2>&1 || RC=$?
+[ "$RC" = 0 ] && [ "$(ls "$T6D" | wc -l | tr -d ' ')" = 3 ] || fail "T6: 준비 — 세 정의를 쓰지 못함(rc=$RC)"
+set_ns "$(((S0 + 300) * 1000000000 + 100000000))" "$T6D"/*.md
+mv "$T6D/feature-fixer.md" "$TMP/fixer.t6"
+t6_only() { # label want — 중단 상세가 fixer 만 그 사유로 든다
+  [ "$RC" = 43 ] && [ "$(rejection_code)" = NATIVE_AGENT_RESTART_REQUIRED ] && grep -Fq "$2" "$ND/last-rejection.txt" \
+    && ! grep -Eq 'feature-(designer|worker)\.md\(' "$ND/last-rejection.txt" || fail "$1: fixer 만 '$2' 로 들어 멈추지 않음(rc=$RC, $(cat "$ND/last-rejection.txt" 2>/dev/null))"
+  rm -f "$ND/last-rejection.txt"
+}
+export FEATURE_NATIVE_AGENTS_DIR="$T6D"
+FIX_START="precise $(((S0 + 310) * 1000000))" CLAUDE_PID="$FAKE_PID" pf_fix; t6_only "T6(생성)" "feature-fixer.md(이번 실행이 새로 만듦)"
+set_ns "$(((S0 + 320) * 1000000000 + 100000000))" "$T6D/feature-fixer.md"   # 이번 실행이 쓴 파일의 시각을 고정 — 벽시계에 기대지 않는다
+FIX_START="precise $(((S0 + 310) * 1000000))" CLAUDE_PID="$FAKE_PID" pf_fix; t6_only "T6(같은 시작 재실행)" "— 시작 후 수정)"
+later="precise $(((S0 + 330) * 1000000))"; t6_before="$(mtime_ns "$T6D"/*.md)"
+FIX_START="$later" CLAUDE_PID="$FAKE_PID" pf_fix
+[ "$RC" = 0 ] && [ "$(mtime_ns "$T6D"/*.md)" = "$t6_before" ] || fail "T6: 그 파일보다 뒤에 시작한 프로세스에서 통과하지 못했거나 정의를 다시 씀(rc=$RC)"
+setcfg 's|^FIXER_EFFORT=.*|FIXER_EFFORT="low"|'
+FIX_START="$later" CLAUDE_PID="$FAKE_PID" pf_fix; t6_only "T6(갱신)" "feature-fixer.md(이번 실행이 고쳐 씀)"
+setcfg 's|^FIXER_EFFORT=.*|FIXER_EFFORT="high"|'
+unset FEATURE_NATIVE_AGENTS_DIR
+pass "T6 [모의 입력]: 세 정의 중 이번 실행이 만들거나 고친 하나만 들어 멈추고, 같은 시작으로 재실행해도 '시작 후 수정' 으로 막으며, 그 뒤에 시작한 프로세스에서는 다시 쓰지 않고 통과한다"
+reset_native
 # ---------- N1~N6: 공용 배치 — 내용이 이름인 정의 ----------
-source "$PROJECT_SRC/tests/runtime-fixture.sh"; source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
+source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
 W="$(cd "$TMP" && pwd -P)/world"; mkdir -p "$W"
 shared_layout_source "$TMP/source-a" && cp -R "$TMP/source-a" "$TMP/source-b" || fail "N: 소스 준비 실패"
 echo "다른 본문" >> "$TMP/source-b/.claude/skills/feature/agents/feature-worker.md"
@@ -421,10 +589,26 @@ pids=""; for i in 1 2 3 4 5 6; do (cd "$PROJ" && bash "$PREP" prepare-agents) > 
 for pid in $pids; do wait "$pid" || fail "N6: 동시 생성 가운데 하나가 실패함: $(cat "$TMP"/prepare-*.log)"; done
 cmp -s "$target" "$TMP/validator.good" && [ "$(cat "$TMP"/prepare-*.log | grep -c 'agent 정의 생성: ')" = 4 ] && [ "$(ls -A "$DEFS" | wc -l | tr -d ' ')" = 4 ] || fail "N6: 동시 생성이 정의를 한 번씩만 만들지 않음: $(ls -A "$DEFS")"
 pass "N6: 확인과 게시 사이에 생긴 파일은 같은 내용이면 그대로 쓰고 다르면 거부하며, 동시 생성은 정의를 한 번씩만 만든다"
+
+# ---------- T11: 공용 배치 [모의 입력] — 대역 런타임으로 조립한 버전, 같은 초에 파일 .100·시작 .900 ----------
+X=$((S0 + 400)); standin_answer "$X" 900000
+VS="$(FEATURE_SMOKE_RUNTIME_DIR="$TMP/standin" shared_layout_version "$W/store" 4444444444444444444444444444444444444444 "$TMP/source-a")" || fail "T11: 대역 런타임 버전 조립 실패"
+shared_start "$VS" n7
+set_ns "$((X * 1000000000 + 100000000))" "$DEFS"/*.md
+shared_run "$VS" n7
+[ "$RC" = 42 ] && [ "$(jq -r .reason "$TREE/.agent-work/run-state.json")" != NATIVE_AGENT_RESTART_REQUIRED ] && [ -e "$TREE/.agent-work/native-agent/pending.json" ] \
+  || fail "T11: 공용 배치에서 시작보다 앞선 정의인데 요청을 발행하지 않음(rc $RC, $(jq -c '{status,reason}' "$TREE/.agent-work/run-state.json"))"
+pass "T11 [모의 입력]: 공용 배치도 같은 판정이다 — 같은 초에 파일 .100·시작 .900 이면 재시작 없이 요청을 발행한다(exit 42)"
 [ ! -s "$CLI_LOG" ] || fail "N: 모델 CLI 가 불림: $(cat "$CLI_LOG")"
 [ -z "$(ls "$AGENTS" | grep -E -- '-[0-9a-f]{12}\.md$')" ] || fail "N: 프로젝트 사본의 정의에 해시 이름이 생김"
 pass "N5: 같은 이름의 사용자 파일·내용이 다른 관리 파일은 거부하고 그대로 둔다(요청 없음)"
 
 for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
+
+# ---------- T12: 문서 — 네 문서가 중단 사유 '시작 후 수정'·'정밀도 부족' 을 안내한다 ----------
+for doc in .claude/skills/feature/references/native-agent.md .claude/skills/feature/references/exit-states-resume.md .claude/skills/feature/references/pitfalls.md docs/troubleshooting.md; do
+  for label in '시작 후 수정' '정밀도 부족'; do grep -Fq "$label" "$PROJECT_SRC/$doc" || fail "T12: $doc 에 중단 사유 '$label' 이 없음"; done
+done
+pass "T12: native-agent.md·exit-states-resume.md·pitfalls.md·troubleshooting.md 가 중단 사유 '시작 후 수정'·'정밀도 부족' 을 안내한다"
 
 echo "[SMOKE] native Agent 정의 사전 준비·등록 증거 게이트 — 전부 통과"

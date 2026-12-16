@@ -232,12 +232,20 @@ native_definition_ensure() { # ROLE model effort
 # (실측: 세션 시작 때 .claude/agents/ 가 없던 프로젝트에서 러너가 정의를 처음 쓴 11초 뒤의 dispatch 가 "Agent type '…' not found" 로 돌아왔다. 그 호출은
 #  PreToolUse 훅이 이미 DISPATCHING 으로 기록한 뒤라 실행 여부 불명으로 남고 discard 로만 정리된다. 디렉터리가 있던 세션에서 새 정의를 감지하는지는 미검증).
 # Shell 은 메인 세션의 Agent 등록 목록을 볼 수 없다. 그래서 대리 증거만 쓴다: 정의 파일의 수정 시각이 메인 Claude Code 프로세스(CLAUDE_PID — Claude Code 가
-# Bash 도구 환경에 넣는다)의 시작보다 앞서면 "그 프로세스가 시작할 때 이미 있었다" = 등록 증거로 본다. 그 밖(이번 실행이 썼음·프로세스보다 늦음·시각 불명)은 증거 없음이다.
+# Bash 도구 환경에 넣는다)의 시작보다 확실히 앞서면 "그 프로세스가 시작할 때 이미 있었다" = 등록 증거로 본다. 그 밖(이번 실행이 썼음·시작 후 수정·시각 불명·정밀도 부족)은 증거 없음이다.
 # 이 판정은 요청을 발행하기 '전'에만 쓴다 — 증거가 없으면 요청을 만들지 않고 멈춘다. dispatch 뒤의 판정(DISPATCHING 의 실행 여부 불명·중복 dispatch 차단)은 그대로다.
 # CLAUDE_PID 가 없거나 그 프로세스를 볼 수 없으면(터미널 단독 실행 등) 판정하지 않고 종전대로 진행한다 — 그 요청은 나중에 어느 세션이 dispatch 할지 모른다.
-native_file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+# 수집(native_claude_start·native_file_time)과 판정(native_order_verdict)을 나눈다 — 판정은 수집한 값만 본다. 정밀 시각은 검증된 런타임(feature-contract times)이 읽고,
+# 런타임이 답하지 못하면 종전의 초 단위 값(ps 경과 시간·stat)으로 판정한다. 그 경로는 [FAIL] 을 내지 않는다(feature_contract 래퍼를 쓰지 않는 이유).
 native_epoch_fmt() { date -d "@$1" '+%F %T' 2>/dev/null || date -r "$1" '+%F %T' 2>/dev/null || printf '%s' "$1"; }
-native_claude_started_at() { # → 메인 Claude Code 프로세스의 시작 시각(epoch). CLAUDE_PID 가 없거나 그 프로세스를 볼 수 없으면 1
+native_start_fmt() { # 'precise <epoch_us>' | 'coarse <epoch_s>' → 사람이 읽는 시각
+  local v="${1##* }"
+  case "$1" in
+    precise\ *) printf '%s.%06d' "$(native_epoch_fmt "$((10#$v / 1000000))")" "$((10#$v % 1000000))";;
+    *) printf '%s(ps 추정 ±1초)' "$(native_epoch_fmt "$((10#$v))")";;
+  esac
+}
+native_claude_start() { # → 'precise <epoch_us>' | 'coarse <epoch_s>'. CLAUDE_PID 가 없거나 형식이 틀리거나 그 프로세스를 볼 수 없으면 1(판정 없음)
   local pid="${CLAUDE_PID:-}" et d=0 h=0 m="" s="" a b c
   case "$pid" in ''|*[!0-9]*) return 1;; esac
   # etime 은 BSD·procps 모두 [[dd-]hh:]mm:ss 다(etimes 는 BSD 에 없다)
@@ -248,25 +256,64 @@ native_claude_started_at() { # → 메인 Claude Code 프로세스의 시작 시
   if [ -n "${c:-}" ]; then h="$a"; m="$b"; s="$c"; else m="${a:-}"; s="${b:-}"; fi
   [ -n "$m" ] && [ -n "$s" ] || return 1
   case "$d$h$m$s" in *[!0-9]*) return 1;; esac
-  printf '%s' "$(( $(date +%s) - (10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s) ))"
+  native_claude_start_collect "$pid" "$(( $(date +%s) - (10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s) ))"
+}
+native_claude_start_collect() { # pid coarse-epoch-s → 'precise <epoch_us>'(커널 기록) | 'coarse <epoch_s>'
+  local out="" tag="" sec="" usec="" rest=""
+  if runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" > /dev/null 2>&1; then
+    out="$("$(runtime_bin feature-contract)" times --pid "$1" 2>/dev/null)" || out=""
+    IFS=$'\t' read -r tag sec usec rest <<< "${out%%$'\n'*}"
+  fi
+  if [ "$tag" = start ] && [[ "$sec" =~ ^[0-9]+$ ]] && [[ "$usec" =~ ^[0-9]+$ ]] && [ $((10#$usec)) -lt 1000000 ]; then
+    printf 'precise %s' "$((10#$sec * 1000000 + 10#$usec))"
+  else
+    printf 'coarse %s' "$2"
+  fi
+}
+native_file_time() { # path → '<sec> <nsec>'(런타임이 못 읽으면 stat 의 초 단위 '<sec> 0'). 둘 다 못 읽으면 1
+  local out="" tag="" sec="" nsec="" rest=""
+  if runtime_artifact_verify "$FEATURE_SKILL_DIR/bin" > /dev/null 2>&1; then
+    out="$("$(runtime_bin feature-contract)" times "$1" 2>/dev/null)" || out=""
+    IFS=$'\t' read -r tag sec nsec rest <<< "${out%%$'\n'*}"
+  fi
+  if [ "$tag" = mtime ] && [[ "$sec" =~ ^[0-9]+$ ]] && [[ "$nsec" =~ ^[0-9]+$ ]]; then
+    printf '%s %s' "$((10#$sec))" "$((10#$nsec))"; return 0
+  fi
+  sec="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null)" || sec=""
+  [[ "$sec" =~ ^[0-9]+$ ]] || return 1
+  printf '%s 0' "$((10#$sec))"
 }
 NATIVE_REG_DETAIL=""
-native_definition_registered() { # def-path written(created|updated|빈 값) started-epoch → 0 등록 증거 있음 / 1 없음(사유는 NATIVE_REG_DETAIL)
-  local mt name; name="$(basename "$1")"; NATIVE_REG_DETAIL=""
+# 순수 판정: 정수 나노초 구간 비교. 소수부가 0 이면 초 단위만 아는 값으로 보고 그 초 전체를 구간으로 둔다(0 으로 채워 같은 초의 선후를 정하지 않는다).
+# ps 추정 시작은 (s-1, s+1) 이라 초 단위 파일과는 종전의 mtime + 2 <= started 규칙이 된다.
+native_order_verdict() { # name written(created|updated|빈 값) file-time('<sec> <nsec>'|빈 값) start → 0 등록 증거 있음 / 1 없음(사유는 NATIVE_REG_DETAIL)
+  local name="$1" fs fn fb fe sv sb se ftext label
+  NATIVE_REG_DETAIL=""
   if [ -n "$2" ]; then
     NATIVE_REG_DETAIL="$name(이번 실행이 $([ "$2" = created ] && printf '새로 만듦' || printf '고쳐 씀'))"; return 1
   fi
-  mt="$(native_file_mtime "$1")" || mt=""
-  case "$mt" in ''|*[!0-9]*) NATIVE_REG_DETAIL="$name(수정 시각을 읽지 못함)"; return 1;; esac
-  # 초 단위 두 시각(프로세스 시작은 경과 시간에서 역산)이라 2초 여유를 둔다 — 경계는 증거 없음 쪽으로 닫는다
-  [ $((mt + 2)) -le "$3" ] && return 0
-  NATIVE_REG_DETAIL="$name(수정 $(native_epoch_fmt "$mt"))"; return 1
+  if [ -z "$3" ]; then NATIVE_REG_DETAIL="$name(수정 시각을 읽지 못함)"; return 1; fi
+  fs="$((10#${3%% *}))"; fn="$((10#${3##* }))"; sv="$((10#${4##* }))"
+  if [ "$fn" -ne 0 ]; then fb=$((fs * 1000000000 + fn)); fe=$((fb + 1)); else fb=$((fs * 1000000000)); fe=$((fb + 1000000000)); fi
+  case "$4" in
+    precise\ *) sb=$((sv * 1000)); se=$((sb + 1000));;
+    *) sb=$(((sv - 1) * 1000000000)); se=$(((sv + 1) * 1000000000));;
+  esac
+  [ "$fe" -le "$sb" ] && return 0
+  if [ "$fn" -ne 0 ]; then ftext="$(native_epoch_fmt "$fs").$(printf '%09d' "$fn")"; else ftext="$(native_epoch_fmt "$fs")(초 단위)"; fi
+  if [ "$fb" -ge "$se" ]; then label='시작 후 수정'; else label='정밀도 부족: 선후 불명'; fi
+  NATIVE_REG_DETAIL="$name(수정 $ftext, 시작 $(native_start_fmt "$4") — $label)"; return 1
+}
+native_definition_registered() { # def-path written start → native_order_verdict(파일 시각은 지금 읽는다)
+  local ft
+  ft="$(native_file_time "$1")" || ft=""
+  native_order_verdict "$(basename "$1")" "$2" "$ft" "$3"
 }
 # 증거가 없을 때의 중단. 요청 state 는 건드리지 않는다(요청이 없거나 PREPARED 그대로다). 하위 루프에서도 같은 43 경로로 최상위 러너까지 올라가
 # 러너가 NEED_USER NATIVE_AGENT_RESTART_REQUIRED 로 바꿔 돌려준다(feature-run.sh 의 native_on_rejected).
-native_restart_required() { # defs-detail started-epoch [request-note]
+native_restart_required() { # entries start [request-note]
   local note="${3:-native 요청은 발행하지 않았다(모델 호출 0회 — dispatch 할 것이 없다)}" detail
-  detail="native Agent 정의가 지금의 메인 Claude Code 프로세스(CLAUDE_PID ${CLAUDE_PID:-?}, 시작 $(native_epoch_fmt "$2"))보다 나중에 쓰였다: $1 — 이 세션이 그 정의를 등록했다는 증거가 없다(세션 도중 생긴 정의로 dispatch 하면 'Agent type … not found' 로 돌아올 수 있고, 그 호출은 실행 여부 불명으로 남아 discard 로만 정리된다). $note. Claude Code 세션을 다시 시작(같은 대화 재개 — CLI 는 claude --continue 또는 --resume)한 뒤 같은 feature-run 명령을 재실행한다. 정의는 이미 디스크에 있다 — 설정을 바꾸지 않았다면 다시 쓰지 않고 통과한다"
+  detail="이 Claude Code 세션(CLAUDE_PID ${CLAUDE_PID:-?}, 시작 $(native_start_fmt "$2"))이 다음 native Agent 정의를 등록했다는 근거가 부족하다: $1 — 이 세션이 그 정의를 등록했다는 증거가 없다(세션 도중 생긴 정의로 dispatch 하면 'Agent type … not found' 로 돌아올 수 있고, 그 호출은 실행 여부 불명으로 남아 discard 로만 정리된다). $note. Claude Code 세션을 다시 시작(같은 대화 재개 — CLI 는 claude --continue 또는 --resume)한 뒤 같은 feature-run 명령을 재실행한다. 정의는 이미 디스크에 있다 — 설정을 바꾸지 않았다면 다시 쓰지 않고 통과한다"
   native_restart_stop "$detail"
 }
 native_restart_stop() { # detail — NATIVE_AGENT_RESTART_REQUIRED 중단의 공통 출구(요청 state 불변, exit 43)
@@ -279,7 +326,7 @@ native_restart_stop() { # detail — NATIVE_AGENT_RESTART_REQUIRED 중단의 공
 # 요청 발행 직전(native_prepare): 이번 요청이 쓸 정의 하나를 본다.
 native_definition_gate() { # def-path written
   local started
-  if ! started="$(native_claude_started_at)"; then
+  if ! started="$(native_claude_start)"; then
     [ -z "$2" ] || echo "[native] CLAUDE_PID 가 없어(또는 그 프로세스를 볼 수 없어) 방금 쓴 agent 정의($1)의 등록 여부를 확인하지 않았다 — 이 요청을 dispatch 할 Claude Code 세션은 이 정의가 쓰인 뒤에 시작해야 한다" >&2
     return 0
   fi
@@ -310,7 +357,7 @@ native_definitions_ensure_all() {
   done
   return "$rc"
 }
-native_definitions_unregistered() { # started-epoch → NATIVE_PREP_DEFS 가운데 등록 증거가 없는 정의(쉼표로 이은 사유) 를 stdout
+native_definitions_unregistered() { # start → NATIVE_PREP_DEFS 가운데 등록 증거가 없는 정의(쉼표로 이은 사유) 를 stdout
   local path written out=""
   while IFS=$'\t' read -r path written; do
     [ -n "$path" ] || continue
@@ -341,7 +388,7 @@ native_prepared_request_gate() {
   if [ -n "$how" ]; then
     native_restart_stop "처리되지 않은 native 요청 $rid($prole, $(native_request_field '.model') / effort $(native_request_field '.effort'))을 dispatch 할 수 없다 — $how. 그대로 dispatch 하면 없는 정의는 'Agent type … not found' 로 실행 여부 불명(DISPATCHING)에 갇히고, 다른 정의는 Agent 가 다 돈 뒤 수용 단계에서 거부된다. 요청은 PREPARED 그대로 두었다(모델 호출 0회). 복구(사용자 결정 뒤): config.sh 의 모델·effort 를 요청 발행 때 값으로 둔 채 'bash $(native_skill_dir)/scripts/native-agent-bridge.sh prepare-agents' 로 정의를 다시 쓰고, Claude Code 세션을 다시 시작(같은 대화 재개)한 뒤 같은 명령을 재실행한다 — 정의가 요청 발행 때와 같아야 통과한다. 설정 변경이 의도라면 $(native_recovery_cmd discard "$rid") 로 요청을 치운다(작업 트리가 호출 전 상태일 때만). 정의 파일을 손으로 고치거나 복사해 넣지 않는다"
   fi
-  started="$(native_claude_started_at)" || return 0
+  started="$(native_claude_start)" || return 0
   native_definition_registered "$path" "" "$started" \
     || native_restart_required "$NATIVE_REG_DETAIL" "$started" "처리되지 않은 native 요청 $(native_pending_field '.request_id')($(native_pending_field '.role'))은 PREPARED 그대로 둔다(dispatch 하지 않았다 — 재시작한 세션에서 그 dispatch 를 한 번 보낸다)"
 }
@@ -355,7 +402,7 @@ native_definitions_preflight() {
   fi
   native_definitions_ensure_all || return 1
   [ "$NATIVE_PREP_NATIVE" -gt 0 ] || return 0
-  if ! started="$(native_claude_started_at)"; then
+  if ! started="$(native_claude_start)"; then
     [ "$NATIVE_PREP_WROTE" = 0 ] || echo "[native] agent 정의 ${NATIVE_PREP_WROTE}개를 썼지만 CLAUDE_PID 가 없어(또는 그 프로세스를 볼 수 없어) 등록 여부를 확인하지 않았다 — native 요청을 dispatch 할 Claude Code 세션은 지금 이후에 시작해야 한다" >&2
     return 0
   fi
@@ -617,7 +664,7 @@ native_print_dispatch() {
   local def_checked="" def_path def_started
   if [ "$(jq -r '.state' "$f" 2>/dev/null)" = PREPARED ] && [ -n "$(jq -r '.agent_definition_written // ""' "$f" 2>/dev/null)" ]; then
     def_path="$(jq -r '.agent_definition_path // ""' "$f" 2>/dev/null)"
-    if [ -n "$def_path" ] && [ -f "$def_path" ] && def_started="$(native_claude_started_at)" && native_definition_registered "$def_path" "" "$def_started"; then def_checked=1; fi
+    if [ -n "$def_path" ] && [ -f "$def_path" ] && def_started="$(native_claude_start)" && native_definition_registered "$def_path" "" "$def_started"; then def_checked=1; fi
   fi
   # PREPARED 의 도구·인자·dispatch 한 줄·금지 줄은 자동 재개 envelope 과 같은 렌더러가 만든다(바이트 동일)
   local dispatch=""
@@ -1059,10 +1106,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
       exit 0
     fi
     echo "[native-agents] native 역할 ${NATIVE_PREP_NATIVE}개, 이번에 새로 쓰거나 고친 정의 ${NATIVE_PREP_WROTE}개"
-    if _started="$(native_claude_started_at)"; then
+    if _started="$(native_claude_start)"; then
       _unreg="$(native_definitions_unregistered "$_started")"
       if [ -n "$_unreg" ]; then
-        echo "[ACTION] 이 명령을 실행한 Claude Code 세션(CLAUDE_PID $CLAUDE_PID, 시작 $(native_epoch_fmt "$_started"))은 다음 정의를 등록했다는 증거가 없다: $_unreg"
+        echo "[ACTION] 이 명령을 실행한 Claude Code 세션(CLAUDE_PID $CLAUDE_PID, 시작 $(native_start_fmt "$_started"))은 다음 정의를 등록했다는 근거가 부족하다: $_unreg"
         echo "         feature 를 실행하기 전에 Claude Code 세션을 다시 시작(같은 대화 재개)한다 — 러너는 그 전까지 native 요청을 만들지 않고 NATIVE_AGENT_RESTART_REQUIRED 로 멈춘다."
       else
         echo "[native-agents] 이 Claude Code 세션(CLAUDE_PID $CLAUDE_PID)은 모든 정의가 있을 때 시작됐다 — 재시작이 필요 없다"

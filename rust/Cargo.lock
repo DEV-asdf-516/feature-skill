@@ -81,6 +81,7 @@ name = "feature-contract"
 version = "0.1.0"
 dependencies = [
  "feature-runtime-core",
+ "libc",
  "regress",
  "serde_json",
  "toon-format",

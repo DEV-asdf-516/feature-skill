@@ -9,6 +9,7 @@ use feature_runtime_core::{
 use toon_format::{DecodeOptions, Delimiter, EncodeOptions, Indent};
 
 mod checks;
+mod times;
 
 const KIND: &str = "feature-contract";
 const CONTRACT_JSON_RULES: JsonRules = JsonRules {
@@ -602,10 +603,11 @@ fn run(args: &[OsString]) -> Result<Vec<u8>, Failure> {
             command @ ("project" | "closure" | "evidence" | "payload" | "fingerprint-input"
             | "gap-sync" | "gap-keys-taken" | "decision-spread"),
         ) => checks::derive::run(command, args),
+        Some("times") => times::run(args),
         _ => {
             let shown = stringify(&JsValue::String(JsString::from(command.as_deref().unwrap_or(""))), None);
             Err(Failure::Env(format!(
-                "unknown command {} (version|decode|encode|canon|check|diff|ownership|fingerprint-input|payload|refs|journal|project|closure|evidence|gap-sync|gap-keys-taken|decision-spread)",
+                "unknown command {} (version|decode|encode|canon|check|diff|ownership|fingerprint-input|payload|refs|journal|project|closure|evidence|gap-sync|gap-keys-taken|decision-spread|times)",
                 shown.to_utf8_lossy()
             )))
         }
