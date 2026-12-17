@@ -148,3 +148,22 @@ user_escalation_report() { # target
 }
 # 다음 단계로 가도 되는 합의 단계 상태: 검증자 PASS 가 현재 입력에 유효하거나, 사용자가 에스컬레이션의 모든 blocker 를 결정한 수리 지문이 현재 입력과 같다.
 consensus_stage_accepted() { consensus_pass_current "$1" || user_escalation_resolved_current "$1"; } # design | impl
+# 그 단계의 다음 합의 동작(합의 루프가 쓰는 판정 함수를 같은 순서로 조합한다 — 계획·미리 보기·결과의 다음 줄이 실제 실행과 어긋나지 않게):
+#   ACCEPTED | VALIDATOR | WAITS_FOR_ANSWERS | RESOLVES_WITHOUT_VALIDATOR | GAP_PATH(impl) | RESUME_ROLE_UNDETERMINED | NOT_STARTED
+#   DESIGNER_PENDING 체크포인트의 첫 역할은 합의 루프가 리뷰·스냅샷·지문·native 요청으로 그 자리에서 정한다 — 여기서 고르지 않는다.
+#   gap-closed: DOC_GAP 체크포인트가 닫힌 뒤(SUPERSEDE_DOC_GAP 적용 뒤)의 impl 값 — doc_gap_pending·doc_gap_resolved_current 를 보지 않는다.
+consensus_next_action() { # design | impl [gap-closed]
+  local t="$1" gap=1 step
+  [ "${2:-}" != gap-closed ] || gap=0
+  if [ "$t" = impl ] && [ "$gap" = 1 ] && doc_gap_pending; then echo GAP_PATH; return 0; fi
+  if consensus_stage_accepted "$t" || { [ "$t" = impl ] && [ "$gap" = 1 ] && doc_gap_resolved_current; }; then echo ACCEPTED; return 0; fi
+  if [ "$(user_escalation_step "$t")" = WAITING_USER ]; then
+    if [ -n "$(user_escalation_premise_violation "$t")" ]; then echo VALIDATOR
+    elif [ -n "$(user_escalation_unanswered "$t")" ] || ! user_escalation_docs_synced "$t"; then echo WAITS_FOR_ANSWERS
+    else echo RESOLVES_WITHOUT_VALIDATOR; fi
+    return 0
+  fi
+  [ -f "$WORK_DIR/consensus-$t.json" ] || { echo NOT_STARTED; return 0; }
+  step="$(jq -r '.next_step // ""' "$WORK_DIR/consensus-$t.json")" || return 1
+  if [ "$step" = DESIGNER_PENDING ]; then echo RESUME_ROLE_UNDETERMINED; else echo VALIDATOR; fi
+}

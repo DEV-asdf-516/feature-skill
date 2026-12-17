@@ -18,7 +18,7 @@
 │   ├── launcher.sh              # bin/feature-skill 의 원본
 │   ├── shipped-files.tsv        # 이 커밋과 조상 커밋이 관리 경로에 배포한 적이 있는 파일의 해시 — 이관이 고친 파일을 가른다
 │   └── feature-contract.toon · feature-patch.html
-├── bin/                         # Rust 실행 파일과 runtime-manifest.json
+├── bin/                         # Rust 실행 파일 셋(feature-contract, feature-codex-app-server, feature-watch)과 runtime-manifest.json
 └── release-manifest.json        # 모든 파일의 경로·SHA-256·권한
 
 ~/.claude/skills/feature/SKILL.md, ~/.claude/skills/feature-patch/SKILL.md   # 공용 진입 문서 — 결속된 버전을 고르고 그 버전의 문서를 읽게 한다
@@ -134,6 +134,13 @@ install.sh                       # 첫 설치 — 소스 저장소 기록 → fe
 
 rust/                            # Rust 런타임 소스(feature-skill update 가 빌드)
 └── crates/                      # feature-contract · feature-codex-app-server · feature-runtime-core
+    ├── feature-watch-core/      # Feature Watch 관찰 로직(등록부, worktree 찾기, 상태·시간·진행률, 비용, 로그 꼬리, 알림 대상). GUI 의존성 없음
+    └── feature-watch/           # 세 번째 런타임 실행 파일 — feature-skill watch --json, 러너·init 의 자동 등록
+
+apps/feature-watch/              # Feature Watch 메뉴 막대 앱(Tauri 2, 자체 Cargo 작업 공간 — 설치·스모크는 빌드하지 않는다)
+├── src-tauri/                   # 앱 크레이트: 트레이, 팝오버 창, 우클릭 메뉴, 새로 고침 스레드, 알림, 명령, 설정·권한 파일과 아이콘
+├── ui/                          # 팝오버 화면(HTML·CSS·JS, 프레임워크 없음)
+└── scripts/                     # check.sh(검사와 .app 빌드) · install.sh(~/Applications 설치)
 
 tests/                           # 무과금 스모크(smoke-*.sh)와 픽스처(shared-layout-fixture.sh, embedded-install.sh), 유료 회귀(*-regression.sh)와 고정 사례(*-cases/)
 

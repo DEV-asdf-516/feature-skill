@@ -211,6 +211,19 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 feature-skill exec feature-live --root "$(git rev-parse --show-toplevel)"
 ```
 
+### Feature Watch
+
+등록한 모든 프로젝트의 피처 상태를 메뉴 막대에서 보는 macOS 앱이다. 답변이 필요한 피처와 오류를 먼저 보여 주고, 켜 두면 새로 생길 때마다 알림을 보낸다. 피처를 실행하거나 답하지 않고 읽기만 한다. 앱은 런타임과 따로 빌드한다.
+
+```bash
+cargo install tauri-cli --version ^2 --locked
+bash apps/feature-watch/scripts/install.sh   # ~/Applications/Feature Watch.app
+feature-skill watch                          # 앱 열기
+feature-skill watch --json                   # 앱 없이 같은 판정을 JSON 으로
+```
+
+빌드, 우클릭 메뉴, 저장 위치, 읽는 파일은 [feature-watch.md](docs/feature-watch.md)에 있다.
+
 ## 설정
 
 설정은 프로젝트의 `.claude/feature/config.sh` 에 있고 각 항목의 설명도 그 파일에 있다. 프로젝트마다 독립적이며 업데이트가 덮어쓰지 않는다. 알림 변수만 셸 환경에 둔다.
@@ -247,10 +260,10 @@ MAX_TEST_RETRIES=1   # 최종 테스트 실패 시 워커 재수정 횟수
 |---|---|---|
 | `UNIT_CHECK_CMD` | unit 마다 테스트 직전 | 변경 파일의 lint 와 국소 규칙 |
 | `RISK_VERIFY_CMD` | 리뷰 승인 뒤, `TEST_CMD` 직전 | 변경의 위험도 판정과 추가 검증 |
-| `BASELINE_CHECK=1` | 첫 유료 호출 전 | 구현 전 코드가 테스트와 린트를 통과하는지 확인 |
+| `BASELINE_CHECK`(기본 1) | 첫 유료 호출 전, 워커 진입 때 | 구현 전 코드가 테스트와 린트를 통과하는지 명령마다 확인 |
 | `REQUIRED_CHECKS` | 시작 시 | 빠지면 안 되는 검사가 설정됐는지 확인 |
 
-모두 선택 사항이다. 명령 계약과 예시는 [checks.md](docs/checks.md)에 있다.
+기준선 사전 검사만 기본으로 켜져 있고 나머지는 선택 사항이다. 기준선에서 이미 실패하면 모델 호출 0회로 멈춘다(`BASELINE_CHECK_FAILED`). 고칠지, 계약 범위에 넣을지, `BASELINE_CHECK=0` 으로 끌지는 사용자가 정한다. 끄면 `[CHECKS]` 줄에 `BASELINE=OFF` 가 나오고 기존 실패는 검사하지 않은 것이 된다. 기존 프로젝트 config 에 `BASELINE_CHECK="${BASELINE_CHECK:-0}"` 줄이 있으면 그 값을 따르고, 러너는 config 를 고치지 않는다. 명령 계약과 예시는 [checks.md](docs/checks.md)에 있다.
 
 ### 비용과 세션
 
@@ -296,7 +309,8 @@ bash tests/run-smokes.sh smoke-native-continuation:C13   # 사례 하나가 든 
 .claude/skills/feature-patch/   변경분 페이지 스킬
 .claude/hooks/              Claude Code 훅 구현과 core_rules.md
 .codex/                     Codex 훅과 워커 가드
-rust/                       계약 도구와 Codex App Server 런타임 소스
+rust/                       계약 도구, Codex App Server, Feature Watch 관찰 런타임 소스
+apps/feature-watch/         Feature Watch 메뉴 막대 앱(Tauri 2, 런타임과 따로 빌드)
 tests/                      무과금 스모크와 유료 회귀
 docs/                       사용자와 개발자용 상세 문서
 install.sh                  첫 설치(update 와 init 을 차례로 실행)
@@ -314,6 +328,7 @@ feature-live                실시간 로그 뷰어
 | [docs/installation.md](docs/installation.md) | 공용 런타임, 프로젝트 준비, 업데이트, 이관, 복구 |
 | [docs/checks.md](docs/checks.md) | 선택 검사 설정과 예시 |
 | [docs/telemetry.md](docs/telemetry.md) | 산출물, 사용량, 비용 예산, 압축, 러너 출력 |
+| [docs/feature-watch.md](docs/feature-watch.md) | Feature Watch 앱과 `feature-skill watch` 의 빌드, 설치, 사용 |
 | [docs/design.md](docs/design.md) | 설계 근거와 신뢰성 장치 |
 | [docs/structure.md](docs/structure.md) | 파일별 역할 |
 | [docs/testing.md](docs/testing.md) | 스모크와 유료 회귀 |

@@ -201,7 +201,7 @@ _store_build() { # source commit version-id runtime-dir — 커밋을 스테이�
 
   # 실행 파일의 목록·ABI·세대와 runtime-manifest.json 은 그 커밋의 것이다 — 스테이징과 검증은 내보낸 트리의 모듈이 한다
   if [ -n "$runtime_dir" ]; then
-    detail="$(_store_artifact "$tree" runtime_artifact_copy "$runtime_dir" "$bin")" || store_fail "build: $detail — --runtime-dir 에 두 실행 파일과 runtime-manifest.json 이 있어야 한다. $kept"
+    detail="$(_store_artifact "$tree" runtime_artifact_copy "$runtime_dir" "$bin")" || store_fail "build: $detail — --runtime-dir 에 런타임 실행 파일들과 runtime-manifest.json 이 있어야 한다. $kept"
   else
     command -v cargo >/dev/null 2>&1 \
       || store_fail "build: cargo 없음 — Rust toolchain(rustup)을 설치하고 PATH 에 cargo 를 두거나(예: . \"\$HOME/.cargo/env\") 빌드된 런타임을 --runtime-dir 로 준다. $kept"

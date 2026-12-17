@@ -209,6 +209,20 @@ unit_worker_contract_current() { # unit-id unit-dir
   unit_contract_current "$1" || return 1
   [ "$(jq -r '.fingerprint // ""' "$2/worker-contract.json")" = "$(unit_contract_fingerprint_of "$UC_LOCAL" "$UC_GLOBAL")" ]
 }
+# 기준 계약 대비 이 unit closure 의 차이가 문구 필드만인가(DEC-011): global 은 그대로, local 은 비어 있지 않고 모두 아래 필드의 MODIFY 다.
+#   stdout: 바뀐 [{id, path, op}](diff 를 계산했을 때). 0 = 문구만 / 1 = 아니거나 판정 불가(기준 스냅샷 없음·closure 불가)
+#   문구만이어도 혼자서는 아무것도 유지하지 않는다 — 사용자의 '영향 없음' 확정과 워커 없는 재검증 통과가 함께 있어야 완료를 유지한다(unit-run.sh)
+UNIT_TEXT_ONLY_PATHS='["/statement","/contract","/reason","/responsibility","/behavior","/scenario","/observable","/title","/goal"]'
+unit_contract_text_only() { # unit-id
+  local dir diff; dir="$(unit_contract_dir "$1")"
+  [ -f "$dir/baseline/local.json" ] && [ -f "$dir/contract.json" ] || return 1
+  [ "$(jq -r '.local_fingerprint' "$dir/contract.json" 2>/dev/null)" != UNKNOWN ] || return 1
+  unit_contract_current "$1" || return 1
+  diff="$(feature_contract diff --closure "$dir/baseline" "$UC_DIR")" || return 1
+  jq -c '[.local[] | {id, path, op}]' <<< "$diff" || return 1
+  jq -e --argjson ok "$UNIT_TEXT_ONLY_PATHS" '(.global | length) == 0 and (.local | length) > 0
+    and all(.local[]; .op == "MODIFY" and (.path as $p | any($ok[]; . == $p)))' <<< "$diff" >/dev/null
+}
 # 기준 계약과 달라진 **이 unit 의** 차이가 '구현 후 gap 의 사용자 해결'로 설명되는가(design 4.11 unit 계약 drift 덮음 조건). 모두 만족할 때만 true:
 #   ① 해결 provenance 가 현재 입력에 유효(doc_gap_resolved_current)하다
 #   ② global 은 기준 그대로다
@@ -250,9 +264,16 @@ unit_contract_drift_covered() { # unit-id
 }
 # 완료 체크포인트가 유효한가: run-state 는 힌트일 뿐이고 실제 판정은 units/<id>/done.json 의 내용 + 현재 spec 지문 + **현재 유효 계약 지문** 교차 확인이다.
 # 문서가 달라졌는데 unit JSON 이 같다는 이유로 DONE 을 재사용하지 않는다. done.json 포맷(version 2)만 맞춘다고 유효해지지 않는다 — 기준 스냅샷과 현재 계약이 같아야 한다.
+unit_worker_rerun_owe() { # unit-dir reason unit-contract-fingerprint
+  local dest="$1/worker-rerun-owed.json"
+  # Do not discard a more specific failure if an obligation is already recorded.
+  [ ! -f "$dest" ] || return 0
+  jq -n --arg why "$2" --arg fp "$3" --arg now "$(date '+%FT%T%z')" '{version:1, reason:$why, unit_contract_fingerprint:$fp, recorded_at:$now}' \
+    > "$dest.tmp" && mv "$dest.tmp" "$dest"
+}
 unit_done_valid() { # unit-id
   local done="$WORK_DIR/units/$1/done.json" st
-  [ -f "$done" ] || return 1
+  [ -f "$done" ] && [ ! -f "${done%/*}/worker-rerun-owed.json" ] || return 1
   jq -e --arg id "$1" --arg h "$(unit_spec_hash "$1")" --argjson v "$UNIT_DONE_VERSION" \
     '.version==$v and .unit_id==$id and .spec_hash==$h and .worker_status=="DONE" and .targeted_test_status=="PASS"
      and (.unit_contract_fingerprint|type=="string" and length>0)' "$done" >/dev/null 2>&1 || return 1

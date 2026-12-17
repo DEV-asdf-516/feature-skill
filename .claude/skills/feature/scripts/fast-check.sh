@@ -12,7 +12,7 @@
 #   FAST_CHECK_TIMEOUT_SEC  제한 시간(초, 양의 정수). 기본 120.
 #
 # 명령 계약:
-#   실행 위치  피처 worktree 루트(git rev-parse --show-toplevel), `bash -c "$FAST_CHECK_CMD"`, stdin 은 /dev/null.
+#   실행 위치  피처 worktree 루트(git rev-parse --show-toplevel), `bash -o pipefail -c "$FAST_CHECK_CMD"`, stdin 은 /dev/null.
 #   환경 변수  FAST_CHECK_ROOT          worktree 루트 절대 경로
 #              FAST_CHECK_CHANGED_FILES 이번 피처가 바꾼 파일 목록 파일의 절대 경로(한 줄에 저장소 상대 경로 하나, 삭제된 파일 제외,
 #                                       feature-scope 범위 안, 기준 = 워커 진입 기준선). 쓰지 않아도 된다 — 변경 파일만 검사하고 싶은 도구용.
@@ -472,7 +472,7 @@ project_check_run() {
     local check_env=("${PC_VAR}_ROOT=$root" "${PC_VAR}_CHANGED_FILES=$list") extra_env
     [ "$PC_RESULT_ENV" != 1 ] || check_env+=("${PC_VAR}_RESULT=$result_file")
     for extra_env in ${PC_ENV[@]+"${PC_ENV[@]}"}; do check_env+=("$extra_env"); done
-    bounded_group_run "$name" "$timeout" 2 "$timeout_marker" "$log" "$root" env "${check_env[@]}" bash -c "$cmd"
+    bounded_group_run "$name" "$timeout" 2 "$timeout_marker" "$log" "$root" env "${check_env[@]}" bash -o pipefail -c "$cmd"
     rc="$BOUNDED_EXIT_CODE"; timed_out="$BOUNDED_TIMED_OUT"
   fi
   duration=$((SECONDS - t0)); finished="$(date '+%FT%T%z')"

@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Feature Watch | 메뉴 막대 디자인 레퍼런스</title>
+<style>
+/* Product tokens. 1 CSS px corresponds to 1 logical point in these references. */
+:root{
+ --bg:#fbfbfc; --ink:#1c1d21; --muted:#60636b; --rule:#dedfe4; --hover:#eeeff3; --detail:#f4f5f7;
+ --warm:#945016; --wash:#fff5e7; --edge:#db8633;
+ --danger:#a13132; --bad:#fff0ef; --error-edge:#d95152; --focus:#2263b9;
+ --desktop:#e2e8f0; --bar:#f1f4f8; --picked:#d8dfe9; --shadow:0 12px 30px #2a3a561c,0 2px 5px #2a3a5617;
+ --panel-width:516px; --inset:19px; --radius:17px; --symbol:20px;
+ color-scheme:light;
+}
+html[data-theme=dark]{
+ --bg:#242528; --ink:#f4f4f5; --muted:#b2b6be; --rule:#404247; --hover:#303237; --detail:#292b2f;
+ --warm:#ffbf79; --wash:#382e24; --edge:#ecaa5d;
+ --danger:#ffaaa6; --bad:#3c272a; --error-edge:#ed7978; --focus:#94c4ff;
+ --desktop:#151b25; --bar:#202632; --picked:#3d4554; --shadow:0 12px 30px #0003,0 2px 5px #0003;
+ color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.43 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans CJK KR",sans-serif;letter-spacing:-.015em;color:var(--ink);background:var(--desktop);font-variant-numeric:tabular-nums}
+button,select{font:inherit;letter-spacing:inherit;color:inherit;cursor:pointer}
+button{background:none;border:0;padding:0}
+:focus-visible{outline:2px solid var(--focus);outline-offset:-3px}
+button:focus,summary:focus{outline-color:var(--focus);outline-offset:-3px}
+svg{display:block;width:var(--symbol);height:var(--symbol);flex:none}
+[hidden]{display:none!important}
+h1,h2,p,dt,dd,dl{margin:0}
+button,summary{-webkit-tap-highlight-color:transparent}
+.menubar{height:32px;background:var(--bar);display:flex;align-items:center;justify-content:center;position:relative}
+.tray{display:flex;gap:6px;align-items:center;justify-content:center;background:var(--picked);border-radius:6px;min-width:36px;padding:0 9px;height:26px;font-size:13px;font-weight:650}
+.tray[aria-expanded=false]{background:transparent}
+.tray svg{width:18px;height:18px;stroke-width:2}
+.clock{position:absolute;right:19px;display:flex;align-items:center;gap:13px;font-size:13px;font-weight:550}
+.clock svg{width:17px;height:17px}
+#stage{padding:15px 14px 32px}
+.pop{width:100%;max-width:var(--panel-width);margin:0 auto;border:1px solid var(--rule);border-radius:var(--radius);background:var(--bg);box-shadow:var(--shadow);position:relative}
+.pop::before{content:"";position:absolute;left:calc(50% - 8px);top:-9px;width:16px;height:16px;transform:rotate(45deg);border-top:1px solid var(--rule);border-left:1px solid var(--rule);background:var(--bg);border-radius:3px 0 0}
+.top,.bottom,.mainlabel,.action,.fields,.compact,.subheading{display:flex;align-items:center}
+.top{height:53px;padding:0 var(--inset);gap:10px}
+.top h1{font-size:16px;font-weight:650;letter-spacing:-.035em}
+.spacer{flex:1}
+.action{padding:5px 6px;gap:5px;border-radius:6px;color:var(--muted);font-size:12px;margin-right:-5px}
+.action svg{width:15px;height:15px}
+.action:hover,.action:focus{color:var(--ink);background:var(--hover)}
+.summary{display:grid;grid-template-columns:22px minmax(0,1fr) 94px 14px;gap:12px;align-items:center;padding:14px 17px 14px var(--inset);min-height:74px;cursor:pointer;list-style:none;position:relative}
+.summary::-webkit-details-marker{display:none}
+.summary::marker{content:""}
+.run+.run,.detail,.bottom{border-top:1px solid var(--rule)}
+.run[open]>.summary,.summary:hover{background:var(--hover)}
+.run.attention>.summary{background:var(--wash);box-shadow:inset 3px 0 var(--edge);min-height:78px}
+.attention .reason,.attention .event,.attention .kind{color:var(--warm)}
+.attention .reason{font-weight:550}
+.run.problem>.summary{background:var(--bad);box-shadow:inset 3px 0 var(--error-edge)}
+.problem .reason,.problem .event,.problem .kind{color:var(--danger)}
+.mainlabel{gap:10px;min-width:0}
+.feature{font-size:15px;font-weight:650;letter-spacing:-.022em;line-height:21px}
+.project{font-size:12px;color:var(--muted);line-height:18px;min-width:0;max-width:42%;flex-shrink:0}
+.feature,.project{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.reason,.event{margin-top:4px;font-size:12.5px;line-height:18px;color:var(--muted);display:block;word-break:keep-all;overflow-wrap:anywhere}
+.times{text-align:right;white-space:nowrap}
+.elapsed{font-size:16px;font-weight:550;display:block;line-height:21px;letter-spacing:.012em;font-variant-numeric:tabular-nums}
+.event{font-size:12px}
+.arrow{color:var(--muted);width:14px;height:14px}
+.run[open] .arrow{transform:rotate(90deg)}
+.detail{padding:14px 21px 15px 53px;background:var(--detail);font-size:12.5px}
+.detail dl{display:grid;grid-template-columns:78px minmax(0,1fr);gap:8px 10px}
+dt{color:var(--muted);font-weight:450}
+dd{overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+.path{font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,"Liberation Mono",monospace}
+.note{color:var(--muted);display:block;font-size:12px;margin-top:2px}
+.log{margin-top:12px;padding-top:10px;border-top:1px solid var(--rule)}
+.log summary{cursor:pointer}
+.log pre{white-space:pre-wrap;font:12px/1.6 ui-monospace,Menlo,monospace;overflow-wrap:anywhere;margin:8px 0 0}
+.bottom{padding:11px var(--inset);min-height:40px;justify-content:space-between;gap:10px;font-size:12px;color:var(--muted)}
+.compact{gap:6px}.compact svg{width:14px;height:14px}
+.blank{padding:34px var(--inset) 44px;text-align:center;display:grid;justify-items:center;gap:9px}
+.blank svg{width:26px;height:26px;color:var(--muted)}
+.blank h2{font-size:15px;margin:4px 0 0}
+.blank p{max-width:320px;color:var(--muted);font-size:13px;word-break:keep-all}
+.secondary{font-weight:550;font-size:13px;padding:6px 13px;border-radius:8px;border:1px solid var(--rule);background:var(--bg)}
+.secondary:hover{background:var(--hover)}
+.blank button{margin-top:8px}
+#projects{padding:4px var(--inset) 19px}
+.folder{padding:12px 0;border-top:1px solid var(--rule);overflow-wrap:anywhere}
+.folder .path{color:var(--muted);display:block;margin-top:4px}
+/* Reference-only controls. Exclude from the Tauri app. */
+#controls{width:calc(100% - 28px);max-width:var(--panel-width);margin:0 auto 28px;border-top:1px solid var(--rule);padding-top:13px}
+#controls .fields{gap:10px;flex-wrap:wrap}
+#controls label{font-size:13px;font-weight:550;display:flex;align-items:center;gap:8px}
+#controls select{border:1px solid var(--rule);font-size:13px;border-radius:7px;padding:7px 8px;background:var(--bg)}
+#controls p{font-size:12px;color:var(--muted);margin-top:10px;word-break:keep-all}
+@media(max-width:480px){
+ :root{--inset:12px;--symbol:17px}
+ .summary{grid-template-columns:18px minmax(0,1fr) 83px 12px;gap:8px;padding:13px 11px}
+ .mainlabel{display:block}.feature,.project{display:block;max-width:100%}
+ .feature,.elapsed{font-size:14px}.reason{font-size:12px}.event{font-size:11px}
+ .detail{padding:13px}.detail dl{grid-template-columns:64px minmax(0,1fr)}
+ .clock{right:12px;gap:8px}
+}
+@media(max-width:370px){
+ .kind{display:none}.summary{grid-template-columns:minmax(0,1fr) 83px 12px}
+ .clock svg{display:none}.top h1{font-size:15px}.top{gap:7px}
+}
+/* Use fixed inline margins in older WebKit and Chromium builds without flex gap. */
+.tray,.clock,.top,.action,.mainlabel,.compact,#controls .fields,#controls label{gap:0}
+.tray #count{margin-left:6px}
+.clock svg{margin-right:12px}
+.top>svg,.mainlabel .project{margin-right:0}
+.top>svg{margin-right:10px}
+.mainlabel .project{margin-left:10px}
+.compact svg,.action svg{margin-right:6px}
+#controls label{margin-right:14px;margin-bottom:5px}
+#controls select{margin-left:7px}
+#list{max-height:calc(100vh - 176px);min-height:0;overflow:auto}
+#list::-webkit-scrollbar{width:5px}
+#list::-webkit-scrollbar-thumb{background:var(--rule);border-radius:4px}
+@media(max-width:480px){.mainlabel .project{margin-left:0}.clock svg{margin-right:7px}}
+</style>
+</head>
+<body>
+<!-- SVG symbols are included for offline viewing. -->
+<svg xmlns="http://www.w3.org/2000/svg" style="width:0;height:0;position:absolute" aria-hidden="true"><defs>
+<symbol id="i-activity" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></g></symbol>
+<symbol id="i-wifi" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></g></symbol>
+<symbol id="i-battery-full" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M10 10v4"/><path d="M14 10v4"/><path d="M22 14v-4"/><path d="M6 10v4"/><rect x="2" y="6" width="16" height="12" rx="2"/></g></symbol>
+<symbol id="i-folder-git-2" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M18 19a5 5 0 0 1-5-5v8"/><path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v5"/><circle cx="13" cy="12" r="2"/><circle cx="20" cy="19" r="2"/></g></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></g></symbol>
+<symbol id="i-message-square-text" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/><path d="M7 11h10"/><path d="M7 15h6"/><path d="M7 7h8"/></g></symbol>
+<symbol id="i-code-xml" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/></g></symbol>
+<symbol id="i-list-checks" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/></g></symbol>
+<symbol id="i-hourglass" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></g></symbol>
+<symbol id="i-triangle-alert" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></g></symbol>
+<symbol id="i-file-question-mark" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M12 17h.01"/><path d="M9.1 9a3 3 0 0 1 5.82 1c0 2-3 3-3 3"/></g></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g></symbol>
+<symbol id="i-folder-plus" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></g></symbol>
+<symbol id="i-monitor-check" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m9 10 2 2 4-4"/><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M12 17v4"/><path d="M8 21h8"/></g></symbol>
+</defs></svg>
+<nav class="menubar" aria-label="메뉴 막대 예시">
+  <button class="tray" id="tray" aria-label="Feature Watch 열기 및 닫기" aria-expanded="true" aria-controls="panel"><svg aria-hidden="true"><use href="#i-activity"/></svg><span id="count">1</span></button>
+  <span class="clock"><svg aria-hidden="true"><use href="#i-wifi"/></svg><svg aria-hidden="true"><use href="#i-battery-full"/></svg>오전 10:14</span>
+</nav>
+<main id="stage">
+<section id="panel" class="pop" aria-labelledby="title">
+  <header class="top">
+    <svg aria-hidden="true"><use href="#i-activity"/></svg>
+    <h1 id="title">Feature Watch</h1>
+    <span class="spacer"></span>
+    <button class="action" id="projectButton" aria-controls="projects" aria-expanded="false"><svg aria-hidden="true"><use href="#i-folder-git-2"/></svg><span id="projectLabel">프로젝트</span></button>
+  </header>
+  <div id="list"></div>
+  <div id="projects" hidden></div>
+  <footer class="bottom"><span class="compact"><svg aria-hidden="true"><use href="#i-monitor"/></svg>이 Mac</span><span>10:14 기준</span></footer>
+</section>
+</main>
+<aside id="controls" aria-label="디자인 레퍼런스 전용 도구">
+ <div class="fields">
+  <label>화면<select id="scene">
+    <option value="overview">첫 화면</option><option value="detail">답변이 필요한 피처</option><option value="steady">정상 실행</option>
+    <option value="edge">오류와 긴 이름</option><option value="new">첫 실행</option><option value="empty">실행 없음</option>
+  </select></label>
+  <label>테마<select id="theme"><option value="light">라이트</option><option value="dark">다크</option></select></label>
+ </div>
+ <p>디자인 확인용 예시입니다. 행을 펼치거나 메뉴 막대 아이콘을 눌러 보세요. 프로젝트 추가는 예시 목록을 불러오며 실제 파일을 읽지 않습니다.</p>
+</aside>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const icon = (name,cls='') => '<svg class="'+cls+'" aria-hidden="true"><use href="#i-'+name+'"/></svg>';
+// Synthetic fixture values at 10:14:00. No local paths or content are read.
+const data = [
+ {name:'contract-change',repo:'feature-skill',kind:'message-square-text',tone:'attention',text:'계약 범위에 파일을 추가할까요?',total:'01:37:15',recent:'답변 대기 12분',start:'08:36:45',since:'10:01:46',last:'10:01:46',status:'NEED_USER',explain:'5번 유닛에서 수정 범위 확인 요청',cost:'자식 호출 $18.62 추정',parent:'부모 세션 미관측',log:'10:01:43  4번 유닛 검증 완료\n10:01:46  5번 유닛 작업 범위 확인 요청'},
+ {name:'raw-sql',repo:'pb-query',kind:'code-xml',text:'유닛 8개 중 5개 구현 완료',total:'01:09:32',recent:'9초 전 활동',start:'09:04:28',since:'09:57:07',last:'10:13:51',status:'RUNNING',explain:'6번 유닛 구현 중',cost:'자식 호출 $12.06 추정',parent:'부모 세션 $1.32 추정',log:'10:12:05  5번 유닛 검증 완료\n10:13:51  6번 유닛 구현 시작'},
+ {name:'smoke-speedup',repo:'feature-skill',kind:'list-checks',text:'전체 스모크 테스트로 최종 검증 중',total:'00:53:04',recent:'47초 전 활동',start:'09:20:56',since:'10:04:14',last:'10:13:13',status:'RUNNING',explain:'최종 검증',cost:'자식 호출 $8.93 추정',parent:'부모 세션 미관측',log:'10:04:14  최종 검증 시작\n10:13:13  설치 검증 통과'},
+ {name:'diag-v2',repo:'sollink-kb',kind:'hourglass',text:'리뷰어 결과 대기',total:'00:28:31',recent:'3분째 대기',start:'09:45:29',since:'10:10:32',last:'10:12:56',status:'WAIT_NATIVE',explain:'리뷰어 결과가 도착하면 자동 재개',log:'10:10:32  리뷰 요청 전달\n10:12:56  결과 대기 중'},
+ {name:'계약변경-복구-체크포인트-회귀테스트-rollback-007',repo:'feature-skill',kind:'triangle-alert',tone:'problem',text:'테스트 실행 경로를 찾을 수 없어요',total:'25:18:32',recent:'오류 발생 6분 전',start:'어제 08:55:28',since:'10:08:00',last:'10:08:00',status:'ENV_ERROR',explain:'테스트 작업 디렉터리 확인 필요',log:'10:08:00  테스트 실행 위치를 찾을 수 없음'},
+ {name:'feature-contract-validation-streaming-adapter-238',repo:'pb-query',kind:'file-question-mark',text:'상태 기록을 읽을 수 없어요',total:'확인 불가',recent:'최근 확인 8분 전',status:'확인 불가',explain:'마지막 정상 관측 10:06:00'},
+ {name:'contract-change',repo:'feature-skill',kind:'code-xml',text:'5번 유닛 구현 재개',total:'01:37:15',recent:'4초 전 활동',start:'08:36:45',since:'10:13:40',last:'10:13:56',status:'RUNNING',explain:'답변 반영 후 재개'}
+];
+const scenes={overview:[0,1,2,3],detail:[0,1,2,3],steady:[6,1,2,3],edge:[4,5,1,3],new:[],empty:[]};
+const escapeText = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function row(i,open){
+ const r=data[i], name=escapeText(r.name), repo=escapeText(r.repo);
+ const info=(k,v)=>'<dt>'+k+'</dt><dd>'+v+'</dd>';
+ const path='~/Desktop/project/'+repo+'-feature-'+name;
+ const cost=r.cost?escapeText(r.cost)+'<span class="note">'+escapeText(r.parent)+' / 10:01 집계</span>':'미집계';
+ const log=r.log?'<details class="log"><summary>최근 로그</summary><pre>'+escapeText(r.log)+'</pre></details>':'';
+ return '<details class="run '+(r.tone||'')+'"'+(open?' open':'')+'><summary class="summary">'+
+ icon(r.kind,'kind')+'<span><span class="mainlabel"><span class="feature" aria-label="'+name+'" data-full="'+name+'">'+name+'</span><span class="project">'+repo+'</span></span><span class="reason">'+escapeText(r.text)+'</span></span>'+
+ '<span class="times"><span class="elapsed" aria-label="총 경과 '+r.total+'">'+r.total+'</span><span class="event">'+r.recent+'</span></span>'+icon('chevron-right','arrow')+'</summary>'+
+ '<div class="detail"><dl>'+info('작업 위치','<span class="path">'+path+'</span>')+info('브랜치','<span class="path">feature/'+name+'</span>')+
+ info('시작 시각',r.start||'확인 불가')+info('상태 변경',r.since||'확인 불가')+info('마지막 활동',r.last||'확인 불가')+
+ info('런타임','aee2352')+info('상태 근거',escapeText(r.explain)+'<span class="note">'+r.status+'</span>')+info('비용',cost)+'</dl>'+log+'</div></details>';
+}
+function fitNames(){
+ if(el('panel').hidden || el('list').hidden) return;
+ document.querySelectorAll('.feature').forEach(n=>{
+   const raw=Array.from(n.dataset.full); n.textContent=raw.join('');
+   const max=n.parentNode.clientWidth-4-(innerWidth<=480?0:n.nextElementSibling.offsetWidth+11);
+   if(max<=0)return;
+   const range=document.createRange(); const measure=()=>{range.selectNodeContents(n);return range.getBoundingClientRect().width};
+   for(let size=raw.length-1;size>=4&&measure()>max;size--){
+    const tail=Math.min(8,Math.ceil(size*.46));
+    n.textContent=raw.slice(0,size-tail).join('')+'…'+raw.slice(-tail).join('');
+   }
+ });
+}
+function assignScene(value){
+ el('scene').value=value; draw();
+}
+function setProjects(on){
+ el('projects').hidden=!on;el('list').hidden=on;
+ el('projectLabel').textContent=on?'피처 목록':'프로젝트';
+ el('projectButton').setAttribute('aria-expanded',String(on));fitNames();
+}
+function pop(show){
+ el('panel').hidden=!show;el('tray').setAttribute('aria-expanded',String(show));fitNames();
+}
+function draw(){
+ const scene=el('scene').value;
+ const ids=scenes[scene];
+ document.documentElement.dataset.theme=el('theme').value;
+ const n=ids.filter(i=>data[i].tone).length;
+ el('count').textContent=n||'';el('count').hidden=!n;
+ const fresh=scene==='new';
+ el('projects').innerHTML=(fresh?'<p class="folder">연결한 프로젝트가 없습니다.</p>':['feature-skill','pb-query','sollink-kb'].map(p=>'<div class="folder">'+p+'<span class="path">~/Desktop/project/'+p+'</span></div>').join(''))+'<button class="secondary" data-add>프로젝트 추가</button>';
+ el('list').innerHTML=ids.length?ids.map(i=>row(i,i===0&&scene==='detail')).join(''):
+  '<div class="blank">'+icon(fresh?'folder-plus':'monitor-check')+'<h2>'+(fresh?'프로젝트를 연결하세요':'진행 중인 피처가 없습니다')+'</h2><p>'+(fresh?'원본 저장소를 선택하면 실행 중인 피처를 찾습니다.':'등록한 프로젝트에서 피처를 시작하면 여기에 표시됩니다.')+'</p>'+(fresh?'<button class="secondary" data-add>프로젝트 추가</button>':'')+'</div>';
+ setProjects(false);pop(true);fitNames();
+}
+el('tray').onclick=()=>pop(el('panel').hidden);
+el('projectButton').onclick=()=>setProjects(el('projects').hidden);
+el('scene').onchange=draw;
+el('theme').onchange=()=>{document.documentElement.dataset.theme=el('theme').value};
+document.addEventListener('click',e=>{if(e.target.closest('[data-add]'))assignScene('overview')});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(!el('projects').hidden){setProjects(false);el('projectButton').focus()}else{pop(false);el('tray').focus()}}});
+window.addEventListener('resize',fitNames);
+const params=new URLSearchParams(location.search);
+el('scene').value=Object.prototype.hasOwnProperty.call(scenes,params.get('scene'))?params.get('scene'):'overview';
+el('theme').value=params.get('theme')==='dark'?'dark':'light';
+el('controls').hidden=params.has('capture');
+if(params.has('capture'))el('list').style.maxHeight='none';
+draw();
+if(document.fonts)document.fonts.ready.then(fitNames);
+</script>
+<script type="text/plain" id="icon-license">
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</script>
+</body>
+</html>

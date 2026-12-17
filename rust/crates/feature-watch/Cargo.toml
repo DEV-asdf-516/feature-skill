@@ -1,0 +1,11 @@
+[package]
+name = "feature-watch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+feature-watch-core.workspace = true
+feature-runtime-core.workspace = true

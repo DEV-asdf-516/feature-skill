@@ -30,7 +30,8 @@
 #     public 계약이 갈리면 ③(대안이 문서에 있음)·④·⑥("사용한다"·REUSE·지금 메서드로 구현 가능은 결정이 아님)·⑦ 이 성립한다. guided 오버레이 4단계 동기화.
 #     운영·중간 등급 모두 case-13 을 PASS 로 낸 회귀(2026-11-26·11-30)에 대한 대응. 새 category·스키마 필드·라운드 없음(schema_version 만 23).
 # 24: 계약 정본 전환 — 검증자는 [FEATURE CONTRACT] TOON·[REQUEST SOURCES]·[USER DECISIONS] 를 받고, ref 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며 러너가 실재·라운드 diff 를 검사한다.
-VALIDATOR_CONTRACT_VERSION=25
+# 26: impl 재합의가 최신 WORKER_GAP 결정의 unit·경로에 결속된 change_refs 예외를 인정한다. 결정론적 검사·사슬 지문 포맷은 그대로다.
+VALIDATOR_CONTRACT_VERSION=26
 
 # --- 리뷰어 계약 버전 ---
 # 리뷰어 프롬프트·수정자 프롬프트·impl-review 스키마·impl-review-loop 의 연계 검사 중 하나라도 바뀌면 올린다.
@@ -404,7 +405,7 @@ sha256_stdin() {
 # (사용자의 staged 상태를 파이프라인이 해석하지 않는다). 정규식 훅이 놓치는 index 명령까지 결과 기준으로 잡는다.
 compute_index_fingerprint() {
   # -v: assume-unchanged(소문자 태그)·skip-worktree(S) 같은 index 플래그까지 지문에 포함 — 변경 파일을 status 에서 숨기는 우회를 막는다
-  git ls-files --stage -v -z | sha256_stdin
+  (set -o pipefail; git ls-files --stage -v -z | sha256_stdin)
 }
 
 # 작업 트리 지문: tracked diff + status(-uall) + untracked 파일 '내용'까지 해시.

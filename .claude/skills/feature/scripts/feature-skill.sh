@@ -6,6 +6,7 @@
 #                                                                                                  종전 설치(프로젝트 사본)는 옮긴다(lib/manage/migrate.sh). --replace-modified 는 고친 관리 파일도 보관하고 옮긴다
 #   feature-skill rollback [version]                                                               설치된 버전으로 기본 전환(기본값은 직전 기본 버전)
 #   feature-skill status [--json]                                                                  읽기 전용 조회(저장소 안에서 실행하면 그 프로젝트의 상태도)
+#   feature-skill watch [--json | --work-dir <dir> --project <path>]                               Feature Watch 앱 열기 · 관찰 스냅숏 JSON · 사용자 WORK_DIR 기록(lib/manage/watch.sh)
 #   진입점이 쓰는 명령(버전을 고르기만 하고 — lib/manage/select.sh — 고른 버전의 프로그램으로 이 프로세스를 바꾼다):
 #   feature-skill entry [--skill feature|feature-patch] [--feature <id>]   skill_dir= · layout= · runtime= (feature-patch 면 document= 도) 줄을 낸다
 #   feature-skill run <feature-run.sh 인자>                                러너 실행
@@ -21,7 +22,7 @@
 # =============================================================
 set -uo pipefail
 _manage_scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-for _manage_lib in paths runtime-artifact release binding manage/store manage/select manage/project manage/migrate manage/hook-route; do
+for _manage_lib in paths runtime-artifact release binding watch-register manage/store manage/select manage/project manage/migrate manage/hook-route manage/watch; do
   # status 는 손상된 기본 버전을 알리는 길인데 시작점이 그 버전의 이 파일을 실행한다 — manifest 와 다른 모듈은 읽지 않고 그 사실을 알린다
   if [ "${1:-}" = status ] && { [ -e "${_manage_scripts%/*}/release-manifest.json" ] || [ -L "${_manage_scripts%/*}/release-manifest.json" ]; }; then
     jq -e --arg p "scripts/lib/$_manage_lib.sh" --arg sha "$({ sha256sum "$_manage_scripts/lib/$_manage_lib.sh" || shasum -a 256 "$_manage_scripts/lib/$_manage_lib.sh"; } 2>/dev/null | cut -c1-64)" \
@@ -47,6 +48,7 @@ manage_usage() {
   exec <스크립트> [인자]
   hook <훅 파일 이름>
   wait <감시 기록> <generation>
+  watch [--json | --work-dir <dir> --project <path>]
 USAGE
 }
 
@@ -213,6 +215,7 @@ case "$command" in
   exec) manage_exec "$@" ;;
   hook) manage_hook "$@" ;;
   wait) manage_wait "$@" ;;
+  watch) manage_watch "$@" ;;
   build-release) manage_build_release "$@" ;;
   source-default) store_source_default "$@" ;;
   -h|--help|help) manage_usage ;;

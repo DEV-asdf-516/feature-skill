@@ -9,7 +9,7 @@
 **설정**: 프로젝트의 `.claude/feature/config.sh`(이관 전의 프로젝트 사본이면 `.claude/skills/feature/config.sh`). 설정하지 않으면(빈 값이거나 줄이 없는 기존 config.sh) 종전 흐름 그대로이고 로그에 `[fast-check] 생략(…): FAST_CHECK_CMD 미설정` 만 남는다.
 
 ```bash
-FAST_CHECK_CMD="scripts/convention-check.sh"   # 피처 worktree 루트에서 bash -c 로 실행된다
+FAST_CHECK_CMD="scripts/convention-check.sh"   # 피처 worktree 루트에서 bash -o pipefail -c 로 실행된다
 FAST_CHECK_TIMEOUT_SEC=120                      # 제한 시간(초). 넘으면 실행 오류
 ```
 
@@ -18,6 +18,7 @@ FAST_CHECK_TIMEOUT_SEC=120                      # 제한 시간(초). 넘으면 
 | 항목 | 내용 |
 |---|---|
 | 실행 위치 | 피처 worktree 루트(원본 저장소가 아니다). 검사 스크립트는 저장소에 커밋돼 있어야 worktree 에 존재한다 |
+| 셸 | 명령 문자열은 `bash -o pipefail -c` 로 돈다. 파이프 앞 단계의 실패는 뒤쪽 필터(`tail`·`head`)가 성공해도 그 종료 코드로 남는다 |
 | 종료 코드 | `0` 정상 / `1` 규칙 위반 / 그 외·타임아웃 = 실행 오류 |
 | 진단 | 위반이면 규칙, 파일, 위치, 내용을 stdout/stderr 로(형식 자유, 워커가 원본을 그대로 읽는다). exit 1 인데 출력이 없으면 실행 오류 |
 | 읽기 전용 | 자동 수정, 포매팅, 파일 생성/삭제·`git add` 금지. 실행 전후 작업 트리와 git index 를 비교해 달라졌으면 실행 오류(변경은 원복하지 않고 보존) |
@@ -69,11 +70,11 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 위험도 판정 + 그 위험도의
 
 **테스트 실행 한도**: unit targeted test 는 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800), 최종 verify 는 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, TEST_CMD+LINT_CMD 합산) 안에서 자기 프로세스 그룹으로 돈다(환경 변수 우선, 양의 정수가 아니면 `ENV_ERROR`, 계약 지문 비포함). 한도를 넘기면 러너가 그룹을 끝내고 `TIMEOUT` 으로 본다.
 
-테스트 명령의 종료 코드 계약: 124 = 하위 실행기의 시간 초과 → `UNIT_TEST_TIMEOUT`/`VERIFY_TIMEOUT`, 125 = 실행기가 결과를 확정하지 못함·129 이상 = 신호 종료 → `UNIT_TEST_INCONCLUSIVE`/`VERIFY_INCONCLUSIVE`. 모두 수정 턴 없이 `NEED_USER` 로 멈추고, 0 은 통과, 그 밖의 코드는 기존 수정 루프다.
+테스트 명령의 종료 코드 계약: 124 = 하위 실행기의 시간 초과 → `UNIT_TEST_TIMEOUT`/`VERIFY_TIMEOUT`, 125 = 실행기가 결과를 확정하지 못함·129 이상 = 신호 종료 → `UNIT_TEST_INCONCLUSIVE`/`VERIFY_INCONCLUSIVE`. 모두 수정 턴 없이 `NEED_USER` 로 멈추고, 0 은 통과, 그 밖의 코드는 기존 수정 루프다. 기준선·최종 verify 의 `TEST_CMD`·`LINT_CMD` 는 `bash -o pipefail -c` 로 돈다. `false | tail -1` 은 실패(exit 1)이고, 필터가 먼저 끝나 앞 단계가 SIGPIPE 로 끝난 `yes | head -1` 은 신호 종료(141)라 검사 불가다.
 
 이 저장소의 스모크 실행기 `tests/run-smokes.sh` 는 스모크마다 `SMOKE_TIMEOUT_SEC`(기본 1200) 한도를 두고 TIMEOUT(한도 초과·스모크 exit 124) 124 → 누락·결과 불명(스모크 exit 125·신호 종료)·설정 오류 125 → 실패 1 → 통과 0 으로 끝난다. 상세는 `references/pipeline-contracts.md` 의 "테스트 실행 한도".
 
-**기준선 사전 검사(선택)**: `BASELINE_CHECK=1`(기본 0)이면 첫 유료 호출 전(워커가 코드를 바꾸기 전)에 지금 tree 에서 TEST_CMD→LINT_CMD 를 `VERIFY_TIMEOUT_SEC` 한도로 한 번 돌린다. 기준선에서 이미 실패(`BASELINE_CHECK_FAILED`), 검사 불가(`BASELINE_CHECK_INCONCLUSIVE`), 검사가 작업 트리를 바꿈(`BASELINE_CHECK_BYPRODUCT`, 되돌리지 않음)이면 모델 0회로 멈춘다. 결과는 tree 에 결속해 `.agent-work/baseline-check.json` 에 남고, 같은 tree 의 PASS 가 있으면 다시 돌리지 않는다. 피처마다 전체 테스트가 한 바퀴 더 도는 비용이 있다.
+**기준선 사전 검사(기본 켜짐)**: `BASELINE_CHECK` 가 0 이 아니면(기본 1, 설정 줄이 없어도 1) 워커가 코드를 바꾸기 전 tree 에서 TEST_CMD 와 LINT_CMD 를 `VERIFY_TIMEOUT_SEC` 합산 한도로 따로 돌린다. TEST_CMD 가 실패해도 LINT_CMD 를 돌리고, 명령마다 상태(PASS·FAIL·TIMEOUT·INCONCLUSIVE·NOT_RUN)·원인·exit 를 기록한다. 도는 시점은 둘이다. 첫 유료 호출 전(design/impl 단계에서 시작하고 워커 기준선이 아직 없을 때)과 워커 진입 때(워커 기준선을 처음 기록하기 직전, 재사용 없이 늘)다. 워커 기준선은 PASS 뒤에만 기록한다. 기준선에서 이미 실패(`BASELINE_CHECK_FAILED`), 검사 불가(`BASELINE_CHECK_INCONCLUSIVE`), 검사가 작업 트리나 git index 를 바꿈(`BASELINE_CHECK_BYPRODUCT`, 되돌리지 않음)이면 모델 0회로 멈추고 아무것도 바꾸지 않는다. 실패 때 선택지는 셋이다. ① 워커 전에 피처 worktree 에서 고친다(다음 실행이 새 tree 를 다시 검사하고 수정은 피처 diff 에 들어간다) ② 합의 전에 정상 계약 절차로 계약 범위에 넣는다 ③ 최종 verify 는 그대로 통과해야 함을 알고 `BASELINE_CHECK=0` 으로 끈다. 결과는 `.agent-work/baseline-check.json`(version 5)에 남는다. 첫 유료 호출 전에는 tree·index·`TEST_CMD`·`LINT_CMD`·환경 키(명령에 상속된 환경 변수의 sha256; 내부 재개 ID는 검사에도 넘기지 않음)·ignored 입력 digest(worktree 의 ignored 파일 종류·경로·내용, `.agent-work` 제외)가 모두 같은 PASS 기록이 있을 때만 다시 돌리지 않는다. digest 를 계산하지 못하거나 기록을 읽지 못하면 다시 돈다. 설치된 도구 같은 worktree 밖 입력은 확인할 수 없어 워커 진입 때 늘 다시 돈다. 피처마다 전체 테스트가 한두 바퀴 더 도는 비용이 있다. 끄면(`BASELINE_CHECK=0`) 시작할 때 `[CHECKS]` 줄에 `BASELINE=OFF` 가 나오고 기존 실패는 검사하지 않은 것이다. 기존 프로젝트 config 는 고치지 않는다 — 옛 템플릿 줄 `BASELINE_CHECK="${BASELINE_CHECK:-0}"` 이 있으면 꺼진 채다.
 
 **무진행 감시**: 러너를 백그라운드로 띄울 때 `bash <skill_dir>/scripts/runner-watch.sh <피처 worktree> [--stall-sec 1200] [--also <경로>] [--startup-sec 60]` 를 함께 띄우면(러너보다 먼저 띄워도 된다. 시작 대기 뒤 없으면 `START_TIMEOUT`) `.agent-work` 가 한도 넘게 안 바뀔 때 `[RUNNER-WATCH] STALL`(러너, 자손 CPU, 경과 시간 포함)을 한 번 알리고, 신호는 보내지 않는다(STALL 은 실패 확정이 아니다. 중단은 사용자 결정 뒤 러너와 자손 전체를 TERM 하고 같은 명령으로 재실행).
 
@@ -151,6 +152,7 @@ printf '{"risk_level":"%s","checks":%s}\n' "$level" "$checks" > "$RISK_VERIFY_RE
 - **계약 작성 계획(항상)**: 구현 계약을 쓰거나 고치는 반환마다 `.agent-work/contract-plan.json` 에 실제로 도는 검사와 시점, 선언된 정책 경로, 역할별 허용 연산을 적고 그 경로를 알린다. 안내일 뿐 판정이 아니다.
   - 검사가 읽는 규칙 파일은 `LINT_POLICY_PATHS="config/lint-rules.yml"` 처럼 선언한다(`TEST_POLICY_PATHS`, `LINT_POLICY_PATHS`, `FAST_CHECK_POLICY_PATHS`, `RISK_VERIFY_POLICY_PATHS`). 선언이 없으면 명령 문자열에서 추측하지 않고 `unknown` 으로 적는다.
 - **프로젝트 계약 preflight(선택)**: 구조 검사를 통과한 구현 계약을 수용하기 직전에 프로젝트 명령을 한 번 실행한다. unit, 리뷰, 최종 검증에서는 돌지 않는다.
+  - 예를 들어 필수 경로(만들거나 바꾸는 요소의 등록·연결·테스트 파일이 같은 unit 이나 앞 unit 의 changes 에 있는지)와 대상 환경 전제(계약이 기대는 쿼리 계획·제약·fixture 가 실제 대상 환경과 입력에서 성립하는지) 를 검사할 수 있다. 하네스는 이런 규칙을 갖지 않는다.
 
 ```bash
 CONTRACT_PREFLIGHT_CMD="scripts/contract-preflight.sh"   # 피처 worktree 루트에서 실행된다

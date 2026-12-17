@@ -4,7 +4,7 @@
 # 파일 경로: tests/smoke-runtime-upgrade.sh
 # 사용법: bash tests/run-smokes.sh smoke-runtime-upgrade   (Rust 런타임은 run-smokes 가 한 번 빌드·스테이징한다)
 #
-# "JS 시절"은 스킬 사본의 bin/ 두 실행 파일을 고정된 기준 JS(tests/reference-js/e596faf, node 로 실행)로 넘기는 wrapper 로 바꾸고
+# "JS 시절"은 스킬 사본의 bin/ 의 feature-contract·feature-codex-app-server 를 고정된 기준 JS(tests/reference-js/e596faf, node 로 실행)로 넘기는 wrapper 로 바꾸고(feature-watch 는 스테이징된 것 그대로다)
 #   (--runtime-info 만 진짜 실행 파일 값 — 실행 파일 검증은 통과한다) 런타임 계약 표식을 이전 값(4)으로 둔 설치다. 계약 처리·App Server 호출 기록·
 #   합의/unit 체크포인트·native 요청은 그 설치가 쓴다. "업그레이드"는 bin/ 을 스테이징된 Rust 런타임으로, 표식을 지금 값으로 되돌리는 것이다.
 # 사례:

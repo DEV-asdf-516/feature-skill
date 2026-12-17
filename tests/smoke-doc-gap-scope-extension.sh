@@ -27,7 +27,7 @@
 #       unit targeted_test argv 가 실행하는 스크립트 → 정책 입력 / 기록·적용 뒤 정책 선언·gitignore → 이어 적용·소비 없이 INVALID /
 #       check-ignore 실패(심볼릭 링크 아래 경로) → ENV_ERROR
 #   S10f. (feature_007 5차 P2-1) 재확정 기록 쓰기 중단(0바이트) → 고정한 지문으로 복구, 확정 불가면 워커 진입 전 멈춤
-#   S10e. (feature_007 5차 P1-2) 확장이 걸린 unit 의 id 변경 → 수용 전 BLOCKED(SCOPE_EXTENSION_UNATTRIBUTED)
+#   S10e. (feature_007 5차 P1-2) 확장이 걸린 unit 의 id 변경 → 수용 전 BLOCKED(SCOPE_EXTENSION_UNATTRIBUTED). impl 재합의 두 역할은 결속된 승인 경로를 기존 IMP 변경 없이 유지한다.
 #   S10. (goal 71 R25 · feature_007 AC-05) 확장 적용 뒤 체크포인트 archive → 완료 작업의 범위가 된 확장의 근거가 사라졌으므로 워커 진입 전에 CHECKPOINT_MISSING 으로 멈추고 빠진 승인 경로를 이름으로 보인다
 #   S11. --record-decision: 질문에 경로를 끼운 손 줄은 INVALID 그대로, 같은 승인을 명령으로 기록하면 질문 원문·scope_extension 이 결속돼 확장 적용 → DONE
 #   S12. --record-decision 거부: 사유를 모두 내고 원장·정본·run-state·last-result·체크포인트 불변(모델 0), 원장 변조는 기존 사유
@@ -109,10 +109,12 @@ esac
 [ -n "$role" ] || { echo "UNKNOWN-ROLE" >> "$MOCK_LOG"; exit 1; }
 case "$role" in
   validator) echo "validator" >> "$MOCK_LOG"
+    printf '%s' "$prompt" > "$MOCK_STATE/validator-prompt.txt"
     if [ -f "$MOCK_STATE/block" ]; then rm -f "$MOCK_STATE/block"
       emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[{\"id\":\"B-01\",\"action\":\"REVISE_DOC\",\"category\":\"REQUIREMENT_MISSING\",\"change_relation\":\"INTRODUCED_BY_FEATURE\",\"evidence_type\":\"DIRECT_MISMATCH\",\"basis_refs\":[\"contract:REQ-001\"],\"conflict_refs\":[\"contract:DES-001\"],\"code_refs\":[],\"reachable_scenario\":\"\",\"impact\":\"x\",\"why_blocks_now\":\"y\",\"minimum_contract_needed\":\"z\",\"user_question\":\"\",\"options\":[],\"origin\":\"ROUND_1\",\"previous_issue_id\":\"\",\"revision_ref\":\"\"}]}"
     else emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"PASS\",\"blocking_issues\":[]}"; fi; exit 0;;
   editor) echo "editor" >> "$MOCK_LOG"
+    printf '%s' "$prompt" > "$MOCK_STATE/editor-prompt.txt"
     # 디자이너: $MOCK_STATE/designer.jq 가 있으면 최신 candidate 에 적용하고 B-01 disposition 을 쓴다
     if [ -f "$MOCK_STATE/designer.jq" ]; then
       cand="$(ls -t .agent-work/reviews/designer-candidate-*.toon | head -1)"
@@ -667,7 +669,12 @@ pass "S10d(4차 P2-1): 확장이 있는 대기 중 source 변경 — 안내된 �
 # ===== S10e(feature_007 5차 P1-2): 한 승인에 든 확장(완료 unit 02 + 아직 시작 전 unit 03)이 있는 상태에서 unit 03 의 id 를 바꾸는 변경 → 수용 전에 BLOCKED =====
 #   id 가 바뀐 unit 의 확장은 다음 gap 기록에서 승계되지 않고, 같은 승인에 든 unit 02 확장까지 함께 탈락한다. 차단 시 정본·체크포인트·lock·U02 완료 기록 불변
 to_waiting_02 S10e
-answer_ext 02 '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
+# 완료 unit 이 외부 파일을 바꾸도록 요구한 REQUIRED DEC 는 최신 WORKER_GAP 답에 결속한다. IMP 의 changes 는 손대지 않는다.
+bind 02 '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
+contract_fixture_edit "$TMP/repo" '.approach.decisions += [{id:"DEC-902",implementation_refs:["IMP-002"],mode:"REQUIRED",category:"USER_OR_CONVENTION",
+  contract:"Write the agreed setting to cfg/build.conf.",basis_refs:[],evidence:[],resolved_gap_refs:["02-drop#1"],
+  change_refs:[{implementation_ref:"IMP-002",path:"cfg/build.conf"}]}]' \
+  && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "S10e: 승인 경로를 참조한 REQUIRED DEC 수용 실패"
 write_request '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
 touch "$MOCK_STATE/undecided-03"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(gap .unit_id)" = 03-tail ] || { tail -20 "$TMP/run.log"; fail "S10e: 전제(확장 적용 뒤 unit 03 gap) 실패 — rc $rc/$(reason)"; }
@@ -676,6 +683,10 @@ target="$(sed -n 's/^.*--supersede-doc-gap \([^ ]*\)$/\1/p' "$TMP/impact.log" | 
 bash "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10e: 공식 명령으로 닫지 못함"; }
 s10e_state() { printf '%s|%s|%s|%s\n' "$(sha .agent-work/feature-contract.json)" "$(sha .agent-work/doc-gap-resume.json)" "$(manifests_sha)" "$(sha .agent-work/units/02-drop/done.json)"; }
 S10E_BEFORE="$(s10e_state)"
+S10E_DONE="$(sha .agent-work/units/02-drop/done.json)"
+S10E_CONTRACT="$(sha .agent-work/units/02-drop/contract/contract.json)"
+S10E_IMP="$(jq -ce '.implementation.points[] | select(.id == "IMP-002" and ([.changes[].path]|index("cfg/build.conf")|not))' .agent-work/feature-contract.json)" \
+  || fail "S10e: IMP-002 전제(승인 경로가 IMP changes 에 없음) 실패"
 s10e_try() { # 이름 jq-식
   contract_fixture_edit "$TMP/repo" "$2" || fail "S10e $1: 초안 쓰기 실패"
   rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_BLOCKED ] || { tail -20 "$TMP/run.log"; fail "S10e $1: 확장이 걸린 unit id 변경이 차단되지 않음 ($rc/$(reason))"; }
@@ -705,12 +716,27 @@ rej="$(ls -t .agent-work/reviews/designer-candidate-*.rejection.json 2>/dev/null
   && jq -e 'any(.diagnostics[]; .rule == "SCOPE_EXTENSION_UNATTRIBUTED" and (.message | contains("03-tail:src/u03-extra.txt")))' "$rej" >/dev/null \
   || { tail -20 "$TMP/run.log"; fail "S10e 디자이너: 확장이 걸린 unit id 를 바꾼 candidate 가 SCOPE_EXTENSION_UNATTRIBUTED 로 거부되지 않음 ($rc/$(seq_calls))"; }
 [ "$(s10e_state)" = "$S10E_BEFORE" ] && [ ! -e .agent-work/contract-draft.toon ] || fail "S10e 디자이너: 거부인데 정본·체크포인트·U02 완료 기록이 바뀌었거나 초안이 생겼다"
+# 받은 프롬프트의 실제 확정 답 블록과 예외를 검사한다. 이미 승인된 change_ref만 빠진 IMP 경로로 오판하지 않는다.
+for role in validator editor; do
+  s10e_prompt="$MOCK_STATE/$role-prompt.txt"
+  grep -Fq 'Approved WORKER_GAP scope extensions (schema_version 2)' "$s10e_prompt" \
+    && grep -Fq '`resolved_gap_refs` key to the latest `USER_DECISION`' "$s10e_prompt" \
+    || fail "S10e: $role 프롬프트에 최신·같은 gap 과 unit 의 change_refs 예외가 없다"
+  jq -Res 'split("\n") | [ .[] | fromjson? | objects
+    | select(.type=="USER_DECISION" and .link=={kind:"WORKER_GAP",key:"02-drop#1"}) ] | last
+    | any(.scope_extension[]; .unit=="02-drop" and .paths==["cfg/build.conf"])' "$s10e_prompt" >/dev/null \
+    || fail "S10e: $role 프롬프트에 실제 승인된 gap·unit·경로가 없다"
+done
 printf '.\n' > "$MOCK_STATE/designer.jq"
 touch "$MOCK_STATE/undecided-03"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ "$(gap .unit_id)" = 03-tail ] && \
   jq -e 'any(.prior_scope_extensions[]?; (.unit_files["02-drop"] | index("cfg/build.conf")) and (.unit_files["03-tail"] | index("src/u03-extra.txt")))' .agent-work/doc-gap-resume.json >/dev/null \
   || { tail -20 "$TMP/run.log"; fail "S10e: 변경 보관 뒤 다음 질문에서 공동 승인 근거가 사라짐"; }
+[ "$(sha .agent-work/units/02-drop/done.json)" = "$S10E_DONE" ] \
+  && [ "$(sha .agent-work/units/02-drop/contract/contract.json)" = "$S10E_CONTRACT" ] \
+  && [ "$(jq -c '.implementation.points[] | select(.id == "IMP-002")' .agent-work/feature-contract.json)" = "$S10E_IMP" ] \
+  || fail "S10e: impl 재합의가 승인된 경로의 IMP·완료 체크포인트·closure 를 바꿨다"
 rm -f "$MOCK_STATE/designer.jq"
 pass "S10e: lock 보관 전후 모두 확장이 걸린 unit ID 변경을 초안·디자이너 경로에서 차단하고 다음 질문에 두 unit 의 공동 승인을 유지"
 

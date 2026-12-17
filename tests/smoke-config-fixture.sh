@@ -14,6 +14,7 @@
 #       바이트까지 같게 바꾼다. reset·뒤이은 setter·source 어디서도 사용자 명령이 실행되지 않고 NTFY_TOPIC 은 빈 값이다. 이 저장소 작업 트리의 config.sh 사본도 같다
 #   S4. 템플릿 — 작업 트리의 config.sh 를 바꿔도 템플릿·reset 은 HEAD 의 것을 쓴다. git 저장소가 아니면 reset 이 실패하고 호출한 셸을 끝내며 파일은 그대로다
 #   S5. 부작용 — 모든 사례가 끝난 뒤, 설정 파일의 상대 경로 파일이 실행 위치·저장소 루트·호출 위치·설정 위치 어디에도 없다
+#   S7. reset 은 템플릿 뒤에 BASELINE_CHECK="0" 을 넣는다 — 작업 트리 템플릿의 기본값(1)을 HEAD 로 둔 저장소에서도 픽스처는 0 이다(S3·S4·S6 의 기대값도 이 한 줄만 다르다)
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -77,6 +78,10 @@ pass "S2: source 실패·도중 종료·값 불일치·짝 없는 인자는 실�
 
 # ===== S3 =====
 config_fixture_template > "$TMP/template.cfg" || fail "S3: 배포 설정 템플릿을 읽지 못함"
+# reset 은 템플릿 뒤에 BASELINE_CHECK="0" 을 넣는다(템플릿 기본값과 무관) — 기대값은 템플릿에서 그 줄만 바꾼 것이다
+pin_baseline() { awk '{ s = $0; sub(/^[[:space:]]*/, "", s); sub(/^export[[:space:]]+/, "", s) }
+  index(s, "BASELINE_CHECK=") == 1 { print "BASELINE_CHECK=\"0\""; found = 1; next } { print } END { if (!found) print "BASELINE_CHECK=\"0\"" }' "$1"; }
+pin_baseline "$TMP/template.cfg" > "$TMP/template-pinned.cfg" || fail "S3: 기대 사본을 만들지 못함"
 USER_MARK="$TMP/s3-user-ran"
 cfg="$TMP/s3.cfg"
 printf '%s\n' '# 사용자 설정' \
@@ -88,13 +93,13 @@ printf '%s\n' '# 사용자 설정' \
   "echo side > $SIDE" \
   'PATH="/nonexistent"' '  export MY_OWN=1' > "$cfg"
 (cd "$TMP/caller" && config_fixture_reset "$cfg") || fail "S3: reset 실패"
-cmp -s "$cfg" "$TMP/template.cfg" || fail "S3: reset 뒤 사본이 HEAD 템플릿과 다름: $(diff "$TMP/template.cfg" "$cfg" | head -5 | tr '\n' '|')"
+cmp -s "$cfg" "$TMP/template-pinned.cfg" || fail "S3: reset 뒤 사본이 HEAD 템플릿(+BASELINE_CHECK=0)과 다름: $(diff "$TMP/template-pinned.cfg" "$cfg" | head -5 | tr '\n' '|')"
 config_fixture_set "$cfg" TEST_CMD true LINT_CMD true CLAUDE_BIN /fixture/claude
-[ "$(values "$cfg" TEST_CMD LINT_CMD CLAUDE_BIN NTFY_TOPIC MY_OWN)" = "$(printf 'TEST_CMD=true\nLINT_CMD=true\nCLAUDE_BIN=/fixture/claude\nNTFY_TOPIC=\nMY_OWN=unset')" ] \
-  || fail "S3: reset·setter 뒤 값이 다름: $(values "$cfg" TEST_CMD LINT_CMD CLAUDE_BIN NTFY_TOPIC MY_OWN | tr '\n' '|')"
+[ "$(values "$cfg" TEST_CMD LINT_CMD CLAUDE_BIN NTFY_TOPIC MY_OWN BASELINE_CHECK)" = "$(printf 'TEST_CMD=true\nLINT_CMD=true\nCLAUDE_BIN=/fixture/claude\nNTFY_TOPIC=\nMY_OWN=unset\nBASELINE_CHECK=0')" ] \
+  || fail "S3: reset·setter 뒤 값이 다름: $(values "$cfg" TEST_CMD LINT_CMD CLAUDE_BIN NTFY_TOPIC MY_OWN BASELINE_CHECK | tr '\n' '|')"
 [ ! -e "$USER_MARK" ] || fail "S3: reset·setter·source 중 사용자 명령이 실행됨: $(cat "$USER_MARK")"
 cp "$PROJECT_SRC/.claude/skills/feature/config.sh" "$TMP/worktree.cfg" && config_fixture_reset "$TMP/worktree.cfg"
-cmp -s "$TMP/worktree.cfg" "$TMP/template.cfg" || fail "S3: 작업 트리 config.sh 사본이 reset 뒤 HEAD 템플릿과 다름"
+cmp -s "$TMP/worktree.cfg" "$TMP/template-pinned.cfg" || fail "S3: 작업 트리 config.sh 사본이 reset 뒤 HEAD 템플릿(+BASELINE_CHECK=0)과 다름"
 pass "S3: reset 은 사용자 사본을 HEAD 템플릿으로 통째로 바꾸고, 사용자 명령·알림 토픽은 실행·전달되지 않음"
 
 # ===== S4 =====
@@ -107,7 +112,7 @@ template="$(bash -c 'source "$1/tests/config-fixture.sh" && config_fixture_templ
 [ "$template" = "$(printf '%s\n' 'TEST_CMD="CHANGE_ME"' 'LINT_CMD="CHANGE_ME"' 'WORKER_MODEL="m"')" ] || fail "S4: 템플릿이 HEAD 의 것이 아님: $template"
 printf '%s\n' '  WORKER_MODEL="user"' '  TEST_CMD="user-test"' 'NEW_LOCAL="1"' > "$TMP/s4.cfg"
 bash -c 'source "$1/tests/config-fixture.sh" && config_fixture_reset "$2"' _ "$REPO" "$TMP/s4.cfg" || fail "S4: reset 실패"
-[ "$(cat "$TMP/s4.cfg")" = "$(printf '%s\n' 'TEST_CMD="CHANGE_ME"' 'LINT_CMD="CHANGE_ME"' 'WORKER_MODEL="m"')" ] || fail "S4: reset 이 HEAD 템플릿 통째가 아님: $(tr '\n' '|' < "$TMP/s4.cfg")"
+[ "$(cat "$TMP/s4.cfg")" = "$(printf '%s\n' 'TEST_CMD="CHANGE_ME"' 'LINT_CMD="CHANGE_ME"' 'WORKER_MODEL="m"' 'BASELINE_CHECK="0"')" ] || fail "S4: reset 이 HEAD 템플릿 통째(+BASELINE_CHECK=0)가 아님: $(tr '\n' '|' < "$TMP/s4.cfg")"
 # 바깥이 Git 저장소여도 테스트 대상 디렉터리 자체는 저장소가 아니다.
 mkdir -p "$REPO/plain/tests" && cp "$PROJECT_SRC/tests/config-fixture.sh" "$REPO/plain/tests/" && printf 'TEST_CMD="x"\n' > "$TMP/s4-plain.cfg"
 out="$(bash -c 'source "$1/tests/config-fixture.sh"; config_fixture_reset "$2"; echo continued' _ "$REPO/plain" "$TMP/s4-plain.cfg" 2>&1)"
@@ -130,6 +135,20 @@ config_fixture_write "$TMP/s6.cfg" printf '%s\n' 'X=prepared' || fail "S6: 픽�
 config_fixture_set "$TMP/s6.cfg" X set
 [ "$(values "$TMP/s6.cfg" X)" = X=set ] || fail "S6: setter 값이 다름"
 config_fixture_reset "$TMP/s6.cfg"
-cmp -s "$TMP/s6.cfg" "$TMP/template.cfg" && [ -L "$TMP/s6.cfg.tmp" ] && [ "$(cat "$TMP/original.cfg")" = X=unchanged ] \
+cmp -s "$TMP/s6.cfg" "$TMP/template-pinned.cfg" && [ -L "$TMP/s6.cfg.tmp" ] && [ "$(cat "$TMP/original.cfg")" = X=unchanged ] \
   || fail "S6: 대상 파일이나 기존 임시 파일이 바뀜"
 pass "S6: 픽스처·setter·reset 모두 링크 대상을 바꾸지 않음"
+
+# ===== S7: 템플릿 기본값이 기준선 켜짐(1)이어도 reset 한 픽스처는 BASELINE_CHECK=0 이다 — 작업 트리 템플릿을 HEAD 로 둔 저장소에서 확인(커밋 전에도 증명) =====
+REPO7="$TMP/repo7"; mkdir -p "$REPO7/tests" "$REPO7/.claude/skills/feature"
+# 작업 트리 config.sh 는 사용자 값이 든 파일이라 source 하지 않는다 — HEAD 템플릿의 BASELINE_CHECK 줄만 작업 트리의 것으로 바꾼다
+wt_line="$(grep -m1 '^BASELINE_CHECK=' "$PROJECT_SRC/.claude/skills/feature/config.sh")" || fail "S7: 작업 트리 템플릿에 BASELINE_CHECK 줄이 없음"
+cp "$PROJECT_SRC/tests/config-fixture.sh" "$REPO7/tests/" \
+  && awk -v l="$wt_line" '/^BASELINE_CHECK=/ { print l; next } { print }' "$TMP/template.cfg" > "$REPO7/.claude/skills/feature/config.sh" || fail "S7: 템플릿 준비 실패"
+(cd "$REPO7" && git init -q -b main && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm template) || fail "S7: 저장소 준비 실패"
+[ "$(values "$REPO7/.claude/skills/feature/config.sh" BASELINE_CHECK)" = BASELINE_CHECK=1 ] || fail "S7: 작업 트리 템플릿의 기본값이 1 이 아님: $(values "$REPO7/.claude/skills/feature/config.sh" BASELINE_CHECK)"
+printf 'BASELINE_CHECK="1"\n' > "$TMP/s7.cfg"
+bash -c 'source "$1/tests/config-fixture.sh" && config_fixture_reset "$2"' _ "$REPO7" "$TMP/s7.cfg" || fail "S7: reset 실패"
+[ "$(values "$TMP/s7.cfg" BASELINE_CHECK)" = BASELINE_CHECK=0 ] && [ "$(grep -c '^BASELINE_CHECK=' "$TMP/s7.cfg")" = 1 ] \
+  || fail "S7: 기본값 1 템플릿에서 reset 한 픽스처가 BASELINE_CHECK=0 한 줄이 아님: $(grep -n 'BASELINE_CHECK' "$TMP/s7.cfg")"
+pass "S7: 템플릿 기본값이 1 이어도 reset 픽스처는 BASELINE_CHECK=0 으로 고정"

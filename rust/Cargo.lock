@@ -96,6 +96,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature-watch"
+version = "0.1.0"
+dependencies = [
+ "feature-runtime-core",
+ "feature-watch-core",
+]
+
+[[package]]
+name = "feature-watch-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

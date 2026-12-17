@@ -141,7 +141,7 @@ refs_in_runner="$(sed -n 's/^SKILL_REFERENCE_FILES="\(.*\)"$/\1/p' "$SRC_SKILL/s
 for ref in $refs_in_skill; do cmp -s "$SRC_SKILL/references/$ref" "$INSTALLED/references/$ref" || fail "A1: 참조 문서 누락/불일치: references/$ref"; done
 cmp -s "$SRC_SKILL/templates/feature-contract.toon" "$INSTALLED/templates/feature-contract.toon" && cmp -s "$SOURCE_ROOT/.claude/skills/feature-patch/SKILL.md" "$INSTALLED/templates/feature-patch/SKILL.md" \
   && [ -f "$INSTALLED/templates/feature-patch.html" ] && [ -f "$INSTALLED/schemas/worker-result.schema.json" ] || fail "A1: 계약 초안 템플릿·feature-patch 문서·스키마 누락/불일치"
-for runtime_file in feature-contract feature-codex-app-server runtime-manifest.json; do
+for runtime_file in feature-contract feature-codex-app-server feature-watch runtime-manifest.json; do
   cmp -s "$FEATURE_SMOKE_RUNTIME_DIR/$runtime_file" "$INSTALLED/bin/$runtime_file" || fail "A1: Rust 런타임 파일 누락/불일치: bin/$runtime_file"
 done
 echo "[OK] A1. 첫 설치 — main 의 커밋만(미커밋 변경 제외)·소스 기록·공용 진입 문서·참조 문서 전부, 빌드·모델 호출 0회"
@@ -1425,6 +1425,19 @@ ref_require pipeline-contracts.md '범위 밖 변경은 자동 원복하지 않�
 ref_require pipeline-contracts.md '파일 삭제 절대 금지'
 ref_require pipeline-contracts.md 'WORKER_SESSION_MISMATCH'
 ref_require pipeline-contracts.md '막히면 AI끼리 풀지 말고 사용자에게 묻는다'
+# 필수 경로·대상 환경 전제 안내(DEC-012): 작성 규칙(phase0 D 표·impl-docs) · preflight 문서 · 순수 경로 gap 제시 · 워커 gap 규칙
+ref_require phase0-design.md '| 만들거나 바꾸는 요소의 필수 경로 |'
+ref_require phase0-design.md '| 대상 시스템의 런타임 동작(쿼리 계획·제약 적용·fixture 허용·라이브러리·엔진 동작) |'
+ref_require phase0-design.md '**검사기가 증명하는 것은 경로와 줄 범위가 있다는 것뿐이다**'
+ref_require impl-docs.md '**등록·내보내기·연결해야 하는 파일**'
+ref_require pipeline-contracts.md '- **검사할 수 있는 것(예).** 필수 경로'
+grep -Fq '대상 환경 전제(계약이 기대는 쿼리 계획·제약·fixture 가 실제 대상 환경과 입력에서 성립하는지)' "$SOURCE_ROOT/docs/checks.md" || fail "사용자 문서: docs/checks.md 의 preflight 절에 필수 경로·대상 환경 전제 안내가 없음"
+ref_require exit-states-resume.md '**순수 필수 경로 누락**'
+ref_require exit-states-resume.md '**그 정확한 범위 확장의 승인만**'
+for f in "$TARGET_SKILL/prompts/role-rules/worker-unit.md" "$TARGET_SKILL/prompts/worker-implement.md"; do
+  grep -Fq 'report exactly one DOC_GAP for it' "$f" && grep -Fq 'Do NOT offer an alternative that contradicts a REQUIRED decision' "$f" \
+    || fail "워커 gap 규칙: $(basename "$f") 에 필수 경로 누락의 범위 확장 요청 하나·REQUIRED 위반 대안 금지가 없음"
+done
 # 새 절차마다 담당 문서 하나가 원문을 갖는다: 파일 연산·change_refs·삭제·DELEGATED·검사 대상 = impl-docs, 가정한 타입·API 의 근거 = phase0, 버전·계획·preflight·기록 입력 = pipeline-contracts
 for phrase in 'CHANGE_OPERATION_KIND' 'CHANGE_OPERATION_MISMATCH' 'CHANGE_DELETE_DENIED' 'DECISION_CHANGE_REF_UNLINKED' 'DECISION_CHANGE_REF_OUT_OF_SCOPE' 'DECISION_CHANGE_REF_MODE' \
               'DECISION_DELEGATED_MULTI_UNIT' '**파일 삭제가 필요할 때.**' '**검사 대상이 달라지는 계약.**' '[CONTRACT PLAN]'; do

@@ -10,12 +10,12 @@
 #
 # 이 파일이 하는 일과 하지 않는 일:
 #   - 읽기만 한다: usage.jsonl(+ scripts/lib/telemetry.sh usage_summary 의 같은 숫자), run-state.json, fast-check/·units/<id>/unit-check/·risk-verify/ 의 history.jsonl,
-#     units/<id>/targeted-test.history.jsonl, reviews/verify.history.jsonl, reviews/impl-attempt-*/reviewer-round-*.json, cli-anomalies.jsonl,
+#     units/<id>/targeted-test.history.jsonl, reviews/verify.history.jsonl, baseline-notice.json(feature-run.sh 가 정한 기준선 고지 — 다시 판정하지 않고 옮긴다), reviews/impl-attempt-*/reviewer-round-*.json, cli-anomalies.jsonl,
 #     native-agent/origin-changes.jsonl(native 요청 중 원본 저장소 변경 경고 — native-agent-bridge.sh native_origin_check),
 #     native-agent/requests/*.json(native 행의 수용 분류 — state·acceptance·rejection),
 #     reapprovals.jsonl(DONE 이후 --reapprove 재승인 기록 — 행을 가공하지 않고 reapprovals 에 그대로 싣는다).
 #     그 파일들을 다시 쓰거나 지우지 않고, 프로덕션 코드·git index·계약 문서·승인 지문을 건드리지 않는다. 쓰는 파일은 보고서 하나뿐이다.
-#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)·source_parent_usage(collect 한 뒤의 부모 요약 + 이번 수집의 세션별 결과·실패 여부 지문 — 관측·결속·수집 결과가 없으면 ABSENT)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
+#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)·source_baseline_notice(baseline-notice.json 의 지문)·source_parent_usage(collect 한 뒤의 부모 요약 + 이번 수집의 세션별 결과·실패 여부 지문 — 관측·결속·수집 결과가 없으면 ABSENT)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
 #     보고서를 치우고 다시 만들어도 같은 입력이면 같은 내용이 나온다(비용·이슈가 두 번 세어지지 않는다 — 매번 원본 기록에서 처음부터 집계한다).
 #   - 실패해도 DONE 을 바꾸지 않는다: 호출자(post_run_report_ensure)가 경고와 진단 파일만 남긴다.
 #   - 손상된 기록을 조용히 빼고 완전한 기록처럼 집계하지 않는다: JSON 객체로 읽을 수 없는 줄은 파일별로 세어 record_integrity 에 남기고(complete:false),
@@ -102,6 +102,14 @@ _prr_tool_output() { # usage-rows-json → stdout {ROLE: {transcripts, transcrip
          read_repeats: (if ($ok | length) == 0 then null else ([$ok[].read_repeats] | add) end)})}) | from_entries' <<< "$out"
 }
 
+_prr_baseline_notice() { # stdout: feature-run.sh 가 쓴 baseline-notice.json 을 그대로 옮긴 객체 — 다시 판정하지 않는다. 없거나 읽을 수 없으면 '확인할 수 없음'(검사했다고 적지 않는다)
+  local notice="$WORK_DIR/baseline-notice.json"
+  jq -cse 'select(length == 1) | .[0] | select(type == "object" and has("configured") and has("applicable") and has("unchecked_reason"))
+          | {configured, status, phase, checked_at, commands, applicable, unchecked_reason}' "$notice" 2>/dev/null \
+    || jq -nc --arg f "$notice" '{configured: null, status: null, phase: null, checked_at: null, commands: null, applicable: false,
+         unchecked_reason: "기준선 고지(\($f))가 없거나 읽을 수 없다 — 기존 실패(TEST_CMD·LINT_CMD)를 검사했는지 확인할 수 없다"}'
+}
+
 post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약 출력, 이미 있으면 무출력), 실패하면 1(사유는 stderr)
   local state="$WORK_DIR/run-state.json" fp="" rs=ABSENT ua=ABSENT ua_json=null status done_at
   status="$(jq -r '.status // ""' "$state" 2>/dev/null)"
@@ -136,9 +144,13 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   if jq -ne --argjson s "$parent_sum" --argjson c "$pcol" '($s != null and ($s.main_orchestrator != null or (($s.unobserved_sessions // []) | length) > 0)) or ($c != null and ($c.failed or ($c.sessions | length) > 0))' >/dev/null 2>&1; then
     pu="$(jq -cnS --argjson s "$parent_sum" --argjson c "$pcol" '{summary: ($s | if . == null then null else del(.hook_deliveries) end), collection: $c}' | sha256_stdin)" || return 1
   fi
+  # 기준선 고지(baseline-notice.json)의 지문도 재사용 조건이다 — DONE 뒤 재실행에서 PATH 등이 바뀌어 고지가 달라지면 캐시된 보고서가 옛 '검사함'을 말하지 않게 다시 만든다
+  local baseline_notice bn
+  baseline_notice="$(_prr_baseline_notice)" || return 1
+  bn="$(jq -cS '.' <<< "$baseline_notice" | sha256_stdin)" || return 1
   # 수용 기록(user-acceptance.json — 반영 뒤 apply_status 가 바뀐다)의 지문도 재사용 조건이다
-  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" \
-       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu' "$POST_RUN_REPORT" >/dev/null 2>&1; then
+  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" --arg bn "$bn" \
+       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu and (.source_baseline_notice // "ABSENT")==$bn' "$POST_RUN_REPORT" >/dev/null 2>&1; then
     return 0
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
@@ -211,13 +223,13 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
 
   local tool_output
   tool_output="$(_prr_tool_output "$usage_rows")" && [ -n "$tool_output" ] || tool_output='null'
-  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg pu "$pu" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
+  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg pu "$pu" --arg bn "$bn" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
     --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --arg run_status "$status" --arg ua "$ua" --argjson ua_json "$ua_json" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
     --argjson risk_on "$(risk_verify_configured && echo true || echo false)" --argjson parent "$parent_sum" --argjson pcol "$pcol" --argjson opt_settings "$opt_settings" \
-    --argjson tool_output "$tool_output" "$USAGE_JQ_DEFS"'
+    --argjson tool_output "$tool_output" --argjson baseline_notice "$baseline_notice" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
     def cost(rows): {
       invocations: (rows | length),
@@ -279,6 +291,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
         source_reapprovals: $rs,
         source_acceptance: $ua,
         source_parent_usage: $pu,
+        source_baseline_notice: $bn,
         generated_at: (if $done_at == "" then null else $done_at end),
         generated_at_note: "종료(DONE·USER_ACCEPTED_UNAPPROVED) 기록 시각(run-state.json) — 같은 입력으로 다시 만들어도 같은 값이다",
         record_integrity: {
@@ -386,6 +399,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
           note: "native 워커 행만 세대·unit 표식(worker_generation·unit_id)을 갖는다 · 표식 없는 행(이 기능 이전 기록·다른 backend 의 워커·다른 역할)은 여기에 없다 · api_requests 는 묶음의 행이 모두 claude_native 일 때만 num_turns 합(API 요청 수)이고 아니면 null 이며, num_turns 가 null 인 행은 api_requests_unobserved_invocations 로 따로 센다"
         },
         verification_summary: {
+          # 기준선 고지(feature-run.sh 의 baseline-notice.json 그대로) — unchecked_reason 은 기존 실패를 검사하지 않은 이유이고 null 일 때만 검사한 것이다
+          baseline: $baseline_notice,
           unit: {
             units: ($units | length),
             unit_check: (tally($unit_checks) + {configured: $unit_check_on, corrupt_records: bad("unit_check"),
@@ -427,7 +442,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
             | {type: "SECURITY_OR_DATA_RISK", count: ($x | length), evidence: ($x | map("\(.file)#\(.id)") | unique), candidate_cause: null}),
           (($risk | map(select(.status=="VIOLATION"))) as $x | select(($x | length) > 0)
             | {type: "RISK_VERIFY_VIOLATION", count: ($x | length), evidence: ($x | map(.log) | unique), risk_levels: ($x | map(.risk_level) | unique), candidate_cause: null}),
-          (select(($verify_fail | length) > 0) | {type: "FINAL_VERIFY_FAILURE", count: ($verify_fail | length), evidence: ($verify_fail | map(.log) | unique), candidate_cause: null}),
+          (select(($verify_fail | length) > 0) | {type: "FINAL_VERIFY_FAILURE", count: ($verify_fail | length), evidence: ($verify_fail | map(.log) | unique),
+            attribution: ($verify_fail | map(.attribution // null)), candidate_cause: null}),
           (([($unit_fix | length), ($check_fix | length), ($verify_fix | length)] | map(select(. > 1)) | length) as $n | select($n > 0)
             | {type: "REPEATED_WORKER_FIX", count: (($unit_fix + $check_fix + $verify_fix) | length), evidence: (($unit_fix + $check_fix + $verify_fix) | map(.label)), candidate_cause: null}),
           ((($hist | map(select(.status=="ENV_ERROR")) | length) + ($check_errors | length) + $anomalies) as $n | select($n > 0)

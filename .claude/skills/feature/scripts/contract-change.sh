@@ -72,8 +72,12 @@ contract_change_policy_sha() {
 
 # 한 상태(지금 CONTRACT_FILE·DECISIONS_JOURNAL·UNIT_CONTRACT_RENDER_ROOT 가 가리키는 사본)의 판정 요약 JSON. 기존 판정 함수만 부른다.
 contract_change_eval() {
-  local d=NONE i=NONE ap=NONE units='[]' id ud progress st valid wcur fp unknown=false
+  local d=NONE i=NONE ap=NONE units='[]' id ud progress st valid wcur fp unknown=false changes text_only nd=NOT_STARTED ni=NOT_STARTED nig=NOT_STARTED
   if [ -f "$CONTRACT_FILE" ]; then
+    # 실제 다음 합의 동작(consensus_next_action — 판정 함수 실패는 UNDETERMINED). impl 은 DOC_GAP 체크포인트를 닫은 뒤의 값도 따로 든다(SUPERSEDE_DOC_GAP 계획용)
+    nd="$(consensus_next_action design)" || nd=UNDETERMINED
+    ni="$(consensus_next_action impl)" || ni=UNDETERMINED
+    nig="$(consensus_next_action impl gap-closed)" || nig=UNDETERMINED
     if consensus_stage_accepted design; then d=ACCEPTED
     elif [ -f "$WORK_DIR/consensus-design.json" ] || [ -f "$(user_escalation_file design)" ]; then d=STALE; fi
     if consensus_stage_accepted impl; then i=ACCEPTED
@@ -95,12 +99,19 @@ contract_change_eval() {
       fp=""; if [ "$st" != UNRESOLVED ] && unit_contract_current "$id"; then fp="$UC_LOCAL:$UC_GLOBAL"; fi   # 상태 판정은 명령 치환(서브셸) 안이라 UC_* 를 이 셸에서 다시 잡는다
       valid=false; [ "$progress" != DONE ] || ! unit_done_valid "$id" || valid=true
       wcur=false; [ "$progress" != IN_PROGRESS ] || ! unit_worker_contract_current "$id" "$ud" || wcur=true
-      units="$(jq -c --arg id "$id" --arg p "$progress" --arg s "$st" --arg fp "$fp" --argjson v "$valid" --argjson w "$wcur" \
-        '. + [{id:$id, progress:$p, status:$s, fingerprint:$fp, done_valid:$v, worker_contract_current:$w}]' <<< "$units")" || return 1
+      # 완료 unit 의 바뀐 closure 필드와 문구만 변경 여부(DEC-011 — 문구만이면 사용자 확정 + 워커 없는 재검증으로 유지할 수 있다)
+      changes='[]'; text_only=false
+      if [ "$progress" = DONE ] && [ "$st" = STALE ]; then
+        if changes="$(unit_contract_text_only "$id")"; then text_only=true; fi
+        [ -n "$changes" ] || changes='[]'
+      fi
+      units="$(jq -c --arg id "$id" --arg p "$progress" --arg s "$st" --arg fp "$fp" --argjson v "$valid" --argjson w "$wcur" --argjson ch "$changes" --argjson to "$text_only" \
+        '. + [{id:$id, progress:$p, status:$s, fingerprint:$fp, done_valid:$v, worker_contract_current:$w, changes:[$ch[] | {id, path, op}], text_only:$to}]' <<< "$units")" || return 1
     done
   fi
   if [ "$units" = '[]' ] && compgen -G "$WORK_DIR/units/*/done.json" >/dev/null; then unknown=true; fi
-  jq -nc --arg d "$d" --arg i "$i" --arg ap "$ap" --argjson u "$units" --argjson un "$unknown" '{consensus:{design:$d, impl:$i}, review_approval:$ap, units:$u, units_list_unknown:$un}'
+  jq -nc --arg d "$d" --arg i "$i" --arg ap "$ap" --argjson u "$units" --argjson un "$unknown" --arg nd "$nd" --arg ni "$ni" --arg nig "$nig" \
+    '{consensus:{design:$d, impl:$i}, next:{design:$nd, impl:$ni}, impl_next_gap_closed:$nig, review_approval:$ap, units:$u, units_list_unknown:$un}'
 }
 
 # 원장에서 승인된 DOC_GAP 범위 확장 가운데 이미 lock(feature-scope.lock.json)에 들어가 완료 작업의 범위가 된 경로인데, 지금 gap 체크포인트에 근거가 없는 것.
@@ -310,8 +321,13 @@ contract_change_plan() { # draft-mode
           and ($ctx.escalation[$e.rec.scope] as $x | $x != null and $e.ln > $x.journal_lines and any($x.items[]; .key == ($e.rec.link.key // null)));
       [ $ent[] | select((gap_answer(.) or escalation_answer(.)) | not) | .rec ] as $newdec
     | ($cand == $base and ($tail | length) == 0) as $noop
-    | [ ("design", "impl") as $t | select(($before.consensus[$t] == "ACCEPTED" or $before.consensus[$t] == "GAP_RESOLVED")
-          and ($after.consensus[$t] != "ACCEPTED" and $after.consensus[$t] != "GAP_RESOLVED")) | $t ] as $reconsensus
+    | ($gap == "WAITING_USER" and ($newdec | length) == 0) as $gap_answer_only
+    | (($tail | length) > 0 and ($newdec | length) == 0 and ($cand == $base)) as $answers_only
+    | ($gt != "" and ($noop | not) and ($gap_answer_only | not) and ($answers_only | not) and ($protected | length) > 0) as $supersede
+    # 이 계획의 조치를 모두 적용한 뒤의 합의 동작(consensus_next_action) — gap 을 닫는 계획이면 impl 은 닫은 뒤의 값이다
+    | {design:$after.next.design, impl:(if $supersede then $after.impl_next_gap_closed else $after.next.impl end)} as $eff
+    | [ ("design", "impl") as $t | select(($before.consensus[$t] == "ACCEPTED" or $before.consensus[$t] == "GAP_RESOLVED") and ($eff[$t] | IN("ACCEPTED","GAP_PATH") | not)) | $t ] as $reconsensus
+    | [ ("design", "impl") as $t | select(($eff[$t] | IN("VALIDATOR", "RESUME_ROLE_UNDETERMINED")) and ($reconsensus | index($t) | not)) | $t ] as $reconsensus_pending
     | [ $after.units[] | . as $a | $bu[$a.id] as $b | select($b != null and $b.progress == "DONE" and $b.done_valid and ($a.done_valid | not)) ] as $broken
     | [ $broken[] | select(.status == "STALE") | .id ] as $stale
     | [ $broken[] | select(.status != "STALE") | {id, status} ] as $unknown
@@ -332,18 +348,14 @@ contract_change_plan() { # draft-mode
           then {code:"NATIVE_REQUEST_STATE_UNKNOWN", detail:"native 요청 \($native.request_id)의 state(\($native.state))를 판정할 수 없다"} else empty end),
         (if $native != null and $native.state == "PREPARED" and ($native.tree_matches | not) and ($noop | not)
           then {code:"NATIVE_REQUEST_TREE_CHANGED", detail:"미전송 요청 \($native.request_id)의 호출 전 tree(\($native.pre_tree[0:12]))와 지금 작업 트리가 다르다 — 기존 discard 와 같은 조건으로 폐기하지 않는다. 변경을 확인·정리한 뒤 다시 계획한다"} else empty end),
-        (if $recovery == "1" then {code:"RECOVERY_ACTIVE", detail:"비파괴 복구(.agent-work/recovery/active.json)가 진행 중이다 — 복구 대상 완료 기록과 보존본이 지금 정본에 결속돼 있다. 복구를 끝내거나 중단한 뒤 다시 계획한다"} else empty end),
+        (if $recovery == "1" then {code:"RECOVERY_ACTIVE", detail:"지원하지 않는 복구 마커(.agent-work/recovery/active.json)가 남아 있다 — 이 러너는 비파괴 unit 복구를 시작하거나 이어서 처리하지 않는다. 마커와 관련 작업·기록을 사용자와 확인한 뒤 다시 계획한다"} else empty end),
         (if $bp.orphaned_extensions != "" then {code:"SCOPE_EXTENSION_EVIDENCE_MISSING", detail:"원장의 DOC_GAP 범위 확장이 gap 체크포인트에도 lock 에도 없다: \($bp.orphaned_extensions) — - 체크포인트가 이동·삭제됐다. 계약 변경 전에 체크포인트를 되돌린다"} else empty end),
         (if ($ap.unattributed_extensions // "") != "" and ($noop | not)
           then {code:"SCOPE_EXTENSION_UNATTRIBUTED", detail:"적용된 DOC_GAP 범위 확장이 후보 projection 에서 같은 unit·경로에 귀속되지 않는다: \($ap.unattributed_extensions) — 확장이 걸린 unit 의 id 를 바꾸거나 없애면 그 승인(같은 승인의 다른 완료 unit 확장 포함)의 근거가 다음 gap 기록에서 사라진다. 확장이 걸린 unit 의 id 를 유지한다(id 변경은 지원하지 않는다)"} else empty end) ] as $blocked
-    | ($gap == "WAITING_USER" and ($newdec | length) == 0) as $gap_answer_only
-    | (($tail | length) > 0 and ($newdec | length) == 0 and ($cand == $base)) as $answers_only
     | [ (if $native != null and $native.state == "PREPARED" and ($noop | not)
           then {action:"DISCARD_PREPARED_REQUEST", request_id:$native.request_id, slot:$native.slot, pre_tree:$native.pre_tree} else empty end),
-        (if $gt != "" and ($noop | not) and ($gap_answer_only | not) and ($answers_only | not) and ($protected | length) > 0
-          then {action:"SUPERSEDE_DOC_GAP", target:$gt, step:$gap, keys:$gkeys} else empty end),
-        (if $relock then {action:"RELOCK_PROJECTION", units_lock_changed:$ap.units_lock_changed, scope_lock_changed:$ap.scope_lock_changed} else empty end),
-        (if ($chain | length) > 0 then {action:"NON_DESTRUCTIVE_RECOVERY", stale_unit:$first, chain_units:$chain} else empty end) ] as $actions
+        (if $supersede then {action:"SUPERSEDE_DOC_GAP", target:$gt, step:$gap, keys:$gkeys, impl_next:$eff.impl} else empty end),
+        (if $relock then {action:"RELOCK_PROJECTION", units_lock_changed:$ap.units_lock_changed, scope_lock_changed:$ap.scope_lock_changed} else empty end) ] as $actions
     | (if $noop and $recovery != "1" then "NO_EFFECT"
        elif ($blocked | length) > 0 then "BLOCKED"
        elif ($protected | length) == 0 then "SAFE"
@@ -356,12 +368,14 @@ contract_change_plan() { # draft-mode
        binding:{base_canonical_sha256:$base, candidate_canonical_sha256:$cand, draft:$draft, candidate_decisions:$tail, pending_question_answers:(($tail | length) - ($newdec | length)),
                 answer_context:$ctx, inputs:$inputs},
        protected:$protected, doc_gap_step:$gap, review_escalation_waiting:$ans.review_escalation,
-       effects:{reconsensus:$reconsensus, units_rerun:$stale, units_in_progress_rerun:$inprog, units_chain_after_first_rerun:$chain,
+       effects:({reconsensus:$reconsensus, reconsensus_pending:$reconsensus_pending, units_rerun:$stale, units_in_progress_rerun:$inprog, units_chain_after_first_rerun:$chain,
+                units_rerun_fields:[ $after.units[] | select(.id as $i | $stale | index($i)) | {id, changes:(.changes // []), text_only:(.text_only // false)} ],
                 units_unknown:$unknown, review_reapproval:$rereview, projection_relock:$relock, native_request:$native,
-                units_kept:[ $after.units[] | select(.progress == "DONE" and .done_valid) | .id ], units_stale_before:$stale_before},
+                units_kept:[ $after.units[] | select(.progress == "DONE" and .done_valid) | .id ], units_stale_before:$stale_before}
+                + (if ($chain | length) > 0 then {unit_checkpoint_chain_stop:{reason:"UNIT_CHECKPOINT_CHAIN_STALE", stale_unit:$first, chain_units:$chain, automatic_recovery:false}} else {} end)),
        blocked:$blocked, actions:$actions,
-       cost:{model_calls:([ (if ($reconsensus | index("design")) then "validator-design(+designer)" else empty end),
-                            (if ($reconsensus | index("impl")) then "validator-impl(+designer)" else empty end),
+       cost:{model_calls:([ (("design", "impl") as $t | select(($reconsensus + $reconsensus_pending) | index($t))
+                              | if $eff[$t] == "RESUME_ROLE_UNDETERMINED" then "consensus-\($t)(first role decided at next run)" else "validator-\($t)(+designer)" end ),
                             (($stale + $inprog)[] | "worker-unit:\(.)"),
                             (if $rereview or (($stale + $inprog) | length) > 0 then "reviewer" else empty end) ]),
              rerun_unit_count:(($stale + $inprog) | length), tokens:"UNKNOWN", duration:"UNKNOWN"},
@@ -396,8 +410,11 @@ contract_change_plan_text() { # plan-file
     (if .verdict == "DEFER" then "  후보가 형식·원장 검사에서 거부된다(\(.defer_reason)) — 기존 거부 경로가 같은 사유로 멈춘다" else
     "  보호 상태: \(l(.protected))\(if .doc_gap_step == "WAITING_USER" then " / DOC_GAP 답 대기 중(gap 답·결속 DEC 는 gap 경로가 판정)" elif (.doc_gap_step // "") != "" then " / DOC_GAP \(.doc_gap_step)" else "" end)",
     "  정본: \(.binding.base_canonical_sha256[0:12]) → \(.binding.candidate_canonical_sha256[0:12])\(if .binding.draft then " (초안)" else "" end) / 새 결정 \(.binding.candidate_decisions | length)줄\(if (.binding.candidate_decisions | length) > 0 then " (" + ([.binding.candidate_decisions[] | .id // "?"] | join(", ")) + ")" else "" end)",
-    "  재합의: \(l(.effects.reconsensus)) / 리뷰 재승인: \(if .effects.review_reapproval then "필요" else "없음" end)",
+    "  재합의: 이 변경으로 \(l(.effects.reconsensus)) / 이미 대기 중 \(l(.effects.reconsensus_pending // [])) / 리뷰 재승인: \(if .effects.review_reapproval then "필요" else "없음" end)",
     "  완료 unit 재실행: \(l(.effects.units_rerun)) / 진행 중 unit 재실행: \(l(.effects.units_in_progress_rerun)) / 첫 재실행 뒤 완료 unit(사슬 — 기존 UNIT_CHECKPOINT_CHAIN_STALE 정책): \(l(.effects.units_chain_after_first_rerun))",
+    (if .effects.unit_checkpoint_chain_stop != null then .effects.unit_checkpoint_chain_stop
+      | "  [재개 주의] \(.stale_unit) 의 재실행이 필요하고 뒤 unit(\(.chain_units | join(", ")))의 완료 기록이 남아 있으면, 재합의 뒤 워커를 부르기 전에 \(.reason) 로 멈춘다. 이 계획의 승인은 계약 변경만 승인한다. 자동 원복·replay·비파괴 복구는 없다. 상태를 보존한 채 해당 사유의 수동 재개 절차를 확인한다" else empty end),
+    ((.effects.units_rerun_fields // [])[] | "    \(.id) 의 바뀐 필드: \(l([.changes[] | "\(.id)\(.path)\(if .op == "MODIFY" then "" else "(\(.op))" end)"]))\(if .text_only then " — 문구만(확정 가능): 일반 실행 전에 --contract-impact 의 답 템플릿으로 unit-contract-impact.json 의 unaffected_units 에 넣으면 워커 없이 재검증으로 유지한다" else " — 문구만의 변경이 아니다: 종전대로 다시 돈다" end)"),
     "  영향 판정 불가 unit(UNKNOWN — 기존 영향 확정 unit-contract-impact.json 대상): \(l([.effects.units_unknown[] | "\(.id)(\(.status))"]))",
     "  유지되는 완료 unit: \(l(.effects.units_kept)) / 이 변경 전부터 유효하지 않던 완료 unit(이번 변경 탓이 아니다 — 기존 재개 정책이 다룬다): \(l(.effects.units_stale_before))",
     "  실행 projection lock 재확정: \(if .effects.projection_relock then "필요(unit 범위·분할이 lock 과 달라진다 — impl 재합의 뒤 새 lock)" else "없음" end)",
@@ -406,9 +423,12 @@ contract_change_plan_text() { # plan-file
     (.blocked[] | "  [차단] \(.code): \(.detail)"),
     (.actions[] | "  [조치] \(.action)" + (if .action == "DISCARD_PREPARED_REQUEST" then " — 미전송 요청 \(.request_id) 를 보존(ABANDONED)하고 다음 실행이 새 계약으로 새 요청을 발행한다"
       elif .action == "RELOCK_PROJECTION" then " — implementation-units·feature-scope lock 을 contract-change/applied/ 에 보존하고 다음 워커 진입이 새로 확정한다"
-      elif .action == "SUPERSEDE_DOC_GAP" then " — 대기 중인 DOC_GAP 체크포인트(\(.step), gap \(.keys))는 이 변경으로 밑바탕 계약이 바뀌어 재개할 수 없다. 적용과 함께 SUPERSEDED 로 닫는다(파일·답·적용된 범위 확장 기록 보존). 다음 실행은 impl 재합의부터이고 gap unit 은 새 계약으로 다시 돈다(대상 \(.target))"
-      else " — \(.stale_unit) 재실행 뒤 완료 unit(\(.chain_units | join(", ")))의 비파괴 복구(현재 코드·완료 기록 보존). 적용 명령은 이 조치를 실행하지 않는다 — 다음 실행의 사슬 정책이 이 승인을 근거로 쓴다" end)),
-    "  예정 모델 호출: \(l(.cost.model_calls)) (재실행 unit \(.cost.rerun_unit_count)개, 토큰·시간 \(.cost.tokens))",
+      elif .action == "SUPERSEDE_DOC_GAP" then " — 대기 중인 DOC_GAP 체크포인트(\(.step), gap \(.keys))는 이 변경으로 밑바탕 계약이 바뀌어 재개할 수 없다. 적용과 함께 SUPERSEDED 로 닫는다(파일·답·적용된 범위 확장 기록 보존). 닫은 뒤 impl 합의: \(
+        {ACCEPTED:"유효하다(재합의 없음)", VALIDATOR:"재합의 — 다음 실행은 impl 검증자부터다", RESUME_ROLE_UNDETERMINED:"진행 중인 합의를 이어 간다(첫 역할은 다음 실행이 정한다)",
+         WAITS_FOR_ANSWERS:"에스컬레이션이 사용자 답을 기다린다", RESOLVES_WITHOUT_VALIDATOR:"에스컬레이션이 사용자 답으로 검증자 없이 수리된다", NOT_STARTED:"아직 합의 전이다"}[.impl_next // ""]
+        // "다음 실행이 정한다"). gap unit 은 새 계약으로 다시 돈다(대상 \(.target))"
+      else "" end)),
+    "  예정 모델 호출\(if .effects.unit_checkpoint_chain_stop != null then "(워커·리뷰어는 사슬 문제를 해소한 경우)" else "" end): \(l(.cost.model_calls)) (재실행 unit \(.cost.rerun_unit_count)개, 토큰·시간 \(.cost.tokens))",
     "  프로젝트 계약 preflight: \(.project_preflight) — 적용 직전에 실제로 실행한다" end)' "$1"
 }
 
@@ -1139,7 +1159,29 @@ contract_doc_gap_supersede() { # 대상(contract_doc_gap_supersede_target 값)
   fi
   [ ! -f "$CONTRACT_CHANGE_TXN" ] || { CONTRACT_CHANGE_DETAIL="계약 변경 적용 기록($CONTRACT_CHANGE_TXN)이 남아 있다 — 일반 실행으로 먼저 복구한다"; return 1; }
   doc_gap_supersede "explicit user decision (--supersede-doc-gap $want) at $st" || return 2
-  CONTRACT_CHANGE_DETAIL="DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'), $st)를 SUPERSEDED 로 닫았다 — 파일·gap·적용된 범위 확장 기록은 그대로다. 다음 일반 실행은 impl 합의 판정부터 기존 경로로 간다"
+  CONTRACT_CHANGE_DETAIL="DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'), $st)를 SUPERSEDED 로 닫았다 — 파일·gap·적용된 범위 확장 기록은 그대로다"
+}
+
+# 상태를 바꾸되 진행하지 않는 명령(DOC_GAP 닫기·승인된 계약 변경 적용)의 결과 끝 줄: 명령 뒤 지금 상태(정본·체크포인트)에서 옵션 없는 일반 실행이 시작할 단계와 첫 모델 역할.
+#   단계별 값은 consensus_next_action 이다 — 계획 조각이나 이전 출력으로 정하지 않는다. 판정 함수가 실패하면 추측하지 않고 다음 실행이 정한다고 쓴다.
+contract_next_step() {
+  local t v
+  [ -f "$CONTRACT_FILE" ] || { echo "다음(지금 상태 기준): 다음 일반 실행이 정한다(계약 정본 없음)"; return 0; }
+  for t in design impl; do
+    v="$(consensus_next_action "$t" 2>/dev/null)" || { echo "다음(지금 상태 기준): 다음 일반 실행이 정한다($t 합의 상태를 판정하지 못했다)"; return 0; }
+    case "$v" in
+      ACCEPTED) continue;;
+      VALIDATOR) echo "다음(지금 상태 기준): 옵션 없는 일반 실행은 $t 합의(재합의)부터 — 첫 역할은 $t 검증자";;
+      RESUME_ROLE_UNDETERMINED) echo "다음(지금 상태 기준): 옵션 없는 일반 실행은 진행 중인 $t 합의를 이어 간다 — 첫 역할(디자이너 또는 검증자)은 다음 실행이 정한다";;
+      WAITS_FOR_ANSWERS) echo "다음(지금 상태 기준): $t 합의 에스컬레이션이 사용자 답을 기다린다 — 옵션 없는 일반 실행은 모델 호출 없이 다시 멈춘다";;
+      RESOLVES_WITHOUT_VALIDATOR) echo "다음(지금 상태 기준): 옵션 없는 일반 실행은 $t 합의 에스컬레이션을 사용자 답으로 검증자 없이 수리하고 다음 단계로 간다";;
+      GAP_PATH) echo "다음(지금 상태 기준): 옵션 없는 일반 실행은 대기 중인 DOC_GAP 경로($(doc_gap_next_step))부터 — 첫 역할은 다음 실행이 정한다";;
+      NOT_STARTED) echo "다음(지금 상태 기준): 옵션 없는 일반 실행은 $t 합의를 시작한다 — 첫 역할은 다음 실행이 정한다";;
+      *) echo "다음(지금 상태 기준): 다음 일반 실행이 정한다($t 합의 상태 $v)";;
+    esac
+    return 0
+  done
+  echo "다음(지금 상태 기준): 합의는 유효하다 — 옵션 없는 일반 실행은 워커 단계부터(어느 unit 부터인지는 다음 실행이 정한다)"
 }
 
 # 변경 후보를 활성 경로 밖으로 보관한다(--contract-change-hold): 초안·기준 sha 와, ledger 뒤에 붙은 원장 줄(아직 동기화되지 않은 후보)을 contract-change/held/<시각>/ 로 옮긴다.

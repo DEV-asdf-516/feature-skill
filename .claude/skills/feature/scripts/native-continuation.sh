@@ -19,7 +19,7 @@
 #         [--launch-env-names <JSON 문자열 배열> — 처음 실행이 받은 환경 변수 이름. 재개 러너에서는 이 밖의 이름을 지운다]
 #         [--runtime-id <공용 버전 id> — 이 기록을 만든 버전. 프로젝트 사본의 러너는 빈 값을 준다(기록에 싣지 않는다)]
 #         [--resume-argv <JSON 문자열 배열> — 재개 러너 인자(처음 실행의 --feature·--branch·--worktree). 없으면 --feature 만]
-#   status --dir <native-agent 디렉터리> [request_id]
+#   status --dir <native-agent 디렉터리> [request_id] [--holder-pid <pid> — 그 pid 를 재개 러너로 띄운 RESUMING 기록의 request_id 를 출력하고 0, 없으면 1]
 #   cancel --dir <native-agent 디렉터리> <request_id>
 #   run <기록 파일> <generation>                    (start 가 부른다 — 직접 쓰지 않는다)
 # 종료 코드: 0 성공 / 1 시작 실패·기록 실패 / 2 사용법 오류.
@@ -425,10 +425,19 @@ cmd_run() {
 
 # ---------- status / cancel ----------
 cmd_status() {
-  local dir="" rid=""
-  while [ $# -gt 0 ]; do case "$1" in --dir) dir="${2:-}"; shift;; *) rid="$1";; esac; shift; done
-  [ -d "$dir/continuation" ] || { echo "[CONTINUATION] 기록 없음: $dir/continuation"; return 0; }
+  local dir="" rid="" holder=""
+  while [ $# -gt 0 ]; do case "$1" in --dir) dir="${2:-}"; shift;; --holder-pid) holder="${2:-}"; shift;; *) rid="$1";; esac; shift; done
   local f
+  # --holder-pid: 그 pid 가 재개 중(RESUMING)인 감시 기록이 띄운 러너인가 — 요청 id 를 출력하고 0, 아니면 1(읽기 전용)
+  if [ -n "$holder" ]; then
+    for f in "$dir"/continuation/*.json; do
+      [ -f "$f" ] || continue
+      jq -e --arg p "$holder" '.phase == "RESUMING" and ((.resume.runner_pid // "") | tostring) == $p' "$f" >/dev/null 2>&1 || continue
+      jq -r '.request_id' "$f"; return 0
+    done
+    return 1
+  fi
+  [ -d "$dir/continuation" ] || { echo "[CONTINUATION] 기록 없음: $dir/continuation"; return 0; }
   for f in "$dir"/continuation/*.json; do
     [ -f "$f" ] || continue
     [ -z "$rid" ] || [ "$(basename "$f" .json)" = "$rid" ] || continue

@@ -6,14 +6,14 @@
 #   G2. 미리 보기(--contract-impact --json)가 같은 계획 ID 를 내고 반복해도 권위 상태가 그대로다. 계약과 무관한 파일(notes·live.log) 변경은 ID 를 바꾸지 않는다
 #   G3. 표기만 다른 canonical no-op 초안 → NO_EFFECT
 #   G4. 계획 뒤 작업 트리 변경 → 이전 계획 적용 거부(CONTRACT_CHANGE_PLAN_STALE, 정본 불변)
-#   G5. 승인된 계획 적용 → 정본 = 후보, 모델 0회, 기록 보관. 같은 계획 재적용은 효과 없음
+#   G5. 승인된 계획 적용 → 정본 = 후보, 모델 0회, 기록 보관. 같은 계획 재적용은 효과 없음. CONTRACT_PREFLIGHT_CMD 미설정 IMPL 수용은 SKIPPED(통과로 세지 않음)
 #   G6. ledger 뒤에 직접 붙인 USER_DECISION(scope=impl) → 동기화 전에 같은 게이트(ledger 불변)
 #   N1. native 요청 PREPARED + 충돌 변경 → 승인 계획에 DISCARD_PREPARED_REQUEST. 적용 → 요청 ABANDONED 보존·pending 치움
 #   N2. native 요청 DISPATCHED·RESULT_READY + 변경 → BLOCKED, 적용 거부
 #   T1. 적용 도중 중단(요청 보류 뒤 / 정본 수용 뒤) → 다음 실행이 되돌림·마저 적용(중복 효과 없음)
 #   D1. 워커 진입 전(합의 전) 초안은 기존 흐름 그대로(게이트 판정 SAFE — 추가 승인 없음)
 #   (AC-05 의 적용된 범위 확장 뒤 체크포인트 이동은 tests/smoke-doc-gap-scope-extension.sh S10 이 본다)
-#   K1. 사슬: unit 01~03 완료 뒤 unit 01 변경 → 직접 영향·사슬·비파괴 복구 조치·리뷰 1회
+#   K1. 사슬: unit 01~03 완료 뒤 unit 01 변경 → 사슬 정지를 효과로만 안내. 적용 뒤 일반 실행도 같은 사유로 워커 호출·원복 없이 멈춘다.
 #   G7·L1·L2·PF·AH·AP·A1. 바뀐 계획 파일 거부 · 러너 락·요청 락 경합 · 적용 직전 preflight 실패 · 끊긴 적용 이력·다른 파일을 가리키는 pending 위의 적용 거부(아무것도 바꾸지 않음) · 요청 ABANDONED 직후 중단의 멱등 복구
 #   H1. --contract-change-hold 로 차단된 후보 보관 · H1b~g --contract-change-restore(성공·충돌 거부·중단 재실행·보관 종류와 무관한 충돌·보관본 무결성·중단 뒤 일반 실행의 G0 복구)
 #   W1·D2. WORKER_PENDING gap 위의 DEC 수정은 SAFE 가 아님 · 거부되는 초안과 함께 온 새 결정도 승인 계획(DEFER 우회 없음)
@@ -44,8 +44,9 @@ cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$P/.claude/hooks/" 2>/dev/null ||
 printf '{"hooks":{}}\n' > "$P/.claude/settings.json"
 mkdir -p "$P/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$P/.codex/hooks/worker_guard.sh" && chmod +x "$P/.codex/hooks/worker_guard.sh"
 CFG="$P/.claude/skills/feature/config.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=\"CHANGE_ME\"/TEST_CMD=\"true\"/; s/^LINT_CMD=\"CHANGE_ME\"/LINT_CMD=\"true\"/; \
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; \
   s|^DESIGNER_CLI=.*|DESIGNER_CLI=\"claude\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^REVIEWER_CLI=.*|REVIEWER_CLI=\"codex\"|; s|^FIXER_CLI=.*|FIXER_CLI=\"claude\"|" "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's|^BASELINE_CHECK=.*|BASELINE_CHECK="0"|' "$CFG" && rm -f "$CFG.bak"
 printf '.agent-work/\n.claude/\n.codex/\n' > "$P/.gitignore"
 for f in a b c; do echo "base $f" > "$P/src/$f.txt"; done
 ( cd "$P" && git init -q -b main && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline ) || fail "저장소 준비 실패"
@@ -166,6 +167,16 @@ PLAN="$(ls "$AW"/contract-change/plans/*.json)"; PID="$(jq -r .plan_id "$PLAN")"
 jq -e '.verdict == "APPROVAL_REQUIRED" and (.effects.reconsensus | index("impl")) and (.effects.units_rerun == ["01-core"]) and (.effects.units_kept == [])
        and (.protected | index("WORKER_ENTERED")) and .binding.draft' "$PLAN" >/dev/null || fail "G1: 계획 내용이 다름: $(jq -c '{verdict,effects,protected}' "$PLAN")"
 grep -qF -- "--contract-change-apply $PID" "$TMP/run.log" || fail "G1: 적용 명령 안내가 없음"
+# 재실행 unit 의 바뀐 필드와 문구만 여부(DEC-011): DEC contract 문구 = 확정 가능 / 테스트 기대(observable_assertion) = 확정 대상 아님
+jq -e --arg d "$DEC1" '.effects.units_rerun_fields == [{id:"01-core", changes:[{id:$d, path:"/contract", op:"MODIFY"}], text_only:true}]' "$PLAN" >/dev/null \
+  || fail "G1: 계획에 재실행 unit 의 바뀐 필드·문구만 판정이 없음: $(jq -c '.effects.units_rerun_fields' "$PLAN")"
+grep -qF "01-core 의 바뀐 필드: $DEC1/contract — 문구만(확정 가능)" "$TMP/run.log" || fail "G1: 계획 요약에 바뀐 필드·문구만 표시가 없음"
+TST1="$(jq -r '[.implementation.tests[] | select(.implementation_refs | index("IMP-001"))][0].id' "$AW/feature-contract.json")"
+jq --arg d "$DEC1" --arg t "$TST1" '(.approach.decisions[] | select(.id == $d) | .contract) |= . + " Changed after implementation."
+  | (.implementation.tests[] | select(.id == $t) | .observable_assertion) |= . + " Also logs it."' "$AW/feature-contract.json" > "$TMP/edit-tst.json"; put "$TMP/edit-tst.json"
+plan_json | jq -e --arg t "$TST1" '.effects.units_rerun_fields[0] | .id == "01-core" and .text_only == false and any(.changes[]; .id == $t and .path == "/observable_assertion")' >/dev/null \
+  || fail "G1: 테스트 기대가 바뀐 unit 이 문구만으로 판정되거나 바뀐 필드가 없음: $(plan_json | jq -c '.effects.units_rerun_fields')"
+put "$TMP/edit.json"
 pass "G1: 구현 합의 확정·unit 01 완료 뒤 DEC 수정 → 수용 전 CONTRACT_CHANGE_APPROVAL_REQUIRED(impl 재합의·unit 01 재실행 표시, 모델 0회, 권위 상태 불변)"
 
 # ===== G2. 미리 보기의 결정성 =====
@@ -199,6 +210,11 @@ expect "G5 적용" 0 - --contract-change-apply "$PID"
 [ "$(sha < "$AW/feature-contract.json")" = "$cand" ] && [ ! -s "$MOCK_LOG" ] && [ -f "$AW/contract-change/applied/$PID/txn.json" ] && [ ! -f "$AW/contract-change/txn.json" ] \
   && [ ! -f "$AW/contract-draft.toon" ] || fail "G5: 적용 결과가 다름(정본 $(sha < "$AW/feature-contract.json") / 후보 $cand / 호출 $(calls))"
 grep -q 'CONTRACT_CHANGE_APPLIED' "$TMP/run.log" || fail "G5: 적용 결과 블록이 없음"
+# IMPL 계약 수용인데 CONTRACT_PREFLIGHT_CMD 미설정 — preflight 는 SKIPPED 로 이름과 이유를 남기고 통과로 세지 않는다(기록·통과 줄 없음)
+[ "$(jq -r .stage "$AW/feature-contract.json")" = IMPL ] \
+  && grep -q '\[contract-preflight\] 생략(SKIPPED): CONTRACT_PREFLIGHT_CMD 미설정 — 실행하지 않았다(통과로 집계하지 않음)' "$TMP/run.log" \
+  && ! grep -q '\[contract-preflight\] #[0-9]* 통과' "$TMP/run.log" && [ ! -e "$AW/contract-preflight" ] \
+  || fail "G5: IMPL 수용의 미설정 preflight 가 SKIPPED(통과 아님)로 남지 않음: $(grep -F '[contract-preflight]' "$TMP/run.log")"
 applied="$(auth_sum)"
 rc="$(run --contract-change-apply "$PID")"; [ "$rc" = 2 ] && [ "$(auth_sum)" = "$applied" ] && [ ! -s "$MOCK_LOG" ] || fail "G5: 같은 계획 재적용이 거부되지 않음(rc $rc)"
 pass "G5: 승인된 계획 적용 — 정본 = 후보, 모델 0회, 기록 보관. 같은 계획 재적용은 효과 없음"
@@ -374,12 +390,20 @@ before="$(auth_sum)"; : > "$MOCK_LOG"
 expect "K1 차단" 2 CONTRACT_CHANGE_APPROVAL_REQUIRED
 KPLAN="$(ls -t "$AW"/contract-change/plans/*.json | head -1)"
 jq -e '.effects.units_rerun == ["01-core"] and .effects.units_chain_after_first_rerun == ["02-more","03-last"]
-       and any(.actions[]; .action == "NON_DESTRUCTIVE_RECOVERY" and .stale_unit == "01-core" and .chain_units == ["02-more","03-last"])
+       and .effects.unit_checkpoint_chain_stop == {reason:"UNIT_CHECKPOINT_CHAIN_STALE", stale_unit:"01-core", chain_units:["02-more","03-last"], automatic_recovery:false}
+       and (.actions | length) == 0
        and ([.cost.model_calls[] | select(. == "reviewer")] | length) == 1 and (.cost.model_calls | index("worker-unit:01-core")) != null
        and (.protected | index("WORKER_ENTERED"))' "$KPLAN" >/dev/null \
   || fail "K1: 사슬 계획이 다름: $(jq -c '{effects:(.effects|del(.native_request)), actions, cost}' "$KPLAN")"
 [ "$(auth_sum)" = "$before" ] && [ ! -s "$MOCK_LOG" ] || fail "K1: 권위 상태가 바뀌거나 모델을 불렀다"
-pass "K1: unit 01~03 완료 뒤 unit 01 변경 → 직접 영향(01)과 사슬(02·03)·비파괴 복구 조치·리뷰 1회를 수용 전에 표시(모델 0회, 상태 불변)"
+grep -q '\[재개 주의\].*UNIT_CHECKPOINT_CHAIN_STALE.*계약 변경만 승인.*비파괴 복구는 없다' "$TMP/run.log" \
+  && ! grep -q 'NON_DESTRUCTIVE_RECOVERY' "$TMP/run.log" || fail "K1: 사람용 계획도 사슬 정지와 승인 범위를 보여야 한다"
+chain_state() {
+  ( cd "$WT" && git status --porcelain && git ls-files --stage && \
+    find src .agent-work/units -type f -exec shasum -a 256 {} + | LC_ALL=C sort ) 2>/dev/null
+}
+chain_before="$(chain_state)"
+pass "K1: 사슬 정지는 적용 조치가 아니라 예상 효과(01/02·03)로 표시한다 — 승인 범위는 계약 변경만, 모델 0회·상태 불변"
 
 # ===== G7·L1·L2·PF·A1: 적용의 승인 결속·동시성·preflight·중단 =====
 ND="$AW/native-agent"; mkdir -p "$ND/requests"; fake_request PREPARED
@@ -443,6 +467,17 @@ rc="$(run --supersede-doc-gap "f5:none:$(printf '0%.0s' $(seq 1 64))")"   # G0 �
 [ ! -f "$ND/pending.json" ] && [ -f "$ND/abandoned/native-smoke.pending.json" ] && [ ! -f "$AW/contract-change/txn.json" ] \
   && [ "$(grep -c "$FPID" "$AW/contract-change/applied.jsonl")" = 1 ] || fail "A1: ABANDONED 뒤 중단이 멱등으로 마저 끝나지 않음"
 pass "A1: 요청을 ABANDONED 로 바꾼 직후 중단 → 다음 실행이 남은 보관만 한 번 마저 한다"
+# A1이 완료한 K1 후보 적용은 계약만 바꾼다. 재합의는 기존대로, 워커·리뷰어 전에 사슬에서 멈춘다.
+[ "$(chain_state)" = "$chain_before" ] && [ ! -e "$AW/recovery/active.json" ] || fail "K1: 적용이 코드·index·unit 기록을 바꾸거나 복구 마커를 만들었다"
+: > "$MOCK_LOG"
+expect "K1 적용 뒤 사슬 정지" 2 UNIT_CHECKPOINT_CHAIN_STALE
+[ "$(calls)" = validator ] && [ "$(chain_state)" = "$chain_before" ] && [ ! -e "$AW/recovery/active.json" ] \
+  && grep -q '자동 원복·자동 replay 없음' "$TMP/run.log" || fail "K1: 적용 뒤 일반 실행이 사슬 정책을 우회하거나 작업 상태를 바꿨다: $(calls)"
+: > "$MOCK_LOG"
+expect "K1 일반 실행 재시도" 2 UNIT_CHECKPOINT_CHAIN_STALE
+[ ! -s "$MOCK_LOG" ] && [ "$(chain_state)" = "$chain_before" ] || fail "K1: 다음 실행이 모델을 호출하거나 작업 상태를 바꿨다"
+pass "K1: 승인 적용 후 첫 실행은 재합의만, 다음 실행은 모델 0회. 둘 다 UNIT_CHECKPOINT_CHAIN_STALE, 작업 트리·index·unit 기록 보존"
+
 
 # ===== H1. 차단된 후보 보관 =====
 fake_request DISPATCHED
@@ -786,13 +821,56 @@ jq "$GAP_DEC" "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.jso
 jq '(.approach.decisions[] | select(.id == "DEC-902") | .contract) = "Use state B (approved)."' "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.json"
 stop_for_change "W2 계획"; W2PLAN="$(latest_plan)"
 jq -e 'any(.actions[]; .action == "SUPERSEDE_DOC_GAP" and .step == "WORKER_PENDING")' "$W2PLAN" >/dev/null || fail "W2: 계획에 gap 닫기 조치가 없음: $(jq -c .actions "$W2PLAN")"
+# gap 을 닫는 계획은 닫은 뒤의 impl 상태로 말한다 — 닫기 조치 문구·재합의·예정 호출이 모두 impl 검증자, gap 재개가 아니다
+jq -e '(.actions[] | select(.action == "SUPERSEDE_DOC_GAP") | .impl_next) == "VALIDATOR" and (.cost.model_calls | index("validator-impl(+designer)"))
+  and ((.effects.reconsensus + .effects.reconsensus_pending) | index("impl"))' "$W2PLAN" >/dev/null || fail "W2: gap 닫기 계획의 impl 다음 동작·예정 호출이 검증자가 아님: $(jq -c '{a:.actions, c:.cost.model_calls, r:.effects.reconsensus, p:.effects.reconsensus_pending}' "$W2PLAN")"
+grep -q 'SUPERSEDE_DOC_GAP — .*닫은 뒤 impl 합의: 재합의 — 다음 실행은 impl 검증자부터다' "$TMP/run.log" && ! grep -q 'gap 재개' "$TMP/run.log" || { grep -n 'SUPERSEDE_DOC_GAP\|재합의' "$TMP/run.log" >&2; fail "W2: gap 닫기 조치 문구가 impl 검증자 재합의를 말하지 않음"; }
 done1="$(sha < "$AW/units/01-core/done.json")"
 expect "W2 적용" 0 - --contract-change-apply "$(jq -r .plan_id "$W2PLAN")"
 [ "$(jq -r .next_step "$AW/doc-gap-resume.json")" = SUPERSEDED ] || fail "W2: 적용이 gap 을 닫지 않음"
+grep -q '다음(지금 상태 기준): 옵션 없는 일반 실행은 impl 합의(재합의)부터 — 첫 역할은 impl 검증자' "$TMP/run.log" || { tail -12 "$TMP/run.log" >&2; fail "W2: 적용 결과의 다음 줄이 impl 검증자를 말하지 않음"; }
 : > "$MOCK_LOG"; rc="$(run)"
 [ "$rc" = 0 ] && case "|$(calls)|" in *"|validator|"*"worker 02-more"*) true;; *) false;; esac && [ "$(sha < "$AW/units/01-core/done.json")" = "$done1" ] \
   || { tail -20 "$TMP/run.log" >&2; fail "W2: 적용 뒤 일반 실행이 계획대로(impl 재합의 → unit 02 재실행 → DONE) 가지 않음 ($rc/$(reason) / $(calls))"; }
 pass "W2(P1-1): WORKER_PENDING 위 변경 승인 → 계획이 gap 닫기(SUPERSEDE_DOC_GAP)를 보이고, 적용 뒤 재실행이 계획대로 진행(DOC_GAP_SCOPE_EXCEEDED 없음, unit 01 완료 유지)"
+
+# ----- V11. 닫은 DOC_GAP 이 예약한 impl 재합의 + 그 자체로는 재합의가 없는 변경 → 계획·적용 결과·미리 보기가 실제 다음 실행과 같다 -----
+use f14
+expect "f14 준비" 3 DESIGN_MISSING
+printf '%s\n' "$CONTRACT_FIXTURE_REQUEST" > "$AW/request.txt"
+contract_fixture_design "$WT" f14 "${UNITS[@]}" && expect "f14 설계" 3 IMPL_DOCS_MISSING
+contract_fixture_json f14 IMPL "${UNITS[@]}" | jq "$TRUE_TESTS" > "$TMP/impl.json"; contract_fixture_write "$WT" "$TMP/impl.json"
+: > "$MOCK_STATE/undecided-02"; expect "f14 gap" 2 UNDECIDED
+CONTRACT_FIXTURE_QUESTION="Which state?" CONTRACT_FIXTURE_ANSWER=A contract_fixture_decision "$WT" "$(contract_fixture_next_ud "$WT")" impl WORKER_GAP '02-more#1'
+jq "$GAP_DEC" "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.json"
+: > "$MOCK_STATE/fail-02"; rc="$(run)"; rm -f "$MOCK_STATE/fail-02"
+[ "$(jq -r .next_step "$AW/doc-gap-resume.json")" = WORKER_PENDING ] || fail "V11 전제: WORKER_PENDING 이 아님"
+TOKEN="f14:$(jq -r .event_id "$AW/doc-gap-resume.json"):$(sha < "$AW/doc-gap-resume.json")"
+: > "$MOCK_LOG"; expect "V11 gap 닫기" 0 - --supersede-doc-gap "$TOKEN"
+grep -q '다음(지금 상태 기준): 옵션 없는 일반 실행은 impl 합의(재합의)부터 — 첫 역할은 impl 검증자' "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] \
+  || { tail -12 "$TMP/run.log" >&2; fail "V11: gap 닫기 결과의 다음 줄이 impl 재합의(검증자)를 말하지 않음"; }
+jq '(.approach.decisions[] | select(.id == "DEC-902") | .contract) = "Use state A (wording)."' "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.json"
+stop_for_change "V11 계획"; V11PLAN="$(latest_plan)"
+jq -e '.effects.reconsensus == [] and .effects.reconsensus_pending == ["impl"] and (.cost.model_calls | index("validator-impl(+designer)"))' "$V11PLAN" >/dev/null \
+  || fail "V11: 계획이 이미 대기 중인 impl 재합의·impl 검증자 호출을 보이지 않음: $(jq -c '{r:.effects.reconsensus, p:.effects.reconsensus_pending, c:.cost.model_calls}' "$V11PLAN")"
+grep -q '재합의: 이 변경으로 없음 / 이미 대기 중 impl' "$TMP/run.log" && ! grep -q '재합의: 없음' "$TMP/run.log" || { grep -n '재합의' "$TMP/run.log" >&2; fail "V11: 계획 문구가 대기 중인 impl 재합의를 말하지 않거나 재합의 없음이라고 함"; }
+expect "V11 적용" 0 - --contract-change-apply "$(jq -r .plan_id "$V11PLAN")"
+grep -q '다음(지금 상태 기준): 옵션 없는 일반 실행은 impl 합의(재합의)부터 — 첫 역할은 impl 검증자' "$TMP/run.log" || { tail -12 "$TMP/run.log" >&2; fail "V11: 적용 결과의 다음 줄이 impl 합의를 말하지 않음"; }
+# 적용 뒤 일반 실행: 첫 호출이 impl 검증자. 검증자 BLOCK + 디자이너 실패로 DESIGNER_PENDING 체크포인트를 남긴다
+: > "$MOCK_STATE/block"; : > "$MOCK_LOG"; rc="$(run)"; rm -f "$MOCK_STATE/block.used"
+[ "$(head -1 "$MOCK_LOG")" = validator ] && [ "$(jq -r .next_step "$AW/consensus-impl.json")" = DESIGNER_PENDING ] \
+  || { tail -12 "$TMP/run.log" >&2; fail "V11: 적용 뒤 일반 실행의 첫 호출이 impl 검증자가 아니거나 DESIGNER_PENDING 이 남지 않음 ($rc / $(calls) / $(jq -r .next_step "$AW/consensus-impl.json"))"; }
+(cd "$P" && bash "$P/.claude/skills/feature/scripts/feature-run.sh" --feature "$ID" --contract-impact) > "$TMP/impact.txt" 2>&1
+grep -q '^  impl: 합의 진행 중(디자이너 차례의 체크포인트) → 재실행하면 impl 합의를 이어 간다' "$TMP/impact.txt" && ! grep -q 'impl 검증자부터 다시 돈다' "$TMP/impact.txt" \
+  || { grep -n 'impl' "$TMP/impact.txt" >&2; fail "V11: DESIGNER_PENDING 미리 보기가 impl 합의 계속(첫 역할 미정)이 아님"; }
+jq '(.approach.decisions[] | select(.id == "DEC-902") | .contract) = "Use state A (wording 2)."' "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.json"
+: > "$MOCK_LOG"; stop_for_change "V11 계획(DESIGNER_PENDING)"; V11B="$(latest_plan)"
+jq -e '.effects.reconsensus_pending == ["impl"] and (.cost.model_calls | index("consensus-impl(first role decided at next run)")) and (.cost.model_calls | index("validator-impl(+designer)") | not)' "$V11B" >/dev/null \
+  || fail "V11: DESIGNER_PENDING 계획의 예정 호출이 첫 역할 미정 impl 합의가 아님: $(jq -c '{p:.effects.reconsensus_pending, c:.cost.model_calls}' "$V11B")"
+expect "V11 적용(DESIGNER_PENDING)" 0 - --contract-change-apply "$(jq -r .plan_id "$V11B")"
+grep -q '다음(지금 상태 기준): 옵션 없는 일반 실행은 진행 중인 impl 합의를 이어 간다 — 첫 역할(디자이너 또는 검증자)은 다음 실행이 정한다' "$TMP/run.log" && ! grep -q '첫 역할은 impl 검증자' "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] \
+  || { tail -12 "$TMP/run.log" >&2; fail "V11: DESIGNER_PENDING 적용 결과의 다음 줄이 첫 역할 미정 impl 합의 계속이 아님"; }
+pass "V11: 닫은 gap 이 예약한 impl 재합의 — 계획은 '이 변경으로 없음 / 이미 대기 중 impl'·impl 검증자 호출, 닫기·적용 결과의 다음 줄은 impl 검증자, 실제 다음 실행도 impl 검증자부터; DESIGNER_PENDING 이면 미리 보기·계획·다음 줄이 첫 역할을 다음 실행에 맡긴다(모델 0회)"
 
 # ----- P21(3차 P2-1). 승인 대기 멈춤·보관은 누적 재시도 한도와 stage 힌트를 그대로 둔다 -----
 prep_stopped f12

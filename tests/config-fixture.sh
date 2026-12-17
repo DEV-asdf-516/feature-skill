@@ -9,7 +9,7 @@
 #                                                    이름마다 로더가 읽는 줄 모양(앞 공백·export·같은 이름 여러 줄·줄 없음)을 모두 NAME="value" 로 바꾼 뒤,
 #                                                    임시 디렉터리에서 깨끗한 셸로 한 번만 source 해 끝까지 돌고 모든 값이 맞는지 확인한다. 못 맞추면 그 셸을 끝낸다(exit 1)
 #   config_fixture_template                          배포 템플릿(HEAD 의 config.sh)을 stdout 에 낸다. 읽지 못하면 실패한다
-#   config_fixture_reset <config-file>               파일을 배포 템플릿으로 통째로 바꾼다(기존 내용은 읽지도 source 하지도 않는다). 못 바꾸면 그 셸을 끝낸다(exit 1).
+#   config_fixture_reset <config-file>               파일을 배포 템플릿으로 통째로 바꾸고(기존 내용은 읽지도 source 하지도 않는다) BASELINE_CHECK="0" 을 넣는다. 못 바꾸면 그 셸을 끝낸다(exit 1).
 #                                                    작업 트리에서 스킬을 복사한 픽스처는 복사 직후 이것을 부른다
 # =============================================================
 _config_fixture_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -58,4 +58,6 @@ config_fixture_template() {
 config_fixture_reset() { # config-file
   config_fixture_write "$1" config_fixture_template \
     || { echo "[config-fixture] $1 을 배포 설정 템플릿으로 바꾸지 못함" >&2; exit 1; }
+  # 템플릿 기본값은 기준선 사전 검사 켜짐이다 — 일반 스모크의 호출 순서가 기준선 실행으로 바뀌지 않게 끈다. 기준선 사례는 1 을 직접 넣는다
+  config_fixture_set "$1" BASELINE_CHECK 0
 }

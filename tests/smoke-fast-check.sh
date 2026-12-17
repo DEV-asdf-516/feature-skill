@@ -11,7 +11,7 @@
 #   C. 첫 검사 위반: 리뷰어 0회로 멈추고 워커 수정(check-fix) → 재검사 통과 → 리뷰 → TEST → LINT → DONE. 진단 원본 보존, 리뷰 JSON 위조 없음
 #   D. 위반이 수정 뒤에도 남음: FAST_CHECK_RETRIES_EXHAUSTED, 리뷰어 0회·승인 없음. 그대로 재실행 = 검사 1회·모델 0회(무한 루프 없음). 직접 고친 뒤 재실행 → 검사부터 → DONE
 #   E. 수정자(Fixer) 뒤 검사: 수정자가 위반을 만들면 다음 리뷰어 호출 0회. 워커 수정 → 재검사 → 새 attempt Round 1 리뷰(수정 전 리뷰 재사용 없음) → DONE
-#   F. 실행 오류: 해석 불가 종료 코드 / 도구 누락 / 타임아웃 / 진단 없는 exit 1 / 잘못된 타임아웃 설정 → FAST_CHECK_ERROR, 리뷰어·수정자·워커 0회, 재실행도 같은 결과, 고친 뒤 재실행 → DONE
+#   F. 실행 오류: 해석 불가 종료 코드 / 도구 누락 / 타임아웃 / 진단 없는 exit 1 / 잘못된 타임아웃 설정 / 파이프 끝 필터가 가린 실패(pipefail) → FAST_CHECK_ERROR, 리뷰어·수정자·워커 0회, 재실행도 같은 결과, 고친 뒤 재실행 → DONE
 #   G. 읽기 전용 위반: 검사가 범위 안 파일 수정 / 범위 밖 파일 수정 / git index 변경 → FAST_CHECK_ERROR, 변경 보존(원복 없음),
 #      이후 통과한 검사 뒤의 리뷰는 바뀐 코드를 본다. 승인 뒤 검사가 코드를 바꾸면 그 승인은 재사용되지 않는다
 #   H. 기존 성공 기록 오용 방지: 승인 + verify 재개 힌트가 있어도 설정된 검사를 먼저 지난다(규칙 입력이 바뀌어 위반이면 TEST 0회, DONE 아님),
@@ -373,6 +373,10 @@ rc="$(run_runner)"
 reset_tree; set_check "tools/missing-checker.sh"
 rc="$(run_runner)"; expect_error F2 COMMAND_NOT_RUNNABLE
 [ "$(last_record .exit_code)" = 127 ] || fail "F2: 도구 누락의 종료 코드가 127 이 아님"
+# F6(V04): 파이프 끝 필터의 성공이 앞 단계 실패를 가리지 않는다 — pipefail 로 exit 1, 출력이 없으니 NO_DIAGNOSTICS(PASS 아님)
+reset_tree; sed -i.bak 's#^FAST_CHECK_CMD=.*#FAST_CHECK_CMD="false | tail -1"#' "$CFG" && rm -f "$CFG.bak"
+rc="$(run_runner)"; expect_error F6 NO_DIAGNOSTICS
+[ "$(last_record .exit_code)" = 1 ] && [ "$(seq_all)" = "worker|unit-test" ] || fail "F6: 파이프 실패가 exit 1 로 보존되지 않았거나 호출 순서가 다름(exit $(last_record .exit_code)): $(seq_all)"
 set_check "tools/check.sh"
 reset_tree; mode timeout; set_timeout 1
 t0=$SECONDS; rc="$(run_runner)"; elapsed=$((SECONDS - t0)); expect_error F3 TIMEOUT

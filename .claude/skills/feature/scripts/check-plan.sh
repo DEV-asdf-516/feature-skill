@@ -189,7 +189,7 @@ contract_plan_prepare() {
   # --contract-draft 는 PROJECT_ROOT 가 원본인 채로 worktree 에서 돈다 — conventions 는 이 worktree 의 것을 본다
   case "$conv_rel" in /*) conv="$conv_rel";; *) conv="$root/$conv_rel";; esac
   verify_to="${VERIFY_TIMEOUT_SEC:-3600}"
-  [ "${BASELINE_CHECK:-0}" != 1 ] || baseline=" (BASELINE_CHECK=1: also once on the baseline before the first consensus validator call)"
+  [ "${BASELINE_CHECK:-1}" = 0 ] || baseline=" (baseline pre-check, on unless BASELINE_CHECK=0: also on the unchanged tree before the first consensus validator call and again at worker entry before the first worker call)"
   checks="$( {
     _contract_plan_check UNIT_CHECK_CMD "${UNIT_CHECK_TIMEOUT_SEC:-120}" "after the worker turn of each unit, before the targeted test of that unit" "$tree" UNIT_CHECK_POLICY_PATHS \
     && _contract_plan_check FAST_CHECK_CMD "${FAST_CHECK_TIMEOUT_SEC:-120}" "after all units finish, right before every implementation reviewer call" "$tree" FAST_CHECK_POLICY_PATHS \

@@ -348,6 +348,7 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
   printf '%s\n' "$output" | grep -v -e '^\[native\] ' -e '^\[native-agents\] effective ' | sed 's/^/  /'
   _project_user_steps "$project" "$version" "${config:-$project/$PROJECT_CONFIG}"
   [ "$rc" = 0 ] || store_fail "agent 정의를 준비하지 못했다(위 원인) — 나머지 파일은 준비됐다. 원인을 고친 뒤 feature-skill init 을 다시 실행한다"
+  watch_register_init "$project"
   if [ "${#create[@]}" = 0 ] && [ "${#update[@]}" = 0 ] && [ -z "$gitignore" ]; then echo "[OK] 이미 준비된 프로젝트다: $project"; else echo "[OK] 프로젝트 준비: $project"; fi
 }
 

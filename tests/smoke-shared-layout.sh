@@ -27,6 +27,7 @@ source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
 source "$PROJECT_SRC/tests/contract-fixture.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/smoke-shared-layout-XXXXXX")" && TMP="$(cd "$TMP" && pwd -P)" || exit 1
 trap 'shared_layout_remove "$TMP"' EXIT
+export XDG_DATA_HOME="$TMP/xdg"   # FEATURE_SKILL_HOME 을 비운 실행의 감시 등록이 실제 홈의 기본 위치에 남지 않게 한다
 fail() { echo "[SMOKE FAIL] $*" >&2; [ ! -f "$TMP/out" ] || tail -20 "$TMP/out" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 

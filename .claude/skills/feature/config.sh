@@ -113,13 +113,14 @@ WORK_DIR=".agent-work"
 
 # --- 프로젝트 명령 (저장소 루트에서 실행 기준, 프로젝트에 맞게 교체) ---
 # 예: Gradle "./gradlew test" / pytest "venv/bin/pytest tests -q" / npm "npm test"
-TEST_CMD="CHANGE_ME"
-LINT_CMD="CHANGE_ME"
+# 검사 명령 문자열(TEST_CMD·LINT_CMD·UNIT_CHECK_CMD·FAST_CHECK_CMD·RISK_VERIFY_CMD·CONTRACT_PREFLIGHT_CMD)은 bash -o pipefail -c 로 실행된다 — 파이프 앞 단계의 실패가 뒤쪽 필터(tail·head)의 성공에 가려지지 않는다.
+TEST_CMD="bash tests/run-smokes.sh"
+LINT_CMD="git ls-files -z '*.sh' | xargs -0 -n1 bash -n"
 # 복잡도·중복·dead code 같은 정적 분석은 LINT_CMD 안에 프로젝트 도구로 구성한다(eslint/sonar, radon, detekt, clippy, knip, jscpd…).
 # 스킬은 언어 독립이므로 자체 코드 검사를 갖지 않는다. 커버리지 % 임계치도 두지 않는다 — 숫자 채우기용 테스트를 유발한다.
 TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"   # unit targeted test 실행 1회당 한도(초, 양의 정수). 넘으면 테스트 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(UNIT_TEST_TIMEOUT)로 멈춘다
 VERIFY_TIMEOUT_SEC="${VERIFY_TIMEOUT_SEC:-3600}"   # 최종 verify(TEST_CMD + 그 성공 뒤 LINT_CMD 합산) 한도(초, 양의 정수). 넘으면 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(VERIFY_TIMEOUT)로 멈춘다
-BASELINE_CHECK="${BASELINE_CHECK:-0}"   # 1 이면 첫 유료 호출(합의 검증자) 전에 지금 tree 에서 TEST_CMD→LINT_CMD 를 한 번 돌려 환경 결함·기존 실패·검사 부산물을 구현 실패와 나눠 미리 멈춘다(VERIFY_TIMEOUT_SEC 한도, 워커 진입 전·같은 tree 에 PASS 기록이 없을 때만). 기본 0(끔)
+BASELINE_CHECK="${BASELINE_CHECK:-1}"   # 기준선 사전 검사(기본 1 = 켬). 워커가 코드를 바꾸기 전 tree 에서 TEST_CMD 와 LINT_CMD 를 따로 돌려(TEST 가 실패해도 LINT 실행, VERIFY_TIMEOUT_SEC 합산 한도) 기존 실패·검사 불가·검사 부산물(작업 트리·index 변경)을 모델 0회로 미리 멈춘다. 첫 유료 호출 전(design/impl, tree·두 명령·PATH·ignored 입력 내용이 같은 PASS 기록이 있으면 생략)과 워커 진입 때(늘 다시) 돈다. 0 이면 끔 — [CHECKS] 줄에 BASELINE=OFF, 기존 실패는 검사하지 않은 것이고 최종 verify 는 그대로 통과해야 한다
 
 # --- 프로젝트 빠른 검사 (선택) ---
 # LLM 구현 리뷰어를 부르기 직전마다(첫 리뷰 전·수정자 뒤·재개·승인 재사용 전) 피처 worktree 루트에서 실행하는 결정론적 컨벤션 검사 명령.

@@ -4,6 +4,8 @@ members = [
     "crates/feature-runtime-core",
     "crates/feature-contract",
     "crates/feature-codex-app-server",
+    "crates/feature-watch-core",
+    "crates/feature-watch",
 ]
 
 [workspace.package]
@@ -15,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 feature-runtime-core = { path = "crates/feature-runtime-core" }
+feature-watch-core = { path = "crates/feature-watch-core" }
 toon-format = { version = "=0.7.0", default-features = false }
 serde_json = "1.0.154"
 ryu-js = { version = "1.0.4", default-features = false }

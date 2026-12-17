@@ -28,12 +28,13 @@
 #        종료 상태 보존(C09), 감시자 상실·대기 상한 envelope, FEATURE_DELIVERY_MODE=legacy 의 종전 문구.
 #   C18~C22. 깨우기 대기 예산(R01~R11 은 깨우기 예산 설계의 번호다 — 위 사례의 R 번호와 별개):
 #        C18 6시간 워커 대기·긴 락 대기, C19 긴 재개 러너·예산 초과 뒤 후속 대기, C20 마감과 결과의 경쟁, C21 시작 전 검증(등록·수치·재사용), C22 기록 판독(손상·이전 버전·세대 교체).
+#   C23. 재개 러너(RESUMING 기록의 resume.runner_pid = 살아 있는 락 pid)가 락을 쥔 동안의 두 번째 실행 → 같은 종료 코드(1, 재개 러너면 75)로 거부하고 자동 재개 요청 id·읽기 전용 상태 명령을 알린다(요청·dispatch·소비 0).
 # 실제 Claude Code 의 asyncRewake 유휴 세션 깨우기는 이 fixture 로 증명하지 않는다(훅의 exit 2·stderr 계약까지만 본다).
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 앞 사례의 요청·기록을 읽는 C2→C3·C8→C9·C15→C13 은 같은 묶음이다.
 #   C10·C11 은 한 본문이 함께 검사하므로 같은 묶음이고, 둘 중 하나만 골라도 그 본문이 돌며 고른 사례를 기록한다.
 #   사례 사이에 쓰는 함수·변수 정의는 묶음 밖(공용 준비)에 둔다. R29(승인 플래그 무변경)와 고아 감시자 검사는 어느 묶음이든 끝에 돈다.
 #   묶음마다 준비(스킬 복사·계약 수용·합의)를 다시 하므로 파일 순서대로 둘~넷씩 묶는다(각 사례는 혼자서도 통과한다 — 2026-12-15 확인).
-# smoke-shards: C1 | C2 C3 C4 | C5 C6 C7 | C8 C9 C10 C11 | C12 C15 C13 C14 | C16 C17 C18 | C19 C20 | C21 C22
+# smoke-shards: C1 | C2 C3 C4 | C5 C6 C7 | C8 C9 C10 C11 | C12 C15 C13 C14 | C16 C17 C18 | C19 C20 | C21 C22 C23
 # =============================================================
 set -u
 # 픽스처를 만드는 재실행(run)은 수동 모드다. 자동 재개를 보는 실행만 RUN_MODE=auto 로 띄운다 — 그 뒤로는 테스트가 러너를 다시 부르지 않는다.
@@ -1162,6 +1163,31 @@ printf '%s\n' "$$" > "$NV/continuation/native-v1.waiter.lock/pid"; wait "$p1"; w
 [ "$wrc" = 0 ] && grep -qF "다른 후속 대기(pid $$)" "$TMP/wait22.out" && [ "$(cat "$NV/continuation/native-v1.waiter.lock/pid")" = "$$" ] || fail "C22(R11): 겹친 후속 대기에서 표식을 잃은 쪽이 물러나지 않거나 남의 표식을 지움 (rc $wrc): $(cat "$TMP/wait22.out")"
 pass "C22. R06·R10·R11 — 손상 기록은 기본값 대기 없이 사유 전달, version 1 은 4000s 계약·후속 대기, 세대 교체는 이어 기다리되 이미 뜬 훅의 수명은 그대로(처음 예산·시작할 때 설정 중 짧은 쪽, 모르면 4000s), 표식을 놓는 순간의 교체도 이어 대기, 외부 timeout 30s 전 자진 종료, pid 재사용 감지, 중복 훅 같은 id"
 smoke_case_done C22; fi
+
+if smoke_case C23; then
+# ================= C23. 재개 러너가 락을 쥔 동안의 두 번째 실행 — 거부는 그대로, 자동 재개 소유와 읽기 전용 상태 명령을 알린다 =================
+reset_pipeline_state
+mkdir -p "$ND/continuation" .agent-work/.runner.lock; sleep 60 & holder23=$!; printf '%s\n' "$holder23" > .agent-work/.runner.lock/pid
+rec23="$ND/continuation/native-c23.json"
+jq -n --arg p "$holder23" '{request_id: "native-c23", phase: "RESUMING", generation: "g23", outcome: null, resume: {attempt: 1, runner_pid: $p}}' > "$rec23"
+[ "$(bash "$CONT" status --dir "$ND" --holder-pid "$holder23")" = native-c23 ] || fail "C23: status --holder-pid 가 재개 러너 pid 의 요청 id 를 내지 않음"
+RC=0; bash "$CONT" status --dir "$ND" --holder-pid "$$" > /dev/null || RC=$?; [ "$RC" = 1 ] || fail "C23: 다른 pid 에 status --holder-pid 가 1 이 아님 (rc $RC)"
+bash "$CONT" status --dir "$ND" | grep -q '^native-c23 phase=RESUMING outcome=- generation=g23 ' || fail "C23: status 기본 출력이 바뀜: $(bash "$CONT" status --dir "$ND")"
+status_cmd23="native-continuation.sh status --dir [^ ]*/repo/.agent-work/native-agent"
+run
+[ "$RC" = 1 ] && grep -q '러너가 이미 실행 중' "$TMP/run.log" && grep -qF '자동 재개 요청 native-c23 가 진행을 소유한다' "$TMP/run.log" && grep -qF '같은 명령을 다시 실행하지 않고' "$TMP/run.log" && grep -q "$status_cmd23" "$TMP/run.log" \
+  || fail "C23: 재개 러너가 락을 쥔 동안의 실행이 1 로 거부되지 않거나 자동 재개 소유·상태 명령을 말하지 않음 (rc $RC): $(tail -3 "$TMP/run.log")"
+RC=0; FEATURE_NATIVE_CONTINUATION=manual FEATURE_CONTINUATION_PARENT=native-other bash "$RUN" > "$TMP/run.log" 2>&1 || RC=$?
+[ "$RC" = 75 ] && grep -qF '자동 재개 요청 native-c23 가 진행을 소유한다' "$TMP/run.log" || fail "C23: 재개 러너로 띄운 두 번째 실행이 75 로 거부되지 않음 (rc $RC): $(tail -3 "$TMP/run.log")"
+jq '.phase = "WAIT_NATIVE"' "$rec23" > "$rec23.tmp" && mv "$rec23.tmp" "$rec23"
+run
+[ "$RC" = 1 ] && grep -qF '이 피처의 다른 러너가 돌고 있다' "$TMP/run.log" && ! grep -q '자동 재개 요청' "$TMP/run.log" && grep -q "$status_cmd23" "$TMP/run.log" \
+  || fail "C23: 재개 러너가 아닌 락 보유자의 거부가 다른 러너 실행 중·상태 명령을 말하지 않음 (rc $RC): $(tail -3 "$TMP/run.log")"
+kill "$holder23"; wait "$holder23" 2>/dev/null; rm -rf .agent-work/.runner.lock
+[ ! -d "$ND/requests" ] && [ ! -e "$ND/pending.json" ] && [ ! -s "$MOCK_LOG" ] && [ ! -s "$CLI_LOG" ] && [ "$(jq -c 'del(.phase)' "$rec23")" = "$(jq -nc --arg p "$holder23" '{request_id: "native-c23", generation: "g23", outcome: null, resume: {attempt: 1, runner_pid: $p}}')" ] \
+  || fail "C23: 거부된 실행이 요청·dispatch·모델 호출·감시 기록을 바꿈"
+pass "C23. 재개 러너가 락을 쥔 동안의 두 번째 실행 → 1(재개 러너면 75)로 거부하며 자동 재개 요청 id·읽기 전용 상태 명령을 알림, 다른 보유자면 다른 러너 실행 중·상태 명령; status --holder-pid 0/1, 기본 출력 불변, 요청·dispatch·소비 0"
+smoke_case_done C23; fi
 
 sleep 0.5; [ "$(supervisors_alive)" = 0 ] || fail "끝난 사례의 감시자가 남아 있음(고아)"
 [ "$(cd "$TMP/repo/.claude" && ls ALLOW_* | tr '\n' ' ')" = "ALLOW_COMMIT ALLOW_RESTORE " ] && [ "$(cat "$TMP/repo/.claude/ALLOW_COMMIT" "$TMP/repo/.claude/ALLOW_RESTORE")" = "$(printf 'decoy\ndecoy')" ] \

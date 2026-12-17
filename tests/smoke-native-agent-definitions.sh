@@ -108,7 +108,7 @@ pf_fix() { RC=0; ( set -e; source "$LOADER"; native_claude_start_collect() { pri
 STANDIN_ANSWER="$TMP/standin-answer"
 standin_bin() { # dest — 실제 런타임 + feature-contract 대역(times 답의 start 줄만 $STANDIN_ANSWER 로 바꾼다), manifest 는 대역의 sha256·크기로 다시 쓴다
   local real="$FEATURE_SMOKE_RUNTIME_DIR/feature-contract"
-  mkdir -p "$1" && cp -p "$FEATURE_SMOKE_RUNTIME_DIR/feature-codex-app-server" "$1/" || return 1
+  mkdir -p "$1" && cp -p "$FEATURE_SMOKE_RUNTIME_DIR/feature-codex-app-server" "$FEATURE_SMOKE_RUNTIME_DIR/feature-watch" "$1/" || return 1
   cat > "$1/feature-contract" <<EOS
 #!/usr/bin/env bash
 if [ "\${1:-}" = times ] && [ -f "$STANDIN_ANSWER" ]; then

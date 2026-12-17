@@ -242,6 +242,21 @@ for target in design impl; do
 done
 pass "3: design/impl × DEADLOCK/MAX_ROUNDS_EXCEEDED — 마지막 리뷰 보존, 답 전 모델 0회, 답 뒤(계약 변경 없이 기각) 검증자·디자이너 0회 USER_RESOLVED"
 
+# ===== 사례 3b: 답이 다 있는 대기 에스컬레이션의 미리 보기(--contract-impact) — 다음 실행처럼 검증자 없이 수리된다고 보고한다 =====
+fresh 1; verdicts design "BLOCK 불변식 v1" "BLOCK 불변식 v2"
+rc="$(run_loop design)"; [ "$rc" -eq 2 ] && [ "$(lstatus)" = MAX_ROUNDS_EXCEEDED ] || { tail -20 "$TMP/loop.log"; fail "3b: design MAX_ROUNDS_EXCEEDED 기대, 실제 $rc/$(lstatus)"; }
+answer design B-01 "$(esc design '.issues[0].question')" "수용 — 불변식을 design 절에 적는다"
+redraft '.design.contracts[0].statement += " Invariant stated (user decision B-01)."'
+[ "$(esc design .next_step)" = WAITING_USER ] && [ "$(cfg consensus_next_action design)" = RESOLVES_WITHOUT_VALIDATOR ] || fail "3b: 답·반영 뒤 design 다음 동작이 RESOLVES_WITHOUT_VALIDATOR 가 아님: $(cfg consensus_next_action design)"
+: > "$MOCK_LOG"; bash "$RUN" --contract-impact > "$TMP/impact3b.log" 2>&1 || { cat "$TMP/impact3b.log"; fail "3b: --contract-impact 실패"; }
+no_models "3b(미리 보기)"
+grep -q '^  design: .*검증자·디자이너 없이 사용자 수리(USER_RESOLVED)로 넘어간다' "$TMP/impact3b.log" && ! grep -q 'design 검증자부터 다시 돈다' "$TMP/impact3b.log" \
+  && ! grep -qE '요약: 검증자 재합의 [^/]*design' "$TMP/impact3b.log" || { cat "$TMP/impact3b.log"; fail "3b: 미리 보기가 답이 다 있는 design 에스컬레이션을 검증자 재실행으로 보고함"; }
+verdicts impl CRASH
+rc="$(run_runner)"
+[ "$(count 'validator design')" = 0 ] && [ "$(count editor)" = 0 ] && [ "$(esc design .next_step)" = USER_RESOLVED ] || { tail -20 "$TMP/run.log"; fail "3b: 다음 일반 실행이 design 검증자·디자이너를 불렀거나 수리되지 않음 (rc $rc / $(calls))"; }
+pass "3b: 답·반영이 끝난 design MAX_ROUNDS 대기 — 미리 보기는 검증자 재실행이 아니라 검증자 없는 수리로 보고하고(재합의 요약에 없음), 다음 일반 실행도 design 검증자·디자이너 0회로 수리"
+
 # ===== 사례 7: 잘못된 우회 차단 =====
 fresh; verdicts design ASK; rc="$(run_loop design)"; [ "$rc" -eq 2 ] || fail "7-a: 전제 실패"
 answer design B-01 "어느 정책?" a; redraft '.request.requirements[0].statement += " New."'

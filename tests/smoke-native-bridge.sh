@@ -219,7 +219,15 @@ r05_block="$(sed -n '/^\[OUTPUT CONTRACT\]$/,/^\[\/OUTPUT CONTRACT\]$/p' "$(req_
 [ "$(req_get '.schema_sha256')" = "$(bash -c 'source "$1"; sha256_stdin < "$2"' _ "$LOADER" "$SCHEMA")" ] || fail "R05-C: schema_sha256 이 스키마 파일 원문 해시가 아님"
 role_ro VALIDATOR "validator-design-01-bbb" "design-validator-round-01" "$TMP/v1.json"
 [ "$RC" = 42 ] && [ "$(req_get '.request_id')" = "$id1" ] && [ "$(req_count)" = 1 ] || fail "R05: 재실행이 같은 pending 을 재제시하지 않음 (rc $RC, 요청 $(req_count)개)"
-pass "R05. 결과 없는 재실행 → 같은 pending 재제시, 새 요청·새 Agent 없음"
+# R05-T: exit 42 뒤 안내 — 감시자 없는 실행(manual)은 Agent 가 끝난 뒤 재실행을, 감시자가 무장된 실행(armed)은 재실행 금지·읽기 전용 상태 명령·재실행이 맞는 경우를 말한다
+grep -q '자동 재개 감시가 없는 실행이다.*Agent 가 끝나면(완료 알림 또는 foreground 완료) 같은 명령을 재실행한다' "$TMP/last.log" || { cat "$TMP/last.log"; fail "R05-T: 수동 모드 exit 42 안내가 Agent 종료 뒤 재실행을 말하지 않음"; }
+r05_armed="$(source "$LOADER"; NATIVE_CONTINUATION_STATUS=armed native_after_dispatch_text)" || fail "R05-T: armed 안내 생성 실패"
+! grep -q '안전' <<< "$r05_armed" && grep -qF '같은 명령을 다시 실행하지 않는다' <<< "$r05_armed" && grep -qF '[FEATURE-CONTINUATION]' <<< "$r05_armed" \
+  && grep -q 'scripts/native-continuation.sh status --dir [^ ]*/repo/.agent-work/native-agent' <<< "$r05_armed" \
+  && grep -qF '수동 모드·감시자 시작 불가 또는 상실·dispatch 거부·소유 세션 종료·대기 상한 초과' <<< "$r05_armed" \
+  || fail "R05-T: armed 안내가 재실행 금지·상태 명령·재실행 조건을 말하지 않거나 재실행이 안전하다고 함: $r05_armed"
+[ "$(req_count)" = 1 ] && [ "$(req_get '.state')" = PREPARED ] || fail "R05-T: 안내 출력이 요청·dispatch 를 바꿈"
+pass "R05. 결과 없는 재실행 → 같은 pending 재제시, 새 요청·새 Agent 없음; 수동 모드 안내는 Agent 종료 뒤 재실행, armed 안내는 재실행 금지·읽기 전용 상태 명령"
 
 # ================= R25 일반 Agent 호출에 간섭하지 않음 =================
 out="$(jq -n '{hook_event_name:"PreToolUse", session_id:"s", tool_name:"Agent", tool_input:{subagent_type:"Explore", prompt:"find things"}}' | "$HOOK")"

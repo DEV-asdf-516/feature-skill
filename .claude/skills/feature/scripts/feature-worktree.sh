@@ -187,7 +187,17 @@ feature_worktree_bootstrap() { # id [branch-override] [path-override]
   # ---------- 재실행: 기존 worktree 재사용 ----------
   if [ -e "$path" ]; then
     feature_worktree_check_existing "$path" "$branch" "$main_root" || return 1
-    ! runner_active_in "$path" || { echo "[FAIL] $path 에서 러너가 이미 실행 중(pid $(cat "$path/$WORK_DIR/.runner.lock/pid")) — 같은 피처를 동시에 두 번 돌리지 않는다" >&2; return 1; }
+    if runner_active_in "$path"; then
+      local lock_pid holder_rid cont_dir="$path/$WORK_DIR/native-agent" cont_status_cmd
+      lock_pid="$(cat "$path/$WORK_DIR/.runner.lock/pid" 2>/dev/null || true)"
+      cont_status_cmd="$(printf 'bash %q status --dir %q' "$FEATURE_SKILL_DIR/scripts/native-continuation.sh" "$cont_dir")"
+      if holder_rid="$(bash "$FEATURE_SKILL_DIR/scripts/native-continuation.sh" status --dir "$cont_dir" --holder-pid "$lock_pid" 2>/dev/null)"; then
+        echo "[FAIL] $path 에서 러너가 이미 실행 중(pid $lock_pid) — 자동 재개 요청 $holder_rid 가 진행을 소유한다. 같은 명령을 다시 실행하지 않고 [FEATURE-CONTINUATION] 알림을 기다린다. 상태 확인(읽기 전용): $cont_status_cmd" >&2
+      else
+        echo "[FAIL] $path 에서 러너가 이미 실행 중(pid $lock_pid) — 이 피처의 다른 러너가 돌고 있다. 같은 피처를 동시에 두 번 돌리지 않는다. 상태 확인(읽기 전용): $cont_status_cmd" >&2
+      fi
+      return 1
+    fi
     [ -f "$path/$WORK_DIR/feature.json" ] || echo "[WARN] $path/$WORK_DIR/feature.json 없음 — 이 러너가 만든 worktree 가 아니지만 브랜치가 일치해 재사용" >&2
     feature_worktree_copy_gates "$source_root" "$path" || return 1
     feature_worktree_ignored_report "$source_root" "$path"

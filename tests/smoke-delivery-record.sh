@@ -30,7 +30,7 @@ mkdir -p "$TMP/repo/.claude/skills" && cp -R "$SKILL_SRC" "$TMP/repo/.claude/ski
 echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 LOADER="$TMP/repo/.claude/skills/feature/scripts/lib/bootstrap.sh"
-sed -i.bak 's|^TEST_CMD="CHANGE_ME"|TEST_CMD="true"|; s|^LINT_CMD="CHANGE_ME"|LINT_CMD="true"|' "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's|^TEST_CMD=.*|TEST_CMD="true"|; s|^LINT_CMD=.*|LINT_CMD="true"|' "$CFG" && rm -f "$CFG.bak"
 cd "$TMP/repo" || exit 1
 git init -q && printf '.agent-work/\n.claude/\n' > .gitignore && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work

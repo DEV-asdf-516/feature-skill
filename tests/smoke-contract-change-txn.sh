@@ -31,8 +31,9 @@ mkdir -p "$P/.claude/skills" "$P/.claude/hooks" "$FIX"
 cp -R "$SKILL_SRC" "$P/.claude/skills/feature" || fail "스킬 복사 실패"
 echo "core rules" > "$P/.claude/hooks/core_rules.md"
 CFG="$P/.claude/skills/feature/config.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=\"CHANGE_ME\"/TEST_CMD=\"true\"/; s/^LINT_CMD=\"CHANGE_ME\"/LINT_CMD=\"true\"/; \
+sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; \
   s|^DESIGNER_CLI=.*|DESIGNER_CLI=\"claude\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^REVIEWER_CLI=.*|REVIEWER_CLI=\"codex\"|; s|^FIXER_CLI=.*|FIXER_CLI=\"claude\"|" "$CFG" && rm -f "$CFG.bak"
+sed -i.bak 's|^BASELINE_CHECK=.*|BASELINE_CHECK="0"|' "$CFG" && rm -f "$CFG.bak"
 
 export CC_DETAIL="$TMP/detail"
 # 읽기·쓰기 실패 주입(CC_IO=<명령>:<경로 조각>): 인자에 그 조각이 든 호출만 실패한다. 읽기(cat·awk·tail)는 첫 줄만 내고, cp 는 첫 줄만 쓰고, mv 는 아무것도 하지 않고 실패한다

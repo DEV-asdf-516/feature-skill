@@ -106,7 +106,7 @@ for pair in one:two two:one; do
   case "$seen" in "claude-$name-1|$VERSION|"*"컨벤션 $name"*) ;; *) fail "I3: $name 이 자기 설정·컨벤션·공용 버전을 쓰지 않음: $seen" ;; esac
 done
 [ "$(cat "$TMP/checks")" = "$(printf 'test-one\nlint-one\ntest-two\nlint-two')" ] || fail "I3: 검사 명령이 저장소마다 자기 것이 아님: $(cat "$TMP/checks")"
-[ "$(digest "$STORE/versions")" = "$store_before" ] && ! grep -rqF "$W" "$STORE" || fail "I3: 저장소(store)에 프로젝트의 경로·상태가 쓰임"
+[ "$(digest "$STORE/versions")" = "$store_before" ] && ! grep -rqF "$W" "$STORE" --exclude-dir=watch || fail "I3: 저장소(store)에 프로젝트의 경로·상태가 쓰임"
 pass "I3: 설정이 다른 두 저장소가 버전 하나를 쓰고 설정·컨벤션·검사 명령은 각자의 것이다"
 
 # ===== I4 =====

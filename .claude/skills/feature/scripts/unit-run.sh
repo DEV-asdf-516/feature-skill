@@ -121,6 +121,109 @@ unit_verify_last_n() { # unit-dir
   fi
   printf '%s' "$max"
 }
+# ---------- 문구만 바뀐 완료 unit 의 확정 재검증(DEC-011) ----------
+# 사용자가 '영향 없음'으로 확정한 표식(units/<id>/reverify.json — contract-impact.sh apply_unit_contract_impact)이 현재 계약 지문과 같을 때만, 워커·수정 턴 없이
+# Unit 정적 검사(설정 시)와 targeted test 를 현재 tree 에서 한 번 돈다. 통과하면 기준 계약을 현재 closure 로 바꾸고 done.json 에 현재 지문과 판정 기록을 더한다.
+# worker-contract.json 은 쓰지 않는다 — 워커가 마지막으로 받은 계약 기록이다. 실패·위반이면 표식만 소비하고 워커 재실행 의무(worker-rerun-owed.json)를 남긴다:
+# 다음 호출은 기존 사슬·안전 정지를 지난 뒤 변경 계약 diff 를 받은 워커 턴이고, 의무가 남아 있는 동안 test-only 재개를 고르지 않는다(마지막 워커 지문이 다시 맞아도).
+# 시간 초과·판정 불가는 기존 정지 그대로다(표식 유지 — 재실행이 재검증부터 다시 한다). 반환: 0 통과(완료 유지) / 1 종전 경로로
+unit_test_command_require() { # unit-id argv[0]
+  local id="$1" argv0="$2"
+  case "$argv0" in
+    */*) { reference_path_inside "$argv0" >/dev/null && [ -f "$argv0" ] && [ -x "$argv0" ]; } \
+           || stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('$argv0')가 worktree 안의 실행 가능한 일반 파일이 아니다(없음·실행 권한 없음·worktree 밖) — 앞 unit 이 만들기로 한 파일이면 그 unit 이 만들지 않았다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=${TEST_RETRIES:-0}). 계약의 targeted_test 나 앞 unit 의 구현을 사용자가 확인한 뒤 재실행";;
+    *) command -v "$argv0" >/dev/null 2>&1 \
+         || stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('$argv0')을 PATH 에서 찾을 수 없다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=${TEST_RETRIES:-0}). 명령을 설치하거나 계약의 targeted_test 를 고친 뒤 재실행";;
+  esac
+}
+unit_reverify_confirmed() { # unit-id unit-dir
+  local id="$1" ud="$2" ts cur tfp test_arg test_cmd test_timeout test_limit test_n test_log test_t0 test_rc check_rc=0 failed="" v meta approval_hash spec_hash recovery_reason done_hash requires_worker=false
+  local test_argv=() unset_env=()
+  ts="$(date '+%Y%m%d-%H%M%S')"
+  unit_contract_current "$id" || env_error "unit $id: 계약 렌더링 실패 — $UC_WHY"
+  cur="$(unit_contract_fingerprint_of "$UC_LOCAL" "$UC_GLOBAL")"
+  if ! jq -e --arg fp "$cur" 'type == "object" and .unit_contract_fingerprint == $fp' "$ud/reverify.json" >/dev/null 2>&1 || ! unit_contract_text_only "$id" >/dev/null; then
+    mv "$ud/reverify.json" "$ud/reverify.used.$ts.json" || env_error "unit $id: 재검증 표식 소비 실패"
+    log "unit $id: 재검증 표식(영향 없음 확정)이 현재 계약과 맞지 않거나 변경이 문구만이 아니다 — 표식을 무시하고(기록 $ud/reverify.used.$ts.json) 종전대로 진행한다"
+    return 1
+  fi
+  tfp="$(jq -r '.target_fingerprint // ""' "$ud/reverify.json")"
+  approval_hash="$(sha256_stdin < "$ud/reverify.json")" || env_error "unit $id: 재검증 표식 지문 읽기 실패"
+  spec_hash="$(unit_spec_hash "$id")" || env_error "unit $id: 재검증 spec 지문 읽기 실패"
+  done_hash="$(sha256_stdin < "$ud/done.json")" || env_error "unit $id: 이전 완료 지문 읽기 실패"
+  if [ -f "$ud/targeted-test.history.jsonl" ]; then
+    recovery_reason="$(jq -sr --arg unit "$cur" --arg done "$done_hash" --arg old "$approval_hash" '[.[] | select(.requires_worker == true and ((.reverify_contract == $unit and .reverify_prior_done_sha256 == $done) or (.reverify_prior_done_sha256 == null and .reverify_approval_sha256 == $old)))][-1].rerun_reason // ""' "$ud/targeted-test.history.jsonl")" \
+      || env_error "unit $id: 재검증 실패 이력을 읽지 못했다 — 검사나 완료로 건너뛰지 않는다"
+    if [ -n "$recovery_reason" ]; then
+      unit_worker_rerun_owe "$ud" "$recovery_reason" "$cur" || env_error "unit $id: 워커 재실행 의무 복원 실패"
+      mv "$ud/reverify.json" "$ud/reverify.used.$ts.json" || env_error "unit $id: 재검증 표식 소비 실패"
+      log "unit $id: 확정된 실패 이력에서 워커 재실행 의무를 복원했다 — test-only 재개 금지"
+      return 1
+    fi
+  fi
+  while IFS= read -r -d '' test_arg; do test_argv+=("$test_arg"); done < <(unit_json "$id" | jq -j '.targeted_test.argv[] | ., "\u0000"')
+  [ "${#test_argv[@]}" -gt 0 ] || env_error "unit $id: targeted_test.argv 를 읽지 못함"
+  unit_test_command_require "$id" "${test_argv[0]}"
+  test_cmd="$(unit_json "$id" | jq -c '.targeted_test.argv')"; test_timeout="$(unit_json "$id" | jq -r '.targeted_test.timeout_sec // empty')"
+  log "unit $id: 문구 필드만 바뀐 계약을 사용자가 영향 없음으로 확정했다 — 워커·수정 턴 없이 Unit 정적 검사·targeted test 로 재검증한다"
+  unit_check_run "$id" "$ud" "unit $id reverify" || check_rc=$?
+  case "$check_rc" in
+    0|10) ;;
+    20) failed="Unit 정적 검사 위반($CHECK_LOG)";;
+    30) unit_check_stop_error "$id";;
+    *) env_error "unit $id: Unit 정적 검사 헬퍼 실패(스냅샷·기록 불가, rc $check_rc) — 검사 결과를 알 수 없으므로 진행하지 않는다";;
+  esac
+  # Unit 정적 검사가 위반이어도 targeted test 는 돈다 — 계약이 두 검사를 모두 요구한다(DEC-011). 둘 다 실패 사유에 남긴다
+  test_n=$(( $(unit_verify_last_n "$ud") + 1 )); test_log="$ud/targeted-test-$(printf '%02d' "$test_n").log"
+  [ ! -e "$test_log" ] || env_error "unit $id: targeted test 로그 경로가 이미 있다($test_log) — 과거 실행의 증거를 덮어쓰지 않는다"
+  write_state worker RUNNING "" "unit $id: reverify targeted test #$test_n"
+  test_limit="${test_timeout:-${TARGETED_TEST_TIMEOUT_SEC:-1800}}"
+  log "unit $id: 재검증 targeted test: $test_cmd (제한 ${test_limit}s)"
+  for v in $TARGETED_TEST_UNSET_ENV; do unset_env+=(-u "$v"); done
+  test_t0=$SECONDS
+  set +e; bounded_group_run "unit $id targeted test" "$test_limit" 10 "$test_log.timeout" "$test_log" "$PWD" env ${unset_env[@]+"${unset_env[@]}"} "${test_argv[@]}"; set -e
+  test_outcome_classify; test_rc="$BOUNDED_EXIT_CODE"
+  cp "$test_log" "$ud/targeted-test.log"
+  case "$TEST_OUTCOME" in
+    TIMEOUT|INCONCLUSIVE) ;;
+    *)
+      [ "$test_rc" -eq 0 ] || failed="${failed:+$failed; }targeted test 실패(exit $test_rc, $test_log)"
+      [ -z "$failed" ] || requires_worker=true
+      ;;
+  esac
+  jq -nc --arg id "$id" --argjson n "$test_n" --argjson rc "$test_rc" --arg log "$test_log" --argjson d "$((SECONDS - test_t0))" --arg now "$(date '+%FT%T%z')" \
+    --arg st "$TEST_OUTCOME" --argjson lim "$test_limit" --arg cause "$TEST_OUTCOME_CAUSE" --arg gc "$BOUNDED_GROUP_CLEANUP" --argjson argv "$test_cmd" \
+    --arg hash "$approval_hash" --arg unit "$cur" --arg done "$done_hash" --argjson owe "$requires_worker" --arg why "$failed" \
+    '{unit_id:$id, n:$n, status:$st, exit_code:$rc, log:$log, duration_sec:$d, at:$now, timeout_sec:$lim, cause:(if $cause=="" then null else $cause end), group_cleanup:$gc, argv:$argv, reverify:true, reverify_approval_sha256:$hash, reverify_contract:$unit, reverify_prior_done_sha256:$done, requires_worker:$owe, rerun_reason:$why}' >> "$ud/targeted-test.history.jsonl" \
+    || env_error "unit $id: targeted test 실행 기록 저장 실패"
+  case "$TEST_OUTCOME" in
+    TIMEOUT|INCONCLUSIVE) stop_need_user "UNIT_TEST_$TEST_OUTCOME" "unit $id: 확정 재검증의 targeted test #$test_n — 로그 $test_log, 한도 ${test_limit}s, 원인 $TEST_OUTCOME_CAUSE, exit $test_rc, 그룹 정리 $BOUNDED_GROUP_CLEANUP. 워커·수정자 호출 없음. 재검증 표식($ud/reverify.json)은 그대로라 원인을 확인한 뒤 같은 명령으로 재실행하면 재검증부터 다시 돈다";;
+  esac
+  if [ "$requires_worker" = true ]; then
+    unit_worker_rerun_owe "$ud" "$failed" "$cur" || env_error "unit $id: 워커 재실행 의무 기록 실패"
+    mv "$ud/reverify.json" "$ud/reverify.used.$ts.json" || env_error "unit $id: 재검증 표식 소비 실패"
+    log "unit $id: 확정 재검증 실패 — $failed. 완료를 유지하지 않고 종전 경로로 간다: 사슬·안전 정지를 지난 뒤 변경 계약을 받은 워커 턴부터(test-only 재개·수정 턴 먼저 없음)"
+    return 1
+  fi
+  unit_contract_current "$id" || env_error "unit $id: 계약 렌더링 실패 — $UC_WHY"
+  if [ "$(unit_contract_fingerprint_of "$UC_LOCAL" "$UC_GLOBAL")" != "$cur" ] ||
+     [ "$(unit_spec_hash "$id")" != "$spec_hash" ] ||
+     [ "$(sha256_stdin < "$ud/done.json" 2>/dev/null)" != "$done_hash" ] ||
+     [ "$(sha256_stdin < "$ud/reverify.json" 2>/dev/null)" != "$approval_hash" ]; then
+    stop_need_user UNIT_CONTRACT_STALE "unit $id: 재검증 도중 확정한 계약·spec·승인 표식이 바뀌었다. 완료 기록을 갱신하지 않았다 — 같은 명령으로 재실행해 현재 계약의 영향부터 다시 확인"
+  fi
+  unit_contract_write_baseline "$id" user-confirmed-text-only "$UC_DIR" || env_error "unit $id: 기준 계약 기록 실패"
+  meta="$(unit_contract_dir "$id")/contract.json"
+  jq --argjson v "$UNIT_DONE_VERSION" --arg fp "$(jq -r '.fingerprint' "$meta")" --arg l "$UC_LOCAL" --arg g "$UC_GLOBAL" --arg h "$spec_hash" \
+     --arg tfp "$tfp" --arg now "$(date '+%FT%T%z')" \
+    '.contract_determinations=((.contract_determinations // []) + [{decision:"unaffected_text_only", by:"unit-contract-impact.json", target_fingerprint:$tfp, from_version:.version, reverified_at:$now}])
+     | .version=$v | .unit_contract_fingerprint=$fp | .contract_local_fingerprint=$l | .contract_global_fingerprint=$g | .spec_hash=$h' "$ud/done.json" > "$ud/done.json.tmp" \
+    && mv "$ud/done.json.tmp" "$ud/done.json" || env_error "unit $id: done.json 갱신 실패"
+  mv "$ud/reverify.json" "$ud/reverify.used.$ts.json" || env_error "unit $id: 재검증 표식 소비 실패"
+  log "unit $id: 확정 재검증 통과 — 워커 호출 없이 완료 유지(done.json contract_determinations: unaffected_text_only)"
+  return 0
+}
+
 run_unit() { # unit-id
   local id="$1" unit_dir="$WORK_DIR/units/$1" test_cmd test_log test_rc test_retries=0 test_n=0 title test_arg test_timeout
   local test_argv=()
@@ -132,6 +235,13 @@ run_unit() { # unit-id
     log "unit $id: 완료 체크포인트 유효(spec + 현재 계약 지문) — 건너뜀"; return 0
   fi
   [ ! -f "$unit_dir/done.json" ] || log "unit $id: 완료 체크포인트가 현재 spec·계약에 대해 유효하지 않음($(unit_contract_status "$id")) — 과거 DONE 을 재사용하지 않고 다시 실행"
+  # 문구만 바뀐 완료 unit 을 사용자가 영향 없음으로 확정했으면 사슬 검사 전에 워커 없이 재검증한다 — 통과하면 완료 유지로 끝나 뒤 완료 unit 을 사슬 stale 로 만들지 않는다
+  if [ -f "$unit_dir/reverify.json" ] && [ -f "$unit_dir/worker-rerun-owed.json" ]; then
+    mv "$unit_dir/reverify.json" "$unit_dir/reverify.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 남아 있는 재검증 표식 소비 실패"
+  fi
+  if [ -f "$unit_dir/reverify.json" ] && [ -f "$unit_dir/done.json" ] && ! native_worker_pending "$id"; then
+    ! unit_reverify_confirmed "$id" "$unit_dir" || return 0
+  fi
   # (계약이 바뀐 unit 만 여기까지 온다 — 다른 unit 의 독립 절 변경은 이 unit 을 무효화하지 않으므로 불필요한 연쇄 stale 을 만들지 않는다.)
   # 직렬 의존성: 이 unit 을 (다시) 실행해야 하는데 뒤 unit 이 이미 완료돼 있으면 그 완료는 옛 결과 위에 쌓인 것이고 worktree 에도 그 코드가 남아 있다.
   # 뒤 unit 의 spec_hash 가 그대로여도 재사용하지 않고, 자동 원복(before.tree 로 되돌려 replay)도 하지 않는다 — 사람이 정리한 뒤 재실행.
@@ -155,12 +265,7 @@ run_unit() { # unit-id
   test_cmd="$(jq -c '.targeted_test.argv' "$unit_dir/unit.json")"; test_timeout="$(jq -r '.targeted_test.timeout_sec // empty' "$unit_dir/unit.json")"
   # 실행 전 검사: unit 진입 때 한 번, 이 unit 의 어떤 워커 호출(native 재실행 pass·새 워커 턴·수정 턴)보다 먼저 한다. argv[0] 경로는 기준선이나 앞 unit 이 만든 것이라(TEST_* 규칙) 지금 판정할 수 있다.
   # 진입 뒤 이 unit 의 워커가 스크립트를 망가뜨려 실행이 실패하는 것은 구현 결과다 — 실행 직전에 다시 보지 않고 기존 FAIL → 수정 턴으로 간다.
-  case "${test_argv[0]}" in
-    */*) { reference_path_inside "${test_argv[0]}" >/dev/null && [ -x "${test_argv[0]}" ]; } \
-           || stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('${test_argv[0]}')가 worktree 안의 실행 가능한 일반 파일이 아니다(없음·실행 권한 없음·worktree 밖) — 앞 unit 이 만들기로 한 파일이면 그 unit 이 만들지 않았다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=$TEST_RETRIES). 계약의 targeted_test 나 앞 unit 의 구현을 사용자가 확인한 뒤 재실행";;
-    *) command -v "${test_argv[0]}" >/dev/null 2>&1 \
-         || stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('${test_argv[0]}')을 PATH 에서 찾을 수 없다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=$TEST_RETRIES). 명령을 설치하거나 계약의 targeted_test 를 고친 뒤 재실행";;
-  esac
+  unit_test_command_require "$id" "${test_argv[0]}"
   if [ -f "$unit_dir/before.tree" ] && git cat-file -e "$(cat "$unit_dir/before.tree")^{tree}" 2>/dev/null; then
     log "unit $id: 이전 시도의 시작 tree 재사용 ($(cat "$unit_dir/before.tree"))"
   else
@@ -203,7 +308,9 @@ run_unit() { # unit-id
     # 유효한 UNDECIDED 결과 + tree 일치는 DOC_GAP 해결 후 재개 — resume 이 아니라 워커 턴을 다시 돈다(아래 일반 경로)
     # 계약 게이트: 그 DONE 결과는 '워커가 그때 받은 계약'에 대한 것이다. 문서 절·사용자 결정·unit JSON 이 그 뒤 바뀌었으면 테스트만 다시 돌려 완료시키지 않고
     # 워커 턴을 다시 돈다(변경 계약 diff 전달 → 기존 구현 대조). tree 가 같다는 사실은 계약이 같다는 증거가 아니다.
-    if unit_worker_contract_current "$id" "$unit_dir"; then
+    if [ -f "$unit_dir/worker-rerun-owed.json" ]; then
+      log "unit $id: 확정 재검증이 실패해 워커 재실행이 남아 있다($(jq -r '.reason // "-"' "$unit_dir/worker-rerun-owed.json" 2>/dev/null)) — 테스트-only 재개 금지, 워커 턴부터"
+    elif unit_worker_contract_current "$id" "$unit_dir"; then
       resume_tag="$latest"
     else
       log "unit $id: 직전 결과($latest)의 tree 는 일치하지만 워커가 받은 계약과 현재 계약이 다르다${UC_WHY:+ ($UC_WHY)} — 테스트-only 재개 금지, 워커 턴부터"
@@ -222,6 +329,7 @@ run_unit() { # unit-id
     case "$np_tag" in
       worker)
         RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
+        [ ! -f "$unit_dir/worker-rerun-owed.json" ] || mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 워커 재실행 의무 해제 실패"
         pending+=("$unit_dir/worker-result.json");;
       test-fix-[0-9][0-9])
         fixes=$((10#${np_tag#test-fix-}))
@@ -247,6 +355,7 @@ run_unit() { # unit-id
     write_state worker RUNNING "" "unit $id: worker"
     log "=== unit $id ($title) : Feature Worker 세션 턴 — context facts $(jq '.facts|length' "$IMPL_CONTEXT_FILE")건 — scope $(jq -c '{files:(.files|length), roots:(.new_file_roots|length)}' "$unit_dir/scope.json") ==="
     RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
+    [ ! -f "$unit_dir/worker-rerun-owed.json" ] || mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 워커 재실행 의무 해제 실패"
     pending+=("$unit_dir/worker-result.json")
   fi
   local check_rc check_violation check_log="" fix_log test_t0 test_digest test_limit test_stop_detail

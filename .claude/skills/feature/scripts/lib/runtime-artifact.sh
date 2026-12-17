@@ -14,7 +14,7 @@
 FEATURE_RUNTIME_ABI=1
 FEATURE_RUNTIME_GENERATION=2
 FEATURE_RUNTIME_MANIFEST_VERSION=1
-FEATURE_RUNTIME_BINARIES="feature-contract feature-codex-app-server"
+FEATURE_RUNTIME_BINARIES="feature-contract feature-codex-app-server feature-watch"
 FEATURE_RUNTIME_CODEC_CRATE="toon-format"
 
 runtime_bin() { # name → stdout: 이 프로세스에서 $FEATURE_SKILL_DIR/bin 검증이 통과했으면 그 세대 사본의 경로, 아니면 설치 경로(PATH 를 찾지 않는다)

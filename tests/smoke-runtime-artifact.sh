@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
-# 스모크: Rust 런타임 산출물(bin/ — feature-contract·feature-codex-app-server·runtime-manifest.json)의 자기 기술·manifest·검증 — 모델 호출 없음
+# 스모크: Rust 런타임 산출물(bin/ — feature-contract·feature-codex-app-server·feature-watch·runtime-manifest.json)의 자기 기술·manifest·검증 — 모델 호출 없음
 # 파일 경로: tests/smoke-runtime-artifact.sh
 # 사용법: bash tests/run-smokes.sh smoke-runtime-artifact   (런타임은 run-smokes 가 한 번 빌드·스테이징한다 — 이 스모크는 빌드하지 않는다)
 #
@@ -35,7 +35,7 @@ MANIFEST="$RT/runtime-manifest.json"
 
 # ---- R1. --runtime-info
 EMPTY="$WORK/empty"; mkdir -p "$EMPTY"
-for name in feature-contract feature-codex-app-server; do
+for name in feature-contract feature-codex-app-server feature-watch; do
   out="$(cd "$EMPTY" && "$RT/$name" --runtime-info 2> "$WORK/$name.err")"; rc=$?
   [ "$rc" = 0 ] && [ ! -s "$WORK/$name.err" ] && [ "$(printf '%s\n' "$out" | grep -c .)" = 1 ] && jq -e 'type == "object"' <<< "$out" > /dev/null \
     && ok "R1: $name --runtime-info 는 JSON 한 줄·exit 0·stderr 없음" || fail "R1: $name --runtime-info rc=$rc out=$out err=$(cat "$WORK/$name.err")"
@@ -45,6 +45,7 @@ for name in feature-contract feature-codex-app-server; do
     feature-contract) want='{"kind":"feature-contract","abi":1,"generation":2,"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0","codec":{"crate":"toon-format","version":"0.7.0"},"contract_schema_versions":[1,2]}'
       jq -e --slurpfile m "$MANIFEST" '.codec.crate == $m[0].codec.crate and .codec.version == $m[0].codec.version' <<< "$out" > /dev/null \
         && ok "R1: feature-contract codec 이 manifest 의 codec 과 같음" || fail "R1: feature-contract codec 이 manifest 와 다름: $out";;
+    feature-watch) want='{"kind":"feature-watch","abi":1,"generation":2}';;
     *) want='{"kind":"feature-codex-app-server","abi":1,"generation":2,"hook_gate":3,"record_version":1,"runtime_version":"1"}';;
   esac
   [ "$out" = "$want" ] && ok "R1: $name 출력 바이트가 계약과 같음" || fail "R1: $name 출력 '$out' ≠ '$want'"
@@ -52,7 +53,7 @@ done
 [ -z "$(ls -A "$EMPTY")" ] && ok "R1: 실행 디렉터리에 파일을 만들지 않음" || fail "R1: 빈 디렉터리에 파일이 생김: $(ls -A "$EMPTY")"
 
 # ---- R2. manifest
-for name in feature-contract feature-codex-app-server; do
+for name in feature-contract feature-codex-app-server feature-watch; do
   sha="$({ if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } < "$RT/$name" | awk '{print $1}')"
   size="$(wc -c < "$RT/$name" | tr -d ' ')"
   jq -e --arg n "$name" --arg sha "$sha" --argjson size "$size" '.binaries[$n] == {sha256: $sha, size: $size}' "$MANIFEST" > /dev/null \
@@ -226,7 +227,7 @@ g0_run() { # → exit, 로그 $WORK/g0/run.log. PATH 앞의 node 는 호출 기�
   (cd "$PROJ" && env CODEX_APP_SERVER_NODE_BIN="$WORK/g0/no-such-node" PATH="$WORK/g0/bin:$PATH" bash "$G0_SKILL/scripts/feature-run.sh" --feature g0) > "$WORK/g0/run.log" 2>&1
   echo $?
 }
-g0_reset() { cp -p "$RT"/* "$G0_SKILL/bin/"; chmod +x "$G0_SKILL/bin/feature-contract" "$G0_SKILL/bin/feature-codex-app-server"; cp -p "$ARTIFACT_LIB" "$G0_SKILL/scripts/lib/runtime-artifact.sh"; }
+g0_reset() { cp -p "$RT"/* "$G0_SKILL/bin/"; chmod +x "$G0_SKILL/bin/feature-contract" "$G0_SKILL/bin/feature-codex-app-server" "$G0_SKILL/bin/feature-watch"; cp -p "$ARTIFACT_LIB" "$G0_SKILL/scripts/lib/runtime-artifact.sh"; }
 g0_expect() { # label check-name
   local rc; rc="$(g0_run)"
   [ "$rc" = 1 ] && grep -q "ENV_ERROR: RUNTIME_ARTIFACT_INVALID: $2: " "$WORK/g0/run.log" && grep -q 'feature-skill init 을 실행하거나, 사본이 나온 커밋의 install.sh 로 사본을 복원한다' "$WORK/g0/run.log" \

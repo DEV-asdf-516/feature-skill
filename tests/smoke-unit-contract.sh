@@ -18,6 +18,8 @@
 #   C1.     unit 02 의 DEC 문장 변경 → 02 만 STALE(01·03·04 CURRENT) → 완료된 뒤 unit 이 있어 UNIT_CHECKPOINT_CHAIN_STALE(워커 0회), 원복 → CURRENT
 #   C2.     01·02 공유 DES 변경 → 01·02 STALE, 03·04 CURRENT
 #   R8/R9.  이미 DONE 인 unit 04 의 DES 변경 → 04 만 재실행(새 done 지문, history 보존), [CHANGED CONTRACT] 에 DES ID diff
+#   V09.    문구 필드만 바뀐 완료 unit — 영향 없음 확정이면 워커 없이 targeted test 재검증으로 유지(판정 기록), 테스트 기대 변경·확정 없음은 종전대로 워커,
+#           확정한 재검증 실패는 다음 호출이 변경 계약 diff 를 받은 워커 턴(A→B→A 로 워커 지문이 다시 맞아도 test-only 재개 아님)
 #   C3.     TOON 표현·key 순서만 다른 초안 수용 → 정본 바이트 불변, 모든 unit CURRENT
 #   R18.    --contract-impact: 바뀐 레코드 ID/필드·되돌릴 원문(local.json)·사슬 보고, 원복 시 비용 없음(모델 0회·상태 불변)
 #   R18d/e. 미수용 초안 미리 보기 — 정본/초안 기준 분리, 초안 기준 = 실제 수용 뒤 판정(unit 고유 DEC, 공유 DES 의 간접 영향)
@@ -76,7 +78,8 @@ write_contract() {
   mkdir -p .agent-work/reviews && printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
   contract_json > "$TMP/contract.json" && contract_accept "$TMP/contract.json"
 }
-printf '%s\n' '#!/usr/bin/env bash' 'echo "test-$1" >> "$MOCK_LOG"' '[ ! -f "$MOCK_STATE/fail-test-$1" ] || { echo "unit $1 test failed"; exit 1; }' > "$TMP/bin/test-unit"; chmod +x "$TMP/bin/test-unit"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "test-$1" >> "$MOCK_LOG"' '[ ! -f "$MOCK_STATE/fail-test-$1" ] || { echo "unit $1 test failed"; exit 1; }' \
+  '[ ! -f "$MOCK_STATE/fail-once-test-$1" ] || { rm -f "$MOCK_STATE/fail-once-test-$1"; echo "unit $1 test failed once"; exit 1; }' > "$TMP/bin/test-unit"; chmod +x "$TMP/bin/test-unit"
 
 # --- mock claude: 역할은 스키마 내용으로 판별(검증자 = blocking_issues, 리뷰어 = issues, 워커 = context_updates, 스키마 없는 편집 = 수정자) ---
 cat > "$TMP/bin/claude" <<'EOF'
@@ -131,7 +134,7 @@ done_fp() { jq -r '.unit_contract_fingerprint' ".agent-work/units/$1-unit/done.j
 ustatus() { ( source "$LOADER"; unit_contract_status "$1-unit" ); }
 statuses() { local u out=""; for u in 01 02 03 04; do out="$out$u=$(ustatus "$u") "; done; printf '%s' "${out% }"; }
 fresh() { # 테스트 환경 초기화(파이프라인 동작 아님)
-  git checkout -q -- src; rm -rf .agent-work "$MOCK_STATE"/prompt-*.txt "$MOCK_STATE"/undecided-* "$MOCK_STATE"/fail-test-* "$MOCK_STATE"/review-invalid
+  git checkout -q -- src; rm -rf .agent-work "$MOCK_STATE"/prompt-*.txt "$MOCK_STATE"/undecided-* "$MOCK_STATE"/fail-test-* "$MOCK_STATE"/fail-once-test-* "$MOCK_STATE"/review-invalid
   cp "$TMP/side/config.good.sh" "$CFG"; cp "$TMP/side/runtime.good.sh" "$RUNTIME_LIB"; write_contract
 }
 tree_now() { ( source "$LOADER"; snapshot_worktree_tree ); }
@@ -269,6 +272,79 @@ block 04 'UNIT TURN' | grep -qx 'kind=RESUME' && block 04 'CHANGED CONTRACT' | s
   || fail "R8: 재대조 턴에 DES ID diff 가 전달되지 않음: $(block 04 'CHANGED CONTRACT')"
 [ "$(calls 'validator design')" -eq 1 ] && [ "$(calls 'validator impl')" -eq 1 ] || fail "R8: design 절 변경 뒤 정상 재합의(design 1·impl 1)가 아님: $(paste -sd'|' "$MOCK_LOG")"
 pass "R8/R9: DONE 이던 unit 04 만 stale → 워커 재대조·테스트 뒤 새 done.json, 01~03 은 건너뜀"
+
+# ===== V09: 문구만 바뀐 완료 unit — 사용자 확정 + 워커 없는 재검증이면 유지, 테스트 기대 변경·확정 없음·재검증 실패는 종전대로 워커 =====
+v09_answer() { # unaffected-json — 사용자 역할: --contract-impact 가 보여 준 답 템플릿(target_fingerprint)을 그대로 써서 확정한다
+  local t
+  bash "$RUN" --contract-impact > "$TMP/v09-impact.log" 2>&1 || { cat "$TMP/v09-impact.log"; fail "V09: --contract-impact 실패"; }
+  t="$(sed -n 's/^  unit-contract-impact.json 템플릿: //p' "$TMP/v09-impact.log")"
+  [ -n "$t" ] || { cat "$TMP/v09-impact.log"; fail "V09: --contract-impact 에 답 템플릿이 없음"; }
+  jq --argjson u "$1" '.unaffected_units = $u' <<< "$t" > .agent-work/unit-contract-impact.json
+}
+v09_seq() { grep -E '^(test-04|worker |test-fix )' "$MOCK_LOG" | paste -sd'|' -; }   # unit 04 의 테스트·워커·수정 턴 순서
+V09_TEXT='.approach.decisions[3].contract = "Local naming inside unit 04, reworded for clarity."'
+W04=.agent-work/units/04-unit
+# (a) DEC contract 문구만 + 영향 없음 확정 → 워커 0회, targeted test 재검증 1회, 완료 유지(판정 기록), worker-contract.json 불변
+restore_rv; fp04="$(done_fp 04)"; wc04="$(cat "$W04/worker-contract.json")"
+contract_edit "$V09_TEXT"
+( source "$LOADER"; unit_contract_text_only 04-unit >/dev/null ) || fail "V09a: DEC contract 문구만 바뀐 unit 04 가 문구만으로 판정되지 않음"
+v09_answer '["04-unit"]'
+grep -q '04-unit: 완료였지만 계약이 바뀌었다' "$TMP/v09-impact.log" && grep -q '바뀐 부분: DEC-004/contract' "$TMP/v09-impact.log" && grep -q '문구 필드만 바뀌었다(텍스트만 — 확정 가능)' "$TMP/v09-impact.log" \
+  || { cat "$TMP/v09-impact.log"; fail "V09a: --contract-impact 가 바뀐 필드·문구만 확정 가능 표시를 하지 않음"; }
+rc="$(run_runner --new-review-attempt)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -30 "$TMP/run.log"; fail "V09a: 문구만 확정 뒤 실행이 DONE 이 아님 (rc $rc/$(reason))"; }
+[ -z "$(workers)" ] && [ "$(v09_seq)" = "test-04" ] || fail "V09a: 확정한 문구만 unit 이 워커 없이 targeted test 1회로 재검증되지 않음: $(paste -sd'|' "$MOCK_LOG")"
+jq -e '.contract_determinations[-1] | .decision == "unaffected_text_only" and .by == "unit-contract-impact.json" and (.target_fingerprint | length) == 64 and (.reverified_at | type) == "string"' "$W04/done.json" >/dev/null \
+  || fail "V09a: done.json 에 사용자 확정 판정 기록이 없음: $(cat "$W04/done.json")"
+[ "$(done_fp 04)" != "$fp04" ] && ( source "$LOADER"; unit_done_valid 04-unit ) && [ "$(ustatus 04)" = CURRENT ] || fail "V09a: 재검증 통과 뒤 unit 04 완료가 현재 계약에 대해 유효하지 않음($(ustatus 04))"
+[ "$(cat "$W04/worker-contract.json")" = "$wc04" ] || fail "V09a: 재검증이 worker-contract.json(워커가 받은 계약 기록)을 바꿈"
+[ ! -e "$W04/reverify.json" ] && ls "$W04"/reverify.used.*.json >/dev/null 2>&1 || fail "V09a: 재검증 표식이 소비되지 않음"
+pass "V09a: 문구만 바뀐 완료 unit + 영향 없음 확정 → 워커 0회, targeted test 재검증 통과, 완료 유지(contract_determinations), worker-contract.json 불변"
+# (b) TST observable_assertion 변경 → 문구만이 아니다(확정 대상 아님) → 워커로 재실행
+restore_rv
+contract_edit '.implementation.tests[3].observable_assertion = "The widget also logs every refund."'
+( source "$LOADER"; unit_contract_text_only 04-unit >/dev/null ) && fail "V09b: 테스트 기대(observable_assertion) 변경이 문구만으로 판정됨"
+bash "$RUN" --contract-impact > "$TMP/v09-impact.log" 2>&1
+grep -q '문구 필드만의 변경이 아니다' "$TMP/v09-impact.log" && ! grep -q '^  unit-contract-impact.json 템플릿: ' "$TMP/v09-impact.log" || { cat "$TMP/v09-impact.log"; fail "V09b: 테스트 기대 변경 unit 이 확정 가능으로 보고됨"; }
+rc="$(run_runner --new-review-attempt)"
+[ "$rc" -eq 0 ] && [ "$(v09_seq)" = "worker 04-unit|test-04" ] || { tail -20 "$TMP/run.log"; fail "V09b: 테스트 기대가 바뀐 unit 04 가 종전대로 워커로 다시 돌지 않음 (rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
+pass "V09b: TST observable_assertion 변경 → 확정 대상 아님, 종전대로 워커 재실행"
+# (c) 문구만이지만 확정 없음 → 멈추지 않고 종전대로 워커 재실행
+restore_rv
+contract_edit "$V09_TEXT"
+rc="$(run_runner --new-review-attempt)"
+[ "$rc" -eq 0 ] && [ "$(v09_seq)" = "worker 04-unit|test-04" ] && [ ! -e "$W04/reverify.json" ] || { tail -20 "$TMP/run.log"; fail "V09c: 확정 없는 문구만 unit 이 종전대로 워커로 다시 돌지 않음 (rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
+jq -e '.optional_units[0].id == "04-unit" and .optional_units[0].changes == [{id:"DEC-004", path:"/contract"}] and .units == []' .agent-work/unit-contract-impact.request.json >/dev/null 2>&1 \
+  || fail "V09c: 확정 요청 기록에 선택 대상(optional_units)·바뀐 필드가 없음: $(cat .agent-work/unit-contract-impact.request.json 2>/dev/null)"
+pass "V09c: 문구만이어도 확정이 없으면 멈추지 않고 종전대로 워커 재실행"
+# (d) 확정했지만 재검증 targeted test 가 실패 → 다음 호출은 변경 계약 diff 를 받은 unit 04 워커 턴(두 번째 테스트·수정 턴이 먼저 오지 않는다)
+restore_rv
+contract_edit "$V09_TEXT"
+v09_answer '["04-unit"]'
+touch "$MOCK_STATE/fail-once-test-04"
+rc="$(run_runner --new-review-attempt)"
+[ "$rc" -eq 0 ] && [ "$(v09_seq)" = "test-04|worker 04-unit|test-04" ] || { tail -20 "$TMP/run.log"; fail "V09d: 실패한 재검증 뒤 다음 호출이 워커 턴이 아님 (rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
+block 04 'CHANGED CONTRACT' | sed -n 2p | jq -e '.local == [{id:"DEC-004", op:"MODIFY", path:"/contract"}]' >/dev/null || fail "V09d: 재실행 워커 턴이 변경 계약 diff 를 받지 않음: $(block 04 'CHANGED CONTRACT')"
+[ ! -e "$W04/worker-rerun-owed.json" ] || fail "V09d: 워커 턴 뒤에도 워커 재실행 의무가 남음"
+pass "V09d: 확정한 재검증이 실패하면 다음 호출은 변경 계약 diff 를 받은 워커 턴(테스트 반복·수정 턴 없음)"
+# (e) A → B(확정 재검증 통과) → A: 마지막 워커 지문(A)이 다시 맞아도 실패한 재검증 뒤에는 test-only 재개가 아니라 워커 재실행 턴
+restore_rv; cp .agent-work/feature-contract.json "$TMP/v09-contract-a.json"
+contract_edit "$V09_TEXT"
+v09_answer '["04-unit"]'
+touch "$MOCK_STATE/review-invalid"
+rc="$(run_runner --new-review-attempt)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_OUTPUT_INVALID ] && [ "$(v09_seq)" = "test-04" ] || { tail -20 "$TMP/run.log"; fail "V09e: 전제(B 재검증 통과 뒤 리뷰 정지) 실패 (rc $rc/$(reason)): $(paste -sd'|' "$MOCK_LOG")"; }
+rm -f "$MOCK_STATE/review-invalid"
+[ "$(jq -r .fingerprint "$W04/worker-contract.json")" != "$(jq -r .fingerprint "$W04/contract/contract.json")" ] || fail "V09e: 전제 — B 재검증 뒤 워커 지문(A)과 기준(B)이 같음"
+jq '.' "$TMP/v09-contract-a.json" > "$TMP/v09-a.json" && contract_accept "$TMP/v09-a.json"
+( source "$LOADER"; unit_worker_contract_current 04-unit "$PWD/$W04" ) || fail "V09e: 전제 — A 로 되돌린 뒤 마지막 워커 지문이 현재 계약과 같지 않음"
+v09_answer '["04-unit"]'
+touch "$MOCK_STATE/fail-once-test-04"
+rc="$(run_runner --new-review-attempt)"
+[ "$rc" -eq 0 ] && [ "$(v09_seq)" = "test-04|worker 04-unit|test-04" ] && ! grep -q '워커 재호출 없이 targeted test 부터 재개' "$TMP/run.log" \
+  || { tail -20 "$TMP/run.log"; fail "V09e: B→A 뒤 실패한 재검증 다음이 워커 재실행 턴이 아님 (rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
+grep -q '확정 재검증이 실패해 워커 재실행이 남아 있다' "$TMP/run.log" || fail "V09e: test-only 재개 차단 사유(워커 재실행 의무)가 로그에 없음"
+pass "V09e: A→B(재검증 통과)→A 에서 재검증이 실패하면 워커 지문이 다시 맞아도 test-only 재개·수정 턴이 아니라 워커 재실행 턴"
 
 # ===== C3: TOON 표현·key 순서만 다른 초안 → 정본 바이트 불변, 모든 unit CURRENT =====
 restore_rv

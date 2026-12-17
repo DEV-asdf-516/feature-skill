@@ -39,6 +39,9 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 
 ## 종료 상태별 행동 (reason 마다 절 하나)
 
+**다음 단계의 근거.** 사용자에게 알리는 다음 단계는 가장 최근 러너 결과(`[FEATURE-RESULT]`)와 그 `다음(지금 상태 기준): …` 줄, run-state 에서만 정한다. 계약 변경 계획의 일부 줄(예: '재합의: 이 변경으로 없음')이나 이전 출력으로 정하지 않는다. 이 셋이 서로 어긋나거나 없으면 읽기 전용 `--contract-impact` 를 실행해 그 결과를 따르거나, 다음 단계를 '미정 — 다음 일반 실행이 정한다'로 보고한다.
+`--supersede-doc-gap` 의 결과(`DOC_GAP_SUPERSEDED`)와 `--contract-change-apply` 의 결과(`CONTRACT_CHANGE_APPLIED`)는 진행하지 않고 상태만 바꾸므로 detail 끝에 그 다음 줄을 붙인다. `--contract-impact` 의 합의 줄도 같은 판정이다: 모든 blocker 에 답이 있고 전제·문서 반영이 맞는 대기 에스컬레이션은 검증자 재실행이 아니라 검증자 없는 수리로, 디자이너 차례의 합의는 첫 역할 미정으로 보인다.
+
 구현 계약을 쓰거나 고치는 반환이면 `[SKILL REFERENCE]` 줄 끝에 `[CONTRACT PLAN]` 경로가 붙는다. 초안을 고치기 전에 그 파일을 읽는다(형식과 붙는 반환: `references/pipeline-contracts.md` 의 "계약 작성 계획"). `unavailable` 이면 사유를 고치거나, `config.sh` 의 검사 설정을 직접 열어 확인한다.
 
 ### `DONE` — exit 0
@@ -78,6 +81,8 @@ Phase 2 보고
 워커(unit 워커·review-gap 워커·verify 의 worker-fix)가 `undecided`를 냄 — `DOC_GAP`(제품 동작은 정해져 있는데 approach 절에 그 material 결정만 빠짐)이든 `USER_DECISION`(어느 문서에도 없는 제품 정책)이든 **구현 시점에 워커가 정할 권한이 없는 material 선택이므로 둘 다 사용자 판단**이다(kind 는 진단 정보일 뿐, 정책은 같다).
 러너는 `doc-gap-resume.json`(WAITING_USER, 발생 시점 source tree·정본 스냅샷·pending gap 목록)을 남기고 멈춘다. 각 항목의 `decision_needed`·`options`·위치를 **그대로** 사용자에게 전달하고, 답을 `--record-decision` 으로 기록한다(위 "사용자 답 기록" — `event.kind` `DOC_GAP`, key 는 출력된 gap key `<unit id>#<n>` 그대로.
 같은 번호의 미결정이 앞서 있었으면 `#<n>@2` 처럼 `@N` 이 붙어 있다) → 오케스트레이터가 `--contract-draft` 초안에서 그 결정을 담은 approach DEC 를 추가·수정하고 `resolved_gap_refs` 에 gap key 를 넣는다(최소 동기화) → 재실행. **검증자·디자이너(child DESIGNER)를 부르지 않는다** — 재실행은 impl 재합의 없이 같은 unit(완료된 앞 unit 은 건너뜀)부터 워커를 다시 돌린다
+
+**순수 필수 경로 누락** — 워커가 승인된 REQUIRED 결정이 이미 요구하는 경로가 unit scope 에 없다는 것만으로 막혀, 그 정확한 경로·unit·근거 레코드의 범위 확장 하나를 낸 gap — 이면 고정된 설계를 다시 선택지로 내지 않고 계약을 어기는 우회도 제안하지 않는다. 사용자에게는 **그 정확한 범위 확장의 승인만** 묻고 아래 범위 확장 절차로 잇는다. 실제 정책 선택·외부 변경·금지 경로·영향이 불분명한 gap 은 종전대로 멈추고 승인받는다.
 
 **unit 워커 gap 의 결정이 그 unit scope 밖 파일을 요구하면(범위 확장)** — 결정을 구현하려면 설정 파일·인접 코드처럼 scope 에 없는 파일을 고쳐야 할 때 — 실행 projection(`implementation-units.json`·`feature-scope.json`)이나 정본의 changes 를 직접 고치지 않는다(`DOC_GAP_SCOPE_EXCEEDED`). 사용자에게 **추가할 정확한 파일 목록과 그 파일이 들어갈 unit** 을 확인받은 뒤, 아래 순서로 한다.
 
@@ -237,20 +242,22 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 - gap 이 대기 중일 때 그 gap 에 결속되지 않은 DEC 를 고친 초안은 기존 수용 검사가 거부한다(`CONTRACT_DRAFT_INVALID`, `OWNERSHIP_DOC_GAP`). 그런 변경이 필요하면 먼저 `--supersede-doc-gap <대상>` 으로 gap 을 닫고(사용자 승인) 다시 초안을 낸다.
 - 정본·원장 ledger·체크포인트·요청·작업 트리는 그대로다.
 - 계획은 기존 판정 함수로 계산한다. 담는 항목:
-  - 무효가 되는 합의, 리뷰 재승인
+  - 재합의. 이 변경으로 무효가 되는 합의(`effects.reconsensus`)와 이 변경 전부터 이미 대기 중인 재합의(`effects.reconsensus_pending` — 예: 닫힌 DOC_GAP 이 남긴 impl 재합의)를 나눠 적는다. 둘 다 실제 다음 실행이 돌리는 합의이고, 예정 모델 호출에 그 합의의 호출이 들어간다. 디자이너 차례(`DESIGNER_PENDING`)에서 멈춘 합의는 첫 역할을 다음 실행이 정하므로 `consensus-<단계>(first role decided at next run)` 로 적는다.
+  - 리뷰 재승인
   - 다시 도는 완료 unit 과 진행 중 unit
-  - 첫 재실행 뒤의 완료 unit 사슬. 기존 `UNIT_CHECKPOINT_CHAIN_STALE` 정책이 적용된다.
+  - 첫 재실행 뒤의 완료 unit 사슬(`effects.unit_checkpoint_chain_stop`에 재실행 unit·뒤 완료 unit·정지 사유). 재실행이 여전히 필요하고 뒤 완료 기록이 남아 있으면 재합의 뒤 워커 호출 전에 `UNIT_CHECKPOINT_CHAIN_STALE` 로 멈춘다. 이는 적용 조치가 아니다. 계약 변경 승인은 원복·replay·비파괴 복구를 승인하거나 실행하지 않는다. 워커·리뷰어 예정 호출은 사슬 문제를 해소한 경우의 계획이다.
   - 영향을 증명할 수 없는 unit(`UNKNOWN`)
   - 변경 전부터 유효하지 않던 완료 unit
   - projection lock 재확정, native 요청 조치, 예정 모델 호출
-  - 대기 중인 DOC_GAP 체크포인트를 닫는 조치(`SUPERSEDE_DOC_GAP`). 지문이 고정된 gap(`WORKER_PENDING`·`REVIEW_PENDING`)이나 답이 아닌 변경이 온 `WAITING_USER` gap 위의 변경을 승인하면 그 gap 은 밑바탕이 바뀌어 재개할 수 없다. 적용이 그 체크포인트(대상 문자열 — 피처:event_id:체크포인트 sha)를 SUPERSEDED 로 닫고, 다음 실행은 impl 재합의부터다. 이 조치가 없는 계획을 적용한 뒤 gap 사유로 멈추면 계획 이후 체크포인트가 바뀐 것이다.
+  - 대기 중인 DOC_GAP 체크포인트를 닫는 조치(`SUPERSEDE_DOC_GAP`). 지문이 고정된 gap(`WORKER_PENDING`·`REVIEW_PENDING`)이나 답이 아닌 변경이 온 `WAITING_USER` gap 위의 변경을 승인하면 그 gap 은 밑바탕이 바뀌어 재개할 수 없다. 적용이 그 체크포인트(대상 문자열 — 피처:event_id:체크포인트 sha)를 SUPERSEDED 로 닫는다. 이 조치가 있는 계획의 재합의·예정 호출·조치 문구는 gap 을 닫은 **뒤**의 impl 상태로 계산한다(조치 문구의 '닫은 뒤 impl 합의'). 이 조치가 없는 계획을 적용한 뒤 gap 사유로 멈추면 계획 이후 체크포인트가 바뀐 것이다.
   - 토큰·시간은 `UNKNOWN` 으로 둔다.
 - 오케스트레이터는 detail 의 계획 요약을 사용자에게 **그대로** 보이고 승인 여부를 묻는다. `--contract-impact` 로 다시 봐도 된다. 비용을 줄여 말하거나 '영향 없음'으로 바꾸지 않는다.
 - 사용자가 승인한 경우:
   1. `printf '%s\n' <계획 ID 전체> > .claude/ALLOW_CONTRACT_CHANGE` 로 1회용 승인 플래그를 만든다. `pre_bash_guard.sh` 가 플래그 내용과 명령의 계획 ID 가 같을 때만 한 번 통과시킨다.
   2. 출력된 `bash <스킬>/scripts/feature-run.sh --feature <id> --contract-change-apply <계획 ID>` 를 실행한다.
   3. 적용 명령은 같은 계산을 다시 하고, ID 가 같을 때만 적용한다(모델 0회). 적용 전 멈춤·보관은 run-state 의 누적 재시도 횟수와 stage 힌트를 바꾸지 않는다. 실제 수용 경로와 프로젝트 preflight 로 초안을 수용하고 원장을 ledger 한다. 승인된 조치도 수행한다: 미전송 PREPARED 요청을 보존한 채 폐기하고, lock 을 보관한다.
-  4. 그다음 옵션 없는 일반 실행이 기존 재합의·unit 재실행·리뷰 게이트로 진행한다. `UNKNOWN` unit 은 적용 뒤 기존 `UNIT_CONTRACT_IMPACT_REQUIRED` 확정을 따로 받는다.
+  4. 적용 결과(`CONTRACT_CHANGE_APPLIED`)의 detail 은 `다음(지금 상태 기준): …` 줄로 끝난다. 적용 뒤 정본·체크포인트에서 옵션 없는 일반 실행이 시작할 단계와 첫 모델 역할이다(정할 수 없으면 다음 실행이 정한다고 쓴다). 그다음 옵션 없는 일반 실행이 기존 재합의·unit 재실행·리뷰 게이트로 진행한다. `UNKNOWN` unit 은 적용 뒤 기존 `UNIT_CONTRACT_IMPACT_REQUIRED` 확정을 따로 받는다.
+  5. **문구만 바뀐 완료 unit.** 계획의 '바뀐 필드'와 `CONTRACT_CHANGE_APPLIED` detail 이 문구만(확정 가능)이라고 적은 재실행 unit 은 일반 실행 **전에** 사용자에게 바뀐 필드를 보이고 영향이 없는지 묻는다. 없다고 하면 `--contract-impact` 의 답 템플릿(target_fingerprint 포함)으로 `.agent-work/unit-contract-impact.json` 을 쓰고 그 unit 을 `unaffected_units` 에 넣는다. 그 unit 은 워커 없이 unit 검사·targeted test 를 다시 돌려 통과할 때만 완료를 유지한다. 답을 쓰지 않거나 재검증이 실패하면 종전대로 변경 계약을 받은 워커로 다시 돈다. 테스트 기대·fixture·targeted_test·changes·symbols·참조가 바뀐 unit 은 확정 대상이 아니다. 오케스트레이터가 사용자 대신 '영향 없음'을 적지 않는다.
 - 사용자가 거절한 경우: 초안을 고치거나 `--contract-change-hold` 로 후보를 보관한다. 원장 기존 줄은 건드리지 않는다.
 - 사용자에게 묻지 않고 플래그를 만들거나 적용 명령을 실행하지 않는다. 승인 플래그는 Claude Code 도구 경로의 경계일 뿐이다. 같은 OS 계정의 프로그램이 러너를 직접 실행하는 것까지 막는 보안 경계는 아니다.
 - 러너 권위 파일(`.agent-work` 의 정본·`contract-state.json`·합의·gap·에스컬레이션 체크포인트·lock·projection·`run-state.json`·`units/`·`native-agent/`·`contract-change/`)은 Edit·Write·MultiEdit·NotebookEdit 로 고치지 못한다. `pre_bash_guard.sh` 가 그 도구들의 PreToolUse 에서도 돈다. 셸 리디렉션 같은 다른 경로의 변경은 러너가 수용 때 정본 sha·ledger prefix·체크포인트 지문으로 잡아 멈춘다(`CONTRACT_TAMPERED`·`DECISION_JOURNAL_TAMPERED`·`CHECKPOINT_MISSING`).
@@ -274,7 +281,7 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
   3. 보관 결과(detail)가 보인 `--contract-change-restore <보관본>` 으로 되돌린다. 파일을 손으로 옮기거나 원장에 붙이지 않는다. 러너 락 안에서 보관 뒤 ledger·원장이 그대로이고 활성 초안·기준 sha 가 없을 때만 초안·기준 sha·원장 끝 줄을 함께 되돌린다. 2단계에서 새 결정을 기록했거나 새 초안을 만들었으면 아무것도 바꾸지 않고 거부한다. 그때는 보관본의 변경이 아직 필요한지 사용자와 확인하고, 필요하면 지금 초안·결정으로 새로 옮긴다(보관한 결정 ID 를 다시 매기지 않는다). 한 보관본은 한 번만 복원된다. 그 뒤 다시 계획한다.
   - 요청을 자동으로 버리거나 다시 보내지 않는다.
 - `NATIVE_REQUEST_TREE_CHANGED`: 미전송 요청의 호출 전 tree 와 지금 작업 트리가 다르다. 기존 `discard` 와 같은 조건으로 폐기하지 않는다. 변경을 확인·정리한 뒤 다시 계획한다.
-- `RECOVERY_ACTIVE`: 비파괴 복구(`.agent-work/recovery/active.json`)가 진행 중이다. 복구를 끝내거나 중단한 뒤 다시 계획한다.
+- `RECOVERY_ACTIVE`: 지원하지 않는 복구 마커(`.agent-work/recovery/active.json`)가 남아 있다. 이 러너에는 비파괴 unit 복구를 시작하거나 재개하는 기능이 없다. 마커와 관련 작업·기록을 사용자와 확인한 뒤 다시 계획한다.
 - `SCOPE_EXTENSION_EVIDENCE_MISSING`: 원장의 DOC_GAP 범위 확장이 이미 lock 에 들어가 있는데, 그 근거가 gap 체크포인트에 없다. 아래 `CHECKPOINT_MISSING` 과 같게 처리한다.
 - `SCOPE_EXTENSION_UNATTRIBUTED`: 후보 계약에서 적용된 DOC_GAP 범위 확장이 같은 unit·경로에 귀속되지 않는다(확장이 걸린 unit 의 id 변경·삭제). 그대로 두면 다음 gap 기록이 그 승인 전체를 승계하지 못해 같은 승인의 다른 완료 unit 확장 근거까지 잃는다. 확장이 걸린 unit 의 id 는 유지하고 범위만 바꾸는 초안으로 고친다. id 변경은 지원하지 않는다. lock 재확정으로 두 lock 이 보관된 뒤에도 같다. 워커 진입 뒤 디자이너 candidate 가 같은 변경을 하면 `DESIGNER_CANDIDATE_REJECTED` 로 멈추고(정본·원장 불변, 초안으로 넘기지 않는다) 재실행 때 디자이너가 이 진단을 받는다.
 - `NATIVE_REQUEST_STATE_UNKNOWN`: 요청 state 를 판정할 수 없다. 요청 파일을 사용자와 확인한다.
@@ -382,11 +389,11 @@ unit 진입에서 targeted test `argv[0]` 을 실행할 수 없다 — worktree 
 
 ### `BASELINE_CHECK_FAILED` / `BASELINE_CHECK_INCONCLUSIVE` / `BASELINE_CHECK_BYPRODUCT` — exit 2 `NEED_USER`
 
-`config.sh` 의 `BASELINE_CHECK=1`(기본 0)일 때만 난다. 워커가 코드를 바꾸기 전(첫 유료 호출 전 — design/impl 합의 또는 워커 진입 직전, `worker-baseline.tree` 없음) 지금 tree 에서 TEST_CMD→LINT_CMD 를 `VERIFY_TIMEOUT_SEC` 한도로 한 번 돌렸다. 모델은 한 번도 부르지 않았다.
-- `BASELINE_CHECK_FAILED` — 기준선에서 이미 실패한다. 진행하면 기존 실패가 구현 실패·수정 턴으로 섞인다. 기존 실패를 어떻게 할지(먼저 고침·이 검사 끄기) 사용자에게 묻는다.
-- `BASELINE_CHECK_INCONCLUSIVE` — 검사를 끝까지 못 돌렸다(timeout·exit 124~127·신호). 도구·의존성·설정 누락 같은 환경 문제다 — 피처 worktree 에는 gitignore 입력이 복사되지 않는다. 환경을 고친 뒤 재실행한다.
-- `BASELINE_CHECK_BYPRODUCT` — 검사가 작업 트리를 바꿨다(gitignore 안 된 생성물). 되돌리지 않았다. 부산물을 gitignore 하거나 검사가 쓰지 않게 고친 뒤 정리하고 재실행한다.
-기록은 `.agent-work/baseline-check.json`(tree·`TEST_CMD`·`LINT_CMD` 결속 — 셋이 같은 PASS 가 있으면 다시 돌리지 않음)과 `.agent-work/baseline-check/*.log` 다.
+`config.sh` 의 `BASELINE_CHECK` 가 0 이 아닐 때(기본 1) 난다. 워커가 코드를 바꾸기 전 tree 에서 TEST_CMD 와 LINT_CMD 를 `VERIFY_TIMEOUT_SEC` 합산 한도로 따로 돌렸다(TEST_CMD 가 실패해도 LINT_CMD 를 돌린다). 도는 시점은 둘이다 — 첫 유료 호출 전(design/impl 단계에서 시작하고 `worker-baseline.tree` 가 없을 때)과 워커 진입 때(`worker-baseline.tree` 를 처음 쓰기 직전, 재사용 없이 늘, PASS 뒤에만 기준선을 기록). 모델은 한 번도 부르지 않았고 작업 트리·index·설정을 바꾸지 않았다.
+- `BASELINE_CHECK_FAILED` — 기준선에서 이미 실패한다. 상세가 실패한 명령과 명령별 상태·exit·로그를 든다. 진행하면 기존 실패가 구현 실패·수정 턴으로 섞인다. 러너는 범위를 넓히거나 되돌리거나 통과로 치지 않는다. 사용자에게 고를 길을 묻는다: ① 워커 전에 피처 worktree 에서 실패를 고친다(다음 실행이 새 tree 를 다시 검사하고 그 수정은 피처 diff 에 들어간다) ② 그 수정을 합의 전에 정상 계약 절차로 계약 범위에 넣는다 ③ 최종 verify 는 그대로 통과해야 함을 알고 `BASELINE_CHECK=0` 으로 끈다. 아무것도 바꾸지 않고 재실행하면 같은 이유로 다시 멈춘다.
+- `BASELINE_CHECK_INCONCLUSIVE` — 검사를 끝까지 못 돌렸다(timeout·exit 124~127·신호·시작 못 함). 상세가 명령별 상태를 든다. 도구·의존성·설정 누락 같은 환경 문제다 — 피처 worktree 에는 gitignore 입력이 복사되지 않는다. 환경을 고친 뒤 재실행한다.
+- `BASELINE_CHECK_BYPRODUCT` — 검사가 작업 트리(gitignore 안 된 생성물)나 git index 를 바꿨다. 되돌리지 않았다. 부산물을 gitignore 하거나 검사가 쓰지 않게 고친 뒤 작업 트리·index 를 정리하고 재실행한다.
+기록은 `.agent-work/baseline-check.json`(version 5 — 단계, 명령별 상태·원인·exit, tree, index 지문, 환경 키(명령에 상속된 환경 변수의 sha256; 내부 재개 ID는 검사에도 넘기지 않음), ignored 입력 digest)과 `.agent-work/baseline-check/*.log` 다. 첫 유료 호출 전에는 tree·index·`TEST_CMD`·`LINT_CMD`·환경 키·ignored 입력 digest 가 모두 같은 PASS 기록이 있을 때만 다시 돌리지 않는다(digest 를 계산하지 못했거나 기록을 읽지 못하면 다시 돈다). FAIL·TIMEOUT·INCONCLUSIVE·BYPRODUCT 기록은 통과로 재사용하지 않는다. 설치된 도구 같은 worktree 밖 입력은 확인할 수 없어 워커 진입 때 늘 다시 돈다.
 
 ### `VERIFY_TIMEOUT` / `VERIFY_INCONCLUSIVE` — exit 2 `NEED_USER`
 
@@ -455,6 +462,7 @@ Unit 정적 검사(`config.sh` 의 `UNIT_CHECK_CMD`, 계약은 `references/pipel
 ### `UNIT_CONTRACT_IMPACT_REQUIRED` — exit 2 `NEED_USER`
 
 unit 계약의 영향 여부를 러너가 정할 수 없음(모델 0회): ① 완료된 unit 인데 전역 입력(conventions.md·어느 레코드도 참조하지 않는 사용자 결정·계약 버전 묶음 — closure 의 `global.json`)만 바뀜 ② 계약 스냅샷이 없는 과거 산출물.
+문구 필드만 바뀐 완료 unit 은 이 확정의 선택 대상이다(`unit-contract-impact.request.json` 의 `optional_units` — 넣지 않아도 멈추지 않는다. 위 `CONTRACT_CHANGE_APPROVAL_REQUIRED` 의 5).
 ①② 는 detail 의 대상 unit 을 사용자와 확인해 `.agent-work/unit-contract-impact.json` 에 `{"version":2,"target_fingerprint":"<detail·unit-contract-impact.request.json 의 값 그대로>","affected_units":[…],"unaffected_units":[…]}`(대상을 빠짐없이 한쪽에만)로 확정하고 재실행.
 `target_fingerprint` 는 사용자가 본 계약(대상 unit 의 closure·전역 입력)의 지문이다 — 확정한 뒤 계약이 또 바뀌면(합의 단계의 디자이너 수정 포함) 같은 파일은 적용되지 않고 모델 0회로 다시 멈추므로, 새 diff 를 사용자에게 다시 보여 주고 새 지문으로 다시 확정한다(값만 바꿔 끼우지 않는다).
 지문 없는 version 1 은 거부된다 — `unaffected` 는 완료 체크포인트 유지, `affected` 는 그 unit 이 변경 계약으로 다시 돈다. 오케스트레이터가 임의로 '영향 없음'을 적지 않는다(각 unit 의 `global-impact.diff` 를 사용자에게 보여 준다)

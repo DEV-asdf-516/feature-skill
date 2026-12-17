@@ -181,6 +181,15 @@ def main():
     assert 'Perform this comparison per decision' in impl_prompt and 'line ranges of reference implementations the documents cite' in impl_prompt
     guided = (ROOT / '.claude/skills/feature/prompts/validator-overlays/guided.md').read_text()
     assert 'already returns or passes a result with the same meaning' in guided and 'these five checks' in guided
+    # 필수 변경 경로·대상 환경 런타임 주장은 다섯 대조 밖의 독립 문단이다 — 인용한 근거가 있을 때만 막는다(DEC-012)
+    assert '**Required change paths.**' in impl_prompt and 'registering, exporting or wiring that element' in impl_prompt
+    assert 'Block a missing required path ONLY IF you can cite the repository site or rule that establishes it' in impl_prompt
+    design_prompt = (ROOT / '.claude/skills/feature/prompts/validator-review-design.md').read_text()
+    for text in (impl_prompt, design_prompt):
+        assert '**Runtime-behavior claims about the target system.**' in text and 'names the target environment' in text
+        assert 'rests on a runtime claim that is unconfirmed in this sense' in text
+        assert not re.search('[\uac00-\ud7a3]', text)
+    assert impl_prompt.index('⑥ **Guarantees outside the code') < impl_prompt.index('**Required change paths.**') < impl_prompt.index('**Category priority')
     for prompt in ('designer-revise-impl.md', 'designer-revise-design.md'):   # 디자이너 수용 기준 = 검증자 근거 범위
         text = (ROOT / '.claude/skills/feature/prompts' / prompt).read_text()
         assert 'explicit project convention rule' in text and 'merely because the same rule is not repeated' in text, prompt

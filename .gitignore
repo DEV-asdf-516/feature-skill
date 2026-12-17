@@ -9,5 +9,7 @@ _workspace/
 *.patch
 *.local.md
 rust/target/
+apps/feature-watch/src-tauri/target/
+apps/feature-watch/src-tauri/gen/
 .claude/skills/feature/bin/
 .claude/skills/feature/.runtime-gen-*/

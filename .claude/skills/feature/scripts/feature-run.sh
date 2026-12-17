@@ -667,7 +667,18 @@ claim_runner_lock() {
   write_runner_lock_pid
 }
 # native 자동 재개(native-continuation.sh)가 띄운 실행은 락 경합을 75 로 알린다 — 감시자가 환경 오류(1)와 구별해 state 를 다시 보고 기다린다.
-claim_runner_lock || { echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중이거나 시작 중(pid $(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null || echo '기록 중')) — 같은 트리에서 러너를 두 번 돌리지 않는다. pid 없이 남은 락이 확실히 죽은 것이면 $RUNNER_LOCK_DIR 을 직접 지운다" >&2; [ -z "${FEATURE_CONTINUATION_PARENT:-}" ] || exit 75; exit 1; }
+if ! claim_runner_lock; then
+  lock_pid="$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null || true)"
+  cont_dir="$ROOT/$WORK_DIR/native-agent"
+  cont_status_cmd="$(printf 'bash %q status --dir %q' "$SKILL_DIR/scripts/native-continuation.sh" "$cont_dir")"
+  if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null \
+    && holder_rid="$(bash "$SKILL_DIR/scripts/native-continuation.sh" status --dir "$cont_dir" --holder-pid "$lock_pid" 2>/dev/null)"; then
+    echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중(pid $lock_pid) — 자동 재개 요청 $holder_rid 가 진행을 소유한다. 같은 명령을 다시 실행하지 않고 [FEATURE-CONTINUATION] 알림을 기다린다. 상태 확인(읽기 전용): $cont_status_cmd" >&2
+  else
+    echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중이거나 시작 중(pid ${lock_pid:-기록 중}) — 이 피처의 다른 러너가 돌고 있다. 같은 트리에서 러너를 두 번 돌리지 않는다. 상태 확인(읽기 전용): $cont_status_cmd. pid 없이 남은 락이 확실히 죽은 것이면 $RUNNER_LOCK_DIR 을 직접 지운다" >&2
+  fi
+  [ -z "${FEATURE_CONTINUATION_PARENT:-}" ] || exit 75; exit 1
+fi
 release_runner_lock() { [ "$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$RUNNER_LOCK_DIR"; return 0; }
 # 부모 세션 결속 기록(parent-sessions.jsonl — 부모 오케스트레이터 사용량 귀속의 근거, scripts/lib/parent-usage.sh 가 읽는다). 락을 잡은 실행마다 한 줄, 읽기 전용 미리 보기는 제외.
 # 세션 id 는 이 실행을 띄운 Claude Code 세션의 환경 값이다 — 없으면 기록하지 않는다. 기록 실패는 경고만(실행을 막지 않는다).
@@ -915,10 +926,136 @@ declare -F unit_check_run risk_verify_run unit_check_policy_missing_paths check_
 # 테스트 실행 한도: 첫 모델 호출 전에 확인한다(0 으로 한도를 끄는 길은 없다). 계약·체크포인트·세션 지문에는 넣지 않는다.
 [[ "${TARGETED_TEST_TIMEOUT_SEC:-1800}" =~ ^[1-9][0-9]*$ ]] || env_error "TARGETED_TEST_TIMEOUT_SEC='${TARGETED_TEST_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
 [[ "${VERIFY_TIMEOUT_SEC:-3600}" =~ ^[1-9][0-9]*$ ]] || env_error "VERIFY_TIMEOUT_SEC='${VERIFY_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
+# ---------- 기준선 기록 신원·고지·귀속(모델 0회) ----------
+# 기준선 사전 검사(baseline_check_run, 아래 상태 기계 앞)가 쓰는 기록 버전·ignored 입력 digest 와, 최종 verify·사용자 수용 검사·사후 보고서가 읽는 고지·귀속.
+# 최상위 흐름(이미 DONE 인 재실행·사용자 수용)이 상태 기계보다 먼저 부르므로 여기서 정의한다.
+BASELINE_RECORD_VERSION=5
+# 러너의 내부 웨이크 식별자는 프로젝트 검사 입력이 아니다. 해시와 검사 프로세스 양쪽에서 같은 변수를 제거한다.
+BASELINE_ENV_UNSET_ARGS=(-u FEATURE_CONTINUATION_PARENT -u FEATURE_CONTINUATION_GENERATION)
+baseline_env_fingerprint() {
+  # jq reads the actual process environment (including entries that are not Bash identifiers).
+  # Only the digest reaches stdout; never persist environment values.
+  (set -o pipefail
+   env "${BASELINE_ENV_UNSET_ARGS[@]}" jq -cnS 'env | del(._, .SHLVL)' | sha256_stdin)
+}
+BASELINE_NOTICE="$WORK_DIR/baseline-notice.json"
+baseline_ignored_digest() { # stdout: worktree 의 ignored 입력(작업 디렉터리 제외) 종류·경로·내용 digest. 계산하지 못하면 사유를 stdout 에 내고 1
+  local dir="$WORK_DIR/baseline-check" p h target n_files n_hashes
+  git ls-files -z --others --ignored --exclude-standard > "$dir/ignored.z" || { echo "git ls-files 실패"; return 1; }
+  { : > "$dir/ignored-files.txt" && : > "$dir/ignored-other.z"; } || { echo "목록 파일 준비 실패"; return 1; }
+  while IFS= read -r -d '' p; do
+    case "$p" in "$WORK_DIR"|"$WORK_DIR"/*) continue;; esac
+    if [ -L "$p" ]; then
+      target="$(readlink "$p")" || { echo "링크를 읽지 못함: $p"; return 1; }
+      printf 'link\0%s\0%s\0' "$p" "$target" >> "$dir/ignored-other.z" || { echo "목록 기록 실패"; return 1; }
+    elif [ -f "$p" ]; then
+      case "$p" in *$'\n'*) echo "줄바꿈이 든 경로: $p"; return 1;; esac
+      printf '%s\n' "$p" >> "$dir/ignored-files.txt" || { echo "목록 기록 실패"; return 1; }
+    else
+      printf 'other\0%s\0\0' "$p" >> "$dir/ignored-other.z" || { echo "목록 기록 실패"; return 1; }
+    fi
+  done < "$dir/ignored.z"
+  git hash-object --no-filters --stdin-paths < "$dir/ignored-files.txt" > "$dir/ignored-hashes.txt" 2>/dev/null || { echo "git hash-object 실패"; return 1; }
+  n_files="$(wc -l < "$dir/ignored-files.txt")" && n_hashes="$(wc -l < "$dir/ignored-hashes.txt")" && [ "$n_files" -eq "$n_hashes" ] \
+    || { echo "내용 해시 수가 파일 수와 다름"; return 1; }
+  { while IFS= read -r p <&3 && IFS= read -r h <&4; do printf 'file\0%s\0%s\0' "$p" "$h"; done 3< "$dir/ignored-files.txt" 4< "$dir/ignored-hashes.txt"
+    cat "$dir/ignored-other.z"; } | sha256_stdin || { echo "digest 계산 실패"; return 1; }
+}
+# 기준선 상태를 한 곳에서 정한다 — [BASELINE] 줄·귀속·사후 보고서가 모두 이 파일을 읽는다(사후 보고서는 다시 판정하지 않는다).
+# applicable = version 3 · WORKER_ENTRY · tree 가 worker-baseline.tree · 두 명령이 지금과 같음. unchecked_reason 은 귀속과 무관하게 기존 실패를 검사하지 않은 이유(없으면 null)
+baseline_notice_write() {
+  local record="$WORK_DIR/baseline-check.json" wb="" rec=null env_key configured=true
+  [ "${BASELINE_CHECK:-1}" != 0 ] || configured=false
+  [ ! -f "$WORK_DIR/worker-baseline.tree" ] || wb="$(cat "$WORK_DIR/worker-baseline.tree")" || return 1
+  [ ! -f "$record" ] || rec="$(jq -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else null end' "$record" 2>/dev/null)" || rec=null
+  [ -n "$rec" ] || rec=null
+  env_key="$(baseline_env_fingerprint)" || return 1
+  jq -n --argjson c "$configured" --argjson r "$rec" --arg wb "$wb" --arg tc "$TEST_CMD" --arg lc "$LINT_CMD" --arg ek "$env_key" --argjson v "$BASELINE_RECORD_VERSION" '
+    ($r != null and $r.version == $v) as $readable
+    | ($readable and $r.phase == "WORKER_ENTRY" and $wb != "" and $r.tree == $wb
+       and $r.commands.test.command == $tc and $r.commands.lint.command == $lc) as $applicable
+    | {configured: $c,
+       status: (if $readable then $r.status else null end),
+       phase: (if $readable then $r.phase else null end),
+       checked_at: (if $readable then $r.checked_at else null end),
+       commands: (if $readable then $r.commands else null end),
+       applicable: $applicable,
+       unchecked_reason:
+         (if ($c | not) then "BASELINE_CHECK=0 — 기준선 사전 검사가 꺼져 있다"
+          elif $r == null then "기준선 기록(baseline-check.json)이 없거나 읽을 수 없다"
+          elif ($readable | not) then "기준선 기록의 형식(version \($r.version // "없음"))을 읽을 수 없다"
+          elif $r.phase != "WORKER_ENTRY" then "기준선 기록이 워커 진입 실행이 아니다(단계 \($r.phase // "없음"))"
+          elif $wb == "" or $r.tree != $wb then "기준선 기록의 tree 가 워커 기준선 tree(worker-baseline.tree)와 다르다"
+          elif $r.commands.test.command != $tc or $r.commands.lint.command != $lc then "TEST_CMD·LINT_CMD 가 기준선 기록 때와 다르다"
+          elif $r.env_key != $ek then "환경 키(명령에 상속된 환경 변수의 sha256)가 기준선 기록과 다르다(기록 \(($r.env_key // "없음")[0:12]), 현재 \($ek[0:12]))"
+          else null end)}' > "$BASELINE_NOTICE.tmp" && mv "$BASELINE_NOTICE.tmp" "$BASELINE_NOTICE"
+}
+baseline_notice_line() { # stdout: baseline-notice.json 의 한 줄 요약
+  jq -r 'if .unchecked_reason != null then
+           "[BASELINE] 기존 실패(TEST_CMD·LINT_CMD)를 검사하지 않았다 — \(.unchecked_reason)" + (if .status != null then " (기준선 기록 \(.status), 단계 \(.phase))" else "" end)
+         else "[BASELINE] 워커 진입 기준선 \(.status)(\(.phase), \(.checked_at)) — TEST_CMD \(.commands.test.status), LINT_CMD \(.commands.lint.status)" end' "$BASELINE_NOTICE"
+}
+# 소유 확인: 검증한 tree 가 worker-baseline.tree 에서 러너가 이미 남긴 편집 역할 호출의 전후 tree 쌍(<prefix>-before.tree → <prefix>-after.tree)만 따라 닿으면 0.
+# ownership_established 로 기록된 앞선 verify 의 tree 도 닿은 것으로 센다. 수정자 라운드는 시작 tree 와 fixer-after-round-<NN>.tree 가 모두 기록돼 있을 때만 쌍이다 —
+# 지금 러너는 수정자 시작 tree 를 라운드별로 남기지 않으므로 그 라운드 뒤의 tree 는 닿지 않는다. 피처 범위 안이라는 사실은 근거가 아니다.
+baseline_role_trees_reach() { # tree
+  local target="$1" reached edges="" f a b grown
+  [ -f "$WORK_DIR/worker-baseline.tree" ] || return 1
+  reached="$(cat "$WORK_DIR/worker-baseline.tree")" || return 1
+  [ ! -f "$WORK_DIR/reviews/verify.history.jsonl" ] \
+    || reached="$reached"$'\n'"$(jq -r 'select(.ownership_established == true) | .tree // empty' "$WORK_DIR/reviews/verify.history.jsonl" 2>/dev/null || true)"
+  for f in "$WORK_DIR"/*-before.tree "$WORK_DIR"/units/*/*-before.tree; do
+    [ -f "$f" ] && [ -f "${f%-before.tree}-after.tree" ] || continue
+    edges="$edges$(cat "$f") $(cat "${f%-before.tree}-after.tree")"$'\n'
+  done
+  grown=1
+  while [ "$grown" = 1 ]; do
+    grown=0
+    while read -r a b; do
+      [ -n "$a" ] && [ -n "$b" ] || continue
+      grep -qxF "$a" <<< "$reached" || continue
+      grep -qxF "$b" <<< "$reached" && continue
+      reached="$reached"$'\n'"$b"; grown=1
+    done <<< "$edges"
+  done
+  grep -qxF "$target" <<< "$reached"
+}
+# 최종 검사 실패의 명령별 귀속(JSON 배열, 실패한 명령마다 하나). 근거는 baseline-notice.json·baseline-check.json 의 기록된 상태·신원, 명령별 종료 코드 기록,
+# 역할 호출 tree 로 정한 소유 여부뿐이다 — 로그 본문·경로·메시지는 읽지 않는다. 결과는 진단에만 쓴다(결과·재시도 수·게이트를 바꾸지 않는다).
+baseline_attribution() { # status-file ownership(true|false) ignored-digest|""
+  local status_file="$1" owned="$2" digest="$3" record="$WORK_DIR/baseline-check.json" rec=null env_key failed=() name line st
+  for name in test lint; do
+    line="$(grep -m1 "^exit $name " "$status_file" 2>/dev/null)" || continue
+    st="$(BOUNDED_TIMED_OUT=0 BOUNDED_GROUP_CLEANUP=not_applicable BOUNDED_EXIT_CODE="${line##* }" test_outcome_classify; echo "$TEST_OUTCOME")"
+    [ "$st" != FAIL ] || failed+=("$name")
+  done
+  [ ! -f "$record" ] || rec="$(jq -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else null end' "$record" 2>/dev/null)" || rec=null
+  [ -n "$rec" ] || rec=null
+  env_key="$(baseline_env_fingerprint)" || return 1
+  jq -nc --slurpfile n "$BASELINE_NOTICE" --argjson r "$rec" --argjson owned "$owned" --arg d "$digest" --arg ek "$env_key" '$ARGS.positional as $failed | $n[0] as $n
+    | [$failed[] as $k | ({test: "TEST_CMD", lint: "LINT_CMD"})[$k] as $var | ($n.commands[$k].status // null) as $bs
+       | (if ($n.applicable | not) then
+            {result: "UNKNOWN", why: "귀속 알 수 없음 — 적용할 워커 진입 기준선 기록이 없다(\($n.unchecked_reason // "기록이 워커 기준선 tree·지금 명령과 맞지 않는다"))"}
+          elif $bs == "FAIL" then
+            {result: "PRE_EXISTING", why: "워커 진입 기준선에서 이미 실패한 기존 실패다. 지금 실패가 같은지·악화됐는지·추가로 새로 생겼는지는 기록으로 확인할 수 없다(불확실). 면제하지 않는다 — 최종 검사는 그대로 통과해야 한다"}
+          elif $bs != "PASS" then
+            {result: "UNKNOWN", why: "귀속 알 수 없음 — 워커 진입 기준선 기록의 \($var) 결과가 \($bs // "없음")다(PASS·FAIL 아님)"}
+          elif ($r.env_key != $ek) or ($owned | not) then
+            {result: "EXTERNAL_UNCERTAIN", why: ("외부 변경 — " + ([(if $r.env_key != $ek then "환경 키(명령에 상속된 환경 변수의 sha256)가 기준선과 다르다(기준선 \(($r.env_key // "없음")[0:12]), 지금 \($ek[0:12]))" else empty end),
+                (if ($owned | not) then "검증한 tree 가 워커 기준선 tree 에서 기록된 역할 호출(워커·수정 턴)의 전후 tree 만으로 이어지지 않는다(기록된 역할 호출이 덮지 않은 변경)" else empty end)] | join("; "))
+                + ". 이 실패가 피처 때문인지 외부 변경 때문인지 불확실하다")}
+          elif ($r.ignored_digest == null) or $d == "" or ($r.ignored_digest != $d) then
+            {result: "IGNORED_CHANGED_UNCERTAIN", why: "ignored 입력(gitignore 된 파일)의 내용 digest 가 기준선과 다르거나 계산하지 못했다 — 귀속 불확실"}
+          else
+            {result: "NEW", why: "피처 변경 뒤 새로 관측한 실패 — 워커 진입 기준선에서 \($var) PASS, 같은 환경 키·ignored 입력, 검증한 tree 는 기록된 역할 호출만으로 이어진다. 기록 밖 환경·외부 입력은 확인하지 않았다"} end) as $a
+       | {command: $var, verify_status: "FAIL", baseline_status: $bs, result: $a.result, line: "[ATTRIBUTION] \($var) FAIL → \($a.result): \($a.why)"}]' \
+    --args ${failed[@]+"${failed[@]}"}
+}
 # DONE 뒤 사후 분석 보고서(선택 산출물): 없거나 실패해도 파이프라인 결과를 바꾸지 않으므로 누락은 경고로만 남긴다.
 post_run_report_ensure() { # 실패는 경고·진단으로만 — 종료 코드·run-state 를 바꾸지 않는다
   if ! declare -F post_run_report_write >/dev/null; then log "[WARN] 사후 분석 보고서 생략 — scripts/post-run-report.sh 없음(DONE 은 그대로)"; return 0; fi
   local err="$WORK_DIR/post-run-report.error.log" out
+  baseline_notice_write || { : > "$BASELINE_NOTICE" 2>/dev/null; log "[WARN] 기준선 고지($BASELINE_NOTICE)를 쓰지 못했다 — 사후 보고서는 고지를 확인할 수 없다고 적는다"; }
   if out="$(post_run_report_write 2>&1)"; then
     [ -z "$out" ] || log "$out"
   else
@@ -1002,6 +1139,7 @@ contract_feature_id_required() {
   [ -n "$CONTRACT_FEATURE_ID" ] || env_error "피처 id 를 알 수 없다 — 계약의 feature_id 를 대조하려면 --feature <id> 로 실행한다($WORK_DIR/feature.json 도 없다)"
 }
 runtime_artifact_verify "$SKILL_DIR/bin" || env_error "RUNTIME_ARTIFACT_INVALID: $RUNTIME_ARTIFACT_DETAIL — $(runtime_repair_hint)"
+. "$SKILL_DIR/scripts/lib/watch-register.sh" && watch_register_run || true
 contract_legacy_detected && stop_need_user LEGACY_FEATURE_CONTRACT "$ROOT/$WORK_DIR 에 구 Markdown 계약 문서(contract_legacy_detected 의 감지 목록)가 있고 계약 정본($CONTRACT_FILE)·초안($CONTRACT_DRAFT)이 없다 — 이 런타임은 구 피처를 이어 가지 않는다(자동 변환·승계 없음). 이전 런타임으로 끝내거나, --new 로 산출물을 archive 하고 request.txt + contract-draft.toon 으로 새로 시작한다"
 contract_rc=0; contract_pending_recover || contract_rc=$?
 case "$contract_rc" in
@@ -1048,7 +1186,8 @@ fi
 if [ "$SUPERSEDE_DOC_GAP" = 1 ]; then
   contract_rc=0; contract_doc_gap_supersede "$SUPERSEDE_DOC_GAP_TARGET" || contract_rc=$?
   case "$contract_rc" in
-    0) log "DOC_GAP_SUPERSEDED: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 DOC_GAP_SUPERSEDED "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
+    0) CONTRACT_CHANGE_DETAIL="$CONTRACT_CHANGE_DETAIL. $(contract_next_step)"
+       log "DOC_GAP_SUPERSEDED: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 DOC_GAP_SUPERSEDED "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
     1) echo "[FAIL] --supersede-doc-gap: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
     *) env_error "DOC_GAP 체크포인트 갱신 실패($DOC_GAP_RESUME)";;
   esac
@@ -1058,7 +1197,12 @@ if [ -n "$CONTRACT_CHANGE_APPLY" ]; then
   contract_rc=0; contract_change_apply "$CONTRACT_CHANGE_APPLY" || contract_rc=$?
   case "$contract_rc" in
     0) log "CONTRACT_CHANGE_APPLIED: 계획 $CONTRACT_CHANGE_APPLY — 정본 sha $(contract_file_sha "$CONTRACT_FILE" | cut -c1-12), 기록 $ROOT/$CONTRACT_CHANGE_DIR/applied/$CONTRACT_CHANGE_APPLY/ (모델 호출 0회)"
-       feature_result_block 0 CONTRACT_CHANGE_APPLIED "" "승인된 계획 $CONTRACT_CHANGE_APPLY 를 적용했다. 다음: 옵션 없는 일반 실행이 계획에 적힌 재합의·unit 재실행·리뷰를 기존 게이트로 진행한다"; exit 0;;
+       # 문구 필드만 바뀐 재실행 unit(DEC-011)은 일반 실행 전에 사용자가 영향 없음으로 확정하면 워커 없이 재검증으로 유지할 수 있다 — 승인 계획에 적힌 판정을 그대로 알린다
+       cc_text_only="$(jq -r '[.effects.units_rerun_fields[]? | select(.text_only) | .id] | join(", ")' "$CONTRACT_CHANGE_DIR/applied/$CONTRACT_CHANGE_APPLY/plan.json" 2>/dev/null || true)"
+       cc_next="승인된 계획 $CONTRACT_CHANGE_APPLY 를 적용했다. 다음: 옵션 없는 일반 실행이 계획에 적힌 재합의·unit 재실행·리뷰를 기존 게이트로 진행한다"
+       [ -z "$cc_text_only" ] || cc_next="$cc_next. 재실행 unit 가운데 문구 필드만 바뀐 unit($cc_text_only)은 워커 없이 유지할 수 있다: 일반 실행 전에 --contract-impact 가 보여 주는 답 템플릿(target_fingerprint 포함)으로 $ROOT/$UNIT_CONTRACT_IMPACT_FILE 을 쓰고 사용자가 영향 없다고 확정한 unit 을 unaffected_units 에 넣는다 — 그 unit 은 워커 없이 unit 검사·targeted test 를 다시 돌려 통과할 때만 완료를 유지하고, 넣지 않거나 실패하면 종전대로 워커로 다시 돈다"
+       cc_next="$cc_next. $(contract_next_step)"
+       feature_result_block 0 CONTRACT_CHANGE_APPLIED "" "$cc_next"; exit 0;;
     1) stop_need_user "${CONTRACT_CHANGE_REASON:-CONTRACT_CHANGE_PLAN_STALE}" "$CONTRACT_CHANGE_DETAIL";;
     3) stop_need_user CONTRACT_PREFLIGHT_ERROR "프로젝트 계약 preflight 를 끝까지 실행하지 못해 계획 $CONTRACT_CHANGE_APPLY 를 적용하지 않았다(정본·원장·요청 불변, 자동 원복 없음): $CONTRACT_CHANGE_DETAIL. 원인을 고친 뒤 같은 명령을 다시 실행";;
     *) env_error "계약 변경 적용 실패(계획 $CONTRACT_CHANGE_APPLY) — 기록 $ROOT/$CONTRACT_CHANGE_TXN 이 남았으면 다음 실행이 복구한다";;
@@ -1317,7 +1461,7 @@ require_worker_outcome_guard_resolved \
 # 워커·수정자·리뷰어를 부르지 않고 멈춘다(재실행하면 검사부터 다시). 통과하면 tree 에 묶인 user-acceptance.json 을 쓰고 USER_ACCEPTED_UNAPPROVED(DONE 아님)로 끝낸다.
 # unit 정적 검사·targeted test 는 다시 돌리지 않는다(기록에 NOT_RERUN 으로 남긴다). approved.fingerprint·리뷰 체크포인트는 쓰지 않는다.
 user_acceptance_run() {
-  local drift tree_before tree_after rv_rc risk ua_log ua_limit ua_detail
+  local drift tree_before tree_after rv_rc risk ua_log ua_limit ua_detail ua_status ua_digest="" ua_owned=false ua_attr ua_lines line
   drift="$(review_escalation_drift | paste -sd, -)"
   [ -z "$drift" ] || stop_need_user USER_ACCEPTANCE_STALE "사용자가 에스컬레이션 $(review_escalation_field '.escalation_id') 에 ACCEPT_CURRENT 로 답한 뒤 전제가 바뀌었다: $drift — 수용한 코드·계약이 아니다. 바뀐 것을 되돌리고 재실행하거나, 처음부터 다시 하려면 --new. 수용을 다른 코드로 옮기지 않는다(모델 0회)"
   tree_before="$(snapshot_worktree_tree)" || env_error "사용자 수용 검사 전 작업 트리 스냅샷 실패"
@@ -1332,15 +1476,31 @@ user_acceptance_run() {
   esac
   ua_log="$WORK_DIR/reviews/acceptance-verify-$(date '+%Y%m%d-%H%M%S').log"; [ ! -e "$ua_log" ] || ua_log="${ua_log%.log}-$$.log"
   ua_limit="${VERIFY_TIMEOUT_SEC:-3600}"
+  ua_status="${ua_log%.log}.status"
+  : > "$ua_status" || env_error "사용자 수용 검사 명령별 종료 코드 기록 파일 생성 실패: $ua_status"
+  baseline_notice_write || env_error "기준선 고지($BASELINE_NOTICE) 기록 실패"
+  log "$(baseline_notice_line)"
+  if jq -e '.applicable' "$BASELINE_NOTICE" >/dev/null; then
+    mkdir -p "$WORK_DIR/baseline-check" || env_error "기준선 작업 디렉터리 생성 실패"
+    ua_digest="$(baseline_ignored_digest)" || ua_digest=""
+  fi
   log "사용자 수용 최종 검사: $TEST_CMD → $LINT_CMD (합산 제한 ${ua_limit}s, 로그 $ua_log)"
   set +e
   bounded_group_run user-acceptance-verify "$ua_limit" 10 "${ua_log%.log}.timeout" "$ua_log" "$PWD" \
-    bash -c 'trap : TERM; bash -c "$1" && { echo "[$(date "+%F %T")] [feature-run] 린트: $2"; bash -c "$2"; }' verify "$TEST_CMD" "$LINT_CMD"
+    env "${BASELINE_ENV_UNSET_ARGS[@]}" bash -c 'trap : TERM; echo "start test" >> "$3"; bash -o pipefail -c "$1"; rc=$?; echo "exit test $rc" >> "$3"; [ "$rc" = 0 ] || exit "$rc"
+      echo "[$(date "+%F %T")] [feature-run] 린트: $2"; echo "start lint" >> "$3"; bash -o pipefail -c "$2"; rc=$?; echo "exit lint $rc" >> "$3"; exit "$rc"' verify "$TEST_CMD" "$LINT_CMD" "$ua_status"
   set -e
   test_outcome_classify
   tree_after="$(snapshot_worktree_tree)" || env_error "사용자 수용 검사 뒤 작업 트리 스냅샷 실패"
   ua_detail="로그 $ua_log, 결과 $TEST_OUTCOME(exit $BOUNDED_EXIT_CODE${TEST_OUTCOME_CAUSE:+, 원인 $TEST_OUTCOME_CAUSE}), 한도 ${ua_limit}s"
   [ "$tree_after" = "$tree_before" ] || stop_need_user USER_ACCEPTANCE_VERIFY_FAILED "사용자 수용 최종 검사가 작업 트리를 바꿨다(${tree_before:0:12} → ${tree_after:0:12}) — 검사한 코드와 수용한 코드가 같다고 할 수 없다. 변경은 되돌리지 않았다. 원인(자동 포맷·생성 파일)을 확인하고 정리한 뒤 재실행. $ua_detail"
+  if [ "$TEST_OUTCOME" = FAIL ]; then
+    ! baseline_role_trees_reach "$tree_before" || ua_owned=true
+    ua_attr="$(baseline_attribution "$ua_status" "$ua_owned" "$ua_digest")" || env_error "사용자 수용 검사 실패의 기준선 귀속 계산 실패"
+    ua_lines="$(jq -r '.[].line' <<< "$ua_attr")"
+    while IFS= read -r line; do log "$line"; done <<< "$ua_lines"
+    ua_detail="$ua_detail. 명령별 귀속(진단 — 결과를 바꾸지 않는다): $(paste -sd' ' - <<< "$ua_lines")"
+  fi
   [ "$TEST_OUTCOME" = PASS ] || stop_need_user USER_ACCEPTANCE_VERIFY_FAILED "사용자 수용 뒤 최종 검사(TEST_CMD+LINT_CMD)가 통과하지 않았다 — $ua_detail. 수용 경로는 수정 턴을 만들지 않는다(워커·수정자·리뷰어 0회). 환경 원인이면 해소하고 재실행(검사부터 다시). 코드를 고쳐야 하면 수용 대신 FIX 경로가 필요하다 — 이 피처를 처음부터 다시 하거나(--new) 사용자에게 결정을 받는다"
   jq -n --argjson v "$USER_ACCEPTANCE_VERSION" --slurpfile e "$REVIEW_ESCALATION" --arg tree "$tree_after" --arg risk "$risk" \
      --arg tl "$TEST_OUTCOME" --argjson rc "$BOUNDED_EXIT_CODE" --arg log "$ua_log" --arg test_cmd "$TEST_CMD" --arg lint_cmd "$LINT_CMD" --arg now "$(date '+%FT%T%z')" \
@@ -1468,7 +1628,8 @@ check_settings_gate() {
   for name in UNIT_CHECK FAST_CHECK RISK_VERIFY; do
     if check_configured_by_name "$name"; then summary="$summary $name=ENABLED"; else summary="$summary $name=SKIPPED"; fi
   done
-  log "[CHECKS]$summary TEST=ENABLED LINT=ENABLED | REQUIRED_CHECKS=${REQUIRED_CHECKS:-(없음)}"
+  if [ "${BASELINE_CHECK:-1}" = 0 ]; then summary="$summary TEST=ENABLED LINT=ENABLED BASELINE=OFF"; else summary="$summary TEST=ENABLED LINT=ENABLED BASELINE=ENABLED"; fi
+  log "[CHECKS]$summary | REQUIRED_CHECKS=${REQUIRED_CHECKS:-(없음)}"
   for name in ${REQUIRED_CHECKS:-}; do
     case "$name" in
       UNIT_CHECK|FAST_CHECK|RISK_VERIFY) check_configured_by_name "$name" || missing="$missing ${name}_CMD" ;;
@@ -1587,46 +1748,98 @@ consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자
     || log "$1 단계: 사용자 수리(USER_RESOLVED, $(user_escalation_field "$1" '.reason'), blocker $(user_escalation_field "$1" '[.issues[].id] | join(",")')) — 검증자 PASS 아님, $(user_escalation_file "$1")"
 }
 
-# ---------- 기준선 사전 검사(선택 — config.sh BASELINE_CHECK=1) — 첫 유료 호출 전, 모델 0회 ----------
-# 워커가 코드를 바꾸기 전의 tree 에서 TEST_CMD→LINT_CMD 를 정상 verify 와 같은 실행기·한도로 한 번 돌린다. 이미 실패하는 테스트·도구 누락·검사가 만드는 부산물을
-# 구현 실패와 섞이기 전에 드러내고, 유료 호출 전에 멈춘다. 결과는 tree 에 결속해 baseline-check.json 에 남기고, 같은 tree 의 PASS 기록이 있으면 다시 돌리지 않는다.
-# 작업 트리를 고치거나 되돌리지 않는다(부산물도 그대로 두고 경로만 보인다).
-baseline_check_run() {
-  local tree_before tree_after bc_log limit detail changed
-  tree_before="$(snapshot_worktree_tree)" || env_error "기준선 사전 검사 전 작업 트리 스냅샷 실패"
-  if [ -f "$WORK_DIR/baseline-check.json" ] && jq -e --arg t "$tree_before" --arg tc "$TEST_CMD" --arg lc "$LINT_CMD" \
-       '.status == "PASS" and .tree == $t and .test_cmd == $tc and .lint_cmd == $lc' "$WORK_DIR/baseline-check.json" >/dev/null 2>&1; then
+# ---------- 기준선 사전 검사(기본 켜짐 — config.sh BASELINE_CHECK=0 이면 끔) — 첫 유료 호출 전·워커 진입 때, 모델 0회 ----------
+# 워커가 코드를 바꾸기 전의 tree 에서 TEST_CMD 와 LINT_CMD 를 한 한도 안에서 따로 돌리고(TEST_CMD 가 실패해도 LINT_CMD 를 돌린다) 명령마다 결과를 baseline-check.json 에 남긴다.
+# 이미 실패하는 검사·도구 누락·검사가 만드는 부산물(작업 트리·index 변경)을 구현 실패와 섞이기 전에 드러내고, 유료 호출 전에 멈춘다. 작업 트리·index·설정을 고치거나 되돌리지 않는다.
+# 워커 진입 전(EARLY)에는 tree·index·두 명령·환경 키·ignored 입력 digest 가 모두 같은 PASS 기록만 재사용한다. worktree 밖 입력(설치된 도구 등)은 확인할 수 없으므로
+# 워커 진입(WORKER_ENTRY)에서는 재사용 없이 늘 다시 돌고, 그 기록이 워커 진입·귀속 판단의 근거다.
+baseline_check_run() { # phase(EARLY|WORKER_ENTRY) tree — 그 tree 에서 기준선을 돌린다(EARLY 는 같은 신원의 PASS 기록이 있으면 건너뛴다). PASS 가 아니면 멈춘다
+  local phase="$1" tree_before="$2" record="$WORK_DIR/baseline-check.json" env_key digest digest_note tree_after index_before index_after
+  local bc_log status_file limit run_outcome run_cause last="" name var cmd line rc st cause test_json="" lint_json="" cmd_json status detail changed cmd_lines="" failed=""
+  mkdir -p "$WORK_DIR/baseline-check" || env_error "기준선 사전 검사 로그 디렉터리 생성 실패"
+  env_key="$(baseline_env_fingerprint)" || env_error "기준선 사전 검사 환경 키 계산 실패"
+  if digest="$(baseline_ignored_digest)"; then
+    digest_note="worktree 의 ignored 파일($WORK_DIR 제외) 종류·경로·내용 digest"
+  else
+    digest_note="ignored 입력 digest 를 계산하지 못했다($digest) — 이 기록은 재사용하지 않는다"; digest=""
+  fi
+  index_before="$(compute_index_fingerprint)" || env_error "기준선 사전 검사 전 index 지문 계산 실패"
+  if [ "$phase" = EARLY ] && [ -n "$digest" ] && [ -f "$record" ] \
+     && jq -e --argjson v "$BASELINE_RECORD_VERSION" --arg t "$tree_before" --arg tc "$TEST_CMD" --arg lc "$LINT_CMD" --arg ek "$env_key" --arg d "$digest" --arg ib "$index_before" \
+          '.version == $v and .status == "PASS" and .tree == $t and .commands.test.command == $tc and .commands.lint.command == $lc and .env_key == $ek and .ignored_digest == $d and .index_before == $ib and .index_after == $ib' \
+          "$record" >/dev/null 2>&1; then
+    log "기준선 사전 검사 생략 — tree·index·TEST_CMD·LINT_CMD·환경 키·ignored 입력이 모두 같은 PASS 기록이 있다($record). 워커 진입 때 다시 돈다"
     return 0
   fi
-  mkdir -p "$WORK_DIR/baseline-check" || env_error "기준선 사전 검사 로그 디렉터리 생성 실패"
   bc_log="$WORK_DIR/baseline-check/$(date '+%Y%m%d-%H%M%S').log"; [ ! -e "$bc_log" ] || bc_log="${bc_log%.log}-$$.log"
+  status_file="${bc_log%.log}.status"
+  : > "$status_file" || env_error "기준선 사전 검사 상태 파일 생성 실패: $status_file"
   limit="${VERIFY_TIMEOUT_SEC:-3600}"
-  log "기준선 사전 검사(BASELINE_CHECK=1, 모델 0회): $TEST_CMD → $LINT_CMD (tree ${tree_before:0:12}, 한도 ${limit}s, 로그 $bc_log)"
+  log "기준선 사전 검사($phase, 모델 0회): TEST_CMD=$TEST_CMD · LINT_CMD=$LINT_CMD (tree ${tree_before:0:12}, 합산 한도 ${limit}s, 로그 $bc_log)"
+  # 두 명령은 위치 인자로 넘겨 다시 인용하지 않는다. 감싸는 셸은 TERM 을 미뤄 안쪽 명령이 정리를 마칠 때까지 그룹 리더로 남고, TERM 을 받았으면 LINT_CMD 를 시작하지 않는다
   set +e
   bounded_group_run baseline-check "$limit" 10 "${bc_log%.log}.timeout" "$bc_log" "$PWD" \
-    bash -c 'trap : TERM; bash -c "$1" && { echo "[$(date "+%F %T")] [feature-run] 린트: $2"; bash -c "$2"; }' baseline "$TEST_CMD" "$LINT_CMD"
+    env "${BASELINE_ENV_UNSET_ARGS[@]}" bash -c 'trap "stop=1" TERM; stop=0
+      echo "start test" >> "$3"; bash -o pipefail -c "$1"; rc=$?; echo "exit test $rc" >> "$3"
+      [ "$stop" = 0 ] || exit "$rc"
+      echo "[$(date "+%F %T")] [feature-run] 린트: $2"; echo "start lint" >> "$3"; bash -o pipefail -c "$2"; lrc=$?; echo "exit lint $lrc" >> "$3"
+      [ "$rc" = 0 ] || exit "$rc"; exit "$lrc"' baseline "$TEST_CMD" "$LINT_CMD" "$status_file"
   set -e
-  test_outcome_classify
+  test_outcome_classify; run_outcome="$TEST_OUTCOME"; run_cause="$TEST_OUTCOME_CAUSE"
+  ! grep -qx 'start test' "$status_file" || last=test
+  ! grep -qx 'start lint' "$status_file" || last=lint
+  for name in test lint; do
+    case "$name" in test) var=TEST_CMD; cmd="$TEST_CMD";; lint) var=LINT_CMD; cmd="$LINT_CMD";; esac
+    if ! grep -qx "start $name" "$status_file"; then st=NOT_RUN; cause=not_started; rc=null
+    elif line="$(grep -m1 "^exit $name " "$status_file")"; then
+      rc="${line##* }"
+      BOUNDED_TIMED_OUT=0 BOUNDED_GROUP_CLEANUP=not_applicable BOUNDED_EXIT_CODE="$rc" test_outcome_classify
+      st="$TEST_OUTCOME"; cause="$TEST_OUTCOME_CAUSE"
+    else st=TIMEOUT; cause=no_exit_recorded; rc=null
+    fi
+    # 한도 실행의 결과가 기록된 종료 코드보다 앞선다 — 감시자가 끝냈으면 마지막으로 시작한 명령은 무엇을 기록했든 TIMEOUT 이다
+    if [ "$run_outcome" = TIMEOUT ] && [ "$run_cause" = watchdog ] && [ "$name" = "$last" ]; then st=TIMEOUT; cause=watchdog; fi
+    cmd_json="$(jq -nc --arg command "$cmd" --arg status "$st" --arg cause "$cause" --argjson rc "$rc" \
+      '{command:$command, status:$status, cause:(if $cause == "" then null else $cause end), exit_code:$rc}')" || env_error "기준선 사전 검사 명령 기록 생성 실패"
+    case "$name" in test) test_json="$cmd_json";; lint) lint_json="$cmd_json";; esac
+    cmd_lines="$cmd_lines${cmd_lines:+, }$var $st(exit $rc${cause:+, 원인 $cause})"
+    [ "$st" != FAIL ] || failed="$failed $var"
+  done
   tree_after="$(snapshot_worktree_tree)" || env_error "기준선 사전 검사 뒤 작업 트리 스냅샷 실패"
-  jq -n --arg tree "$tree_before" --arg after "$tree_after" --arg status "$TEST_OUTCOME" --arg cause "$TEST_OUTCOME_CAUSE" --argjson rc "$BOUNDED_EXIT_CODE" \
-     --arg log "$bc_log" --arg test_cmd "$TEST_CMD" --arg lint_cmd "$LINT_CMD" --argjson limit "$limit" --arg now "$(date '+%FT%T%z')" \
-    '{status:(if $after != $tree then "BYPRODUCT" else $status end), test_status:$status, cause:(if $cause == "" then null else $cause end), exit_code:$rc,
-      tree:$tree, tree_after:$after, log:$log, test_cmd:$test_cmd, lint_cmd:$lint_cmd, timeout_sec:$limit, checked_at:$now}' \
-    > "$WORK_DIR/baseline-check.json.tmp" && mv "$WORK_DIR/baseline-check.json.tmp" "$WORK_DIR/baseline-check.json" || env_error "기준선 사전 검사 기록 저장 실패"
-  detail="로그 $bc_log, 결과 $TEST_OUTCOME(exit $BOUNDED_EXIT_CODE${TEST_OUTCOME_CAUSE:+, 원인 $TEST_OUTCOME_CAUSE}), 한도 ${limit}s. 모델은 아직 한 번도 부르지 않았다"
-  if [ "$tree_after" != "$tree_before" ]; then
-    changed="$(git diff-tree -r --name-status --no-renames "$tree_before" "$tree_after" | head -20 | paste -sd';' -)"
-    stop_need_user BASELINE_CHECK_BYPRODUCT "기준선 사전 검사(TEST_CMD+LINT_CMD)가 작업 트리를 바꿨다(${tree_before:0:12} → ${tree_after:0:12}: $changed) — 검사 부산물이 gitignore 되지 않으면 워커 변경·범위 검사와 섞인다. 되돌리지 않았다. 부산물을 gitignore 하거나 검사가 쓰지 않게 고친 뒤 정리하고 재실행. $detail"
+  index_after="$(compute_index_fingerprint)" || env_error "기준선 사전 검사 뒤 index 지문 계산 실패"
+  if [ "$tree_after" != "$tree_before" ] || [ "$index_after" != "$index_before" ]; then status=BYPRODUCT
+  elif [ "$run_cause" != watchdog ] && [ "$(jq -r .status <<< "$test_json")" = PASS ] && [ "$(jq -r .status <<< "$lint_json")" = PASS ]; then status=PASS
+  elif [ "$run_cause" = watchdog ] || jq -e --argjson t "$test_json" --argjson l "$lint_json" -n '[$t.status, $l.status] | any(. == "TIMEOUT" or . == "INCONCLUSIVE" or . == "NOT_RUN")' >/dev/null; then status=INCONCLUSIVE
+  else status=FAIL
   fi
-  case "$TEST_OUTCOME" in
-    PASS) log "기준선 사전 검사 PASS — 기록 $WORK_DIR/baseline-check.json"; return 0;;
-    FAIL) stop_need_user BASELINE_CHECK_FAILED "워커가 코드를 바꾸기 전의 기준선에서 이미 TEST_CMD/LINT_CMD 가 실패한다 — 이 상태로 진행하면 기존 실패가 구현 실패·수정 턴으로 섞인다. $detail. 기존 실패를 정리하거나(사용자 결정) 이 검사를 끄고(BASELINE_CHECK=0) 재실행";;
-    *) stop_need_user BASELINE_CHECK_INCONCLUSIVE "기준선 사전 검사를 끝까지 돌리지 못했다($TEST_OUTCOME) — 도구·의존성·설정 누락이나 시간 한도 같은 환경 문제로 보인다(피처 worktree 의 gitignore 입력은 복사되지 않는다). $detail. 환경을 고친 뒤 재실행";;
+  jq -n --argjson v "$BASELINE_RECORD_VERSION" --arg status "$status" --arg phase "$phase" --argjson pid "$$" --argjson test "$test_json" --argjson lint "$lint_json" \
+     --argjson timed_out "$([ "$BOUNDED_TIMED_OUT" = 1 ] && echo true || echo false)" --arg gc "$BOUNDED_GROUP_CLEANUP" --arg tree "$tree_before" --arg after "$tree_after" \
+     --arg ib "$index_before" --arg ia "$index_after" --arg ek "$env_key" --arg d "$digest" --arg dn "$digest_note" \
+     --arg unverified "설치된 도구·시스템 상태 같은 worktree 밖 입력은 확인하지 않았다(상속된 환경 변수는 env_key 로 묶는다) — 워커 진입 때 다시 검사한다" \
+     --arg log "$bc_log" --argjson limit "$limit" --arg now "$(date '+%FT%T%z')" \
+    '{version:$v, status:$status, phase:$phase, runner_pid:$pid, commands:{test:$test, lint:$lint}, timed_out:$timed_out, group_cleanup:$gc,
+      tree:$tree, tree_after:$after, index_before:$ib, index_after:$ia, env_key:$ek, ignored_digest:(if $d == "" then null else $d end), ignored_digest_note:$dn,
+      unverified:$unverified, log:$log, timeout_sec:$limit, checked_at:$now}' \
+    > "$record.tmp" && mv "$record.tmp" "$record" || env_error "기준선 사전 검사 기록 저장 실패"
+  detail="명령별 결과: $cmd_lines. 로그 $bc_log, 기록 $record(단계 $phase), 합산 한도 ${limit}s. 모델은 아직 한 번도 부르지 않았다"
+  if [ "$status" = BYPRODUCT ]; then
+    changed=""
+    [ "$tree_after" = "$tree_before" ] || changed="작업 트리 ${tree_before:0:12} → ${tree_after:0:12}: $(git diff-tree -r --name-status --no-renames "$tree_before" "$tree_after" | head -20 | paste -sd';' -)"
+    [ "$index_after" = "$index_before" ] || changed="${changed:+$changed / }git index 변경(스테이지된 내용·모드 또는 인덱스 플래그가 검사 전과 다름)"
+    stop_need_user BASELINE_CHECK_BYPRODUCT "기준선 사전 검사(TEST_CMD·LINT_CMD)가 작업 트리나 index 를 바꿨다($changed) — 검사 부산물이 gitignore 되지 않으면 워커 변경·범위 검사와 섞인다. 되돌리지 않았다. 부산물을 gitignore 하거나 검사가 쓰지 않게 고친 뒤 작업 트리·index 를 정리하고 재실행. $detail"
+  fi
+  case "$status" in
+    PASS) log "기준선 사전 검사 PASS($phase) — $cmd_lines, 기록 $record"; return 0;;
+    FAIL) stop_need_user BASELINE_CHECK_FAILED "워커가 코드를 바꾸기 전의 기준선에서 이미 실패하는 검사:$failed — 이 상태로 진행하면 기존 실패가 구현 실패·수정 턴으로 섞인다. $detail. 아무것도 바꾸지 않았다(범위 확장·원복·통과 처리 없음). 선택지: ① 워커 전에 피처 worktree 에서 실패를 고친다 — 다음 실행이 새 tree 를 다시 검사하고 그 수정은 피처 diff 에 들어간다 ② 그 수정을 합의 전에 정상 계약 절차로 계약 범위에 넣는다 ③ 최종 verify 는 그대로 통과해야 함을 알고 BASELINE_CHECK=0 으로 이 검사를 끈다";;
+    *) stop_need_user BASELINE_CHECK_INCONCLUSIVE "기준선 사전 검사를 끝까지 돌리지 못했다(통과로 세지 않음) — 도구·의존성·설정 누락이나 시간 한도 같은 환경 문제로 보인다(피처 worktree 의 gitignore 입력은 복사되지 않는다). $detail. 환경을 고친 뒤 재실행";;
   esac
 }
 
-if [ "${BASELINE_CHECK:-0}" = 1 ] && [ ! -f "$WORK_DIR/worker-baseline.tree" ]; then
-  case "$STAGE" in design|impl|worker) baseline_check_run;; esac
+if [ "${BASELINE_CHECK:-1}" != 0 ] && [ ! -f "$WORK_DIR/worker-baseline.tree" ]; then
+  case "$STAGE" in
+    design|impl) baseline_tree="$(snapshot_worktree_tree)" || env_error "기준선 사전 검사 전 작업 트리 스냅샷 실패"
+                 baseline_check_run EARLY "$baseline_tree";;
+  esac
 fi
 # ---------- 상태 기계 ----------
 while :; do
@@ -1710,8 +1923,11 @@ while :; do
       # 워커 진입 직전 작업 트리를 기준선으로 한 번만 기록한다(같은 피처 동안 재사용, --new 가 아카이브).
       # 리뷰 diff 는 HEAD 가 아니라 이 기준선 대비다 — 피처 이전의 미커밋 변경을 이번 작업으로 오인하지 않는다.
       # 이 기준선은 '시점'의 증거이지 변경 '소유자'의 증거가 아니다 — 기준선 이후 변경을 근거로 원복하지 않는다(범위 밖 변경은 보존 후 중단).
+      # 기준선 사전 검사가 켜져 있으면 이 tree 에서 재사용 없이 다시 돌리고, PASS 뒤에만 기준선을 기록한다(그 밖의 결과는 워커 호출 전에 멈추고 기준선을 남기지 않는다)
       if [ ! -f "$WORK_DIR/worker-baseline.tree" ]; then
-        snapshot_worktree_tree > "$WORK_DIR/worker-baseline.tree.tmp" && mv "$WORK_DIR/worker-baseline.tree.tmp" "$WORK_DIR/worker-baseline.tree" \
+        entry_tree="$(snapshot_worktree_tree)" || env_error "워커 진입 기준선 tree 계산 실패"
+        [ "${BASELINE_CHECK:-1}" = 0 ] || baseline_check_run WORKER_ENTRY "$entry_tree"
+        printf '%s\n' "$entry_tree" > "$WORK_DIR/worker-baseline.tree.tmp" && mv "$WORK_DIR/worker-baseline.tree.tmp" "$WORK_DIR/worker-baseline.tree" \
           || env_error "워커 진입 기준선 tree 기록 실패"
         log "워커 진입 기준선 tree: $(cat "$WORK_DIR/worker-baseline.tree")"
       fi
@@ -2025,19 +2241,36 @@ while :; do
       test_log="$WORK_DIR/reviews/verify-$verify_stamp.log"
       while [ -e "$test_log" ]; do verify_dup=$((verify_dup + 1)); test_log="$WORK_DIR/reviews/verify-$verify_stamp-$verify_dup.log"; done
       verify_limit="${VERIFY_TIMEOUT_SEC:-3600}"
+      # 기준선 고지(baseline-notice.json)를 이 실행 앞에서 정하고 한 줄로 남긴다. 검증하는 tree 와 ignored 입력 digest(적용할 기준선이 있을 때만)는 명령보다 먼저 찍는다 — 귀속의 입력 신원이다
+      verify_status_file="${test_log%.log}.status"; verify_digest=""; verify_owned=false; verify_attr='[]'
+      : > "$verify_status_file" || env_error "최종 검증 명령별 종료 코드 기록 파일 생성 실패: $verify_status_file"
+      baseline_notice_write || env_error "기준선 고지($BASELINE_NOTICE) 기록 실패"
+      log "$(baseline_notice_line)"
+      verify_tree="$(snapshot_worktree_tree)" || env_error "최종 검증 전 작업 트리 스냅샷 실패"
+      if jq -e '.applicable' "$BASELINE_NOTICE" >/dev/null; then
+        mkdir -p "$WORK_DIR/baseline-check" || env_error "기준선 작업 디렉터리 생성 실패"
+        verify_digest="$(baseline_ignored_digest)" || verify_digest=""
+      fi
       log "전체 테스트: $TEST_CMD (TEST_CMD+LINT_CMD 합산 제한 ${verify_limit}s)"
       verify_t0=$SECONDS
       # TEST_CMD 와 그 성공 뒤 LINT_CMD 를 한 번의 한도 실행(자기 프로세스 그룹)으로 감싼다 — 두 명령 문자열은 위치 인자로 넘겨 다시 인용하지 않는다.
-      # 감싸는 셸은 TERM 을 미뤄(trap :) 안쪽 명령이 정리를 마치고 끝날 때까지 그룹 리더로 남는다(유예 동안 기다린다).
+      # 감싸는 셸은 TERM 을 미뤄(trap :) 안쪽 명령이 정리를 마치고 끝날 때까지 그룹 리더로 남는다(유예 동안 기다린다). 시작한 명령의 종료 코드는 로그 옆 .status 에 남는다
       set +e
       bounded_group_run verify "$verify_limit" 10 "${test_log%.log}.timeout" "$test_log" "$PWD" \
-        bash -c 'trap : TERM; bash -c "$1" && { echo "[$(date "+%F %T")] [feature-run] 린트: $2"; bash -c "$2"; }' verify "$TEST_CMD" "$LINT_CMD"
+        env "${BASELINE_ENV_UNSET_ARGS[@]}" bash -c 'trap : TERM; echo "start test" >> "$3"; bash -o pipefail -c "$1"; rc=$?; echo "exit test $rc" >> "$3"; [ "$rc" = 0 ] || exit "$rc"
+          echo "[$(date "+%F %T")] [feature-run] 린트: $2"; echo "start lint" >> "$3"; bash -o pipefail -c "$2"; rc=$?; echo "exit lint $rc" >> "$3"; exit "$rc"' verify "$TEST_CMD" "$LINT_CMD" "$verify_status_file"
       set -e
       test_outcome_classify; rc="$BOUNDED_EXIT_CODE"
+      ! baseline_role_trees_reach "$verify_tree" || verify_owned=true
+      if [ "$TEST_OUTCOME" = FAIL ]; then
+        verify_attr="$(baseline_attribution "$verify_status_file" "$verify_owned" "$verify_digest")" || env_error "최종 검증 실패의 기준선 귀속 계산 실패"
+      fi
       # 실행 기록(append-only 증거 — 재개 판정에 쓰지 않는다): DONE 뒤 분석이 최종 검증 실패·재시도 횟수를 센다
       jq -nc --argjson rc "$rc" --arg log "$test_log" --argjson d "$((SECONDS - verify_t0))" --arg now "$(date '+%FT%T%z')" \
         --arg st "$TEST_OUTCOME" --argjson lim "$verify_limit" --arg cause "$TEST_OUTCOME_CAUSE" --arg gc "$BOUNDED_GROUP_CLEANUP" \
-        '{status:$st, exit_code:$rc, log:$log, duration_sec:$d, at:$now, timeout_sec:$lim, cause:(if $cause=="" then null else $cause end), group_cleanup:$gc}' >> "$WORK_DIR/reviews/verify.history.jsonl" \
+        --arg tree "$verify_tree" --argjson owned "$verify_owned" --slurpfile notice "$BASELINE_NOTICE" --argjson attr "$verify_attr" \
+        '{status:$st, exit_code:$rc, log:$log, duration_sec:$d, at:$now, timeout_sec:$lim, cause:(if $cause=="" then null else $cause end), group_cleanup:$gc,
+          tree:$tree, ownership_established:$owned, baseline:$notice[0], attribution:$attr}' >> "$WORK_DIR/reviews/verify.history.jsonl" \
         || env_error "최종 검증 실행 기록 저장 실패"
       # 시간 초과·불명 종료는 코드 위반이 아니다 — 워커·리뷰어를 부르지 않고 수정 한도도 쓰지 않은 채 사용자에게 돌려준다(review 로 돌아가지 않는다)
       verify_stop_detail="최종 verify — 로그 $test_log, 한도 ${verify_limit}s(TEST_CMD+LINT_CMD 합산), 원인 $TEST_OUTCOME_CAUSE, exit $rc, 그룹 정리 $BOUNDED_GROUP_CLEANUP. 워커·리뷰어 호출 없음, 수정 한도 차감 없음(test_retries=$TEST_RETRIES). 멈춘 원인을 확인한 뒤 같은 명령으로 재실행하면 승인 지문이 유효할 때 모델 재호출 없이 verify 부터 다시 돈다(한도는 VERIFY_TIMEOUT_SEC)"
@@ -2048,26 +2281,28 @@ while :; do
       esac
       if [ $rc -ne 0 ]; then
         log "테스트/린트 실패 (exit $rc) — $test_log"; tail -30 "$test_log"
-        [ "$TEST_RETRIES" -ge "$MAX_TEST_RETRIES" ] && stop_need_user TEST_RETRIES_EXHAUSTED "테스트 실패 $((TEST_RETRIES + 1))회 — $test_log"
+        # 명령별 귀속은 진단이다 — 아래 재시도 한도·다음 단계는 귀속과 무관하게 종전대로다
+        verify_attr_lines="$(jq -r '.[].line' <<< "$verify_attr")"
+        while IFS= read -r verify_attr_line; do [ -z "$verify_attr_line" ] || log "$verify_attr_line"; done <<< "$verify_attr_lines"
+        [ "$TEST_RETRIES" -ge "$MAX_TEST_RETRIES" ] && stop_need_user TEST_RETRIES_EXHAUSTED "테스트 실패 $((TEST_RETRIES + 1))회 — $test_log. 명령별 귀속(진단 — 결과를 바꾸지 않는다): $(paste -sd' ' - <<< "$verify_attr_lines")"
         TEST_RETRIES=$((TEST_RETRIES + 1))
         write_state verify RUNNING "" "worker-fix $TEST_RETRIES/$MAX_TEST_RETRIES"
         # 후속 경계 세션 교체 판단: TEST/LINT 가 작업 트리를 바꿀 수 있으므로 승인 지문을 이 자리에서 다시 확인한다(worker_rotation_followup_boundary)
         ensure_feature_worker_session
         worker_rotation_followup_boundary verify-fix
-        # 실패 출력 요약(판정 아님): 요약에 실패 위치 줄이 있으면 요약 + 원본 경로 묶음, 아니면 종전대로 원본. verify.history.jsonl 의 log 는 원본 그대로
-        verify_fix_log="$test_log"; CHECK_DIGEST=""
+        # 진단 묶음은 실행 기록이 있으면 늘 만든다(귀속 줄을 싣는다). 출력 요약(판정 아님)은 실패 위치 줄이 있을 때만 요약 절로, 아니면 원본 출력 절로 싣는다. verify.history.jsonl 의 log 는 원본 그대로
+        verify_fix_log="${test_log%.log}.diag.log"; CHECK_DIGEST=""
         jq -nc --argjson rc "$rc" '{status:"FAIL", kind:"final-test", exit_code:$rc, timed_out:false}' > "$test_log.record.json" \
           && check_digest_write "$test_log" "$test_log.record.json" final-test \
-          || log "[WARN] 최종 테스트·린트 출력 요약을 만들지 못했다 — 원본 로그로 진행: $test_log"
-        if [ -n "$CHECK_DIGEST" ] && check_digest_failure_located "$CHECK_DIGEST"; then
-          verify_fix_log="${test_log%.log}.diag.log"
-          { echo "[VERIFY DIAGNOSTICS] Diagnostic bundle built by the runner. After review approval, the full test and lint failed (TEST_CMD then LINT_CMD, same log)."
-            echo "Run: TEST_CMD=$TEST_CMD / LINT_CMD=$LINT_CMD = FAIL (exit $rc) — raw output: $test_log"
-            ! check_plan_enabled || echo "Check plan (which checks run when · declared rule paths): $WORK_DIR/check-plan.json — look at it only when needed."
-            echo
-            check_digest_section "$test_log" "$CHECK_DIGEST" || :
-          } > "$verify_fix_log.tmp" && mv "$verify_fix_log.tmp" "$verify_fix_log" || env_error "최종 검증 진단 묶음 기록 실패: $verify_fix_log"
-        fi
+          || log "[WARN] 최종 테스트·린트 출력 요약을 만들지 못했다 — 원본 출력으로 진행: $test_log"
+        { echo "[VERIFY DIAGNOSTICS] Diagnostic bundle built by the runner. After review approval, the full test and lint failed (TEST_CMD then LINT_CMD, same log)."
+          echo "Run: TEST_CMD=$TEST_CMD / LINT_CMD=$LINT_CMD = FAIL (exit $rc) — raw output: $test_log"
+          echo "Baseline attribution per failing command (runner diagnostics from recorded statuses and identities only — not a verdict; the fix must still make TEST_CMD and LINT_CMD pass):"
+          printf '%s\n' "$verify_attr_lines"
+          ! check_plan_enabled || echo "Check plan (which checks run when · declared rule paths): $WORK_DIR/check-plan.json — look at it only when needed."
+          echo
+          check_digest_section "$test_log" "$CHECK_DIGEST" || :
+        } > "$verify_fix_log.tmp" && mv "$verify_fix_log.tmp" "$verify_fix_log" || env_error "최종 검증 진단 묶음 기록 실패: $verify_fix_log"
         TEST_LOG="$verify_fix_log" WORKER_CALL_REASON=verify_fix_test NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
         STAGE=review; continue   # 워커 수정 후 기존 승인은 무효 → 재리뷰 필수
       fi

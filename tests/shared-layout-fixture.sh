@@ -80,7 +80,7 @@ shared_layout_project() { # dir version-dir
     && cat "$template/worker_guard.sh" > "$1/.codex/hooks/worker_guard.sh" \
     && cat "$template/pre_bash_guard.sh" > "$1/.claude/hooks/pre_bash_guard.sh" && chmod 755 "$1/.claude/hooks/pre_bash_guard.sh" \
     && shared_layout_delegators "$1" "$2" || return 1
-  for pair in TEST_CMD=true LINT_CMD=true CLAUDE_BACKEND=legacy_cli CODEX_BACKEND=legacy_exec; do
+  for pair in TEST_CMD=true LINT_CMD=true CLAUDE_BACKEND=legacy_cli CODEX_BACKEND=legacy_exec BASELINE_CHECK=0; do
     config_fixture_set "$config" "${pair%%=*}" "${pair#*=}" || return 1
   done
   printf '.agent-work/\n' > "$1/.gitignore" && echo base > "$1/base.txt" \
