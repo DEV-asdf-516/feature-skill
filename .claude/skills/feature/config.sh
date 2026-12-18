@@ -114,8 +114,8 @@ WORK_DIR=".agent-work"
 # --- 프로젝트 명령 (저장소 루트에서 실행 기준, 프로젝트에 맞게 교체) ---
 # 예: Gradle "./gradlew test" / pytest "venv/bin/pytest tests -q" / npm "npm test"
 # 검사 명령 문자열(TEST_CMD·LINT_CMD·UNIT_CHECK_CMD·FAST_CHECK_CMD·RISK_VERIFY_CMD·CONTRACT_PREFLIGHT_CMD)은 bash -o pipefail -c 로 실행된다 — 파이프 앞 단계의 실패가 뒤쪽 필터(tail·head)의 성공에 가려지지 않는다.
-TEST_CMD="bash tests/run-smokes.sh"
-LINT_CMD="git ls-files -z '*.sh' | xargs -0 -n1 bash -n"
+TEST_CMD="CHANGE_ME"
+LINT_CMD="CHANGE_ME"
 # 복잡도·중복·dead code 같은 정적 분석은 LINT_CMD 안에 프로젝트 도구로 구성한다(eslint/sonar, radon, detekt, clippy, knip, jscpd…).
 # 스킬은 언어 독립이므로 자체 코드 검사를 갖지 않는다. 커버리지 % 임계치도 두지 않는다 — 숫자 채우기용 테스트를 유발한다.
 TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"   # unit targeted test 실행 1회당 한도(초, 양의 정수). 넘으면 테스트 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(UNIT_TEST_TIMEOUT)로 멈춘다
