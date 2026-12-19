@@ -53,7 +53,7 @@ apply_unit_contract_impact() { # unit-id affected|unaffected|unaffected_text_onl
 }
 units_contract_preflight() { # check | apply | preview(읽기 전용 — 답 템플릿 JSON 을 stdout 에, 아무것도 쓰지 않고 멈추지 않는다)
   local mode="$1" id ud st need="" why="" unresolved="" dir bad ts targets="" target_fp optional="" optional_json='[]' changes
-  [ -f "$UNITS_MANIFEST_LOCK" ] || return 0
+  [ -f "$UNITS_MANIFEST_LOCK" ] || { [ "$mode" = preview ] && units_manifest_present; } || return 0
   for id in $(unit_ids); do
     ud="$WORK_DIR/units/$id"
     { [ -f "$ud/done.json" ] || [ -f "$ud/worker-before.tree" ] || [ -f "$ud/worker-result.json" ]; } || continue
@@ -110,15 +110,16 @@ units_contract_preflight() { # check | apply | preview(읽기 전용 — 답 템
   fi
   # 확정 파일의 형식·대상 일치는 check 단계에서도 본다 — 틀린 파일을 들고 합의 단계(유료 검증자)까지 갔다가 worker 진입에서 거부되지 않게 한다
   # 지문 대조는 check·apply 모두에서 한다 — apply 는 check 뒤에 합의 단계(디자이너의 문서 수정)를 지났을 수 있으므로 적용 직전의 현재 계약으로 다시 계산한 값이다.
-  bad="$(jq -r --arg need "$need" --arg opt "$optional" --arg fp "$target_fp" '
+  bad="$(jq -rs --arg need "$need" --arg opt "$optional" --arg fp "$target_fp" '
     ($need | split(" ") | map(select(length > 0))) as $n | ($opt | split(" ") | map(select(length > 0))) as $o
+    | if length != 1 then "JSON 값이 정확히 하나가 아님(빈 파일이거나 값이 여럿)" else .[0]
     | (((.affected_units // []) + (.unaffected_units // [])) | if type == "array" then . else [] end) as $all
     | if type=="object" and .version==1 then "지문 없는 옛 형식(version 1) — 어떤 계약을 보고 확정했는지 증명할 수 없다. version 2 로 다시 확정하라(target_fingerprint 필수)"
       elif type!="object" or .version!=2 or (.target_fingerprint|type)!="string" or ((.affected_units // [])|type)!="array" or ((.unaffected_units // [])|type)!="array" then "형식이 {version:2, target_fingerprint:\"…\", affected_units:[], unaffected_units:[]} 가 아님"
       elif .target_fingerprint != $fp then "확정 당시의 계약 지문(\(.target_fingerprint))이 현재 확정 대상의 지문(\($fp))과 다름 — 확정한 뒤 계약 문서(절 본문·전역 입력·사용자 결정)나 대상 unit 이 다시 바뀌었다. 이전 판단을 그대로 적용하지 않는다: 현재 diff 를 다시 확인하고 target_fingerprint 를 현재 값으로 고쳐 다시 확정하라"
       elif ($all | length) != ($all | unique | length) or any($n[]; . as $x | $all | index($x) == null) or any($all[]; . as $x | ($n + $o) | index($x) == null)
         then "두 목록이 확정 대상 unit(\($n|join(", ")))을 빠짐없이 한 번씩 담고, 그 밖에는 문구만 바뀐 선택 대상(\(if ($o|length) == 0 then "없음" else ($o|join(", ")) end))만 담아야 한다(누락·중복·대상 아닌 unit)"
-      else "" end' "$UNIT_CONTRACT_IMPACT_FILE" 2>/dev/null)" || bad="JSON 파싱 실패"
+      else "" end end' "$UNIT_CONTRACT_IMPACT_FILE" 2>/dev/null)" || bad="JSON 파싱 실패"
   [ -z "$bad" ] || stop_need_user UNIT_CONTRACT_IMPACT_REQUIRED "$UNIT_CONTRACT_IMPACT_FILE 을 적용할 수 없다(모델 호출 0회) — $bad. 확정 대상: ${need:-없음}${optional:+ / 문구만 바뀐 선택 대상: $optional} (${why}), 현재 target_fingerprint: $target_fp (내역: $UNIT_CONTRACT_IMPACT_REQUEST). 파일을 고친 뒤 재실행"
   [ "$mode" = apply ] || return 0
   for id in $(jq -r '(.unaffected_units // [])[]' "$UNIT_CONTRACT_IMPACT_FILE"); do
@@ -290,9 +291,13 @@ contract_impact_report() {
   if [ ! -f "$UNITS_MANIFEST_LOCK" ] && ! units_manifest_present; then
     echo "■ 구현 단위: 없음 — 워커 진입 전이다. 문서 수정은 unit 재실행을 일으키지 않는다"; return 0
   fi
-  if [ ! -f "$UNITS_MANIFEST_LOCK" ]; then echo "■ 구현 단위: 워커 진입 전(lock 없음) — 진행된 unit 이 없어 문서 수정은 unit 재실행을 일으키지 않는다"; return 0; fi
-  echo "■ 구현 단위 ($(basename "$UNITS_MANIFEST_LOCK") 순서)"
-  if units_manifest_present && ! cmp -s "$UNITS_MANIFEST_FILE" "$UNITS_MANIFEST_LOCK"; then
+  if [ ! -f "$UNITS_MANIFEST_LOCK" ] && ! units_progressed; then echo "■ 구현 단위: 워커 진입 전(lock 없음) — 진행된 unit 이 없어 문서 수정은 unit 재실행을 일으키지 않는다"; return 0; fi
+  if [ -f "$UNITS_MANIFEST_LOCK" ]; then
+    echo "■ 구현 단위 ($(basename "$UNITS_MANIFEST_LOCK") 순서)"
+  else
+    echo "■ 구현 단위 ($(basename "$UNITS_MANIFEST_FILE") 순서 — lock 재확정 대기: 다음 워커 진입이 이 목록으로 lock 을 다시 확정한다)"
+  fi
+  if [ -f "$UNITS_MANIFEST_LOCK" ] && units_manifest_present && ! cmp -s "$UNITS_MANIFEST_FILE" "$UNITS_MANIFEST_LOCK"; then
     echo "  [주의] implementation-units.json 이 워커 진입 때 확정한 lock 과 다르다 → 재실행하면 UNITS_MANIFEST_CHANGED 로 멈춘다(아래는 lock 기준)"
   fi
   for id in $(unit_ids); do

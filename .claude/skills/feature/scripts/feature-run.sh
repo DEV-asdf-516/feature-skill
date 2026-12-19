@@ -723,18 +723,30 @@ RUN_STATE_LOADED=0
 write_state() { # stage status reason detail
   [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || return 0
   local now; now="$(date '+%F %T')"
-  local history='[]' stage="$1" retries="${TEST_RETRIES:-0}" stale="${STALE_COUNT:-0}" fcr="${FAST_CHECK_RETRIES:-0}"
-  [ -f "$STATE" ] && history="$(jq -c '.history // []' "$STATE")"
+  local stage="$1" retries="${TEST_RETRIES:-0}" stale="${STALE_COUNT:-0}" fcr="${FAST_CHECK_RETRIES:-0}" state_in="$STATE"
+  [ -f "$STATE" ] || state_in=/dev/null
   if [ "$RUN_STATE_LOADED" != 1 ] && [ -f "$STATE" ]; then
     retries="$(jq -r '.test_retries // 0' "$STATE")"; stale="$(jq -r '.stale_count // 0' "$STATE")"; fcr="$(jq -r '.fast_check_retries // 0' "$STATE")"
     stage="$(jq -r --arg s "$1" '.stage // $s' "$STATE")"
   fi
-  jq -n --arg stage "$stage" --arg status "$2" --arg reason "$3" --arg detail "$4" --arg now "$now" \
-    --argjson retries "$retries" --argjson stale "$stale" --argjson fast_check_retries "$fcr" --argjson history "$history" \
-    '{version:1, stage:$stage, status:$status, reason:(if $reason=="" then null else $reason end),
+  # NEED_USER 멈춤에 WAIT_PLAN_ID·WAIT_PLAN_CANDIDATE(계약 변경 승인 대기)가 있으면 그 계획을 history 항목에 싣는다 — 멈춤과 기다리는 계획이 한 번의 교체로 게시된다.
+  #   바로 앞 항목이 같은 사유·같은 계획의 멈춤이면 그 대기의 처음 시각(plan.since)을 잇는다. 러너는 읽지 않는다(관찰자 Feature Watch 용)
+  #   기존 history 는 명령행 인자가 아니라 파일에서 읽는다 — 긴 history 가 인자 길이 한도를 넘어 상태 전이를 잃지 않게 한다(파일 없음 = 빈 history)
+  jq -s --arg stage "$stage" --arg status "$2" --arg reason "$3" --arg detail "$4" --arg now "$now" \
+    --argjson retries "$retries" --argjson stale "$stale" --argjson fast_check_retries "$fcr" \
+    --arg plan "${WAIT_PLAN_ID:-}" --arg cand "${WAIT_PLAN_CANDIDATE:-}" \
+    '(.[0].history // []) as $history
+     | (if $reason=="" then null else $reason end) as $r
+     | (if $status == "NEED_USER" and $plan != "" and $cand != "" then
+          ($history | last) as $prev
+          | {id:$plan, candidate_canonical_sha256:$cand,
+             since:(if ($prev | type) == "object" and $prev.status == "NEED_USER" and $prev.reason == $r and ($prev.plan | type) == "object"
+                       and $prev.plan.id == $plan and ($prev.plan.since | type) == "string" then $prev.plan.since else $now end)}
+        else null end) as $p
+     | {version:1, stage:$stage, status:$status, reason:$r,
       detail:(if $detail=="" then null else $detail end), test_retries:$retries, stale_count:$stale, fast_check_retries:$fast_check_retries,
-      updated_at:$now, history:($history + [{stage:$stage,status:$status,reason:(if $reason=="" then null else $reason end),at:$now}])}' \
-    > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+      updated_at:$now, history:($history + [{stage:$stage,status:$status,reason:$r,at:$now} + (if $p == null then {} else {plan:$p} end)])}' \
+    "$state_in" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
 }
 log() { echo "[$(date '+%F %T')] [feature-run] $*"; }
 # [Added: GOAL-6] 종료 공통 비용 보고 — DONE 뿐 아니라 NEED_USER/NEED_DOCS/ENV_ERROR 로 멈출 때도 usage_summary 의 같은 숫자로 보고하고 usage-summary.json 을 갱신한다.
@@ -951,6 +963,7 @@ baseline_ignored_digest() { # stdout: worktree 의 ignored 입력(작업 디렉�
     elif [ -f "$p" ]; then
       case "$p" in *$'\n'*) echo "줄바꿈이 든 경로: $p"; return 1;; esac
       printf '%s\n' "$p" >> "$dir/ignored-files.txt" || { echo "목록 기록 실패"; return 1; }
+      if [ -x "$p" ]; then printf 'exec\0%s\0' "$p" >> "$dir/ignored-other.z" || { echo "목록 기록 실패"; return 1; }; fi
     else
       printf 'other\0%s\0\0' "$p" >> "$dir/ignored-other.z" || { echo "목록 기록 실패"; return 1; }
     fi
@@ -971,7 +984,9 @@ baseline_notice_write() {
   [ -n "$rec" ] || rec=null
   env_key="$(baseline_env_fingerprint)" || return 1
   jq -n --argjson c "$configured" --argjson r "$rec" --arg wb "$wb" --arg tc "$TEST_CMD" --arg lc "$LINT_CMD" --arg ek "$env_key" --argjson v "$BASELINE_RECORD_VERSION" '
-    ($r != null and $r.version == $v) as $readable
+    ($r != null and $r.version == $v and ($r.commands | type) == "object"
+     and ($r.commands.test | type) == "object" and ($r.commands.lint | type) == "object"
+     and ([$r.env_key, $r.phase, $r.tree, $r.status, $r.checked_at] | all(type == "string"))) as $readable
     | ($readable and $r.phase == "WORKER_ENTRY" and $wb != "" and $r.tree == $wb
        and $r.commands.test.command == $tc and $r.commands.lint.command == $lc) as $applicable
     | {configured: $c,
@@ -1217,6 +1232,10 @@ case "$contract_rc" in
      else
        contract_change_next="위 계획을 사용자에게 보이고 승인을 받으면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-change-apply $(jq -r '.plan_id' "$CONTRACT_CHANGE_PLAN") 로 적용한다(적용 직전 같은 계산을 다시 해 ID 가 다르면 적용하지 않는다). 거절하면 초안을 고치거나 거둔다"
      fi
+     # 이 멈춤이 승인을 기다리는 계획을 run-state 의 멈춤 항목에 함께 싣는다(write_state) — 관찰자가 applied.jsonl 의 같은 계획 ID·후보 정본 sha 로만 해결을 판정한다.
+     #   run-state 를 쓰지 않는 실행(--record-decision 등)은 싣지도 않는다. 계획을 읽지 못하면 싣지 않을 뿐 멈춤은 같다
+     WAIT_PLAN_ID="$(jq -r '.plan_id // empty' "$CONTRACT_CHANGE_PLAN" 2>/dev/null || true)"
+     WAIT_PLAN_CANDIDATE="$(jq -r '.binding.candidate_canonical_sha256 // empty' "$CONTRACT_CHANGE_PLAN" 2>/dev/null || true)"
      stop_need_user "$CONTRACT_CHANGE_REASON" "$CONTRACT_CHANGE_DETAIL. $contract_change_next";;
   *) env_error "계약 변경 계획 계산 실패: $CONTRACT_CHANGE_DETAIL";;
 esac

@@ -41,7 +41,8 @@ fn escalation(dir: &Path, event_id: &str, recorded_at: &str) {
     write(
         &dir.join("user-escalation-resume-impl.json"),
         &json!({ "version": 2, "event_id": event_id, "target": "impl", "reason": "ASK_USER", "next_step": "WAITING_USER",
-                 "issues": [{ "id": "B-001", "question": "어느 쪽?" }], "journal_lines": 0, "recorded_at": recorded_at }),
+                 "issues": [{ "id": "B-001", "question": "어느 쪽?" }], "journal_lines": 0,
+                 "journal_prefix_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "recorded_at": recorded_at }),
     );
 }
 
@@ -320,6 +321,15 @@ fn the_fingerprint_changes_only_when_an_attention_file_changes() {
     changed("wait record");
     fs::write(dir.join("decisions.jsonl"), "{}\n").unwrap();
     changed("decision ledger");
+    let checkpoint = dir.join("contract-state.json");
+    fs::write(&checkpoint, r#"{"journal":{"lines":0}}"#).unwrap();
+    changed("checkpoint created");
+    let staged = dir.join("contract-state.json.tmp");
+    fs::write(&staged, r#"{"journal":{"lines":1}}"#).unwrap();
+    fs::rename(&staged, &checkpoint).unwrap();
+    changed("checkpoint replaced");
+    fs::remove_file(&checkpoint).unwrap();
+    changed("checkpoint removed");
     native(&dir, "PREPARED", false);
     changed("native pending and request");
     native(&dir, "DISPATCHED", true);

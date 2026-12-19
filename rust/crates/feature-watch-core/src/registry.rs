@@ -9,12 +9,14 @@ use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 const VERSION: u64 = 1;
+/// How long a writer waits for another holder of projects.lock before it gives up.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -255,7 +257,8 @@ pub fn set_notifications(home: &Path, on: bool) -> Result<(), String> {
     publish(&dir, "app-settings.json", &text)
 }
 
-/// Creates <home>/watch and takes the exclusive writer lock; the lock lasts while the file lives.
+/// Creates <home>/watch and takes the exclusive writer lock, waiting at most LOCK_WAIT; the lock
+/// lasts while the file lives.
 fn lock_watch_dir(home: &Path) -> Result<(PathBuf, fs::File), String> {
     let dir = home.join("watch");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -266,12 +269,29 @@ fn lock_watch_dir(home: &Path) -> Result<(PathBuf, fs::File), String> {
         .write(true)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-    lock.lock()
-        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
-    Ok((dir, lock))
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok((dir, lock)),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "{} is held by another process",
+                    lock_path.display()
+                ));
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", lock_path.display()));
+            }
+        }
+    }
 }
 
-fn publish(dir: &Path, name: &str, text: &[u8]) -> Result<(), String> {
+/// Writes <dir>/<name> through a synced temporary file and a rename, so readers see the old or the
+/// new content only.
+pub fn publish(dir: &Path, name: &str, text: &[u8]) -> Result<(), String> {
     let file = dir.join(name);
     let tmp = dir.join(format!("{name}.tmp.{}", std::process::id()));
     let written = fs::File::create(&tmp)

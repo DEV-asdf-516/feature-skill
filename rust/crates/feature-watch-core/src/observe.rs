@@ -28,8 +28,10 @@ const RUNTIME_VERSIONS: &[u64] = &[1];
 const GIT_MAX_AGE: Duration = Duration::from_secs(60);
 const CLOCK_JUMP: Duration = Duration::from_secs(30);
 /// Files under a WORK_DIR that decide attention and notifications (DES-014 hidden mode).
-const ATTENTION_FILES: [&str; 6] = [
+const ATTENTION_FILES: [&str; 8] = [
     "run-state.json",
+    "contract-state.json",
+    "contract-change/applied.jsonl",
     "decisions.jsonl",
     "user-escalation-resume-design.json",
     "user-escalation-resume-impl.json",
@@ -216,7 +218,7 @@ impl Observer {
                             Ok(listed) => {
                                 for tree in listed {
                                     if let Some((mut feature, has_feature, broken)) =
-                                        detect(project, tree)
+                                        detect(project, tree, listed)
                                         && seen.insert(feature.key.clone())
                                     {
                                         if has_feature || broken.is_some() {
@@ -388,20 +390,63 @@ fn read_record(path: &Path, versions: &[u64], identity: &[&str]) -> Result<Value
 
 /// A worktree is a feature worktree when <WORK_DIR>/feature.json or .agent-work/runtime.json exists.
 /// The third value is the reason code when one of those records is unreadable or of an unknown version.
-fn detect(project: &Project, tree: &Listed) -> Option<(FeatureView, bool, Option<&'static str>)> {
+/// A project-wide WORK_DIR belongs to one worktree only: a relative one that stays inside each
+/// worktree, an absolute one to the deepest listed worktree that holds it.
+/// The feature record in `work_dir` names another worktree, or one whose path cannot be resolved
+/// (removed or inaccessible), so nothing in it is known to be this worktree's.
+pub(crate) fn foreign_work_dir(worktree: &Path, work_dir: &str) -> bool {
+    fs::read(worktree.join(work_dir).join("feature.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|record| text(Some(&record), "worktree"))
+        .is_some_and(|named| fs::canonicalize(named).map_or(true, |named| named != worktree))
+}
+
+fn detect(
+    project: &Project,
+    tree: &Listed,
+    listed: &[Listed],
+) -> Option<(FeatureView, bool, Option<&'static str>)> {
+    let chosen = project.work_dir.as_deref().filter(|dir| {
+        let dir = Path::new(dir);
+        if dir.is_relative() {
+            return dir.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            });
+        }
+        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        listed
+            .iter()
+            .filter(|other| dir.starts_with(&other.path))
+            .max_by_key(|other| other.path.components().count())
+            .is_some_and(|owner| owner.path == tree.path)
+    });
     let work_dir = project
-        .work_dir
-        .clone()
-        .or_else(|| project.work_dir_hints.get(&tree.path).cloned())
+        .work_dir_hints
+        .get(&tree.path)
+        .cloned()
+        .or_else(|| chosen.map(str::to_string))
         .unwrap_or_else(|| DEFAULT_WORK_DIR.to_string());
+    // A feature record names the worktree it was made for: a WORK_DIR holding another worktree's
+    // record is not this row's, so its state, log and cost are read from this worktree's own one.
+    let elsewhere = |work_dir: &str| foreign_work_dir(&tree.path, work_dir);
+    let work_dir = if elsewhere(&work_dir) {
+        DEFAULT_WORK_DIR.to_string()
+    } else {
+        work_dir
+    };
+    let foreign = elsewhere(&work_dir);
     let feature_file = tree.path.join(&work_dir).join("feature.json");
     let runtime_file = tree.path.join(DEFAULT_WORK_DIR).join("runtime.json");
-    let has_feature = feature_file.is_file();
+    let has_feature = feature_file.is_file() && !foreign;
     let has_runtime = runtime_file.is_file();
     if !has_feature && !has_runtime {
         return None;
     }
-    let mut broken = None;
+    let mut broken = foreign.then_some("WORK_DIR_UNRESOLVED");
     let feature = if has_feature {
         read_record(&feature_file, FEATURE_VERSIONS, &["feature"])
             .map_err(|corrupt| {
@@ -503,7 +548,7 @@ impl Snapshot {
                         "state_elapsed_sec": f.state.times.state_elapsed_sec,
                     },
                     "progress": f.state.progress.map(|p| json!({ "done": p.done, "total": p.total })),
-                    "finished": f.state.finished.as_ref().map(|d| json!({ "result": d.result, "at": d.at.map(format_local) })),
+                    "finished": f.state.finished.as_ref().map(|d| json!({ "result": d.result, "at": d.at.map(format_local), "source_applied": d.source_applied })),
                 })
             })
             .collect();

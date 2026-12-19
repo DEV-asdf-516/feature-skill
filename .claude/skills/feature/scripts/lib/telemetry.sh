@@ -462,6 +462,9 @@ _usage_summary_child() { # usage.jsonl → 자식 호출 집계(main_orchestrato
       estimated_cost_usd: (map(.estimated_cost_usd // 0) | add),
       combined_cost_usd_estimate: (map((.cost_usd // 0) + (.estimated_cost_usd // 0)) | add),
       cost_unknown_invocations: (map(select(.cost_usd == null and .estimated_cost_usd == null)) | length),
+      # 금액별 관측 건수 — 금액과 같은 행에서 세어 합계 0 이 실제 0 인지 관측 없음인지 가른다
+      reported_observed_invocations: (map(select(.cost_usd | type == "number")) | length),
+      estimated_observed_invocations: (map(select(.estimated_cost_usd | type == "number")) | length),
       usage_unobserved_invocations: (map(select((.usage_observation_status // "complete") as $s | $s != "complete" and $s != "transcript")) | length),
       pricing_bases: (map(.pricing_basis // empty) | unique),
       cache_read: (map(.cache_read // 0) | add),

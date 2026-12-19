@@ -228,7 +228,7 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 
 ### `CONTRACT_CHANGE_APPROVAL_REQUIRED` / `CONTRACT_CHANGE_UNKNOWN` — exit 2 `NEED_USER`
 
-보호 상태(워커 진입·처리 중인 native 요청·DONE)에서 변경 후보가 들어왔다. 러너는 원장 동기화·초안 수용 **전에** 변경 계획을 계산하고 멈췄다. 모델 호출은 0회다. 계획은 `.agent-work/contract-change/plans/<계획 ID>.json` 에 있다.
+보호 상태(워커 진입·처리 중인 native 요청·DONE)에서 변경 후보가 들어왔다. 러너는 원장 동기화·초안 수용 **전에** 변경 계획을 계산하고 멈췄다. 모델 호출은 0회다. 계획은 `.agent-work/contract-change/plans/<계획 ID>.json` 에 있다. 이 멈춤이 기다리는 계획은 `run-state.json` 의 이 멈춤 history 항목에 `plan{id, candidate_canonical_sha256, since}` 로 함께 남는다(멈춤과 같은 교체로 게시). `since` 는 바로 앞 항목이 같은 사유·같은 계획의 멈춤이면 그 대기의 처음 시각을 잇는다. 계획을 읽지 못하면 싣지 않을 뿐 멈춤은 같고, run-state 를 쓰지 않는 실행(`--record-decision` 등)은 싣지도 않는다. 러너는 읽지 않는다. Feature Watch 는 `applied.jsonl` 이 온전하고 그 안에 같은 계획 ID·후보 정본 sha 의 줄이 정확히 하나 있을 때만 이 대기를 적용됨으로 본다.
 
 - 변경 후보는 둘이다.
   - 미수용 초안 `contract-draft.toon`.

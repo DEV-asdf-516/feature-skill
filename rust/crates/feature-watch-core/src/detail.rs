@@ -8,21 +8,26 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use crate::observe::Snapshot;
+use crate::observe::{Snapshot, foreign_work_dir};
 use crate::time::format_local;
 
 const MAX_BYTES: u64 = 65536;
 const MAX_LINES: usize = 200;
 
-fn state_dir(snapshot: &Snapshot, key: &str) -> Option<PathBuf> {
+/// The feature's WORK_DIR; None for a key the snapshot does not hold and Some(None) for a WORK_DIR
+/// whose feature record names another worktree, whose cost and log are not this feature's.
+fn state_dir(snapshot: &Snapshot, key: &str) -> Option<Option<PathBuf>> {
     let feature = snapshot.features.iter().find(|f| f.key == key)?;
-    Some(feature.worktree.join(&feature.work_dir))
+    let foreign = foreign_work_dir(&feature.worktree, &feature.work_dir);
+    Some((!foreign).then(|| feature.worktree.join(&feature.work_dir)))
 }
 
 /// usage-summary.json of that feature; a missing or unreadable file is {status: NOT_AGGREGATED}, never 0 dollars.
 /// None for a key the snapshot does not hold.
 pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
-    let dir = state_dir(snapshot, key)?;
+    let Some(dir) = state_dir(snapshot, key)? else {
+        return Some(json!({ "status": "NOT_AGGREGATED" }));
+    };
     let summary_path = dir.join("usage-summary.json");
     let summary = fs::read(&summary_path)
         .ok()
@@ -43,9 +48,23 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
     };
     let main = summary.get("main_orchestrator");
     let attributed = main.and_then(|m| m.get("attributed"));
-    let main_estimate = match field(attributed, "total_estimated_cost_usd") {
-        Value::Null => field(attributed, "estimated_cost_usd"),
-        total => total,
+    // Attributed parent requests (and, in the total, side iterations) with an estimated amount; a
+    // 0 total of none is no observation.
+    let observed = |block: Option<&Value>, all: &str, unknown: &str| {
+        Some(
+            field(block, all)
+                .as_u64()?
+                .saturating_sub(field(block, unknown).as_u64()?),
+        )
+    };
+    let requests = observed(attributed, "requests", "cost_unknown_requests");
+    let (main_estimate, observed_requests) = match field(attributed, "total_estimated_cost_usd") {
+        Value::Null => (field(attributed, "estimated_cost_usd"), requests),
+        total => {
+            let auxiliary = attributed.and_then(|a| a.get("auxiliary"));
+            let side = observed(auxiliary, "iterations", "cost_unknown_iterations");
+            (total, requests.zip(side).map(|(r, s)| r + s))
+        }
     };
     Some(json!({
         "status": "AGGREGATED",
@@ -53,9 +72,12 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
         "estimated_cost_usd": field(Some(&summary), "estimated_cost_usd"),
         "cost_unknown_invocations": field(Some(&summary), "cost_unknown_invocations"),
         "usage_unobserved_invocations": field(Some(&summary), "usage_unobserved_invocations"),
+        "reported_observed_invocations": field(Some(&summary), "reported_observed_invocations"),
+        "estimated_observed_invocations": field(Some(&summary), "estimated_observed_invocations"),
         "main_orchestrator": {
             "status": field(main, "status"),
             "estimated_cost_usd": main_estimate,
+            "estimated_observed_requests": observed_requests,
         },
         "aggregated_at": format_local(aggregated),
         "stale": stale,
@@ -82,10 +104,17 @@ pub struct LogTail {
 }
 
 impl LogTail {
+    /// Forgets the cursors of features the snapshot no longer shows, so a row that comes back
+    /// starts again from the recent tail.
+    pub fn retain(&mut self, snapshot: &Snapshot) {
+        self.cursors
+            .retain(|key, _| snapshot.features.iter().any(|f| f.key == *key));
+    }
+
     /// The first read and any read after a shrink or inode change return at most the last 64 KiB
     /// trimmed to whole lines and at most 200 lines; later reads return only appended bytes, capped at 64 KiB.
     pub fn read(&mut self, snapshot: &Snapshot, key: &str) -> Option<LogChunk> {
-        let path = state_dir(snapshot, key)?.join("live.log");
+        let path = state_dir(snapshot, key)??.join("live.log");
         let Some((mut file, meta)) = File::open(&path)
             .ok()
             .and_then(|f| f.metadata().ok().map(|m| (f, m)))

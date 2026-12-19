@@ -19,7 +19,7 @@ use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter as _, Manager as _, PhysicalPosition, Rect, State, WindowEvent};
-use tauri_plugin_dialog::DialogExt as _;
+use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
 use tauri_plugin_notification::{NotificationExt as _, PermissionState};
 
 const VISIBLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -42,6 +42,7 @@ struct Inner {
     snapshot: Option<Snapshot>,
     tracker: AttentionTracker,
     primed: bool,
+    notify: bool,
     log: LogTail,
 }
 
@@ -53,6 +54,7 @@ impl Inner {
             snapshot: None,
             tracker: AttentionTracker::default(),
             primed: false,
+            notify: true,
             log: LogTail::default(),
         }
     }
@@ -114,15 +116,26 @@ impl Watch {
         self.lock().home.clone()
     }
 
-    /// The next observation marks every current attention event seen without notifying.
-    pub fn reprime(&self) {
-        self.lock().primed = false;
+    /// Turns notifications on or off. Turning them on observes at `now` and marks every event
+    /// seen so far, under the same lock, so only events after this call are sent.
+    pub fn set_notify(&self, on: bool, now: SystemTime) {
+        let mut inner = self.lock();
+        inner.notify = on;
+        if !on {
+            return;
+        }
+        let snapshot = inner.observer.observe(now);
+        inner.log.retain(&snapshot);
+        inner.tracker.prime(&snapshot);
+        inner.primed = true;
+        inner.snapshot = Some(snapshot);
     }
 
     /// Observes at `now` and returns the attention count for the tray.
     pub fn observe(&self, now: SystemTime) -> usize {
         let mut inner = self.lock();
         let snapshot = inner.observer.observe(now);
+        inner.log.retain(&snapshot);
         let attention = snapshot
             .features
             .iter()
@@ -132,10 +145,12 @@ impl Watch {
         attention
     }
 
-    /// Consumes the new attention events of the latest observation. The first call after start or
-    /// reprime only primes the tracker; later ones turn new events into notices when `deliver`.
-    pub fn notices(&self, deliver: bool) -> Vec<Notice> {
+    /// Consumes the new attention events of the latest observation. The first call after start only
+    /// primes the tracker; later ones turn new events into notices when notifications are on and
+    /// the system `permitted` them.
+    pub fn notices(&self, permitted: bool) -> Vec<Notice> {
         let mut inner = self.lock();
+        let deliver = permitted && inner.notify;
         let Some(snapshot) = inner.snapshot.take() else {
             return Vec::new();
         };
@@ -164,6 +179,7 @@ impl Watch {
         let mut inner = self.lock();
         if inner.snapshot.is_none() {
             let snapshot = inner.observer.observe(SystemTime::now());
+            inner.log.retain(&snapshot);
             inner.snapshot = Some(snapshot);
         }
         inner
@@ -244,7 +260,6 @@ pub fn popover_position(
 struct AppState {
     watch: Watch,
     visible: AtomicBool,
-    notify: AtomicBool,
     wake: Mutex<Sender<()>>,
     /// Whether the popover was visible when the current tray click went down, before focus loss hid it.
     visible_at_press: AtomicBool,
@@ -262,8 +277,17 @@ fn read_setting(path: &Path, name: &str) -> Option<Value> {
     value.get(name).cloned()
 }
 
-fn write_setting(dir: &Path, file: &str, value: Value) {
-    let _ = fs::create_dir_all(dir).and_then(|()| fs::write(dir.join(file), value.to_string()));
+fn write_setting(dir: &Path, file: &str, value: &Value) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    registry::publish(dir, file, value.to_string().as_bytes())
+}
+
+fn tell(app: &AppHandle, message: String) {
+    app.dialog()
+        .message(message)
+        .title("Feature Watch")
+        .kind(MessageDialogKind::Error)
+        .show(|_| {});
 }
 
 fn hide(app: &AppHandle) {
@@ -341,7 +365,6 @@ fn refresh_loop(app: AppHandle, state: Arc<AppState>, wake: Receiver<()>) {
                 app.notification().permission_state(),
                 Ok(PermissionState::Granted)
             );
-            let deliver = state.notify.load(Ordering::SeqCst) && permitted;
             let attention = state.watch.observe(now);
             observed_at = Some(now);
             fingerprint = Some(state.watch.attention_fingerprint());
@@ -349,7 +372,7 @@ fn refresh_loop(app: AppHandle, state: Arc<AppState>, wake: Receiver<()>) {
                 let title = (attention > 0).then(|| attention.to_string());
                 let _ = tray.set_title(title);
             }
-            for notice in state.watch.notices(deliver) {
+            for notice in state.watch.notices(permitted) {
                 let _ = app
                     .notification()
                     .builder()
@@ -451,10 +474,11 @@ pub fn run() {
                 .unwrap_or_else(resolve_home);
             let notify = registry::notifications(&home);
             let (sender, receiver) = mpsc::channel();
+            let watch = Watch::new(home);
+            watch.set_notify(notify, SystemTime::now());
             let state = Arc::new(AppState {
-                watch: Watch::new(home),
+                watch,
                 visible: AtomicBool::new(false),
-                notify: AtomicBool::new(notify),
                 wake: Mutex::new(sender),
                 visible_at_press: AtomicBool::new(false),
                 config_dir,
@@ -478,25 +502,29 @@ pub fn run() {
                     match event.id().as_ref() {
                         "notify" => {
                             let on = checkbox.is_checked().unwrap_or(false);
-                            state.notify.store(on, Ordering::SeqCst);
-                            let _ = registry::set_notifications(&state.watch.home(), on);
-                            if on {
-                                state.watch.reprime();
+                            if let Err(e) = registry::set_notifications(&state.watch.home(), on) {
+                                let _ = checkbox.set_checked(!on);
+                                tell(app, format!("알림 설정을 저장하지 못했어요. 이전 설정을 유지합니다.\n{e}"));
+                                return;
                             }
+                            state.watch.set_notify(on, SystemTime::now());
                         }
                         "home" => {
                             let checkbox = checkbox.clone();
-                            app.dialog().file().pick_folder(move |picked| {
+                            let app = app.clone();
+                            app.clone().dialog().file().pick_folder(move |picked| {
                                 if let Some(Ok(folder)) = picked.map(|p| p.into_path()) {
-                                    write_setting(
-                                        &state.config_dir,
-                                        HOME_SETTINGS,
-                                        json!({ "home": folder.to_string_lossy() }),
-                                    );
+                                    let setting = json!({ "home": folder.to_string_lossy() });
+                                    if let Err(e) =
+                                        write_setting(&state.config_dir, HOME_SETTINGS, &setting)
+                                    {
+                                        tell(&app, format!("저장 위치를 저장하지 못했어요. 이전 위치를 계속 봅니다.\n{e}"));
+                                        return;
+                                    }
                                     let on = registry::notifications(&folder);
-                                    state.notify.store(on, Ordering::SeqCst);
                                     let _ = checkbox.set_checked(on);
                                     state.watch.set_home(folder);
+                                    state.watch.set_notify(on, SystemTime::now());
                                     state.wake();
                                 }
                             });

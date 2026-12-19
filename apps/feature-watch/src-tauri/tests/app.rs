@@ -263,13 +263,27 @@ fn new_events_notify_once_only_when_delivered_and_denial_leaves_the_snapshot_unc
             .is_empty()
     );
 
-    // Switching notifications on again primes instead of sending a backlog.
+    // While notifications are off nothing is sent, even with the system's permission.
+    denied.set_notify(false, later);
     run_state(&dirs[0], "ENV_ERROR", "TOOL_MISSING", "2026-12-17 11:00:00");
-    denied.reprime();
     assert!(
-        refresh(&denied, later + Duration::from_secs(4), true)
+        refresh(&denied, later + Duration::from_secs(2), true)
             .1
             .is_empty()
+    );
+
+    // Switching them on marks what exists as seen, and sends what happens from then on, even
+    // before the next refresh observes it.
+    run_state(&dirs[1], "NEED_USER", "ASK_USER", "2026-12-17 11:01:00");
+    denied.set_notify(true, later + Duration::from_secs(4));
+    run_state(&dirs[0], "NEED_USER", "ASK_USER", "2026-12-17 11:02:00");
+    let after = refresh(&denied, later + Duration::from_secs(6), true);
+    assert_eq!(
+        after.1,
+        [Notice {
+            title: "Feature Watch".into(),
+            body: "f1 (repo) 답변 필요".into()
+        }]
     );
     fs::remove_dir_all(root).unwrap();
 }

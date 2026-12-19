@@ -491,6 +491,14 @@ fp_req2="$(jq -r .target_fingerprint .agent-work/unit-contract-impact.request.js
 printf '{"version":1,"affected_units":["04-unit"],"unaffected_units":["01-unit","02-unit","03-unit"]}\n' > .agent-work/unit-contract-impact.json
 rc="$(run_runner --new-review-attempt)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_CONTRACT_IMPACT_REQUIRED ] && [ ! -s "$MOCK_LOG" ] && jq -r '.detail' .agent-work/run-state.json | grep -q 'version 1' || fail "R10e: 지문 없는 version 1 확정 파일이 적용됨 (rc $rc/$(reason))"
+one="$(jq -nc --arg fp "$fp_req2" '{version:2, target_fingerprint:$fp, affected_units:["04-unit"], unaffected_units:["01-unit","02-unit","03-unit"]}')"
+for body in '' "$one$one"; do
+  printf '%s' "$body" > .agent-work/unit-contract-impact.json
+  rc="$(run_runner --new-review-attempt)"
+  [ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_CONTRACT_IMPACT_REQUIRED ] && [ ! -s "$MOCK_LOG" ] && jq -r '.detail' .agent-work/run-state.json | grep -q '정확히 하나가 아님' \
+    && [ "$(cat .agent-work/unit-contract-impact.json)" = "$body" ] && ! ls .agent-work/unit-contract-impact.used.*.json >/dev/null 2>&1 \
+    || fail "R10e: JSON 값이 하나가 아닌 확정 파일(${#body}바이트)이 적용·소비됐거나 모델이 호출됨 (rc $rc/$(reason))"
+done
 # 명시 확정(현재 지문으로 다시): 01~03 영향 없음, 04 영향 있음 → 04 만 변경 계약으로 다시 돈다
 impact '["04-unit"]' '["01-unit","02-unit","03-unit"]'
 fp01="$(done_fp 01)"

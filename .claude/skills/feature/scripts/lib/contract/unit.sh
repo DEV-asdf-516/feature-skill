@@ -73,6 +73,14 @@ lock_units_manifest() {
   return 2
 }
 unit_ids() { jq -r '.units[].id' "$(units_manifest_file)"; }
+units_progressed() {
+  local id ud
+  for id in $(unit_ids); do
+    ud="$WORK_DIR/units/$id"
+    [ -f "$ud/done.json" ] || [ -f "$ud/worker-before.tree" ] || [ -f "$ud/worker-result.json" ] && return 0
+  done
+  return 1
+}
 unit_json() { jq -c --arg id "$1" '.units[] | select(.id==$id)' "$(units_manifest_file)"; }
 # unit spec 지문: lock 의 해당 unit 객체(정렬된 compact JSON)의 해시. done.json 의 spec_hash 와 대조해 spec 이 바뀐 unit 의 체크포인트를 무효화한다.
 unit_spec_hash() { jq -Sc --arg id "$1" '.units[] | select(.id==$id)' "$(units_manifest_file)" | sha256_stdin; }

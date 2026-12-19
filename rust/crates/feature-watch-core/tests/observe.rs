@@ -257,3 +257,234 @@ fn the_attention_fingerprint_changes_with_the_registry_and_the_worktree_metadata
     assert_ne!(observer.attention_fingerprint(), observed);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_work_dir_confirmed_for_a_worktree_wins_over_the_project_wide_one() {
+    let root = scratch("work-dir");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let tree = |name: &str| {
+        let tree = root.join(name);
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", name, tree.to_str().unwrap()],
+        );
+        tree
+    };
+    let (one, two) = (tree("f1"), tree("f2"));
+    let feature = |tree: &Path, work_dir: &str, id: &str| {
+        let dir = tree.join(work_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("feature.json"),
+            format!(r#"{{"version":1,"feature":"{id}","branch":"{id}"}}"#),
+        )
+        .unwrap();
+    };
+    feature(&one, ".runs", "f1");
+    feature(&two, "custom", "f2");
+    feature(&one, "custom", "wrong");
+    registry::register(&home, &repo, AddedVia::App, None).unwrap();
+    registry::register(
+        &home,
+        &one,
+        AddedVia::Run,
+        Some((one.clone(), ".runs".into())),
+    )
+    .unwrap();
+    let seen = |home: &Path| {
+        let mut observer = Observer::new(home.to_path_buf());
+        let snapshot = observer.observe(SystemTime::now());
+        let mut seen: Vec<_> = snapshot
+            .features
+            .iter()
+            .map(|f| (f.worktree.clone(), f.work_dir.clone(), f.feature_id.clone()))
+            .collect();
+        seen.sort();
+        seen
+    };
+
+    registry::set_work_dir(&home, &repo, "custom").unwrap();
+    assert_eq!(
+        seen(&home),
+        vec![
+            (one.clone(), ".runs".to_string(), Some("f1".to_string())),
+            (two.clone(), "custom".to_string(), Some("f2".to_string())),
+        ]
+    );
+
+    // An absolute WORK_DIR belongs to the worktree holding it, never to every worktree.
+    let absolute = two.join("custom");
+    registry::set_work_dir(&home, &repo, absolute.to_str().unwrap()).unwrap();
+    assert_eq!(
+        seen(&home),
+        vec![
+            (one.clone(), ".runs".to_string(), Some("f1".to_string())),
+            (
+                two.clone(),
+                absolute.to_str().unwrap().to_string(),
+                Some("f2".to_string())
+            ),
+        ]
+    );
+
+    // A worktree nested inside another: the absolute WORK_DIR belongs to the inner one only.
+    let nested = repo.join("nested");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "n1",
+            nested.to_str().unwrap(),
+        ],
+    );
+    feature(&nested, "abs", "n1");
+    let absolute = nested.join("abs");
+    registry::set_work_dir(&home, &repo, absolute.to_str().unwrap()).unwrap();
+    assert_eq!(
+        seen(&home),
+        vec![
+            (one.clone(), ".runs".to_string(), Some("f1".to_string())),
+            (
+                nested.clone(),
+                absolute.to_str().unwrap().to_string(),
+                Some("n1".to_string())
+            ),
+        ]
+    );
+
+    // A relative WORK_DIR that leaves the worktree would name one directory for every worktree.
+    feature(&root, "shared", "s1");
+    registry::set_work_dir(&home, &repo, "../shared").unwrap();
+    assert_eq!(
+        seen(&home),
+        vec![(one.clone(), ".runs".to_string(), Some("f1".to_string()))]
+    );
+
+    // A feature record made for another worktree is not this worktree's row.
+    feature(&two, "custom", "f2");
+    fs::write(
+        two.join("custom/feature.json"),
+        format!(
+            r#"{{"version":1,"feature":"f2","branch":"f2","worktree":"{}"}}"#,
+            one.display()
+        ),
+    )
+    .unwrap();
+    registry::set_work_dir(&home, &repo, "custom").unwrap();
+    assert_eq!(
+        seen(&home),
+        vec![(one.clone(), ".runs".to_string(), Some("f1".to_string()))]
+    );
+    // Its own runtime record keeps the row, but the details come from its own WORK_DIR, never the
+    // directory holding the other worktree's record.
+    fs::create_dir_all(two.join(".agent-work")).unwrap();
+    fs::write(
+        two.join(".agent-work/runtime.json"),
+        r#"{"version":1,"runtime_id":"rt","commit":"abc1234"}"#,
+    )
+    .unwrap();
+    fs::write(
+        two.join("custom/usage-summary.json"),
+        r#"{"reported_cost_usd":9}"#,
+    )
+    .unwrap();
+    fs::write(two.join("custom/live.log"), "other feature's log\n").unwrap();
+    assert_eq!(
+        seen(&home),
+        vec![
+            (one.clone(), ".runs".to_string(), Some("f1".to_string())),
+            (two.clone(), ".agent-work".to_string(), None),
+        ]
+    );
+    let snapshot = Observer::new(home.clone()).observe(SystemTime::now());
+    let key = snapshot
+        .features
+        .iter()
+        .find(|f| f.worktree == two)
+        .unwrap()
+        .key
+        .clone();
+    assert_eq!(
+        feature_watch_core::detail::feature_cost(&snapshot, &key),
+        Some(serde_json::json!({ "status": "NOT_AGGREGATED" }))
+    );
+    let mut tail = feature_watch_core::detail::LogTail::default();
+    let log = tail.read(&snapshot, &key);
+    assert!(
+        log.as_ref()
+            .is_none_or(|chunk| !chunk.text.contains("other feature")),
+        "{log:?}"
+    );
+
+    // The default WORK_DIR itself holds the other worktree's record next to this worktree's
+    // runtime record: the row stays, but its state, cost and log are none of that directory's.
+    registry::set_work_dir(&home, &repo, ".agent-work").unwrap();
+    fs::write(
+        two.join(".agent-work/feature.json"),
+        format!(
+            r#"{{"version":1,"feature":"f2","branch":"f2","worktree":"{}"}}"#,
+            one.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        two.join(".agent-work/usage-summary.json"),
+        r#"{"reported_cost_usd":9}"#,
+    )
+    .unwrap();
+    fs::write(two.join(".agent-work/live.log"), "other feature's log\n").unwrap();
+    let snapshot = Observer::new(home.clone()).observe(SystemTime::now());
+    let row = snapshot
+        .features
+        .iter()
+        .find(|f| f.worktree == two)
+        .unwrap();
+    assert_eq!(
+        (row.work_dir.as_str(), row.feature_id.as_deref()),
+        (".agent-work", None)
+    );
+    assert_eq!(row.state.category, "UNREADABLE");
+    assert_eq!(row.state.reason.as_deref(), Some("WORK_DIR_UNRESOLVED"));
+    assert_eq!(
+        feature_watch_core::detail::feature_cost(&snapshot, &row.key),
+        Some(serde_json::json!({ "status": "NOT_AGGREGATED" }))
+    );
+    assert_eq!(
+        feature_watch_core::detail::LogTail::default().read(&snapshot, &row.key),
+        None
+    );
+    // The same record after its worktree was removed: a path that no longer resolves is not this
+    // worktree's either.
+    let gone = root.join("removed-worktree");
+    fs::write(
+        two.join(".agent-work/feature.json"),
+        format!(
+            r#"{{"version":1,"feature":"f2","branch":"f2","worktree":"{}"}}"#,
+            gone.display()
+        ),
+    )
+    .unwrap();
+    let snapshot = Observer::new(home.clone()).observe(SystemTime::now());
+    let row = snapshot
+        .features
+        .iter()
+        .find(|f| f.worktree == two)
+        .unwrap();
+    assert_eq!(row.state.reason.as_deref(), Some("WORK_DIR_UNRESOLVED"));
+    assert_eq!(
+        feature_watch_core::detail::feature_cost(&snapshot, &row.key),
+        Some(serde_json::json!({ "status": "NOT_AGGREGATED" }))
+    );
+    assert_eq!(
+        feature_watch_core::detail::LogTail::default().read(&snapshot, &row.key),
+        None
+    );
+    fs::remove_dir_all(root).unwrap();
+}

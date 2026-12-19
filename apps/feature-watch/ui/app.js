@@ -78,6 +78,16 @@ function featureName(f) {
   return f.feature_id || basename(f.worktree);
 }
 
+// Only the runner's default branch name (FEATURE_BRANCH_PREFIX feature/ + id) says nothing beyond the id.
+function shownBranch(f) {
+  if (!f.branch || !f.feature_id) return f.branch || '';
+  return f.branch === f.feature_id || f.branch === `feature/${f.feature_id}` ? '' : f.branch;
+}
+
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
 function projectName(f) {
   const project = snapshot && snapshot.projects.find((p) => p.id === f.project_id);
   return project ? basename(project.path) : '';
@@ -114,12 +124,15 @@ function costText(cost) {
   if (!cost || cost.status !== 'AGGREGATED') return { main: '미집계', note: '' };
   const money = (v) => `$${Number(v).toFixed(2)}`;
   const parts = [];
-  if (cost.reported_cost_usd != null) parts.push(`자식 호출 ${money(cost.reported_cost_usd)} 보고`);
-  if (cost.estimated_cost_usd != null) parts.push(`${money(cost.estimated_cost_usd)} 추정`);
+  // A summed 0 is shown only when a call carried that amount; a summary without the count shows only a positive sum.
+  const observed = (v, calls) => v != null && (calls == null ? Number(v) > 0 : Number(calls) > 0);
+  if (observed(cost.reported_cost_usd, cost.reported_observed_invocations)) parts.push(`자식 호출 ${money(cost.reported_cost_usd)} 보고`);
+  if (observed(cost.estimated_cost_usd, cost.estimated_observed_invocations)) parts.push(`${money(cost.estimated_cost_usd)} 추정`);
   if (cost.cost_unknown_invocations) parts.push(`금액 미확인 ${cost.cost_unknown_invocations}건`);
   if (cost.usage_unobserved_invocations) parts.push(`사용량 미관측 ${cost.usage_unobserved_invocations}건`);
-  const parent = cost.main_orchestrator && cost.main_orchestrator.estimated_cost_usd != null
-    ? `부모 세션 ${money(cost.main_orchestrator.estimated_cost_usd)} 추정`
+  const main = cost.main_orchestrator;
+  const parent = main && ['observed', 'partial'].includes(main.status) && observed(main.estimated_cost_usd, main.estimated_observed_requests)
+    ? `부모 세션 ${money(main.estimated_cost_usd)} 추정`
     : '부모 세션 미관측';
   const at = new Date(millis(cost.aggregated_at));
   const note = [parent];
@@ -136,11 +149,12 @@ function createRow(key) {
   const mainlabel = make('span', 'mainlabel');
   const feature = make('span', 'feature');
   const project = make('span', 'project');
+  const shown = make('span', 'project');
   const reason = make('span', 'reason');
   const times = make('span', 'times');
   const elapsed = make('span', 'elapsed');
   const event = make('span', 'event');
-  mainlabel.append(feature, project);
+  mainlabel.append(feature, project, shown);
   text.append(mainlabel, reason);
   times.append(elapsed, event);
   summary.append(kind, text, times, icon('chevron-right', 'arrow'));
@@ -175,7 +189,7 @@ function createRow(key) {
   node.append(summary, detail);
 
   const row = {
-    node, summary, kind, feature, project, reason, elapsed, event, where, branch, started, stateSince,
+    node, summary, kind, feature, project, shown, reason, elapsed, event, where, branch, started, stateSince,
     last, runtime, basisText, basisNote, costMain, costNote, log, pre, category: null, lastGood: null,
   };
   node.addEventListener('toggle', () => { if (node.open) loadDetail(key); });
@@ -195,15 +209,17 @@ function updateRow(row, f) {
     row.feature.dataset.full = name;
     row.feature.textContent = name;
   }
-  row.project.textContent = projectName(f);
-  row.reason.textContent = f.label;
-  row.where.textContent = f.worktree;
-  row.branch.textContent = f.branch || '확인 불가';
-  row.started.textContent = stamp(f.times.run_started_at);
-  row.stateSince.textContent = stamp(f.times.state_since);
-  row.last.textContent = stamp(f.times.last_activity_at);
-  row.runtime.textContent = f.runtime ? f.runtime.commit.slice(0, 7) : '확인 불가';
-  row.basisText.textContent = f.label;
+  setText(row.project, projectName(f));
+  setText(row.shown, shownBranch(f));
+  row.shown.hidden = !row.shown.textContent;
+  setText(row.reason, f.label);
+  setText(row.where, f.worktree);
+  setText(row.branch, f.branch || '확인 불가');
+  setText(row.started, stamp(f.times.run_started_at));
+  setText(row.stateSince, stamp(f.times.state_since));
+  setText(row.last, stamp(f.times.last_activity_at));
+  setText(row.runtime, f.runtime ? f.runtime.commit.slice(0, 7) : '확인 불가');
+  setText(row.basisText, f.label);
   renderBasisNote(row);
   tickRow(row);
 }
@@ -212,18 +228,18 @@ function renderBasisNote(row) {
   const extra = row.f.category === 'UNREADABLE'
     ? `마지막 정상 관측 ${row.lastGood ? stamp(row.lastGood) : '없음'}`
     : '';
-  row.basisNote.textContent = [codes(row.f), extra].filter(Boolean).join(' / ');
+  setText(row.basisNote, [codes(row.f), extra].filter(Boolean).join(' / '));
 }
 
 function tickRow(row) {
   const f = row.f;
   const total = totalText(f);
-  row.elapsed.textContent = total;
+  setText(row.elapsed, total);
   row.elapsed.setAttribute('aria-label', `총 경과 ${total}`);
   const event = eventText(f);
-  row.event.textContent = event;
+  setText(row.event, event);
   row.summary.setAttribute('aria-label',
-    [featureName(f), projectName(f), f.label, `총 경과 ${total}`, event].filter(Boolean).join(', '));
+    [featureName(f), projectName(f), shownBranch(f), f.label, `총 경과 ${total}`, event].filter(Boolean).join(', '));
 }
 
 function loadDetail(key) {
@@ -342,48 +358,72 @@ function render(next) {
   if (!el('projects').hidden) renderProjects(snapshot.projects);
 }
 
-// Middle truncation that keeps the tail, as fitNames in the design reference.
+// Middle truncation that keeps the tail (the identifying end of a feature name, up to 8 characters).
+// The shortest form of the name is reserved first; the project and branch share what is left.
 function fitNames() {
   for (const row of rows.values()) {
     const n = row.feature;
     if (!n.isConnected) continue;
     const raw = Array.from(n.dataset.full || '');
-    n.textContent = raw.join('');
-    n.setAttribute('aria-label', raw.join(''));
-    const max = n.parentNode.clientWidth - 4 - (n.nextElementSibling.offsetWidth + 11);
-    if (max <= 0) continue;
+    const tail = Math.min(8, Math.max(1, raw.length - 1));
+    const short = (head) => raw.slice(0, head).join('') + '…' + raw.slice(-tail).join('');
+    const beside = [];
+    for (let s = n.nextElementSibling; s; s = s.nextElementSibling) if (!s.hidden) beside.push(s);
+    const gap = (s) => (parseFloat(getComputedStyle(s).marginLeft) || 0) + 1;
     const range = document.createRange();
     const measure = () => { range.selectNodeContents(n); return range.getBoundingClientRect().width; };
-    for (let size = raw.length - 1; size >= 4 && measure() > max; size--) {
-      const tail = Math.min(8, Math.ceil(size * 0.46));
-      n.textContent = raw.slice(0, size - tail).join('') + '…' + raw.slice(-tail).join('');
-    }
+    const width = n.parentNode.clientWidth - 4;
+    n.textContent = raw.length > tail + 1 ? short(1) : raw.join('');
+    const rest = width - measure() - beside.reduce((sum, s) => sum + gap(s), 0);
+    const share = Math.max(0, Math.min(width * 0.42, rest / (beside.length || 1)));
+    for (const s of beside) s.style.maxWidth = `${Math.floor(share)}px`;
+    n.textContent = raw.join('');
+    n.setAttribute('aria-label', raw.join(''));
+    const max = width - beside.reduce((sum, s) => sum + s.offsetWidth + gap(s), 0);
+    if (max <= 0) continue;
+    for (let head = raw.length - tail - 1; head >= 1 && measure() > max; head--) n.textContent = short(head);
   }
+}
+
+const projectItems = new Map();
+const noProjects = make('p', 'folder', '연결한 프로젝트가 없습니다.');
+const addProject = make('button', 'secondary', '프로젝트 추가');
+addProject.type = 'button';
+addProject.dataset.add = '';
+
+function projectItem(p) {
+  const item = make('div', 'folder');
+  const name = make('span');
+  const path = make('span', 'path');
+  const note = make('span', 'note');
+  const button = make('button', 'secondary', '연결 해제');
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    invoke('disconnect_project', { id: p.id }).then(refresh).catch(() => {});
+  });
+  item.append(name, path, note, button);
+  return { item, name, path, note, button };
 }
 
 function renderProjects(projects) {
   const box = el('projects');
-  const nodes = [];
   const active = projects.filter((p) => p.status === 'ACTIVE');
-  if (!active.length) nodes.push(make('p', 'folder', '연결한 프로젝트가 없습니다.'));
+  const nodes = active.length ? [] : [noProjects];
+  const ids = new Set(active.map((p) => p.id));
+  for (const id of projectItems.keys()) if (!ids.has(id)) projectItems.delete(id);
   for (const p of active) {
-    const item = make('div', 'folder', basename(p.path));
-    item.append(make('span', 'path', p.path));
-    if (p.diagnostics.length) item.append(make('span', 'note', HINTS[p.diagnostics[0].code] || '프로젝트 상태를 확인할 수 없어요'));
-    const button = make('button', 'secondary', '연결 해제');
-    button.type = 'button';
-    button.setAttribute('aria-label', `${basename(p.path)} 연결 해제`);
-    button.addEventListener('click', () => {
-      invoke('disconnect_project', { id: p.id }).then(refresh).catch(() => {});
-    });
-    item.append(button);
-    nodes.push(item);
+    if (!projectItems.has(p.id)) projectItems.set(p.id, projectItem(p));
+    const view = projectItems.get(p.id);
+    setText(view.name, basename(p.path));
+    setText(view.path, p.path);
+    setText(view.note, p.diagnostics.length ? (HINTS[p.diagnostics[0].code] || '프로젝트 상태를 확인할 수 없어요') : '');
+    view.note.hidden = !p.diagnostics.length;
+    view.button.setAttribute('aria-label', `${basename(p.path)} 연결 해제`);
+    nodes.push(view.item);
   }
-  const add = make('button', 'secondary', '프로젝트 추가');
-  add.type = 'button';
-  add.dataset.add = '';
-  nodes.push(add);
-  box.replaceChildren(...nodes);
+  nodes.push(addProject);
+  const same = nodes.length === box.children.length && nodes.every((n, i) => box.children[i] === n);
+  if (!same) box.replaceChildren(...nodes);
 }
 
 function setProjects(on) {

@@ -152,9 +152,11 @@ fn cost_separates_reported_estimated_and_unobserved_and_never_shows_zero_for_mis
     assert_eq!(cost["estimated_cost_usd"], json!(0.5));
     assert_eq!(cost["cost_unknown_invocations"], json!(1));
     assert_eq!(cost["usage_unobserved_invocations"], json!(2));
+    // A summary from before the counts carries none: null, never a count made from today's log.
+    assert_eq!(cost["reported_observed_invocations"], Value::Null);
     assert_eq!(
         cost["main_orchestrator"],
-        json!({ "status": "unobserved", "estimated_cost_usd": null })
+        json!({ "status": "unobserved", "estimated_cost_usd": null, "estimated_observed_requests": null })
     );
     assert_eq!(
         cost["aggregated_at"],
@@ -179,7 +181,66 @@ fn cost_separates_reported_estimated_and_unobserved_and_never_shows_zero_for_mis
     assert_eq!(cost["estimated_cost_usd"], Value::Null);
     assert_eq!(
         cost["main_orchestrator"],
-        json!({ "status": "partial", "estimated_cost_usd": 0.4 })
+        json!({ "status": "partial", "estimated_cost_usd": 0.4, "estimated_observed_requests": null })
     );
+
+    // The counts are the summary's, made from the same deduplicated rows as its amounts.
+    fs::write(
+        &summary,
+        json!({ "reported_cost_usd": 0, "reported_observed_invocations": 1, "estimated_cost_usd": 0, "estimated_observed_invocations": 0,
+                "main_orchestrator": { "status": "partial", "attributed": { "requests": 2, "cost_unknown_requests": 2, "estimated_cost_usd": 0 } } })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("usage.jsonl"),
+        "{\"cost_usd\":3}\n{\"estimated_cost_usd\":1}\n",
+    )
+    .unwrap();
+    let cost = feature_cost(&snap, "t1").unwrap();
+    assert_eq!(cost["reported_observed_invocations"], json!(1));
+    assert_eq!(cost["estimated_observed_invocations"], json!(0));
+    assert_eq!(
+        cost["main_orchestrator"],
+        json!({ "status": "partial", "estimated_cost_usd": 0, "estimated_observed_requests": 0 })
+    );
+
+    // A total that holds side iterations counts their observed amounts too: a request of unknown
+    // cost next to a paid side iteration is an observed parent estimate.
+    fs::write(
+        &summary,
+        json!({ "main_orchestrator": { "status": "partial", "attributed": { "requests": 1, "cost_unknown_requests": 1,
+                "estimated_cost_usd": 0, "total_estimated_cost_usd": 0.4,
+                "auxiliary": { "iterations": 1, "estimated_cost_usd": 0.4, "cost_unknown_iterations": 0 } } } })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        feature_cost(&snap, "t1").unwrap()["main_orchestrator"],
+        json!({ "status": "partial", "estimated_cost_usd": 0.4, "estimated_observed_requests": 1 })
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_row_that_leaves_the_snapshot_and_returns_starts_from_the_recent_tail() {
+    let root = scratch("log-return");
+    let tree = root.join("t1");
+    let shown = snapshot(&[&tree]);
+    let log = tree.join(".agent-work/live.log");
+    fs::write(&log, lines(0, 10)).unwrap();
+    let mut tail = LogTail::default();
+    assert!(tail.read(&shown, "t1").unwrap().reset);
+    append(&log, &lines(10, 12));
+    assert_eq!(tail.read(&shown, "t1").unwrap().text, lines(10, 12));
+
+    tail.retain(&snapshot(&[]));
+    let again = tail.read(&shown, "t1").unwrap();
+    assert!(again.reset);
+    assert_eq!(again.text, lines(0, 12));
+
+    tail.retain(&shown);
+    append(&log, &lines(12, 13));
+    assert_eq!(tail.read(&shown, "t1").unwrap().text, lines(12, 13));
     fs::remove_dir_all(root).unwrap();
 }

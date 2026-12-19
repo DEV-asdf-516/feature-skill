@@ -231,3 +231,22 @@ fn runtime_info_is_the_runtime_self_description() {
         "{\"kind\":\"feature-watch\",\"abi\":1,\"generation\":2}\n"
     );
 }
+
+#[test]
+fn registration_gives_up_on_a_held_lock_instead_of_blocking_the_command() {
+    let root = scratch("held-lock");
+    let home = root.join("home");
+    let dir = repo(&root);
+    fs::create_dir_all(home.join("watch")).unwrap();
+    let held = fs::File::create(home.join("watch/projects.lock")).unwrap();
+    held.lock().unwrap();
+    let started = std::time::Instant::now();
+    let (ok, _) = register_cli(&home, &["--via", "RUN", "--path", dir.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(!home.join("watch/projects.json").exists());
+    held.unlock().unwrap();
+    let (ok, out) = register_cli(&home, &["--via", "RUN", "--path", dir.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    fs::remove_dir_all(root).unwrap();
+}

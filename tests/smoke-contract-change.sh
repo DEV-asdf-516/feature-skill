@@ -164,6 +164,17 @@ expect "G1 차단" 2 CONTRACT_CHANGE_APPROVAL_REQUIRED
 [ ! -s "$MOCK_LOG" ] || fail "G1: 모델 호출이 있었다: $(calls)"
 [ "$(auth_sum)" = "$before" ] || fail "G1: 권위 상태가 바뀌었다"
 PLAN="$(ls "$AW"/contract-change/plans/*.json)"; PID="$(jq -r .plan_id "$PLAN")"
+# 승인 대기 계획: 이 멈춤의 run-state history 항목에 후보 정본 sha 와 함께 실린다. 같은 계획의 멈춤이 이어지면 처음 시각(since)을 잇는다
+stop_plan() { jq -c '.history | last | .plan' "$AW/run-state.json"; }
+jq -e --arg p "$PID" --arg c "$(jq -r .binding.candidate_canonical_sha256 "$PLAN")" \
+  '.history | last | .status == "NEED_USER" and .reason == "CONTRACT_CHANGE_APPROVAL_REQUIRED" and .plan.id == $p and .plan.candidate_canonical_sha256 == $c and .plan.since == .at' \
+  "$AW/run-state.json" >/dev/null || fail "G1: 멈춤 항목에 기다리는 계획이 없음: $(stop_plan)"
+aw_first="$(stop_plan | jq -r .since)"; sleep 1
+expect "G1 반복" 2 CONTRACT_CHANGE_APPROVAL_REQUIRED
+jq -e --arg p "$PID" --arg at "$aw_first" '.history | last | .plan.id == $p and .plan.since == $at and .at != $at' "$AW/run-state.json" >/dev/null \
+  || fail "G1: 같은 계획의 반복 멈춤이 대기 시작을 잇지 않음: $(stop_plan)"
+[ ! -e "$AW/contract-change/awaiting.json" ] || fail "G1: 따로 쓰는 대기 기록이 남았다"
+[ ! -s "$MOCK_LOG" ] && [ "$(auth_sum)" = "$before" ] || fail "G1 반복: 모델 호출 또는 권위 상태 변경"
 jq -e '.verdict == "APPROVAL_REQUIRED" and (.effects.reconsensus | index("impl")) and (.effects.units_rerun == ["01-core"]) and (.effects.units_kept == [])
        and (.protected | index("WORKER_ENTERED")) and .binding.draft' "$PLAN" >/dev/null || fail "G1: 계획 내용이 다름: $(jq -c '{verdict,effects,protected}' "$PLAN")"
 grep -qF -- "--contract-change-apply $PID" "$TMP/run.log" || fail "G1: 적용 명령 안내가 없음"
@@ -238,6 +249,13 @@ expect "G6 직접 결정" 2 CONTRACT_CHANGE_UNKNOWN
 [ "$(jq -c .journal "$AW/contract-state.json")" = "$ledger" ] && [ "$(auth_sum)" = "$before" ] && [ ! -s "$MOCK_LOG" ] || fail "G6: ledger·권위 상태가 바뀌거나 모델을 불렀다"
 jq -e '(.binding.candidate_decisions | length) == 1 and (.effects.reconsensus | index("impl")) and (.binding.draft | not) and (.effects.units_unknown == [{"id":"01-core","status":"IMPACT_REQUIRED"}])' "$(ls -t "$AW"/contract-change/plans/*.json | head -1)" >/dev/null \
   || fail "G6: 계획이 새 결정을 후보로 다루지 않음"
+# 이 대기 중의 답 기록(--record-decision)은 run-state 를 쓰지 않으므로 멈춤 항목에 실린 기다리는 계획도 그대로다
+g6_state="$(sha < "$AW/run-state.json")"; g6_plan="$(jq -c '.history | last | .plan' "$AW/run-state.json")"
+[ "$g6_plan" != null ] || fail "G6: 멈춤 항목에 기다리는 계획이 없음"
+printf '%s\n' '{"version":1}' > "$TMP/g6-record.json"
+run --record-decision "$TMP/g6-record.json" > /dev/null
+[ "$(sha < "$AW/run-state.json")" = "$g6_state" ] && [ ! -e "$AW/contract-change/awaiting.json" ] \
+  || fail "G6: --record-decision 이 run-state 의 대기 계획을 바꿨다: $g6_plan → $(jq -c '.history | last | .plan' "$AW/run-state.json")"
 pass "G6: ledger 뒤 직접 붙인 USER_DECISION(어느 unit 에도 결속되지 않은 전역 결정) → 동기화 전에 CONTRACT_CHANGE_UNKNOWN(완료 unit 01 의 영향 판정 불가, ledger 불변, 모델 0회)"
 
 # ===== N1. native PREPARED 요청 + 충돌 변경 =====
@@ -905,6 +923,10 @@ jq -e 'any(.actions[]; .action == "RELOCK_PROJECTION") and (.effects.units_kept 
 expect "D6 승인 적용" 0 - --contract-change-apply "$(jq -r .plan_id "$D6PLAN")"
 [ ! -f "$AW/implementation-units.lock.json" ] || fail "D6 전제: 적용 뒤 lock 이 보관되지 않음"
 canon="$(sha < "$AW/feature-contract.json")"; done1="$(sha < "$AW/units/01-core/done.json")"
+: > "$MOCK_LOG"; (cd "$P" && bash "$P/.claude/skills/feature/scripts/feature-run.sh" --feature "$ID" --contract-impact) > "$TMP/impact.txt" 2>&1
+grep -q '■ 구현 단위 (implementation-units.json 순서 — lock 재확정 대기' "$TMP/impact.txt" && grep -q '01-core' "$TMP/impact.txt" && ! grep -q '워커 진입 전' "$TMP/impact.txt" \
+  && [ ! -f "$AW/implementation-units.lock.json" ] && [ "$(sha < "$AW/units/01-core/done.json")" = "$done1" ] && [ ! -s "$MOCK_LOG" ] \
+  || { cat "$TMP/impact.txt" >&2; fail "D6: lock 재확정 대기 중 --contract-impact 가 완료 unit 을 보이지 않고 워커 진입 전이라고 함"; }
 printf '(.approach.decisions[] | select(.id == "%s") | .contract) |= . + " Designer drift after relock."\n' "$DEC1" > "$MOCK_STATE/designer.jq"
 : > "$MOCK_STATE/block"; : > "$MOCK_LOG"; rc="$(run)"
 [ "$rc/$(reason)" = 2/DESIGNER_CANDIDATE_APPROVAL_REQUIRED ] && [ "$(sha < "$AW/feature-contract.json")" = "$canon" ] && [ "$(sha < "$AW/units/01-core/done.json")" = "$done1" ] \
