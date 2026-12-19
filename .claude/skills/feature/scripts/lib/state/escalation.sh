@@ -142,7 +142,9 @@ user_escalation_supersede() { # target why
 }
 # 사용자 보고문: blocker 마다 id·쟁점·선택지·근거 + 끝에 답을 기록하는 명령과 입력(decision_record_guide).
 user_escalation_report() { # target
-  jq -r '.issues[] | "  [\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then "\n      선택지: \(.options | join(" | "))" else "" end)
+  local open
+  open="$(user_escalation_unanswered "$1" | jq -Rsc 'split("\n") | map(select(length > 0))')" || return 1
+  jq -r --argjson open "$open" '.issues[] | .id as $id | select($open | index($id)) | "  [\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then "\n      선택지: \(.options | join(" | "))" else "" end)
     + "\n      근거: \((.basis_refs + .conflict_refs + .code_refs) | join(", "))"' "$(user_escalation_file "$1")"
   printf '  %s\n' "$(decision_record_guide ESCALATION "$1")"
 }

@@ -150,7 +150,7 @@ gate_apply() { # 이름
   case "$rc/$(reason)" in 2/CONTRACT_CHANGE_UNKNOWN|2/CONTRACT_CHANGE_APPROVAL_REQUIRED) ;; *) tail -20 "$TMP/run.log"; fail "$1: 원장 끝 결정이 수용 전 게이트에서 멈추지 않음 (rc $rc/$(reason))";; esac
   [ ! -s "$MOCK_LOG" ] || fail "$1: 수용 전 게이트가 모델을 불렀다"
   plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
-  bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "$1: 승인 계획 적용 실패"; }
+  contract_fixture_approved_run "$RUN" --contract-change-apply "$(jq -r .plan_id "$plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "$1: 승인 계획 적용 실패"; }
 }
 decision() { # UD-id question answer [link-kind link-key] — 사용자 결정 원장에 한 줄
   CONTRACT_FIXTURE_QUESTION="$2" CONTRACT_FIXTURE_ANSWER="$3" contract_fixture_decision "$TMP/repo" "$1" impl ${4:+"$4"} ${5:+"$5"}
@@ -189,7 +189,7 @@ rc="$(run_runner)"
 case "$rc/$(reason)" in 2/CONTRACT_CHANGE_APPROVAL_REQUIRED|2/CONTRACT_CHANGE_UNKNOWN) ;; *) tail -20 "$TMP/run.log"; fail "R11: 원장 끝 결정이 수용 전 게이트에서 멈추지 않음 (rc $rc/$(reason))";; esac
 [ ! -s "$MOCK_LOG" ] || fail "R11: 게이트가 모델을 불렀다: $(paste -sd'|' "$MOCK_LOG")"
 r11_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
-bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$r11_plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "R11: 승인 계획 적용 실패"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$(jq -r .plan_id "$r11_plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "R11: 승인 계획 적용 실패"; }
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -30 "$TMP/run.log"; fail "R11: 재개 실행이 DONE 이 아님 (rc $rc/$(reason))"; }
 [ "$(workers)" = "worker 04-unit" ] || fail "R9: unit 04 의 레코드만 바뀌었는데 다른 unit 워커가 다시 호출됨: $(workers)"

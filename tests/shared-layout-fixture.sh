@@ -9,7 +9,7 @@
 #   shared_layout_initialized <dir> [NAME=value...]   운영 명령으로 만든 프로젝트: git 저장소를 만들고 $FEATURE_SKILL_HOME 의 feature-skill init 을 실행한 뒤 설정 줄을 채우고 커밋한다
 #   shared_layout_delegators <dir> <version-dir>      그 버전의 위임 파일을 등록된 훅 경로 여섯 곳에 둔다(shared_layout_project 가 부른다)
 #   shared_layout_feature <project> <id> <version-dir>  그 버전의 러너로 피처를 처음 시작해(DESIGN_MISSING 에서 멈춘다) 결속된 worktree 의 경로를 stdout 에 낸다
-#   shared_layout_repository <dir>                    임시 소스 저장소(install.sh 와 소스 저장소 표식 포함, Rust 소스는 없다) — 커밋마다 태그: unsupported(관리 명령 없음) → A → B. main 은 A, 체크아웃은 B(브랜치 next)다
+#   shared_layout_repository <dir> [NAME value...]    임시 소스 저장소(install.sh 와 소스 저장소 표식 포함, Rust 소스는 없다) — 커밋마다 태그: unsupported(관리 명령 없음) → A → B. main 은 A, 체크아웃은 B(브랜치 next)다
 #   shared_layout_home <dir>                          HOME·저장소·Claude 설정 위치를 <dir> 아래로 돌린다(export). 관리 명령을 쓰는 스모크는 맨 앞에서 부른다
 #   shared_layout_manage <program> [인자...]          관리 명령 실행 — 그 위치들이 임시 디렉터리 아래가 아니면 실행하지 않고 끝낸다
 #   shared_layout_codex <file> <state-dir>            가짜 App Server(tests/fake-codex-app-server.py)를 부르는 codex. <state>/<모델>.reply-<n>(없으면 <모델>.reply)이 그 모델의 n 번째 turn 의
@@ -101,9 +101,12 @@ shared_layout_feature() { # project id version-dir
   printf '%s\n' "$tree"
 }
 
-shared_layout_repository() { # dir
-  local dir="$1" skill="$1/.claude/skills/feature" held="$1.held"
-  shared_layout_source "$dir" && mkdir -p "$dir/rust/crates/feature-contract" "$held" && cp "$_shared_layout_root/rust/Cargo.lock" "$dir/rust/" \
+shared_layout_repository() { # dir [NAME value...]
+  local dir="$1" skill="$1/.claude/skills/feature" held="$1.held"; shift
+  shared_layout_source "$dir" || return 1
+  # 검사가 요구하는 설정만 이 임시 배포본에 고정한다.
+  if [ "$#" -gt 0 ]; then config_fixture_set "$skill/config.sh" "$@" || return 1; fi
+  mkdir -p "$dir/rust/crates/feature-contract" "$held" && cp "$_shared_layout_root/rust/Cargo.lock" "$dir/rust/" \
     && cp "$_shared_layout_root/rust/crates/feature-contract/Cargo.toml" "$dir/rust/crates/feature-contract/" \
     && mv "$skill/scripts/feature-skill.sh" "$held/" && cp "$skill/SKILL.md" "$held/SKILL.md" && echo "처음 배포된 본문" >> "$skill/SKILL.md" \
     && git init -q -b main "$dir" && _shared_layout_commit "$dir" unsupported "2026-01-01T00:00:00+00:00" || return 1

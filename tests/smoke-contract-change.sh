@@ -48,7 +48,23 @@ sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.
   s|^DESIGNER_CLI=.*|DESIGNER_CLI=\"claude\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^REVIEWER_CLI=.*|REVIEWER_CLI=\"codex\"|; s|^FIXER_CLI=.*|FIXER_CLI=\"claude\"|" "$CFG" && rm -f "$CFG.bak"
 sed -i.bak 's|^BASELINE_CHECK=.*|BASELINE_CHECK="0"|' "$CFG" && rm -f "$CFG.bak"
 printf '.agent-work/\n.claude/\n.codex/\n' > "$P/.gitignore"
-for f in a b c; do echo "base $f" > "$P/src/$f.txt"; done
+if [ "${RECOVERY_LATE_FIXTURE:-0}" = 1 ]; then
+  printf '%s\n' '/검사 자료.txt' '/검사 보고.txt' >> "$P/.gitignore"
+fi
+for f in a b c d e; do echo "base $f" > "$P/src/$f.txt"; done
+if [ "${RECOVERY_LATE_FIXTURE:-0}" = 1 ]; then
+  mkdir -p "$P/tests"
+  cat > "$P/tests/recovery-late.sh" <<'RECOVERY_LATE'
+#!/usr/bin/env bash
+set -eu
+grep -qx ready "검사 자료.txt"
+printf 'check ran\n' > "검사 보고.txt"
+need=1
+if grep -Fxq 'worker 05-next' src/e.txt; then need=3; fi
+test "$(grep -Fxc 'worker 01-core' src/a.txt)" -ge "$need"
+RECOVERY_LATE
+  chmod +x "$P/tests/recovery-late.sh"
+fi
 ( cd "$P" && git init -q -b main && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline ) || fail "저장소 준비 실패"
 export MOCK_LOG="$TMP/mock/calls.log" MOCK_STATE="$TMP/mock" MOCK_FC="$FC_BIN"; : > "$MOCK_LOG"
 export MOCK_CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$P/.claude/skills/feature/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
@@ -72,7 +88,11 @@ case "$schema" in
     file="$(printf '%s\n' "$prompt" | sed -n 's/^\[UNIT SCOPE\] \({.*}\).*$/\1/p' | head -1 | jq -r '.files[0]')"
     echo "worker $unit" >> "$MOCK_LOG"
     [ ! -f "$MOCK_STATE/fail-$n" ] || exit 9
-    echo "worker $unit" >> "$file"
+    if [ "$unit" = 04-wip ] && [ -f "$MOCK_STATE/partial-04" ]; then
+      grep -Fxq 'partial work' "$file" || echo 'partial work' >> "$file"
+    elif [ "$unit" != 04-wip ] || [ ! -f "$MOCK_STATE/recovery-gap-04" ] || ! grep -Fxq "worker $unit" "$file"; then
+      echo "worker $unit" >> "$file"
+    fi
     if [ -f "$MOCK_STATE/undecided-$n" ]; then
       mv "$MOCK_STATE/undecided-$n" "$MOCK_STATE/undecided-$n.used"
       printf '{"status":"UNDECIDED","undecided":[{"kind":"DOC_GAP","location":"%s","paths":["%s"],"decision_needed":"Which state?","options":["A","B"]}],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' "$file" "$file" > "$out"; exit 0
@@ -96,7 +116,7 @@ chmod +x "$TMP/bin/codex" "$TMP/bin/claude"
 
 ID=""; WT=""; AW=""
 use() { ID="$1"; WT="$WORK/p-feature-$1"; AW="$WT/.agent-work"; : > "$MOCK_LOG"; }
-run() { (cd "$P" && bash "$P/.claude/skills/feature/scripts/feature-run.sh" --feature "$ID" "$@") > "$TMP/run.log" 2>&1; echo $?; }
+run() { (cd "$P" && contract_fixture_approved_run "$P/.claude/skills/feature/scripts/feature-run.sh" --feature "$ID" "$@") > "$TMP/run.log" 2>&1; echo $?; }
 calls() { paste -sd'|' "$MOCK_LOG"; }
 reason() { grep -o '^\[FEATURE-RESULT v1\] exit=[0-9]* status=[A-Z_]* reason=[A-Z_]*' "$TMP/run.log" | tail -1 | sed 's/.*reason=//'; } # 마지막 결과 블록(적용·답 기록 모드는 run-state 를 쓰지 않는다)
 put() { fc encode "$1" > "$AW/contract-draft.toon" || fail "초안 encode 실패"; sha < "$AW/feature-contract.json" > "$AW/contract-draft.base"; }
@@ -395,12 +415,23 @@ smoke_case_done gap; fi
 if smoke_case safety; then
 # ===== K1. 사슬: unit 01~03 완료 뒤(리뷰 전 — 피처는 DONE 이 아니다) unit 01 의 계약 변경 =====
 use f5
+SAFETY_BASE_UNITS=("${UNITS[@]}")
+UNITS+=("04-wip:src/d.txt:tests/d.sh" "05-next:src/e.txt:tests/e.sh")
 expect "f5 준비" 3 DESIGN_MISSING
+if [ "${RECOVERY_LATE_FIXTURE:-0}" = 1 ]; then
+  printf 'ready\n' > "$WT/검사 자료.txt"
+fi
 printf '%s\n' "$CONTRACT_FIXTURE_REQUEST" > "$AW/request.txt"
 contract_fixture_design "$WT" f5 "${UNITS[@]}" && expect "f5 설계" 3 IMPL_DOCS_MISSING
-contract_fixture_json f5 IMPL "${UNITS[@]}" | jq "$TRUE_TESTS" > "$TMP/impl.json"; contract_fixture_write "$WT" "$TMP/impl.json"
-: > "$MOCK_STATE/review-fail"; rc="$(run)"; rm -f "$MOCK_STATE/review-fail"
-[ "$rc" != 0 ] && [ "$(jq -r .status "$AW/run-state.json")" != DONE ] || fail "f5: 리뷰 실패가 멈추지 않음(rc $rc)"
+contract_fixture_json f5 IMPL "${UNITS[@]}" | jq --arg late "${RECOVERY_LATE_FIXTURE:-0}" '
+ .units[0].targeted_test.argv = (if $late == "1" then ["tests/recovery-late.sh"] else ["grep","-qx","worker 01-core","src/a.txt"] end)
+ | .units[1].targeted_test.argv = ["grep","-qx","worker 02-more","src/b.txt"]
+ | .units[2].targeted_test.argv = ["grep","-qx","worker 03-last","src/c.txt"]
+ | .units[3].targeted_test.argv = ["grep","-qx","worker 04-wip","src/d.txt"]
+ | .units[4].targeted_test.argv = ["grep","-qx","worker 05-next","src/e.txt"]' > "$TMP/impl.json"; contract_fixture_write "$WT" "$TMP/impl.json"
+: > "$MOCK_STATE/partial-04"; rc="$(run)"; rm -f "$MOCK_STATE/partial-04"
+[ "$rc" != 0 ] && [ "$(jq -r .status "$AW/run-state.json")" != DONE ] &&
+  grep -Fxq 'partial work' "$WT/src/d.txt" || fail "f5: 04의 기록된 미완료 작업이 남은 채 멈추지 않음(rc $rc)"
 for u in 01-core 02-more 03-last; do [ -f "$AW/units/$u/done.json" ] || fail "f5: unit $u 미완료"; done
 DEC1="$(jq -r '[.approach.decisions[] | select(.implementation_refs | index("IMP-001"))][0].id' "$AW/feature-contract.json")"
 jq --arg d "$DEC1" '(.approach.decisions[] | select(.id == $d) | .contract) |= . + " Chain change."' "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.json"
@@ -414,7 +445,7 @@ jq -e '.effects.units_rerun == ["01-core"] and .effects.units_chain_after_first_
        and (.protected | index("WORKER_ENTERED"))' "$KPLAN" >/dev/null \
   || fail "K1: 사슬 계획이 다름: $(jq -c '{effects:(.effects|del(.native_request)), actions, cost}' "$KPLAN")"
 [ "$(auth_sum)" = "$before" ] && [ ! -s "$MOCK_LOG" ] || fail "K1: 권위 상태가 바뀌거나 모델을 불렀다"
-grep -q '\[재개 주의\].*UNIT_CHECKPOINT_CHAIN_STALE.*계약 변경만 승인.*비파괴 복구는 없다' "$TMP/run.log" \
+grep -q '\[재개 주의\].*UNIT_CHECKPOINT_CHAIN_STALE.*계약 변경만 승인.*별도 사슬 복구 계획' "$TMP/run.log" \
   && ! grep -q 'NON_DESTRUCTIVE_RECOVERY' "$TMP/run.log" || fail "K1: 사람용 계획도 사슬 정지와 승인 범위를 보여야 한다"
 chain_state() {
   ( cd "$WT" && git status --porcelain && git ls-files --stage && \
@@ -422,6 +453,17 @@ chain_state() {
 }
 chain_before="$(chain_state)"
 pass "K1: 사슬 정지는 적용 조치가 아니라 예상 효과(01/02·03)로 표시한다 — 승인 범위는 계약 변경만, 모델 0회·상태 불변"
+# The pre-tool hook is not involved. An older/stale flag may not authorize
+# a different plan through the official runner either.
+printf '%064d\n' 1 > "$P/.claude/ALLOW_CONTRACT_CHANGE"
+old_token="$(sha < "$P/.claude/ALLOW_CONTRACT_CHANGE")"
+rc=0
+(cd "$P" && bash "$P/.claude/skills/feature/scripts/feature-run.sh" --feature "$ID" --runner-approval --contract-change-apply "$(jq -r .plan_id "$KPLAN")") > "$TMP/run.log" 2>&1 || rc=$?
+[ "$rc" = 2 ] && grep -q 'reason=CONTRACT_CHANGE_APPROVAL_REQUIRED' "$TMP/run.log" &&
+  [ "$(auth_sum)" = "$before" ] && [ "$(chain_state)" = "$chain_before" ] &&
+  [ "$(sha < "$P/.claude/ALLOW_CONTRACT_CHANGE")" = "$old_token" ] && [ ! -s "$MOCK_LOG" ] ||
+  { tail -12 "$TMP/run.log" >&2; fail "K1 승인 결속: 다른 계획 표식이 정본·작업·원장에 영향을 줌"; }
+pass "K1 승인 결속: 이전 승인 표식은 다른 계획을 적용하지 않으며 그대로 보존"
 
 # ===== G7·L1·L2·PF·A1: 적용의 승인 결속·동시성·preflight·중단 =====
 ND="$AW/native-agent"; mkdir -p "$ND/requests"; fake_request PREPARED
@@ -609,6 +651,136 @@ expect "H1g 일반 실행" 2 CONTRACT_CHANGE_BLOCKED
 expect "H1g 다시 보관" 0 - --contract-change-hold
 pass "H1g(8차 P1-2·9차 P2-1): 복원 도중 중단 뒤 미리 보기는 계획·복구 없이 CONTRACT_CHANGE_INTERRUPTED, 일반 실행 → G0 가 복원 기록(restore.json)대로 초안·기준 sha 까지 마저 옮긴 뒤 계획(부분 상태 소비 없음)"
 rm -f "$ND/pending.json"
+
+# K2 extends the stopped K1 fixture; do not start a new feature or repeat its
+# setup. A different plan ID cannot authorize effects, even with a flag file.
+if [ "${RECOVERY_TEXT_ONLY_FIXTURE:-0}" = 1 ]; then
+  dec2="$(jq -r '[.approach.decisions[] | select(.implementation_refs | index("IMP-002"))][0].id' "$AW/feature-contract.json")"
+  jq --arg d "$dec2" '(.approach.decisions[] | select(.id == $d) | .contract) |= . + " Wording only."' "$AW/feature-contract.json" > "$TMP/wording.json"
+  put "$TMP/wording.json"
+  stop_for_change "K2 후속 문구 변경"
+  expect "K2 문구 적용" 0 - --contract-change-apply "$(jq -r .plan_id "$(latest_plan)")"
+  expect "K2 문구 영향 선택 전" 2 UNIT_CHECKPOINT_CHAIN_STALE
+  jq -e 'any(.optional_units[]; .id=="02-more") | select(.)' "$AW/unit-contract-impact.request.json" >/dev/null || fail "K2: 02 문구 무영향 후보 없음"
+  jq '{version:2,target_fingerprint,affected_units:[],unaffected_units:["02-more"]}' "$AW/unit-contract-impact.request.json" > "$AW/unit-contract-impact.json"
+fi
+: > "$MOCK_LOG"
+expect "K2 이미 적용된 계약의 복구 계획" 2 UNIT_CHECKPOINT_CHAIN_STALE
+kid="$(sed -nE 's/^.*사슬 복구 계획 ([0-9a-f]{64}):.*$/\1/p' "$TMP/run.log" | tail -1)"
+[ "${#kid}" -eq 64 ] || fail "K2: 승인할 복구 계획 ID 없음"
+pre_k2="$(chain_state)"
+printf '%064d\n' 1 > "$P/.claude/ALLOW_CHAIN_RECOVERY"
+expect "K2 다른 승인" 2 UNIT_CHECKPOINT_CHAIN_STALE
+[ "$(chain_state)" = "$pre_k2" ] && [ ! -s "$MOCK_LOG" ] && [ ! -f "$AW/recovery/active.json" ] \
+  || fail "K2: 다른 계획에 승인 효과가 있었다"
+printf '%s\n' "$kid" > "$P/.claude/ALLOW_CHAIN_RECOVERY"
+FEATURE_CHAIN_RECOVERY_FAULT=after-activate expect "K2 승인 확보 직후 중단" 97 -
+[ ! -f "$P/.claude/ALLOW_CHAIN_RECOVERY" ] && [ -f "$AW/recovery/active.json" ] && [ ! -s "$MOCK_LOG" ] &&
+  [ "$(chain_state)" = "$pre_k2" ] || fail "K2: 승인 중단 전에 승인 밖 효과가 있었다"
+# The just-activated transaction may not use an approval whose saved
+# restoration evidence is missing or damaged. The copy is fixture-local.
+if [ "${RECOVERY_LATE_FIXTURE:-0}" = 1 ]; then
+  jq -e 'any(.ignored_inputs[]; .path=="검사 자료.txt") and all(.ignored_inputs[]; .path!="검사 보고.txt")' \
+    "$AW/recovery/approved/$kid/plan.json" >/dev/null || fail "K2: 실제 입력과 생성 보고서 구분 실패"
+  printf 'drift\n' > "$WT/검사 자료.txt"
+  expect "K2 승인한 ignored 입력 변경" 2 UNIT_CHECKPOINT_CHAIN_STALE
+  [ ! -s "$MOCK_LOG" ] || fail "K2: ignored 입력이 바뀐 뒤 워커를 실행했다"
+  printf 'ready\n' > "$WT/검사 자료.txt"
+fi
+saved="$AW/recovery/approved/$kid/unit-evidence.tar"
+cp -p "$saved" "$TMP/unit-evidence.k2" || fail "K2: 보존본 사본을 만들지 못함"
+printf 'corrupt' >> "$saved"
+expect "K2 승인 뒤 보존 증거 손상" 2 UNIT_CHECKPOINT_CHAIN_STALE
+[ "$(chain_state)" = "$pre_k2" ] && [ ! -s "$MOCK_LOG" ] || fail "K2: 손상된 보존본 위에서 코드/워커 진행"
+cp -p "$TMP/unit-evidence.k2" "$saved" || fail "K2: 보존본 사본을 되돌리지 못함"
+cp "$WT/src/c.txt" "$TMP/c.before"
+printf '%s\n' 'outside edit after approval' >> "$WT/src/c.txt"
+expect "K2 승인 뒤 외부 소스 변경" 2 UNIT_CHECKPOINT_CHAIN_STALE
+[ ! -s "$MOCK_LOG" ] && grep -Fq 'outside edit after approval' "$WT/src/c.txt" ||
+  fail "K2: 외부 변경을 덮었거나 워커를 실행했다"
+cp "$TMP/c.before" "$WT/src/c.txt"
+if [ "${RECOVERY_CANCEL_FIXTURE:-0}" = 1 ]; then
+  printf '%s\n' "$kid" > "$P/.claude/ALLOW_CHAIN_RECOVERY_CANCEL"
+  expect "K2 복구 취소" 2 UNIT_CHECKPOINT_CHAIN_STALE
+  expect "K2 취소 뒤 자동 재개 금지" 2 UNIT_CHECKPOINT_CHAIN_STALE
+  [ ! -s "$MOCK_LOG" ] && [ "$(chain_state)" = "$pre_k2" ] || fail "K2 취소가 코드를 덮거나 워커를 부름"
+  resume_token="$(plan_json | jq -er 'select(.chain_recovery.status == "CANCELLED") | .chain_recovery.resume_approval_id | select(test("^[0-9a-f]{64}$"))')" ||
+    fail "K2 취소 상태에 새 승인 ID가 없음"
+  [ "$resume_token" != "$kid" ] || fail "K2 기존 승인 재사용"
+  printf '%s\n' "$resume_token" > "$P/.claude/ALLOW_CHAIN_RECOVERY"
+fi
+if [ "${RECOVERY_WORKER_CRASH_FIXTURE:-0}" = 1 ]; then
+  FEATURE_CHAIN_RECOVERY_FAULT=after-worker-accept expect "K2 복구 워커 수용 직후 중단" 97 -
+  [ "$(calls)" = 'worker 01-core' ] && [ ! -f "$AW/units/01-core/done.json" ] &&
+    [ -f "$AW/recovery/approved/$kid/results/01-core/accepted-worker" ] ||
+    fail "K2: 워커 수용만 남아 있어야 함: $(calls)"
+fi
+k2_calls='worker 01-core|worker 04-wip|worker 05-next|reviewer'
+if [ "${RECOVERY_GAP_FIXTURE:-0}" = 1 ]; then
+  : > "$MOCK_STATE/recovery-gap-04"; : > "$MOCK_STATE/undecided-04"
+  expect "K2 복구 중 DOC_GAP" 2 UNDECIDED
+  [ "$(calls)" = 'worker 01-core|worker 04-wip' ] || fail "K2 gap 전 호출 횟수 불일치: $(calls)"
+  key="$(jq -er '.gaps[0].key' "$AW/doc-gap-resume.json")"
+  (cd "$WT" && source "$P/.claude/skills/feature/scripts/lib/bootstrap.sh" >/dev/null 2>&1 && decision_record_template DOC_GAP) |
+    jq -e '.answers[].answer = "A"' > "$TMP/recovery-answer.json" || fail "K2 DOC_GAP 입력 템플릿 없음"
+  if [ "${RECOVERY_SCOPE_FIXTURE:-0}" = 1 ]; then
+    jq -n --arg key "$key" --arg impl "$(jq -r .gap_impl_fingerprint "$AW/doc-gap-resume.json")" \
+      '{version:2,gap_tag:$key,gap_impl_fingerprint:$impl,unit_files:{"04-wip":["src/d-extra.txt"]}}' > "$AW/doc-gap-scope-extension.json"
+    jq '.answers[].scope_extension = [{unit:"04-wip",paths:["src/d-extra.txt"]}]' "$TMP/recovery-answer.json" > "$TMP/recovery-scope-answer.json"
+    mv "$TMP/recovery-scope-answer.json" "$TMP/recovery-answer.json"
+  fi
+  expect "K2 공식 사용자 답 기록" 0 - --record-decision "$TMP/recovery-answer.json"
+  expect "K2 답과 같은 결정은 재질문하지 않음" 2 UNDECIDED
+  [ "$(calls)" = 'worker 01-core|worker 04-wip' ] || fail "K2 답을 기록하며 모델을 호출함"
+  jq --arg key "$key" '.approach.decisions += [{id:"DEC-903", implementation_refs:["IMP-004"], mode:"DELEGATED", category:"LOCAL_EXPRESSION", contract:"Use state A.", basis_refs:[], evidence:[], resolved_gap_refs:[$key]}]' "$AW/feature-contract.json" > "$TMP/recovery-gap-edit.json"
+  put "$TMP/recovery-gap-edit.json"
+  k2_calls='worker 01-core|worker 04-wip|worker 04-wip|worker 05-next|reviewer'
+fi
+k2_count=2
+if [ "${RECOVERY_LATE_FIXTURE:-0}" = 1 ]; then
+  k2_calls="${k2_calls%|reviewer}|worker 01-core|reviewer"
+  k2_count=3
+fi
+rc="$(run)"
+[ "$rc" = 0 ] && [ "$(jq -r .status "$AW/run-state.json")" = DONE ] \
+  || { tail -45 "$TMP/run.log" >&2; fail "K2: 승인된 복구가 DONE으로 이어지지 않음 ($rc)"; }
+if [ "${RECOVERY_SCOPE_FIXTURE:-0}" = 1 ]; then
+  jq -e '.scope_extension.state == "APPLIED"' "$AW/doc-gap-resume.json" >/dev/null &&
+    jq -e 'any(.units[]; .id=="04-wip" and (.scope.files|index("src/d-extra.txt")!=null))' "$AW/implementation-units.lock.json" >/dev/null ||
+    fail "K2: 별도 승인한 현재 gap 경로가 lock에 결속되지 않았다"
+fi
+[ "$(calls)" = "$k2_calls" ] || fail "K2: 직접 영향·미완료·신규 유닛 이외의 워커 또는 불필요한 재합의: $(calls)"
+# Only real worker completions carry the current recovery generation. The
+# unchanged successors continue to use their historic DONE plus revalidation.
+for u in 01-core 04-wip 05-next; do
+  jq -e --arg g "$kid" '.recovery_id == $g' "$AW/units/$u/done.json" >/dev/null  || fail "K2: worker 완료가 현재 복구 세대에 결속되지 않음 ($u)"
+done
+[ ! -e "$P/.claude/ALLOW_CHAIN_RECOVERY" ] && [ ! -f "$AW/recovery/active.json" ] && [ -f "$AW/recovery/approved/$kid/finished" ] \
+  || fail "K2: 승인 또는 활성 마커 처리 불일치"
+if [ "${RECOVERY_TEXT_ONLY_FIXTURE:-0}" = 1 ]; then
+  jq -e '(.contract_determinations | last).decision == "unaffected_text_only"' "$AW/units/02-more/done.json" >/dev/null ||
+    fail "K2: 02의 기존 008 문구 무영향 결정이 유지되지 않았다"
+fi
+for item in '02-more:b' '03-last:c'; do
+  u="${item%:*}"; f="${item#*:}"
+  [ "$(grep -Fxc "worker $u" "$WT/src/$f.txt")" = 1 ] || fail "K2: 기존 코드를 덮거나 중복 작성"
+  jq -e '.verdict == "PASS"' "$AW/recovery/approved/$kid/results/$u/revalidate.json" >/dev/null || fail "K2: 후속 재검증 증거 없음"
+done
+[ "$(grep -Fxc 'worker 01-core' "$WT/src/a.txt")" = "$k2_count" ] || fail "K2: 앞 유닛이 실제로 재실행되거나 기존 코드를 보존하지 않았다"
+[ "$(grep -Fxc 'partial work' "$WT/src/d.txt")" = 1 ] &&
+  [ "$(grep -Fxc 'worker 04-wip' "$WT/src/d.txt")" = 1 ] &&
+  [ "$(grep -Fxc 'worker 05-next' "$WT/src/e.txt")" = 1 ] || fail "K2: 미완료 작업 유실, 중복 또는 다음 유닛 미진입"
+if [ "${RECOVERY_LATE_FIXTURE:-0}" = 1 ]; then
+  jq -e '.recovery_attempt==2' "$AW/units/01-core/done.json" >/dev/null &&
+    [ -f "$AW/recovery/approved/$kid/results/01-core/late-retired/done.json" ] ||
+    fail "K2: 마지막 실패를 재실행한 결과/보존본 없음"
+  pass "K2: 뒤 unit 적용 후 확정 실패 → 같은 소스에서 01만 다시 실행, 이전 완료 보존"
+fi
+: > "$MOCK_LOG"
+rc="$(run)"
+[ "$rc" = 0 ] && [ ! -s "$MOCK_LOG" ] || fail "K2: DONE 재진입에서 복구가 중복됨"
+pass "K2: 승인된 01 재실행, 02/03 무워커 재검증, 04 WIP 보존·05 진입, 리뷰·최종 DONE, 중복 실행 없음"
+UNITS=("${SAFETY_BASE_UNITS[@]}")
 smoke_case_done safety; fi
 
 if smoke_case recovery; then

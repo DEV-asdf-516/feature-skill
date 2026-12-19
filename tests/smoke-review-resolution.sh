@@ -439,7 +439,7 @@ user_decision 'R-01 지적에 맞게 구현 계약을 바꾼다' '바꾼다'
 rc="$(run_runner)"; case "$rc/$(reason)" in 2/CONTRACT_CHANGE_APPROVAL_REQUIRED|2/CONTRACT_CHANGE_UNKNOWN) ;; *) fail "4: 대기 중 새 결정이 수용 전 게이트에서 멈추지 않음 ($rc/$(reason))";; esac
 jq -r .detail .agent-work/run-state.json | grep -q -- '--review-resolution' || fail "4: 게이트 안내에 리뷰 결정 경로가 없음"
 no_models "4(수용 전 게이트)"
-bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$(ls -t .agent-work/contract-change/plans/*.json | head -1)")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "4: 승인 계획 적용 실패"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$(jq -r .plan_id "$(ls -t .agent-work/contract-change/plans/*.json | head -1)")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "4: 승인 계획 적용 실패"; }
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_ESCALATION ] && jq -r .detail .agent-work/run-state.json | grep -q 'CONTRACT_CHANGE 로 답하고' || fail "4: 대기 중 계약 변경 안내가 없음 ($(reason))"
 no_models "4(대기 중 계약 변경)"
 answer_file "$TMP/c.json" R-01=FIX R-02=FIX

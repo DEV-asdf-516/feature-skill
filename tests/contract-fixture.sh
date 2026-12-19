@@ -159,3 +159,25 @@ contract_fixture_gap_dec() {
   contract_fixture_edit "$1" "$(jq -nc --arg d "$2" --arg imp "$3" --arg k "$4" '{id:$d, implementation_refs:[$imp], mode:"DELEGATED", category:"LOCAL_EXPRESSION",
     contract:"Apply the user decision for gap \($k).", basis_refs:[], evidence:[], resolved_gap_refs:[$k]}' | jq -r '"(.approach.decisions | map(.id) | index(\(.id | tojson))) as $i | if $i == null then .approach.decisions += [\(tojson)] else .approach.decisions[$i] = \(tojson) end"')"
 }
+
+
+# Simulate the user's one-shot approval in runner fixtures only. A mismatch
+# test must invoke the runner directly instead of this helper.
+contract_fixture_approved_run() { # runner path, args...
+  local script="$1" i target="" root; shift
+  local args=("$@")
+  for ((i=0; i<${#args[@]}; i++)); do
+    case "${args[i]}" in
+      --contract-change-apply|--supersede-doc-gap)
+        [ -z "$target" ] || return 1
+        target="${args[i+1]:-}";;
+    esac
+  done
+  if [ -n "$target" ]; then
+    root="$(pwd -P)" || return 1
+    mkdir -p "$root/.claude" && (umask 077; printf '%s\n' "$target" > "$root/.claude/ALLOW_CONTRACT_CHANGE") || return 1
+    bash "$script" --runner-approval "$@"
+  else
+    bash "$script" "$@"
+  fi
+}

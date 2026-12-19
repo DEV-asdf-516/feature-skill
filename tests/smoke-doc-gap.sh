@@ -373,7 +373,7 @@ printf '{"stage":"review","test_retries":0,"stale_count":0,"history":[]}\n' > .a
 # feature_007(AC-04): 워커 진입 뒤 정본 변경은 수용 전 게이트가 계획으로 멈춘다(모델 0회) — 승인 적용 뒤 기존대로 impl 재합의
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] && [ ! -s "$MOCK_LOG" ] || fail "H-1: 정본 변경이 수용 전 게이트에서 멈추지 않음 ($rc/$(reason))"
 h1_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
-bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$h1_plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "H-1: 승인 계획 적용 실패"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$(jq -r .plan_id "$h1_plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "H-1: 승인 계획 적용 실패"; }
 rc="$(run_runner)"
 [ "$(calls validator)" -eq 1 ] && grep -q 'impl 부터' "$TMP/run.log" || fail "H-1: RESOLVED 뒤 정본 변경이 impl 재합의를 거치지 않음: $(paste -sd'|' "$MOCK_LOG")"
 ( source "$LOADER"; doc_gap_resolved_current ) && fail "H-1: 지문이 다른데 doc_gap_resolved_current 가 true"
@@ -387,7 +387,7 @@ rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_
 h3_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
 jq -e 'any(.actions[]; .action == "SUPERSEDE_DOC_GAP" and .step == "REVIEW_PENDING")' "$h3_plan" >/dev/null && grep -q 'SUPERSEDED 로 닫는다' .agent-work/run-state.json \
   || fail "H-3: 계획·안내가 적용과 함께 gap 을 닫는다는 사실을 보이지 않음: $(jq -c .actions "$h3_plan")"
-bash "$RUN" --contract-change-apply "$(jq -r .plan_id "$h3_plan")" > "$TMP/apply.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -20 "$TMP/apply.log"; fail "H-3: 적용이 gap 을 닫지 않음"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$(jq -r .plan_id "$h3_plan")" > "$TMP/apply.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -20 "$TMP/apply.log"; fail "H-3: 적용이 gap 을 닫지 않음"; }
 rc="$(run_runner)"
 [ "$(reason)" != DOC_GAP_SCOPE_EXCEEDED ] && [ "$(calls validator)" -eq 1 ] && grep -q 'impl 부터' "$TMP/run.log" \
   || { tail -20 "$TMP/run.log"; fail "H-3: 적용 뒤 재개가 DOC_GAP_SCOPE_EXCEEDED 로 막히거나 impl 재합의로 가지 않음 ($rc/$(reason) / $(paste -sd'|' "$MOCK_LOG"))"; }

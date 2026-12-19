@@ -317,8 +317,9 @@ git init -q "$W/custom"; mkdir -p "$W/custom/.claude/feature" "$W/custom/.state/
 { cat "$CFG"; echo 'WORK_DIR=".state"'; } > "$W/custom/.claude/feature/config.sh"; cp "$ARCHIVE/finalize.json" "$W/custom/.state/archive/worktree/done/20260101-000000/"
 entry_is "S2(설정된 WORK_DIR 의 archive)" "$W/custom" "$A" "$VA" --skill feature-patch --feature done
 # 프로젝트 사본·초기화 안 된 저장소
-EMB="$W/embedded"; git init -q -b main "$EMB"; mkdir -p "$EMB/.claude/skills"
-cp -R "$PROJECT_SRC/.claude/skills/feature" "$EMB/.claude/skills/feature" && config_fixture_reset "$EMB/.claude/skills/feature/config.sh" && cp -R "$PROJECT_SRC/.claude/skills/feature-patch" "$EMB/.claude/skills/feature-patch" || fail "S2: 프로젝트 사본 준비 실패"
+EMB="$W/embedded"; git init -q -b main "$EMB"; mkdir -p "$EMB/.claude/skills" "$EMB/.claude/hooks"
+printf '# 스모크 프로젝트 규칙\n' > "$EMB/.claude/hooks/core_rules.md" || fail "S2: 프로젝트 사본 규칙 준비 실패"
+cp -R "$PROJECT_SRC/.claude/skills/feature" "$EMB/.claude/skills/feature" && config_fixture_reset "$EMB/.claude/skills/feature/config.sh" && config_fixture_set "$EMB/.claude/skills/feature/config.sh" TEST_CMD CHANGE_ME LINT_CMD CHANGE_ME && cp -R "$PROJECT_SRC/.claude/skills/feature-patch" "$EMB/.claude/skills/feature-patch" || fail "S2: 프로젝트 사본 준비 실패"
 RC=0; (cd "$EMB" && bash "$LAUNCHER" entry --skill feature-patch --feature x) > "$TMP/entry" 2> "$TMP/out" || RC=$?
 [ "$RC" = 0 ] && [ "$(cat "$TMP/entry")" = "$(printf 'skill_dir=%s\nlayout=embedded\nruntime=embedded\ndocument=%s' "$EMB/.claude/skills/feature" "$EMB/.claude/skills/feature-patch/SKILL.md")" ] || fail "S2: 프로젝트 사본의 entry 가 다름(rc $RC): $(cat "$TMP/entry")"
 run_in "$EMB" bash "$LAUNCHER" run --no-such-option

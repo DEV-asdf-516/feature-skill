@@ -253,8 +253,8 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
   - 토큰·시간은 `UNKNOWN` 으로 둔다.
 - 오케스트레이터는 detail 의 계획 요약을 사용자에게 **그대로** 보이고 승인 여부를 묻는다. `--contract-impact` 로 다시 봐도 된다. 비용을 줄여 말하거나 '영향 없음'으로 바꾸지 않는다.
 - 사용자가 승인한 경우:
-  1. `printf '%s\n' <계획 ID 전체> > .claude/ALLOW_CONTRACT_CHANGE` 로 1회용 승인 플래그를 만든다. `pre_bash_guard.sh` 가 플래그 내용과 명령의 계획 ID 가 같을 때만 한 번 통과시킨다.
-  2. 출력된 `bash <스킬>/scripts/feature-run.sh --feature <id> --contract-change-apply <계획 ID>` 를 실행한다.
+  1. `printf '%s\n' <계획 ID 전체> > .claude/ALLOW_CONTRACT_CHANGE` 로 1회용 승인 플래그를 만든다. `pre_bash_guard.sh` 가 플래그와 계획 ID를 대조하고, `--runner-approval`을 포함한 명령에서는 러너가 잠금 안에서 같은 파일을 단 한 번 소모한다. 이전 훅이 먼저 소모하면 새 러너는 적용하지 않는다.
+  2. 출력된 `bash <스킬>/scripts/feature-run.sh --feature <id> --runner-approval --contract-change-apply <계획 ID>` 를 실행한다.
   3. 적용 명령은 같은 계산을 다시 하고, ID 가 같을 때만 적용한다(모델 0회). 적용 전 멈춤·보관은 run-state 의 누적 재시도 횟수와 stage 힌트를 바꾸지 않는다. 실제 수용 경로와 프로젝트 preflight 로 초안을 수용하고 원장을 ledger 한다. 승인된 조치도 수행한다: 미전송 PREPARED 요청을 보존한 채 폐기하고, lock 을 보관한다.
   4. 적용 결과(`CONTRACT_CHANGE_APPLIED`)의 detail 은 `다음(지금 상태 기준): …` 줄로 끝난다. 적용 뒤 정본·체크포인트에서 옵션 없는 일반 실행이 시작할 단계와 첫 모델 역할이다(정할 수 없으면 다음 실행이 정한다고 쓴다). 그다음 옵션 없는 일반 실행이 기존 재합의·unit 재실행·리뷰 게이트로 진행한다. `UNKNOWN` unit 은 적용 뒤 기존 `UNIT_CONTRACT_IMPACT_REQUIRED` 확정을 따로 받는다.
   5. **문구만 바뀐 완료 unit.** 계획의 '바뀐 필드'와 `CONTRACT_CHANGE_APPLIED` detail 이 문구만(확정 가능)이라고 적은 재실행 unit 은 일반 실행 **전에** 사용자에게 바뀐 필드를 보이고 영향이 없는지 묻는다. 없다고 하면 `--contract-impact` 의 답 템플릿(target_fingerprint 포함)으로 `.agent-work/unit-contract-impact.json` 을 쓰고 그 unit 을 `unaffected_units` 에 넣는다. 그 unit 은 워커 없이 unit 검사·targeted test 를 다시 돌려 통과할 때만 완료를 유지한다. 답을 쓰지 않거나 재검증이 실패하면 종전대로 변경 계약을 받은 워커로 다시 돈다. 테스트 기대·fixture·targeted_test·changes·symbols·참조가 바뀐 unit 은 확정 대상이 아니다. 오케스트레이터가 사용자 대신 '영향 없음'을 적지 않는다.
@@ -281,7 +281,7 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
   3. 보관 결과(detail)가 보인 `--contract-change-restore <보관본>` 으로 되돌린다. 파일을 손으로 옮기거나 원장에 붙이지 않는다. 러너 락 안에서 보관 뒤 ledger·원장이 그대로이고 활성 초안·기준 sha 가 없을 때만 초안·기준 sha·원장 끝 줄을 함께 되돌린다. 2단계에서 새 결정을 기록했거나 새 초안을 만들었으면 아무것도 바꾸지 않고 거부한다. 그때는 보관본의 변경이 아직 필요한지 사용자와 확인하고, 필요하면 지금 초안·결정으로 새로 옮긴다(보관한 결정 ID 를 다시 매기지 않는다). 한 보관본은 한 번만 복원된다. 그 뒤 다시 계획한다.
   - 요청을 자동으로 버리거나 다시 보내지 않는다.
 - `NATIVE_REQUEST_TREE_CHANGED`: 미전송 요청의 호출 전 tree 와 지금 작업 트리가 다르다. 기존 `discard` 와 같은 조건으로 폐기하지 않는다. 변경을 확인·정리한 뒤 다시 계획한다.
-- `RECOVERY_ACTIVE`: 지원하지 않는 복구 마커(`.agent-work/recovery/active.json`)가 남아 있다. 이 러너에는 비파괴 unit 복구를 시작하거나 재개하는 기능이 없다. 마커와 관련 작업·기록을 사용자와 확인한 뒤 다시 계획한다.
+- `RECOVERY_ACTIVE`: 활성 사슬 복구(`.agent-work/recovery/active.json`)가 있다. 같은 피처의 일반 실행은 승인 기록을 대조해 복구를 이어 간다. 새 계약 변경은 복구가 끝난 뒤 계획한다. 마커를 지우거나 손편집하지 않는다.
 - `SCOPE_EXTENSION_EVIDENCE_MISSING`: 원장의 DOC_GAP 범위 확장이 이미 lock 에 들어가 있는데, 그 근거가 gap 체크포인트에 없다. 아래 `CHECKPOINT_MISSING` 과 같게 처리한다.
 - `SCOPE_EXTENSION_UNATTRIBUTED`: 후보 계약에서 적용된 DOC_GAP 범위 확장이 같은 unit·경로에 귀속되지 않는다(확장이 걸린 unit 의 id 변경·삭제). 그대로 두면 다음 gap 기록이 그 승인 전체를 승계하지 못해 같은 승인의 다른 완료 unit 확장 근거까지 잃는다. 확장이 걸린 unit 의 id 는 유지하고 범위만 바꾸는 초안으로 고친다. id 변경은 지원하지 않는다. lock 재확정으로 두 lock 이 보관된 뒤에도 같다. 워커 진입 뒤 디자이너 candidate 가 같은 변경을 하면 `DESIGNER_CANDIDATE_REJECTED` 로 멈추고(정본·원장 불변, 초안으로 넘기지 않는다) 재실행 때 디자이너가 이 진단을 받는다.
 - `NATIVE_REQUEST_STATE_UNKNOWN`: 요청 state 를 판정할 수 없다. 요청 파일을 사용자와 확인한다.
@@ -511,8 +511,14 @@ unit 워커가 전체 범위 안이지만 현재 unit 의 scope 밖 경로를 �
 
 ### `UNIT_CHECKPOINT_CHAIN_STALE` — exit 2 `NEED_USER`
 
-다시 실행해야 하는 unit N 뒤에 완료 체크포인트가 있는 unit 이 있음(`detail` 에 목록과 N 의 `before.tree`). 뒤 unit 은 옛 N 결과 위에 작성됐고 그 코드가 worktree 에 남아 있으므로 spec_hash 가 그대로여도 재사용하지 않는다. 자동 원복·replay 없음
-— 사용자가 worktree 를 N 의 `before.tree` 로 되돌리고 뒤 unit 의 `units/<id>/` 를 치운 뒤 재실행. N 이 다시 실행 대상이 된 이유가 참조 절의 의도하지 않은 수정이면, 그 절을 원래 내용으로 되돌리는 것만으로 풀린다(위 "실행 중 계약 문서 수정")
+복구 승인은 마지막 검증에서 실패한 기존 재실행 범위에 대해서만 unit당 한 번의 추가 수정 시도를 허용한다. 이전 시도의 코드와 기록은 보존한다. 처음 보존만 승인했던 선행 unit이나 두 번째 검사 실패는 자동으로 워커를 부르지 않는다. 조회에서 대상 unit과 재계획 필요 여부를 확인한다.
+
+앞 unit 을 다시 실행해야 하는데 옛 결과 위에 완성한 뒤 unit 이 남은 상태다. 자동 원복·replay 없음. 완료 기록을 옮기거나 삭제하지 않는다. 오래된 계약 변경 승인만으로는 복구를 시작하지 않는다.
+
+1. 의도한 계약이 이미 적용된 상태에서 `--contract-impact --json` 의 `chain_recovery` 또는 일반 실행이 출력한 사슬 복구 계획을 그대로 제시한다. `rerun` 은 앞 unit 재실행, `revalidate` 는 후속 작업 유지와 기존 테스트 실행(근거 부족·확정 실패 시 재실행), `resume` 은 미완료 작업이 남은 상태에서 다시 검증하며 계속함을 뜻한다.
+2. 사용자에게 코드·index·증거 보존, 위 조건부 호출, 다른 요청과 충돌 시 정지를 설명한 뒤 **그 복구 계획 ID**에 동의받는다. 원본 체크아웃의 `.claude/ALLOW_CHAIN_RECOVERY` 에 64자리 ID 한 줄만 적고 같은 피처를 재실행한다. 상태가 달라졌거나, 다른 ID거나, native 요청·DOC_GAP 이 아직 확인되지 않았으면 효과가 없다.
+3. 승인 기록과 이전 작업은 `.agent-work/recovery/approved/<id>/` 에 남는다. 현재 소스 위에서 새 시도를 분리한다. 후속 완료 기록은 새 근거로 재검증되기 전에는 완료로 소비하지 않는다. 복구 완료 후 기존 리뷰와 최종 TEST/LINT 를 그대로 거친다.
+4. 실행이 끊기면 같은 피처를 일반 재실행한다. 현재 상태와 승인·검증 증거가 다르거나 결과가 불확실하면 원복·재호출하지 않는다. `detail` 과 보존본으로 차이를 확인한다. 계획이 없으면 유실 위험이 있는 명령 대신 왜 계획할 수 없는지 확인한다. 사용자가 취소를 승인한 경우 원본의 `.claude/ALLOW_CHAIN_RECOVERY_CANCEL`에 활성 복구 ID 한 줄을 적고 실행한다. 대기 중인 native 요청이 없을 때 취소로 기록하며, 이미 바뀐 코드는 되감지 않고 복구 증거도 남긴다. 검사 결과를 처음부터 기록하지 못한 경우, 취소 뒤 새 재개 ID를 승인하면 불확실한 시도를 보관하고 검사만 다시 실행한다. 이미 기록된 판정은 새로 추정하지 않는다.
 
 ### `UNIT_TEST_RETRIES_EXHAUSTED` — exit 2 `NEED_USER`
 

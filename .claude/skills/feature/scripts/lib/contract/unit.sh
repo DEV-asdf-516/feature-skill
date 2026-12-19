@@ -177,6 +177,13 @@ unit_contract_prepare_turn() { # unit-id unit-dir
   dir="$(unit_contract_dir "$id")"; meta="$dir/contract.json"
   unit_contract_current "$id" || return 1
   [ ! -f "$ud/worker-before.tree" ] || kind=RESUME
+  # Retiring a worker attempt for recovery preserves its accepted contract
+  # baseline; the next worker still needs the real contract delta.
+  if [ -n "${CHAIN_RECOVERY_ID:-}" ] &&
+      chain_recovery_attempt_phase "$id" attempt.ready &&
+      [ -f "$(chain_recovery_result_dir)/results/$id/retired/worker-before.tree" ]; then
+    kind=RESUME
+  fi
   cur="$(unit_contract_fingerprint_of "$UC_LOCAL" "$UC_GLOBAL")"
   if ! jq -e --argjson v "$UNIT_CONTRACT_VERSION" '.version==$v' "$meta" >/dev/null 2>&1; then
     if [ "$kind" = RESUME ] || [ -f "$ud/worker-result.json" ] || [ -f "$ud/done.json" ]; then return 2; fi
@@ -281,6 +288,7 @@ unit_worker_rerun_owe() { # unit-dir reason unit-contract-fingerprint
 }
 unit_done_valid() { # unit-id
   local done="$WORK_DIR/units/$1/done.json" st
+  [ -z "${CHAIN_RECOVERY_PLAN:-}" ] || chain_recovery_unit_admissible "$1" || return 1
   [ -f "$done" ] && [ ! -f "${done%/*}/worker-rerun-owed.json" ] || return 1
   jq -e --arg id "$1" --arg h "$(unit_spec_hash "$1")" --argjson v "$UNIT_DONE_VERSION" \
     '.version==$v and .unit_id==$id and .spec_hash==$h and .worker_status=="DONE" and .targeted_test_status=="PASS"

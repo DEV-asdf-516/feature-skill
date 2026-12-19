@@ -82,6 +82,7 @@ unit_resolved_gaps_json() { # unit-id → JSON 배열([{key,tag,question,options
   local id="$1" tag answer rows='[]'
   [ -f "$DOC_GAP_RESUME" ] || return 0
   [ "$(doc_gap_next_step)" = WORKER_PENDING ] && [ "$(doc_gap_field '.origin')" = worker ] && [ "$(doc_gap_field '.unit_id')" = "$id" ] || return 0
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then chain_recovery_open_worker_gap "$id" || return 0; fi
   doc_gap_resolved_current || return 0
   unit_contract_current "$id" || return 1
   while IFS= read -r tag; do
@@ -177,12 +178,32 @@ run_worker() { # prompt-file [unit-dir]
   # 호출 전 기준이 Agent 의 변경으로 덮여 index·manifest·기준선·write-set 게이트가 무력화되고, 재개 판정들이 '호출 중 중단'으로 오판한다.
   # 그래서 1차 실행이 요청에 저장한 호출 전 상태(native_pre_put)를 그대로 복원해 호출 뒤 게이트를 원래 기준으로 돌린다. 다른 backend 는 종전 경로 그대로다.
   NATIVE_SLOT_SCOPE="${unit_id:-${NATIVE_WORKER_SITE:-feature}}"
-  local native_resume=0
+  local native_resume=0 late_initial=0 late_gap=0 recovery_fresh=0 answered_gap_binding=""
   local stamp="" raw="" index_before="" index_after worker_rc before_tree="" after_tree violations scope_hash_before="" scope_hash_after baseline_before="" baseline_after units_hash_before="" contract_guard_before=""
   local gap_context="${GAP_CONTEXT:-}" resolved_gaps="" delivery=""
   local check_plan_file="${unit_dir:-$WORK_DIR}/check-plan.json"
   if native_resume_active WORKER "$tag"; then native_resume=1; fi
   if [ "$native_resume" -eq 0 ]; then
+  # Classify the active question before validation; failed validation cannot
+  # downgrade this continuation to a fresh worker or reset its result slot.
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -n "$unit_id" ] &&
+      chain_recovery_open_worker_gap "$unit_id"; then
+    if [ "$tag" = worker ]; then
+      chain_recovery_worker_gap_current "$unit_id" ||
+        stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 승인된 복구 질문의 워커 대화 또는 발행 근거가 일치하지 않습니다. 워커를 부르지 않았습니다."
+      late_gap=1
+    else
+      # WORKER_PENDING names the question, not necessarily a pending send:
+      # the runner keeps it through targeted tests and final context fold.
+      # A later numbered fix is allowed only after the exact answer was used.
+      local question_result question_tag
+      question_result="$(doc_gap_field '.result')" || chain_recovery_order_uncertain "$unit_id"
+      question_tag="${question_result##*/}"; question_tag="${question_tag%-result.json}"
+      [[ "$tag" =~ ^test-fix-[0-9][0-9]$ ]] &&
+        chain_recovery_gap_answer_already_accepted "$unit_id" "$question_tag" "$unit_dir" ||
+        chain_recovery_order_uncertain "$unit_id"
+    fi
+  fi
   # 직전 실행이 기준선 변조로 멈췄으면 복구 전에는 워커를 부르지 않는다(변조된 값을 새 기준선으로 읽는 재실행 우회 차단)
   require_baseline_guard_resolved \
     || stop_need_user SCOPE_BASELINE_CHANGED "worker-baseline.tree 가 직전 중단 시점의 기대값($(jq -r .expected "$BASELINE_GUARD"))으로 복구되지 않음 — 되돌린 뒤 재실행. 자동 복구 없음"
@@ -479,7 +500,6 @@ $feature_contract
   # 전달 결정은 호출 발행 전에 한 번만 기록한다(calls·bases). native 재실행 pass 는 이 구간을 건너뛰고 다시 정하지 않는다 — 세션 항목은 수용 뒤에만 바뀐다
   delivery_record_issue "$WORK_DIR/worker-delivered.json" "$tag-$stamp" "$FEATURE_WORKER_SESSION" "$delivery_plan" "$delivery_blocks" \
     || env_error "워커 전달 기록(worker-delivered.json) 발행 기록 실패"
-  rm -f "$result"
   index_before="$(compute_index_fingerprint)" || env_error "워커 호출 전 git index 지문 계산 실패"
   scope_hash_before="$(feature_scope_hash)"
   [ -z "$unit_dir" ] || units_hash_before="$(units_manifest_hash)"
@@ -488,12 +508,30 @@ $feature_contract
   baseline_before="$(read_worker_baseline_tree)" || env_error "worker-baseline.tree 가 유효한 tree 를 가리키지 않음"
   [ -n "$baseline_before" ] || log "[WARN] worker-baseline.tree 없음 — new_file_roots 아래는 신규 생성(A)만 허용하는 규칙으로 검사"
   before_tree="$(snapshot_worktree_tree)" || env_error "워커 호출 전 tree 스냅샷 실패"
-  printf '%s\n' "$before_tree" > "$tree_prefix-before.tree"
+  if [ "$late_gap" = 1 ]; then
+    # An approved response can follow the first recovery worker or a later
+    # repair. Capture the actual answered record before either is dispatched.
+    local gap_result gap_tag
+    gap_result="$(doc_gap_field '.result')" || env_error "unit $unit_id: 승인 답의 원래 결과를 읽을 수 없습니다."
+    gap_tag="${gap_result##*/}"; gap_tag="${gap_tag%-result.json}"
+    answered_gap_binding="$(doc_gap_field '.event_id'):$(chain_recovery_contract_binding):$gap_tag"
+    [[ "$answered_gap_binding" =~ ^[a-zA-Z0-9_-]+:[0-9a-f]{64}:(worker|test-fix-[0-9][0-9])$ ]] ||
+      env_error "unit $unit_id: 승인 답의 이벤트 기록을 확인할 수 없습니다."
+  elif [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -n "$unit_id" ] && [ "$tag" = worker ] &&
+      chain_recovery_attempt_phase "$unit_id" late.ready; then
+    late_initial=1
+  elif [ -n "${CHAIN_DISPATCH_TREE:-}" ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ] &&
+      [ -n "$unit_id" ]; then
+    recovery_fresh=1
+  else
+    rm -f "$result"
+    printf '%s\n' "$before_tree" > "$tree_prefix-before.tree"
+  fi
   # native 로 라우팅되면 아래 run_edit_role 이 요청을 발행하고 exit 42 로 나간다 — 호출 전 상태를 요청에 실어 재실행 pass 가 복원하게 한다(다른 backend 에서는 no-op).
   native_pre_begin WORKER && native_pre_put stamp "$stamp" && native_pre_put raw "$raw" && native_pre_put index_before "$index_before" \
     && native_pre_put scope_hash_before "$scope_hash_before" && native_pre_put units_hash_before "$units_hash_before" && native_pre_put contract_guard_before "$contract_guard_before" \
     && native_pre_put baseline_before "$baseline_before" && native_pre_put before_tree "$before_tree" && native_pre_put resolved_gaps "$resolved_gaps" \
-    && native_pre_put doc_gap_review "${DOC_GAP_REVIEW:-}" && native_pre_put delivery "$delivery" || env_error "워커 호출 전 상태 기록 실패(native 요청)"
+    && native_pre_put doc_gap_review "${DOC_GAP_REVIEW:-}" && native_pre_put answered_gap_binding "$answered_gap_binding" && native_pre_put delivery "$delivery" || env_error "워커 호출 전 상태 기록 실패(native 요청)"
   else
     # 재실행 pass: 호출 전 구간을 건너뛰고 요청에 저장된 값으로 복원한다. 프롬프트는 다시 조립하지 않는다(요청의 payload 가 Agent 가 받은 원문이다).
     stamp="$(native_pre_get stamp)" && raw="$(native_pre_get raw)" && index_before="$(native_pre_get index_before)" \
@@ -502,6 +540,7 @@ $feature_contract
       && DOC_GAP_REVIEW="$(native_pre_get doc_gap_review)" \
       || env_error "워커 native 요청에 호출 전 상태가 없음: $(native_request_file) — 요청을 손으로 고치지 않는다"
     # 전달 기록은 요청 발행 때 잰 값이다(옛 요청에는 없다 — 빈 값으로 진행). 재실행 pass 표식만 바꾸고 요청 파일은 다시 쓰지 않는다.
+    answered_gap_binding="$(native_pre_get answered_gap_binding 2>/dev/null)" || answered_gap_binding=""
     delivery="$(native_pre_get delivery 2>/dev/null | jq -c '.call.native_resume_pass = true' 2>/dev/null)" || delivery=""
     [ -n "$before_tree" ] && [ "$(cat "$tree_prefix-before.tree" 2>/dev/null)" = "$before_tree" ] \
       || env_error "워커 native 요청의 호출 전 tree($before_tree)와 $tree_prefix-before.tree 가 다르다 — 재실행 pass 의 기준을 확정할 수 없다(자동 복구 없음)"
@@ -522,6 +561,49 @@ $feature_contract
     [ -z "$NATIVE_INPUT_FP_DETAIL" ] || NATIVE_INPUT_FP_DETAIL="생략한 블록의 사본이 없거나 바뀜: ${NATIVE_INPUT_FP_DETAIL% }"
     NATIVE_USAGE_UNIT_ID="$unit_id"
     NATIVE_USAGE_WORKER_GENERATION="$(worker_journal_generation)"
+  fi
+  if [ "$native_resume" = 0 ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" ||
+      stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 호출 준비 중 승인된 복구 입력이 달라졌습니다. 워커를 부르지 않았습니다."
+    if [ -n "${CHAIN_DISPATCH_TREE:-}" ] &&
+        { [ "$before_tree" != "$CHAIN_DISPATCH_TREE" ] ||
+          [ "$(snapshot_worktree_tree)" != "$CHAIN_DISPATCH_TREE" ] ||
+          [ "$(chain_recovery_live_ignored_sha)" != "$CHAIN_DISPATCH_INPUTS" ]; }; then
+      chain_restart_units=1; return 0
+    fi
+  fi
+  if [ "$late_initial" = 1 ]; then
+    # Do not publish an uncertain-call marker during prompt/native setup.
+    # Recheck the repair proof at the actual provider boundary as well.
+    if [ "$(snapshot_worktree_tree)" != "$before_tree" ] ||
+        ! chain_recovery_late_dispatch_current "$unit_id" "$before_tree"; then
+      NATIVE_INPUT_FP=""; NATIVE_INPUT_FP_DETAIL=""; NATIVE_USAGE_UNIT_ID=""; NATIVE_USAGE_WORKER_GENERATION=""
+      chain_restart_units=1; return 0
+    fi
+    (set -o noclobber; printf '%s\n' "$before_tree" > "$tree_prefix-before.tree") ||
+      env_error "unit $unit_id: 새 복구 호출 전 기록을 만들 수 없습니다."
+    rm -f "$result"
+  elif [ "$recovery_fresh" = 1 ]; then
+    rm -f "$result"
+    printf '%s\n' "$before_tree" > "$tree_prefix-before.tree"
+  elif [ "$late_gap" = 1 ]; then
+    [ "$(snapshot_worktree_tree)" = "$before_tree" ] && chain_recovery_worker_gap_current "$unit_id" &&
+      [ "$(doc_gap_field '.result')" = "$gap_result" ] &&
+      [ "$(doc_gap_field '.event_id'):$(chain_recovery_contract_binding):$gap_tag" = "$answered_gap_binding" ] ||
+      stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 승인한 복구 DOC_GAP 답이나 소스가 달라졌습니다. 워커를 부르지 않았습니다."
+    chain_recovery_preserve_initial_worker "$unit_id" "$unit_dir" &&
+    chain_recovery_answer_previous "$unit_id" >/dev/null ||
+      chain_recovery_order_uncertain "$unit_id"
+    chain_recovery_gap_dispatch_record "$unit_id" "$answered_gap_binding" issue ||
+      chain_recovery_order_uncertain "$unit_id"
+    rm -f "$result"
+    printf '%s\n' "$before_tree" > "$tree_prefix-before.tree"
+  elif [ "$native_resume" = 1 ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ] &&
+       [ -n "$answered_gap_binding" ]; then
+    chain_recovery_answer_previous "$unit_id" >/dev/null ||
+      chain_recovery_order_uncertain "$unit_id"
+    chain_recovery_gap_dispatch_record "$unit_id" "$answered_gap_binding" resume ||
+      chain_recovery_order_uncertain "$unit_id"
   fi
   set +e
   # 워커 CLI 는 WORKER_MODEL 로 라우팅. 프롬프트에 conventions·core_rules 가 이미 있으므로 conventions 는 "".
@@ -669,24 +751,50 @@ $feature_contract
   # 워커는 세션 재사용이 계약이므로 수용 실패(codex thread.started 미확정 등)는 조용히 fresh 로 돌지 않고 명시적으로 멈춘다.
   # UNDECIDED 결과도 유효한 턴이다(사용자 결정 뒤 같은 세션이 이어 받는다) — 수용은 status 와 무관하게 여기서 한다.
   # 수용 label 은 전달 기록의 호출 label 과 같아야 한다 — 다음 호출의 생략 판정이 기록의 call 과 원장의 마지막 수용 label 을 대조한다
-  role_session_accept WORKER "$FEATURE_WORKER_SESSION" "$tag-$stamp" \
-    || env_error "워커 세션 수용(role_session_accept) 실패 — 이번 호출의 세션을 확정하지 못했다(codex 면 thread.started.thread_id 미확정). 자동 fresh 전환 없음"
-  # 이 호출의 압축 관측(true/false/unknown — backend 별 의미는 readonly_role_compaction_state)과 함께 실은 블록을 세션 항목에 합친다. false 만 다음 호출의 생략을 허용한다
-  local worker_compaction record_extras
-  worker_compaction="$(readonly_role_compaction_state WORKER "$raw" "$FEATURE_WORKER_SESSION" "$raw.capture.json")"
-  record_extras="$(printf '%s' "$delivery" | jq -c '.record_extras // null' 2>/dev/null)" || record_extras=null
-  delivery_record_accept "$WORK_DIR/worker-delivered.json" "$FEATURE_WORKER_SESSION" "$tag-$stamp" "$worker_compaction" "$(worker_journal_generation)" "${record_extras:-null}" \
-    || env_error "워커 전달 기록(worker-delivered.json) 수용 기록 실패"
-  # 수용 뒤 저널 갱신: claude 는 세션 ID 동기화(+결속), codex 는 결속 여부만 — thread_id 는 원장에만 둔다
-  worker_session_sync_id || env_error "worker-session.json 세션 ID 동기화 실패"
-  worker_session_mark_bound || env_error "worker-session.json 세션 결속(session_bound) 기록 실패"
+  local recovery_gap_published=0
+  if [ "$status" = UNDECIDED ] && [ -n "$unit_id" ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    local recovery_accept compaction extras worker_backend worker_identity
+    compaction="$(readonly_role_compaction_state WORKER "$raw" "$FEATURE_WORKER_SESSION" "$raw.capture.json")"
+    extras="$(jq -c '.record_extras // null' <<< "$delivery" 2>/dev/null)" || extras=null
+    worker_backend="$(role_backend WORKER)" &&
+      worker_identity="$(chain_recovery_gap_session_id "$worker_backend" "$FEATURE_WORKER_SESSION")" ||
+      env_error "복구 워커의 실제 대화 ID를 확정하지 못했다"
+    recovery_accept="$(jq -nc --arg key "$FEATURE_WORKER_SESSION" --arg label "$tag-$stamp" \
+      --arg backend "$worker_backend" --arg cli "$(role_cli WORKER)" --arg identity "$worker_identity" \
+      --arg generation "$(worker_journal_generation)" --arg native "${NATIVE_LAST_REQUEST_ID:-}" \
+      --arg compaction "$compaction" --argjson extras "${extras:-null}" \
+      '{key:$key,label:$label,backend:$backend,cli:$cli,identity:$identity,generation:$generation,native:$native,compaction:$compaction,extras:$extras}')" ||
+      env_error "복구 워커 세션 수용 근거 기록 실패"
+    # Make the exact validated result and question recoverable before accepting
+    # the session. Initial execution and restart use the same publisher.
+    doc_gap_record_worker "$result" "$unit_id" "${DOC_GAP_REVIEW:-}" "$after_tree" "$answered_gap_binding" "$recovery_accept" ||
+      env_error "복구 doc-gap-resume.json 발행 실패"
+    recovery_gap_published=1
+  else
+    role_session_accept WORKER "$FEATURE_WORKER_SESSION" "$tag-$stamp" \
+      || env_error "워커 세션 수용(role_session_accept) 실패 — 이번 호출의 세션을 확정하지 못했다(codex 면 thread.started.thread_id 미확정). 자동 fresh 전환 없음"
+    # 이 호출의 압축 관측(true/false/unknown — backend 별 의미는 readonly_role_compaction_state)과 함께 실은 블록을 세션 항목에 합친다. false 만 다음 호출의 생략을 허용한다
+    local worker_compaction record_extras
+    worker_compaction="$(readonly_role_compaction_state WORKER "$raw" "$FEATURE_WORKER_SESSION" "$raw.capture.json")"
+    record_extras="$(printf '%s' "$delivery" | jq -c '.record_extras // null' 2>/dev/null)" || record_extras=null
+    delivery_record_accept "$WORK_DIR/worker-delivered.json" "$FEATURE_WORKER_SESSION" "$tag-$stamp" "$worker_compaction" "$(worker_journal_generation)" "${record_extras:-null}" \
+      || env_error "워커 전달 기록(worker-delivered.json) 수용 기록 실패"
+    # 수용 뒤 저널 갱신: claude 는 세션 ID 동기화(+결속), codex 는 결속 여부만 — thread_id 는 원장에만 둔다
+    worker_session_sync_id || env_error "worker-session.json 세션 ID 동기화 실패"
+    worker_session_mark_bound || env_error "worker-session.json 세션 결속(session_bound) 기록 실패"
+  fi
+  if [ "$status" = DONE ] && [ -n "$unit_dir" ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    chain_recovery_accept_worker "$unit_id" "$tag" "$unit_dir" "$answered_gap_binding" || env_error "unit $unit_id: 복구 워커 결과 수용 기록 실패"
+    [ "${FEATURE_CHAIN_RECOVERY_FAULT:-}" != after-worker-accept ] || exit 97
+  fi
   log "워커${unit_id:+ (unit $unit_id)} status: $status / undecided: $n / delegated_choices: $(jq '.delegated_choices|length' "$result")"
   jq -r '.undecided[]? | "  [UNDECIDED] \(.location) [paths: \(.paths | join(", "))]: \(.decision_needed)"' "$result"
   if [ "$status" = UNDECIDED ]; then
     # DOC_GAP 이든 USER_DECISION 이든 구현 시점에 워커가 정할 권한이 없는 solution-shape 선택이다 — 둘 다 사용자 판단으로 간다(kind 는 진단 정보).
     # impl 재합의(검증자·디자이너)로 돌아가지 않는다: 체크포인트(doc-gap-resume.json, 이 호출 후 tree 포함)를 남기고 NEED_USER. 사용자가 답하면
     # 같은 워커(unit 이면 그 unit 부터, review-gap 이면 같은 리뷰로)가 바로 다시 돈다. 이 unit 은 완료 처리하지 않는다.
-    doc_gap_record_worker "$result" "$unit_id" "${DOC_GAP_REVIEW:-}" "$after_tree" || env_error "doc-gap-resume.json 기록 실패"
+    [ "$recovery_gap_published" = 1 ] ||
+      doc_gap_record_worker "$result" "$unit_id" "${DOC_GAP_REVIEW:-}" "$after_tree" "$answered_gap_binding" || env_error "doc-gap-resume.json 기록 실패"
     # 이 턴이 빠른 검사 수정 턴(check-fix)이면 그 진행 기록을 사용자에게 돌아가기 전에 닫는다(러너가 정의한 함수 — 하네스 단독 실행에는 없다).
     # 닫지 않으면 사용자는 미결정을 받았는데 내부 상태는 '수정 턴 진행 중'으로 남는다. 이 지점은 게이트·결과 계약·세션 수용·체크포인트 기록이 모두 끝난 뒤다.
     ! declare -F check_fix_pending_close_undecided >/dev/null || check_fix_pending_close_undecided "$tag" "$result" "$after_tree"

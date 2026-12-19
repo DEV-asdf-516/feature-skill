@@ -32,7 +32,7 @@ export CALLS="$TMP/calls"; : > "$CALLS"
 for cli in claude codex cargo; do printf '#!/bin/sh\necho "%s $*" >> "$CALLS"\nexit 1\n' "$cli" > "$TMP/bin/$cli"; chmod +x "$TMP/bin/$cli"; done
 export PATH="$TMP/bin:$PATH"
 
-shared_layout_repository "$SOURCE" || fail "소스 저장소 준비 실패"
+shared_layout_repository "$SOURCE" TEST_CMD CHANGE_ME LINT_CMD CHANGE_ME || fail "소스 저장소 준비 실패"
 shared_layout_manage "$SOURCE/.claude/skills/feature/scripts/feature-skill.sh" update --source "$SOURCE" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" B > "$TMP/out" 2>&1 || fail "버전 B 설치 실패"
 VB="$(readlink "$STORE/current")"; VB="${VB##*/}"; VERSION="$STORE/versions/$VB"; TEMPLATE="$VERSION/templates/project"
 
@@ -113,7 +113,12 @@ pass "I3: 설정이 다른 두 저장소가 버전 하나를 쓰고 설정·컨�
 P="$W/existing"; git init -q -b main "$P"; mkdir -p "$P/.claude/hooks" "$P/.codex/hooks"
 jq 'del(.hooks.PreCompact) | .hooks.SessionStart[0].matcher = "startup" | .permissions = {allow: ["Bash(ls:*)"]} | .hooks.Stop = [{hooks: [{type: "command", command: "./mine.sh"}]}]' "$TEMPLATE/settings.json" > "$P/.claude/settings.json"
 echo '{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "./other.sh"}]}]}}' > "$P/.codex/hooks.json"
-echo '# 프로젝트 규칙' > "$P/.claude/hooks/core_rules.md"; printf '#!/bin/sh\nexit 0\n' > "$P/.claude/hooks/pre_bash_guard.sh"; chmod 755 "$P/.claude/hooks/pre_bash_guard.sh"; echo '# 내 훅' > "$P/.claude/hooks/mine.sh"; echo '# 고친 가드' > "$P/.codex/hooks/worker_guard.sh"
+# 배포본의 다른 능력은 두고 검사할 표식 하나만 뺀 프로젝트 소유 훅.
+guard_marker='# feature-skill-capability: contract-change-approval-v1'
+grep -qxF "$guard_marker" "$TEMPLATE/pre_bash_guard.sh" || fail "I4: 배포본에 검사할 승인 가드 표식이 없음"
+grep -vxF "$guard_marker" "$TEMPLATE/pre_bash_guard.sh" > "$TMP/custom-pre-bash-guard.sh" || fail "I4: 고친 훅 준비 실패"
+cp "$TMP/custom-pre-bash-guard.sh" "$P/.claude/hooks/pre_bash_guard.sh"; chmod 755 "$P/.claude/hooks/pre_bash_guard.sh"
+echo '# 프로젝트 규칙' > "$P/.claude/hooks/core_rules.md"; echo '# 내 훅' > "$P/.claude/hooks/mine.sh"; echo '# 고친 가드' > "$P/.codex/hooks/worker_guard.sh"
 printf '/build\n.agent-work\n' > "$P/.gitignore"
 kept=".claude/settings.json .codex/hooks.json .claude/hooks/core_rules.md .claude/hooks/pre_bash_guard.sh .claude/hooks/mine.sh .codex/hooks/worker_guard.sh .gitignore"
 kept_state() { (cd "$P" && stat "${STAT[@]}" $kept && shasum -a 256 $kept); }
@@ -133,7 +138,7 @@ config_fixture_set "$P/.claude/feature/config.sh" CODEX_APP_GUARD_REVIEWED_SHA25
 run_at "$P" init
 # 사용자가 고친 pre_bash_guard.sh 에는 이 버전의 승인 가드 표식이 없다 — 등록을 다 채워도 그 사실 하나는 남는다(고친 파일이라 init 은 바꾸지 않는다)
 [ "$RC" = 0 ] && [ "$(grep -c 'WARN' "$TMP/out")" = 1 ] && grep -q 'pre_bash_guard.sh 의 훅 파일에 이 버전의 기능(contract-change-approval-v1)이 없다 .*고친 파일이다' "$TMP/out" \
-  && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" <(printf '#!/bin/sh\nexit 0\n') || fail "I4: 출력한 항목을 더하고 가드 지문을 등록한 뒤 남는 경고가 고친 승인 가드 하나가 아님(rc $RC)"
+  && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" "$TMP/custom-pre-bash-guard.sh" || fail "I4: 출력한 항목을 더하고 가드 지문을 등록한 뒤 남는 경고가 고친 승인 가드 하나가 아님(rc $RC)"
 pass "I4: 있는 파일은 바이트·시각 그대로, 빠진 등록 셋은 그대로 더하면 완성되는 항목으로 출력, 고친 Codex 가드는 지문을 등록할 때까지 알린다, 승인 가드가 없는 고친 훅은 알리기만 한다"
 
 # ===== I5 =====

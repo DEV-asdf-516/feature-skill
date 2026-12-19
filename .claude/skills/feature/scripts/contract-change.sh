@@ -310,6 +310,7 @@ contract_change_plan() { # draft-mode
     --argjson bp "$(cat "$ovl/before-projection.json")" --argjson ap "$(cat "$ovl/after-projection.json")" --argjson native "$native" \
     --argjson protected "$protected_why" --arg gap "$gapstep" --argjson inputs "$inputs" --argjson ans "$answerable" --argjson ctx "$ctx" --argjson ent "$entries" \
     --arg recovery "$([ -f "$WORK_DIR/recovery/active.json" ] && echo 1)" --arg st "$st" \
+    --arg recovery_gap "${CHAIN_RECOVERY_GAP_VALIDATED:-}" \
     --arg gt "$(doc_gap_pending && contract_doc_gap_supersede_target)" --arg gkeys "$(doc_gap_pending && doc_gap_field '[.gaps[].key] | join(",")')" \
     --arg preflight "$(if contract_preflight_configured 2>/dev/null; then echo NOT_RUN; else echo NOT_CONFIGURED; fi)" '
     def ids(f): [.[] | select(f) | .id];
@@ -348,7 +349,7 @@ contract_change_plan() { # draft-mode
           then {code:"NATIVE_REQUEST_STATE_UNKNOWN", detail:"native 요청 \($native.request_id)의 state(\($native.state))를 판정할 수 없다"} else empty end),
         (if $native != null and $native.state == "PREPARED" and ($native.tree_matches | not) and ($noop | not)
           then {code:"NATIVE_REQUEST_TREE_CHANGED", detail:"미전송 요청 \($native.request_id)의 호출 전 tree(\($native.pre_tree[0:12]))와 지금 작업 트리가 다르다 — 기존 discard 와 같은 조건으로 폐기하지 않는다. 변경을 확인·정리한 뒤 다시 계획한다"} else empty end),
-        (if $recovery == "1" then {code:"RECOVERY_ACTIVE", detail:"지원하지 않는 복구 마커(.agent-work/recovery/active.json)가 남아 있다 — 이 러너는 비파괴 unit 복구를 시작하거나 이어서 처리하지 않는다. 마커와 관련 작업·기록을 사용자와 확인한 뒤 다시 계획한다"} else empty end),
+        (if $recovery == "1" and ($recovery_gap == "1" and $gap_answer_only and ($relock | not) and ($proj_unknown | not) and $native == null | not) then {code:"RECOVERY_ACTIVE", detail:"사슬 복구(.agent-work/recovery/active.json)가 활성 상태다 — 이미 승인한 계약과 기록을 보호한다. 기존 복구를 먼저 이어서 마친 뒤 새 계약 변경을 계획한다"} else empty end),
         (if $bp.orphaned_extensions != "" then {code:"SCOPE_EXTENSION_EVIDENCE_MISSING", detail:"원장의 DOC_GAP 범위 확장이 gap 체크포인트에도 lock 에도 없다: \($bp.orphaned_extensions) — - 체크포인트가 이동·삭제됐다. 계약 변경 전에 체크포인트를 되돌린다"} else empty end),
         (if ($ap.unattributed_extensions // "") != "" and ($noop | not)
           then {code:"SCOPE_EXTENSION_UNATTRIBUTED", detail:"적용된 DOC_GAP 범위 확장이 후보 projection 에서 같은 unit·경로에 귀속되지 않는다: \($ap.unattributed_extensions) — 확장이 걸린 unit 의 id 를 바꾸거나 없애면 그 승인(같은 승인의 다른 완료 unit 확장 포함)의 근거가 다음 gap 기록에서 사라진다. 확장이 걸린 unit 의 id 를 유지한다(id 변경은 지원하지 않는다)"} else empty end) ] as $blocked
@@ -413,7 +414,7 @@ contract_change_plan_text() { # plan-file
     "  재합의: 이 변경으로 \(l(.effects.reconsensus)) / 이미 대기 중 \(l(.effects.reconsensus_pending // [])) / 리뷰 재승인: \(if .effects.review_reapproval then "필요" else "없음" end)",
     "  완료 unit 재실행: \(l(.effects.units_rerun)) / 진행 중 unit 재실행: \(l(.effects.units_in_progress_rerun)) / 첫 재실행 뒤 완료 unit(사슬 — 기존 UNIT_CHECKPOINT_CHAIN_STALE 정책): \(l(.effects.units_chain_after_first_rerun))",
     (if .effects.unit_checkpoint_chain_stop != null then .effects.unit_checkpoint_chain_stop
-      | "  [재개 주의] \(.stale_unit) 의 재실행이 필요하고 뒤 unit(\(.chain_units | join(", ")))의 완료 기록이 남아 있으면, 재합의 뒤 워커를 부르기 전에 \(.reason) 로 멈춘다. 이 계획의 승인은 계약 변경만 승인한다. 자동 원복·replay·비파괴 복구는 없다. 상태를 보존한 채 해당 사유의 수동 재개 절차를 확인한다" else empty end),
+      | "  [재개 주의] \(.stale_unit) 의 재실행이 필요하고 뒤 unit(\(.chain_units | join(", ")))의 완료 기록이 남아 있으면, 재합의 뒤 워커를 부르기 전에 \(.reason) 로 멈춘다. 이 계획의 승인은 계약 변경만 승인한다. 자동 원복·replay 는 없다. 실제 재합의와 정지 뒤 별도 사슬 복구 계획과 그 승인이 필요하다" else empty end),
     ((.effects.units_rerun_fields // [])[] | "    \(.id) 의 바뀐 필드: \(l([.changes[] | "\(.id)\(.path)\(if .op == "MODIFY" then "" else "(\(.op))" end)"]))\(if .text_only then " — 문구만(확정 가능): 일반 실행 전에 --contract-impact 의 답 템플릿으로 unit-contract-impact.json 의 unaffected_units 에 넣으면 워커 없이 재검증으로 유지한다" else " — 문구만의 변경이 아니다: 종전대로 다시 돈다" end)"),
     "  영향 판정 불가 unit(UNKNOWN — 기존 영향 확정 unit-contract-impact.json 대상): \(l([.effects.units_unknown[] | "\(.id)(\(.status))"]))",
     "  유지되는 완료 unit: \(l(.effects.units_kept)) / 이 변경 전부터 유효하지 않던 완료 unit(이번 변경 탓이 아니다 — 기존 재개 정책이 다룬다): \(l(.effects.units_stale_before))",
@@ -540,11 +541,35 @@ _contract_change_stale() { # 사유 — 적용 전 거부(사본·보류를 되�
   CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_PLAN_STALE; CONTRACT_CHANGE_DETAIL="$1 — 승인한 계획과 다르다. 아무것도 바꾸지 않았다. 일반 실행이나 --contract-impact 로 계획을 다시 받아 사용자에게 보인다"
   return 1
 }
+# Match and consume exact user authorization in the runner's locked mutation
+# path. The tool hook validates the intent but must not consume it twice.
+# No write to authoritative state happens on a mismatched or missing flag.
+contract_change_take_approval() { # exact target
+  local want="$1" flag="$LAUNCH_ROOT/.claude/ALLOW_CONTRACT_CHANGE" sink
+  if [ ! -f "$flag" ] || [ -L "$flag" ] || ! cmp -s "$flag" <(printf '%s\n' "$want"); then
+    CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_APPROVAL_REQUIRED
+    CONTRACT_CHANGE_DETAIL="이 변경의 정확한 사용자 승인 표식이 없습니다: $flag. 사용자에게 계획을 보여 승인받은 후 ID 한 줄을 쓰고 --runner-approval 를 붙여 다시 실행하세요. 설치된 이전 훅이 이미 표식을 소모했다면 그 훅을 확인하세요."
+    return 1
+  fi
+  (
+    umask 077
+    mkdir -p "$CONTRACT_CHANGE_DIR/approval-receipts" || exit 1
+    sink="$(mktemp -d "$CONTRACT_CHANGE_DIR/approval-receipts/consumed.XXXXXX")" || exit 1
+    mv "$flag" "$sink/approval" || exit 1
+    [ ! -L "$sink/approval" ] && cmp -s "$sink/approval" <(printf '%s\n' "$want")
+  ) || {
+    CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_APPROVAL_REQUIRED
+    CONTRACT_CHANGE_DETAIL="승인 표식을 옮기는 도중 표식이 달라지거나 권한이 끊겼습니다. 권위 상태는 건드리지 않았습니다."
+    return 1
+  }
+}
+
 contract_change_apply() { # plan-id
   local want="$1" rc=0 rr=0 verdict id path req_id="" req_path="" relock=false gap_target="" draft base cand pre l0 l1 n ab jsha dsha bsha mode da sd sb
   CONTRACT_CHANGE_REASON=""; CONTRACT_CHANGE_DETAIL=""
   [ ! -f "$CONTRACT_CHANGE_TXN" ] || { CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_INTERRUPTED; CONTRACT_CHANGE_DETAIL="다른 적용 트랜잭션 기록($CONTRACT_CHANGE_TXN)이 남아 있다"; return 1; }
   [ -f "$CONTRACT_CHANGE_DIR/plans/$want.json" ] || { CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_PLAN_UNKNOWN; CONTRACT_CHANGE_DETAIL="계획 $want 이 없다 — 일반 실행이나 --contract-impact 가 보여 준 계획 ID 전체를 쓴다"; return 1; }
+  contract_change_take_approval "$want" || return 1
   # 계획이 초안을 포함했는지(결정만의 계획 — 초안이 거부돼 결정만 판정한 경우)를 따라 같은 범위로 다시 계산한다
   mode="$(jq -r 'if .binding.draft == false then "exclude" else "include" end' "$CONTRACT_CHANGE_DIR/plans/$want.json" 2>/dev/null || echo include)"
   contract_change_plan "$mode" || rc=$?
@@ -1141,7 +1166,7 @@ contract_doc_gap_supersede_target() {
 #   체크포인트를 옮기면 적용된 범위 확장의 근거가 사라져 다음 실행이 CHECKPOINT_MISSING 으로 되돌리라고 한다. 처리 중인 native 요청이 있으면 닫기도 거부된다
 contract_doc_gap_keep_hint() {
   local t; t="$(contract_doc_gap_supersede_target 2>/dev/null)" || t="<대상 — --contract-impact 로 확인>"
-  printf '사용자 확인·승인 뒤 파일을 옮기지 말고 bash %s/scripts/feature-run.sh%s --supersede-doc-gap %s 로 이 체크포인트를 닫고(승인 플래그 .claude/ALLOW_CONTRACT_CHANGE 에 그 대상, 파일·답·적용된 범위 확장 기록 보존)' \
+  printf '사용자 확인·승인 뒤 파일을 옮기지 말고 bash %s/scripts/feature-run.sh%s --runner-approval --supersede-doc-gap %s 로 이 체크포인트를 닫고(승인 플래그 .claude/ALLOW_CONTRACT_CHANGE 에 그 대상, 파일·답·적용된 범위 확장 기록 보존)' \
     "$SKILL_DIR" "${FEATURE_ID:+ --feature $FEATURE_ID}" "$t"
 }
 contract_doc_gap_supersede() { # 대상(contract_doc_gap_supersede_target 값)
@@ -1158,6 +1183,7 @@ contract_doc_gap_supersede() { # 대상(contract_doc_gap_supersede_target 값)
     return 1
   fi
   [ ! -f "$CONTRACT_CHANGE_TXN" ] || { CONTRACT_CHANGE_DETAIL="계약 변경 적용 기록($CONTRACT_CHANGE_TXN)이 남아 있다 — 일반 실행으로 먼저 복구한다"; return 1; }
+  contract_change_take_approval "$want" || return 1
   doc_gap_supersede "explicit user decision (--supersede-doc-gap $want) at $st" || return 2
   CONTRACT_CHANGE_DETAIL="DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'), $st)를 SUPERSEDED 로 닫았다 — 파일·gap·적용된 범위 확장 기록은 그대로다"
 }

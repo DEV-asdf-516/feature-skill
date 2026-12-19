@@ -387,6 +387,15 @@ snapshot_worktree_tree() {
   fi
   # pathspec 으로 WORK_DIR 를 빼면 gitignore 된 경우 git 이 "ignored path" 힌트와 함께 실패한다 — 전부 담은 뒤 index 에서만 뺀다
   GIT_INDEX_FILE="$idx" git add -A >/dev/null || return 1
+  if [ "${1:-}" = chain-recovery-plan ]; then
+    local authority
+    # Remove only untracked recovery control inputs from the temporary index.
+    for authority in .claude/ALLOW_CHAIN_RECOVERY .claude/ALLOW_CHAIN_RECOVERY_CANCEL; do
+      if [ -z "$(git ls-files --stage -- "$authority")" ] && ! git cat-file -e "HEAD:$authority" 2>/dev/null; then
+        GIT_INDEX_FILE="$idx" git update-index --force-remove -- "$authority" || return 1
+      fi
+    done
+  fi
   GIT_INDEX_FILE="$idx" git rm -r -q --cached --ignore-unmatch -- "$WORK_DIR" >/dev/null || return 1
   GIT_INDEX_FILE="$idx" git write-tree || return 1
   rm -f "$idx"

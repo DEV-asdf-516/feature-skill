@@ -5,6 +5,7 @@
 # 플래그는 1회용이고 이 프로젝트 저장소(같은 저장소의 다른 worktree 포함)의 커밋·푸시에만 쓰인다.
 # 능력 표식(feature-skill status·init 이 프로젝트의 이 파일에 있는지 본다 — 없으면 이 가드를 쓰는 기능이 승인 경계 없이 열린다):
 # feature-skill-capability: contract-change-approval-v1
+# feature-skill-capability: runner-contract-approval-v2
 
 INPUT=$(cat)
 # 파일 편집 도구(matcher Edit·Write·MultiEdit·NotebookEdit): 러너가 소유한 권위 파일(.agent-work 의 정본·상태·체크포인트·lock·unit 기록·요청·계약 변경 기록)은
@@ -195,11 +196,15 @@ if echo "$CMD" | grep -qE -- '--contract-change-apply|--supersede-doc-gap'; then
     echo "차단: 계약 변경 적용·DOC_GAP 닫기는 한 명령에 대상 하나만 받습니다(--contract-change-apply <계획 ID 전체 64자> 또는 --supersede-doc-gap <피처 id>:<gap event_id>:<체크포인트 sha256>, 한 번만). 대상: $(printf '%s' "$change_targets" | paste -sd, -)" >&2
     exit 2
   fi
-  if [ "$(head -n 1 "$CHANGE_FLAG" 2>/dev/null | tr -d '[:space:]')" != "$change_targets" ]; then
+  if [ -L "$CHANGE_FLAG" ] || [ ! -f "$CHANGE_FLAG" ] || ! cmp -s "$CHANGE_FLAG" <(printf '%s\n' "$change_targets"); then
     echo "차단: 계약 변경 적용·DOC_GAP 닫기는 사용자의 명시적 승인이 필요합니다. 계획(또는 닫을 체크포인트)을 사용자에게 그대로 보이고 승인을 받았다면 'printf \"%s\\n\" $change_targets > .claude/ALLOW_CONTRACT_CHANGE' 후 재시도하세요(1회용, 이 대상에만 쓰인다). 파이프라인 워커·검증자·리뷰어·수정자는 승인과 무관하게 실행하지 않습니다." >&2
     exit 2
   fi
-  CONSUME+=("$CHANGE_FLAG")
+  # Older bound runners still require the original hook-owned one-time
+  # consume. The new invocation owns consumption inside the locked runner.
+  if ! printf '%s\n' "$CMD" | grep -qE -- '(^|[[:space:]])--runner-approval([[:space:]]|$)'; then
+    CONSUME+=("$CHANGE_FLAG")
+  fi
 fi
 
 if echo "$CMD" | grep -qE '(^|[;&|({!`[:space:]])(pgrep|pkill)[^;&|]*[[:space:]](-[a-zA-Z]*f[a-zA-Z]*|--full)([[:space:]]|$)'; then

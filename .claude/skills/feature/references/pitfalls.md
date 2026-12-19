@@ -77,7 +77,7 @@
 - REQUIRED DEC 가 여러 unit 을 잇는 것은 막히지 않으므로, 꼭 필요한 연결인지는 `--contract-impact` 의 참조 확산을 보고 정한다(`impl-docs.md` 4번). gap 해결로 경로가 더 필요하면 남은 unit 전용 IMP 를 검토한다.
 - 초안의 수용 여부와 영향은 `feature-run.sh --feature <id> --contract-impact` 의 마지막 "미수용 초안 기준" 절에서 확인한다. `feature-contract check`·`ownership` 을 따로 부르면 러너가 사용하는 기준선·gap 입력이 빠져 판정이 달라질 수 있다.
 - gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 같은 문제로 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 명시 재시작(사용자 허락 뒤 `doc-gap-resume.json` archive 이동)을 하면 적용된 범위 확장 경로가 projection 에서 빠져 `SCOPE_MANIFEST_CHANGED` 로 멈추고, 사유의 `[원인 후보]` 가 빠진 경로를 보인다. 유지하려면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
-- 워커 gap 범위 확장으로 더한 경로는 projection 에만 있고 정본 IMP 의 changes 에는 없다. 뒤에 계약 변경으로 impl 재합의가 열리면 검증자가 "DEC change_refs 경로가 IMP changes 에 없다"로 막고, 그 경로를 완료 unit 의 IMP 에 넣으면 그 unit 과 뒤 unit 사슬이 `UNIT_CHECKPOINT_CHAIN_STALE` 이 된다(계획에 `NON_DESTRUCTIVE_RECOVERY` 가 보여도 그 승인을 읽는 코드가 없다 — feature_009). IMP 는 그대로 두고 "승인된 확장으로 이미 범위 안"이라는 scope=impl 결정을 원장에 남긴 뒤, 완료 unit 영향 확정을 사용자에게 받는다.
+- 워커 gap 범위 확장으로 더한 경로는 projection 에만 있고 정본 IMP 의 changes 에는 없다. 뒤에 계약 변경으로 impl 재합의가 열리면 검증자가 "DEC change_refs 경로가 IMP changes 에 없다"로 막고, 그 경로를 완료 unit 의 IMP 에 넣으면 그 unit 과 뒤 unit 사슬이 `UNIT_CHECKPOINT_CHAIN_STALE` 이 된다(feature_009에서 발생. 계약 변경 승인만으로 사슬 복구는 시작되지 않으므로 별도 계획을 받는다). IMP 는 그대로 두고 "승인된 확장으로 이미 범위 안"이라는 scope=impl 결정을 원장에 남긴 뒤, 완료 unit 영향 확정을 사용자에게 받는다.
 
 ## 5. 러너 사본과 셀프 호스팅
 

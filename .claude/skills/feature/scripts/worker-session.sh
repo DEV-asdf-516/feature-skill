@@ -420,6 +420,20 @@ worker_rotation_boundary_recheck() { # unit-id
   maybe_rotate_feature_worker_session "$prev" "$src" recheck
 }
 
+# Reused checkpoints may sit between two actual recovery turns. At the
+# actual call site use the last recovered worker's checked tree, not the
+# historic tree of the immediately preceding no-worker unit.
+worker_rotation_recovery_boundary() { # next unit
+  local next="$1" journal="$WORK_DIR/worker-session.json" last cur src
+  [ -f "$journal" ] || return 0
+  last="$(jq -r '.last_completed_unit_id // ""' "$journal")" || return 0
+  [ -n "$last" ] && [ "$last" != "$next" ] || return 0
+  unit_done_valid "$last" && chain_recovery_attempt_phase "$last" attempt.ready || return 0
+  src="$(worker_unit_done_tree "$last")" && cur="$(snapshot_worktree_tree)" || return 0
+  [ "$src" = "$cur" ] && [ "$src" = "$(chain_recovery_progress_tree)" ] || return 0
+  maybe_rotate_feature_worker_session "$last" "$src" recheck
+}
+
 # 후속 경계 판단(모델 0회): 모든 unit 완료 뒤 후속 워커 호출(verify-fix·check-fix·review-gap) 직전에 교체 임계치를 다시 본다.
 # 호출자 계약(feature-run.sh): ensure_feature_worker_session 통과 뒤 일반 문장으로 부른다(조건식 안이면 set -e 가 꺼진다). native 재실행 pass 분기에서는 부르지 않는다.
 # source tree 는 그 지점의 기존 게이트가 결속한 tree 만 쓴다 — 지금 잰 tree 는 결속 근거와 같을 때만 인정한다. 조건이 하나라도 아니면 사유를 남기고 세션을 유지한다.
@@ -482,6 +496,17 @@ worker_rotation_followup_boundary() { # site
   if [ -n "$why" ]; then
     log "후속 경계($site) 세션 교체 판단 보류 — $why"
     return 0
+  fi
+  if [ -d "$WORK_DIR/recovery/approved" ]; then
+    local actual recovery
+    actual="$(jq -r '.last_completed_unit_id // ""' "$journal")" || actual=""
+    if [[ "$actual" =~ ^[0-9]+-[a-z0-9][a-z0-9-]*$ ]] && [ "$actual" != "$last" ] &&
+       unit_done_valid "$actual"; then
+      recovery="$(jq -r '.recovery_id // ""' "$WORK_DIR/units/$actual/done.json")"
+      if [[ "$recovery" =~ ^[0-9a-f]{64}$ ]] && [ -f "$WORK_DIR/recovery/approved/$recovery/finished" ]; then
+        last="$actual"  # telemetry only; source and review/gap evidence stay bound above
+      fi
+    fi
   fi
   maybe_rotate_feature_worker_session "$last" "$src" followup "$site" "$kind" "$ref"
   return 0

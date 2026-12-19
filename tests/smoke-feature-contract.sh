@@ -319,4 +319,13 @@ got="$(fc decode "$TMP/unit02.toon" | jq -c '{own:[.implementation.points[].id],
 [ "$got" = '{"own":["IMP-002"],"dec":["DEC-002"],"dp":["IMP-001"],"dd":["DEC-001"],"ud":["UD-001","UD-002","UD-003"]}' ] || fail "C10: payload 의 소유·의존 분리 또는 결정이 다름: $got"
 pass "C10: 다른 unit 소유 IMP 는 closure·payload dependencies 에, basis_refs 의 UD 는 결속 결정에, implementation·approach 에는 소유 IMP·DEC 만"
 
+# C11. Optional coverage inventory; one tiny set covers missing/duplicate/proven/planned.
+printf '%s\n' '["done","future","no-proof","excluded","missed","shared","shared"]' > "$TMP/required.json"
+printf '%s\n' '[{"id":"done","unit":"01","status":"pass","evidence":"existing proof"},{"id":"future","unit":"02","status":"planned","evidence":"targeted test"},{"id":"no-proof","unit":"02","status":"blocked"},{"id":"excluded","status":"approved_exception","evidence":"substitute","decision":"UD-001"},{"id":"shared","unit":"01"},{"id":"shared","unit":"02"},{"id":"alias-only"}]' > "$TMP/coverage-rows.json"
+bash "$PROJECT_SRC/.claude/skills/feature/scripts/compare-required-coverage.sh" "$TMP/required.json" "$TMP/coverage-rows.json" |
+  jq -e '.duplicate_required==["shared"] and .outside_required==["alias-only"] and
+    .counts=={approved_exception:1,evidence_missing:1,multiple_accountable_rows:1,pass:1,planned:1,unassigned:1}' >/dev/null ||
+    fail "C11: optional coverage inventory did not distinguish missing ownership and evidence"
+pass "C11: 기존 목록과 담당·근거의 누락, 예외, 중복을 한 번에 표시"
+
 echo "[SMOKE OK] feature contract"

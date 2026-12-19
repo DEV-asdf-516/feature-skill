@@ -4,6 +4,10 @@
 
 ### 구현 계약 작성 (`IMPL_DOCS_MISSING` 반환 시)
 
+**완료 기준에서 역으로 배정한다.** 명시된 필수 목록이 있으면 기존 최종 검사 입력 전체를 읽고, 각 항목의 책임 unit·검사 근거·현재 판정 가능 여부를 맞춘다. 이미 충족, 맡았지만 미구현, 담당 없음, 근거 부족, 승인된 제외·대체를 구분한다. 일부를 보충했으면 남은 차집합과 중복을 함께 확인한다. 별칭을 필수로 따로 셀지, 실행 불가의 대상 환경과 원인, 보고서가 실제 쓰는 항목, 음성 테스트가 마지막 성공 사례에서도 살아 있는지는 소스를 확인한다. 기존 목록·검사가 없으면 새 보편 게이트를 만들지 않는다. 정리한 ID 배열과 담당 행이 이미 있으면 `bash <skill_dir>/scripts/compare-required-coverage.sh <ID 배열> <담당 행 배열>` 로 누락·중복·근거 없는 행을 한 번에 대조할 수 있다. 행은 `{id,unit,status,evidence}`, 상태는 `pass|planned|blocked|approved_exception`이고 승인된 제외에는 `decision`도 넣는다. 이 도구는 출처 근거와 실제 사용자 승인을 대신 판정하지 않으며 자동 실행되지 않는다.
+
+**범위와 판단을 분리한다.** 이미 합의한 동작에 필요한 등록·렌더·검사 경로는 담당 unit의 scope와 대조한다. 잠긴 scope에 경로만 빠졌으면 설계를 다시 묻지 말고 그 경로·근거·영향만 승인 요청한다. 변경이 뒤 게이트에만 해당하면 그 책임 DEC에 붙인다. 공유 DEC는 실제 공통 동작이 달라질 때만 수정한다. 탐사용 코드가 필요하면 제품 경로가 아닌 기존 허용 임시 위치나 표준 입력을 쓴다. 직접 만든 것이라고 증명되지 않는 파일은 이름만으로 지우지 않는다.
+
 `feature-run.sh --feature <id> --contract-draft` 로 현재 정본(설계 합의를 통과한 stage DESIGN)을 TOON 초안 `.agent-work/contract-draft.toon`(+ 기준 sha `contract-draft.base`)으로 받고, `stage: IMPL` 로 올린 뒤 아래 세 절을 채워 재실행한다. 형식은 `<skill_dir>/templates/feature-contract.toon` 이다. 피처의 첫 구현 계약은 `schema_version: 2` 다 — 받은 초안이 1 이면 2 로 바꾼다(`CONTRACT_VERSION_REQUIRED`. 이미 구현 계약이 있는 버전 1 피처는 `references/pipeline-contracts.md` 의 "계약 문서 버전"). 합의된 request·design 절을 재해석·번복하지 않는다(바꾸면 design 부터 재합의한다).
 쓰기 전에 같은 `[SKILL REFERENCE]` 줄의 `[CONTRACT PLAN]` 경로(`contract-plan.json`)를 읽는다 — 이 worktree 에서 실제로 도는 검사의 명령·시점·정책 경로와 역할별 허용 연산이다. `rule_sources` 가 `unknown` 인 검사의 규칙은 명령 문자열로 추측하지 않고 검사 설정을 열어 확인한다(형식: `references/pipeline-contracts.md` 의 "계약 작성 계획").
 쓰기 직전에 Phase 0 3번(피처 worktree `conventions.md` 직접 Read·대조 — 경로는 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤)과 4번(material decision 마다 요구 출처 · 컨벤션 대조 · 실제 코드 경로 · 근거 경로)을 그 원문대로 거친다 — 이 반환에서 러너가 phase0-design.md 를 함께 가리키므로 여기에 다시 적지 않는다. 구현 계약에서 그 대조 대상은 `REQUIRED` DEC 로 정하는 구조·호출 흐름·이름과 근거(`evidence`)로 인용하는 기존 코드다. design 에 없는 제품 동작을 구현 계약에서 새로 추가하지 않는다.

@@ -580,7 +580,7 @@ S10B_M="$(manifests_sha)"; S10B_DONE="$(sha .agent-work/units/02-drop/done.json)
 bash "$RUN" --contract-impact > "$TMP/impact.log" 2>&1
 target="$(sed -n 's/^.*--supersede-doc-gap \([^ ]*\)$/\1/p' "$TMP/impact.log" | tail -1)"
 [ -n "$target" ] || { tail -20 "$TMP/impact.log"; fail "S10b: --contract-impact 가 닫을 체크포인트 대상을 보이지 않음"; }
-bash "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10b: 공식 명령으로 체크포인트를 닫지 못함"; }
+contract_fixture_approved_run "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10b: 공식 명령으로 체크포인트를 닫지 못함"; }
 touch "$MOCK_STATE/undecided-03"   # 재합의 뒤 unit 03 워커가 다시 gap 을 낸다(새 질문)
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ "$(gap .unit_id)" = 03-tail ] && [ "$(gap .next_step)" = WAITING_USER ] \
@@ -605,13 +605,13 @@ rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(gap .unit_id)" = 03-tail ] || { tail
 S10C_DONE="$(sha .agent-work/units/02-drop/done.json)"
 bash "$RUN" --contract-impact > "$TMP/impact.log" 2>&1
 target="$(sed -n 's/^.*--supersede-doc-gap \([^ ]*\)$/\1/p' "$TMP/impact.log" | tail -1)"
-bash "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10c: 공식 명령으로 닫지 못함"; }
+contract_fixture_approved_run "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10c: 공식 명령으로 닫지 못함"; }
 contract_fixture_edit "$TMP/repo" '(.implementation.points[] | select(.id == "IMP-003") | .changes) += [{kind:"EXACT_FILE", path:"src/u03-new.txt", purpose:"Add the tail helper."}]' || fail "S10c: 초안 쓰기 실패"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] || { tail -20 "$TMP/run.log"; fail "S10c: unit 03 범위 변경이 승인 계획으로 멈추지 않음 ($rc/$(reason))"; }
 s10c_plan="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
 jq -e 'any(.actions[]; .action == "RELOCK_PROJECTION") and (.effects.units_kept | index("02-drop"))' "$s10c_plan" >/dev/null || fail "S10c 전제: 계획이 lock 재확정 + unit 02 유지가 아님: $(jq -c '{actions, kept:.effects.units_kept}' "$s10c_plan")"
 s10c_id="$(jq -r .plan_id "$s10c_plan")"
-bash "$RUN" --contract-change-apply "$s10c_id" > "$TMP/apply.log" 2>&1 || { tail -10 "$TMP/apply.log"; fail "S10c: 승인 적용 실패"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$s10c_id" > "$TMP/apply.log" 2>&1 || { tail -10 "$TMP/apply.log"; fail "S10c: 승인 적용 실패"; }
 touch "$MOCK_STATE/undecided-03"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ "$(gap .unit_id)" = 03-tail ] && [ "$(gap .next_step)" = WAITING_USER ] \
   || { tail -20 "$TMP/run.log"; fail "S10c: 재확정 뒤 새 질문으로 가지 않음 ($rc/$(reason))"; }
@@ -620,13 +620,13 @@ jq -e --arg m "$(gap .manifests_hash)" '.before != null and .after == $m' "$rb" 
 # 두 번째 승인 재확정(연달아): 대기 중인 새 질문을 공식 명령으로 닫고(gap 밖 범위 변경은 대기 중 수용 검사가 거부한다) unit 03 범위를 한 번 더 바꾼다 → 적용 뒤 워커 진입·새 질문
 bash "$RUN" --contract-impact > "$TMP/impact.log" 2>&1
 target="$(sed -n 's/^.*--supersede-doc-gap \([^ ]*\)$/\1/p' "$TMP/impact.log" | tail -1)"
-bash "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10c: 두 번째 닫기 실패"; }
+contract_fixture_approved_run "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10c: 두 번째 닫기 실패"; }
 contract_fixture_edit "$TMP/repo" '(.implementation.points[] | select(.id == "IMP-003") | .changes) += [{kind:"EXACT_FILE", path:"src/u03-new2.txt", purpose:"Add the second tail helper."}]' || fail "S10c: 두 번째 초안 쓰기 실패"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] || { tail -20 "$TMP/run.log"; fail "S10c: 두 번째 범위 변경이 승인 계획으로 멈추지 않음 ($rc/$(reason))"; }
 s10c_plan2="$(ls -t .agent-work/contract-change/plans/*.json | head -1)"
 jq -e 'any(.actions[]; .action == "RELOCK_PROJECTION")' "$s10c_plan2" >/dev/null || fail "S10c: 두 번째 계획이 lock 재확정이 아님: $(jq -c .actions "$s10c_plan2")"
 s10c_id2="$(jq -r .plan_id "$s10c_plan2")"
-bash "$RUN" --contract-change-apply "$s10c_id2" > "$TMP/apply.log" 2>&1 || { tail -10 "$TMP/apply.log"; fail "S10c: 두 번째 승인 적용 실패"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$s10c_id2" > "$TMP/apply.log" 2>&1 || { tail -10 "$TMP/apply.log"; fail "S10c: 두 번째 승인 적용 실패"; }
 touch "$MOCK_STATE/undecided-03"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = UNDECIDED ] && [ "$(gap .unit_id)" = 03-tail ] && [ "$(gap .next_step)" = WAITING_USER ] \
   || { tail -20 "$TMP/run.log"; fail "S10c: 두 번째 재확정 뒤 새 질문으로 가지 않음 ($rc/$(reason))"; }
@@ -659,7 +659,10 @@ answer 03
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SOURCE_CHANGED ] || { tail -20 "$TMP/run.log"; fail "S10d: 대기 중 source 변경이 DOC_GAP_SOURCE_CHANGED 가 아님 ($rc/$(reason))"; }
 keep_cmd="$(jq -r .detail .agent-work/run-state.json | grep -o -- '--supersede-doc-gap [^ ]*' | head -1)"
 [ -n "$keep_cmd" ] && ! jq -r .detail .agent-work/run-state.json | grep -q 'doc-gap-resume.json 을 치우' || fail "S10d: 변경 유지 안내가 대상이 붙은 공식 닫기 명령이 아니다: $(jq -r .detail .agent-work/run-state.json | cut -c1-300)"
-bash "$RUN" $keep_cmd > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10d: 안내된 닫기 명령이 실패함"; }
+rc=0; bash "$RUN" $keep_cmd > "$TMP/sup-unapproved.log" 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && grep -q 'CONTRACT_CHANGE_APPROVAL_REQUIRED' "$TMP/sup-unapproved.log" &&
+  [ "$(gap .next_step)" = WAITING_USER ] || fail "S10d: 승인 없이 체크포인트를 닫았다"
+contract_fixture_approved_run "$RUN" $keep_cmd > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10d: 안내된 닫기 명령이 실패함"; }
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(seq_calls)" = 'validator|worker 03-tail|test-03|reviewer APPROVE|full-test|full-lint' ] && [ "$(tail -1 src/u01.txt)" = "kept user edit" ] && jq -e '.files | index("cfg/build.conf")' .agent-work/feature-scope.lock.json >/dev/null \
   || { tail -20 "$TMP/run.log"; fail "S10d: 안내대로 닫았는데 다음 실행이 impl 재합의 → unit 03 재실행 → 리뷰 → DONE 으로 가지 않거나 변경·확장 경로가 사라짐 ($rc/$(reason) / $(seq_calls))"; }
@@ -680,7 +683,7 @@ touch "$MOCK_STATE/undecided-03"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(gap .unit_id)" = 03-tail ] || { tail -20 "$TMP/run.log"; fail "S10e: 전제(확장 적용 뒤 unit 03 gap) 실패 — rc $rc/$(reason)"; }
 bash "$RUN" --contract-impact > "$TMP/impact.log" 2>&1
 target="$(sed -n 's/^.*--supersede-doc-gap \([^ ]*\)$/\1/p' "$TMP/impact.log" | tail -1)"
-bash "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10e: 공식 명령으로 닫지 못함"; }
+contract_fixture_approved_run "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10e: 공식 명령으로 닫지 못함"; }
 s10e_state() { printf '%s|%s|%s|%s\n' "$(sha .agent-work/feature-contract.json)" "$(sha .agent-work/doc-gap-resume.json)" "$(manifests_sha)" "$(sha .agent-work/units/02-drop/done.json)"; }
 S10E_BEFORE="$(s10e_state)"
 S10E_DONE="$(sha .agent-work/units/02-drop/done.json)"
@@ -703,7 +706,7 @@ contract_fixture_edit "$TMP/repo" '(.implementation.points[] | select(.id == "IM
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] || { tail -20 "$TMP/run.log"; fail "S10e 대조군: id 유지 변경이 승인 계획이 아님 ($rc/$(reason))"; }
 # 같은 승인으로 lock 을 보관한 뒤, 워커가 새 lock 을 만들기 전에 다시 바꾸는 경우
 s10e_id="$(jq -r .plan_id "$(ls -t .agent-work/contract-change/plans/*.json | head -1)")"
-bash "$RUN" --contract-change-apply "$s10e_id" > "$TMP/apply.log" 2>&1 || { tail -10 "$TMP/apply.log"; fail "S10e: 대조군 적용 실패"; }
+contract_fixture_approved_run "$RUN" --contract-change-apply "$s10e_id" > "$TMP/apply.log" 2>&1 || { tail -10 "$TMP/apply.log"; fail "S10e: 대조군 적용 실패"; }
 [ ! -f .agent-work/implementation-units.lock.json ] && [ ! -f .agent-work/feature-scope.lock.json ] || fail "S10e: 두 lock 이 보관되지 않음"
 S10E_BEFORE="$(s10e_state)"
 s10e_try "lock 보관 직후 id 변경" '.units |= map(if .id == "03-tail" then .id = "03-final" else . end)'
@@ -749,11 +752,11 @@ touch "$MOCK_STATE/undecided-03"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(gap .unit_id)" = 03-tail ] || { tail -20 "$TMP/run.log"; fail "S10f: 전제(확장 적용 뒤 unit 03 gap) 실패 — rc $rc/$(reason)"; }
 bash "$RUN" --contract-impact > "$TMP/impact.log" 2>&1
 target="$(sed -n 's/^.*--supersede-doc-gap \([^ ]*\)$/\1/p' "$TMP/impact.log" | tail -1)"
-bash "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10f: 공식 명령으로 닫지 못함"; }
+contract_fixture_approved_run "$RUN" --supersede-doc-gap "$target" > "$TMP/sup.log" 2>&1 && [ "$(gap .next_step)" = SUPERSEDED ] || { tail -10 "$TMP/sup.log"; fail "S10f: 공식 명령으로 닫지 못함"; }
 contract_fixture_edit "$TMP/repo" '(.implementation.points[] | select(.id == "IMP-003") | .changes) += [{kind:"EXACT_FILE", path:"src/u03-new.txt", purpose:"Add the tail helper."}]' || fail "S10f: 초안 쓰기 실패"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_CHANGE_APPROVAL_REQUIRED ] || { tail -20 "$TMP/run.log"; fail "S10f: 승인 계획으로 멈추지 않음 ($rc/$(reason))"; }
 s10f_id="$(jq -r .plan_id "$(ls -t .agent-work/contract-change/plans/*.json | head -1)")"
-FEATURE_CONTRACT_CHANGE_FAULT=after-commit bash "$RUN" --contract-change-apply "$s10f_id" > "$TMP/apply.log" 2>&1; rc=$?
+FEATURE_CONTRACT_CHANGE_FAULT=after-commit contract_fixture_approved_run "$RUN" --contract-change-apply "$s10f_id" > "$TMP/apply.log" 2>&1; rc=$?
 [ "$rc" -eq 97 ] && [ "$(jq -r .phase .agent-work/contract-change/txn.json)" = COMMITTED ] || { tail -10 "$TMP/apply.log"; fail "S10f: COMMITTED 직후 중단 전제 실패($rc)"; }
 s10f_before="$(jq -r '.manifests_before // ""' .agent-work/contract-change/txn.json)"; [ -n "$s10f_before" ] || fail "S10f: 트랜잭션에 적용 전 manifest 지문이 고정되지 않음"
 rb=".agent-work/contract-change/applied/$s10f_id/manifests-rebase.json"

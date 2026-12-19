@@ -86,7 +86,7 @@ export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOM
 OUTER_HOME="$HOME"; OUTER_STORE="${FEATURE_SKILL_HOME-}"; OUTER_PATH="$PATH"
 shared_layout_home "$SCRATCH/user"
 STORE="$FEATURE_SKILL_HOME"; MAIN="$SCRATCH/source"
-shared_layout_repository "$MAIN" || fail "소스 저장소 준비 실패"
+shared_layout_repository "$MAIN" TEST_CMD CHANGE_ME LINT_CMD CHANGE_ME || fail "소스 저장소 준비 실패"
 git -C "$MAIN" checkout -q main
 CALLS="$SCRATCH/calls"; : > "$CALLS"; export CALLS
 TOOLS="$SCRATCH/tools"; mkdir -p "$TOOLS"

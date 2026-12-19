@@ -344,7 +344,7 @@ contract_impact_report() {
       if [ "$seen" -eq 1 ] && [ -f "$WORK_DIR/units/$u/done.json" ]; then later="$later$u "; fi
       [ "$u" != "$first_rerun" ] || seen=1
     done
-    [ -z "$later" ] || echo "  [사슬] $first_rerun 뒤에 완료된 unit(${later% })이 있다 → 워커를 부르기 전에 UNIT_CHECKPOINT_CHAIN_STALE 로 멈춘다. 변경을 유지하려면 사용자가 worktree 를 $first_rerun 시작 시점으로 되돌리고 그 unit 들도 다시 실행해야 한다"
+    [ -z "$later" ] || echo "  [사슬] $first_rerun 뒤에 완료된 unit(${later% })이 있다 → 워커를 부르기 전에 UNIT_CHECKPOINT_CHAIN_STALE 로 멈춘다. 계약 적용·재합의 뒤 별도 승인된 사슬 복구 계획을 확인한다. 자동 원복·기록 삭제 없음"
   fi
   local impact_tmpl
   impact_tmpl="$(units_contract_preflight preview 2>/dev/null)" || impact_tmpl=""

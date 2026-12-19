@@ -54,8 +54,14 @@ decision_record_template() { # DOC_GAP|ESCALATION [design|impl]
     '{version:1, feature_id:$fid, event:({kind:$kind} + (if $target == "" then {} else {target:$target} end) + {fingerprint:$e.fingerprint}), answers:$answers}'
 }
 decision_record_guide() { # decision_record_template 의 인자 → 명령과 채울 입력을 담은 안내 한 줄(중단 사유·보고문의 끝)
-  local fid
+  local fid open
   fid="$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)"
+  open="$(_decision_record_open "$1" "${2:-}")" || return 1
+  if [ -z "$open" ]; then
+    printf '%s' '이 대기 이벤트의 답은 이미 기록되어 있습니다. 기존 결정을 현재 계약에 반영하고 재개하세요. 같은 질문을 다시 전달하지 마세요. 새 답이나 범위가 실제로 필요한 예외만 아래 정식 답 교체 경로를 쓰세요. '
+  else
+    printf '%s' '입력의 아직 답 없는 key만 현재 질문입니다. 같은 이벤트 fingerprint를 이미 전달했다면 기존 질문에 연결하고 중복 전달하지 마세요. '
+  fi
   printf '답 기록: 아래 JSON 의 <답> 을 사용자가 실제로 정한 답으로 바꿔 %s/ 아래 파일로 저장하고 bash %s/scripts/feature-run.sh%s --record-decision <입력 파일> 을 실행한다(질문·선택지·scope·link·id·시각은 러너가 체크포인트에서 채운다 — 원장 줄을 손으로 만들지 않는다). 입력: %s' \
     "$WORK_DIR" "$FEATURE_SKILL_DIR" "${fid:+ --feature $fid}" "$(decision_record_template "$@")"
 }

@@ -479,7 +479,7 @@ pass "P8. native 리뷰 교착 → --review-resolution FIX → 새 attempt 수�
 apply_latest_plan() { # name — 수용 전 게이트가 남긴 최신 계획을 적용한다(사용자 승인 뒤의 --contract-change-apply, 모델 0회)
   local plan; plan="$(ls -t .agent-work/contract-change/plans/*.json 2>/dev/null | head -1)"
   [ -n "$plan" ] || fail "$1: 변경 계획이 없음"
-  bash .claude/skills/feature/scripts/feature-run.sh --contract-change-apply "$(jq -r .plan_id "$plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "$1: 승인 계획 적용 실패"; }
+  contract_fixture_approved_run .claude/skills/feature/scripts/feature-run.sh --contract-change-apply "$(jq -r .plan_id "$plan")" > "$TMP/apply.log" 2>&1 || { tail -20 "$TMP/apply.log"; fail "$1: 승인 계획 적용 실패"; }
 }
 p9_stale() { # name want-state ud-id
   contract_fixture_decision "$TMP/repo" "$3" design || fail "$1: 픽스처 결정 추가 실패"

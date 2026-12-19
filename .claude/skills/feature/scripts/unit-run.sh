@@ -234,6 +234,56 @@ run_unit() { # unit-id
     native_worker_pending || unit_check_evidence_current "$id" || unit_check_reverify_done "$id" "$unit_dir"
     log "unit $id: 완료 체크포인트 유효(spec + 현재 계약 지문) — 건너뜀"; return 0
   fi
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    local recovery_action recovery_rc=0
+    recovery_action="$(chain_recovery_action "$id")" || env_error "unit $id: 승인된 복구 계획에 없는 unit"
+    if [ -e "$(chain_recovery_result_dir)/results/$id/late.json" ] || [ -L "$(chain_recovery_result_dir)/results/$id/late.json" ]; then
+      chain_recovery_start_late "$id" || recovery_rc=$?
+      case "$recovery_rc" in
+        0) ;;
+        3) log "unit $id: 새 입력에서 재검증 PASS. 실패 기록을 보존했고 워커는 부르지 않았습니다."; return 0;;
+        *) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 마지막 검사 실패 뒤 현재 테스트 입력이나 이전 시도 증거를 확인할 수 없습니다. 작업과 실패 기록은 보존했습니다.";;
+      esac
+    fi
+    case "$recovery_action" in
+      preserve) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 보존 대상으로 승인한 선행 완료 기록이 달라졌습니다. 복구를 계속하지 않습니다.";;
+      revalidate|rerun)
+        if [ "$recovery_action" = rerun ] &&
+           ! chain_recovery_attempt_phase "$id" retirement.started &&
+           ! chain_recovery_attempt_phase "$id" attempt.ready; then
+          chain_recovery_try_text_approval "$id" || recovery_rc=$?
+          case "$recovery_rc" in
+            0) return 0;;
+            1) recovery_rc=0;;
+            *) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 기존 무영향 검사의 완료를 확정할 수 없습니다. 워커를 자동으로 부르지 않았습니다.";;
+          esac
+        fi
+        if [ "$recovery_action" = revalidate ] &&
+            ! chain_recovery_attempt_phase "$id" retirement.started &&
+            ! chain_recovery_attempt_phase "$id" attempt.ready; then
+          chain_recovery_revalidate "$id" || recovery_rc=$?
+          case "$recovery_rc" in
+            0) return 0;;
+            1) log "unit $id: 후속 완료 재사용을 입증하지 못해 승인된 재실행으로 진행";;
+            *) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 복구 재검증의 증거·실행 결과 또는 같은 파일의 이전 변경 보존을 확정하지 못했습니다. 완료로 처리하지 않았습니다. 보존본: $(chain_recovery_result_dir).";;
+          esac
+        fi
+        chain_recovery_retire_attempt "$id" || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 이전 시도와 새 시도를 안전하게 분리하지 못했습니다.";;
+      resume)
+        if [ ! -f "$(chain_recovery_result_dir)/results/$id/attempt.ready" ]; then
+          local old_wip
+          if ! chain_recovery_attempt_phase "$id" retirement.started; then
+            old_wip="$(chain_recovery_wip_evidence "$id")" &&
+              [ "$old_wip" = "$(jq -er --arg u "$id" '.units[] | select(.id == $u) | .prior_evidence' <<< "$CHAIN_RECOVERY_PLAN")" ] ||
+              stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 승인 시점의 진행 중 작업 또는 워커 증거가 달라졌습니다."
+          fi
+          chain_recovery_retire_attempt "$id" \
+            || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 승인 시점의 진행 중 작업 또는 워커 증거가 달라졌습니다. 작업은 보존했고 새 모델 요청은 만들지 않았습니다."
+        fi;;
+      continue) chain_recovery_attempt_mark "$id" attempt.ready || env_error "unit $id: 복구 세대 기록 실패";;
+      *) env_error "unit $id: 알 수 없는 승인 복구 동작";;
+    esac
+  fi
   [ ! -f "$unit_dir/done.json" ] || log "unit $id: 완료 체크포인트가 현재 spec·계약에 대해 유효하지 않음($(unit_contract_status "$id")) — 과거 DONE 을 재사용하지 않고 다시 실행"
   # 문구만 바뀐 완료 unit 을 사용자가 영향 없음으로 확정했으면 사슬 검사 전에 워커 없이 재검증한다 — 통과하면 완료 유지로 끝나 뒤 완료 unit 을 사슬 stale 로 만들지 않는다
   if [ -f "$unit_dir/reverify.json" ] && [ -f "$unit_dir/worker-rerun-owed.json" ]; then
@@ -250,8 +300,34 @@ run_unit() { # unit-id
     if [ "$seen" -eq 1 ] && [ -f "$WORK_DIR/units/$u/done.json" ]; then later="$later$u "; fi
     [ "$u" != "$id" ] || seen=1
   done
-  if [ -n "$later" ]; then
-    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id 를 다시 실행해야 하는데 뒤 unit(${later% })의 완료 체크포인트가 있다 — 뒤 unit 은 옛 $id 결과 위에 작성됐고 그 코드가 worktree 에 남아 있어 $id 재실행 결과와 맞는다는 보장이 없다. 자동 원복·자동 replay 없음. 사용자가 ① worktree 를 unit $id 시작 시점(units/$id/before.tree${unit_dir:+, $( [ -f "$unit_dir/before.tree" ] && cat "$unit_dir/before.tree" || echo '없음')})으로 되돌리고 ② units/<뒤 unit id>/ 체크포인트를 치운 뒤 재실행하면 $id 부터 순서대로 다시 돈다"
+  if [ -n "$later" ] && [ -z "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    local recovery_plan recovery_id recovery_flag
+    source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+    if ! doc_gap_pending && [ ! -e "$(native_pending_file)" ] && [ ! -L "$(native_pending_file)" ] &&
+        recovery_plan="$(chain_recovery_plan)"; then
+      recovery_id="$(printf '%s\n' "$recovery_plan" | sha256_stdin)"
+      recovery_flag="$LAUNCH_ROOT/.claude/ALLOW_CHAIN_RECOVERY"
+      if [ -f "$recovery_flag" ] && [ ! -L "$recovery_flag" ] && [ "$(cat "$recovery_flag")" = "$recovery_id" ]; then
+        chain_recovery_activate "$recovery_plan" "$recovery_flag" \
+          || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 복구 승인을 적용하지 못했습니다. 자동 원복·자동 replay 없음."
+        CHAIN_RECOVERY_ID="$recovery_id"; CHAIN_RECOVERY_PLAN="$recovery_plan"
+        [ "${FEATURE_CHAIN_RECOVERY_FAULT:-}" != after-activate ] || exit 97
+        chain_recovery_source_permitted "$id" || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 복구 승인 뒤 작업 트리가 달라졌습니다."
+        chain_unit_work_started=1
+        run_unit "$id"
+        return
+      fi
+      log "사슬 복구 계획 $recovery_id: 현재 소스·index·완료 증거 보존. revalidate unit은 검증이 안 되면 재실행. 계약의 기존 승인과 별개입니다."
+      printf '%s\n' "$recovery_plan"
+      log "사용자가 위 복구 계획에 동의한 경우에만 $recovery_flag 에 계획 ID 한 줄을 기록하고, 같은 명령으로 재실행하십시오."
+    fi
+    local recovery_before="없음"
+    if [ -f "$unit_dir/before.tree" ] && [ ! -L "$unit_dir/before.tree" ]; then
+      local marker
+      marker="$(cat "$unit_dir/before.tree")" || marker=""
+      if [[ "$marker" =~ ^[a-f0-9]{40,64}$ ]]; then recovery_before="$marker"; fi
+    fi
+    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id 를 다시 실행해야 하는데 뒤 unit(${later% })의 완료 체크포인트가 있다 — 뒤 unit 은 옛 $id 결과 위에 작성됐고 그 코드가 worktree 에 남아 있어 $id 재실행 결과와 맞는다는 보장이 없다. 보존된 시작 tree: $recovery_before. 자동 원복·자동 replay 없음. 계약이 이미 적용됐다면 --contract-impact --json 에서 승인 가능한 복구 계획을 확인하세요. 계획이 없으면 남은 요청과 체크포인트부터 확인하고, 기존 작업이나 완료 기록을 원복·삭제하지 마세요"
   fi
   mkdir -p "$unit_dir"
   unit_json "$id" > "$unit_dir/unit.json.tmp" && mv "$unit_dir/unit.json.tmp" "$unit_dir/unit.json" || env_error "unit $id: unit.json 기록 실패"
@@ -283,7 +359,11 @@ run_unit() { # unit-id
   # 아니면 같은 검사의 반복 — 모델 0회). 재평가는 일반 문장으로 부른다: 조건식 안에서 부르면 그 호출 트리 전체에서 set -e 가 꺼진다.
   if [ -z "$np_tag" ]; then
     ensure_feature_worker_session
-    worker_rotation_boundary_recheck "$id"
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      worker_rotation_recovery_boundary "$id"
+    else
+      worker_rotation_boundary_recheck "$id"
+    fi
     ensure_feature_worker_session
   fi
   # ---------- 재개 판정: 대화 진도가 아니라 결과 JSON + 실제 tree ----------
@@ -300,6 +380,64 @@ run_unit() { # unit-id
     [ -f "$unit_dir/$fix_tag-result.json" ] || break
     latest="$fix_tag"; fixes=$fix_i
   done
+  # Reconcile durable acceptances before the retry counter can lose a
+  # numbered slot whose local files disappeared, even if its tree was a no-op.
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    chain_recovery_numbered_acceptances_current "$id" "$unit_dir" "$fixes" ||
+      chain_recovery_order_uncertain "$id"
+    # The reusable worker slot can still contain the open question here, not
+    # the forthcoming DONE answer. Verify every earlier numbered result before
+    # permitting either a new answer delivery or its native continuation.
+    if [[ "$np_tag" != test-fix-* ]] && chain_recovery_open_worker_gap "$id"; then
+      for ((fix_i=1; fix_i<=fixes; fix_i++)); do
+        fix_tag="test-fix-$(printf '%02d' "$fix_i")"
+        chain_recovery_fold_fix_status "$id" "$unit_dir" "$fix_tag" >/dev/null ||
+          chain_recovery_order_uncertain "$id"
+      done
+      if [ "$(doc_gap_field '.result')" = "$unit_dir/worker-result.json" ]; then
+        # The numbered slot can be intact while the question recorded for
+        # that slot no longer agrees with this answer's prior_gaps.
+        chain_recovery_gap_numbered_ancestor "$id" "$unit_dir" "$(doc_gap_field '.event_id')" >/dev/null ||
+          chain_recovery_order_uncertain "$id"
+      fi
+    fi
+  fi
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -z "$np_tag" ] &&
+     [[ "$latest" == test-fix-* ]] && [ "$latest" = "$last_attempt" ]; then
+    if chain_recovery_gap_worker_supersedes "$id" "$latest" "$unit_dir" "$cur_tree"; then
+      # Keep the earlier fix records and their budget; resume the newer DONE.
+      latest=worker; last_attempt=worker
+    elif ! chain_recovery_worker_accepted "$id" "$latest" "$unit_dir" &&
+         chain_recovery_gap_answer_already_accepted "$id" "$latest" "$unit_dir"; then
+      # No later numbered DONE superseded this answer. Missing proof must
+      # not send the accepted worker through the fresh/late dispatch path.
+      chain_recovery_order_uncertain "$id"
+    fi
+  fi
+  # A captured native request has its original delivery token; only a fresh
+  # dispatch must stop here when that event was already issued.
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -z "$np_tag" ] &&
+     chain_recovery_open_worker_gap "$id" &&
+     chain_recovery_gap_dispatch_seen "$(doc_gap_field '.event_id')"; then
+    local answered_source
+    answered_source="$(doc_gap_field '.result')" || chain_recovery_order_uncertain "$id"
+    answered_source="${answered_source##*/}"
+    chain_recovery_gap_answer_already_accepted "$id" "${answered_source%-result.json}" "$unit_dir" ||
+      chain_recovery_order_uncertain "$id"
+  fi
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -z "$np_tag" ] && [ -n "$last_attempt" ]; then
+    # A later fix may have started without producing a result; do not fall
+    # back to an earlier successful turn, nor treat an external revert as
+    # permission to call an already accepted worker again.
+    local accepted_receipt="$(chain_recovery_result_dir)/results/$id/accepted-$last_attempt"
+    if [ "$last_attempt" != "$latest" ] ||
+       { { [ -e "$accepted_receipt" ] || [ -L "$accepted_receipt" ]; } &&
+         ! chain_recovery_worker_accepted "$id" "$last_attempt" "$unit_dir"; } ||
+       { chain_recovery_worker_accepted "$id" "$last_attempt" "$unit_dir" &&
+         [ "$(cat "$unit_dir/$last_attempt-after.tree")" != "$cur_tree" ]; }; then
+      stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 마지막 복구 워커 시도 또는 수용 시점과 현재 소스가 다릅니다. 작업과 기록은 그대로이며 자동 재호출하지 않았습니다."
+    fi
+  fi
   if [ -n "$np_tag" ]; then
     :   # native 요청 재실행 pass — 아래에서 같은 호출 지점으로 바로 간다
   elif [ -n "$latest" ] && worker_result_valid "$unit_dir/$latest-result.json" \
@@ -308,6 +446,14 @@ run_unit() { # unit-id
     # 유효한 UNDECIDED 결과 + tree 일치는 DOC_GAP 해결 후 재개 — resume 이 아니라 워커 턴을 다시 돈다(아래 일반 경로)
     # 계약 게이트: 그 DONE 결과는 '워커가 그때 받은 계약'에 대한 것이다. 문서 절·사용자 결정·unit JSON 이 그 뒤 바뀌었으면 테스트만 다시 돌려 완료시키지 않고
     # 워커 턴을 다시 돈다(변경 계약 diff 전달 → 기존 구현 대조). tree 가 같다는 사실은 계약이 같다는 증거가 아니다.
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      chain_recovery_worker_accepted "$id" "$latest" "$unit_dir" ||
+        stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 현재 복구 세대가 수용한 결과인지 확인할 수 없습니다. 예전 결과를 완료 처리하거나 같은 워커를 자동 재호출하지 않았습니다."
+      if [ -f "$unit_dir/worker-rerun-owed.json" ] && unit_worker_contract_current "$id" "$unit_dir"; then
+        mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" ||
+          env_error "unit $id: 수용된 복구 워커의 재실행 의무 기록 실패"
+      fi
+    fi
     if [ -f "$unit_dir/worker-rerun-owed.json" ]; then
       log "unit $id: 확정 재검증이 실패해 워커 재실행이 남아 있다($(jq -r '.reason // "-"' "$unit_dir/worker-rerun-owed.json" 2>/dev/null)) — 테스트-only 재개 금지, 워커 턴부터"
     elif unit_worker_contract_current "$id" "$unit_dir"; then
@@ -316,11 +462,11 @@ run_unit() { # unit-id
       log "unit $id: 직전 결과($latest)의 tree 는 일치하지만 워커가 받은 계약과 현재 계약이 다르다${UC_WHY:+ ($UC_WHY)} — 테스트-only 재개 금지, 워커 턴부터"
     fi
   elif [ -n "$last_attempt" ] && [ ! -f "$unit_dir/$last_attempt-after.tree" ] \
-       && [ "$cur_tree" != "$(cat "$unit_dir/$last_attempt-before.tree")" ]; then
+       && { [ -n "${CHAIN_RECOVERY_ID:-}" ] || [ "$cur_tree" != "$(cat "$unit_dir/$last_attempt-before.tree")" ]; }; then
     # run_worker 는 CLI 반환 직후(게이트 전에) after-tree 를 기록한다 — before-tree 만 있고 after-tree 가 없는 시도는
     # CLI 호출 중에 죽은 것이고, 그 위에 tree 까지 바뀌었으면 세션이 얼마나 진행됐는지 알 수 없다.
     # (게이트 중단·실행 실패는 after-tree 가 남으므로 여기 걸리지 않고 기존 가드·재호출 규칙을 따른다.)
-    stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 직전 시도($last_attempt)가 CLI 호출 중에 중단됐고(after-tree 없음) 작업 트리가 호출 전 tree($(cat "$unit_dir/$last_attempt-before.tree"))와 다르다 — 대화 세션이 얼마나 진행됐는지 알 수 없으므로 새 세션을 만들거나 같은 세션을 자동 재호출하지 않고 원복도 하지 않는다. 변경을 확인한 뒤 호출 전 tree 로 명시적으로 되돌리고 재실행하거나, 변경을 유지하려면 사용자가 정리 방식을 명시하라"
+    stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 직전 시도($last_attempt)가 CLI 호출 중에 중단됐고(after-tree 없음) 작업 트리만으로 직전 호출의 완료 여부를 확인할 수 없다 — 대화 세션이 얼마나 진행됐는지 알 수 없으므로 새 세션을 만들거나 같은 세션을 자동 재호출하지 않고 원복도 하지 않는다. 변경을 확인한 뒤 호출 전 tree 로 명시적으로 되돌리고 재실행하거나, 변경을 유지하려면 사용자가 정리 방식을 명시하라"
   fi
   if [ -n "$np_tag" ]; then
     # 같은 호출 지점(같은 태그)으로 돌아가 캡처된 결과를 받는다. run_worker 가 호출 전 상태를 요청에서 복원해 범위·결과 게이트를 원래 기준으로 돌린다.
@@ -330,7 +476,18 @@ run_unit() { # unit-id
       worker)
         RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
         [ ! -f "$unit_dir/worker-rerun-owed.json" ] || mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 워커 재실행 의무 해제 실패"
-        pending+=("$unit_dir/worker-result.json");;
+        pending+=("$unit_dir/worker-result.json")
+        if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+          # Receiving a native answer does not start a new unit attempt.
+          # Keep numbered results and the already allocated repair slots.
+          test_retries=$fixes
+          for ((fix_i=1; fix_i<=fixes; fix_i++)); do
+            fix_tag="test-fix-$(printf '%02d' "$fix_i")"
+            if jq -e '.status=="DONE"' "$unit_dir/$fix_tag-result.json" >/dev/null; then
+              pending+=("$unit_dir/$fix_tag-result.json")
+            fi
+          done
+        fi;;
       test-fix-[0-9][0-9])
         fixes=$((10#${np_tag#test-fix-}))
         pending+=("$unit_dir/worker-result.json")
@@ -341,6 +498,10 @@ run_unit() { # unit-id
       *) env_error "unit $id: 알 수 없는 native 워커 요청 태그 '$np_tag'";;
     esac
   elif [ -n "$resume_tag" ]; then
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      chain_recovery_validated_context_inputs "$id" "$unit_dir" "$fixes" >/dev/null ||
+        chain_recovery_order_uncertain "$id"
+    fi
     local baseline_resume violations
     baseline_resume="$(read_worker_baseline_tree)" || env_error "unit $id: worker-baseline.tree 가 유효한 tree 를 가리키지 않음"
     violations="$(feature_scope_violations "$(cat "$unit_dir/before.tree")" "$cur_tree" "$baseline_resume")"
@@ -348,21 +509,63 @@ run_unit() { # unit-id
     violations="$(SCOPE_MANIFEST_OVERRIDE="$unit_dir/scope.json" feature_scope_violations "$(cat "$unit_dir/before.tree")" "$cur_tree" "$baseline_resume")"
     [ -z "$violations" ] || stop_need_user UNIT_SCOPE_VIOLATION "unit $id 재개 검사: unit scope 밖 경로가 바뀜($(printf '%s' "$violations" | paste -sd, -)) — 자동 원복 없음, 다음 unit 으로 가지 않음"
     pending+=("$unit_dir/worker-result.json")
-    for ((fix_i=1; fix_i<=fixes; fix_i++)); do pending+=("$unit_dir/test-fix-$(printf '%02d' "$fix_i")-result.json"); done
+    for ((fix_i=1; fix_i<=fixes; fix_i++)); do
+      fix_tag="test-fix-$(printf '%02d' "$fix_i")"
+      if [ -z "${CHAIN_RECOVERY_PLAN:-}" ] || jq -e '.status=="DONE"' "$unit_dir/$fix_tag-result.json" >/dev/null; then
+        pending+=("$unit_dir/$fix_tag-result.json")
+      fi
+    done
     test_retries=$fixes
     log "unit $id: 직전 시도의 유효한 결과($resume_tag)가 현재 tree 와 일치 — 워커 재호출 없이 targeted test 부터 재개 (test_retries=$test_retries)"
   else
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      recovery_rc=0; chain_recovery_before_new_worker "$id" || recovery_rc=$?
+      case "$recovery_rc" in
+        0) ;;
+        3) chain_restart_units=1; return 0;;
+        *) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 앞 unit의 현재 검사를 확정하지 못해 새 워커를 부르지 않았습니다.";;
+      esac
+    fi
     write_state worker RUNNING "" "unit $id: worker"
     log "=== unit $id ($title) : Feature Worker 세션 턴 — context facts $(jq '.facts|length' "$IMPL_CONTEXT_FILE")건 — scope $(jq -c '{files:(.files|length), roots:(.new_file_roots|length)}' "$unit_dir/scope.json") ==="
-    RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && chain_recovery_attempt_phase "$id" late.ready &&
+        ! chain_recovery_worker_gap_current "$id" && ! chain_recovery_late_dispatch_current "$id"; then
+      # Ancestor tests can change the current input even after initial
+      # retirement. Re-enter before dispatch so metadata can be restored
+      # and the current context checked without starting a worker.
+      chain_restart_units=1; return 0
+    fi
+    local dispatch_tree="" dispatch_inputs=""
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      chain_recovery_source_permitted "$id" &&
+        dispatch_tree="$(snapshot_worktree_tree)" && dispatch_inputs="$(chain_recovery_live_ignored_sha)" ||
+        stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 승인한 복구 소스·입력을 호출 전에 확정하지 못했습니다."
+      if chain_recovery_worker_gap_current "$id"; then
+        # A numbered turn that produced the approved gap was issued.
+        # Resume the same budget without reusing its immutable result slot.
+        test_retries=$fixes
+      else
+        chain_recovery_rebind_unused_before "$id" "$dispatch_tree" ||
+          stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 새 호출 시작 tree와 이전 호출 증거를 함께 확인할 수 없습니다."
+      fi
+    fi
+    CHAIN_DISPATCH_TREE="$dispatch_tree" CHAIN_DISPATCH_INPUTS="$dispatch_inputs" \
+      RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
+    [ -z "${chain_restart_units:-}" ] || return 0
     [ ! -f "$unit_dir/worker-rerun-owed.json" ] || mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 워커 재실행 의무 해제 실패"
     pending+=("$unit_dir/worker-result.json")
   fi
   local check_rc check_violation check_log="" fix_log test_t0 test_digest test_limit test_stop_detail
+  local check_tree="" check_inputs=""
   test_n="$(unit_verify_last_n "$unit_dir")"   # 앞선 실행의 로그를 덮어쓰지 않는다 — 이번 실행의 회차는 그 다음 번호부터
   while :; do
     test_n=$((test_n + 1)); test_log="$unit_dir/targeted-test-$(printf '%02d' "$test_n").log"
     [ ! -e "$test_log" ] || env_error "unit $id: targeted test 로그 경로가 이미 있다($test_log) — 과거 실행의 증거를 덮어쓰지 않는다"
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      chain_recovery_source_permitted "$id" &&
+        check_tree="$(snapshot_worktree_tree)" && check_inputs="$(chain_recovery_live_ignored_sha)" ||
+        stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 복구 검사 전 소스·입력을 입증할 수 없습니다."
+    fi
     # ① Unit 정적 검사(선택). 위반이어도 targeted test 까지 돌린 뒤 두 진단을 한 수정 턴으로 보낸다. 실행 오류는 여기서 멈춘다(테스트·워커 호출 없음).
     check_violation=0; check_rc=0
     ! unit_check_configured || write_state worker RUNNING "" "unit $id: unit check #$test_n"
@@ -396,6 +599,14 @@ run_unit() { # unit-id
       TIMEOUT) stop_need_user UNIT_TEST_TIMEOUT "$test_stop_detail";;
       INCONCLUSIVE) stop_need_user UNIT_TEST_INCONCLUSIVE "$test_stop_detail";;
     esac
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" &&
+        [ "$(snapshot_worktree_tree)" = "$check_tree" ] ||
+        stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 검사 도중 승인된 복구 소스·입력이 달라졌습니다."
+      if [ "$(chain_recovery_live_ignored_sha)" != "$check_inputs" ]; then
+        chain_restart_units=1; return 0
+      fi
+    fi
     [ "$test_rc" -ne 0 ] || [ "$check_violation" -eq 1 ] || break
     [ "$test_rc" -eq 0 ] || { log "unit $id: targeted test 실패 (exit $test_rc) — $test_log"; tail -30 "$test_log"; }
     # 실패 출력 요약(scripts/fast-check.sh check_digest_write — 판정 아님): 실행 기록을 요약기 입력으로 준다. 실패는 경고뿐이고 원본 경로로 진행한다
@@ -404,6 +615,10 @@ run_unit() { # unit-id
       jq -nc --argjson rc "$test_rc" '{status:"FAIL", kind:"targeted-test", exit_code:$rc, timed_out:false}' > "$test_log.record.json" \
         && check_digest_write "$test_log" "$test_log.record.json" targeted-test && test_digest="$CHECK_DIGEST" \
         || log "[WARN] unit $id: targeted test 출력 요약을 만들지 못했다 — 원본 로그로 진행: $test_log"
+    fi
+    if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+      chain_recovery_validated_context_inputs "$id" "$unit_dir" "$test_retries" >/dev/null ||
+        chain_recovery_order_uncertain "$id"
     fi
     if [ "$test_retries" -ge "$MAX_TEST_RETRIES" ]; then
       [ "$test_rc" -eq 0 ] \
@@ -430,10 +645,24 @@ run_unit() { # unit-id
       log "unit $id: targeted test 실패 → 수정 턴 1회 ($test_retries/$MAX_TEST_RETRIES, 진단 $fix_log)"
     fi
     # 수정은 unit 범위 안에서만(같은 fresh 세션 규칙, 같은 사후 검사) — 리뷰어를 부르지 않고 바로 재검증한다
-    TEST_LOG="$fix_log" RUN_TAG="test-fix-$(printf '%02d' "$test_retries")" run_worker worker-unit-fix.md "$unit_dir"
+    CHAIN_DISPATCH_TREE="$check_tree" CHAIN_DISPATCH_INPUTS="$check_inputs" \
+      TEST_LOG="$fix_log" RUN_TAG="test-fix-$(printf '%02d' "$test_retries")" run_worker worker-unit-fix.md "$unit_dir"
+    [ -z "${chain_restart_units:-}" ] || return 0
     pending+=("$unit_dir/test-fix-$(printf '%02d' "$test_retries")-result.json")
   done
   log "unit $id: targeted test 통과$(! unit_check_configured || printf ' · Unit 정적 검사 통과')"
+  # In recovery the reusable worker slot can hold the *answer* to a
+  # numbered repair, not the first worker turn. Fold the same ordered
+  # results after uninterrupted, legacy resumed, and native resumed runs.
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    local ordered_input ordered_inputs
+    ordered_inputs="$(chain_recovery_validated_context_inputs "$id" "$unit_dir" "$test_retries")" ||
+      chain_recovery_order_uncertain "$id"
+    pending=()
+    while IFS= read -r ordered_input; do
+      pending+=("$ordered_input")
+    done <<< "$ordered_inputs"
+  fi
   # context 확정: PASS 뒤에만, 워커 → 수정 순서로 보존한다(fold 는 impl_context_write 가 한다). done.json 보다 먼저 써야 체크포인트가 원천을 가리킨다
   { local f; for f in "${pending[@]}"; do context_update_of "$f" "$(basename "$f" -result.json)"; done; } \
     | jq -s --arg id "$id" --argjson v "$IMPL_CONTEXT_VERSION" '{version:$v, unit_id:$id, updates:.}' > "$unit_dir/context-updates.json.tmp" \
@@ -449,15 +678,23 @@ run_unit() { # unit-id
   done_tree="$(snapshot_worktree_tree)" || env_error "unit $id: 완료 tree 스냅샷 실패"
   done_at="$(date '+%FT%T%z')"
   worker_unit_done_tree_write "$id" "$done_tree" "$done_at" || env_error "unit $id: 완료 tree 증거(done-tree.json) 기록 실패"
+  local recovery_attempt=1
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && chain_recovery_attempt_phase "$id" late.ready; then recovery_attempt=2; fi
   jq -n --arg id "$id" --arg h "$(unit_spec_hash "$id")" --argjson v "$UNIT_DONE_VERSION" --arg now "$done_at" \
     --arg fp "$(jq -r '.fingerprint' "$(unit_contract_dir "$id")/contract.json")" --arg l "$UC_LOCAL" --arg g "$UC_GLOBAL" \
+    --arg recovery "${CHAIN_RECOVERY_ID:-}" --argjson attempt "$recovery_attempt" \
     '{version:$v, unit_id:$id, spec_hash:$h, unit_contract_fingerprint:$fp, contract_local_fingerprint:$l, contract_global_fingerprint:$g,
-      worker_status:"DONE", targeted_test_status:"PASS", completed_at:$now}' \
+      worker_status:"DONE", targeted_test_status:"PASS", completed_at:$now}
+      + (if $recovery == "" then {} else {recovery_id:$recovery, recovery_attempt:$attempt} end)' \
     > "$unit_dir/done.json.tmp" && mv "$unit_dir/done.json.tmp" "$unit_dir/done.json" || env_error "unit $id: done.json 기록 실패"
   impl_context_write || env_error "unit $id: implementation-context.json 갱신 실패"
   # 세션 저널의 진행 체크포인트 갱신 — 상태 문자열이 아니라 done.json·실제 tree 와 함께 대조되는 보조 기록이다
   worker_session_note_unit_done "$id" "$done_tree" || env_error "unit $id: worker-session.json 갱신 실패"
   # 세션 교체 판단은 unit 경계에서만 — 관측 토큰이 임계치 이상이면 worker-handoff.json 을 쓰고 다음 unit 부터 fresh 세대
-  maybe_rotate_feature_worker_session "$id" "$done_tree"
+  # In recovery the next unit may complete without a worker. Don't retire
+  # a usable session until the next actual dispatch site is known.
+  if [ -z "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    maybe_rotate_feature_worker_session "$id" "$done_tree"
+  fi
   log "=== unit $id 완료 (done.json, context facts $(jq '.facts|length' "$IMPL_CONTEXT_FILE")건) ==="
 }
