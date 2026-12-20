@@ -84,3 +84,33 @@ dd{overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
 .folder .path{color:var(--muted);display:block;margin-top:4px;user-select:text;-webkit-user-select:text}
 .folder .secondary{margin-top:8px}
 #projects>.secondary{margin-top:12px}
+
+/* Only the reported stage is highlighted. Counts refer to implementation units. */
+.stages{--active:var(--focus);--units:#157560;padding:13px var(--inset) 15px;border-top:1px solid var(--rule)}
+.attention .stages{--active:var(--warm)}
+.problem .stages{--active:var(--danger)}
+.stage-heading,.unit-count,.stage-list,.stage-list li{display:flex;align-items:center}
+.stage-heading{justify-content:space-between;color:var(--muted);font-size:12px;flex-wrap:wrap;gap:4px}
+.unit-count{font-variant-numeric:tabular-nums;color:var(--ink);font-weight:500}
+.unit-count progress{appearance:none;-webkit-appearance:none;width:68px;height:5px;border:0;border-radius:3px;overflow:hidden;background:var(--rule);margin:0 9px 0 0}
+.unit-count progress::-webkit-progress-bar{background:var(--rule)}
+.unit-count progress::-webkit-progress-value{background:var(--units);border-radius:3px}
+.unit-count progress::-moz-progress-bar{background:var(--units)}
+.stage-list{list-style:none;padding:0;margin:12px 0 0;color:var(--muted);font-size:12.5px}
+.stage-list li{white-space:nowrap}
+.stage-list li+li{flex:1 0 auto}
+.stage-list li+li::before{content:"";flex:1;height:1px;background:var(--rule);margin:0 9px}
+.stage-number{display:grid;place-items:center;width:19px;height:19px;margin-right:5px;border-radius:50%;background:var(--hover);font-size:11px;font-weight:550}
+.stage-list [aria-current]{font-weight:650;color:var(--active)}
+.stage-list [aria-current] .stage-number{color:var(--bg);background:var(--active)}
+.stages:not([hidden])+.detail dl{row-gap:6px}
+.stages:not([hidden])+.detail .log{margin-top:10px;padding-top:8px}
+.stage-extra{display:block;margin-top:6px;color:var(--active);font-size:13px}
+@media(prefers-color-scheme:dark){.stages{--units:#6cccb6}}
+@media(max-width:455px){
+ .stage-list{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));font-size:11.5px}
+ .stage-list li{flex-direction:column;position:relative}
+ .stage-list li+li::before{position:absolute;right:calc(50% + 15px);top:9px;width:calc(100% - 30px);margin:0}
+ .stage-number{margin:0 0 4px}
+ .unit-count progress{width:42px;margin-right:6px}
+}

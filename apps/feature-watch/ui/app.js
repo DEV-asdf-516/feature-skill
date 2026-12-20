@@ -141,6 +141,57 @@ function costText(cost) {
   return { main: parts.length ? parts.join(' / ') : '금액 미관측', note: note.join(' / ') };
 }
 
+// Stage order is a guide. The snapshot does not attest that earlier stages passed.
+const STAGES = new Map([
+  ['design', '설계'], ['impl', '구현 계약'], ['worker', '구현'], ['review', '리뷰'], ['verify', '최종 검증'],
+]);
+const EXTRA_STAGES = new Map([['preflight', '시작 준비'], ['doc-gap', '계약 보완']]);
+
+function updateStages(row, f) {
+  const stage = f.finished || f.category === 'FINISHED' || f.category === 'UNREADABLE' ? null : f.stage;
+  const current = STAGES.get(stage);
+  const label = current || EXTRA_STAGES.get(stage);
+  const p = f.progress;
+  const units = label && p && Number.isSafeInteger(p.total) && Number.isSafeInteger(p.done)
+    && p.total > 0 && p.done >= 0 && p.done <= p.total;
+  const key = [label || '', units ? p.done : '', units ? p.total : ''].join('/');
+  // Keep the expanded row stable across periodic snapshots.
+  if (row.stages.dataset.key === key) return;
+  row.stages.dataset.key = key;
+  row.stages.hidden = !label;
+  row.stages.replaceChildren();
+  if (!label) return;
+
+  const heading = make('div', 'stage-heading');
+  heading.append(make('span', '', '진행 단계'));
+  if (units) {
+    const count = make('span', 'unit-count');
+    const meter = make('progress');
+    meter.max = p.total;
+    meter.value = p.done;
+    meter.setAttribute('aria-hidden', 'true');
+    count.append(meter, make('span', '', `구현 유닛 ${p.done}/${p.total} 완료`));
+    heading.append(count);
+  }
+  row.stages.append(heading);
+  if (!current) {
+    row.stages.append(make('strong', 'stage-extra', label));
+    return;
+  }
+  const list = make('ol', 'stage-list');
+  list.setAttribute('aria-label', '진행 단계');
+  let i = 0;
+  for (const [id, name] of STAGES) {
+    const step = make('li');
+    const number = make('span', 'stage-number', String(++i));
+    number.setAttribute('aria-hidden', 'true');
+    step.append(number, make('span', '', name));
+    if (stage === id) step.setAttribute('aria-current', 'step');
+    list.append(step);
+  }
+  row.stages.append(list);
+}
+
 function createRow(key) {
   const node = make('details', 'run');
   const summary = make('summary', 'summary');
@@ -186,10 +237,11 @@ function createRow(key) {
   log.append(make('summary', '', '최근 로그'), pre);
   const detail = make('div', 'detail');
   detail.append(dl, log);
-  node.append(summary, detail);
+  const stages = make('div', 'stages');
+  node.append(summary, stages, detail);
 
   const row = {
-    node, summary, kind, feature, project, shown, reason, elapsed, event, where, branch, started, stateSince,
+    node, summary, stages, kind, feature, project, shown, reason, elapsed, event, where, branch, started, stateSince,
     last, runtime, basisText, basisNote, costMain, costNote, log, pre, category: null, lastGood: null,
   };
   node.addEventListener('toggle', () => { if (node.open) loadDetail(key); });
@@ -213,6 +265,7 @@ function updateRow(row, f) {
   setText(row.shown, shownBranch(f));
   row.shown.hidden = !row.shown.textContent;
   setText(row.reason, f.label);
+  updateStages(row, f);
   setText(row.where, f.worktree);
   setText(row.branch, f.branch || '확인 불가');
   setText(row.started, stamp(f.times.run_started_at));
@@ -298,11 +351,49 @@ function noticeFor(project) {
   return node;
 }
 
-// Moves nodes only when the order changed, so focus, expansion and scroll survive refreshes.
+// Avoid detaching rows when their order has not changed.
 function place(parent, nodes) {
   const current = Array.from(parent.children);
   if (current.length === nodes.length && current.every((n, i) => n === nodes[i])) return;
   parent.replaceChildren(...nodes);
+}
+
+function captureListView(list) {
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const bounds = list.getBoundingClientRect();
+  const logs = [];
+  for (const row of rows.values()) {
+    if (!row.node.open || !row.log.open || !list.contains(row.pre)) continue;
+    const rect = row.log.getBoundingClientRect();
+    if (!rect.height) continue; // A row can be under a closed “recent” group.
+    logs.push({ row, top: row.pre.scrollTop, left: row.pre.scrollLeft, rect });
+  }
+  const activeLog = logs.find(({ row }) => row.log.contains(focused))
+    || logs.filter(({ rect }) => rect.bottom > bounds.top && rect.top < bounds.bottom)
+      .sort((a, b) => a.rect.top - b.rect.top)[0];
+  const anchor = activeLog ? activeLog.row.log.firstElementChild : focused;
+  return { focused, logs, anchor, y: anchor?.getBoundingClientRect().top, top: list.scrollTop };
+}
+
+function restoreListView(list, view) {
+  const { focused, logs, anchor, y, top } = view;
+  if (focused && document.activeElement !== focused && list.contains(focused)) {
+    focused.focus({ preventScroll: true });
+  }
+  for (const { row, top, left } of logs) {
+    if (!list.contains(row.pre) || !row.pre.getBoundingClientRect().height) continue;
+    if (row.pre.scrollTop !== top) row.pre.scrollTop = top;
+    if (row.pre.scrollLeft !== left) row.pre.scrollLeft = left;
+  }
+  if (anchor && list.contains(anchor)) {
+    const rect = anchor.getBoundingClientRect();
+    if (rect.height) {
+      const delta = rect.top - y;
+      if (Math.abs(delta) > 0.5) list.scrollTop += delta;
+      return;
+    }
+  }
+  if (list.scrollTop !== top) list.scrollTop = top;
 }
 
 function finite(text) {
@@ -313,6 +404,8 @@ function finite(text) {
 function render(next) {
   if (!next) return;
   snapshot = next;
+  const list = el('list');
+  const view = captureListView(list);
   const order = new Map(snapshot.projects.map((p, i) => [p.id, i]));
   const stable = (a, b) => (order.get(a.project_id) ?? Infinity) - (order.get(b.project_id) ?? Infinity)
     || finite(a.times.run_started_at) - finite(b.times.run_started_at)
@@ -351,10 +444,11 @@ function render(next) {
       shown.push(recent);
     }
   }
-  place(el('list'), shown);
+  place(list, shown);
   const at = new Date(millis(snapshot.observed_at));
   el('asOf').textContent = Number.isFinite(at.getTime()) ? `${pad(at.getHours())}:${pad(at.getMinutes())} 기준` : '';
   fitNames();
+  restoreListView(list, view);
   if (!el('projects').hidden) renderProjects(snapshot.projects);
 }
 
