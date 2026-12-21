@@ -1,6 +1,8 @@
 //! Feature Watch menu bar app: tray, popover window, menu, refresh loop, notifications and settings.
 //! Every observation comes from feature-watch-core; the app never runs, answers, resumes or stops features.
 
+pub mod mobile;
+
 use std::collections::HashMap;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,10 +25,14 @@ use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter as _, LogicalPosition, Manager as _, State, WebviewWindow, WindowEvent,
+    AppHandle, Emitter as _, LogicalPosition, Manager as _, State, WebviewWindow, WindowEvent, Wry,
 };
 use tauri_plugin_dialog::{DialogExt as _, FilePath, MessageDialogKind};
 use tauri_plugin_notification::{NotificationExt as _, PermissionState};
+
+use crate::mobile::hub::Hub;
+use crate::mobile::settings::{StartError, read_status};
+use crate::mobile::{Limits, Switch};
 
 const VISIBLE_INTERVAL: Duration = Duration::from_secs(2);
 const HIDDEN_INTERVAL: Duration = Duration::from_secs(10);
@@ -49,7 +55,6 @@ pub struct Notice {
 struct Inner {
     home: PathBuf,
     observer: Observer,
-    snapshot: Option<Snapshot>,
     tracker: AttentionTracker,
     primed: bool,
     notify: bool,
@@ -69,7 +74,6 @@ impl Inner {
         Inner {
             observer: Observer::new(home.clone()),
             home,
-            snapshot: None,
             tracker: AttentionTracker::default(),
             primed: false,
             notify: true,
@@ -91,30 +95,23 @@ impl Inner {
         }
         snapshot
     }
+}
 
-    /// The latest snapshot as the CLI document; observes once when none exists yet.
-    fn document(&mut self) -> Value {
-        if self.snapshot.is_none() {
-            self.snapshot = Some(self.observe(SystemTime::now()));
-        }
-        self.snapshot
-            .as_ref()
-            .map_or(Value::Null, Snapshot::to_json)
-    }
-
-    /// Keys from the WebView are accepted only when the latest snapshot issued them.
-    fn issued(&self, key: &str) -> Result<&Snapshot, String> {
-        self.snapshot
-            .as_ref()
-            .filter(|s| s.features.iter().any(|f| f.key == key))
-            .ok_or_else(|| format!("unknown feature key {key}"))
-    }
+/// A finished observation with its number in the order of this run.
+#[derive(Clone)]
+pub struct Observed {
+    pub number: u64,
+    pub snapshot: Arc<Snapshot>,
 }
 
 /// Observation state shared by the refresh thread and the commands. Unknown keys and ids fail
 /// before any file is read.
 pub struct Watch {
+    /// Held while an observation reads files and runs git.
     inner: Mutex<Inner>,
+    /// The latest finished observation. Written with `inner` held and locked only for an instant, so
+    /// that a reader never waits for an observation.
+    latest: Mutex<Option<Observed>>,
 }
 
 fn notice(snapshot: &Snapshot, event: &AttentionEvent) -> Notice {
@@ -143,11 +140,40 @@ impl Watch {
     pub fn new(home: PathBuf) -> Watch {
         Watch {
             inner: Mutex::new(Inner::new(home)),
+            latest: Mutex::default(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shown(&self) -> MutexGuard<'_, Option<Observed>> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Observes at `now` and makes the result the latest one.
+    fn renew(&self, inner: &mut Inner, now: SystemTime) -> Arc<Snapshot> {
+        let snapshot = Arc::new(inner.observe(now));
+        *self.shown() = Some(Observed {
+            number: inner.observations,
+            snapshot: snapshot.clone(),
+        });
+        snapshot
+    }
+
+    /// The latest snapshot as the CLI document; observes once when none exists yet.
+    fn document(&self, inner: &mut Inner) -> Value {
+        let snapshot = self.latest();
+        let snapshot = snapshot.unwrap_or_else(|| self.renew(inner, SystemTime::now()));
+        snapshot.to_json()
+    }
+
+    /// Keys from the WebView are accepted only when the latest snapshot issued them.
+    fn issued(&self, key: &str) -> Result<Arc<Snapshot>, String> {
+        self.latest()
+            .filter(|s| s.features.iter().any(|f| f.key == key))
+            .ok_or_else(|| format!("unknown feature key {key}"))
     }
 
     /// Switches to another storage location; the next observation reads it and primes again.
@@ -162,6 +188,7 @@ impl Watch {
             latest,
             ..Inner::new(home)
         };
+        *self.shown() = None;
     }
 
     pub fn home(&self) -> PathBuf {
@@ -176,23 +203,26 @@ impl Watch {
         if !on {
             return;
         }
-        let snapshot = inner.observe(now);
+        let snapshot = self.renew(&mut inner, now);
         inner.tracker.prime(&snapshot);
         inner.primed = true;
-        inner.snapshot = Some(snapshot);
     }
 
     /// Observes at `now` and returns the attention count for the tray.
     pub fn observe(&self, now: SystemTime) -> usize {
-        let mut inner = self.lock();
-        let snapshot = inner.observe(now);
-        let attention = snapshot
-            .features
-            .iter()
-            .filter(|f| f.state.attention)
-            .count();
-        inner.snapshot = Some(snapshot);
-        attention
+        let snapshot = self.renew(&mut self.lock(), now);
+        let attention = snapshot.features.iter().filter(|f| f.state.attention);
+        attention.count()
+    }
+
+    /// The latest finished observation. Never observes and never waits for one.
+    pub fn latest_observed(&self) -> Option<Observed> {
+        self.shown().clone()
+    }
+
+    /// The snapshot of `latest_observed`.
+    pub fn latest(&self) -> Option<Arc<Snapshot>> {
+        self.latest_observed().map(|observed| observed.snapshot)
     }
 
     /// Consumes the new attention events of the latest observation. The first call after start only
@@ -201,7 +231,7 @@ impl Watch {
     pub fn notices(&self, permitted: bool) -> Vec<Notice> {
         let mut inner = self.lock();
         let deliver = permitted && inner.notify;
-        let Some(snapshot) = inner.snapshot.take() else {
+        let Some(snapshot) = self.latest() else {
             return Vec::new();
         };
         let events = if inner.primed {
@@ -211,13 +241,10 @@ impl Watch {
             inner.primed = true;
             Vec::new()
         };
-        let notices = if deliver {
-            events.iter().map(|e| notice(&snapshot, e)).collect()
-        } else {
-            Vec::new()
-        };
-        inner.snapshot = Some(snapshot);
-        notices
+        if !deliver {
+            return Vec::new();
+        }
+        events.iter().map(|e| notice(&snapshot, e)).collect()
     }
 
     pub fn attention_fingerprint(&self) -> u64 {
@@ -226,14 +253,14 @@ impl Watch {
 
     /// The latest snapshot as the DES-011 document; observes once when none exists yet.
     pub fn snapshot_json(&self) -> Value {
-        self.lock().document()
+        self.document(&mut self.lock())
     }
 
     /// snapshot_json plus `observation`, its number in the order of this run, and `registration`, the
     /// number of the latest registration it has read.
     pub fn page_json(&self) -> Value {
         let mut inner = self.lock();
-        let mut page = inner.document();
+        let mut page = self.document(&mut inner);
         page["observation"] = json!(inner.observations);
         page["registration"] = json!(inner.registration);
         page
@@ -248,23 +275,23 @@ impl Watch {
 
     /// Cost and last good observation time of the feature whose detail is open.
     pub fn detail(&self, key: &str) -> Result<Value, String> {
-        let inner = self.lock();
-        let snapshot = inner.issued(key)?;
+        let snapshot = self.issued(key)?;
         let last_good_at = snapshot
             .features
             .iter()
             .find(|f| f.key == key)
             .and_then(|f| f.last_good_at)
             .map(format_local);
-        Ok(json!({ "key": key, "cost": feature_cost(snapshot, key), "last_good_at": last_good_at }))
+        Ok(
+            json!({ "key": key, "cost": feature_cost(&snapshot, key), "last_good_at": last_good_at }),
+        )
     }
 
     /// Recent live.log text of the feature whose detail is open; null when there is no log.
     pub fn log(&self, key: &str) -> Result<Value, String> {
         let mut inner = self.lock();
-        inner.issued(key)?;
-        let Inner { snapshot, log, .. } = &mut *inner;
-        let chunk = snapshot.as_ref().and_then(|s| log.read(s, key));
+        let snapshot = self.issued(key)?;
+        let chunk = inner.log.read(&snapshot, key);
         Ok(chunk.map_or(Value::Null, |c| json!({ "text": c.text, "reset": c.reset })))
     }
 
@@ -278,7 +305,7 @@ impl Watch {
         inner.registered += 1;
         let registration = inner.registered;
         inner.latest.insert(home, registration);
-        inner.snapshot = Some(inner.observe(SystemTime::now()));
+        self.renew(&mut inner, SystemTime::now());
         Ok(json!({
             "outcome": registered.outcome.as_str(),
             "id": registered.id,
@@ -290,9 +317,8 @@ impl Watch {
     pub fn disconnect(&self, id: &str) -> Result<(), String> {
         let home = {
             let inner = self.lock();
-            let issued = inner
-                .snapshot
-                .as_ref()
+            let issued = self
+                .latest()
                 .is_some_and(|s| s.projects.iter().any(|p| p.id == id));
             if !issued {
                 return Err(format!("unknown project id {id}"));
@@ -300,8 +326,7 @@ impl Watch {
             inner.home.clone()
         };
         registry::disconnect(&home, id)?;
-        let mut inner = self.lock();
-        inner.snapshot = Some(inner.observe(SystemTime::now()));
+        self.renew(&mut self.lock(), SystemTime::now());
         Ok(())
     }
 }
@@ -487,7 +512,9 @@ pub fn answered(add: impl FnOnce() -> Result<Value, String>) -> Result<Value, St
 }
 
 struct AppState {
-    watch: Watch,
+    watch: Arc<Watch>,
+    hub: Arc<Hub>,
+    mobile: Switch,
     popover: Mutex<PopoverState>,
     adding: AddGate,
     wake: Mutex<Sender<()>>,
@@ -520,6 +547,23 @@ fn tell(app: &AppHandle, message: String) {
         .title("Feature Watch")
         .kind(MessageDialogKind::Error)
         .show(|_| {});
+}
+
+/// Runs a change of the phone access off the main thread, then shows its real state and a failure.
+fn change_mobile(
+    app: &AppHandle,
+    item: &CheckMenuItem<Wry>,
+    change: impl Future<Output = Result<(), StartError>> + Send + 'static,
+) {
+    let (app, item) = (app.clone(), item.clone());
+    tauri::async_runtime::spawn(async move {
+        let changed = change.await;
+        let state = app.state::<Arc<AppState>>().inner().clone();
+        let _ = item.set_checked(state.mobile.is_on().await);
+        if let Err(e) = changed {
+            tell(&app, e.to_string());
+        }
+    });
 }
 
 /// Hides the window; the caller has asked PopoverState, which recorded it.
@@ -665,31 +709,70 @@ fn toggle(app: &AppHandle) {
     show(app);
 }
 
-/// Observes every 2 seconds while visible; while hidden checks the attention fingerprint every 10
-/// seconds and observes only when it changed or discovery is due.
-fn refresh_loop(app: AppHandle, state: Arc<AppState>, wake: Receiver<()>) {
-    let mut observed_at: Option<SystemTime> = None;
-    let mut fingerprint: Option<u64> = None;
-    let mut woke = true;
-    loop {
-        let now = SystemTime::now();
-        let discovery_due = observed_at.is_none_or(|at| {
+/// Time until the next pass of the refresh loop unless a wake comes first.
+pub fn refresh_interval(visible: bool) -> Duration {
+    if visible {
+        VISIBLE_INTERVAL
+    } else {
+        HIDDEN_INTERVAL
+    }
+}
+
+/// Decides on every pass of the refresh loop whether an observation is due.
+#[derive(Default)]
+pub struct RefreshCycle {
+    observed_at: Option<SystemTime>,
+    fingerprint: Option<u64>,
+}
+
+impl RefreshCycle {
+    /// Observes while visible, on a wake, when the attention fingerprint changed or when discovery is
+    /// due, and returns the attention count; otherwise reads only the fingerprint.
+    pub fn observe_if_due(
+        &mut self,
+        watch: &Watch,
+        visible: bool,
+        woke: bool,
+        now: SystemTime,
+    ) -> Option<usize> {
+        let discovery_due = self.observed_at.is_none_or(|at| {
             now.duration_since(at)
                 .map_or(true, |since| since >= DISCOVERY_INTERVAL)
         });
-        let changed = fingerprint != Some(state.watch.attention_fingerprint());
-        if state.popover().visible() || woke || discovery_due || changed {
-            let permitted = matches!(
-                app.notification().permission_state(),
-                Ok(PermissionState::Granted)
-            );
-            let attention = state.watch.observe(now);
-            observed_at = Some(now);
-            fingerprint = Some(state.watch.attention_fingerprint());
+        let changed = self.fingerprint != Some(watch.attention_fingerprint());
+        if !(visible || woke || discovery_due || changed) {
+            return None;
+        }
+        let attention = watch.observe(now);
+        self.observed_at = Some(now);
+        self.fingerprint = Some(watch.attention_fingerprint());
+        Some(attention)
+    }
+}
+
+/// Takes every wake that is left after the wait and tells whether there was one. One may arrive after
+/// the wait has timed out.
+pub fn take_wakes(woken: bool, wake: &Receiver<()>) -> bool {
+    wake.try_iter().count() > 0 || woken
+}
+
+/// The only periodic observer: shows each observation in the tray, the notifications and the visible
+/// popover, then hands it to the hub.
+fn refresh_loop(app: AppHandle, state: Arc<AppState>, wake: Receiver<()>) {
+    let mut cycle = RefreshCycle::default();
+    let mut woke = true;
+    loop {
+        let now = SystemTime::now();
+        let visible = state.popover().visible();
+        if let Some(attention) = cycle.observe_if_due(&state.watch, visible, woke, now) {
             if let Some(tray) = app.tray_by_id(TRAY) {
                 let title = (attention > 0).then(|| attention.to_string());
                 let _ = tray.set_title(title);
             }
+            let permitted = matches!(
+                app.notification().permission_state(),
+                Ok(PermissionState::Granted)
+            );
             for notice in state.watch.notices(permitted) {
                 let _ = app
                     .notification()
@@ -701,18 +784,15 @@ fn refresh_loop(app: AppHandle, state: Arc<AppState>, wake: Receiver<()>) {
             if state.popover().visible() {
                 let _ = app.emit_to(POPOVER, "snapshot", state.watch.page_json());
             }
+            state.hub.publish(now);
         }
-        let interval = if state.popover().visible() {
-            VISIBLE_INTERVAL
-        } else {
-            HIDDEN_INTERVAL
-        };
-        woke = match wake.recv_timeout(interval) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
-        while wake.try_recv().is_ok() {}
+        state.hub.check(now);
+        let interval = refresh_interval(state.popover().visible());
+        let waited = wake.recv_timeout(interval);
+        if waited == Err(RecvTimeoutError::Disconnected) {
+            return;
+        }
+        woke = take_wakes(waited.is_ok(), &wake);
     }
 }
 
@@ -820,10 +900,20 @@ pub fn run() {
                 .unwrap_or_else(resolve_home);
             let notify = registry::notifications(&home);
             let (sender, receiver) = mpsc::channel();
-            let watch = Watch::new(home);
+            let watch = Arc::new(Watch::new(home));
             watch.set_notify(notify, SystemTime::now());
+            let hub_wake = sender.clone();
+            let hub = Hub::new(
+                watch.clone(),
+                move || {
+                    let _ = hub_wake.send(());
+                },
+                Limits::default(),
+            );
             let state = Arc::new(AppState {
                 watch,
+                mobile: Switch::new(config_dir.clone(), hub.clone()),
+                hub,
                 popover: Mutex::default(),
                 adding: AddGate::default(),
                 wake: Mutex::new(sender),
@@ -833,11 +923,14 @@ pub fn run() {
 
             let notify_item =
                 CheckMenuItem::with_id(app, "notify", "알림 받기", true, notify, None::<&str>)?;
+            let mobile_item =
+                CheckMenuItem::with_id(app, "mobile", "모바일 조회", true, false, None::<&str>)?;
             let home_item = MenuItem::with_id(app, "home", "저장 위치 지정…", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&notify_item, &home_item, &separator, &quit_item])?;
+            let menu = Menu::with_items(app, &[&notify_item, &mobile_item, &home_item, &separator, &quit_item])?;
             let checkbox = notify_item.clone();
+            let mobile_checkbox = mobile_item.clone();
             TrayIconBuilder::with_id(TRAY)
                 .icon_templated(Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?)
                 .tooltip("Feature Watch")
@@ -855,6 +948,16 @@ pub fn run() {
                             }
                             state.watch.set_notify(on, SystemTime::now());
                         }
+                        "mobile" => {
+                            let on = mobile_checkbox.is_checked().unwrap_or(false);
+                            change_mobile(app, &mobile_checkbox, async move {
+                                if on {
+                                    state.mobile.turn_on(read_status()).await
+                                } else {
+                                    state.mobile.turn_off().await
+                                }
+                            });
+                        }
                         "home" => {
                             let checkbox = checkbox.clone();
                             let app = app.clone();
@@ -870,6 +973,7 @@ pub fn run() {
                                     let on = registry::notifications(&folder);
                                     let _ = checkbox.set_checked(on);
                                     state.watch.set_home(folder);
+                                    state.hub.close_all();
                                     state.watch.set_notify(on, SystemTime::now());
                                     state.wake();
                                 }
@@ -894,6 +998,11 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            let resumed = state.clone();
+            change_mobile(app.handle(), &mobile_item, async move {
+                resumed.mobile.resume().await.map(|_| ())
+            });
+
             let handle = app.handle().clone();
             std::thread::spawn(move || refresh_loop(handle, state, receiver));
             Ok(())
@@ -904,6 +1013,7 @@ pub fn run() {
             tauri::RunEvent::Ready => show_at_start(app),
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => show(app),
+            tauri::RunEvent::Exit => app.state::<Arc<AppState>>().hub.close_all(),
             _ => {}
         });
 }

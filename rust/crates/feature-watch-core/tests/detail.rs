@@ -1,11 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use feature_watch_core::detail::{LogTail, feature_cost};
+use feature_watch_core::detail::{HistoryEntry, LogTail, feature_cost, run_record};
 use feature_watch_core::observe::{FeatureView, Snapshot};
-use feature_watch_core::state::unreadable;
+use feature_watch_core::state::{classify, unreadable};
+use feature_watch_core::time::parse_local;
 use serde_json::{Value, json};
 
 fn scratch(name: &str) -> PathBuf {
@@ -274,5 +276,170 @@ fn a_row_that_leaves_the_snapshot_and_returns_starts_from_the_recent_tail() {
     tail.retain(&shown);
     append(&log, &lines(12, 13));
     assert_eq!(tail.read(&shown, "t1").unwrap().text, lines(12, 13));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recent_history_returns_the_latest_ten_entries_newest_first_and_only_from_a_bounded_file() {
+    let history = |snap: &Snapshot, key: &str| run_record(snap, key).and_then(|r| r.history);
+    let root = scratch("history");
+    let tree = root.join("t1");
+    let snap = snapshot(&[&tree]);
+    let file = tree.join(".agent-work/run-state.json");
+    let at = |i: usize| format!("2026-12-17 10:00:{i:02}");
+    let write = |count: usize| {
+        let history: Vec<Value> = (0..count)
+            .map(|i| json!({ "at": at(i), "stage": format!("s{i}"), "status": "RUNNING", "reason": "R" }))
+            .collect();
+        fs::write(
+            &file,
+            json!({ "version": 1, "history": history }).to_string(),
+        )
+        .unwrap();
+    };
+    let entry = |i: usize| HistoryEntry {
+        at: parse_local(&at(i)),
+        stage: Some(format!("s{i}")),
+        status: Some("RUNNING".into()),
+    };
+
+    assert_eq!(history(&snap, "t1"), None);
+    write(0);
+    assert_eq!(history(&snap, "t1"), Some(Vec::new()));
+    write(3);
+    let three: Vec<_> = (0..3).rev().map(entry).collect();
+    assert_eq!(history(&snap, "t1"), Some(three));
+    write(12);
+    let latest: Vec<_> = (2..12).rev().map(entry).collect();
+    assert_eq!(history(&snap, "t1"), Some(latest));
+    assert_eq!(history(&snap, "unknown"), None);
+
+    // A broken time or field empties only itself.
+    let broken = json!({ "history": [{ "at": "yesterday", "stage": 3, "status": "DONE" }] });
+    fs::write(&file, broken.to_string()).unwrap();
+    let kept = HistoryEntry {
+        at: None,
+        stage: None,
+        status: Some("DONE".into()),
+    };
+    assert_eq!(history(&snap, "t1"), Some(vec![kept]));
+
+    for unusable in ["{\"history\":[", "{}", "{\"history\":{}}"] {
+        fs::write(&file, unusable).unwrap();
+        assert_eq!(history(&snap, "t1"), None, "{unusable}");
+    }
+
+    // Exactly 1 MiB is read, one byte more is not.
+    write(3);
+    let text = fs::read_to_string(&file).unwrap();
+    let padded = |size: usize| text.clone() + &" ".repeat(size - text.len());
+    fs::write(&file, padded(1024 * 1024)).unwrap();
+    assert_eq!(history(&snap, "t1").unwrap().len(), 3);
+    fs::write(&file, padded(1024 * 1024 + 1)).unwrap();
+    let large = run_record(&snap, "t1").unwrap();
+    assert_eq!((large.run_id, large.history), (Some(at(0)), None));
+
+    // Of a larger file only the first part is read, whatever follows. The pipe takes 64 KiB more.
+    let long: Vec<Value> = (0..3)
+        .map(|i| json!({ "at": at(i), "stage": "s" }))
+        .collect();
+    let mut start = json!({ "version": 1, "history": long }).to_string();
+    start.truncate(start.len() - 2);
+    fs::remove_file(&file).unwrap();
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || {
+            let mut pipe = OpenOptions::new().write(true).open(file).unwrap();
+            pipe.write_all(start.as_bytes()).unwrap();
+            let (block, mut written) = ([b' '; 4096], start.len());
+            while written < 8 * 1024 * 1024 && pipe.write_all(&block).is_ok() {
+                written += block.len();
+            }
+            written
+        })
+    };
+    let part = run_record(&snap, "t1").unwrap();
+    assert_eq!((part.run_id, part.history), (Some(at(0)), None));
+    let written = writer.join().unwrap();
+    assert!(written <= 1024 * 1024 + 128 * 1024, "{written}");
+    fs::remove_file(&file).unwrap();
+
+    // The first valid time in the part names the run; without one the run is unknown.
+    let filler = "x".repeat(1024 * 1024);
+    for (text, run) in [
+        (
+            format!(
+                r#"{{ "history" : [ {{"at":"yesterday"}} , {{"at":"{}"}}, "{filler}"]}}"#,
+                at(4)
+            ),
+            Some(at(4)),
+        ),
+        (
+            format!(
+                r#"{{"reason":"say \"history","history":[{{"at":"{}"}},"{filler}"]}}"#,
+                at(4)
+            ),
+            Some(at(4)),
+        ),
+        (
+            format!(
+                r#"{{"n":1.5,"metadata":{{"history":[{{"at":"{}"}}]}},"x":null,"history":[{{"at":"{}"}},"{filler}"]}}"#,
+                at(3),
+                at(4)
+            ),
+            Some(at(4)),
+        ),
+        (
+            format!(
+                r#"{{"metadata":{{"history":[{{"at":"{}"}}]}},"other":"{filler}","history":[]}}"#,
+                at(3)
+            ),
+            None,
+        ),
+        (
+            format!(r#"[{{"history":[{{"at":"{}"}}]}},"{filler}"]"#, at(3)),
+            None,
+        ),
+        (
+            format!(r#"{{"other":"{filler}","history":[{{"at":"{}"}}]}}"#, at(4)),
+            None,
+        ),
+        (
+            format!(
+                r#"{{"history":[{{"reason":"{filler}","at":"{}"}}]}}"#,
+                at(4)
+            ),
+            None,
+        ),
+        (format!(r#"{{"history":[],"other":"{filler}"}}"#), None),
+        (
+            format!(r#"{{"history":{{"at":"{}"}},"other":"{filler}"}}"#, at(4)),
+            None,
+        ),
+    ] {
+        fs::write(&file, &text).unwrap();
+        assert_eq!(run_record(&snap, "t1").unwrap().run_id, run, "{text:.60}");
+    }
+
+    // The run is the first valid time, as the classification has it.
+    let entry = |at: &str| json!({ "at": at, "stage": "worker", "status": "RUNNING" });
+    let entries = [entry("yesterday"), entry(&at(5)), entry(&at(6))];
+    let state = json!({
+        "version": 1, "stage": "worker", "status": "RUNNING", "history": entries,
+    });
+    fs::write(&file, state.to_string()).unwrap();
+    let classified = classify(file.parent().unwrap(), SystemTime::now()).unwrap();
+    assert_eq!(run_record(&snap, "t1").unwrap().run_id, Some(at(5)));
+    assert_eq!(classified.run_id, Some(at(5)));
+
+    // A record made for another worktree is not this feature's.
+    write(3);
+    let foreign = root.join("other");
+    fs::create_dir_all(&foreign).unwrap();
+    let record = json!({ "version": 2, "feature": "x", "worktree": foreign });
+    fs::write(tree.join(".agent-work/feature.json"), record.to_string()).unwrap();
+    assert_eq!(history(&snap, "t1"), None);
     fs::remove_dir_all(root).unwrap();
 }

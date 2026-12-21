@@ -1,4 +1,5 @@
-// Runs the unchanged ui/app.js without a window: the elements of ui/index.html, a scripted bridge
+// Runs the unchanged ui/app.js without a window: the elements of ui/index.html, or of the page a script
+// before this one names in PAGE with more document properties, a scripted bridge
 // and a clock that moves only when a scenario advances it. The working directory is ui/.
 const page = (() => {
   const VOID = new Set(['meta', 'link', 'use', 'path', 'circle', 'rect', 'line']);
@@ -105,7 +106,7 @@ const page = (() => {
   }
 
   const document = {
-    documentElement: parse(readFile('index.html').replace(/<!doctype[^>]*>/i, '').replace(/^\s*<html[^>]*>|<\/html>\s*$/g, '')),
+    documentElement: parse(readFile(globalThis.PAGE?.file ?? 'index.html').replace(/<!doctype[^>]*>/i, '').replace(/^\s*<html[^>]*>|<\/html>\s*$/g, '')),
     listeners: {},
     // An element that is hidden, disabled or detached loses the focus.
     get activeElement() { return focused && focusable(focused) ? focused : null; },
@@ -129,13 +130,14 @@ const page = (() => {
     return lastTimer;
   };
 
-  globalThis.document = document;
+  globalThis.document = Object.assign(document, globalThis.PAGE?.document);
   globalThis.window = globalThis;
   globalThis.addEventListener = () => {};
   globalThis.getComputedStyle = () => ({ marginLeft: '0px' });
   globalThis.setTimeout = (run, ms) => startTimer(run, ms, 0);
   globalThis.setInterval = (run, ms) => startTimer(run, ms, ms);
   globalThis.clearTimeout = (id) => { timers.delete(id); };
+  globalThis.clearInterval = globalThis.clearTimeout;
   globalThis.__TAURI__ = {
     core: {
       invoke(command, args) {
@@ -174,6 +176,8 @@ const page = (() => {
       }
       now = end;
     },
+    now: () => now,
+    timers: () => timers.size,
     // A promise the scenario settles itself.
     pending() {
       const deferred = {};

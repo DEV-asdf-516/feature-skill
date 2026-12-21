@@ -1,0 +1,26 @@
+/* What the phone changes in style.css: the document scrolls, rows wrap and every control has a touch height. */
+html,body{height:auto}
+body{overflow-x:hidden;overflow-y:auto}
+.symbols{position:absolute;width:0;height:0}
+.pop{height:auto;min-height:100vh}
+.top{position:sticky;top:0;z-index:1;height:auto;min-height:60px;padding:8px var(--inset);background:var(--bg);border-bottom:1px solid var(--rule)}
+.heading{flex:1;min-width:0;margin-right:10px}
+#state{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere;word-break:keep-all}
+#state.lost{color:var(--danger)}
+#state.delayed{color:var(--warm)}
+#list{overflow:visible;border-top:0}
+summary,button{min-height:44px}
+.secondary{flex:none}
+.secondary[aria-busy]{opacity:.55}
+.summary{gap:10px}
+div.summary{cursor:default}
+div.summary:hover{background:none}
+.mainlabel{flex-wrap:wrap;column-gap:8px}
+.feature,.project{white-space:normal;overflow:visible;overflow-wrap:anywhere;max-width:100%}
+.project{margin-left:0;flex-shrink:1}
+.question{display:block;margin-top:2px;font-size:12.5px;font-weight:550;color:var(--warm)}
+.event{white-space:normal}
+.detail{padding:14px var(--inset) 15px}
+.recent>summary{padding:13px var(--inset)}
+.history{list-style:none;margin:0;padding:0}
+.history li{display:flex;flex-wrap:wrap;column-gap:8px}

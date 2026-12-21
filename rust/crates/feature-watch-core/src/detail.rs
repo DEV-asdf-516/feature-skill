@@ -1,18 +1,21 @@
-//! Cost and recent log of the one feature whose detail is open (DES-010). Never part of Observer::observe.
+//! Cost, recent history and recent log of the one feature whose detail is open (DES-010). Never part of Observer::observe.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
 use crate::observe::{Snapshot, foreign_work_dir};
-use crate::time::format_local;
+use crate::time::{format_local, parse_local};
 
 const MAX_BYTES: u64 = 65536;
 const MAX_LINES: usize = 200;
+const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+const MAX_HISTORY: usize = 10;
 
 /// The feature's WORK_DIR; None for a key the snapshot does not hold and Some(None) for a WORK_DIR
 /// whose feature record names another worktree, whose cost and log are not this feature's.
@@ -94,6 +97,103 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
         cost["main_orchestrator"]["cost_unknown_requests"] = json!(unknown);
     }
     Some(cost)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub at: Option<SystemTime>,
+    pub stage: Option<String>,
+    pub status: Option<String>,
+}
+
+/// What run-state.json of a feature holds now, from one read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRecord {
+    /// Identity of the run that wrote the file, comparable with FeatureState::run_id.
+    pub run_id: Option<String>,
+    /// The latest 10 entries, newest first; None without a history and for a file larger than 1 MiB.
+    pub history: Option<Vec<HistoryEntry>>,
+}
+
+/// None for a key the snapshot does not hold and for a file that is missing or unreadable. At most
+/// 1 MiB and one byte is read; a larger file gives only the run, when its history begins in that part.
+pub fn run_record(snapshot: &Snapshot, key: &str) -> Option<RunRecord> {
+    let file = File::open(state_dir(snapshot, key)??.join("run-state.json")).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Some(RunRecord {
+            run_id: run_identity_of_part(&bytes),
+            history: None,
+        });
+    }
+    let run_state: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(RunRecord {
+        run_id: run_identity(&run_state),
+        history: recent_history(&run_state),
+    })
+}
+
+fn valid_time(entry: &Value) -> Option<String> {
+    let at = entry.get("at")?.as_str()?;
+    parse_local(at).map(|_| at.to_string())
+}
+
+/// The same text classify takes: the first history at that is a valid time.
+fn run_identity(run_state: &Value) -> Option<String> {
+    let history = run_state.get("history")?.as_array()?;
+    history.iter().find_map(valid_time)
+}
+
+/// run_identity of a record of which only the first bytes are known; None when they do not hold it.
+/// Goes through the fields of the record itself, because a value may hold another history.
+fn run_identity_of_part(bytes: &[u8]) -> Option<String> {
+    let mut rest = after(bytes, b'{')?;
+    loop {
+        let (name, value) = leading_value(rest)?;
+        rest = after(value, b':')?;
+        if name == "history" {
+            break;
+        }
+        rest = after(leading_value(rest)?.1, b',')?;
+    }
+    rest = after(rest, b'[')?;
+    loop {
+        let (entry, next) = leading_value(rest)?;
+        if let Some(at) = valid_time(&entry) {
+            return Some(at);
+        }
+        rest = after(next, b',')?;
+    }
+}
+
+/// The complete JSON value `bytes` begin with and what follows it.
+fn leading_value(bytes: &[u8]) -> Option<(Value, &[u8])> {
+    let mut values = serde_json::Deserializer::from_slice(bytes).into_iter::<Value>();
+    let value = values.next()?.ok()?;
+    Some((value, &bytes[values.byte_offset()..]))
+}
+
+/// What follows `mark` when it is the next byte that is no white space.
+fn after(bytes: &[u8], mark: u8) -> Option<&[u8]> {
+    bytes.trim_ascii_start().strip_prefix(&[mark])
+}
+
+fn recent_history(run_state: &Value) -> Option<Vec<HistoryEntry>> {
+    let text = |entry: &Value, name: &str| entry.get(name)?.as_str().map(str::to_string);
+    let entries = run_state.get("history")?.as_array()?.iter().rev();
+    Some(
+        entries
+            .take(MAX_HISTORY)
+            .map(|entry| HistoryEntry {
+                at: text(entry, "at").and_then(|at| parse_local(&at)),
+                stage: text(entry, "stage"),
+                status: text(entry, "status"),
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

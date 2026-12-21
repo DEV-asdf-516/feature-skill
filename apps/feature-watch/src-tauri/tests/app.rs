@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -15,69 +15,11 @@ use feature_watch_core::time::parse_rfc3339;
 use serde_json::{Value, json};
 use tauri::PhysicalSize;
 
+mod support;
+
+use support::{fixture, git, run_state, scratch};
+
 const MANIFEST: &str = env!("CARGO_MANIFEST_DIR");
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("feature-watch-app-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::canonicalize(dir).unwrap()
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let ok = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "git {args:?} in {}", dir.display());
-}
-
-fn run_state(dir: &Path, status: &str, reason: &str, at: &str) {
-    let entry = json!({ "stage": "worker", "status": status, "reason": reason, "at": at });
-    fs::write(
-        dir.join("run-state.json"),
-        json!({ "version": 1, "stage": "worker", "status": status, "reason": reason, "updated_at": at, "history": [entry] })
-            .to_string(),
-    )
-    .unwrap();
-}
-
-/// A fixture home with one registered repository "repo" and feature worktrees f1 and f2 in NEED_DOCS.
-fn fixture(name: &str) -> (PathBuf, PathBuf, Vec<PathBuf>) {
-    let root = scratch(name);
-    let home = root.join("home");
-    let repo = root.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    let dirs = ["f1", "f2"]
-        .iter()
-        .map(|id| {
-            let tree = root.join(format!("repo-{id}"));
-            git(
-                &repo,
-                &["worktree", "add", "-q", "-b", id, tree.to_str().unwrap()],
-            );
-            let dir = tree.join(".agent-work");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join("feature.json"),
-                json!({ "version": 2, "feature": id }).to_string(),
-            )
-            .unwrap();
-            run_state(&dir, "NEED_DOCS", "DESIGN_MISSING", "2026-12-17 10:00:00");
-            dir
-        })
-        .collect();
-    registry::register(&home, &repo, AddedVia::App, None).unwrap();
-    (root, home, dirs)
-}
 
 /// One refresh cycle in the app's order: observe for the tray count, then consume attention events.
 fn refresh(watch: &Watch, now: SystemTime, deliver: bool) -> (usize, Vec<Notice>) {
@@ -751,4 +693,23 @@ fn the_start_waits_until_the_icon_has_left_its_parking_places() {
     polls.push(place);
     assert!(icon_settled(&polls));
     assert!(!icon_settled(&[None; 10]));
+}
+
+#[test]
+fn a_wake_that_arrives_after_the_wait_timed_out_is_not_lost() {
+    for (woken, queued, expected) in [
+        (false, 0, false),
+        (false, 1, true),
+        (false, 2, true),
+        (true, 0, true),
+        (true, 2, true),
+    ] {
+        let (sender, wake) = std::sync::mpsc::channel();
+        for _ in 0..queued {
+            sender.send(()).unwrap();
+        }
+        let taken = feature_watch_app::take_wakes(woken, &wake);
+        assert_eq!(taken, expected, "{woken} {queued}");
+        assert!(wake.try_recv().is_err());
+    }
 }

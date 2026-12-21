@@ -138,8 +138,8 @@ rust/                            # Rust 런타임 소스(feature-skill update �
     └── feature-watch/           # 세 번째 런타임 실행 파일 — feature-skill watch --json, 러너·init 의 자동 등록
 
 apps/feature-watch/              # Feature Watch 메뉴 막대 앱(Tauri 2, 자체 Cargo 작업 공간 — 설치·스모크는 빌드하지 않는다)
-├── src-tauri/                   # 앱 크레이트: 트레이, 팝오버 창, 우클릭 메뉴, 새로 고침 스레드, 알림, 명령, 설정·권한 파일과 아이콘
-├── ui/                          # 팝오버 화면(HTML·CSS·JS, 프레임워크 없음)
+├── src-tauri/                   # 앱 크레이트: 트레이, 팝오버 창, 우클릭 메뉴, 새로 고침 스레드, 알림, 명령, 폰 페이지를 보내는 읽기 전용 서버(src/mobile/), 설정·권한 파일과 아이콘
+├── ui/                          # 팝오버 화면과 폰 페이지(mobile/). 둘이 shared.js 와 style.css 를 함께 쓴다(HTML·CSS·JS, 프레임워크 없음)
 └── scripts/                     # check.sh(검사와 .app 빌드) · install.sh(~/Applications 설치)
 
 tests/                           # 무과금 스모크(smoke-*.sh)와 픽스처(shared-layout-fixture.sh, embedded-install.sh), 유료 회귀(*-regression.sh)와 고정 사례(*-cases/)
