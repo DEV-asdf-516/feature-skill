@@ -1882,6 +1882,18 @@ fn watch_closure_finishes_only_the_bound_stopped_run() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
+    let questions = dir.join("user-questions");
+    fs::create_dir(&questions).unwrap();
+    let question_id = "a".repeat(64);
+    write(
+        &questions.join(format!("{question_id}.json")),
+        &json!({ "version": 1, "state": "pending", "run_id": old.3 }),
+    );
+    assert_eq!(
+        classify(&dir, now).unwrap().pending_questions,
+        vec![question_id]
+    );
+
     let marker = dir.join("watch-superseded.json");
     let mut closure = json!({
         "version": 1, "successor": "080-v2", "run_state_sha256": digest,
@@ -1891,6 +1903,7 @@ fn watch_closure_finishes_only_the_bound_stopped_run() {
     let closed = classify(&dir, now).unwrap();
     assert_eq!(closed.category, "FINISHED");
     assert!(!closed.attention);
+    assert!(closed.pending_questions.is_empty());
     assert_eq!(closed.finished.unwrap().result, "SUPERSEDED");
     assert_eq!(closed.label, "080-v2에서 대체 완료");
 
@@ -1902,6 +1915,7 @@ fn watch_closure_finishes_only_the_bound_stopped_run() {
     let closed = classify(&dir, now).unwrap();
     assert_eq!(closed.category, "FINISHED");
     assert!(!closed.attention);
+    assert!(closed.pending_questions.is_empty());
     assert_eq!(closed.finished.unwrap().result, "USER_CONFIRMED");
     run_state(
         &dir,

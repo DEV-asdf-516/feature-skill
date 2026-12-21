@@ -1537,6 +1537,7 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
             }),
             run_id,
             wait_identity: None,
+            pending_questions: Vec::new(),
         });
     }
 
