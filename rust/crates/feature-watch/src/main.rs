@@ -100,7 +100,8 @@ fn main() -> ExitCode {
                 }
             };
             registry::register(&home, &path, via, hint)
-                .map(|outcome| println!("{}", outcome.as_str()))
+                .map(|registered| println!("{}", registered.outcome.as_str()))
+                .map_err(|e| e.to_string())
         }
         (
             Some("set-work-dir"),

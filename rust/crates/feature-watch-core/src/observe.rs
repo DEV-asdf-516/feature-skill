@@ -28,8 +28,9 @@ const RUNTIME_VERSIONS: &[u64] = &[1];
 const GIT_MAX_AGE: Duration = Duration::from_secs(60);
 const CLOCK_JUMP: Duration = Duration::from_secs(30);
 /// Files under a WORK_DIR that decide attention and notifications (DES-014 hidden mode).
-const ATTENTION_FILES: [&str; 8] = [
+const ATTENTION_FILES: [&str; 9] = [
     "run-state.json",
+    "watch-superseded.json",
     "contract-state.json",
     "contract-change/applied.jsonl",
     "decisions.jsonl",
@@ -96,6 +97,7 @@ struct Discovery {
 pub struct Observer {
     home: PathBuf,
     registry: Registry,
+    registry_read: bool,
     last_tick: Option<SystemTime>,
     discoveries: HashMap<String, Discovery>,
     remembered: HashMap<String, Remembered>,
@@ -155,6 +157,7 @@ impl Observer {
         Observer {
             home,
             registry: Registry::default(),
+            registry_read: false,
             last_tick: None,
             discoveries: HashMap::new(),
             remembered: HashMap::new(),
@@ -165,7 +168,9 @@ impl Observer {
     /// One observation at `now`. A registry that cannot be read keeps the last good one.
     pub fn observe(&mut self, now: SystemTime) -> Snapshot {
         let mut registry_changed = false;
-        if let Ok(registry) = registry::load(&self.home)
+        let loaded = registry::load(&self.home);
+        self.registry_read = loaded.is_ok();
+        if let Ok(registry) = loaded
             && registry != self.registry
         {
             self.registry = registry;
@@ -254,6 +259,11 @@ impl Observer {
 }
 
 impl Observer {
+    /// Whether the latest observe call loaded the registry instead of keeping the last good one.
+    pub fn registry_read(&self) -> bool {
+        self.registry_read
+    }
+
     /// Hash of size, mtime and inode of the registry file, the worktree metadata of the active
     /// projects and the attention files of the known features; contents are not read, so a registry
     /// or worktree change makes hidden watching observe and run discovery.

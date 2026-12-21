@@ -1866,3 +1866,46 @@ mod records {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn watch_closure_finishes_only_the_bound_stopped_run() {
+    let dir = scratch("superseded");
+    let old = (
+        "design",
+        "NEED_DOCS",
+        Some("DESIGN_MISSING"),
+        "2026-12-17 10:00:00",
+    );
+    run_state(&dir, &[old]);
+    let now = at("2026-12-17 10:05:00");
+    let digest: String = Sha256::digest(fs::read(dir.join("run-state.json")).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let marker = dir.join("watch-superseded.json");
+    let mut closure = json!({
+        "version": 1, "successor": "080-v2", "run_state_sha256": digest,
+        "closed_at": format_local(now),
+    });
+    write(&marker, &closure);
+    let closed = classify(&dir, now).unwrap();
+    assert_eq!(closed.category, "FINISHED");
+    assert!(!closed.attention);
+    assert_eq!(closed.finished.unwrap().result, "SUPERSEDED");
+    assert_eq!(closed.label, "080-v2에서 대체 완료");
+
+    closure["version"] = json!(2);
+    write(&marker, &closure);
+    assert_eq!(classify(&dir, now).unwrap().category, "DOCS_WAIT");
+    closure["user_confirmed"] = json!(true);
+    write(&marker, &closure);
+    let closed = classify(&dir, now).unwrap();
+    assert_eq!(closed.category, "FINISHED");
+    assert!(!closed.attention);
+    assert_eq!(closed.finished.unwrap().result, "USER_CONFIRMED");
+    run_state(
+        &dir,
+        &[old, ("worker", "NEED_USER", None, "2026-12-17 10:04:00")],
+    );
+    assert_eq!(classify(&dir, now).unwrap().category, "ANSWER_NEEDED");
+}

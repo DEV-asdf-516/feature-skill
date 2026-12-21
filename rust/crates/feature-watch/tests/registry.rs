@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,11 +119,19 @@ fn run_keeps_a_disconnected_entry_and_app_reactivates_it() {
     let home = root.join("home");
     let dir = repo(&root.join("project"));
     assert_eq!(
-        registry::register(&home, &dir, AddedVia::Init, None),
-        Ok(RegisterOutcome::Added)
+        registry::register(&home, &dir, AddedVia::Init, None)
+            .unwrap()
+            .outcome,
+        RegisterOutcome::Added
     );
     let id = registry::load(&home).unwrap().projects[0].id.clone();
     assert_eq!(id.len(), 16);
+    assert_eq!(
+        registry::register(&home, &dir, AddedVia::Init, None)
+            .unwrap()
+            .id,
+        id
+    );
     registry::disconnect(&home, &id).unwrap();
     let before = fs::read(home.join("watch/projects.json")).unwrap();
 
@@ -130,14 +139,18 @@ fn run_keeps_a_disconnected_entry_and_app_reactivates_it() {
     assert!(ok);
     assert_eq!(out, "KEPT_DISCONNECTED");
     assert_eq!(
-        registry::register(&home, &dir, AddedVia::Init, None),
-        Ok(RegisterOutcome::KeptDisconnected)
+        registry::register(&home, &dir, AddedVia::Init, None)
+            .unwrap()
+            .outcome,
+        RegisterOutcome::KeptDisconnected
     );
     assert_eq!(fs::read(home.join("watch/projects.json")).unwrap(), before);
 
     assert_eq!(
-        registry::register(&home, &dir, AddedVia::App, None),
-        Ok(RegisterOutcome::Reactivated)
+        registry::register(&home, &dir, AddedVia::App, None)
+            .unwrap()
+            .outcome,
+        RegisterOutcome::Reactivated
     );
     let loaded = registry::load(&home).unwrap();
     assert_eq!(loaded.projects.len(), 1);
@@ -156,8 +169,10 @@ fn aliases_and_linked_worktrees_map_to_the_registered_entry() {
     let link = root.join("link to project");
     std::os::unix::fs::symlink(&dir, &link).unwrap();
     assert_eq!(
-        registry::register(&home, &link, AddedVia::Run, None),
-        Ok(RegisterOutcome::Refreshed)
+        registry::register(&home, &link, AddedVia::Run, None)
+            .unwrap()
+            .outcome,
+        RegisterOutcome::Refreshed
     );
 
     let tree = root.join("피처 트리");
@@ -248,5 +263,100 @@ fn registration_gives_up_on_a_held_lock_instead_of_blocking_the_command() {
     held.unlock().unwrap();
     let (ok, out) = register_cli(&home, &["--via", "RUN", "--path", dir.to_str().unwrap()]);
     assert!(ok, "{out}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The failure has `code` and `message`, the CLI prints the message, and projects.json stays as it is.
+fn assert_rejected(home: &Path, path: &Path, code: &str, message: &str) {
+    let file = home.join("watch/projects.json");
+    let before = fs::read(&file).ok();
+    let error = registry::register(home, path, AddedVia::App, None).unwrap_err();
+    assert_eq!((error.code(), error.to_string().as_str()), (code, message));
+    let out = Command::new(BIN)
+        .env("FEATURE_SKILL_HOME", home)
+        .args(["register", "--via", "APP", "--path"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("[feature-watch] {message}\n")
+    );
+    assert_eq!(fs::read(&file).ok(), before);
+}
+
+#[test]
+fn every_failure_has_its_code_and_keeps_its_text_and_the_registry() {
+    let root = scratch("codes");
+    let home = root.join("home");
+    let valid = repo(&root.join("valid"));
+    registry::register(&home, &valid, AddedVia::App, None).unwrap();
+    let outside = |path: &Path| format!("{} is not inside a git working tree", path.display());
+
+    // The folder name repeats git's phrase, which must not decide the code.
+    let plain = root.join("plain");
+    let bare = root.join("fatal: not a git repository (or any bare");
+    let broken = root.join("broken link");
+    for dir in [&plain, &bare, &broken] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    git(&bare, &["init", "-q", "--bare"]);
+    fs::write(broken.join(".git"), "gitdir: /nonexistent/gitdir\n").unwrap();
+    assert_rejected(&home, &plain, "NOT_GIT_REPOSITORY", &outside(&plain));
+    assert_rejected(&home, &bare, "PROJECT_ADD_FAILED", &outside(&bare));
+    assert_rejected(&home, &broken, "PROJECT_ADD_FAILED", &outside(&broken));
+
+    let missing = root.join("missing");
+    assert_rejected(
+        &home,
+        &missing,
+        "PROJECT_PATH_MISSING",
+        &format!(
+            "cannot resolve {}: No such file or directory (os error 2)",
+            missing.display()
+        ),
+    );
+
+    let inside = valid.join("inside");
+    let closed = root.join("closed");
+    for dir in [&inside, &closed] {
+        fs::create_dir_all(dir).unwrap();
+        chmod(dir, 0o000);
+        assert_rejected(&home, dir, "PROJECT_UNREADABLE", &outside(dir));
+        chmod(dir, 0o755);
+    }
+
+    let watch = home.join("watch");
+    let file = watch.join("projects.json");
+    chmod(&watch, 0o555);
+    assert_rejected(
+        &home,
+        &valid,
+        "PROJECT_SAVE_FAILED",
+        &format!(
+            "cannot write {}: Permission denied (os error 13)",
+            file.display()
+        ),
+    );
+    chmod(&watch, 0o755);
+
+    let good = fs::read(&file).unwrap();
+    fs::write(&file, r#"{"version":2,"projects":[]}"#).unwrap();
+    assert_rejected(
+        &home,
+        &valid,
+        "PROJECT_ADD_FAILED",
+        &format!("{}: unknown registry version (expected 1)", file.display()),
+    );
+    fs::write(&file, good).unwrap();
+
+    let again = registry::register(&home, &valid, AddedVia::App, None).unwrap();
+    assert_eq!(again.outcome, RegisterOutcome::Refreshed);
     fs::remove_dir_all(root).unwrap();
 }

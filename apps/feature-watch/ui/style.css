@@ -32,9 +32,11 @@ h1,h2,p,dt,dd,dl{margin:0}
 .action{padding:5px 6px;border-radius:6px;color:var(--muted);font-size:12px;margin-right:-5px}
 .action svg{width:15px;height:15px;margin-right:6px}
 .action:hover,.action:focus{color:var(--ink);background:var(--hover)}
-#list,#projects{flex:1;min-height:0;overflow:auto;border-top:1px solid var(--rule)}
-#list::-webkit-scrollbar{width:5px}
-#list::-webkit-scrollbar-thumb{background:var(--rule);border-radius:4px}
+#list,#projects{flex:1;min-height:0;border-top:1px solid var(--rule)}
+#list,.folders{overflow:auto}
+#projects{display:flex;flex-direction:column}
+#list::-webkit-scrollbar,.folders::-webkit-scrollbar{width:5px}
+#list::-webkit-scrollbar-thumb,.folders::-webkit-scrollbar-thumb{background:var(--rule);border-radius:4px}
 .summary{display:grid;grid-template-columns:22px minmax(0,1fr) 94px 14px;gap:12px;align-items:center;padding:14px 17px 14px var(--inset);min-height:74px;cursor:pointer;list-style:none;position:relative}
 .summary::-webkit-details-marker{display:none}
 .summary::marker{content:""}
@@ -78,12 +80,11 @@ dd{overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
 .secondary{font-weight:550;font-size:13px;padding:6px 13px;border-radius:8px;border:1px solid var(--rule);background:var(--bg)}
 .secondary:hover{background:var(--hover)}
 .blank button{margin-top:8px}
-#projects{padding:4px var(--inset) 19px}
-.folder{padding:12px 0;border-top:1px solid var(--rule);overflow-wrap:anywhere}
+#projects>.blank{flex:none}
+.folders{flex:1;min-height:0;padding:0 var(--inset);border-top:1px solid var(--rule)}
+.folder{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--rule);overflow-wrap:anywhere}
 .folder:first-child{border-top:0}
 .folder .path{color:var(--muted);display:block;margin-top:4px;user-select:text;-webkit-user-select:text}
-.folder .secondary{margin-top:8px}
-#projects>.secondary{margin-top:12px}
 
 /* Only the reported stage is highlighted. Counts refer to implementation units. */
 .stages{--active:var(--focus);--units:#157560;padding:13px var(--inset) 15px;border-top:1px solid var(--rule)}
@@ -114,3 +115,9 @@ dd{overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
  .stage-number{margin:0 0 4px}
  .unit-count progress{width:42px;margin-right:6px}
 }
+
+.secondary:disabled{opacity:.55;cursor:default}
+.toast{flex:none;display:flex;align-items:center;gap:8px;margin:8px var(--inset);padding:9px 12px;border-radius:8px;border:1px solid var(--rule);background:var(--detail);font-size:13px}
+.toast.error{color:var(--danger);background:var(--bad)}
+.toast span{flex:1;min-width:0;overflow-wrap:anywhere;word-break:keep-all}
+.toast button{flex:none;color:var(--ink)}

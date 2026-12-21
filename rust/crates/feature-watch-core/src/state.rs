@@ -1379,10 +1379,8 @@ fn secs_between(from: Option<SystemTime>, to: SystemTime) -> Option<u64> {
 /// Classifies the feature whose state lives in `state_dir` (<worktree>/<WORK_DIR>) at `now`.
 /// Err carries the reason code of a record that cannot be read.
 pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'static str> {
-    let run_state = match read_json(&state_dir.join("run-state.json")) {
-        None | Some(Err(())) => return Err("RUN_STATE_UNREADABLE"),
-        Some(Ok(v)) => v,
-    };
+    let raw_run = fs::read(state_dir.join("run-state.json")).map_err(|_| "RUN_STATE_UNREADABLE")?;
+    let run_state: Value = serde_json::from_slice(&raw_run).map_err(|_| "RUN_STATE_UNREADABLE")?;
     if run_state.get("version").and_then(Value::as_u64) != Some(RUN_STATE_VERSION) {
         return Err("RUN_STATE_UNKNOWN_VERSION");
     }
@@ -1447,6 +1445,64 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
         }
         Some(start)
     };
+
+    let closure_label = |record: &Value| match record.get("version").and_then(Value::as_u64) {
+        Some(1) => text(record, "successor")
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 80
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+            .map(|name| ("SUPERSEDED", format!("{name}에서 대체 완료"))),
+        Some(2) if record.get("user_confirmed").and_then(Value::as_bool) == Some(true) => {
+            Some(("USER_CONFIRMED", "사용자 확인으로 종료".into()))
+        }
+        _ => None,
+    };
+    // The owner's Watch-only closure is tied to the stopped run, not to a reusable feature ID.
+    // If the runner publishes anything new, the original classification takes precedence again.
+    if ordered
+        && matches!(
+            status.as_deref(),
+            Some("NEED_DOCS" | "NEED_USER" | "ENV_ERROR")
+        )
+        && let Some(Ok(closure)) = read_json(&state_dir.join("watch-superseded.json"))
+        && text(&closure, "run_state_sha256").as_deref() == Some(sha256_hex(&raw_run).as_str())
+        && let Some((result, label)) = closure_label(&closure)
+        && let Some(closed) = text(&closure, "closed_at").and_then(|at| parse_rfc3339(&at))
+        && history
+            .last()
+            .and_then(|entry| entry.at)
+            .is_some_and(|last| last <= closed)
+        && !runner_live(state_dir)
+    {
+        return Ok(FeatureState {
+            category: "FINISHED",
+            status: Some(result.into()),
+            stage: None,
+            reason: None,
+            native: None,
+            label,
+            attention: false,
+            times: Times {
+                run_started_at,
+                state_since: Some(closed),
+                last_activity_at: Some(closed),
+                total_elapsed_sec: secs_between(run_started_at, closed),
+                state_elapsed_sec: Some(0),
+            },
+            progress,
+            finished: Some(Finished {
+                result: result.into(),
+                at: Some(closed),
+                source_applied: None,
+            }),
+            run_id,
+            wait_identity: None,
+        });
+    }
 
     let ledger_file = read_ledger(state_dir);
     let mut files: Vec<PathBuf> = vec![state_dir.join("usage.jsonl")];

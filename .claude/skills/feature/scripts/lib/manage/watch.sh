@@ -21,7 +21,14 @@ _manage_watch_bin() { # → stdout: 실행할 feature-watch. 공용 버전이 �
 manage_watch() { # [--json | --work-dir <dir> --project <path>]
   local bin work_dir="" project="" set_dir="" set_project=""
   if [ "$#" = 0 ]; then
-    open -b "$MANAGE_WATCH_BUNDLE_ID" > /dev/null 2>&1 && return 0
+    local app="$HOME/Applications/Feature Watch.app"
+    if [ -d "$app" ]; then
+      open -a "$app" > /dev/null 2>&1 && return 0
+    elif [ -d "/Applications/Feature Watch.app" ]; then
+      open -a "/Applications/Feature Watch.app" > /dev/null 2>&1 && return 0
+    else
+      open -b "$MANAGE_WATCH_BUNDLE_ID" > /dev/null 2>&1 && return 0
+    fi
     cat >&2 <<EOF
 [FAIL] Feature Watch 앱($MANAGE_WATCH_BUNDLE_ID)이 설치돼 있지 않거나 열리지 않는다. 빌드·설치 순서(자세한 내용: feature-skill 소스 저장소의 docs/feature-watch.md):
   1. Tauri CLI 2 를 설치한다: cargo install tauri-cli --version ^2 --locked

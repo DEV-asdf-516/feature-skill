@@ -17,11 +17,32 @@ const HINTS = {
   PROJECT_UNREADABLE: '경로를 읽을 수 없어요. 폴더 권한을 확인하세요',
   GIT_FAILED: 'git 작업 트리 목록을 읽지 못했어요',
 };
+const ADD_ERRORS = new Map([
+  ['PICKER_OPEN_FAILED', '폴더 선택 창을 열지 못했어요. 다시 시도해 주세요.'],
+  ['NOT_GIT_REPOSITORY', 'Git 저장소를 찾지 못했어요. 원본 저장소 폴더를 선택해 주세요.'],
+  ['PROJECT_SAVE_FAILED', '연결 정보를 저장하지 못했어요. 저장 위치의 쓰기 권한을 확인해 주세요.'],
+  ['PROJECT_ADD_FAILED', '프로젝트를 추가하지 못했어요. 잠시 후 다시 시도해 주세요.'],
+  ['PROJECT_PATH_MISSING', '선택한 폴더를 찾지 못했어요. 폴더 위치를 확인하고 다시 선택해 주세요.'],
+  ['PROJECT_UNREADABLE', '선택한 폴더를 읽지 못했어요. 폴더 권한을 확인해 주세요.'],
+]);
+const REFRESH_FAILED = '[PROJECT_REFRESH_FAILED] 프로젝트는 연결됐어요. 목록을 다시 불러와 주세요.';
+const ADD_NOTICES = {
+  ADDED: '프로젝트를 연결했어요.',
+  REACTIVATED: '프로젝트를 다시 연결했어요.',
+  REFRESHED: '이미 연결된 프로젝트예요. 연결 정보를 새로 고쳤어요.',
+};
+const NOTICE_MS = 5000;
 const LOG_LINES = 400;
 
 let snapshot = null;
 const rows = new Map();
 const notices = new Map();
+const addButtons = [];
+let busy = false;
+let changes = Promise.resolve();
+let toastTimer;
+// The add the list has not shown yet; PROJECT_REFRESH_FAILED and its retry are about it.
+let unlisted = null;
 
 function make(tag, cls, text) {
   const node = document.createElement(tag);
@@ -325,15 +346,25 @@ function blank(name, title, body, add) {
   const node = make('div', 'blank');
   node.append(icon(name), make('h2', '', title), make('p', '', body));
   if (add) {
-    const button = make('button', 'secondary', '프로젝트 추가');
-    button.type = 'button';
-    button.dataset.add = '';
-    node.append(button);
+    node.append(projectAddButton());
   }
   return node;
 }
 
-const blankNew = blank('folder-plus', '프로젝트를 연결하세요', '원본 저장소를 선택하면 실행 중인 피처를 찾습니다.', true);
+function unconnected() {
+  const area = blank('folder-plus', '', '', true);
+  describeConnect(area, 0);
+  return area;
+}
+
+function describeConnect(area, count) {
+  setText(area.querySelector('h2'), count ? `연결된 프로젝트 ${count}개` : '프로젝트를 연결하세요');
+  setText(area.querySelector('p'), count
+    ? '다른 원본 저장소를 선택해 프로젝트를 추가할 수 있습니다.'
+    : '원본 저장소를 선택하면 실행 중인 피처를 찾습니다.');
+}
+
+const blankNew = unconnected();
 const blankEmpty = blank('monitor-check', '진행 중인 피처가 없습니다', '등록한 프로젝트에서 피처를 시작하면 여기에 표시됩니다.', false);
 const recent = make('details', 'recent');
 const recentRows = make('div', 'rows');
@@ -402,7 +433,7 @@ function finite(text) {
 }
 
 function render(next) {
-  if (!next) return;
+  if (!next || next.observation < snapshot?.observation) return;
   snapshot = next;
   const list = el('list');
   const view = captureListView(list);
@@ -449,7 +480,8 @@ function render(next) {
   el('asOf').textContent = Number.isFinite(at.getTime()) ? `${pad(at.getHours())}:${pad(at.getMinutes())} 기준` : '';
   fitNames();
   restoreListView(list, view);
-  if (!el('projects').hidden) renderProjects(snapshot.projects);
+  renderProjects(snapshot.projects);
+  settleAdd();
 }
 
 // Middle truncation that keeps the tail (the identifying end of a feature name, up to 8 characters).
@@ -480,32 +512,137 @@ function fitNames() {
 }
 
 const projectItems = new Map();
-const noProjects = make('p', 'folder', '연결한 프로젝트가 없습니다.');
-const addProject = make('button', 'secondary', '프로젝트 추가');
-addProject.type = 'button';
-addProject.dataset.add = '';
+const projectArea = unconnected();
+const folders = make('div', 'folders');
+folders.hidden = true;
+el('projects').append(projectArea, folders);
+
+function projectAddButton() {
+  const button = make('button', 'secondary', '프로젝트 추가');
+  button.type = 'button';
+  button.dataset.add = '';
+  addButtons.push(button);
+  return button;
+}
+
+// The visible add button takes the focus, or the header button on a screen without one.
+function focusAdd() {
+  const button = addButtons.find((b) => b.isConnected && !b.closest('[hidden]'));
+  (button || el('projectButton')).focus();
+}
+
+function showToast(role, text) {
+  const toast = el('projectToast');
+  clearTimeout(toastTimer);
+  toast.className = role === 'alert' ? 'toast error' : 'toast';
+  toast.setAttribute('role', role);
+  el('toastText').textContent = text;
+  el('toastRetry').hidden = !unlisted;
+  toast.hidden = false;
+}
+
+function hideToast() {
+  const toast = el('projectToast');
+  const focused = toast.contains(document.activeElement);
+  clearTimeout(toastTimer);
+  unlisted = null;
+  toast.hidden = true;
+  if (focused) focusAdd();
+}
+
+// Ends the wait for a registration once the list has read it. An entry of before the add has the same
+// id, so the number decides too; one read as DISCONNECTED was disconnected after the add.
+function settleAdd() {
+  if (!unlisted || !snapshot || snapshot.registration < unlisted.registration) return;
+  const added = unlisted;
+  const project = snapshot.projects.find((p) => p.id === added.id);
+  if (!project) return;
+  hideToast();
+  if (project.status === 'ACTIVE') announce(added);
+}
+
+// The outcome notice of a registration, shown once when the list has the project.
+function announce(added) {
+  showToast('status', ADD_NOTICES[added.outcome]);
+  toastTimer = setTimeout(hideToast, NOTICE_MS);
+}
+
+// Adds and disconnects run one after another, so no answer belongs to an earlier change than the one
+// the toast is about.
+function inOrder(change) {
+  const answer = changes.then(change);
+  changes = answer.catch(() => {});
+  return answer;
+}
+
+async function reload(added) {
+  unlisted = added;
+  try {
+    await refresh();
+  } catch {
+    // The snapshot shown decides below.
+  }
+  settleAdd();
+  if (unlisted === added) showToast('alert', REFRESH_FAILED);
+}
+
+async function add() {
+  let added;
+  try {
+    added = await inOrder(() => invoke('add_project'));
+  } catch (error) {
+    const code = ADD_ERRORS.has(error) ? error : 'PROJECT_ADD_FAILED';
+    showToast('alert', `[${code}] ${ADD_ERRORS.get(code)}`);
+    return;
+  }
+  if (added) await reload(added);
+}
+
+// One add or list retry at a time; it replaces the toast of the one before.
+async function attempt(action) {
+  if (busy) return;
+  busy = true;
+  hideToast();
+  for (const button of addButtons) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
+  try {
+    await action();
+  } finally {
+    busy = false;
+    for (const button of addButtons) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
+    focusAdd();
+  }
+}
 
 function projectItem(p) {
   const item = make('div', 'folder');
+  const text = make('div');
   const name = make('span');
   const path = make('span', 'path');
   const note = make('span', 'note');
   const button = make('button', 'secondary', '연결 해제');
   button.type = 'button';
   button.addEventListener('click', () => {
-    invoke('disconnect_project', { id: p.id }).then(refresh).catch(() => {});
+    inOrder(() => invoke('disconnect_project', { id: p.id })).then(() => {
+      if (unlisted?.id === p.id) hideToast();
+      return refresh();
+    }).catch(() => {});
   });
-  item.append(name, path, note, button);
+  text.append(name, path, note);
+  item.append(text, button);
   return { item, name, path, note, button };
 }
 
 function renderProjects(projects) {
-  const box = el('projects');
   const active = projects.filter((p) => p.status === 'ACTIVE');
-  const nodes = active.length ? [] : [noProjects];
   const ids = new Set(active.map((p) => p.id));
   for (const id of projectItems.keys()) if (!ids.has(id)) projectItems.delete(id);
-  for (const p of active) {
+  const items = active.map((p) => {
     if (!projectItems.has(p.id)) projectItems.set(p.id, projectItem(p));
     const view = projectItems.get(p.id);
     setText(view.name, basename(p.path));
@@ -513,11 +650,11 @@ function renderProjects(projects) {
     setText(view.note, p.diagnostics.length ? (HINTS[p.diagnostics[0].code] || '프로젝트 상태를 확인할 수 없어요') : '');
     view.note.hidden = !p.diagnostics.length;
     view.button.setAttribute('aria-label', `${basename(p.path)} 연결 해제`);
-    nodes.push(view.item);
-  }
-  nodes.push(addProject);
-  const same = nodes.length === box.children.length && nodes.every((n, i) => box.children[i] === n);
-  if (!same) box.replaceChildren(...nodes);
+    return view.item;
+  });
+  describeConnect(projectArea, active.length);
+  place(folders, items);
+  folders.hidden = !active.length;
 }
 
 function setProjects(on) {
@@ -525,8 +662,7 @@ function setProjects(on) {
   el('list').hidden = on;
   el('projectLabel').textContent = on ? '피처 목록' : '프로젝트';
   el('projectButton').setAttribute('aria-expanded', String(on));
-  if (on) invoke('list_projects').then(renderProjects).catch(() => {});
-  else fitNames();
+  if (!on) fitNames();
 }
 
 function refresh() {
@@ -535,9 +671,13 @@ function refresh() {
 
 el('projectButton').addEventListener('click', () => setProjects(el('projects').hidden));
 document.addEventListener('click', (event) => {
-  if (!event.target.closest('[data-add]')) return;
-  invoke('add_project').then(refresh).catch(() => {});
+  if (event.target.closest('[data-add]')) attempt(add);
 });
+el('toastRetry').addEventListener('click', () => {
+  const added = unlisted;
+  attempt(() => reload(added));
+});
+el('toastClose').addEventListener('click', hideToast);
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
   if (!el('projects').hidden) {

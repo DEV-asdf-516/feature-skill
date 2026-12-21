@@ -913,6 +913,8 @@ name = "feature-watch-app"
 version = "0.1.0"
 dependencies = [
  "feature-watch-core",
+ "objc2",
+ "objc2-app-kit",
  "serde_json",
  "tauri",
  "tauri-build",

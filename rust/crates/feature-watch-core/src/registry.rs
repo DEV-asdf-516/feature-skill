@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
@@ -104,6 +105,46 @@ impl RegisterOutcome {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registered {
+    pub id: String,
+    pub outcome: RegisterOutcome,
+}
+
+/// Why a registration failed; every variant holds the message the CLI prints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisterError {
+    NotRepository(String),
+    PathMissing(String),
+    PathUnreadable(String),
+    StoreNotWritable(String),
+    Other(String),
+}
+
+impl RegisterError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RegisterError::NotRepository(_) => "NOT_GIT_REPOSITORY",
+            RegisterError::PathMissing(_) => "PROJECT_PATH_MISSING",
+            RegisterError::PathUnreadable(_) => "PROJECT_UNREADABLE",
+            RegisterError::StoreNotWritable(_) => "PROJECT_SAVE_FAILED",
+            RegisterError::Other(_) => "PROJECT_ADD_FAILED",
+        }
+    }
+}
+
+impl fmt::Display for RegisterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegisterError::NotRepository(message)
+            | RegisterError::PathMissing(message)
+            | RegisterError::PathUnreadable(message)
+            | RegisterError::StoreNotWritable(message)
+            | RegisterError::Other(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Adds or refreshes the entry of the repository containing `path`. RUN and INIT never reactivate a
 /// DISCONNECTED entry (it is left untouched); APP does. `hint` is (worktree, WORK_DIR) reported by a run.
 pub fn register(
@@ -111,14 +152,17 @@ pub fn register(
     path: &Path,
     via: AddedVia,
     hint: Option<(PathBuf, String)>,
-) -> Result<RegisterOutcome, String> {
+) -> Result<Registered, RegisterError> {
     let (git_common_dir, top) = repository(path)?;
     let id = project_id(&git_common_dir);
     let hint = match hint {
-        Some((worktree, work_dir)) => Some((canonical(&worktree)?, work_dir)),
+        Some((worktree, work_dir)) => Some((
+            canonical(&worktree).map_err(RegisterError::Other)?,
+            work_dir,
+        )),
         None => None,
     };
-    update(home, |registry| {
+    let outcome = update(home, |registry| {
         let now = now_utc();
         let Some(project) = registry.projects.iter_mut().find(|p| p.id == id) else {
             registry.projects.push(Project {
@@ -151,7 +195,8 @@ pub fn register(
         } else {
             RegisterOutcome::Refreshed
         })
-    })
+    })?;
+    Ok(Registered { id, outcome })
 }
 
 /// Marks the entry DISCONNECTED; only the watch list changes.
@@ -166,6 +211,7 @@ pub fn disconnect(home: &Path, project_id: &str) -> Result<(), String> {
         project.updated_at = now_utc();
         Ok(())
     })
+    .map_err(|e| e.to_string())
 }
 
 /// Sets the user-chosen WORK_DIR of the registered repository containing `path`. The value must be
@@ -174,7 +220,7 @@ pub fn set_work_dir(home: &Path, path: &Path, work_dir: &str) -> Result<(), Stri
     if work_dir.is_empty() {
         return Err("WORK_DIR must not be empty".into());
     }
-    let (git_common_dir, top) = repository(path)?;
+    let (git_common_dir, top) = repository(path).map_err(|e| e.to_string())?;
     let id = project_id(&git_common_dir);
     update(home, |registry| {
         let project = registry
@@ -186,6 +232,7 @@ pub fn set_work_dir(home: &Path, path: &Path, work_dir: &str) -> Result<(), Stri
         project.updated_at = now_utc();
         Ok(())
     })
+    .map_err(|e| e.to_string())
 }
 
 /// Reads projects.json; a missing file is an empty registry.
@@ -220,14 +267,14 @@ pub fn origin_root(worktree: &Path, work_dir: &str) -> PathBuf {
 fn update<T>(
     home: &Path,
     change: impl FnOnce(&mut Registry) -> Result<T, String>,
-) -> Result<T, String> {
+) -> Result<T, RegisterError> {
     let (dir, _lock) = lock_watch_dir(home)?;
-    let mut registry = load(home)?;
-    let result = change(&mut registry)?;
+    let mut registry = load(home).map_err(RegisterError::Other)?;
+    let result = change(&mut registry).map_err(RegisterError::Other)?;
     let mut text = serde_json::to_vec_pretty(&registry_value(&registry))
-        .map_err(|e| format!("cannot encode the registry: {e}"))?;
+        .map_err(|e| RegisterError::Other(format!("cannot encode the registry: {e}")))?;
     text.push(b'\n');
-    publish(&dir, "projects.json", &text)?;
+    publish(&dir, "projects.json", &text).map_err(RegisterError::StoreNotWritable)?;
     Ok(result)
 }
 
@@ -250,7 +297,7 @@ pub fn notifications(home: &Path) -> bool {
 /// Stores the notification switch in <home>/watch/app-settings.json under the same lock and
 /// temporary-file-plus-rename publication as the registry.
 pub fn set_notifications(home: &Path, on: bool) -> Result<(), String> {
-    let (dir, _lock) = lock_watch_dir(home)?;
+    let (dir, _lock) = lock_watch_dir(home).map_err(|e| e.to_string())?;
     let mut text = serde_json::to_vec_pretty(&json!({ "version": 1, "notifications": on }))
         .map_err(|e| format!("cannot encode the app settings: {e}"))?;
     text.push(b'\n');
@@ -259,16 +306,20 @@ pub fn set_notifications(home: &Path, on: bool) -> Result<(), String> {
 
 /// Creates <home>/watch and takes the exclusive writer lock, waiting at most LOCK_WAIT; the lock
 /// lasts while the file lives.
-fn lock_watch_dir(home: &Path) -> Result<(PathBuf, fs::File), String> {
+fn lock_watch_dir(home: &Path) -> Result<(PathBuf, fs::File), RegisterError> {
     let dir = home.join("watch");
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        RegisterError::StoreNotWritable(format!("cannot create {}: {e}", dir.display()))
+    })?;
     let lock_path = dir.join("projects.lock");
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)
-        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        .map_err(|e| {
+            RegisterError::StoreNotWritable(format!("cannot open {}: {e}", lock_path.display()))
+        })?;
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match lock.try_lock() {
@@ -277,13 +328,16 @@ fn lock_watch_dir(home: &Path) -> Result<(PathBuf, fs::File), String> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(fs::TryLockError::WouldBlock) => {
-                return Err(format!(
+                return Err(RegisterError::Other(format!(
                     "{} is held by another process",
                     lock_path.display()
-                ));
+                )));
             }
             Err(fs::TryLockError::Error(e)) => {
-                return Err(format!("cannot lock {}: {e}", lock_path.display()));
+                return Err(RegisterError::Other(format!(
+                    "cannot lock {}: {e}",
+                    lock_path.display()
+                )));
             }
         }
     }
@@ -305,9 +359,18 @@ pub fn publish(dir: &Path, name: &str, text: &[u8]) -> Result<(), String> {
 }
 
 /// (canonical git common dir, canonical top-level working tree) of the repository containing `path`.
-fn repository(path: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let dir = canonical(path)?;
+fn repository(path: &Path) -> Result<(PathBuf, PathBuf), RegisterError> {
+    let dir = fs::canonicalize(path).map_err(|e| {
+        let message = format!("cannot resolve {}: {e}", path.display());
+        if e.kind() == ErrorKind::NotFound {
+            RegisterError::PathMissing(message)
+        } else {
+            RegisterError::PathUnreadable(message)
+        }
+    })?;
+    let unlistable = || fs::read_dir(&dir).is_err();
     let out = Command::new("git")
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(&dir)
         .args([
@@ -317,20 +380,40 @@ fn repository(path: &Path) -> Result<(PathBuf, PathBuf), String> {
             "--show-toplevel",
         ])
         .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+        .map_err(|e| {
+            let message = format!("cannot run git: {e}");
+            if unlistable() {
+                RegisterError::PathUnreadable(message)
+            } else {
+                RegisterError::Other(message)
+            }
+        })?;
     if !out.status.success() {
-        return Err(format!(
-            "{} is not inside a git working tree",
-            dir.display()
-        ));
+        let message = format!("{} is not inside a git working tree", dir.display());
+        if unlistable() {
+            return Err(RegisterError::PathUnreadable(message));
+        }
+        // A broken .git file gives "not a git repository: <path>" about another path.
+        let outside = out
+            .stderr
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"fatal: not a git repository (or any "));
+        return Err(if outside {
+            RegisterError::NotRepository(message)
+        } else {
+            RegisterError::Other(message)
+        });
     }
     let mut lines = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty());
     let (Some(common), Some(top)) = (lines.next(), lines.next()) else {
-        return Err(format!("git rev-parse gave no paths for {}", dir.display()));
+        return Err(RegisterError::Other(format!(
+            "git rev-parse gave no paths for {}",
+            dir.display()
+        )));
     };
     Ok((
-        canonical(Path::new(OsStr::from_bytes(common)))?,
-        canonical(Path::new(OsStr::from_bytes(top)))?,
+        canonical(Path::new(OsStr::from_bytes(common))).map_err(RegisterError::Other)?,
+        canonical(Path::new(OsStr::from_bytes(top))).map_err(RegisterError::Other)?,
     ))
 }
 
