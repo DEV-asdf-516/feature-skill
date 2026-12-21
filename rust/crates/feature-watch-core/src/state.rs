@@ -68,6 +68,8 @@ pub struct FeatureState {
     pub run_id: Option<String>,
     /// event_id, escalation_id or recorded_at of the current wait record.
     pub wait_identity: Option<String>,
+    /// Opaque IDs for live questions emitted independently of the runner status.
+    pub pending_questions: Vec<String>,
 }
 
 /// The row of a feature whose records cannot be read, with the reason code.
@@ -85,6 +87,7 @@ pub fn unreadable(reason: &str) -> FeatureState {
         finished: None,
         run_id: None,
         wait_identity: None,
+        pending_questions: Vec::new(),
     }
 }
 
@@ -1376,6 +1379,39 @@ fn secs_between(from: Option<SystemTime>, to: SystemTime) -> Option<u64> {
     to.duration_since(from?).ok().map(|d| d.as_secs())
 }
 
+/// Only the question ID and lifecycle are read. Question text does not leave Claude.
+fn pending_questions(state_dir: &Path, run_id: Option<&str>) -> Vec<String> {
+    let Some(run_id) = run_id else {
+        return Vec::new();
+    };
+    let mut pending = fs::read_dir(state_dir.join("user-questions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file() || entry.metadata().ok()?.len() > 4096 {
+                return None;
+            }
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".json")?;
+            if id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            let r = read_json(&entry.path())?.ok()?;
+            (r.get("version").and_then(Value::as_u64) == Some(1)
+                && r.get("state").and_then(Value::as_str) == Some("pending")
+                && r.get("run_id").and_then(Value::as_str) == Some(run_id))
+            .then(|| id.to_string())
+        })
+        .collect::<Vec<_>>();
+    pending.sort_unstable();
+    pending
+}
+
 /// Classifies the feature whose state lives in `state_dir` (<worktree>/<WORK_DIR>) at `now`.
 /// Err carries the reason code of a record that cannot be read.
 pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'static str> {
@@ -1629,6 +1665,7 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
         None => Some(now),
     };
     let elapsed = |from: Option<SystemTime>| end.and_then(|end| secs_between(from, end));
+    let pending_questions = pending_questions(state_dir, run_id.as_deref());
     Ok(FeatureState {
         category,
         status,
@@ -1636,7 +1673,7 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
         reason,
         native: native_ref,
         label,
-        attention,
+        attention: attention || !pending_questions.is_empty(),
         times: Times {
             run_started_at,
             state_since,
@@ -1648,5 +1685,6 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
         finished,
         run_id,
         wait_identity,
+        pending_questions,
     })
 }

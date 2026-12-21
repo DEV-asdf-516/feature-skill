@@ -125,6 +125,10 @@ feature-live scripts/feature-live
 .claude/hooks/inject_conventions.sh templates/project/inject_conventions.sh
 .claude/hooks/pre_bash_guard.sh templates/project/pre_bash_guard.sh
 FILES
+  if [ -f "$tree/.claude/hooks/feature_watch_question.sh" ]; then
+    cp "$tree/.claude/hooks/feature_watch_question.sh" "$dest/templates/project/feature_watch_question.sh" \
+      || { RELEASE_DETAIL="assemble: cannot copy question hook"; return 1; }
+  fi
   cp "$shipped" "$dest/templates/shipped-files.tsv" || { RELEASE_DETAIL="assemble: cannot copy $shipped"; return 1; }
   runtime_artifact_copy "$bin" "$dest/bin" || { RELEASE_DETAIL="artifact: $RUNTIME_ARTIFACT_DETAIL"; return 1; }
 

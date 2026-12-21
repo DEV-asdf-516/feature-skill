@@ -683,13 +683,16 @@ fi
 release_runner_lock() { [ "$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$RUNNER_LOCK_DIR"; return 0; }
 # 부모 세션 결속 기록(parent-sessions.jsonl — 부모 오케스트레이터 사용량 귀속의 근거, scripts/lib/parent-usage.sh 가 읽는다). 락을 잡은 실행마다 한 줄, 읽기 전용 미리 보기는 제외.
 # 세션 id 는 이 실행을 띄운 Claude Code 세션의 환경 값이다 — 없으면 기록하지 않는다. 기록 실패는 경고만(실행을 막지 않는다).
-if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$CONTRACT_IMPACT" = 0 ]; then
+record_parent_session() {
+  [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$CONTRACT_IMPACT" = 0 ] || return 0
   jq -nc --arg sid "$CLAUDE_CODE_SESSION_ID" --arg pid "${CLAUDE_PID:-}" --arg cp "${FEATURE_CONTINUATION_PARENT:-}" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
     --arg kind "$(if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then echo continuation; elif [ "$NEW" = 1 ]; then echo new; elif [ "$NEW_REVIEW_ATTEMPT" = 1 ]; then echo new-review-attempt; elif [ "$FINALIZE" = 1 ]; then echo finalize; elif [ -n "$RECORD_DECISION_INPUT" ]; then echo record-decision; else echo run; fi)" \
     '{session_id: $sid, claude_pid: (if $pid == "" then null else $pid end), kind: $kind,
       continuation_parent_request_id: (if $cp == "" then null else $cp end), started_at: $at}' >> "$WORK_DIR/parent-sessions.jsonl" \
     || echo "[WARN] 부모 세션 결속 기록 실패($WORK_DIR/parent-sessions.jsonl) — 이 실행의 부모 사용량 귀속 근거가 빠진다" >&2
-fi
+}
+# --new 에서는 이전 결속을 archive 한 뒤 새 세션만 기록한다.
+[ "$NEW" = 1 ] || record_parent_session
 # 자동 재개로 뜬 실행은 락을 잡은 뒤 재개 대상이 그대로인지 본다 — 감시자의 재개 직전 확인과 락 획득 사이에 다른 실행이 처리했으면 아무것도 하지 않고 75 로 돌려준다.
 if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then
   cont_req="$(jq -r '.request_path // empty' "$WORK_DIR/native-agent/pending.json" 2>/dev/null || true)"
@@ -752,17 +755,22 @@ write_state() { # stage status reason detail
 log() { echo "[$(date '+%F %T')] [feature-run] $*"; }
 # [Added: GOAL-6] 종료 공통 비용 보고 — DONE 뿐 아니라 NEED_USER/NEED_DOCS/ENV_ERROR 로 멈출 때도 usage_summary 의 같은 숫자로 보고하고 usage-summary.json 을 갱신한다.
 # usage.jsonl 을 다시 집계할 뿐이라 이중 카운트가 없다. usage.jsonl 이 없으면(실제 invocation 전 실패) 빈 상태로 표시한다. 모델 호출 없음, 종료 코드·상태 불변.
-report_usage_on_exit() {
-  [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || return 0
-  if [ -s "$WORK_DIR/usage.jsonl" ]; then
-    # 집계 실패(usage.jsonl 에 JSON 으로 읽을 수 없는 줄 등)는 조용히 넘기지 않는다 — 비용이 없는 것이 아니라 관측하지 못한 것이다
-    usage_summary > "$WORK_DIR/usage-summary.json.tmp" 2>/dev/null && mv "$WORK_DIR/usage-summary.json.tmp" "$WORK_DIR/usage-summary.json" \
-      || log "[WARN] 비용(usage_summary): $WORK_DIR/usage.jsonl 을 집계하지 못했다(읽을 수 없는 줄이 있을 수 있다) — 비용 미관측(0 달러 아님), usage-summary.json 은 갱신되지 않았다"
-    local cost_line; cost_line="$(usage_cost_report_line)" || cost_line=""
-    [ -z "$cost_line" ] || log "$cost_line (상세: $WORK_DIR/usage-summary.json)"
-  else
-    log "비용(usage_summary): child invocation 없음 — usage.jsonl 없음(시작 전 중단)"
+report_usage_on_exit() { # [terminal-observation]
+  # 완료 상태 보호는 그대로 유지한다. 확정 종료/재조회에서만 파생 비용 요약을 갱신한다.
+  [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || [ "${1:-}" = terminal-observation ] || return 0
+  local summary cost_line
+  if ! summary="$(usage_summary "$WORK_DIR/usage.jsonl" 2>/dev/null)"; then
+    log "[WARN] 비용(usage_summary): $WORK_DIR/usage.jsonl 을 집계하지 못했다(읽을 수 없는 줄이 있을 수 있다) — 비용 미관측(0 달러 아님), usage-summary.json 은 갱신되지 않았다"
+    return 0
   fi
+  if [ "$summary" = '{}' ]; then
+    log "비용(usage_summary): child invocation 없음 — usage.jsonl 없음(시작 전 중단)"
+    return 0
+  fi
+  printf '%s\n' "$summary" > "$WORK_DIR/usage-summary.json.tmp" && mv "$WORK_DIR/usage-summary.json.tmp" "$WORK_DIR/usage-summary.json" \
+    || log "[WARN] 비용 요약 파일을 갱신하지 못했다: $WORK_DIR/usage-summary.json"
+  cost_line="$(usage_cost_report_line "$WORK_DIR/usage.jsonl" "$summary")" || cost_line=""
+  [ -z "$cost_line" ] || log "$cost_line (상세: $WORK_DIR/usage-summary.json)"
   return 0
 }
 stop_need_user() { # reason detail
@@ -1085,6 +1093,12 @@ post_run_report_ensure() { # 실패는 경고·진단으로만 — 종료 코드
   return 0
 }
 [ ! -f "$SKILL_DIR/scripts/post-run-report.sh" ] || source "$SKILL_DIR/scripts/post-run-report.sh"
+
+report_terminal_usage() {
+  # 사후 보고서가 부모 전사를 먼저 수집한다. 종료 로그·Watch 요약은 갱신된 원장을 사용한다.
+  post_run_report_ensure
+  report_usage_on_exit terminal-observation
+}
 [ -f "$WORKER_SCHEMA" ] || env_error "스키마 없음: $WORKER_SCHEMA"
 for p in worker-unit.md worker-unit-fix.md worker-fix.md worker-review-gap.md worker-check-fix.md; do
   [ -f "$SKILL_DIR/prompts/$p" ] || env_error "프롬프트 없음: $p"
@@ -1178,6 +1192,7 @@ if [ "$NEW" = 1 ]; then
     mkdir -p "$archive_dir"; mv "$item" "$archive_dir/"; moved=1
   done
   [ "$moved" = 1 ] && log "이전 산출물 → $archive_dir"
+  record_parent_session
   TEST_RETRIES=0; STALE_COUNT=0; FAST_CHECK_RETRIES=0; RUN_STATE_LOADED=1   # --new: 새 피처의 누적 값은 0 이다
   write_state preflight RUNNING "" ""
 fi
@@ -1535,7 +1550,7 @@ if [ -f "$STATE" ]; then
   if [ "$hinted_status" = DONE ]; then
     [ -z "$REVIEW_RESOLUTION_INPUT" ] || { echo "[FAIL] --review-resolution: 이 피처는 이미 DONE 이다 — 대기 중인 리뷰 결정이 없다(아무것도 바꾸지 않았다)" >&2; exit 1; }
     if [ "$REAPPROVE" = 0 ]; then
-      log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; post_run_report_ensure; skill_reference_hint DONE ""; feature_result_block 0 DONE "" "이미 DONE"; exit 0
+      log "이미 DONE 상태. --new 로 새 피처를 시작하라."; done_approval_fingerprint_warn; report_terminal_usage; skill_reference_hint DONE ""; feature_result_block 0 DONE "" "이미 DONE"; exit 0
     fi
     reapprove_start; hinted=review
   elif [ "$hinted_status" = USER_ACCEPTED_UNAPPROVED ]; then
@@ -1549,7 +1564,7 @@ if [ -f "$STATE" ]; then
     else
       log "[WARN] 사용자 수용 기록이 지금 상태와 맞지 않는다: $ua_why — 이 상태로는 --apply-unapproved 가 거부된다. run-state 는 그대로(모델 0회)"
     fi
-    post_run_report_ensure
+    report_terminal_usage
     skill_reference_hint USER_ACCEPTED_UNAPPROVED ""; feature_result_block 0 USER_ACCEPTED_UNAPPROVED "" ""; exit 0
   elif [ "$REAPPROVE" = 1 ]; then
     reapprove_not_done_warn "$hinted_status"
@@ -1625,9 +1640,8 @@ user_acceptance_run() {
     || env_error "사용자 수용 기록($USER_ACCEPTANCE) 저장 실패 — 수용을 확정하지 않는다"
   STAGE=done
   write_state done USER_ACCEPTED_UNAPPROVED "" "$(user_acceptance_summary). DONE 아님 — 리뷰 승인 없이 사용자가 지금 코드를 수용했다. 원본 반영은 사용자 지시 뒤 feature-run.sh --feature ${FEATURE_ID:-<id>} --apply-unapproved --plan 부터. 커밋은 사용자 지시 시에만"
-  report_usage_on_exit
   log "USER_ACCEPTED_UNAPPROVED — $(user_acceptance_summary)"
-  post_run_report_ensure
+  report_terminal_usage
   skill_reference_hint USER_ACCEPTED_UNAPPROVED ""
   feature_result_block 0 USER_ACCEPTED_UNAPPROVED "" "$ua_detail"
   exit 0
@@ -2477,8 +2491,7 @@ while :; do
       [ "$anomaly_n" -eq 0 ] || log "[WARN] CLI 종료코드 불일치 복구 $anomaly_n 건 — $CLI_ANOMALY_LOG (raw exit code 는 usage.jsonl 에 그대로)"
       # [Added] 완료 보고: usage_summary 의 같은 숫자로 Claude 보고 비용 + 추정 비용(codex·claude native — API 표준 요금 환산) + 추정 불가 건수를 모두 적는다.
       # reported+estimated 는 실제 청구액이 아니다. interactive 오케스트레이터 자체 비용은 usage.jsonl 범위 밖이라 섞지 않는다. (중단 경로도 같은 함수)
-      report_usage_on_exit
-      post_run_report_ensure   # DONE 기록 뒤의 회고(모델 호출 0회) — 실패해도 경고만 남기고 DONE(exit 0)은 그대로다
+      report_terminal_usage   # DONE 기록 뒤의 수집·회고·비용 출력(모델 호출 0회, 실패해도 DONE 유지)
       log "DONE"
       skill_reference_hint DONE ""
       feature_result_block 0 DONE "" ""

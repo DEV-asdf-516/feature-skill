@@ -892,8 +892,8 @@ native_message_json() { # message-file out
 native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown]
   local cap rates usage chk est='{"estimated_cost_usd":null,"assumptions":null}' basis=null row pb=null pf
   cap="$(native_capture_file)"
-  usage="$(jq -c '.usage // {}' "$cap")" || usage='{}'
-  # 관측 판정(scripts/lib/telemetry.sh 의 claude_native_usage_check): 일부 요청의 usage 누락·필수 필드 누락·음수는 partial — 토큰·비용을 0 이나 부분 합으로 적지 않는다.
+  usage="$(jq -c '(.usage // {}) | del(.requests)' "$cap")" || usage='{}'
+  # 관측 판정(scripts/lib/telemetry.sh 의 claude_native_usage_check): 구형 집계 캡처의 불완전 사용량은 합산하지 않는다. 요청별 근거가 있는 캡처는 확인된 비용과 미확인 수를 분리한다.
   #   context_last_turn 은 이 판정과 따로 간다: 훅이 마지막 본 모델 호출의 usage 만으로 검증해 잰 값(capture.context_last_turn_source 가 있다)은
   #   비용 관측이 partial 이어도 그대로 남긴다 — 워커 세션 교체 판단의 실측값이라, 비용을 모른다고 같이 버리면 교체가 멈춘다. 출처는 context_source 에 적는다.
   #   출처 표식이 없는 캡처(옛 훅 — 누락 필드를 0 으로 읽어 계산했다)의 값은 판정이 transcript 일 때만 쓴다.
@@ -903,7 +903,10 @@ native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown
   #   unit_id·worker_generation 으로 적는다. 세대가 비었으면(저널을 읽지 못함) 두 키를 넣지 않는다. 다른 역할의 행에는 두 키가 없다.
   chk="$(claude_native_usage_check "$usage")" || chk='{"status":"unavailable","error":"USAGE_CHECK_FAILED","detail":"usage 판정 실패"}'
   # native subagent 는 비용을 보고하지 않는다 — 전사에서 읽은 토큰을 가격표(scripts/lib/telemetry.sh 의 claude_model_pricing)로 환산한다. 가격표에 없는 모델·환산할 수 없는 usage 는 unknown(0 달러 아님).
-  if [ "${7:-normal}" = unknown ]; then
+  if jq -e '(.usage.requests|type)=="array"' "$cap" >/dev/null 2>&1 && est="$(claude_native_detailed_cost "$cap")"; then
+    chk="$(jq -c '.check' <<< "$est")"
+    basis="\"$CLAUDE_PRICING_BASIS\""
+  elif [ "${7:-normal}" = unknown ]; then
     est="$(jq -nc --arg m "$(jq -c '.models_observed' "$cap" 2>/dev/null)" '{estimated_cost_usd:null, assumptions:["observed_model=ambiguous(\($m)) — cost withheld"]}')"
   elif rates="$(claude_model_pricing "$2")"; then
     est="$(claude_native_estimate_cost "$usage" "$rates")" || est='{"estimated_cost_usd":null,"assumptions":null}'
@@ -916,7 +919,7 @@ native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown
   row="$(jq -nc --slurpfile c "$cap" --argjson est "$est" --argjson chk "$chk" --argjson basis "$basis" --arg label "$3" --arg role "$1" --arg model "$2" --arg inv "$4" --argjson rc "$5" --arg st "$6" \
     --argjson v "${USAGE_SCHEMA_VERSION:-1}" --arg now "$(date '+%FT%T%z')" --arg req "$(native_request_field '.request_id')" \
     --arg unit "${NATIVE_USAGE_UNIT_ID:-}" --arg gen "${NATIVE_USAGE_WORKER_GENERATION:-}" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" --argjson pb "$pb" '
-    $c[0] as $c | (if $chk.status == "transcript" then ($c.usage // {}) else {} end) as $u
+    $c[0] as $c | ($est.usage // (if $chk.status == "transcript" then ($c.usage // {}) else {} end)) as $u
     | (if ($c.context_last_turn | type) != "number" then {tokens:null, source:null}
        elif ($c.context_last_turn_source | type) == "string" then {tokens:$c.context_last_turn, source:$c.context_last_turn_source}
        elif $chk.status == "transcript" then {tokens:$c.context_last_turn, source:"last_request_usage"}
@@ -938,6 +941,7 @@ native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown
         exit_code: $rc, success: ($rc == 0), usage_observation_status: $chk.status,
         usage_error: ([(if $st == "" then empty else $st end), ($chk.error // empty)] | if length == 0 then null else join("+") end),
         raw_log: $c.agent_transcript_path, source: "claude-native-transcript", prompt_bytes: $pb, recorded_at: $now }
+      + (if $est.breakdown != null then {usage_breakdown:$est.breakdown} else {} end)
       + (if $role == "WORKER" and $gen != "" then {unit_id: (if $unit == "" then null else $unit end), worker_generation: ($gen | tonumber)} else {} end)')" || return 1
   # 쓰기 측 중복 방지: 같은 invocation_id·같은 success 이고 관측 등급이 같거나 높은 행이 이미 있으면 다시 쓰지 않는다(소비 기록 전 중단 뒤 재실행 등).
   # success 가 다른 행(거부 행 ↔ 정상 행)은 막지 않는다. 읽지 못하는 줄은 무시한다.

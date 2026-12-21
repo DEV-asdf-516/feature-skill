@@ -201,7 +201,7 @@ for mode in none:USAGE_EVENTS_MISSING:unavailable plain:USAGE_EVENTS_CORRUPT:una
     || fail "E($mode): usage 판정 불가 invocation 이 unknown 행 1개(null 비용·토큰, $err/$obs)로 기록되지 않음: $(row WORKER)"
   [ "$(row REVIEWER | wc -l | tr -d ' ')" = 1 ] || fail "E($mode): 다른 역할의 행이 사라짐"
   [ "$(bash -c "source $LOADER; usage_summary" | jq -r '[.cost_unknown_invocations,.usage_unobserved_invocations]|@csv')" = '1,1' ] || fail "E($mode): 요약이 미관측 invocation 을 세지 않음"
-  grep -q '추정 불가 1건(사용량 미관측 1건' "$TMP/run.log" || fail "E($mode): DONE 보고에 미관측 건수가 없음"
+  grep -q '부분·미집계 1건(일부 금액 확인 0건' "$TMP/run.log" || fail "E($mode): DONE 보고에 미관측 건수가 없음"
 done
 pass "E: usage 이벤트 없음/깨짐/usage:{}/정상+깨진 줄 혼재 → WARN + unknown 행 1개(0달러 아님, 과소 집계 없음, plain 'tokens used' 미사용), 실행 성공, 같은 invocation 재실행 없음"
 
@@ -240,7 +240,7 @@ summary="$(bash -c "source $LOADER; usage_summary")"
 [ -f .agent-work/usage-summary.json ] && [ "$(jq -c '[.invocations,.reported_cost_usd,.estimated_cost_usd,.combined_cost_usd_estimate,.cost_unknown_invocations]' .agent-work/usage-summary.json)" = "$(printf '%s' "$summary" | jq -c '[.invocations,.reported_cost_usd,.estimated_cost_usd,.combined_cost_usd_estimate,.cost_unknown_invocations]')" ] \
   || fail "I: usage-summary.json 이 usage_summary 와 다름"
 line="$(grep '비용(usage_summary' "$TMP/run.log")" || fail "I: DONE 로그에 비용 보고 줄이 없음"
-case "$line" in *"Claude 보고 비용 \$0.25 (reported)"*"추정 비용(codex·claude native) \$0.0016 (API 표준 요금 기준 환산, estimated)"*"합계 추정 \$0.2516 (실제 청구액 아님)"*"추정 불가 0건(사용량 미관측 0건"*) ;; *) fail "I: 보고 줄의 숫자가 usage_summary 와 다름: $line";; esac
+case "$line" in *"Claude 보고 비용 \$0.25 (reported)"*"추정 비용(codex·claude native) \$0.0016 (API 표준 요금 기준 환산, estimated)"*"합계 추정 \$0.2516 (실제 청구액 아님)"*"부분·미집계 0건(일부 금액 확인 0건"*) ;; *) fail "I: 보고 줄의 숫자가 usage_summary 와 다름: $line";; esac
 case "$line" in *"claude=1건(reported \$0.25, estimated \$0"*"codex=1건(reported \$0, estimated \$0.0016"*) ;; *) fail "I: by_cli 분리 보고 없음: $line";; esac
 case "$line" in *"비용(usage_summary, 자식 호출 2건 — 메인 오케스트레이터 미관측)"*"중복 묶음 0행 / 실패 0건"*) ;; *) fail "I: 보고 줄에 자식 호출 범위·메인 미관측·중복·실패 건수가 없음: $line";; esac
 # 메인/자식 구분과 backend 별 num_turns: claude -p(num_turns 3, CLI 보고)와 codex exec(turn.completed 1)는 뜻이 달라 합치지 않는다

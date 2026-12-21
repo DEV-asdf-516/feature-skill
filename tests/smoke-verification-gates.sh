@@ -1183,6 +1183,7 @@ pass "D14: 손상된 usage.jsonl — 보고서 생성, 읽힌 줄만의 하한�
 # D16: 부모 오케스트레이터 블록(scripts/lib/parent-usage.sh) — 결속 세션·원장이 없으면 main_orchestrator 는 지금의 unobserved 객체 그대로이고
 #      기존 cost_summary 값은 변하지 않으며 parent(미관측)·optimization_settings·role_prompt_delivery 만 더해진다.
 #      원장(parent-usage.jsonl)에 이 피처의 행이 있으면 부모 블록이 채워지고 자식 합계는 그대로다(부모 비용을 자식 합계에 더하지 않는다).
+#      부모 귀속 요청의 보조 비용 일부가 미관측이면 partial 이고, 확인된 보조 비용만 부모의 알려진 합계에 들어간다.
 reset_tree
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "D16: DONE 기대(exit $rc, $(status)/$(reason))"
@@ -1214,10 +1215,15 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "D16: 원장 있는 실행이 DONE 이 아님(exit $rc, $(status)/$(reason))"
 [ "$(grep -c . .agent-work/parent-usage.jsonl)" -eq 2 ] || fail "D16: 결속 세션이 없는데 수집이 원장에 행을 더함"
 jq -e --slurpfile n "$TMP/report.no-parent" --slurpfile s .agent-work/usage-summary.json '.cost_summary as $c | $n[0].cost_summary as $o
-  | $c.main_orchestrator.status == "observed" and $c.main_orchestrator == $s[0].main_orchestrator
+  | $c.main_orchestrator.status == "partial" and $c.main_orchestrator == $s[0].main_orchestrator
   and $c.main_orchestrator.attributed.requests == 1 and ($c.main_orchestrator.attributed.estimated_cost_usd * 1000000 | round) == 640
-  and $c.main_orchestrator.shared.requests == 1 and $c.main_orchestrator.unobserved_sessions.sessions == 0
-  and $c.parent.status == "observed" and $c.parent.metrics.requests == 2 and $c.parent.metrics.dispatches == 1
+  and ($c.main_orchestrator.attributed.total_estimated_cost_usd * 1000000 | round) == 690
+  and $c.main_orchestrator.attributed.cost_unknown_requests == 0
+  and $c.main_orchestrator.attributed.cost_unknown_requests_including_auxiliary == 1
+  and ($c.main_orchestrator.attributed.auxiliary | .iterations == 2 and (.estimated_cost_usd * 1000000 | round) == 50 and .cost_unknown_iterations == 1)
+  and $c.main_orchestrator.shared.requests == 1 and ($c.main_orchestrator.shared.total_estimated_cost_usd * 1000000 | round) == 640
+  and $c.main_orchestrator.unobserved_sessions.sessions == 0
+  and $c.parent.status == "partial" and $c.parent.metrics.requests == 2 and $c.parent.metrics.dispatches == 1
   and $c.observed == $o.observed and $c.by_role == $o.by_role and $c.model_invocations_total == $o.model_invocations_total
   and $s[0].invocations == $o.observed.invocations
   and (($c.combined_known_cost_usd_estimate - $c.observed.combined_cost_usd_estimate) * 1000000 | round) == 690
@@ -1225,7 +1231,7 @@ jq -e --slurpfile n "$TMP/report.no-parent" --slurpfile s .agent-work/usage-summ
   and (.optimization_settings.compaction.policy_status | type) == "object" and (.optimization_settings.compaction.policy_status | has("claude_version") and has("status_lines") and (.claude_version == "unobserved") and (.status_lines | length) > 0)
   and (.source_parent_usage | test("^[0-9a-f]{64}$"))' "$REPORT" >/dev/null \
   || fail "D16: 원장 있는 보고서의 부모 블록·자식 합계 불일치: $(jq -c '.cost_summary | {main_orchestrator, parent: (.parent | {status, metrics: (.metrics | {requests, dispatches})}), combined_known_cost_usd_estimate, observed}' "$REPORT")"
-grep -q '메인 오케스트레이터 귀속 추정 \$0.0006(요청 1건, observed' "$TMP/run.log" || fail "D16: 비용 줄에 부모 귀속 추정이 없음: $(grep '비용(usage_summary' "$TMP/run.log")"
+grep -qF '메인 오케스트레이터 귀속 추정 $0.0007(요청 1건, partial · 부분 집계' "$TMP/run.log" || fail "D16: 비용 줄에 부모 귀속 추정이 없음: $(grep '비용(usage_summary' "$TMP/run.log")"
 # 이미 만든 보고서를 재사용해도 부모 관측은 현재 원장 기준이다 — 원장이 그대로면 보고서를 다시 쓰지 않고, 늦게 관측된 부모 요청(새 행)이 생기면 다시 만든다
 cp "$REPORT" "$TMP/report.parent-1"
 rc="$(run_runner)"

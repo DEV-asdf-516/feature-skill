@@ -120,7 +120,7 @@ project_registrations() { # project → stdout: 빠지거나 다른 등록마다
 _project_hook_capabilities() { # project template-dir → stdout: 빠진 표식마다 JSON 한 줄 {file, message, entries:null}
   local name want have file line
   for name in $(cd "$2" && ls *.sh 2>/dev/null); do
-    case "$(_project_templates | awk -v n="$name" '$1 == n { print $2 }')" in .claude/hooks/*) ;; *) continue ;; esac
+    case "$(_project_templates "$2" | awk -v n="$name" '$1 == n { print $2 }')" in .claude/hooks/*) ;; *) continue ;; esac
     want="$(grep -E '^# feature-skill-capability: ' "$2/$name" || true)"; [ -n "$want" ] || continue
     file="$1/.claude/hooks/$name"
     # 설정은 이 경로를 그대로 실행한다 — 없거나 실행 권한이 없으면 등록이 맞아도 훅이 돌지 않는다(그 기능의 승인 경계가 없다)
@@ -205,9 +205,12 @@ _project_expected_definitions() { # project version-dir out-dir → out-dir 에 
 }
 
 # ---------- init ----------
-_project_templates() { # → stdout: init 이 만드는 파일마다 "<템플릿 이름> <프로젝트 경로> <권한>". 설정 파일이 마지막이다 — 그 파일이 생긴 때 등록이 끝난다
+_project_templates() { # template-dir → stdout: init 이 만드는 파일마다 "<템플릿 이름> <프로젝트 경로> <권한>". 설정 파일이 마지막이다 — 그 파일이 생긴 때 등록이 끝난다
   local path
   for path in $PROJECT_DELEGATORS; do printf 'delegator.sh %s 755\n' "$path"; done
+  if [ -f "$1/feature_watch_question.sh" ]; then
+    printf '%s\n' 'feature_watch_question.sh .claude/hooks/feature_watch_question.sh 755'
+  fi
   printf '%s\n' 'inject_conventions.sh .claude/hooks/inject_conventions.sh 755' 'pre_bash_guard.sh .claude/hooks/pre_bash_guard.sh 755' 'core_rules.md .claude/hooks/core_rules.md 644' \
     'settings.json .claude/settings.json 644' 'worker_guard.sh .codex/hooks/worker_guard.sh 755' 'hooks.json .codex/hooks.json 644' "config.sh $PROJECT_CONFIG 644"
 }
@@ -316,7 +319,7 @@ project_init() { # [--plan] [--replace-modified] [project] — 프로젝트를 �
       outside+=("$project/$path")   # 링크를 지나 프로젝트 밖(다른 프로젝트와 함께 쓰는 폴더일 수 있다) — 바꾸지 않는다
     elif [ -e "$project/$path" ] || [ -L "$project/$path" ]; then keep+=("$project/$path")
     else _project_check_inside "$project" "$path"; create+=("$name $path $mode"); fi
-  done < <(_project_templates)
+  done < <(_project_templates "$version/templates/project")
   _project_check_inside "$project" .claude/agents/definition.md
   grep -qE "$PROJECT_IGNORE_RE" "$project/.gitignore" 2>/dev/null || gitignore=1
 

@@ -341,7 +341,7 @@ _migrate_new_files() { # project version-dir 원본-설정 → stdout: 놓을 �
       case "$3" in "$1/$MIGRATE_OLD_CONFIG") source="$3" ;; "$2"/*) ;; *) continue ;; esac
     fi
     ! _migrate_gone "$1" "$path" || printf '%s\t%s\t%s\n' "$source" "$path" "$mode"
-  done < <(_project_templates)
+  done < <(_project_templates "$2/templates/project")
   for path in $MIGRATE_ENTRIES; do
     _migrate_exists "$1/$path" && _migrate_gone "$1" "$path" && printf '%s\t%s\t%s\n' "$2/templates/project/script-entry.sh" "$path" 755
   done
@@ -374,7 +374,7 @@ _migrate_print_plan() { # project version-dir archive
   while IFS=$'\t' read -r _ path _; do echo "  만든다: $1/$path"; done < "$MIGRATE_TMP/new"
   grep -qE "$PROJECT_IGNORE_RE" "$1/.gitignore" 2>/dev/null || echo "  한 줄 더한다(.agent-work/): $1/.gitignore"
   while IFS=$'\t' read -r class path; do [ "$class" != user ] || echo "  그대로 둔다: $1/$path"; done < "$MIGRATE_TMP/classes"
-  while read -r _ path _; do _migrate_gone "$1" "$path" || echo "  그대로 둔다: $1/$path"; done < <(_project_templates)
+  while read -r _ path _; do _migrate_gone "$1" "$path" || echo "  그대로 둔다: $1/$path"; done < <(_project_templates "$2/templates/project")
 }
 
 # ---------- 저널 ----------

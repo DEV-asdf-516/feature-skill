@@ -121,7 +121,7 @@ expect_uncertain() { # label mode rc
   [ "$(jq -r 'select(.role=="WORKER") | [.cost_kind,.cost_usd,.estimated_cost_usd,.tokens_total,.success,(.usage_observation_status|type),(.usage_error|type),(.raw_log|endswith(".stream.jsonl"))]|@csv' .agent-work/usage.jsonl 2>/dev/null)" = '"unknown",,,,false,"string","string",true' ] \
     || fail "$label: 실패 invocation 의 usage unknown 행이 없거나 필드 불일치: $(jq -c 'select(.role=="WORKER")' .agent-work/usage.jsonl 2>/dev/null)"
   [ "$(jq -r 'select(.role=="WORKER") | .invocation_id' .agent-work/usage.jsonl)" = "$(jq -r '.invocation_id' .agent-work/worker-outcome.guard.json)" ] || fail "$label: usage 행과 가드의 invocation_id 가 다름"
-  grep -q '비용(usage_summary.*추정 불가 1건(사용량 미관측 1건' "$TMP/run.log" || fail "$label: 중단(NEED_USER) 경로에 비용 보고 줄이 없거나 unknown 1건이 아님: $(grep '비용(' "$TMP/run.log")"
+  grep -q '비용(usage_summary.*부분·미집계 1건(일부 금액 확인 0건' "$TMP/run.log" || fail "$label: 중단(NEED_USER) 경로에 비용 보고 줄이 없거나 unknown 1건이 아님: $(grep '비용(' "$TMP/run.log")"
   # 재실행: 워커 0회(자동 재호출 없음) — 사용자가 호출 전 tree 로 복구한 뒤에만 재호출
   rc="$(FAKE_STREAM_MODE=one run_runner)"
   [ "$(reason)" = WORKER_OUTCOME_UNCERTAIN ] && [ ! -s "$MOCK_LOG" ] || fail "$label(재실행): 복구 전인데 모델이 호출됨: $(paste -sd'|' "$MOCK_LOG")"

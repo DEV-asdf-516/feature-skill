@@ -152,21 +152,20 @@ PARENT_USAGE_PARSE_JQ='
     | .compactions += (if $r.type == "system" and $r.subtype == "compact_boundary" then
                          [($r.compactMetadata | objects) // {} | {trigger: (.trigger // null), pre_tokens: (.preTokens // null), post_tokens: (.postTokens // null)}]
                        else [] end);
-  def side_proj: {type: (.type // null), model: (.model // null),
-                  input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens,
-                  w5: ((.cache_creation | objects | .ephemeral_5m_input_tokens) // null), w1: ((.cache_creation | objects | .ephemeral_1h_input_tokens) // null),
-                  speed: (.speed // null), service_tier: (.service_tier // null), inference_geo: (.inference_geo // null)};
   def ctx3: if ([.input_tokens, .cache_read_input_tokens, .cache_creation_input_tokens] | all(nnum))
             then [.input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens] else [] end;
   def epoch_of: try (sub("\\.[0-9]+"; "") | fromdateiso8601) catch null;
   reduce inputs as $line (
-    {order: [], req: {}, pend: empty_span, st: {lines: 0, unparsable_lines: 0, trailing_unparsable_lines: 0, sidechain_records: 0, synthetic_records: 0, unidentified_records: 0}};
+    {order: [], req: {}, pend: empty_span, st: {lines: 0, unparsable_lines: 0, trailing_unparsable_lines: 0, sidechain_records: 0, foreign_session_records: 0, synthetic_records: 0, unidentified_records: 0}};
     .st.lines += 1
     | ($line | try fromjson catch null) as $r
     | if ($line | test("\\S") | not) then .
       else .st.trailing_unparsable_lines = (if ($r | type) == "object" then 0 else .st.trailing_unparsable_lines + 1 end) end
     | if ($r | type) != "object" then (if ($line | test("\\S")) then .st.unparsable_lines += 1 else . end)
       elif $r.isSidechain == true then .st.sidechain_records += 1
+      # The bound path may be an alias, but its explicit session IDs may not.
+      # Filter before deduplication AND evidence absorption; legacy rows may omit the ID.
+      elif $r.sessionId != null and $r.sessionId != "" and $r.sessionId != $sid then .st.foreign_session_records += 1
       elif $r.type == "assistant" then
         (($r.message | objects) // {}) as $m
         | if ($m.model // "") == "<synthetic>" or $r.isApiErrorMessage == true then .st.synthetic_records += 1
@@ -193,21 +192,17 @@ PARENT_USAGE_PARSE_JQ='
   | ($S.order[] as $id | $S.req[$id] as $q
      | ($q.usage | type == "object") as $uo
      | (if $uo then $q.usage else {} end) as $u
-     | ([$u.input_tokens, $u.cache_read_input_tokens, $u.cache_creation_input_tokens, $u.output_tokens] | all(nnum)) as $full
      | $u.iterations as $it
      | (if ($uo | not) then []
         elif $it == null or $it == [] then ($u | ctx3)
         elif ($it | type) != "array" then []
         else [$it[] | objects | select(.type == "message") | ctx3[]] end) as $calls
-     | [$it | arrays | .[] | objects | select(.type == "message")] as $msgs
-     | [$it | arrays | .[] | objects | select(.type != "message")] as $sides
-     | (($msgs | length) > 0 and $full
-        and ([($msgs | map(.input_tokens | numbers) | add // 0), ($msgs | map(.cache_read_input_tokens | numbers) | add // 0),
-              ($msgs | map(.cache_creation_input_tokens | numbers) | add // 0), ($msgs | map(.output_tokens | numbers) | add // 0)]
-             != [$u.input_tokens, $u.cache_read_input_tokens, $u.cache_creation_input_tokens, $u.output_tokens])) as $mismatch
+     | claude_usage_parts($q.model; $q.usage) as $parts
+     | ($parts | map(select(.kind == "main")) | first
+        | if .error == "USAGE_ITERATIONS_CONFLICT" then .error = "USAGE_ITERATION_MISMATCH" else . end) as $main
      | (if ($uo | not) then {s: "unavailable", e: "USAGE_UNAVAILABLE"}
-        elif ($full | not) then {s: "partial", e: "USAGE_FIELDS_INCOMPLETE"}
-        elif $mismatch then {s: "partial", e: "USAGE_ITERATION_MISMATCH"}
+        elif (["USAGE_FIELDS_INCOMPLETE", "USAGE_ITERATION_MISMATCH", "USAGE_ITERATIONS_INVALID"] | index($main.error)) != null
+          then {s: "partial", e: $main.error}
         else {s: "transcript", e: null} end) as $obs
      | $q.tools as $tools
      | ([$tools[].cls] | unique) as $cls
@@ -224,8 +219,8 @@ PARENT_USAGE_PARSE_JQ='
         input_uncached: ($u.input_tokens | if nnum then . else null end),
         cache_read: ($u.cache_read_input_tokens | if nnum then . else null end),
         cache_write: ($u.cache_creation_input_tokens | if nnum then . else null end),
-        cache_write_5m: (($u.cache_creation | objects | .ephemeral_5m_input_tokens) // null),
-        cache_write_1h: (($u.cache_creation | objects | .ephemeral_1h_input_tokens) // null),
+        cache_write_5m: $main.w5,
+        cache_write_1h: $main.w1,
         output: $out,
         context_calls: $calls, context: $ctx,
         cost_usd: null,
@@ -246,13 +241,8 @@ PARENT_USAGE_PARSE_JQ='
         large_context_short_output: ($ctx != null and $out != null and $ctx >= $large and $out <= $short),
         compactions: $q.span.compactions,
         reference_reads: [$tools[].ref | strings],
-        _main: (if $full then {input_tokens: $u.input_tokens, cache_read_input_tokens: $u.cache_read_input_tokens,
-                               cache_creation_input_tokens: $u.cache_creation_input_tokens, output_tokens: $u.output_tokens,
-                               w5: (($u.cache_creation | objects | .ephemeral_5m_input_tokens) // null),
-                               w1: (($u.cache_creation | objects | .ephemeral_1h_input_tokens) // null),
-                               speed: ($u.speed // null), service_tier: ($u.service_tier // null), inference_geo: ($u.inference_geo // null)}
-                else null end),
-        _sides: [$sides[] | side_proj]}),
+        _main: $main,
+        _sides: [$parts[] | select(.kind != "main")]}),
     {parse_stats: ($S.st + {requests: ($S.order | length)})}'
 
 # 가격 패스 — 행마다 본 요청과 보조 호출(side iteration)을 따로 환산한다. $prices = {model: 가격 JSON}(claude_model_pricing 출력).
@@ -261,11 +251,12 @@ PARENT_USAGE_PRICE_JQ='
   def nnum: type == "number" and . >= 0;
   def price($p):
     if . == null then {kind: "unknown", err: "USAGE_FIELDS_INCOMPLETE", cost: null}
+    elif .error != null then {kind: "unknown", err: .error, cost: null}
     elif ([.input_tokens, .cache_read_input_tokens, .cache_creation_input_tokens, .output_tokens] | all(nnum) | not) then {kind: "unknown", err: "USAGE_FIELDS_INCOMPLETE", cost: null}
     elif $p == null then {kind: "unknown", err: "PRICING_MODEL_UNKNOWN", cost: null}
     elif ((.w5 // 0) + (.w1 // 0)) != .cache_creation_input_tokens then {kind: "unknown", err: "CACHE_TTL_SPLIT_MISSING", cost: null}
-    elif (.service_tier // "standard") != "standard" then {kind: "unknown", err: "SERVICE_TIER_UNPRICED", cost: null}
-    elif .speed == "fast" then {kind: "unknown", err: "SPEED_FAST", cost: null}
+    elif (.service_tier // "standard") != "standard" and .service_tier != "unreported" then {kind: "unknown", err: "SERVICE_TIER_UNPRICED", cost: null}
+    elif (.speed // "standard") != "standard" and .speed != "unreported" then {kind: "unknown", err: "SPEED_FAST", cost: null}
     elif .inference_geo == "us" then {kind: "unknown", err: "INFERENCE_GEO_US", cost: null}
     else {kind: "estimated", err: null,
           cost: ((.input_tokens * $p.input + .cache_read_input_tokens * $p.cache_read + (.w5 // 0) * $p.cache_write_5m
@@ -275,22 +266,28 @@ PARENT_USAGE_PRICE_JQ='
     . as $m
     | (if $m.usage_observation_status == "transcript" then ($m._main | price($prices[$m.model // ""] // null)) else {kind: "unknown", err: $m.usage_error, cost: null} end) as $c
     | $m._main as $mu
-    | [$m._sides[] | . as $s | ($s | price($prices[$s.model // ""] // null)) + {model: $s.model, type: $s.type,
-         input: $s.input_tokens, cache_read: $s.cache_read_input_tokens, cache_write: $s.cache_creation_input_tokens, output: $s.output_tokens}] as $side
+    | [$m._sides[] | . as $s | ($s | price($prices[$s.model // ""] // null)) +
+         {model: $s.model, advisor: ($s.kind == "advisor"), input: $s.input_tokens, cache_read: $s.cache_read_input_tokens,
+          cache_write: $s.cache_creation_input_tokens, output: $s.output_tokens}] as $side
     | del(._main, ._sides)
     | .estimated_cost_usd = $c.cost
     | .cost_kind = $c.kind
     | .usage_error = (.usage_error // $c.err)
     | .pricing_basis = (if $c.kind == "estimated" then $basis else null end)
     | .pricing_assumptions = (["API 표준 요금 환산 추정치(구독 사용량·실제 청구액 아님)"]
-        + (if $c.kind == "estimated" and ($mu.speed == null) then ["speed 미보고 요청은 standard 로 가정"] else [] end)
-        + (if $c.kind == "estimated" and ($mu.inference_geo == null) then ["inference_geo 미보고 요청은 표준 요금(US 전용 아님)으로 가정"] else [] end))
-    | .side_iterations = {count: ($side | length), models: ([$side[].model | strings] | unique),
-        input_uncached: ($side | map(.input | numbers) | add // 0), cache_read: ($side | map(.cache_read | numbers) | add // 0),
-        cache_write: ($side | map(.cache_write | numbers) | add // 0), output: ($side | map(.output | numbers) | add // 0),
+        + (if $c.kind == "estimated" and ($mu.speed == null or $mu.speed == "unreported") then ["speed 미보고 요청은 standard 로 가정"] else [] end)
+        + (if $c.kind == "estimated" and ($mu.inference_geo == null or $mu.inference_geo == "unreported") then ["inference_geo 미보고 요청은 표준 요금(US 전용 아님)으로 가정"] else [] end))
+    | .side_iterations = {count: ($side | length), advisor_count: ($side | map(select(.advisor)) | length), models: ([$side[].model | strings] | unique),
+        input_uncached: ($side | map(.input | select(nnum)) | add // 0), cache_read: ($side | map(.cache_read | select(nnum)) | add // 0),
+        cache_write: ($side | map(.cache_write | select(nnum)) | add // 0), output: ($side | map(.output | select(nnum)) | add // 0),
         estimated_cost_usd: (if ($side | length) == 0 then 0 else ($side | map(.cost | numbers) | add // 0) end),
         cost_unknown_iterations: ($side | map(select(.kind != "estimated")) | length),
-        unknown_reasons: ([$side[] | select(.kind != "estimated") | .err] | unique)}
+        unknown_reasons: ([$side[] | select(.kind != "estimated") | .err] | unique),
+        by_model: ([$side[] | select(.model != null)] | group_by(.model) | map({
+          key: .[0].model,
+          value: {advisor_iterations: (map(select(.advisor)) | length), estimated_cost_usd: (map(.cost | numbers) | add),
+                  cost_unknown_iterations: (map(select(.kind != "estimated")) | length)}
+        }) | from_entries)}
     | ._sha_input = ([.model, .effort, .speed, .service_tier, .inference_geo, .request_at, .input_uncached, .cache_read, .cache_write, .cache_write_5m, .cache_write_1h, .output, .context_calls,
                       .usage_observation_status, .usage_error, .cost_kind, .estimated_cost_usd, .pricing_basis, .pricing_assumptions, .side_iterations,
                       .emitted_tool_use_ids, .consumed_tool_use_ids, .envelope_ids, .compactions, .attribution, .purpose, .stage] | tojson)
@@ -301,9 +298,9 @@ _parent_usage_build() { # transcript session_id feature_map_file out_dir
   local tp="$1" sid="$2" fm="$3" out="$4" m p prices='{}' now n
   [ -r "$tp" ] || return 1
   now="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  jq -nRc --slurpfile fmv "$fm" --arg sid "$sid" --arg tp "$tp" --arg now "$now" --argjson ver "$PARENT_USAGE_SCHEMA_VERSION" \
+  jq -L "$(dirname "${BASH_SOURCE[0]}")" -nRc --slurpfile fmv "$fm" --arg sid "$sid" --arg tp "$tp" --arg now "$now" --argjson ver "$PARENT_USAGE_SCHEMA_VERSION" \
     --argjson large "${PARENT_LARGE_CONTEXT_TOKENS:-200000}" --argjson short "${PARENT_SHORT_OUTPUT_TOKENS:-500}" \
-    '$fmv[0] as $fm | '"$PARENT_USAGE_PARSE_JQ" < "$tp" > "$out/parsed.jsonl" || return 1
+    'include "claude-usage"; $fmv[0] as $fm | '"$PARENT_USAGE_PARSE_JQ" < "$tp" > "$out/parsed.jsonl" || return 1
   jq -c 'select(.parse_stats != null) | .parse_stats' "$out/parsed.jsonl" > "$out/stats.json" || return 1
   while IFS= read -r m; do
     [ -n "$m" ] || continue
@@ -441,16 +438,28 @@ parent_usage_collect() {
 PARENT_USAGE_AGG_JQ='
   def num: if type == "number" then . else 0 end;
   def pct($p): sort | if length == 0 then null else .[([((length * $p) | ceil) - 1, 0] | max)] end;
+  def cost_gap: .cost_kind != "estimated" or (.side_iterations.cost_unknown_iterations // 0) > 0;
   def blk: {requests: length,
             input_uncached: (map(.input_uncached | num) | add // 0), cache_read: (map(.cache_read | num) | add // 0),
             cache_write: (map(.cache_write | num) | add // 0), output: (map(.output | num) | add // 0),
             estimated_cost_usd: (map(.estimated_cost_usd | num) | add // 0),
             total_estimated_cost_usd: ((map(.estimated_cost_usd | num) | add // 0) + (map(.side_iterations.estimated_cost_usd | num) | add // 0)),
             cost_unknown_requests: (map(select(.cost_kind != "estimated")) | length),
+            known_cost_requests: (map(select(.cost_kind == "estimated"
+               or (.side_iterations.count // 0) > (.side_iterations.cost_unknown_iterations // 0))) | length),
+            cost_unknown_requests_including_auxiliary: (map(select(cost_gap)) | length),
             usage_unobserved_requests: (map(select(.usage_observation_status != "transcript")) | length),
             auxiliary: {iterations: (map(.side_iterations.count | num) | add // 0),
+                        advisor_iterations: (map(.side_iterations.advisor_count | num) | add // 0),
                         estimated_cost_usd: (map(.side_iterations.estimated_cost_usd | num) | add // 0),
-                        cost_unknown_iterations: (map(.side_iterations.cost_unknown_iterations | num) | add // 0)}};
+                        cost_unknown_iterations: (map(.side_iterations.cost_unknown_iterations | num) | add // 0),
+                        unknown_reasons: ([.[].side_iterations.unknown_reasons[]?] | unique),
+                        by_model: ([.[].side_iterations.by_model | objects | to_entries[]] | group_by(.key) | map({
+                          key: .[0].key,
+                          value: {advisor_iterations: (map(.value.advisor_iterations | num) | add // 0),
+                                  estimated_cost_usd: (map(.value.estimated_cost_usd | numbers) | add),
+                                  cost_unknown_iterations: (map(.value.cost_unknown_iterations | num) | add // 0)}
+                        }) | from_entries)}};
   def cost_blk: {requests: length, estimated_cost_usd: (map(.estimated_cost_usd | num) | add // 0), cost_unknown_requests: (map(select(.cost_kind != "estimated")) | length)};
   def ordered: sort_by([(.request_at // ""), (.request_index // 0)]);
   def session_view:
@@ -521,10 +530,10 @@ _parent_usage_aggregate() { # feature_id rows_file bound_file hooks_json source_
     | ([$rows[].observed_at | strings] | max) as $obs_at
     | {feature_id: $fid, source: $source, observed_at: $obs_at,
        status: (if $attributable == 0 then "unobserved"
-                elif ($unobs | length) > 0 or ($win | any(.cost_kind != "estimated" or .usage_observation_status != "transcript")) then "partial"
+                elif ($unobs | length) > 0 or ($win | any(cost_gap or .usage_observation_status != "transcript")) then "partial"
                 else "observed" end),
        main_orchestrator: (if $attributable == 0 then null else
-         {status: (if ($unobs | length) > 0 or ($win | any(.cost_kind != "estimated" or .usage_observation_status != "transcript")) then "partial" else "observed" end),
+         {status: (if ($unobs | length) > 0 or ($win | any(cost_gap or .usage_observation_status != "transcript")) then "partial" else "observed" end),
           source: $source, observed_at: $obs_at,
           attributed: ($fv.attributed | blk), shared: ($fv.shared | blk), unattributed_in_window: ($fv.unattributed_in_window | blk),
           unobserved_sessions: {sessions: ($unobs | length), session_ids: [$unobs[].session_id], reasons: [$unobs[].reason] | unique},
@@ -575,10 +584,18 @@ parent_usage_cost_report() { # worktree feature_id [json] [archive] — 4번째 
   fi
   jq -rn --arg fid "$fid" --argjson c "$child" --argjson p "$parent" '
     def money: if . == null then "n/a" else ("$" + (. * 10000 | round / 10000 | tostring)) end;
-    def b: "\(.requests)건 \(.estimated_cost_usd | money)(추정 불가 \(.cost_unknown_requests)건) + 보조 호출 \(.auxiliary.estimated_cost_usd | money)(추정 불가 \(.auxiliary.cost_unknown_iterations)건)";
+    def observed($count; $amount): if ($count // 0)>0 then ($amount|money) else "미확인" end;
+    def b:
+      (if .requests == 0 then "요청 없음"
+       elif .requests == .cost_unknown_requests then "미확인"
+       else (.estimated_cost_usd | money) end) as $main
+      | (if .auxiliary.iterations == 0 then "호출 없음"
+         elif .auxiliary.iterations == .auxiliary.cost_unknown_iterations then "미확인"
+         else (.auxiliary.estimated_cost_usd | money) end) as $aux
+      | "\(.requests)건 \($main)(본 요청 추정 불가 \(.cost_unknown_requests)건) + 보조 호출 \($aux)(추정 불가 \(.auxiliary.cost_unknown_iterations)건)";
     "[COST REPORT] feature \($fid) — 읽기 전용(모델·훅·락·파일 쓰기 없음), 모든 금액은 API 표준 요금 환산 추정치(실제 청구액 아님)",
     (if $c == {} then "자식 호출: usage.jsonl 없음(미관측)"
-     else "자식 호출 \($c.invocations)건: reported \($c.reported_cost_usd | money) / estimated \($c.estimated_cost_usd | money) / 합계 추정 \($c.combined_cost_usd_estimate | money) / 추정 불가 \($c.cost_unknown_invocations)건" end),
+     else "자식 호출 \($c.invocations)건: reported \(observed($c.reported_observed_invocations; $c.reported_cost_usd)) / estimated \(observed($c.estimated_observed_invocations; $c.estimated_cost_usd)) / 합계 추정 \(observed($c.reported_observed_invocations + $c.estimated_observed_invocations; $c.combined_cost_usd_estimate)) / 부분·미집계 \($c.incomplete_invocations)건(일부 금액 확인 \($c.partial_cost_invocations)건)" end),
     (if $p.main_orchestrator == null then "부모 오케스트레이터: 미관측(귀속 가능한 요청 없음 — 0 달러 아님) / 결속 세션 중 미관측 \($p.unobserved_sessions | length)개"
      else ($p.main_orchestrator as $m
        | "부모 오케스트레이터(\($m.status)): 귀속 \($m.attributed | b) / 공유 \($m.shared | b) / 창 안 미귀속 \($m.unattributed_in_window | b) / 미관측 세션 \($m.unobserved_sessions.sessions)개") end),
@@ -589,7 +606,7 @@ parent_usage_cost_report() { # worktree feature_id [json] [archive] — 4번째 
 
 # parent-usage.sh analyze — 주어진 전사를 읽기 전용으로 분석한다(아무것도 쓰지 않는다). 귀속은 주어진 worktree 의 증거만 쓴다.
 parent_usage_analyze() { # [--worktree <dir>]... <transcript.jsonl>...
-  local wts=() trs=() tmp t sid i=0 f fid rc=0
+  local wts=() trs=() tmp t sid ids i=0 f fid rc=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --worktree) [ -n "${2:-}" ] || { echo "[parent-usage] --worktree 에 경로가 없다" >&2; return 2; }; wts+=("${2%/}"); shift ;;
@@ -603,6 +620,13 @@ parent_usage_analyze() { # [--worktree <dir>]... <transcript.jsonl>...
   : > "$tmp/rows.jsonl"; : > "$tmp/sessions.jsonl"
   for t in "${trs[@]}"; do
     i=$((i + 1)); sid="$(basename "$t" .jsonl)"; mkdir -p "$tmp/s$i"
+    # Offline exports may have a friendly filename instead of the actual session UUID.
+    # Only resolve such aliases on a single explicit parent assistant session.
+    if [ -r "$t" ] && [[ ! "$sid" =~ ^[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}$ ]]; then
+      ids="$(jq -nRr 'reduce (inputs | fromjson? | objects | select(.isSidechain != true and .type == "assistant") | .sessionId | strings | select(length > 0)) as $id
+        ([]; if length > 1 or index($id) != null then . else . + [$id] end) | if length == 1 then .[0] else empty end' < "$t")"
+      [ -z "$ids" ] || sid="$ids"
+    fi
     if [ -r "$t" ] && _parent_usage_build "$t" "$sid" "$tmp/fm.json" "$tmp/s$i" 2>/dev/null; then
       cat "$tmp/s$i/rows.jsonl" >> "$tmp/rows.jsonl"
       jq -nc --arg sid "$sid" --arg tp "$t" --slurpfile st "$tmp/s$i/stats.json" '{session_id: $sid, transcript_path: $tp, transcript_exists: true, sources: ["analyze"], status: "observed", parse_stats: ($st[0] // null), unobserved_reason: null}' >> "$tmp/sessions.jsonl"

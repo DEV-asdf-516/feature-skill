@@ -122,6 +122,73 @@ claude_native_estimate_cost() {
                               + (if ($geo | index("unreported")) != null then " / inference_geo 미보고 요청은 표준 요금(US 전용 아님)으로 가정" else "" end))} end
       end'
 }
+# Detailed captures carry last-per-request counters only. Price components independently.
+claude_native_detailed_cost() { # capture-file
+  local cap="$1" m rate rates script_lib
+  script_lib="$(dirname "$BASH_SOURCE")"
+  rates="$(
+    while IFS= read -r m; do
+      if rate="$(claude_model_pricing "$m")"; then
+        jq -nc --arg model "$m" --argjson rate "$rate" '{key:$model,value:$rate}'
+      fi
+    done < <(jq -r '[.usage.requests[] | (.model, (.usage.iterations | arrays | .[] | objects | .model)) | strings] | unique[]' "$cap")
+  )"
+  jq -c -L "$script_lib" --arg rates "$rates" '
+    include "claude-usage";
+    def sumcost: map(.cost | numbers) | add;
+    def sumtok($parts;$f): [$parts[] | .[$f] | numbers] | add;
+    def toks($rows): {input:sumtok($rows;"input_tokens"),output:sumtok($rows;"output_tokens"),
+      cache_read:sumtok($rows;"cache_read_input_tokens"),cache_write:sumtok($rows;"cache_creation_input_tokens")};
+    def cost_errors: [.[].error | strings] | sort | group_by(.) | map({key:.[0],value:length}) | from_entries;
+    ($rates | [splits("\n") | fromjson?] | from_entries) as $rates
+    | .usage as $u
+    | ([$u.requests[] | claude_usage_parts(.model; .usage)[]]
+      + [range(0; ($u.usage_unidentified_records // 0)) | cpart("unknown";null;{};null;"USAGE_REQUEST_ID_MISSING")]) as $parts
+    | [$parts[] | . as $p | $rates[$p.model // ""] as $r
+      | (.error // (if $r==null then "PRICING_MODEL_UNREGISTERED"
+           elif (.speed!="standard" and .speed!="unreported") then "PRICING_SPEED_UNSUPPORTED"
+           elif .inference_geo=="us" then "PRICING_GEO_UNSUPPORTED"
+           elif (.service_tier!="standard" and .service_tier!="default" and .service_tier!="unreported") then "PRICING_SERVICE_TIER_UNSUPPORTED"
+           else null end)) as $err
+      | . + {error:$err, cost:(if $err!=null then null else
+          (($p.input_tokens*$r.input + $p.output_tokens*$r.output
+            + $p.cache_read_input_tokens*$r.cache_read + $p.w5*$r.cache_write_5m + $p.w1*$r.cache_write_1h)/1000000) end)}] as $priced
+    | [$priced[] | select(.kind=="main")] as $main
+    | (any($priced[]; . as $p | any(cfields[]; $p[.] | ctok))) as $seen_token
+    | ($priced | cost_errors) as $reasons
+    | ($priced | map(select(.cost==null)) | length) as $unknown
+    | {
+        estimated_cost_usd: ($priced | sumcost),
+        assumptions: ["API 표준 요금 환산, 실제 청구액 아님; 미보고 speed·inference_geo·service_tier는 표준으로 가정"],
+        usage: {input_tokens:sumtok($main;"input_tokens"), output_tokens:sumtok($main;"output_tokens"),
+                cache_read_input_tokens:sumtok($main;"cache_read_input_tokens"), cache_creation_input_tokens:sumtok($main;"cache_creation_input_tokens"),
+                api_requests:$u.api_requests},
+        check: (if ($seen_token|not)
+                 then {status:"unavailable",error:($reasons|keys|first)}
+                 elif ($main|length)<($u.api_requests // 0) or ($u.usage_unidentified_records // 0)>0 or any($priced[]; .kind=="unknown" or (ccomplete|not))
+                 then {status:"partial",error:($reasons|keys|first)}
+                 else {status:"transcript",error:null} end),
+        breakdown: {
+          api_requests:$u.api_requests, advisor_requests:($priced|map(select(.kind=="advisor"))|length),
+          unknown_components:$unknown,
+          main_estimated_cost_usd:($main | sumcost),
+          main_pricing_complete:(($u.api_requests|type)=="number" and ($main|length)==$u.api_requests
+            and ($main|length)>0 and ($u.usage_unidentified_records // 0)==0 and all($main[]; .cost!=null)),
+          main_priced_model:($main|map(.model)|unique|if length==1 then .[0] else null end),
+          advisor_estimated_cost_usd:($priced | map(select(.kind=="advisor")) | sumcost),
+          reasons:$reasons,
+          by_model:($priced|group_by(.model)|map({
+            model:(.[0].model // "unknown"), estimated_cost_usd:sumcost,
+            unknown_components:(map(select(.cost==null))|length), reasons:cost_errors,
+            main_requests:(map(select(.kind=="main"))|length),
+            advisor_requests:(map(select(.kind=="advisor"))|length),
+            main_tokens:toks(map(select(.kind=="main"))),
+            advisor_tokens:toks(map(select(.kind=="advisor"))),
+            advisor_estimated_cost_usd:(map(select(.kind=="advisor")) | sumcost)
+          }))
+        }
+      }' "$cap"
+}
 codex_model_pricing() { # model → 가격 JSON / 가격표에 없으면 1
   case "$1" in
     gpt-6.2-astra|gpt-6.3-astra)
@@ -404,6 +471,8 @@ usage_row_extra_json() { # ROLE effort prompt conventions
 #   usage_backend_key : .backend(codex_cli 는 codex_exec), backend 가 없으면 cli 로(codex → codex_exec, claude → claude_cli), 그 밖 unknown
 USAGE_JQ_DEFS='def usage_obs_rank: (.usage_observation_status // "complete") as $s | if $s == "complete" or $s == "transcript" then 2 elif $s == "partial" then 1 else 0 end;
 def usage_dedup: to_entries | group_by(.value.invocation_id // "__row_\(.key)") | map(max_by([(.value | usage_obs_rank), .key])) | sort_by(.key) | map(.value);
+def usage_cost_unknown: (.cost_usd == null and .estimated_cost_usd == null) or ((.usage_breakdown.unknown_components // 0) > 0);
+def usage_observation_incomplete: (.usage_observation_status // "complete") | . != "complete" and . != "transcript";
 def usage_backend_key: if .backend == "claude_native" or .backend == "codex_app_server" or .backend == "claude_cli" then .backend
   elif .backend == "codex_cli" then "codex_exec"
   elif .backend == null and .cli == "codex" then "codex_exec"
@@ -461,7 +530,17 @@ _usage_summary_child() { # usage.jsonl → 자식 호출 집계(main_orchestrato
       reported_cost_usd: (map(.cost_usd // 0) | add),
       estimated_cost_usd: (map(.estimated_cost_usd // 0) | add),
       combined_cost_usd_estimate: (map((.cost_usd // 0) + (.estimated_cost_usd // 0)) | add),
-      cost_unknown_invocations: (map(select(.cost_usd == null and .estimated_cost_usd == null)) | length),
+      cost_unknown_invocations: (map(select(usage_cost_unknown)) | length),
+      incomplete_invocations: (map(select(usage_cost_unknown or usage_observation_incomplete)) | length),
+      partial_cost_invocations: (map(select(usage_cost_unknown and (.cost_usd != null or .estimated_cost_usd != null))) | length),
+      advisor_requests: (map(.usage_breakdown.advisor_requests // 0) | add // 0),
+      known_advisor_estimated_cost_usd: (map(.usage_breakdown.advisor_estimated_cost_usd | numbers) | add),
+      advisor_tokens: (reduce (.[] | .usage_breakdown.advisor_tokens // ([.usage_breakdown.by_model[]?.advisor_tokens] |
+          reduce (.[] | to_entries[]) as $kv ({}; if ($kv.value|type)=="number" then .[$kv.key] += $kv.value else . end))
+        | to_entries[]) as $kv ({input:null,output:null,cache_read:null,cache_write:null};
+          if ($kv.value|type)=="number" then .[$kv.key] += $kv.value else . end)),
+      unknown_components: (map(.usage_breakdown.unknown_components // 0) | add // 0),
+      cost_unknown_reasons: (reduce (.[] | .usage_breakdown.reasons // {} | to_entries[]) as $kv ({}; .[$kv.key] += $kv.value)),
       # 금액별 관측 건수 — 금액과 같은 행에서 세어 합계 0 이 실제 0 인지 관측 없음인지 가른다
       reported_observed_invocations: (map(select(.cost_usd | type == "number")) | length),
       estimated_observed_invocations: (map(select(.estimated_cost_usd | type == "number")) | length),
@@ -507,20 +586,43 @@ _usage_summary_child() { # usage.jsonl → 자식 호출 집계(main_orchestrato
       by_session: grouped(.session // "none"),
       by_cli: grouped(.cli // "legacy"),
       by_source: grouped(.source // "legacy"),
-      by_model: grouped(.model // "legacy"),
+      by_model: ([.[] | . as $row
+        | if (($row.usage_breakdown.by_model // []) | length) == 0 then .
+          else $row.usage_breakdown.by_model[] | . as $model
+            | ($model.main_requests > 0 and $model.main_requests == $row.num_turns and $model.model == $row.model) as $owns_context
+            | $row + {model:$model.model, estimated_cost_usd:$model.estimated_cost_usd,
+                      usage_breakdown:{unknown_components:$model.unknown_components, reasons:($model.reasons // {}), advisor_requests:$model.advisor_requests,
+                        advisor_tokens:$model.advisor_tokens, advisor_estimated_cost_usd:$model.advisor_estimated_cost_usd},
+                      context_peak:(if $owns_context then $row.context_peak else null end),
+                      context_compactions:(if $owns_context then $row.context_compactions else null end),
+                      compaction_pre_tokens:(if $owns_context then $row.compaction_pre_tokens else null end),
+                      num_turns:$model.main_requests,
+                      cache_read:([$model.main_tokens.cache_read, $model.advisor_tokens.cache_read] | map(numbers) | add),
+                      cache_write:([$model.main_tokens.cache_write, $model.advisor_tokens.cache_write] | map(numbers) | add),
+                      output:([$model.main_tokens.output, $model.advisor_tokens.output] | map(numbers) | add), out:null}
+          end] | grouped(.model // "legacy")),
       by_unit: grouped(.unit_id // "none"),
       by_worker_generation: grouped(if .worker_generation == null then "none" else (.worker_generation | tostring) end)
     }' "$f"
 }
 # [Added] 러너 완료 보고용 한 줄 요약 — usage_summary 와 같은 숫자를 쓴다(별도 계산 없음). usage.jsonl 이 없으면 빈 출력.
-usage_cost_report_line() { # [usage.jsonl]
-  local s; s="$(usage_summary "${1:-$WORK_DIR/usage.jsonl}")"
+usage_cost_report_line() { # [usage.jsonl] [already computed summary]
+  local s
+  if [ "$#" -ge 2 ]; then s="$2"; else s="$(usage_summary "${1:-$WORK_DIR/usage.jsonl}")" || return 1; fi
   [ "$s" != '{}' ] || return 0
   printf '%s' "$s" | jq -r '
     def money: if . == null then "n/a" else ("$" + (. * 10000 | round / 10000 | tostring)) end;
+    def observed($count; $amount): if ($count // 0)>0 then ($amount|money) else "미확인" end;
     (if .main_orchestrator.status == "unobserved" then "메인 오케스트레이터 미관측"
-     else "메인 오케스트레이터 귀속 추정 \(.main_orchestrator.attributed.estimated_cost_usd|money)(요청 \(.main_orchestrator.attributed.requests)건, \(.main_orchestrator.status) — 자식 합계에 더하지 않음, 공유·미귀속 별도)" end) as $parent
-    | "비용(usage_summary, 자식 호출 \(.invocations)건 — \($parent)): Claude 보고 비용 \(.reported_cost_usd|money) (reported) / 추정 비용(codex·claude native) \(.estimated_cost_usd|money) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(.combined_cost_usd_estimate|money) (실제 청구액 아님) / 추정 불가 \(.cost_unknown_invocations)건(사용량 미관측 \(.usage_unobserved_invocations)건 — 0달러 아님)"
+     else .main_orchestrator.attributed as $a
+       | ($a.known_cost_requests // (($a.requests // 0) - ($a.cost_unknown_requests // 0)
+           + ($a.auxiliary.iterations // 0) - ($a.auxiliary.cost_unknown_iterations // 0))) as $known
+       | ($a.cost_unknown_requests_including_auxiliary // (($a.cost_unknown_requests // 0) + ($a.auxiliary.cost_unknown_iterations // 0))) as $unknown
+       | "메인 오케스트레이터 귀속 추정 \(observed($known; $a.total_estimated_cost_usd // $a.estimated_cost_usd))" +
+         "(요청 \($a.requests)건, \(.main_orchestrator.status)" +
+         (if $known>0 and ($unknown>0 or .main_orchestrator.status=="partial") then " · 부분 집계" else "" end) +
+         " — 자식 합계에 더하지 않음, 공유·미귀속 별도)" end) as $parent
+    | "비용(usage_summary, 자식 호출 \(.invocations)건 — \($parent)): Claude 보고 비용 \(observed(.reported_observed_invocations; .reported_cost_usd)) (reported) / 추정 비용(codex·claude native) \(observed(.estimated_observed_invocations; .estimated_cost_usd)) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(observed(.reported_observed_invocations + .estimated_observed_invocations; .combined_cost_usd_estimate)) (실제 청구액 아님) / 부분·미집계 \(.incomplete_invocations)건(일부 금액 확인 \(.partial_cost_invocations)건, 0 달러 아님)"
     + " — by_cli: " + ([ .by_cli | to_entries[] | "\(.key)=\(.value.invocations)건(reported \(.value.reported_cost_usd|money), estimated \(.value.estimated_cost_usd|money), unknown \(.value.cost_unknown_invocations))" ] | join(", "))
     + " — 중복 묶음 \(.duplicate_usage_rows)행 / 실패 \(.failed_invocations)건"'
 }

@@ -7,7 +7,7 @@
 # 종전 설치는 임시 소스 저장소의 커밋 A 를 tests/embedded-install.sh 로 복사한 것이고, 기본 버전은 그 뒤의 커밋 B 다. 이관을 막는 피처는 그 사본의 러너가 실제로 시작한 것이다.
 # 실패와 중단은 FEATURE_SKILL_DEBUG_AT 지점의 FEATURE_SKILL_DEBUG_HOOK 으로 만든다.
 # 사례:
-#   M1. 고친 관리 파일이 있으면 목록을 내고 멈춘다(아무것도 바꾸지 않음). --plan 은 계획만. --replace-modified 로 옮기면 사용자 파일·설정·등록·index·HEAD 가 그대로이고,
+#   M1. 이전 설치에 없는 Watch 질문 훅도 목적 버전에서 가져온다. 고친 관리 파일이 있으면 목록을 내고 멈춘다(아무것도 바꾸지 않음). --plan 은 계획만. --replace-modified 로 옮기면 사용자 파일·설정·등록·index·HEAD 가 그대로이고,
 #       옛 파일은 전부 프로젝트나 보관 위치에 있고, 옛 스크립트 경로가 맞는 버전에 닿고, 두 번째 init 은 아무것도 쓰지 않는다
 #   M2. 위치에 따라 값이 달라지는 설정·새 위치에서 읽지 못하는 설정·런타임 코드가 든 설정은 이름을 대며 멈춘다. 위치로 찾지만 값이 같은 설정은 옮긴다
 #   M3. 실행 중·미수용·확정되지 않은 호출·끝나지 않은 실행·반영 전 DONE·버려진 피처·읽을 수 없는 기록은 exit 2 로 미룬다. 어떤 옵션도 풀지 않고, 종전 설치로 이어 갈 수 있고,
@@ -47,6 +47,7 @@ done
 VB="$(readlink "$STORE/current")"; VB="${VB##*/}"; VERSION="$STORE/versions/$VB"; TEMPLATE="$VERSION/templates/project"
 mkdir "$TMP/tree-a" && git -C "$SOURCE" archive A | tar -xf - -C "$TMP/tree-a" || fail "커밋 A 의 트리 준비 실패"
 SKILL=.claude/skills/feature; OLD_CONFIG=$SKILL/config.sh; CONFIG=.claude/feature/config.sh; JOURNAL=.agent-work/migration.json
+WATCH_QUESTION_HOOK=.claude/hooks/feature_watch_question.sh
 
 save() { git -C "$1" add -A && git -C "$1" -c user.email=smoke@test -c user.name=smoke commit -qm "$2"; } # dir message
 run_at() { # dir args… → RC, 출력 $OUT
@@ -180,6 +181,7 @@ customized() { # name — 사용자 설정·파일이 있는 종전 설치. P �
 NAMES="WORKER_MODEL TEST_CMD NTFY_URL WORKER_SKILLS CORE_RULES_FILE WORKER_SESSION_ROTATE_POLICY WORKER_SESSION_ROTATE_MIN_CALLS CHECK_LEVEL CHECK_ROOT CHECK_TEXT CHECK_LOCAL CLAUDE_BACKEND WORK_DIR"
 for kind in tracked untracked; do
   customized "custom-$kind"
+  rm "$P/$WATCH_QUESTION_HOOK" || fail "M1($kind): 질문 훅이 아직 없던 종전 설치 준비 실패"
   if [ "$kind" = tracked ]; then echo '#!/bin/sh' > "$P/$SKILL/scripts/my-lint.sh"; save "$P" custom || fail "M1: 준비 실패"
   else
     # 스킬과 훅을 git 이 모르는 설치: 저장소 이력 없이 다시 시작한다
@@ -189,10 +191,13 @@ for kind in tracked untracked; do
   [ "$(grep -c "^         $P/" "$OUT")" = 1 ] && grep -q -- '--replace-modified' "$OUT" || fail "M1($kind): 고친 관리 파일 하나만 알리지 않음"
   refused "M1($kind, 계획)" "$P" 0 "고친 관리 파일(보관되고 더는 적용되지 않는다): $P/$MODIFIED" init --plan --replace-modified
   sed -n "s|^  만든다: $P/||p" "$OUT" | LC_ALL=C sort > "$TMP/planned"
+  grep -qxF -- "$WATCH_QUESTION_HOOK" "$TMP/planned" || fail "M1($kind): 질문 훅이 이관 계획에 없음"
   sums "$P" > "$TMP/before"; plain="$(settings_of "$P" "$P/$SKILL")" && forced="$(settings_of "$P" "$P/$SKILL" CHECK_LEVEL=loud CHECK_LOCAL= WORKER_SESSION_ROTATE_MIN_CALLS=9 WORKER_MODEL=ignored)" || fail "M1($kind): 종전 설정 로드 실패: $plain"
   index="$(git -C "$P" ls-files -s | shasum)"; head="$(git -C "$P" rev-parse HEAD)"; branches="$(git -C "$P" for-each-ref)"
   run_at "$P" init --replace-modified
   [ "$RC" = 0 ] && grep -q '이관을 마쳤다' "$OUT" || fail "M1($kind): 이관 실패(rc $RC)"
+  [ -x "$P/$WATCH_QUESTION_HOOK" ] && cmp -s "$P/$WATCH_QUESTION_HOOK" "$TEMPLATE/feature_watch_question.sh" \
+    || fail "M1($kind): 목적 버전의 실행 가능한 질문 훅을 놓지 않음"
   ARCHIVE="$(ls -d "$P"/.agent-work/archive/embedded-install/*)"
   [ "$(wc -l <<< "$ARCHIVE")" -eq 1 ] && jq -e '.moved | length > 0' "$ARCHIVE/manifest.json" >/dev/null && [ -f "$ARCHIVE/migration.json" ] || fail "M1($kind): 보관 위치에 manifest 와 닫은 저널이 없음"
   sums "$P" > "$TMP/after"; sums "$ARCHIVE" > "$TMP/archived"
@@ -362,7 +367,13 @@ echo mine > "$P/$SKILL/scripts/late.txt"; run_at "$P" init
 [ "$RC" = 1 ] && grep -q "이관이 만들지 않은 파일이 있다.*$SKILL/scripts/late.txt" "$OUT" && [ "$(cat "$P/$SKILL/scripts/late.txt")" = mine ] && [ -e "$P/$JOURNAL" ] || fail "M4: 중단된 사이에 생긴 파일을 지키지 않음(rc $RC)"
 mv "$P/$SKILL/scripts/late.txt" "$TMP/late.txt"; run_at "$P" init; [ "$RC" = 0 ] || fail "M4: 파일을 치운 뒤에도 복구하지 못함(rc $RC)"; healthy "M4(남의 파일)" "$P"
 # 최종 검사 실패와 실제 rename 실패
-project check; mv "$CLAUDE_CONFIG_DIR/skills/feature" "$TMP/held-entry"; run_at "$P" init; mv "$TMP/held-entry" "$CLAUDE_CONFIG_DIR/skills/feature"; reversed "공용 진입 문서 없음" "공용 /feature 진입 문서가 설치돼 있지 않다"
+project check; rm "$P/$WATCH_QUESTION_HOOK" || fail "M4: 질문 훅이 아직 없던 종전 설치 준비 실패"
+watch_before="$(tree_digest "$P")"
+mv "$CLAUDE_CONFIG_DIR/skills/feature" "$TMP/held-entry"; run_at "$P" init; mv "$TMP/held-entry" "$CLAUDE_CONFIG_DIR/skills/feature"
+( ORIGINAL="$watch_before"; reversed "공용 진입 문서 없음" "공용 /feature 진입 문서가 설치돼 있지 않다" ) || exit 1
+[ ! -e "$P/$WATCH_QUESTION_HOOK" ] && [ ! -L "$P/$WATCH_QUESTION_HOOK" ] || fail "M4: 되돌린 종전 설치에 새 질문 훅이 남음"
+# 이 사례 뒤의 공통 준비는 BASE 의 파일 내용·권한을 사용한다.
+project check-restored
 for broken in "위임:chmod -x '$P/.claude/hooks/compact_recovery.sh':위임 파일이 준비되지 않았다" "정의:for f in '$P'/.claude/agents/feature-worker-*; do mv \"\$f\" '$TMP/held-definition'; done:agent 정의가 없거나 다르다"; do
   rest="${broken#*:}"; (export FEATURE_SKILL_DEBUG_AT="migrate-step-$STEPS" FEATURE_SKILL_DEBUG_HOOK="${rest%:*}"; run_at "$P" init; exit "$RC"); RC=$?
   reversed "검사 실패 ${broken%%:*}" "${rest##*:}"

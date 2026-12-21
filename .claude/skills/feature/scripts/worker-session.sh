@@ -286,6 +286,14 @@ worker_rotation_cost_decision() {
     --argjson p "$price" --arg model "$model" --arg margin "${WORKER_SESSION_ROTATE_COST_MARGIN:-0.5}" --arg min_calls "${WORKER_SESSION_ROTATE_MIN_CALLS:-3}" \
     --arg basis "${CLAUDE_PRICING_BASIS:-}" "$USAGE_JQ_DEFS"'
     def rng: if length == 0 then null else {min: min, max: max} end;
+    # Detailed rows report Advisor money in estimated_cost_usd, not in the main token counters.
+    # Do not infer a write rate from partial or mixed-model main totals. Old rows are main-only.
+    def rotation_price($model):
+      if .usage_breakdown == null then .estimated_cost_usd
+      else .usage_breakdown as $b
+        | if $b.main_pricing_complete == true and $b.main_priced_model == $model
+          then $b.main_estimated_cost_usd else null end
+      end;
     ($margin | tonumber) as $m | ($min_calls | tonumber) as $mc |
     (usage_dedup | map(select(.role == "WORKER" and .backend == "claude_native" and (.exit_code // 0) != 43 and (.worker_generation | type) == "number"))) as $w
     | ($w | map(select(.worker_generation == $g))) as $cur
@@ -298,10 +306,11 @@ worker_rotation_cost_decision() {
         | $l - $f] as $Es
     | [$done[] as $d | [$w[] | select(.unit_id == $d)] | length | select(. > 0)] as $calls
     | (if ($calls | length) == 0 then null else {min: ($rem * ($calls | min)), max: ($rem * ($calls | max))} end) as $R
-    | [$cur[] | select((.estimated_cost_usd | type) == "number" and (.cache_write | type) == "number" and .cache_write > 0
+    | [$cur[] | select(.model == $model) | . + {rotation_cost:rotation_price($model)}
+        | select((.rotation_cost | type) == "number" and (.cache_write | type) == "number" and .cache_write > 0
                        and (.input_uncached | type) == "number" and (.cache_read | type) == "number" and (.output | type) == "number")] as $sp
     | (if $p == null or ($sp | length) == 0 then null
-       else (($sp | map(.estimated_cost_usd * 1000000 - .input_uncached * $p.input - .cache_read * $p.cache_read - .output * $p.output) | add)
+       else (($sp | map(.rotation_cost * 1000000 - .input_uncached * $p.input - .cache_read * $p.cache_read - .output * $p.output) | add)
              / ($sp | map(.cache_write) | add)) end) as $pw
     | ($Fs | rng) as $F | ($Es | rng) as $E | ($cur | length) as $n
     | [if $p == null then "price" else empty end, if $pw == null then "split" else empty end, if $F == null then "F" else empty end,

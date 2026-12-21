@@ -37,9 +37,11 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
     let (Some(summary), Some(aggregated)) = (summary, aggregated) else {
         return Some(json!({ "status": "NOT_AGGREGATED" }));
     };
-    let stale = fs::metadata(dir.join("usage.jsonl"))
-        .and_then(|m| m.modified())
-        .is_ok_and(|usage| usage > aggregated);
+    let stale = ["usage.jsonl", "parent-usage.jsonl"].iter().any(|ledger| {
+        fs::metadata(dir.join(ledger))
+            .and_then(|m| m.modified())
+            .is_ok_and(|usage| usage > aggregated)
+    });
     let field = |value: Option<&Value>, name: &str| {
         value
             .and_then(|v| v.get(name))
@@ -66,11 +68,17 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
             (total, requests.zip(side).map(|(r, s)| r + s))
         }
     };
-    Some(json!({
+    let observed_requests = field(attributed, "known_cost_requests")
+        .as_u64()
+        .or(observed_requests);
+    let mut cost = json!({
         "status": "AGGREGATED",
         "reported_cost_usd": field(Some(&summary), "reported_cost_usd"),
         "estimated_cost_usd": field(Some(&summary), "estimated_cost_usd"),
         "cost_unknown_invocations": field(Some(&summary), "cost_unknown_invocations"),
+        "incomplete_invocations": field(Some(&summary), "incomplete_invocations"),
+        "partial_cost_invocations": field(Some(&summary), "partial_cost_invocations"),
+        "cost_unknown_reasons": field(Some(&summary), "cost_unknown_reasons"),
         "usage_unobserved_invocations": field(Some(&summary), "usage_unobserved_invocations"),
         "reported_observed_invocations": field(Some(&summary), "reported_observed_invocations"),
         "estimated_observed_invocations": field(Some(&summary), "estimated_observed_invocations"),
@@ -81,7 +89,11 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
         },
         "aggregated_at": format_local(aggregated),
         "stale": stale,
-    }))
+    });
+    if let Some(unknown) = field(attributed, "cost_unknown_requests_including_auxiliary").as_u64() {
+        cost["main_orchestrator"]["cost_unknown_requests"] = json!(unknown);
+    }
+    Some(cost)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

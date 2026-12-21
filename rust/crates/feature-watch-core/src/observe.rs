@@ -288,6 +288,17 @@ impl Observer {
             let native = dir.join("native-agent");
             let mut files: Vec<PathBuf> = ATTENTION_FILES.iter().map(|n| dir.join(n)).collect();
             files.push(native.join("pending.json"));
+            let mut questions: Vec<PathBuf> = fs::read_dir(dir.join("user-questions"))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            questions.sort_unstable();
+            files.extend(questions);
             for sub in ["requests", "continuation"] {
                 let mut listed: Vec<PathBuf> = fs::read_dir(native.join(sub))
                     .map(|entries| entries.flatten().map(|e| e.path()).collect())

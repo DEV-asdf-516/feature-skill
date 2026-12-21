@@ -43,23 +43,47 @@ fn attention(snapshot: &Snapshot) -> impl Iterator<Item = &FeatureView> {
     snapshot.features.iter().filter(|f| f.state.attention)
 }
 
+fn question_key(feature: &FeatureView, question: &str) -> String {
+    json!([feature.key, feature.state.run_id, "USER_QUESTION", question]).to_string()
+}
+
 impl AttentionTracker {
     /// Marks every current attention event seen without reporting it.
     pub fn prime(&mut self, snapshot: &Snapshot) {
-        self.seen.extend(attention(snapshot).map(event_key));
+        for f in attention(snapshot) {
+            if matches!(f.state.category, "ANSWER_NEEDED" | "ERROR") {
+                self.seen.insert(event_key(f));
+            }
+            self.seen
+                .extend(f.state.pending_questions.iter().map(|q| question_key(f, q)));
+        }
     }
 
-    /// ANSWER_NEEDED and ERROR events not seen yet; they are marked seen.
+    /// Independent runner and explicit-question events; each identity is reported once.
     pub fn new_events(&mut self, snapshot: &Snapshot) -> Vec<AttentionEvent> {
-        attention(snapshot)
-            .filter(|f| self.seen.insert(event_key(f)))
-            .map(|f| AttentionEvent {
-                feature_key: f.key.clone(),
-                project_id: f.project_id.clone(),
-                feature_id: f.feature_id.clone(),
-                category: f.state.category,
-                label: f.state.label.clone(),
-            })
-            .collect()
+        let mut events = Vec::new();
+        for f in attention(snapshot) {
+            let mut push = |category, label| {
+                events.push(AttentionEvent {
+                    feature_key: f.key.clone(),
+                    project_id: f.project_id.clone(),
+                    feature_id: f.feature_id.clone(),
+                    category,
+                    label,
+                });
+            };
+            if matches!(f.state.category, "ANSWER_NEEDED" | "ERROR")
+                && self.seen.insert(event_key(f))
+                && (f.state.category == "ERROR" || f.state.pending_questions.is_empty())
+            {
+                push(f.state.category, f.state.label.clone());
+            }
+            for q in &f.state.pending_questions {
+                if self.seen.insert(question_key(f, q)) {
+                    push("USER_QUESTION", "새 사용자 질문".into());
+                }
+            }
+        }
+        events
     }
 }

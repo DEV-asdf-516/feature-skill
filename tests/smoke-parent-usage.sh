@@ -64,7 +64,7 @@ cp "$WDA/usage.jsonl" "$WDB/usage.jsonl"
 U_DEF='{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":20,"service_tier":"standard","speed":"standard","inference_geo":"global"}'
 asst() { # id ts content [usage] [model] [extra]
   jq -nc --arg id "$1" --arg ts "2026-01-01T$2Z" --argjson c "$3" --argjson u "${4:-$U_DEF}" --arg m "${5:-claude-opus-5-5}" --argjson x "${6:-null}" \
-    '{type: "assistant", isSidechain: false, sessionId: "s", timestamp: $ts, requestId: ("req_" + $id), version: "9.9.9",
+    '{type: "assistant", isSidechain: false, timestamp: $ts, requestId: ("req_" + $id), version: "9.9.9",
       message: {id: $id, model: $m, role: "assistant", content: $c, usage: $u}} + ($x // {})'
 }
 tu() { jq -nc --arg id "$1" --arg n "$2" --argjson i "$3" '[{type: "tool_use", id: $id, name: $n, input: $i}]'; }
@@ -340,4 +340,132 @@ rc7=0; out7="$(bash "$SKILL_SRC/scripts/cost-budget.sh" check "$REQ7" 2>/dev/nul
 last_rows | jq -e '.["sess-1:m05"].attribution == {kind: "feature", feature_ids: ["fb"]} and .["sess-1:m07"].attribution == {kind: "shared", feature_ids: ["fa", "fb"]}' >/dev/null \
   || fail "P7: 재검사의 부모 수집이 B 요청의 귀속을 바꿈: $(last_rows | jq -c '{m05: .["sess-1:m05"].attribution, m07: .["sess-1:m07"].attribution}')"
 pass "P7: 비용 재검사의 부모 수집은 B worktree 를 B 의 WORK_DIR 로 읽어 B 전용·A+B 요청의 귀속을 그대로 둔다"
+# ===== P8. 실제 구조의 혼합 TTL 복원, 부분 금액, 연속 보조 호출, 스트리밍 마지막 상태 =====
+T8A="$TMP/transcripts/advisor-parent.jsonl"
+MIXED='{
+  "input_tokens":157,"output_tokens":4004,"cache_read_input_tokens":999262,"cache_creation_input_tokens":3807,
+  "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1136},
+  "iterations":[
+    {"type":"message","input_tokens":155,"output_tokens":1031,"cache_read_input_tokens":499063,"cache_creation_input_tokens":1136,
+      "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1136}},
+    {"type":"advisor_message","model":"claude-fable-5-2","input_tokens":475531,"output_tokens":16654,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+    {"type":"message","input_tokens":2,"output_tokens":2973,"cache_read_input_tokens":500199,"cache_creation_input_tokens":2671,
+      "cache_creation":{"ephemeral_5m_input_tokens":2671,"ephemeral_1h_input_tokens":0}}
+  ]}'
+FIXTURE_CALL="$(tu t8b Bash "$(bash_in "bash .claude/skills/feature/scripts/feature-run.sh --feature fa")")"
+{
+  asst mix 00:10:00 "$FIXTURE_CALL" "$MIXED"
+  asst conflict 00:10:01 "$FIXTURE_CALL" "$(jq -c '.cache_creation = {ephemeral_5m_input_tokens:3807,ephemeral_1h_input_tokens:0}' <<< "$MIXED")"
+  asst side_unknown 00:10:02 "$FIXTURE_CALL" "$(jq -c '.iterations[1].model = "claude-unregistered-test"' <<< "$MIXED")"
+  asst doubles 00:10:03 "$FIXTURE_CALL" "$(jq -c '.iterations += [.iterations[1], {type:"future_iteration", model:"claude-fable-5-2"}]' <<< "$MIXED")"
+  asst stream 00:10:04 "$FIXTURE_CALL" "$MIXED"
+  asst stream 00:10:05 "$(txt "SECRET-LAST")" null
+} > "$T8A"
+lib "parent_usage_rows '$T8A' sess-advisor '$TMP/fm6.json'" > "$TMP/advisor-rows.jsonl" || fail "P8: 혼합 사용량 행 생성 실패"
+jq -se '
+  def close($n): (. - $n | fabs) < 1e-9;
+  (map({key: .message_id, value: .}) | from_entries) as $r
+  | length == 5
+  and ($r.mix | .cost_kind == "estimated" and .cache_write_5m == 2671 and .cache_write_1h == 1136
+       and (.estimated_cost_usd | close(0.3030034)) and (.side_iterations.estimated_cost_usd | close(4.470408))
+       and .side_iterations.by_model["claude-fable-5-2"].advisor_iterations == 1
+       and .context_calls == [500354,502872])
+  and ($r.conflict | .estimated_cost_usd == null and .usage_error == "CACHE_TTL_SPLIT_CONFLICT"
+       and (.side_iterations.estimated_cost_usd | close(4.470408)))
+  and ($r.side_unknown | (.estimated_cost_usd | close(0.3030034))
+       and .side_iterations.cost_unknown_iterations == 1 and .side_iterations.unknown_reasons == ["PRICING_MODEL_UNKNOWN"]
+       and .side_iterations.input_uncached == 475531)
+  and ($r.doubles | .side_iterations.advisor_count == 2 and .side_iterations.cost_unknown_iterations == 1
+       and (.side_iterations.estimated_cost_usd | close(8.940816)))
+  and ($r.stream | .usage_observation_status == "unavailable" and .estimated_cost_usd == null and .side_iterations.count == 0)
+' "$TMP/advisor-rows.jsonl" >/dev/null || fail "P8: 혼합 TTL·보조 호출·마지막 상태 불일치: $(jq -c '{message_id,context_calls,estimated_cost_usd,usage_error,side_iterations}' "$TMP/advisor-rows.jsonl")"
+: > "$TMP/advisor-bound.jsonl"
+lib "_parent_usage_aggregate fa '$TMP/advisor-rows.jsonl' '$TMP/advisor-bound.jsonl' '{}' smoke" \
+  | jq -e '.main_orchestrator | .status == "partial" and (.attributed |
+    .requests == 5 and .known_cost_requests == 4 and .cost_unknown_requests_including_auxiliary == 4
+    and .auxiliary.advisor_iterations == 5 and .auxiliary.cost_unknown_iterations == 2
+    and (.total_estimated_cost_usd - 18.7906422 | fabs) < 1e-9)' >/dev/null || fail "P8: 피처 귀속 합계 또는 요청·보조 호출 카운트 불일치"
+grep -q SECRET "$TMP/advisor-rows.jsonl" && fail "P8: 본문을 복제함"
+pass "P8: 혼합 TTL 복원(본 요청 0.3030034 USD + Advisor 4.4704080 USD), 모순·미등록 구성에서 알려진 비용 유지, 반복 Advisor와 마지막 불완전 스트림 구분"
+
+# P9: a dispatch-selected path can be an alias, but a foreign session's records
+# cannot count as this session or contribute evidence to it.
+WD9="$TMP/identity/.agent-work"
+mkdir -p "$WD9/native-agent/requests" "$WD9/native-agent/continuation"
+TA="$TMP/friendly-export.jsonl"; TC="$CLAUDE_DIR/projects/proj/sess-cont.jsonl"
+jq -nc --arg p "$TA" '{dispatch_attempt:{session_id:"sess-bound",transcript_path:$p}}' > "$WD9/native-agent/requests/req9.json"
+jq -nc '{owner:{session_id:"sess-cont"}}' > "$WD9/native-agent/continuation/req9.json"
+{
+  asst same 00:11:00 '[]' "$U_DEF" '' '{"sessionId":"sess-bound"}'
+  asst same 00:11:01 "$(tu forged Read "$(read_in "$WTA/src/x.txt")")" "$(u 900 0 0 20)" '' '{"sessionId":"sess-foreign"}'
+  asst foreign 00:11:02 '[]' "$U_DEF" '' '{"sessionId":"sess-foreign"}'
+  jq -c '.sessionId = "sess-foreign"' <<< "$ENV_REC"
+  asst resume 00:11:03 '[]' "$(u 22 0 0 20)" '' '{"sessionId":"sess-bound"}'
+  asst legacy 00:11:04 '[]'
+} > "$TA"
+asst continuation 00:11:05 '[]' "$U_DEF" '' '{"sessionId":"sess-cont"}' > "$TC"
+lib "parent_usage_rows '$TA' sess-bound '$TMP/fm6.json'" > "$TMP/rows9.jsonl" || fail "P9: bound rows"
+jq -es '
+  map(.request_key) == ["sess-bound:same", "sess-bound:resume", "sess-bound:legacy"]
+  and .[0].input_uncached == 10 and .[0].tool_calls == 0
+  and .[1].input_uncached == 22 and (.[1].envelope_ids | length) == 0
+  and all(.[]; .attribution.kind == "unattributed")
+' "$TMP/rows9.jsonl" >/dev/null || fail "P9: foreign session emitted, overwrote usage, or contaminated evidence"
+lib "parent_usage_collect '$TMP/identity'" > "$TMP/collect9.json" || fail "P9: collect"
+jq -e '
+  .observed_requests == 4 and .appended == 4
+  and (.sessions | map(select(.session_id == "sess-bound")) | .[0].parse_stats.foreign_session_records) == 3
+  and (.sessions | map(select(.session_id == "sess-cont")) | .[0].requests) == 1
+' "$TMP/collect9.json" >/dev/null || fail "P9: aliases or continuation not collected independently"
+cp "$TC" "$TMP/renamed-export.jsonl"
+bash "$SKILL_SRC/scripts/parent-usage.sh" analyze "$TMP/renamed-export.jsonl" > "$TMP/analyze9.json" || fail "P9: analyze"
+jq -e '.sessions[0].session_id == "sess-cont" and .totals.requests == 1' "$TMP/analyze9.json" >/dev/null || fail "P9: offline alias"
+pass "P9: explicit foreign session skipped; transcript aliases, legacy rows, resume, and separate continuation preserved"
+# P10: the real terminal helper collects a late request before publishing the
+# summary file used by Watch, even with no child invocation.
+runner="$SKILL_SRC/scripts/feature-run.sh"
+for fn in report_usage_on_exit post_run_report_ensure report_terminal_usage; do
+  sed -n "/^${fn}() {/,/^}/p" "$runner" >> "$TMP/end-functions.sh"
+done
+before="$(lib "parent_usage_summary '$WDA' fa" | jq -er '.main_orchestrator.attributed.total_estimated_cost_usd')"
+late="$(asst terminal-late 00:12:00 "$FIXTURE_CALL" "$MIXED")"
+printf '%s\n' "$late" >> "$T1"
+mkdir -p "$WDA"
+printf '%s\n' '{"status":"DONE","updated_at":"2026-01-01T00:12:00Z"}' > "$WDA/run-state.json"
+mv "$WDA/usage.jsonl" "$TMP/child-backup.jsonl"
+lib "cd '$WTA'; WORK_DIR=.agent-work; ROOT='$WTA'; BASELINE_NOTICE='$WDA/baseline-notice.json';
+  log() { printf '%s\n' \"\$*\"; }; baseline_notice_write() { :; };
+  source '$SKILL_SRC/scripts/lib/runtime.sh'; source '$SKILL_SRC/scripts/post-run-report.sh'; source '$TMP/end-functions.sh';
+  declare -F report_terminal_usage >/dev/null && report_terminal_usage" > "$TMP/final-log.txt" || fail "P10: terminal helper unavailable"
+jq -e --argjson prev "$before" --slurpfile report "$WDA/post-run-report.json" '
+  .invocations == 0 and
+  (.main_orchestrator.attributed.total_estimated_cost_usd as $total
+   | (($total-$prev-4.7734114)|fabs)<1e-8
+   and $total==$report[0].cost_summary.parent.main_orchestrator.attributed.total_estimated_cost_usd)
+' "$WDA/usage-summary.json" >/dev/null || { cat "$TMP/final-log.txt" "$WDA/post-run-report.error.log"; fail "P10: post-run and Watch-accessible summaries disagree"; }
+expected="$(jq -r '.main_orchestrator.attributed.total_estimated_cost_usd | . * 10000 | round / 10000 | tostring' "$WDA/usage-summary.json")"
+grep -Fq "메인 오케스트레이터 귀속 추정 \$$expected" "$TMP/final-log.txt" || fail "P10: terminal line lost collected cost"
+pass "P10: late parent request in the terminal log, Watch summary and post-run report; no child required"
+# P11: accepted terminal re-open refreshes only derived reporting, not run-state.
+# The ordinary frozen exit path (e.g. a rejected re-approval) must not publish anything.
+before="$(jq -er '.main_orchestrator.attributed.total_estimated_cost_usd' "$WDA/usage-summary.json")"
+proof_before="$(shasum -a 256 "$WDA/run-state.json")"
+late="$(asst terminal-later 00:12:01 "$FIXTURE_CALL" "$MIXED")"
+printf '%s\n' "$late" >> "$T1"
+snapshot_hash="$(shasum -a 256 "$WDA/usage-summary.json")"
+lib "cd '$WTA'; WORK_DIR=.agent-work; source '$TMP/end-functions.sh'; STATE_WRITES_FROZEN=1 report_usage_on_exit" \
+  > "$TMP/frozen-ordinary.log" || fail "P11: frozen nonterminal exit"
+[ ! -s "$TMP/frozen-ordinary.log" ] && [ "$(shasum -a 256 "$WDA/usage-summary.json")" = "$snapshot_hash" ] || fail "P11: frozen nonterminal snapshot was changed"
+lib "cd '$WTA'; WORK_DIR=.agent-work; ROOT='$WTA'; BASELINE_NOTICE='$WDA/baseline-notice.json';
+  log() { printf '%s\n' \"\$*\"; }; baseline_notice_write() { :; };
+  source '$SKILL_SRC/scripts/lib/runtime.sh'; source '$SKILL_SRC/scripts/post-run-report.sh'; source '$TMP/end-functions.sh';
+  STATE_WRITES_FROZEN=1 report_terminal_usage" > "$TMP/frozen-terminal.log" || fail "P11: frozen terminal observation"
+jq -e --argjson prev "$before" --slurpfile report "$WDA/post-run-report.json" '
+  .main_orchestrator.attributed.total_estimated_cost_usd as $total
+  | (($total-$prev-4.7734114)|fabs)<1e-8
+  and $total==$report[0].cost_summary.parent.main_orchestrator.attributed.total_estimated_cost_usd
+' "$WDA/usage-summary.json" >/dev/null || fail "P11: frozen terminal reporting mismatch"
+[ "$(shasum -a 256 "$WDA/run-state.json")" = "$proof_before" ] || fail "P11: frozen terminal run-state changed"
+pass "P11: frozen terminal re-open updates reporting without rewriting run-state; ordinary frozen exit stays read-only"
+
 echo "[SMOKE DONE] tests/smoke-parent-usage.sh"

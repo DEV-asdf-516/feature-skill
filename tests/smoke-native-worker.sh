@@ -61,10 +61,14 @@ SIM_SIDE='echo "fix after verify" >> src/u03.txt' sim_agent "$DONE_JSON" || fail
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] || fail "A: verify worker-fix 수용 뒤 DONE 이 아님 (rc $RC, $(status) / $(reason))"
 [ "$(grep -c '^full-test$' "$MOCK_LOG")" = 2 ] || fail "A: 최종 TEST_CMD 가 실패 1 + 통과 1 이 아님"
 ! grep -q '^claude\|codex WORKER' "$CLI_LOG" || fail "A(R01): 워커에 CLI 가 불림: $(cat "$CLI_LOG")"
-[ "$(jq -sr '[.[] | select(.role=="WORKER")] | length' .agent-work/usage.jsonl)" = 4 ] \
-  && [ "$(jq -sr '[.[] | select(.role=="WORKER") | .agent_id] | unique | length' .agent-work/usage.jsonl)" = 1 ] \
-  && [ "$(jq -sr '[.[] | select(.role=="WORKER") | .cost_kind] | unique | join(",")' .agent-work/usage.jsonl)" = unknown ] \
-  || fail "A: WORKER usage 4행·agent id 1개·비용 unknown 이 아님"
+# 각 워커 호출: TTL 분류 없는 쓰기 요청은 미확인, 두 번째 Opus 요청은 (5×4 + 2000×0.2 + 70×20) / 10^6.
+jq -se 'map(select(.role=="WORKER")) | length==4 and (map(.agent_id)|unique|length)==1
+  and all(.[]; .cost_kind=="estimated" and .cost_usd==null and ((.estimated_cost_usd-0.00182)|fabs)<1e-10
+    and .num_turns==2 and .usage_observation_status=="transcript"
+    and (.usage_breakdown | .api_requests==2 and .advisor_requests==0 and .unknown_components==1
+      and .main_pricing_complete==false and .main_priced_model=="claude-opus-5-5"
+      and .reasons.CACHE_TTL_SPLIT_MISSING==1))' .agent-work/usage.jsonl >/dev/null \
+  || fail "A: WORKER 4행·같은 Agent·요청별 확인 비용과 미확인 분리가 맞지 않음: $(jq -c 'select(.role=="WORKER")|{agent_id,num_turns,cost_kind,estimated_cost_usd,usage_breakdown}' .agent-work/usage.jsonl)"
 # 워커 행 표식: unit 호출은 그 unit id, unit 밖 호출(verify worker-fix)은 null. 교체가 없었으므로 세대는 모두 1
 [ "$(jq -sc '[.[] | select(.role=="WORKER") | [.unit_id, .worker_generation]]' .agent-work/usage.jsonl)" = '[["01-intake",1],["02-drop",1],["03-reassign",1],[null,1]]' ] \
   || fail "A: WORKER 행의 unit_id·worker_generation 표식이 맞지 않음: $(jq -sc '[.[] | select(.role=="WORKER") | {unit_id, worker_generation}]' .agent-work/usage.jsonl)"

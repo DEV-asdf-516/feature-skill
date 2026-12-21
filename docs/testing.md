@@ -136,7 +136,7 @@ bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = �
 
 - **프로젝트 사본**: 기존 파이프라인 스모크는 사본 배치를 계속 시험한다. `bash tests/embedded-install.sh <git 저장소> [소스 트리]` 가 사본을 만든다. 테스트 전용이며 있는 파일을 덮어쓰므로 새 저장소에만 쓴다.
 - **공용 배치**: `tests/shared-layout-fixture.sh` 를 source 한다(`tests/runtime-fixture.sh` 를 먼저). `shared_layout_version` 이 작업 트리로 버전을 조립하고 `shared_layout_project` 가 그 버전을 쓰는 프로젝트를, `shared_layout_feature` 가 결속된 피처를 만든다. 실제 두 버전이 필요하면 `shared_layout_repository` 로 임시 소스 저장소를 만들어 `update` 로 설치한다.
-- **실제 홈 보호**: 관리 명령을 쓰는 스모크는 맨 앞에서 `shared_layout_home <임시 디렉터리>` 를 부르고 `shared_layout_manage` 로만 실행한다. `tests/run-smokes.sh` 는 스모크에 쓸 수 없는 저장소 경로를 주고, 실행 전후에 실제 저장소·진입 문서·명령 링크가 바뀌었으면 실패로 끝낸다.
+- **실제 홈 보호**: 관리 명령을 쓰는 스모크는 맨 앞에서 `shared_layout_home <임시 디렉터리>` 를 부르고 `shared_layout_manage` 로만 실행한다. `tests/run-smokes.sh` 는 실행별 빈 `HOME` 아래로 XDG·Claude·Codex 경로를 돌리고, 스모크와 Rust 테스트·스테이징에는 쓸 수 없는 저장소 경로를 준다. Rust 도구 설치·캐시(`CARGO_HOME`, `RUSTUP_HOME`)는 기존 값을 유지한다. 격리 홈의 기본 저장소·진입 문서·명령 링크가 생기면 실패하며, 호출자 홈의 런타임과 Watch 등록부는 읽거나 해시하지 않는다. 중첩 실행도 별도 홈을 쓴다.
 
 실제 Claude Code 의 Agent 등록, 세션 재시작 뒤 재개, 자동 깨우기는 스모크로 확인하지 못한다. 필요하면 사용자 승인 뒤 최소한의 실모델 호출로 확인하고, 확인하지 않은 것은 [installation.md](installation.md#확인한-범위)처럼 미확인으로 적는다.
 

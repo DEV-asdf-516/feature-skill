@@ -336,3 +336,380 @@ fn the_fingerprint_changes_only_when_an_attention_file_changes() {
     changed("continuation and cancel");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn explicit_ask_user_question_lifecycle_is_independent_of_runner_state() {
+    use std::io::Write as _;
+
+    let root = scratch("explicit-questions");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let tree = root.join("repo-f1");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature/f1",
+            tree.to_str().unwrap(),
+        ],
+    );
+    let dir = tree.join("custom-state");
+    write(
+        &dir.join("feature.json"),
+        &json!({ "version": 2, "feature": "f1", "worktree": tree }),
+    );
+    let wait = (
+        "design",
+        "NEED_DOCS",
+        Some("DESIGN_MISSING"),
+        "2026-12-17 10:00:00",
+    );
+    run_state(&dir, &[wait]);
+    fs::write(
+        dir.join("parent-sessions.jsonl"),
+        "{\"session_id\":\"fixture-parent\"}\n",
+    )
+    .unwrap();
+    registry::register(
+        &home,
+        &repo,
+        AddedVia::Run,
+        Some((tree.clone(), "custom-state".into())),
+    )
+    .unwrap();
+    let mut observer = Observer::new(home.clone());
+    let mut tracker = AttentionTracker::default();
+    let now = at("2026-12-17 10:30:00");
+    tracker.prime(&observer.observe(now));
+
+    let call = |event: &str, tool: &str, session: &str, id: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.claude/hooks/feature_watch_question.sh");
+        let mut child = Command::new("bash")
+            .arg(path)
+            .env("CLAUDE_PROJECT_DIR", &repo)
+            .env("FEATURE_SKILL_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({
+                    "hook_event_name": event, "tool_name": tool,
+                    "session_id": session, "tool_use_id": id, "cwd": repo,
+                    "tool_input": {"questions": [{"question": "do not store this question"}]},
+                    "tool_response": {"answers": {"do not store this answer": "sensitive"}},
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+    };
+
+    let initial = observer.attention_fingerprint();
+    call("PreToolUse", "AskUserQuestion", "unbound", "wrong");
+    call("PreToolUse", "Bash", "fixture-parent", "not-a-question");
+    assert_eq!(observer.attention_fingerprint(), initial);
+    assert!(tracker.new_events(&observer.observe(now)).is_empty());
+
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "one");
+    assert_ne!(observer.attention_fingerprint(), initial);
+    let observed = observer.observe(now);
+    assert_eq!(observed.features[0].state.category, "DOCS_WAIT");
+    assert!(observed.features[0].state.attention);
+    let events = tracker.new_events(&observed);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].category, "USER_QUESTION");
+    assert_eq!(events[0].feature_id.as_deref(), Some("f1"));
+
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "one");
+    assert!(tracker.new_events(&observer.observe(now)).is_empty());
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "two");
+    call("PostToolUse", "AskUserQuestion", "fixture-parent", "two");
+    assert!(tracker.new_events(&observer.observe(now)).is_empty());
+
+    // Distinct pending questions can recur during the same status; old resolved ones never do.
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "three");
+    assert_eq!(tracker.new_events(&observer.observe(now)).len(), 1);
+    call(
+        "PostToolUseFailure",
+        "AskUserQuestion",
+        "fixture-parent",
+        "three",
+    );
+    call("Stop", "", "fixture-parent", "");
+    assert!(!observer.observe(now).features[0].state.attention);
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "two");
+    assert!(tracker.new_events(&observer.observe(now)).is_empty());
+
+    run_state(
+        &dir,
+        &[wait, ("worker", "RUNNING", None, "2026-12-17 10:20:00")],
+    );
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "four");
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "five");
+    assert_eq!(tracker.new_events(&observer.observe(now)).len(), 2);
+    call("SessionEnd", "", "fixture-parent", "");
+    assert!(!observer.observe(now).features[0].state.attention);
+
+    // An explicit question is the specific event when the same snapshot also needs an answer.
+    run_state(
+        &dir,
+        &[
+            wait,
+            (
+                "worker",
+                "NEED_USER",
+                Some("BLOCKING"),
+                "2026-12-17 10:21:00",
+            ),
+        ],
+    );
+    call("PreToolUse", "AskUserQuestion", "fixture-parent", "six");
+    let events = tracker.new_events(&observer.observe(now));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].category, "USER_QUESTION");
+    call("PostToolUse", "AskUserQuestion", "fixture-parent", "six");
+    assert!(tracker.new_events(&observer.observe(now)).is_empty());
+
+    for file in fs::read_dir(dir.join("user-questions")).unwrap().flatten() {
+        let value = fs::read_to_string(file.path()).unwrap();
+        assert!(!value.contains("do not store"));
+        assert!(!value.contains("fixture-parent"));
+        assert!(!value.contains("sensitive"));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn question_routing_uses_the_same_store_and_worktrees_as_watch() {
+    let root = scratch("question-registry");
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let legacy_home = root.join(".local/share/feature-skill");
+    let xdg = root.join("data store");
+    let home = xdg.join("feature-skill");
+    let tree_a = root.join("tree-a");
+    let tree_b = root.join("tree-b");
+    let state_a = tree_a.join(".agent-work");
+    let state_b = tree_b.join("nondefault state");
+    for (name, tree, state, dir) in [
+        ("a", &tree_a, &state_a, ".agent-work"),
+        ("b", &tree_b, &state_b, "nondefault state"),
+    ] {
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", name, tree.to_str().unwrap()],
+        );
+        write(
+            &state.join("feature.json"),
+            &json!({ "version": 2, "feature": name, "worktree": tree }),
+        );
+        run_state(
+            state,
+            &[("design", "NEED_DOCS", None, "2026-12-17 10:00:00")],
+        );
+        fs::write(
+            state.join("parent-sessions.jsonl"),
+            "{\"session_id\":\"shared-parent\"}\n",
+        )
+        .unwrap();
+        registry::register(
+            &home,
+            &repo,
+            AddedVia::Run,
+            Some((tree.clone(), dir.into())),
+        )
+        .unwrap();
+    }
+    registry::register(&legacy_home, &repo, AddedVia::Run, None).unwrap();
+
+    let call = |event: &str, cwd: &Path, override_home: Option<&Path>, id: &str| {
+        use std::io::Write as _;
+        let mut child = Command::new("bash")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../.claude/hooks/feature_watch_question.sh"),
+            )
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", &xdg)
+            .env("CLAUDE_PROJECT_DIR", &repo)
+            .env("FEATURE_SKILL_HOME", override_home.unwrap_or(Path::new("")))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({
+                    "hook_event_name": event, "tool_name": "AskUserQuestion",
+                    "session_id": "shared-parent", "tool_use_id": id, "cwd": cwd
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+
+    let now = at("2026-12-17 10:30:00");
+    let mut observer = Observer::new(home.clone());
+    let mut tracker = AttentionTracker::default();
+    tracker.prime(&observer.observe(now));
+    call("PreToolUse", &repo, None, "ambiguous");
+    assert!(!state_a.join("user-questions").exists());
+    assert!(!state_b.join("user-questions").exists());
+    assert!(tracker.new_events(&observer.observe(now)).is_empty());
+
+    call("PreToolUse", &tree_b, None, "exact");
+    let events = tracker.new_events(&observer.observe(now));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].feature_id.as_deref(), Some("b"));
+    // A closing hook may run from the shared parent after Watch disconnects the project.
+    let id = observer.observe(now).features[0].project_id.clone();
+    registry::disconnect(&home, &id).unwrap();
+    call("PreToolUse", &tree_b, None, "while-disconnected");
+    call("PostToolUse", &repo, None, "exact");
+    registry::register(&home, &repo, AddedVia::App, None).unwrap();
+    assert!(
+        !observer
+            .observe(now)
+            .features
+            .iter()
+            .any(|f| f.state.attention)
+    );
+
+    run_state(
+        &state_b,
+        &[("design", "FINALIZED", None, "2026-12-17 10:00:00")],
+    );
+    call("PreToolUse", &tree_b, None, "finalized");
+    assert!(!state_a.join("user-questions").exists());
+
+    // An explicit unreadable/uninitialized store must not fall back to the XDG/default one.
+    call(
+        "PreToolUse",
+        &tree_a,
+        Some(&root.join("missing")),
+        "missing",
+    );
+    assert!(!state_a.join("user-questions").exists());
+    call("PreToolUse", &repo, Some(&legacy_home), "override");
+    let events = tracker.new_events(&observer.observe(now));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].feature_id.as_deref(), Some("a"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn question_routing_uses_bound_event_repository_not_hook_project_fallback() {
+    use std::io::Write as _;
+
+    let root = scratch("question-repos");
+    let home = root.join("store");
+    let mut repos = Vec::new();
+    for name in ["a", "b", "unregistered"] {
+        let repo = root.join(name);
+        let tree = repo.join("feature");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                tree.to_str().unwrap(),
+            ],
+        );
+        let dir = tree.join(".agent-work");
+        write(
+            &dir.join("feature.json"),
+            &json!({ "version": 2, "feature": name, "worktree": tree }),
+        );
+        run_state(
+            &dir,
+            &[("design", "NEED_DOCS", None, "2026-12-17 10:00:00")],
+        );
+        fs::write(
+            dir.join("parent-sessions.jsonl"),
+            "{\"session_id\":\"shared-parent\"}\n",
+        )
+        .unwrap();
+        if name != "unregistered" {
+            registry::register(&home, &repo, AddedVia::Run, None).unwrap();
+        }
+        repos.push((repo, tree, dir));
+    }
+    let call = |event: &str, cwd: &Path, sid: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.claude/hooks/feature_watch_question.sh");
+        let mut child = Command::new("bash")
+            .arg(path)
+            .env("CLAUDE_PROJECT_DIR", &repos[0].0)
+            .env("FEATURE_SKILL_HOME", &home)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({
+                    "hook_event_name": event, "tool_name": "AskUserQuestion",
+                    "session_id": sid, "tool_use_id": "current-question", "cwd": cwd
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    let now = at("2026-12-17 10:30:00");
+    let mut observer = Observer::new(home.clone());
+    let mut tracker = AttentionTracker::default();
+    tracker.prime(&observer.observe(now));
+    call("PreToolUse", &repos[2].1, "shared-parent");
+    call("PreToolUse", &root, "shared-parent");
+    call("PreToolUse", &repos[1].0, "unbound");
+    assert!(
+        repos
+            .iter()
+            .all(|(_, _, dir)| !dir.join("user-questions").exists())
+    );
+    call("PreToolUse", &repos[1].1, "shared-parent");
+    let events = tracker.new_events(&observer.observe(now));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].feature_id.as_deref(), Some("b"));
+    call("PostToolUse", &repos[1].0, "shared-parent");
+    assert!(
+        !observer
+            .observe(now)
+            .features
+            .iter()
+            .any(|f| f.state.attention)
+    );
+    assert!(!repos[0].2.join("user-questions").exists());
+    fs::remove_dir_all(root).unwrap();
+}

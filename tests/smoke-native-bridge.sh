@@ -86,7 +86,7 @@ req_count() { ls "$ND/requests"/*.json 2>/dev/null | wc -l | tr -d ' '; }
 reset_native() { rm -rf "$ND" .agent-work/.session-* .agent-work/usage.jsonl; }
 
 # ---- 메인 세션 + Claude Code 흉내 ----
-# 환경: SIM_SESSION(메인 세션 id) SIM_MODEL SIM_EFFORT SIM_HANDBACK(1=보고를 SubagentHandback 으로) SIM_SIDE(Agent 부작용 명령) SIM_TAMPER(1=프롬프트 변조)
+# 환경: SIM_SESSION(메인 세션 id) SIM_MODEL SIM_FINAL_MODEL SIM_EFFORT SIM_HANDBACK(1=보고를 SubagentHandback 으로) SIM_SIDE(Agent 부작용 명령) SIM_TAMPER(1=프롬프트 변조)
 #       SIM_STOP(0=SubagentStop 미발생) SIM_AGENT_ID SIM_TOOL(강제 도구)
 #       SIM_POST(기본 1=PostToolUse 를 dispatch 직후에 보낸다 / 0=누락 / late=SubagentStop 뒤에 / dup=직후에 두 번)
 # 도구 호출마다 tool_use_id 가 다르다(SIM_TU) — 실제 Claude Code 와 같다. 메인 세션 전사는 MAIN_TR 이다(훅이 transcript_path 로 받는다).
@@ -155,10 +155,10 @@ sim_agent() { # report-text
       '{type:"assistant", agentId:$a, sessionId:$s, requestedModel:$m, effort:$e, message:{id:"msg_1", model:$m, stop_reason:"tool_use", usage:{input_tokens:10, cache_read_input_tokens:1000, cache_creation_input_tokens:100, output_tokens:50}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
     jq -nc --arg a "$aid" '{type:"user", agentId:$a, message:{role:"user", content:[{type:"tool_result", content:"file"}]}}'
     if [ "${SIM_HANDBACK:-0}" = 1 ]; then
-      jq -nc --arg a "$aid" --arg s "${SIM_SESSION:-sess-main}" --arg m "$model" --arg e "$effort" --arg r "$report" \
+      jq -nc --arg a "$aid" --arg s "${SIM_SESSION:-sess-main}" --arg m "${SIM_FINAL_MODEL:-$model}" --arg e "$effort" --arg r "$report" \
         '{type:"assistant", agentId:$a, sessionId:$s, requestedModel:$m, effort:$e, message:{id:"msg_2", model:$m, stop_reason:"tool_use", usage:{input_tokens:5, cache_read_input_tokens:2000, cache_creation_input_tokens:0, output_tokens:70}, content:[{type:"tool_use", name:"SubagentHandback", input:{message:$r}}]}}'
     else
-      jq -nc --arg a "$aid" --arg s "${SIM_SESSION:-sess-main}" --arg m "$model" --arg e "$effort" --arg r "$report" \
+      jq -nc --arg a "$aid" --arg s "${SIM_SESSION:-sess-main}" --arg m "${SIM_FINAL_MODEL:-$model}" --arg e "$effort" --arg r "$report" \
         '{type:"assistant", agentId:$a, sessionId:$s, requestedModel:$m, effort:$e, message:{id:"msg_2", model:$m, stop_reason:"end_turn", usage:{input_tokens:5, cache_read_input_tokens:2000, cache_creation_input_tokens:0, output_tokens:70}, content:[{type:"text", text:$r}]}}'
     fi
   } >> "$tr"
@@ -169,6 +169,245 @@ sim_stop() { # agent-id agent-type
   jq -n --arg s "${SIM_SESSION:-sess-main}" --arg a "$1" --arg t "$2" --arg tp "$TMP/transcripts/agent-$1.jsonl" --arg lam "${SIM_CLOSING:-}" \
     '{hook_event_name:"SubagentStop", session_id:$s, agent_id:$a, agent_type:$t, agent_transcript_path:$tp, stop_hook_active:false} + (if $lam=="" then {} else {last_assistant_message:$lam} end)' | "$HOOK"
 }
+
+
+# 합성 전사 10건을 실제 훅 → 캡처 → 브리지 → 원장 → 요약 경로로 돌린다. 모델·가격표는 변경하지 않는다.
+advisor_usage_cases() {
+  local fixtures="$PROJECT_SRC/tests/native-advisor-usage-fixture.py" idx name model requests cost agent key label out prompt cap
+  local rows="$TMP/advisor-rows.jsonl"
+  reset_native
+  while read -r idx name model requests cost; do
+    # 이 fixture의 7~24 요청은 API 호출 횟수다. 프로젝트 호출 한 건으로 수용한다.
+    agent="agent-advisor-$idx"; key="validator-advisor-$idx"; label="advisor-$name"; out="$TMP/advisor-$idx.json"
+    setcfg "s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"$model\"|"
+    role_ro VALIDATOR "$key" "$label" "$out"
+    [ "$RC" = 42 ] || { cat "$TMP/last.log"; fail "advisor $name: 요청 발행 실패 (rc $RC)"; }
+    sim_pre; sim_post "$agent" "$model"
+    prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
+    python3 "$fixtures" "$idx" "$agent" "$prompt" "$PASS_JSON" > "$TMP/transcripts/agent-$agent.jsonl" ||
+      fail "advisor $name: 합성 전사 작성 실패"
+    sim_stop "$agent" feature-validator
+    cap="$ND/results/$(req_get '.request_id').capture.json"
+    jq -e --argjson n "$requests" '.report_status=="OK" and .usage.api_requests==$n
+      and .usage.usage_side_iteration_requests==1 and .usage.usage_missing_requests==0' "$cap" >/dev/null ||
+      fail "advisor $name: 요청 경계 요약 불일치"
+    # 구형 캡처에는 상세가 없어서 전부 미확인이다. 보조 항목 제외 가드만 제거해도 TTL 누락은 남는다.
+    if [ "$idx" = 0 ]; then
+      ( source "$LOADER"; local old rates
+        rates="$(claude_model_pricing "$model")"
+        old="$(jq -c '.usage|del(.requests)' "$cap")"
+        jq -e '.status=="partial" and .error=="USAGE_ITERATIONS_EXCLUDED"' <<< "$(claude_native_usage_check "$old")" >/dev/null &&
+        jq -e '.estimated_cost_usd==null' <<< "$(claude_native_estimate_cost "$old" "$rates")" >/dev/null &&
+        old="$(jq -c '.usage_side_iteration_requests=0' <<< "$old")" &&
+        jq -e '.status=="transcript"' <<< "$(claude_native_usage_check "$old")" >/dev/null &&
+        jq -e '.estimated_cost_usd==null and (.assumptions|contains("TTL"))' <<< "$(claude_native_estimate_cost "$old" "$rates")" >/dev/null
+      ) || fail "advisor $name: 구형 캡처의 전체 누락 / 제외 가드 제거 뒤 TTL 누락을 재현하지 못함"
+    fi
+    jq -e --argjson n "$requests" '.usage.requests | length==$n' "$cap" >/dev/null ||
+      fail "advisor $name: 캡처의 요청별 상세가 없음"
+    role_ro VALIDATOR "$key" "$label" "$out"
+    [ "$RC" = 0 ] && [ "$(jq -r '.verdict' "$out")" = PASS ] ||
+      { cat "$TMP/last.log"; fail "advisor $name: 원문 수용 실패 (rc $RC)"; }
+    # 소비를 마친 뒤 동일 Agent Stop이 늦게 들어와도 가격·행이 늘지 않는다.
+    sim_stop "$agent" feature-validator
+    jq -ces --arg l "$label" --arg m "$model" --argjson c "$cost" --argjson n "$requests" '
+      map(select(.label==$l)) | select(length==1) | .[0]
+      | select(.cost_kind=="estimated" and .usage_observation_status=="transcript" and .cost_usd==null
+        and ((.estimated_cost_usd-$c)|fabs)<0.000001
+        and .usage_breakdown.api_requests==$n and .usage_breakdown.advisor_requests==1 and .usage_breakdown.unknown_components==0
+        and ((([.usage_breakdown.by_model[].estimated_cost_usd]|add)-$c)|fabs)<0.000001
+        and ([.usage_breakdown.by_model[].model]|sort)==([$m,"claude-fable-5-2"]|unique|sort))' .agent-work/usage.jsonl >> "$rows" ||
+      fail "advisor $name: 원장 금액·모델 귀속·관측 수 불일치: $(tail -1 .agent-work/usage.jsonl)"
+  done < <(python3 "$fixtures")
+  jq -se 'length==10 and ([.[].usage_breakdown.api_requests]|add)==129 and ([.[].usage_breakdown.advisor_requests]|add)==10
+      and ((([.[]|select(.label|startswith("advisor-010"))|.estimated_cost_usd]|add)-4.8241376)|fabs)<0.000001
+      and ((([.[]|select(.label|startswith("advisor-007"))|.estimated_cost_usd]|add)-45.2305250)|fabs)<0.000001' "$rows" >/dev/null ||
+    fail "Advisor: 피처별 복구 금액 및 요청 수 합산 불일치"
+  # 중복 원장 행을 더해도 자식 호출·가격·미확인 수가 부풀지 않는다.
+  head -1 "$rows" >> .agent-work/usage.jsonl
+  ( source "$LOADER"; usage_summary ) | jq -e '.invocations==10 and .duplicate_usage_rows==1 and .cost_unknown_invocations==0
+      and ((.estimated_cost_usd-50.0546626)|fabs)<0.000001
+      and ((.by_role.VALIDATOR.estimated_cost_usd-50.0546626)|fabs)<0.000001
+      and ((.by_model["claude-fable-5-2"].estimated_cost_usd-28.4010796)|fabs)<0.000001
+      and ((.by_model["claude-opus-5-5"].estimated_cost_usd-21.6535830)|fabs)<0.000001' >/dev/null ||
+    fail "Advisor: 사용량 요약 또는 중복 제거 불일치"
+  pass "Advisor: 합성 전사 10건·본 요청 129개·Advisor 10개 → \$50.0546626, 미확인 0, 구형 캡처와 재수용 비교"
+}
+advisor_identity_and_speed_case() {
+  local agent=agent-advisor-identity key=validator-advisor-identity label=advisor-identity
+  local model=claude-fable-5-2 out="$TMP/advisor-identity.json" prompt original transcript cap kind
+  reset_native
+  setcfg "s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"$model\"|"
+  role_ro VALIDATOR "$key" "$label" "$out"
+  [ "$RC" = 42 ] || fail "Advisor identity: 요청 발행 실패"
+  sim_pre; sim_post "$agent" "$model"
+  prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
+  original="$TMP/advisor-identity-good.jsonl"
+  transcript="$TMP/transcripts/agent-$agent.jsonl"
+  cap="$ND/results/$(req_get '.request_id').capture.json"
+  python3 "$PROJECT_SRC/tests/native-advisor-usage-fixture.py" 0 "$agent" "$prompt" "$PASS_JSON" > "$original"
+  # An unmatched latest handoff cannot establish the request (even with an older own handoff).
+  for kind in session agent; do
+    jq -sc --arg kind "$kind" '
+      .[1] as $own | if $kind=="session" then .[1].sessionId="foreign-session"
+      else .[1].agentId="foreign-agent"
+      end | [$own] + . | .[]' "$original" > "$transcript"
+    sim_stop "$agent" feature-validator
+    [ ! -e "$cap" ] && [ "$(req_get '.state')" = DISPATCHED ] ||
+      fail "Advisor identity: 다른 세션 $kind 레코드를 수용함"
+  done
+  # A foreign pre-handoff turn is not part of the requested continuation.
+  # Advisor omits speed; it must inherit the request speed, not an invented null.
+  jq -sc '.[0].sessionId="previous-invocation"
+    | .[3].message.usage.speed="fast"
+    | .[3].message.usage.iterations[0].speed="standard"
+    | .[3].message.usage.iterations[2].speed="standard"
+    | . + [ (.[-1] | .sessionId="foreign-session" | .message.usage.input_tokens=900000),
+      (.[-1] | .agentId="foreign-agent" | .message.usage.input_tokens=950000),
+      {type:"system",subtype:"compact_boundary",sessionId:"foreign-session",compactMetadata:{preTokens:900000}}]
+    | .[]' "$original" > "$transcript"
+  sim_stop "$agent" feature-validator
+  jq -e '.report_status=="OK" and .usage.api_requests==7 and .context_peak < 800000
+    and .compaction_observed==false and .compaction_count==0 and .compaction_pre_tokens==null
+    and ([.usage.requests[].usage.iterations[]? | select(.type=="advisor_message") | has("speed")]|all(. == false))' "$cap" >/dev/null ||
+      fail "Advisor identity/speed: 정상 세션 보고 또는 상속 상태가 훼손됨"
+  role_ro VALIDATOR "$key" "$label" "$out"
+  [ "$RC" = 0 ] || fail "Advisor identity/speed: 정상 보고 불수용"
+  # Fast has no registered rate; both the main request and inherited Advisor stay unknown.
+  jq -es --arg l "$label" 'map(select(.label==$l)) | length==1 and .[0].usage_breakdown.unknown_components==2
+    and .[0].usage_breakdown.reasons.PRICING_SPEED_UNSUPPORTED==2
+    and .[0].usage_breakdown.advisor_estimated_cost_usd==null
+    and .[0].usage_breakdown.main_estimated_cost_usd>0' .agent-work/usage.jsonl >/dev/null ||
+       fail "Advisor speed: 상속한 fast 금액이 올바르지 않음: $(tail -1 .agent-work/usage.jsonl)"
+  reset_native
+  role_ro VALIDATOR "$key" "$label" "$out"
+  [ "$RC" = 42 ] || fail "Advisor identity: 부정 회귀 요청 발행 실패"
+  sim_pre; sim_post "$agent" "$model"
+  prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
+  python3 "$PROJECT_SRC/tests/native-advisor-usage-fixture.py" 0 "$agent" "$prompt" "$PASS_JSON" > "$original"
+  jq -sc '. as $orig | .[-1].message.content[0].text="not a validator report"
+    | . + [($orig[-1] | .sessionId="foreign-session" | .message.content=[{type:"tool_use",name:"SubagentHandback",input:{message:.message.content[0].text}}])]
+    | .[]' "$original" > "$transcript"
+  sim_stop "$agent" feature-validator
+  cap="$ND/results/$(req_get '.request_id').capture.json"
+  jq -e '.report_source=="final_message"' "$cap" >/dev/null ||
+    fail "Advisor identity: 다른 세션의 Handback이 자기 보고를 대신함"
+  role_ro VALIDATOR "$key" "$label" "$out"
+  [ "$RC" = 1 ] && jq -e ".success == false" .agent-work/usage.jsonl >/dev/null ||
+    fail "Advisor identity: 다른 세션의 PASS로 자기 오류 보고를 수용함 (rc $RC)"
+  pass "Advisor identity/speed: 다른 세션 행은 제외, 정상 보고 보존, 외부 PASS 불수용, fast 상속"
+}
+# 보고 유무와 종료 상태는 결속된 전사만 결정한다. 외부 행을 추가해도 로컬 무보고·과금 관측을 보류하지 않는다.
+# 한 요청의 본 모델 $0.40 + Advisor $0.02. 실제 훅/브리지 종단만 사용하며 모델 호출·빌드·폴링 대기는 없다.
+advisor_bound_report_cases() {
+  local model=claude-fable-5-2 mode extra agent key label out prompt transcript cap req error want_rc want_status
+  local cases=0
+  while read -r mode extra; do
+    cases=$((cases + 1)); reset_native
+    agent="agent-bound-$cases"; key="validator-bound-$cases"; label="bound-$mode-$extra"; out="$TMP/$label.json"
+    setcfg "s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"$model\"|"
+    role_ro VALIDATOR "$key" "$label" "$out"
+    [ "$RC" = 42 ] || fail "$label: 요청 발행 실패 (rc $RC)"
+    sim_pre; sim_post "$agent" "$model"
+    req="$(req_file)"; cap="$ND/results/$(req_get '.request_id').capture.json"
+    prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
+    transcript="$TMP/transcripts/agent-$agent.jsonl"
+    jq -nc --arg p "$prompt" --arg a "$agent" --arg m "$model" --arg r "$PASS_JSON" --arg mode "$mode" --arg extra "$extra" '
+      def usage($n): {input_tokens:$n,output_tokens:0,cache_read_input_tokens:0,cache_creation_input_tokens:0,
+        cache_creation:{ephemeral_5m_input_tokens:0,ephemeral_1h_input_tokens:0}};
+      {type:"user",agentId:$a,sessionId:"sess-main",message:{role:"user",content:$p}} as $handoff
+      | {type:"assistant",agentId:$a,sessionId:"sess-main",requestedModel:$m,effort:"medium",message:{id:"bound-request",model:$m,
+          stop_reason:"end_turn",content:[{type:"text",text:$r}],
+          usage:(usage(50000) + {iterations:[(usage(50000)+{type:"message",model:$m}),(usage(2500)+{type:"advisor_message",model:$m})]})}} as $own
+      | ($own | .sessionId="foreign-session" | .message.usage=usage(900000)) as $foreign
+      | ($foreign | .message.stop_reason="tool_use" | .message.content=[{type:"tool_use",id:"foreign-bg",name:"Bash",input:{run_in_background:true}}]) as $tool
+      | {type:"system",subtype:"compact_boundary",sessionId:"foreign-session",compactMetadata:{preTokens:900000}} as $compact
+      | ([$handoff] + (if $mode=="none" then [] else [$own
+          | if $mode=="empty" or $mode=="legacy-empty" then .message.content=[]
+            elif $mode=="invalid" then .message.content[0].text="not a validator report"
+            elif $mode=="tool" then .message.stop_reason="tool_use" | .message.content=[{type:"tool_use",name:"Read",input:{}}]
+            elif $mode=="handback" then .message.stop_reason="tool_use" | .message.content=[{type:"tool_use",name:"SubagentHandback",input:{message:$r}}]
+            else . end] end))
+      | if ($mode|startswith("legacy-")) then map(del(.sessionId,.agentId)) else . end
+      | . + (if $extra=="tool" then [$tool]
+          elif $extra=="report" then [$foreign]
+          elif $extra=="compaction" then [$compact]
+          elif $extra=="mixed" then [$tool,
+            {type:"user",sessionId:"foreign-session",toolUseResult:{backgroundTaskId:"foreign-task"},
+              message:{role:"user",content:[{type:"tool_result",tool_use_id:"foreign-bg",content:"running"}]}},
+            $foreign,
+            ($foreign | .sessionId="sess-main" | .agentId="foreign-agent" | .message.stop_reason="tool_use"
+              | .message.content=[{type:"tool_use",name:"SubagentHandback",input:{message:$r}}]),$compact]
+          else [] end) | .[]' > "$transcript" || fail "$label: 전사 작성 실패"
+    FEATURE_NATIVE_REPORT_WAIT_TRIES=1 sim_stop "$agent" feature-validator
+    [ "$(jq -r '.state' "$req")" = RESULT_READY ] && [ -f "$cap" ] ||
+      fail "$label: 외부 행 때문에 자기 종료가 보류됨 (state $(jq -r '.state' "$req"))"
+    want_rc=1; want_status=NO_REPORT; error=NATIVE_REPORT_NO_REPORT
+    case "$mode" in
+      valid|legacy-valid|handback) want_rc=0; want_status=OK; error="";;
+      invalid) want_status=OK; error=NATIVE_REPORT_NOT_JSON;;
+      none) want_rc=43; error=NATIVE_MODEL_MISMATCH;;
+    esac
+    jq -e --arg st "$want_status" '.report_status==$st and .compaction_observed==false and .compaction_count==0' "$cap" >/dev/null ||
+      fail "$label: 자기 보고/압축 상태가 외부 행으로 바뀜"
+    if [ "$mode" = none ]; then
+      jq -e '.models_observed==[] and .usage==null and .context_peak==null' "$cap" >/dev/null || fail "$label: 외부 모델/과금 수용"
+    else
+      jq -e '.usage.api_requests==1 and .usage.usage_side_iteration_requests==1 and .context_peak==50000' "$cap" >/dev/null ||
+        fail "$label: 로컬 요청 사용량/문맥이 바뀜"
+    fi
+    role_ro VALIDATOR "$key" "$label" "$out"
+    [ "$RC" = "$want_rc" ] || { cat "$TMP/last.log"; fail "$label: 종료 코드 $RC (expected $want_rc)"; }
+    # 이미 소비/거부한 요청의 늦은 Stop은 캡처와 원장 비용을 다시 만들지 않는다.
+    FEATURE_NATIVE_REPORT_WAIT_TRIES=1 sim_stop "$agent" feature-validator
+    jq -es --arg err "$error" --argjson ok "$([ "$want_rc" = 0 ] && echo true || echo false)" \
+      'length==1 and .[0].success==$ok and (.[0].usage_error // "" | startswith($err))' .agent-work/usage.jsonl >/dev/null ||
+      fail "$label: 중복 원장 또는 실패 사유 유실"
+    if [ "$mode" = none ]; then
+      [ "$(jq -r '.state' "$req")" = REJECTED ] && jq -e '.estimated_cost_usd==null and .cost_kind=="unknown"' .agent-work/usage.jsonl >/dev/null ||
+        fail "$label: 관측 없는 실행을 성공/과금 확정으로 처리함"
+      role_ro VALIDATOR "$key" "$label" "$out"
+      [ "$RC" = 43 ] && [ "$(wc -l < .agent-work/usage.jsonl | tr -d " ")" = 1 ] || fail "$label: 재실행이 새 요청/원장을 만듦"
+    else
+      [ "$(jq -r '.state' "$req")" = CONSUMED ] && jq -e '.cost_kind=="estimated" and .usage_observation_status=="transcript"
+        and ((.estimated_cost_usd-0.42)|fabs)<0.000001
+        and ((.usage_breakdown.main_estimated_cost_usd-0.40)|fabs)<0.000001
+        and ((.usage_breakdown.advisor_estimated_cost_usd-0.02)|fabs)<0.000001
+        and .usage_breakdown.api_requests==1 and .usage_breakdown.unknown_components==0' .agent-work/usage.jsonl >/dev/null ||
+        fail "$label: 본 모델/Advisor 비용 또는 종결 상태 유실: $(cat .agent-work/usage.jsonl)"
+    fi
+    if [ "$want_rc" = 0 ]; then
+      jq -e '.verdict=="PASS"' "$out" >/dev/null || fail "$label: 자기 PASS 유실"
+    else
+      [ ! -e "$out" ] || fail "$label: 외부 PASS를 자기 보고로 수용함"
+    fi
+    pass "Advisor bound report: $mode/$extra → rc=$want_rc, $(jq -r '.state' "$req")"
+  done <<'CASES'
+empty clean
+empty tool
+empty report
+empty compaction
+empty mixed
+tool clean
+tool mixed
+invalid clean
+invalid mixed
+valid clean
+valid mixed
+handback clean
+handback mixed
+none clean
+none mixed
+legacy-empty clean
+legacy-empty mixed
+legacy-valid clean
+legacy-valid mixed
+CASES
+  [ "$cases" = 19 ] && [ ! -s "$CLI_LOG" ] || fail "Advisor bound report: 사례 누락 또는 실제 CLI 호출"
+}
+if [ "${1:-}" = "--advisor-bound-report-only" ]; then advisor_bound_report_cases; exit 0; fi
+if [ "${1:-}" = "--advisor-identity-only" ]; then advisor_identity_and_speed_case; advisor_bound_report_cases; exit 0; fi
+if [ "${1:-}" = "--advisor-usage-only" ]; then advisor_usage_cases; exit 0; fi
 
 # ================= R04 지원하지 않는 모델 / 모델·CLI override 충돌 =================
 r="$(bash -c 'source "$1"; REVIEWER_CLI=codex role_backend REVIEWER' _ "$LOADER" 2>&1)" && fail "R04: claude 모델 + REVIEWER_CLI=codex 가 통과함: $r"
@@ -288,11 +527,11 @@ jq -e --arg id "$id1" '.backend=="claude_native" and .role=="VALIDATOR" and .mod
 # native subagent 는 비용을 보고하지 않는다 — 전사의 토큰을 Claude 가격표(API 표준 요금)로 환산한 추정치를 적는다(reported 아님).
 #   claude-opus-5-5: 입력 3×$4 + 캐시 읽기 500×$0.20 + 캐시 쓰기 5분 12×$5 + 1시간 8×$8 + 출력 40×$20 = $1036 / 1M
 jq -e '.cost_kind=="estimated" and ((.estimated_cost_usd - 0.001036) | fabs) < 1e-12 and .pricing_basis=="anthropic-api-standard-2026-11-24" and .usage_observation_status=="transcript"
-  and .input_uncached==3 and .cache_read==500 and .cache_write==20 and (.pricing_assumptions|test("실제 청구액 아님"))' .agent-work/usage.jsonl >/dev/null \
+  and .input_uncached==3 and .cache_read==500 and .cache_write==20 and (.pricing_assumptions|tostring|contains("실제 청구액 아님"))' .agent-work/usage.jsonl >/dev/null \
   || fail "R26: native 호출의 비용 추정이 가격표 환산과 다름: $(cat .agent-work/usage.jsonl)"
 # 전사에서 토큰을 읽은 호출은 '사용량 미관측'이 아니다. 보고 줄은 추정 비용에 포함하고 추정 불가 0건으로 적는다
 r26_line="$( ( source "$LOADER"; usage_cost_report_line ) )"
-case "$r26_line" in *"추정 비용(codex·claude native) \$0.001 (API 표준 요금 기준 환산, estimated)"*"추정 불가 0건(사용량 미관측 0건"*"claude_native=1건(reported \$0, estimated \$0.001, unknown 0)"*) ;;
+case "$r26_line" in *"추정 비용(codex·claude native) \$0.001 (API 표준 요금 기준 환산, estimated)"*"부분·미집계 0건(일부 금액 확인 0건"*"claude_native=1건(reported \$0, estimated \$0.001, unknown 0)"*) ;;
   *) fail "R26: 비용 보고 줄이 native 추정 비용을 싣지 않거나 관측된 호출을 미관측으로 셈: $r26_line";; esac
 # 환산할 수 없는 경우는 0 달러가 아니라 unknown: 캐시 쓰기의 TTL 구분 없음 · fast mode · US 전용 추론 · 가격표에 없는 모델(프롬프트 길이별 요금인 haiku 포함)
 r26_est() { ( source "$LOADER"; claude_native_estimate_cost "$1" "$(claude_model_pricing claude-opus-5-5)" | jq -r '.estimated_cost_usd' ); }
@@ -366,16 +605,21 @@ pass "보고 레코드 지연 → 기다려 캡처 / 끝까지 없으면 NO_REPO
 # ================= U1 불완전한 usage 의 종단 경로: 훅이 누락을 세고, usage 행은 unknown + partial(완료 판정은 그대로) =================
 u1_row() { jq -c --arg l "$1" 'select(.label==$l)' .agent-work/usage.jsonl; }
 # 위 지연 보고 사례의 전사는 usage 에 cache_read·cache_creation 필드가 없다 → 필수 필드 누락. 결과는 수용됐고(위 rc 0) 비용만 unknown 이다
-[ "$(u1_row design-validator-round-05 | jq -r '[.cost_kind, .estimated_cost_usd, .usage_observation_status, .usage_error, .input_uncached, .output, .num_turns, .context_last_turn, .success] | @csv')" = '"unknown",,"partial","USAGE_FIELDS_INCOMPLETE",,,,,true' ] \
-  || fail "U1: 필수 필드가 없는 usage 가 추정 비용·토큰으로 기록됨: $(u1_row design-validator-round-05)"
+u1_row design-validator-round-05 | jq -e '.cost_kind=="unknown" and .estimated_cost_usd==null and .usage_observation_status=="partial"
+    and .usage_error=="USAGE_FIELDS_INCOMPLETE" and .usage_breakdown.api_requests==2
+    and .input_uncached==2 and .output==2 and .cache_read==null and .cache_write==null
+    and .usage_breakdown.unknown_components==2 and .context_last_turn==null and .success==true' >/dev/null \
+  || fail "U1: 불완전 요청을 집계 가능한 비용으로 기록했거나 요청 수를 잃음: $(u1_row design-validator-round-05)"
 # 실패한 호출의 사유(report 상태)는 usage 진단 코드에 덮이지 않는다
-[ "$(u1_row design-validator-round-06 | jq -r '[.cost_kind, .usage_observation_status, .usage_error, .success] | @csv')" = '"unknown","partial","NATIVE_REPORT_NO_REPORT+USAGE_FIELDS_INCOMPLETE",false' ] \
+u1_row design-validator-round-06 | jq -e '.cost_kind=="unknown" and .usage_observation_status=="partial"
+    and .usage_error=="NATIVE_REPORT_NO_REPORT+USAGE_FIELDS_INCOMPLETE" and .success==false' >/dev/null \
   || fail "U1: 보고 실패 사유와 usage 진단 코드가 함께 남지 않음: $(u1_row design-validator-round-06)"
-# assistant 메시지 2개 중 하나에 usage 가 없다 → API 요청 2건·usage 누락 1건으로 센다(요청 1건만 관측한 것으로 집계하지 않는다)
+# 두 번째 요청의 이전 스트림은 완전하지만 마지막 레코드에는 usage가 없다. 마지막 값만 검증해 API 요청 2건·usage 누락 1건으로 센다.
 role_ro VALIDATOR "validator-design-41-a" "design-validator-round-41" "$TMP/v41.json"; [ "$RC" = 42 ] || fail "U1: 요청 발행 실패"
 sim_pre; sim_post agentmiss claude-opus-5-5; u1_prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
 { jq -nc --arg p "$u1_prompt" '{type:"user", agentId:"agentmiss", sessionId:"sess-main", message:{role:"user", content:$p}}'
   jq -nc '{type:"assistant", agentId:"agentmiss", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"u1", model:"claude-opus-5-5", stop_reason:"tool_use", usage:{input_tokens:3, cache_read_input_tokens:500, cache_creation_input_tokens:20, output_tokens:40, cache_creation:{ephemeral_5m_input_tokens:12, ephemeral_1h_input_tokens:8}, speed:"standard", inference_geo:"global"}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
+  jq -nc '{type:"assistant", agentId:"agentmiss", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"u2", model:"claude-opus-5-5", stop_reason:null, usage:{input_tokens:10000, cache_read_input_tokens:0, cache_creation_input_tokens:0, output_tokens:20000}, content:[{type:"text", text:"<streaming>"}]}}'
   jq -nc --arg r "$PASS_JSON" '{type:"assistant", agentId:"agentmiss", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"u2", model:"claude-opus-5-5", stop_reason:"end_turn", content:[{type:"text", text:$r}]}}'
 } > "$TMP/transcripts/agent-agentmiss.jsonl"
 sim_stop agentmiss feature-validator
@@ -383,9 +627,10 @@ jq -e '.report_status=="OK" and .usage.api_requests==2 and .usage.usage_missing_
   || fail "U1: 훅이 usage 없는 요청을 세지 않음: $(jq -c '.usage' "$ND/results/$(req_get '.request_id').capture.json")"
 role_ro VALIDATOR "validator-design-41-b" "design-validator-round-41" "$TMP/v41.json"
 [ "$RC" = 0 ] && [ "$(jq -r '.verdict' "$TMP/v41.json")" = PASS ] || { cat "$TMP/last.log"; fail "U1: usage 가 불완전하다는 이유로 결과 수용이 바뀜 (rc $RC)"; }
-[ "$(u1_row design-validator-round-41 | jq -r '[.cost_kind, .estimated_cost_usd, .pricing_basis, .usage_observation_status, .usage_error, .input_uncached, .cache_read, .output, .success] | @csv')" = '"unknown",,,"partial","USAGE_REQUESTS_MISSING",,,,true' ] \
-  && u1_row design-validator-round-41 | jq -e '.pricing_assumptions | test("2건 중 1건의 usage 가 전사에 없다")' >/dev/null \
-  || fail "U1: usage 가 없는 요청이 있는데 추정 비용·토큰이 기록됨: $(u1_row design-validator-round-41)"
+u1_row design-validator-round-41 | jq -e '.cost_kind=="estimated" and .usage_observation_status=="partial" and .success==true
+    and ((.estimated_cost_usd-0.001036)|fabs)<1e-12 and .usage_breakdown.unknown_components==1
+    and (.usage_breakdown.reasons|tostring|contains("USAGE_REQUESTS_MISSING"))' >/dev/null \
+  || fail "U1: usage 없는 요청을 미확인으로 남기면서 다른 요청의 확인된 비용을 보존하지 못함: $(u1_row design-validator-round-41)"
 # 토큰 필드가 숫자가 아니거나 음수인 전사: 훅의 요약(jq 한 벌)이 죽지 않고 보고를 캡처하며, 그 요청을 불완전으로 센다
 role_ro VALIDATOR "validator-design-42-a" "design-validator-round-42" "$TMP/v42.json"; [ "$RC" = 42 ] || fail "U1: 요청 발행 실패(42)"
 sim_pre; sim_post agentneg claude-opus-5-5; u1_prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
@@ -398,21 +643,23 @@ jq -e '.report_status=="OK" and .usage.api_requests==1 and .usage.usage_incomple
 role_ro VALIDATOR "validator-design-42-b" "design-validator-round-42" "$TMP/v42.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U1: 수용 실패(42) (rc $RC)"; }
 [ "$(u1_row design-validator-round-42 | jq -r '[.cost_kind, .estimated_cost_usd, .usage_observation_status, .usage_error, .input_uncached] | @csv')" = '"unknown",,"partial","USAGE_FIELDS_INCOMPLETE",' ] \
   || fail "U1: 음수·비숫자 토큰이 추정 비용으로 기록됨: $(u1_row design-validator-round-42)"
-# 요청 안에 보조 모델 호출(advisor_message)이 있다: 그 토큰(입력 96060·출력 10356)은 요청 합계(입력 4·출력 411)에 없다 → 합계만으로 추정하지 않는다. type message 뿐인 iterations 는 정상이다
+# 요청 안의 동일한 advisor_message 두 개는 서로 다른 호출로 각각 자체 모델 단가로 계산한다.
 # 컨텍스트는 비용과 따로 잰다: 마지막 본 모델 호출(iterations 의 마지막 type message)의 입력 2 + 97610 이 그대로 남는다
 role_ro VALIDATOR "validator-design-43-a" "design-validator-round-43" "$TMP/v43.json"; [ "$RC" = 42 ] || fail "U1: 요청 발행 실패(43)"
 sim_pre; sim_post agentadv claude-opus-5-5; u1_prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
 { jq -nc --arg p "$u1_prompt" '{type:"user", agentId:"agentadv", sessionId:"sess-main", message:{role:"user", content:$p}}'
   jq -nc '{type:"assistant", agentId:"agentadv", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"a1", model:"claude-opus-5-5", stop_reason:"tool_use", usage:{input_tokens:2, cache_read_input_tokens:100, cache_creation_input_tokens:0, output_tokens:10, cache_creation:{ephemeral_5m_input_tokens:0, ephemeral_1h_input_tokens:0}, speed:"standard", inference_geo:"global", iterations:[{type:"message", input_tokens:2, output_tokens:10, cache_read_input_tokens:100, cache_creation_input_tokens:0}]}, content:[{type:"tool_use", name:"Read", input:{}}]}}'
-  jq -nc --arg r "$PASS_JSON" '{type:"assistant", agentId:"agentadv", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"a2", model:"claude-opus-5-5", stop_reason:"end_turn", usage:{input_tokens:4, cache_read_input_tokens:186251, cache_creation_input_tokens:0, output_tokens:411, cache_creation:{ephemeral_5m_input_tokens:0, ephemeral_1h_input_tokens:0}, speed:"standard", inference_geo:"global", iterations:[{type:"message", input_tokens:2, output_tokens:121, cache_read_input_tokens:88641, cache_creation_input_tokens:0}, {type:"advisor_message", model:"claude-fable-5-2", input_tokens:96060, output_tokens:10356, cache_read_input_tokens:0, cache_creation_input_tokens:0}, {type:"message", input_tokens:2, output_tokens:290, cache_read_input_tokens:97610, cache_creation_input_tokens:0}]}, content:[{type:"text", text:$r}]}}'
+  jq -nc --arg r "$PASS_JSON" '{type:"assistant", agentId:"agentadv", sessionId:"sess-main", requestedModel:"claude-opus-5-5", effort:"medium", message:{id:"a2", model:"claude-opus-5-5", stop_reason:"end_turn", usage:{input_tokens:4, cache_read_input_tokens:186251, cache_creation_input_tokens:0, output_tokens:411, cache_creation:{ephemeral_5m_input_tokens:0, ephemeral_1h_input_tokens:0}, speed:"standard", inference_geo:"global", iterations:[{type:"message", input_tokens:2, output_tokens:121, cache_read_input_tokens:88641, cache_creation_input_tokens:0}, {type:"advisor_message", model:"claude-fable-5-2", input_tokens:96060, output_tokens:10356, cache_read_input_tokens:0, cache_creation_input_tokens:0}, {type:"advisor_message", model:"claude-fable-5-2", input_tokens:96060, output_tokens:10356, cache_read_input_tokens:0, cache_creation_input_tokens:0}, {type:"message", input_tokens:2, output_tokens:290, cache_read_input_tokens:97610, cache_creation_input_tokens:0}]}, content:[{type:"text", text:$r}]}}'
 } > "$TMP/transcripts/agent-agentadv.jsonl"
 sim_stop agentadv feature-validator
 jq -e '.report_status=="OK" and .usage.api_requests==2 and .usage.usage_side_iteration_requests==1 and .usage.usage_missing_requests==0 and .usage.usage_incomplete_requests==0' "$ND/results/$(req_get '.request_id').capture.json" >/dev/null \
   || fail "U1: 훅이 보조 모델 호출이 있는 요청을 세지 않음: $(jq -c '.usage' "$ND/results/$(req_get '.request_id').capture.json")"
 role_ro VALIDATOR "validator-design-43-b" "design-validator-round-43" "$TMP/v43.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U1: 수용 실패(43) (rc $RC)"; }
-[ "$(u1_row design-validator-round-43 | jq -r '[.cost_kind, .estimated_cost_usd, .usage_observation_status, .usage_error, .output, .context_last_turn, .success] | @csv')" = '"unknown",,"partial","USAGE_ITERATIONS_EXCLUDED",,97612,true' ] \
-  && [ "$(u1_row design-validator-round-43 | jq -r '.context_source')" = last_message_iteration ] \
-  || fail "U1: 합계에 없는 보조 모델 호출이 있는데 추정 비용이 기록됐거나, 마지막 본 모델 호출의 컨텍스트(2 + 97610 — 요청 합계 186255 아님)가 남지 않음: $(u1_row design-validator-round-43)"
+u1_row design-validator-round-43 | jq -e '.cost_kind=="estimated" and .usage_observation_status=="transcript" and .success==true
+    and ((.estimated_cost_usd-2.4111542)|fabs)<1e-12 and .output==421 and .context_last_turn==97612
+    and .context_source=="last_message_iteration" and .usage_breakdown.api_requests==2
+    and .usage_breakdown.advisor_requests==2 and .usage_breakdown.unknown_components==0' >/dev/null \
+  || fail "U1: 독립 Advisor 비용과 본 모델 컨텍스트·토큰이 올바르지 않음: $(u1_row design-validator-round-43)"
 # message.id 가 없거나 문자열이 아닌 assistant 레코드: 서로 다른 요청 2건이 한 요청으로 묶여 마지막 토큰만 남으면 안 된다 → 묶지 않고 세기만 한다(요약 jq 가 죽지 않고 보고는 캡처)
 role_ro VALIDATOR "validator-design-44-a" "design-validator-round-44" "$TMP/v44.json"; [ "$RC" = 42 ] || fail "U1: 요청 발행 실패(44)"
 sim_pre; sim_post agentnoid claude-opus-5-5; u1_prompt="$(printf '%s' "$SIM_OUT" | jq -r '.hookSpecificOutput.updatedInput.prompt')"
@@ -424,10 +671,14 @@ sim_stop agentnoid feature-validator
 jq -e '.report_status=="OK" and .usage.api_requests==0 and .usage.usage_unidentified_records==2 and .usage.input_tokens==0' "$ND/results/$(req_get '.request_id').capture.json" >/dev/null \
   || fail "U1: 훅이 message.id 없는 레코드를 세지 않았거나 한 요청으로 묶음: $(cat "$ND/results/$(req_get '.request_id').capture.json" 2>/dev/null)"
 role_ro VALIDATOR "validator-design-44-b" "design-validator-round-44" "$TMP/v44.json"; [ "$RC" = 0 ] || { cat "$TMP/last.log"; fail "U1: 수용 실패(44) (rc $RC)"; }
-[ "$(u1_row design-validator-round-44 | jq -r '[.cost_kind, .estimated_cost_usd, .usage_observation_status, .usage_error, .input_uncached, .output, .num_turns, .context_last_turn, .success] | @csv')" = '"unknown",,"partial","USAGE_REQUEST_ID_MISSING",,,,605,true' ] \
-  || fail "U1: message.id 없는 요청이 정상 관측으로 기록됐거나, 마지막 레코드 자체의 usage 로 정해지는 컨텍스트(5 + 600)가 남지 않음: $(u1_row design-validator-round-44)"
-[ "$( ( source "$LOADER"; usage_summary | jq -r '[.usage_unobserved_invocations >= 5, .estimated_cost_usd < 0.01] | @csv' ) )" = 'true,true' ] || fail "U1: 불완전 관측 행이 미관측 집계에 들어가지 않음"
-pass "U1. 불완전한 usage(필수 필드 누락·음수·비숫자·일부 요청의 usage 누락·합계에 없는 보조 모델 호출·message.id 없는 레코드) → 비용 unknown·관측 partial·토큰 null, 결과 수용은 불변. context_last_turn 은 마지막 본 모델 호출의 usage 가 검증될 때만 따로 남는다"
+u1_row design-validator-round-44 | jq -e '.cost_kind=="unknown" and .estimated_cost_usd==null and .usage_observation_status=="unavailable"
+    and .usage_error=="USAGE_REQUEST_ID_MISSING" and .input_uncached==null and .output==null
+    and .usage_breakdown.api_requests==0 and .usage_breakdown.unknown_components==2 and .context_last_turn==605 and .success==true' >/dev/null \
+  || fail "U1: ID 없는 두 레코드를 귀속했거나, 마지막 레코드의 컨텍스트(5 + 600)를 잃음: $(u1_row design-validator-round-44)"
+[ "$( ( source "$LOADER"; usage_summary | jq -r '[.usage_unobserved_invocations >= 5, .estimated_cost_usd > 1.22] | @csv' ) )" = 'true,true' ] || fail "U1: 불완전 관측 행이 미관측 집계에 들어가지 않음"
+# 예산 경계의 통합 검사에서 사용할 실제 부분 관측 원장 행.
+u1_row design-validator-round-41 > "$TMP/advisor-partial-row.jsonl"
+pass "U1. 불완전한 usage(필수 필드 누락·음수·비숫자·일부 요청의 usage 누락·합계에 없는 보조 모델 호출·message.id 없는 레코드) → 확인분 보존과 이유 기록, 결과 수용은 불변. context_last_turn 은 마지막 본 모델 호출의 usage 가 검증될 때만 따로 남는다"
 
 # ================= U2 컨텍스트 최대값(context_peak)·압축 관측: 훅 캡처 → native usage 행 =================
 # 틀린 측정마다 다른 값이 나오게 짰다: 같은 id 의 앞 레코드 900001 · 보조 모델 항목 500100 · 보조 항목이 낀 요청 합계 600004 · 필드가 빠진 호출을 0 으로 읽으면 950000.
@@ -788,18 +1039,27 @@ jq -e --arg i "$u3_id" '.invocation_id == $i and .exit_code == 43 and .success =
   and .backend == "claude_native" and .role == "VALIDATOR" and .schema_version == 6 and (.prompt_bytes | type) == "number"' .agent-work/usage.jsonl >/dev/null \
   || fail "U3: 입력 지문 거부 행의 필드가 다름: $(cat .agent-work/usage.jsonl)"
 [ "$(jq -r '.state' "$ND/requests/$u3_id.json")" = REJECTED ] || fail "U3: 요청이 REJECTED 가 아님"
-# (2) 관측 모델 둘 → NATIVE_MODEL_MISMATCH: 행 1개, 모델은 요청 모델·비용 unknown(관측 모델 단가로 추측하지 않음)
+# (2) 요청별 모델 둘 → NATIVE_MODEL_MISMATCH. 결과는 거부하되, 가격이 확인된 요청만 합산한다.
 reset_native
 role_ro VALIDATOR "validator-design-05-a" "design-validator-round-05" "$TMP/u3.json"; [ "$RC" = 42 ] || fail "U3: 요청 발행 실패"
 u3_id="$(req_get '.request_id')"
-SIM_HANDBACK=1 sim_agent "$PASS_JSON" || fail "U3: dispatch 실패"
+SIM_HANDBACK=1 SIM_FINAL_MODEL=claude-sonnet-5-5 sim_agent "$PASS_JSON" || fail "U3: dispatch 실패"
 u3_cap="$ND/results/$u3_id.capture.json"
-jq '.models_observed = ["claude-opus-5-5","claude-sonnet-5-5"]' "$u3_cap" > "$u3_cap.tmp" && mv "$u3_cap.tmp" "$u3_cap" || fail "U3: 픽스처 — 관측 모델 둘 만들기 실패"
+jq -e '(.models_observed|sort)==["claude-opus-5-5","claude-sonnet-5-5"]
+  and ([.usage.requests[].model]|sort)==["claude-opus-5-5","claude-sonnet-5-5"]' "$u3_cap" >/dev/null ||
+  fail "U3: 전사에서 요청별 모델 둘을 포착하지 못함"
 role_ro VALIDATOR "validator-design-05-b" "design-validator-round-05" "$TMP/u3.json"
-[ "$RC" = 43 ] && grep -q NATIVE_MODEL_MISMATCH "$TMP/last.log" || { cat "$TMP/last.log"; fail "U3: 관측 모델 둘이 불수용되지 않음 (rc $RC)"; }
-[ "$(u3_rows "$u3_id")" = 1 ] && jq -e '.exit_code == 43 and .success == false and .model == "claude-opus-5-5" and .estimated_cost_usd == null and .cost_kind == "unknown"
-  and (.usage_error | test("NATIVE_MODEL_MISMATCH")) and (.pricing_assumptions | tostring | test("observed_model=ambiguous"))' .agent-work/usage.jsonl >/dev/null \
-  || fail "U3: 관측 모델 둘의 거부 행이 요청 모델·비용 unknown 이 아님: $(cat .agent-work/usage.jsonl 2>/dev/null)"
+[ "$RC" = 43 ] && grep -q NATIVE_MODEL_MISMATCH "$TMP/last.log" && [ ! -e "$TMP/u3.json" ] || { cat "$TMP/last.log"; fail "U3: 관측 모델 둘이 불수용되지 않음 (rc $RC)"; }
+# Opus 요청은 TTL 없는 쓰기 100토큰 때문에 미확인. Sonnet 요청은 (5×2 + 2000×0.1 + 70×10) / 10^6.
+[ "$(u3_rows "$u3_id")" = 1 ] && jq -e '.exit_code == 43 and .success == false and .model == "claude-opus-5-5"
+  and .cost_kind == "estimated" and .cost_usd == null and ((.estimated_cost_usd-0.00091)|fabs)<1e-10
+  and .usage_observation_status == "transcript" and (.usage_error | test("NATIVE_MODEL_MISMATCH"))
+  and (.usage_breakdown | .api_requests == 2 and .unknown_components == 1
+    and .main_pricing_complete == false and .main_priced_model == null and .reasons.CACHE_TTL_SPLIT_MISSING == 1
+    and ((.main_estimated_cost_usd-0.00091)|fabs)<1e-10
+    and any(.by_model[]; .model == "claude-opus-5-5" and .main_requests == 1 and .estimated_cost_usd == null)
+    and any(.by_model[]; .model == "claude-sonnet-5-5" and .main_requests == 1 and ((.estimated_cost_usd-0.00091)|fabs)<1e-10))' .agent-work/usage.jsonl >/dev/null \
+  || fail "U3: 모델 불일치 거부 행이 요청별 확인 금액과 미확인을 보존하지 않음: $(cat .agent-work/usage.jsonl)"
 # 출처가 결속된 거부 실행은 사용량이 합계에 들어가고 보고서에서 rejected(거부 코드 목록)로 분류된다 — 수용·출처 미결속으로 세지 않는다
 u3_cls="$(u3_acceptance)"
 [ "$u3_cls" = '{"accepted":0,"consumed_not_accepted":0,"no_accept_path":0,"rejected":1,"rejected_codes":["NATIVE_MODEL_MISMATCH"],"request_missing":0,"rejected_unbound_requests":{"requests":0,"codes":[]}}' ] \
@@ -832,7 +1092,7 @@ jq -c 'select(.invocation_id == "'"$u3_id"'") | .usage_observation_status = "par
 u3_cls="$(u3_acceptance)"
 [ "$(printf '%s' "$u3_cls" | jq -r '[.no_accept_path, .accepted, .rejected] | @csv')" = '1,0,0' ] || fail "U3: 검증자 행이 no_accept_path 로 분류되지 않음: $u3_cls"
 reset_native
-pass "U3. 출처 결속 뒤 거부(입력 지문·관측 모델 둘)는 REJECTED 표시 전 행 1개(exit 43·success false, 모델 둘이면 요청 모델·비용 unknown), 재보고는 행 없음, 출처 결속 실패는 행 없음, 소비 전 중단 뒤 재실행은 같은 행을 다시 쓰지 않음, 같은 invocation_id 는 한 번만 집계, 보고서 분류 rejected·rejected_unbound_requests·no_accept_path"
+pass "U3. 출처 결속 뒤 거부(입력 지문·관측 모델 둘)는 REJECTED 표시 전 행 1개(exit 43·success false, 모델 둘이면 확인된 요청 비용과 미확인 수를 따로 보존), 재보고는 행 없음, 출처 결속 실패는 행 없음, 소비 전 중단 뒤 재실행은 같은 행을 다시 쓰지 않음, 같은 invocation_id 는 한 번만 집계, 보고서 분류 rejected·rejected_unbound_requests·no_accept_path"
 
 # ================= R23 피처 worktree 와 원본 저장소가 다름 — 원본 변경은 경고·기록만 한다(불수용 아님) =================
 # 2026-11-30 사용자 결정: CLI 호출 시절처럼 다른 피처의 finalize·사용자 편집·커밋으로 정상 결과를 버리지 않는다(종전 NATIVE_WORKTREE_CONFUSION 불수용을 대체).
@@ -1224,6 +1484,22 @@ CB_FMAX=100 CB_FWARN=2 cb_ro VALIDATOR "validator-c13-h" "design-validator-round
 [ "$RC" = 42 ] && grep -qF 'FEATURE_WARN_COST_USD=2' "$TMP/last.log" || { cat "$TMP/last.log"; fail "C13: 경고 수준이 경고 후 진행하지 않음 (rc $RC)"; }
 pass "C13b. 역할 예산은 그 역할만 멈춤, 추정 불가 행은 warn=경고·진행 / stop=COST_BUDGET_UNOBSERVED, 경고 수준은 경고만"
 
+# 추정 금액이 일부 있는 호출은 알려진 지출과 미확인 한 건을 동시에 보존한다.
+reset_native; rm -f .agent-work/cost-budget-stop.json
+cp "$TMP/advisor-partial-row.jsonl" .agent-work/usage.jsonl
+cat "$TMP/advisor-partial-row.jsonl" >> .agent-work/usage.jsonl
+for role in "" VALIDATOR; do
+  cb_spend "$role" | jq -e '((.child-0.001036)|fabs)<1e-12 and .unknown_rows==1' >/dev/null ||
+    fail "C13: 부분 관측 금액 또는 호출 단위 미확인 수가 피처/역할 합계에서 달라짐 (${role:-feature})"
+done
+CB_RMAX="VALIDATOR=0.001" cb_ro VALIDATOR "validator-advisor-budget-1" "design-validator-round-47" "$TMP/c13.json"
+[ "$RC" = 44 ] && [ "$(cb_stop_field .reason)" = COST_BUDGET_EXCEEDED ] &&
+  [ ! -e "$ND/pending.json" ] || fail "C13: 부분 관측의 알려진 지출만으로 역할 상한을 넘겼는데 실행을 막지 않음"
+CB_RMAX="VALIDATOR=1" CB_POLICY=stop cb_ro VALIDATOR "validator-advisor-budget-2" "design-validator-round-48" "$TMP/c13.json"
+[ "$RC" = 44 ] && [ "$(cb_stop_field .reason)" = COST_BUDGET_UNOBSERVED ] &&
+  [ ! -e "$ND/pending.json" ] || fail "C13: 일부 금액을 안다는 이유로 stop 정책을 무시함"
+pass "C13: 실제 부분 관측 원장 행이 알려진 비용과 미확인 호출 한 건을 함께 유지; 초과·stop 정책 검증"
+
 # 누적 지출: 리뷰 attempt·워커 세대가 달라도 모두 더한다(중복 행은 usage_dedup 으로 한 번), 부모 귀속 추정을 더하고 공유는 옆에 둔다
 reset_native
 cb_row REVIEWER inv-a1 1.0 impl-review-a01-round-01; cb_row REVIEWER inv-a2 2.0 impl-review-a02-round-01
@@ -1375,4 +1651,7 @@ pass "H1. 판정 역할의 SubagentHandback 은 JSON 객체 하나만 통과, �
 # ================= 러너 연결(정적) =================
 RUN=".claude/skills/feature/scripts/feature-run.sh"
 [ "$(grep -c 'native_propagate_rc "\$rc"' "$RUN")" = 3 ] && grep -q "0|2|3|42) ;;" "$RUN" || fail "R24: feature-run 이 하위 루프의 42/43 을 세 stage 모두에서 올리지 않음"
+advisor_usage_cases
+advisor_identity_and_speed_case
+advisor_bound_report_cases
 echo "[SMOKE OK] native bridge — 워커 호출 지점은 tests/smoke-native-worker.sh"

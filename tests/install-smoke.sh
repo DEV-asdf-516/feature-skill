@@ -149,12 +149,15 @@ echo "[OK] A1. 첫 설치 — main 의 커밋만(미커밋 변경 제외)·소�
 # ---------- A2. 프로젝트를 주면 초기화까지 — 프로젝트에는 런타임 사본이 없다 ----------
 PROJECT="$SCRATCH/project"; git init -q "$PROJECT"
 install_from "$MAIN" "$PROJECT"
-[ "$RC" = 0 ] && [ -f "$PROJECT/.claude/feature/config.sh" ] && [ -x "$PROJECT/.claude/hooks/feature_native_agent.sh" ] && [ -x "$PROJECT/.codex/hooks/worker_guard.sh" ] \
+[ "$RC" = 0 ] && [ -f "$PROJECT/.claude/feature/config.sh" ] && [ -x "$PROJECT/.claude/hooks/feature_native_agent.sh" ] && [ -x "$PROJECT/.claude/hooks/feature_watch_question.sh" ] && [ -x "$PROJECT/.codex/hooks/worker_guard.sh" ] \
   || fail "A2: 프로젝트가 초기화되지 않음(rc $RC): $(cat "$OUT")"
 [ "$(cd "$PROJECT" && find . -path ./.git -prune -o \( -name 'SKILL.md' -o -name 'feature-run.sh' -o -name 'feature-contract' -o -name 'feature-live' -o -path '*/scripts/lib' \) -print)" = "" ] || fail "A2: 프로젝트에 런타임 사본이 있음"
 grep -q 'TEST_CMD LINT_CMD' "$OUT" || fail "A2: 채울 설정을 알리지 않음"
-jq -e '(.hooks.PostToolUse | length) == 5 and (.hooks.PostToolUse[0:4] | map(.matcher) == ["Agent", "SendMessage", "Agent", "SendMessage"])
-  and (.hooks.PostToolUse[4] == {matcher: "Bash", hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/tool-output.sh"}]})
+jq -e '. as $settings | ([.hooks.PostToolUse[] | select(.matcher!="AskUserQuestion")]) as $old_post | (.hooks.PostToolUse | length) == 6 and (($old_post[0:4]) | map(.matcher) == ["Agent", "SendMessage", "Agent", "SendMessage"])
+  and ($old_post[4] == {matcher: "Bash", hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/tool-output.sh"}]})
+  and (([.hooks.PostToolUse[] | select(.matcher=="AskUserQuestion")] | .[0]) == {matcher: "AskUserQuestion", hooks: [{type: "command", command: "$CLAUDE_PROJECT_DIR/.claude/hooks/feature_watch_question.sh"}]})
+  and (all("PreToolUse", "PostToolUseFailure"; . as $event | any($settings.hooks[$event][]; .matcher=="AskUserQuestion" and any(.hooks[]; .command=="$CLAUDE_PROJECT_DIR/.claude/hooks/feature_watch_question.sh"))))
+  and (all("Stop", "SessionEnd"; . as $event | any($settings.hooks[$event][]; any(.hooks[]; .command=="$CLAUDE_PROJECT_DIR/.claude/hooks/feature_watch_question.sh"))))
   and ([.hooks.SessionStart[] | select(.matcher == "compact") | .hooks[].command] == ["$CLAUDE_PROJECT_DIR/.claude/hooks/compact_recovery.sh"])
   and ([.hooks.PreCompact[] | select(has("matcher") | not) | .hooks[].command] == ["$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/precompact.sh"])' \
   "$PROJECT/.claude/settings.json" >/dev/null || fail "A2: settings.json 의 훅 등록이 다름"

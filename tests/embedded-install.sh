@@ -22,7 +22,7 @@ fi
 runtime_artifact_copy "$FEATURE_SMOKE_RUNTIME_DIR" "$skill/bin" || { echo "[embedded-install] $RUNTIME_ARTIFACT_DETAIL" >&2; exit 1; }
 chmod +x "$skill"/scripts/*.sh "$skill"/scripts/hooks/*.sh
 cp "$root/.claude/skills/feature-patch/SKILL.md" "$target/.claude/skills/feature-patch/SKILL.md"
-for hook in inject_conventions.sh pre_bash_guard.sh compact_recovery.sh feature_native_agent.sh feature_native_wake.sh feature_continuation_notice.sh core_rules.md; do
+for hook in inject_conventions.sh pre_bash_guard.sh compact_recovery.sh feature_native_agent.sh feature_native_wake.sh feature_continuation_notice.sh feature_watch_question.sh core_rules.md; do
   cp -p "$root/.claude/hooks/$hook" "$target/.claude/hooks/$hook"
 done
 cp "$root/.claude/settings.json" "$target/.claude/settings.json"

@@ -149,11 +149,20 @@ function costText(cost) {
   const observed = (v, calls) => v != null && (calls == null ? Number(v) > 0 : Number(calls) > 0);
   if (observed(cost.reported_cost_usd, cost.reported_observed_invocations)) parts.push(`자식 호출 ${money(cost.reported_cost_usd)} 보고`);
   if (observed(cost.estimated_cost_usd, cost.estimated_observed_invocations)) parts.push(`${money(cost.estimated_cost_usd)} 추정`);
-  if (cost.cost_unknown_invocations) parts.push(`금액 미확인 ${cost.cost_unknown_invocations}건`);
-  if (cost.usage_unobserved_invocations) parts.push(`사용량 미관측 ${cost.usage_unobserved_invocations}건`);
+  if (cost.incomplete_invocations) {
+    const partial = Number(cost.partial_cost_invocations || 0);
+    const missing = Number(cost.incomplete_invocations) - partial;
+    if (partial > 0) parts.push('부분 집계 ' + partial + '건');
+    if (missing > 0) parts.push('미집계 ' + missing + '건');
+  } else if (cost.cost_unknown_invocations) parts.push(`금액 미확인 ${cost.cost_unknown_invocations}건`);
+  if (cost.incomplete_invocations == null && cost.usage_unobserved_invocations) parts.push(`사용량 미관측 ${cost.usage_unobserved_invocations}건`);
   const main = cost.main_orchestrator;
-  const parent = main && ['observed', 'partial'].includes(main.status) && observed(main.estimated_cost_usd, main.estimated_observed_requests)
-    ? `부모 세션 ${money(main.estimated_cost_usd)} 추정`
+  const parentObserved = main && ['observed', 'partial'].includes(main.status);
+  const parentPartial = parentObserved && (main.status === 'partial' || Number(main.cost_unknown_requests) > 0);
+  const parent = parentObserved
+    ? observed(main.estimated_cost_usd, main.estimated_observed_requests)
+      ? `부모 세션 ${money(main.estimated_cost_usd)} 추정${parentPartial ? ' (부분 집계)' : ''}`
+      : '부모 세션 금액 미확인'
     : '부모 세션 미관측';
   const at = new Date(millis(cost.aggregated_at));
   const note = [parent];

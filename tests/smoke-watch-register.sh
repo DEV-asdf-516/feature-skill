@@ -8,6 +8,7 @@
 #   W1. init --plan·실패한 init 은 등록하지 않고, 성공한 init 은 원본을 INIT 으로 등록한다. status·entry 는 등록 기록을 바꾸지 않는다
 #   W2. 러너의 일반 실행(DESIGN_MISSING 에서 멈춘 첫 실행)은 원본과 worktree 의 WORK_DIR 을 등록하고, --contract-impact·--record-decision 은 등록 기록을 바꾸지 않는다
 #   W3. 등록 기록 디렉터리에 쓸 수 없어도 init·러너의 종료 코드·stdout·FEATURE-RESULT 블록·run-state.json 이 W1·W2 와 같고 WARN 줄이 없다
+#   W4. --new 는 이전 부모와 현재 부모 결속을 분리하고 첫 문서 대기부터 AskUserQuestion 을 기록한다
 # =============================================================
 set -u
 unset FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_SKILL_DEBUG_HOOK FEATURE_SKILL_DEBUG_AT WORK_DIR CLAUDE_PID
@@ -97,3 +98,20 @@ for name in init run run-state.json impact decision; do
   cmp -s "$A/result/$name" "$B/result/$name" || fail "W3: $name 이 등록할 수 있을 때와 다름: $(diff "$A/result/$name" "$B/result/$name" | head -10)"
 done
 pass "W3: 등록 기록에 쓸 수 없어도 init·러너의 종료 코드·출력·FEATURE-RESULT 블록·run-state.json 이 같고 WARN 줄이 없다"
+
+# ===== W4 =====
+# --new archives the old binding, then binds only the session which starts the new run.
+AW="$A/proj-feature-f1/.agent-work"
+printf '%s\n' '{"session_id":"previous-parent"}' > "$AW/parent-sessions.jsonl"
+CLAUDE_CODE_SESSION_ID=new-parent run_at "$A/proj" run --feature f1 --new --archive-as watch-restart
+[ "$RC" = 3 ] && grep -q DESIGN_MISSING "$TMP/out" || fail "W4: --new 가 DESIGN_MISSING 으로 멈추지 않음(rc $RC)"
+jq -es 'map(.session_id) == ["previous-parent"]' "$AW/archive/watch-restart/parent-sessions.jsonl" >/dev/null \
+  || fail "W4: archive 에 이전 부모 세션만 있어야 함"
+jq -es 'map([.session_id,.kind]) == [["new-parent","new"]]' "$AW/parent-sessions.jsonl" >/dev/null \
+  || fail "W4: 문서 대기 중 새 부모 세션 결속 없음"
+jq -nc --arg cwd "$A/proj" '{cwd:$cwd,hook_event_name:"PreToolUse",tool_name:"AskUserQuestion",tool_use_id:"test-restart",session_id:"new-parent"}' \
+  | CLAUDE_PROJECT_DIR="$A/proj" bash "$A/proj/.claude/hooks/feature_watch_question.sh"
+jq -es 'map(.state) == ["pending"]' "$AW"/user-questions/*.json >/dev/null \
+  || fail "W4: 재시작 직후 문서 대기에서 새 질문이 기록되지 않음"
+[ ! -s "$CALLS" ] || fail "W4: 모델 CLI 가 불렸다: $(cat "$CALLS")"
+pass "W4: --new 는 이전 결속만 archive 하고 문서 대기 전 현재 부모를 새 실행에 결속한다"

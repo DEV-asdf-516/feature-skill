@@ -188,7 +188,7 @@ modes() { (cd "$V" && find "$@" -exec stat "${STAT[@]}" {} + | awk '{print $2}' 
   && [ "$(modes SKILL.md scripts/lib prompts schemas references agents templates/project/config.sh bin/runtime-manifest.json release-manifest.json -type f)" = 444 ] || fail "V1: 권한이 555/444 가 아님"
 [ ! -e "$V/config.sh" ] && [ ! -e "$V/specs" ] && [ ! -e "$V/tests" ] && [ -f "$V/templates/shipped-files.tsv" ] && [ -f "$V/templates/feature-patch/SKILL.md" ] \
   && [ "$(ls "$V/hooks" | paste -sd' ' -)" = "compact_recovery.sh feature_continuation_notice.sh feature_native_agent.sh feature_native_wake.sh" ] \
-  && [ "$(ls "$V/templates/project" | paste -sd' ' -)" = "config.sh core_rules.md delegator.sh hooks.json inject_conventions.sh pre_bash_guard.sh script-entry.sh settings.json worker_guard.sh" ] || fail "V1: 버전의 구성이 다름: $(find "$V" -maxdepth 2)"
+  && [ "$(ls "$V/templates/project" | paste -sd' ' -)" = "config.sh core_rules.md delegator.sh feature_watch_question.sh hooks.json inject_conventions.sh pre_bash_guard.sh script-entry.sh settings.json worker_guard.sh" ] || fail "V1: 버전의 구성이 다름: $(find "$V" -maxdepth 2)"
 homes="$(FEATURE_SKILL_HOME= XDG_DATA_HOME= HOME=/h release_home)|$(FEATURE_SKILL_HOME= XDG_DATA_HOME=/x release_home)|$(FEATURE_SKILL_HOME=/s release_home)"
 [ "$homes" = "/h/.local/share/feature-skill|/x/feature-skill|/s" ] || fail "V1: 저장소 루트 유도가 다름: $homes"
 shared_layout_source "$TMP/no-ref" && rm "$TMP/no-ref/.claude/skills/feature/references/pitfalls.md"

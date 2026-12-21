@@ -128,10 +128,10 @@ fn notice(snapshot: &Snapshot, event: &AttentionEvent) -> Notice {
             || event.project_id.clone(),
             |n| n.to_string_lossy().into_owned(),
         );
-    let phrase = if event.category == "ERROR" {
-        "오류"
-    } else {
-        "답변 필요"
+    let phrase = match event.category {
+        "ERROR" => "오류",
+        "USER_QUESTION" => "새 질문 · 답변 필요",
+        _ => "답변 필요",
     };
     Notice {
         title: "Feature Watch".into(),

@@ -125,12 +125,14 @@ kept_state() { (cd "$P" && stat "${STAT[@]}" $kept && shasum -a 256 $kept); }
 before="$(kept_state)"; run_at "$P" init
 [ "$RC" = 0 ] && [ "$(kept_state)" = "$before" ] || fail "I4: 이미 있는 파일이 바뀌었거나 init 이 실패함(rc $RC)"
 grep -q 'settings.json 의 PreCompact 에 precompact.sh 미등록' "$TMP/out" && grep -q 'settings.json 의 SessionStart 에 compact_recovery.sh 가 있지만 matcher "compact" 로 실행되는 항목이 없습니다' "$TMP/out" \
-  && grep -q 'hooks.json 의 PreToolUse 에 worker_guard.sh 미등록' "$TMP/out" && [ "$(grep -c '이 파일은 고치지 않았다' "$TMP/out")" = 3 ] || fail "I4: 빠진 등록이 정확히 셋으로 안내되지 않음"
+  && grep -q 'settings.json 의 Stop 에 feature_watch_question.sh 미등록' "$TMP/out" \
+  && grep -q 'hooks.json 의 PreToolUse 에 worker_guard.sh 미등록' "$TMP/out" && [ "$(grep -c '이 파일은 고치지 않았다' "$TMP/out")" = 4 ] || fail "I4: 빠진 등록이 정확히 넷으로 안내되지 않음"
 # 출력한 항목을 그대로 더하면 등록이 완성된다
 awk '/^\{$/ { on = 1 } on { print } /^\}$/ { on = 0 }' "$TMP/out" > "$TMP/entries"
-[ "$(jq -s length "$TMP/entries")" = 3 ] || fail "I4: 출력한 항목이 JSON 셋이 아님"
+[ "$(jq -s length "$TMP/entries")" = 4 ] || fail "I4: 출력한 항목이 JSON 넷이 아님"
 merge='reduce $add[].hooks as $h (.; reduce ($h | to_entries[]) as $e (.; .hooks[$e.key] += $e.value))'
-jq -s '.[0:2]' "$TMP/entries" > "$TMP/claude-entries"; jq -s '.[2:]' "$TMP/entries" > "$TMP/codex-entries"
+jq -s 'map(select(.hooks | has("PreToolUse") | not))' "$TMP/entries" > "$TMP/claude-entries"
+jq -s 'map(select(.hooks | has("PreToolUse")))' "$TMP/entries" > "$TMP/codex-entries"
 jq --slurpfile a "$TMP/claude-entries" '$a[0] as $add | '"$merge" "$P/.claude/settings.json" > "$TMP/merged" && cat "$TMP/merged" > "$P/.claude/settings.json"
 jq --slurpfile a "$TMP/codex-entries" '$a[0] as $add | '"$merge" "$P/.codex/hooks.json" > "$TMP/merged" && cat "$TMP/merged" > "$P/.codex/hooks.json"
 grep -q 'Codex 가드가 이 버전의 배포본과 다르고' "$TMP/out" || fail "I4: 고친 가드를 알리지 않음"
@@ -139,7 +141,7 @@ run_at "$P" init
 # 사용자가 고친 pre_bash_guard.sh 에는 이 버전의 승인 가드 표식이 없다 — 등록을 다 채워도 그 사실 하나는 남는다(고친 파일이라 init 은 바꾸지 않는다)
 [ "$RC" = 0 ] && [ "$(grep -c 'WARN' "$TMP/out")" = 1 ] && grep -q 'pre_bash_guard.sh 의 훅 파일에 이 버전의 기능(contract-change-approval-v1)이 없다 .*고친 파일이다' "$TMP/out" \
   && cmp -s "$P/.claude/hooks/pre_bash_guard.sh" "$TMP/custom-pre-bash-guard.sh" || fail "I4: 출력한 항목을 더하고 가드 지문을 등록한 뒤 남는 경고가 고친 승인 가드 하나가 아님(rc $RC)"
-pass "I4: 있는 파일은 바이트·시각 그대로, 빠진 등록 셋은 그대로 더하면 완성되는 항목으로 출력, 고친 Codex 가드는 지문을 등록할 때까지 알린다, 승인 가드가 없는 고친 훅은 알리기만 한다"
+pass "I4: 있는 파일은 바이트·시각 그대로, 빠진 등록 넷(Watch Stop 포함)은 그대로 더하면 완성되는 항목으로 출력, 고친 Codex 가드는 지문을 등록할 때까지 알린다, 승인 가드가 없는 고친 훅은 알리기만 한다"
 
 # ===== I5 =====
 git -C "$ONE" worktree add -q -b linked "$W/linked" || fail "I5: worktree 준비 실패"

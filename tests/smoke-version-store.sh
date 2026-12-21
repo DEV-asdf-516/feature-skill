@@ -23,7 +23,6 @@ unset FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_SKILL_DEBUG_HOOK FEATURE_
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_SRC/tests/runtime-fixture.sh"
 source "$PROJECT_SRC/tests/shared-layout-fixture.sh"
-REAL_HOME="$HOME"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/smoke-version-store-XXXXXX")" && TMP="$(cd "$TMP" && pwd -P)" || exit 1
 trap 'shared_layout_remove "$TMP"' EXIT
 shared_layout_home "$TMP/user" || exit 1
@@ -74,8 +73,11 @@ VA="$(release_version_id "$CA")"; VB="$(release_version_id "$CB")"
 
 # ===== G1 =====
 printf 'touch %q\n' "$TMP/managed-ran" > "$TMP/probe.sh"
+# run-smokes의 HOME 자체가 임시 디렉터리다. 그 안의 경로를 거부 사례로 사용하지 않는다.
+# 루트는 임시 디렉터리의 바깥이며, probe는 성공해도 임시 표식 외에는 쓰지 않는다.
+outside="$(cd / && pwd -P)" || fail "G1: 임시 범위 밖 경로를 찾지 못함"
 for name in HOME FEATURE_SKILL_HOME CLAUDE_CONFIG_DIR; do
-  (export "$name=$REAL_HOME/feature-skill-smoke-none"; shared_layout_manage "$TMP/probe.sh") > "$TMP/out" 2>&1 && fail "G1: $name 이 실제 홈 아래인데 실행됨"
+  (export "$name=$outside"; shared_layout_manage "$TMP/probe.sh") > "$TMP/out" 2>&1 && fail "G1: $name 이 임시 범위 밖인데 실행됨"
   grep -q "$name(" "$TMP/out" && [ ! -e "$TMP/managed-ran" ] || fail "G1: $name 의 거부 사유가 없거나 프로그램이 실행됨"
 done
 shared_layout_manage "$TMP/probe.sh" && [ -e "$TMP/managed-ran" ] || fail "G1: 임시 위치인데 실행되지 않음"

@@ -251,12 +251,45 @@ case "$event" in
     # 이 Agent 가 마지막으로 받은 인계 프롬프트와 그 뒤의 레코드만 본다 — 재개된 Agent 의 이전 턴을 섞지 않는다.
     # 인계 프롬프트 = 문자열 content 의 user 레코드 중 'FEATURE-NATIVE-REQUEST <경로>' 줄을 가진 마지막 것. 신규 호출은 비-meta 레코드의 첫 줄,
     # 재개(SendMessage)는 isMeta 레코드의 포장 안쪽이다 — isMeta 여부로 거르지 않는다(시스템 리마인더 같은 다른 meta 레코드는 그 줄이 없다).
-    read_summary() { jq -sc '
+    stop_session="$(printf '%s' "$payload" | jq -r '.session_id // ""')"
+    stop_agent="$(printf '%s' "$payload" | jq -r '.agent_id // ""')"
+    [ -n "$stop_agent" ] || { trace STOP_NO_AGENT_ID; exit 0; }
+    [ -n "$stop_session" ] || { trace STOP_SESSION_MISMATCH; exit 0; }
+    read_summary() { jq -sc --arg sid "$stop_session" --arg aid "$stop_agent" '
+      def usage_model: if type=="string" and test("^[a-zA-Z0-9_.-]{1,120}$") then . else null end;
+      def usage_fields:
+        if type != "object" then null else
+          {input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens,cache_creation,speed,inference_geo,service_tier}
+          | with_entries(if .key=="cache_creation" and (.value|type)=="object" then
+              .value |= ({ephemeral_5m_input_tokens,ephemeral_1h_input_tokens} | with_entries(.value |= if type=="number" or .==null then . else false end))
+            elif .key=="speed" or .key=="inference_geo" or .key=="service_tier" then
+              .value |= if .==null then null elif type=="string" and test("^[a-zA-Z0-9_.-]{1,64}$") then . else "invalid" end
+            else .value |= if type=="number" or .==null then . else false end end)
+        end;
+      def usage_only:
+        . as $u | usage_fields
+        | if .==null or $u.iterations==null then .
+          elif ($u.iterations|type)!="array" then .iterations=false
+          else .iterations=[$u.iterations[] | if type=="object" then
+                . as $i | usage_fields
+                | with_entries(select(.key as $k | ($k!="speed" and $k!="inference_geo" and $k!="service_tier") or ($i|has($k))))
+                | . + {model:($i.model | usage_model),
+                  type:($i.type | if .=="message" or .=="advisor_message" then . else "unknown" end)}
+              else false end] end;
+
       def num0: if type=="number" then . else 0 end;
       def objf($k): if type=="object" then .[$k] else null end;
       (to_entries | map(select(.value.type=="user" and (.value.message.content|type)=="string" and (.value.message.content|test("(^|\\n)FEATURE-NATIVE-REQUEST /")))) | last) as $p
-      | if $p == null then {prompt:null} else
-          ([.[$p.key+1:][] | select(.type=="assistant")]) as $a
+      | if $p == null then {prompt:null}
+        elif $p.value.sessionId != null and $p.value.sessionId != $sid then
+          {prompt:$p.value.message.content, identity_mismatch:"STOP_TRANSCRIPT_SESSION_MISMATCH"}
+        elif $p.value.agentId != null and $p.value.agentId != $aid then
+          {prompt:$p.value.message.content, identity_mismatch:"STOP_TRANSCRIPT_AGENT_MISMATCH"}
+        else
+          # 인계는 결속하되 공유 전사에 섞인 다른 세션/Agent 행만 제외한다.
+          # ID 없는 레거시 행은 기존 인계 경계를 따르고, 같은 슬라이스를 보고·사용량·백그라운드·압축 모두에 쓴다.
+          ([.[$p.key+1:][] | select((.sessionId==null or .sessionId==$sid) and (.agentId==null or .agentId==$aid))]) as $bound
+          | ([$bound[] | select(.type=="assistant")]) as $a
           | ([$a[] | .message.content[]? | select(.type=="tool_use" and .name=="SubagentHandback") | .input.message] | last) as $hb
           | ($a | last) as $last
           | { prompt: $p.value.message.content, prompt_is_meta: ($p.value.isMeta == true),
@@ -289,7 +322,7 @@ case "$event" in
               #         평범한 user/assistant 텍스트·도구 결과 안의 같은 모양 문자열, 실행 전·인계 전 알림, 진행 중·모르는 status, 모순된 ID 는 종결 증거가 아니다.
               #   pending: 종결되지 않은 실행의 task id. resolved_last_at: 종결된 실행들의 종결 알림 위치 중 가장 늦은 것. last_assistant_at: 마지막 assistant 레코드 위치.
               #   (위치 = 인계 프롬프트 뒤 레코드의 순번.) 문구·형식을 알아보지 못하면 실행이 없는 것으로 보인다 — 그때는 종전 동작이다(러너가 JSON 이 아닌 보고를 불수용).
-              background: (([.[$p.key+1:] | to_entries[]]) as $after
+              background: (($bound | to_entries) as $after
                 | ([$after[] | .value | select(.type=="assistant") | .message.content[]? | select(type=="object" and .type=="tool_use" and (.id|type)=="string" and (.id|length) > 0)
                     | {key:.id, value:(.name // "")}] | from_entries) as $tool_names
                 | ([$after[] | .key as $i | .value | select(.type=="user" and (.message.content|type)=="array")
@@ -325,11 +358,13 @@ case "$event" in
               #   그 항목의 토큰은 요청의 usage 합계에 들어 있지 않다(Claude Code 2.1.330 실제 전사에서 확인: 합계 = type message 항목의 합).
               #   message.id 가 비어 있지 않은 문자열이 아닌 assistant 레코드 수(usage_unidentified_records)도 센다 — id 없이는 어느 레코드가 같은 요청인지 알 수 없어
               #   요청 단위로 묶지 않는다(id 없는 레코드를 한 요청으로 묶으면 마지막 것만 남아 과소 집계된다). 합계에는 id 가 있는 요청만 들어간다.
-              #   넷 중 하나라도 0 이 아니면 러너가 이 호출의 비용을 추정하지 않는다(unknown). 완료 판정·보고 수용과는 무관한 telemetry 다.
-              usage: (([$a[] | {id:.message.id, u:.message.usage}] | map(select((.id|type)=="string" and (.id|length) > 0)) | group_by(.id) | map(last.u)) as $reqs
+              #   숫자만 모은 요청 배열에서 러너가 검증 가능한 비용만 추정한다. 완료 판정·보고 수용과는 무관한 telemetry 다.
+              usage: (([$a[] | {id:.message.id, model:.message.model, u:.message.usage}] | map(select((.id|type)=="string" and (.id|length) > 0)) | group_by(.id) | map(last)) as $rows
+                     | ($rows | map(.u)) as $reqs
                      | ([$a[] | select(((.message.id|type)=="string" and (.message.id|length) > 0) | not)]) as $unid
                      | ($reqs | map(select(type=="object"))) as $obs
-                     | if ($obs|length)==0 and ([$unid[] | select((.message.usage|type)=="object")] | length)==0 then null else {api_requests:($reqs|length), usage_missing_requests:(($reqs|length) - ($obs|length)),
+                     | if ($obs|length)==0 and ([$unid[] | select((.message.usage|type)=="object")] | length)==0 then null else {requests:[$rows[] | {model:(.model | usage_model), usage:(.u | usage_only)}],
+                          api_requests:($reqs|length), usage_missing_requests:(($reqs|length) - ($obs|length)),
                           usage_unidentified_records:($unid|length),
                           usage_incomplete_requests:($obs | map(select([.input_tokens, .output_tokens, .cache_read_input_tokens, .cache_creation_input_tokens] | all(type=="number" and . >= 0) | not)) | length),
                           usage_side_iteration_requests:($obs | map(select((.iterations|type)=="array" and any(.iterations[]; (type=="object" and .type=="message") | not))) | length),
@@ -376,10 +411,10 @@ case "$event" in
                                 | select([.input_tokens, .cache_read_input_tokens, .cache_creation_input_tokens] | all(type=="number" and . >= 0))
                                 | .input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens]
                              | max),
-              compacted: (any(.[$p.key+1:][]; .type=="system" and .subtype=="compact_boundary")),
+              compacted: (any($bound[]; .type=="system" and .subtype=="compact_boundary")),
               # 압축 관측: 인계 이후 compact_boundary 레코드 수와 그 compactMetadata.preTokens(0 이상 숫자) 의 최대값. 관측 기록일 뿐이다.
-              compaction_count: ([.[$p.key+1:][] | select(.type=="system" and .subtype=="compact_boundary")] | length),
-              compaction_pre_tokens: ([.[$p.key+1:][] | select(.type=="system" and .subtype=="compact_boundary") | .compactMetadata | objf("preTokens")
+              compaction_count: ([$bound[] | select(.type=="system" and .subtype=="compact_boundary")] | length),
+              compaction_pre_tokens: ([$bound[] | select(.type=="system" and .subtype=="compact_boundary") | .compactMetadata | objf("preTokens")
                                        | select(type=="number" and . >= 0)] | max) }
         end' "$transcript" 2>/dev/null; }
     # SubagentStop 은 전사의 마지막 레코드(보고를 담은 SubagentHandback 호출·최종 메시지)가 디스크에 쓰이기 전에 발화할 수 있다
@@ -398,6 +433,8 @@ case "$event" in
     summary=""; tries=0
     while :; do
       summary="$(read_summary)" || { trace TRANSCRIPT_UNREADABLE; exit 0; }
+      identity_mismatch="$(printf '%s' "$summary" | jq -r '.identity_mismatch // ""')"
+      [ -z "$identity_mismatch" ] || { trace "$identity_mismatch"; exit 0; }
       if [ -z "$(background_hold "$summary")" ]; then
         printf '%s' "$summary" | jq -e '.report != null and ((.report.text // "")|length) > 0' >/dev/null 2>&1 && break
       fi
@@ -416,9 +453,7 @@ case "$event" in
     case "$from_state" in DISPATCHING|DISPATCHED) ;; *) trace "STATE_$from_state" "$req"; exit 0;; esac
     # 전사 결속(정체성): 이 종료 이벤트가 이 요청을 dispatch 한 메인 세션의, 이 요청이 지정한 Agent 의 것인가. 어긋나면 다른 호출의 이벤트다 —
     # 캡처하지 않고 요청 상태도 바꾸지 않는다. (프롬프트 해시·모델·effort 같은 '내용' 불일치는 캡처에 그대로 기록해 러너가 불수용한다.)
-    stop_agent="$(printf '%s' "$payload" | jq -r '.agent_id // ""')"
-    [ -n "$stop_agent" ] || { trace STOP_NO_AGENT_ID "$req"; exit 0; }
-    [ "$(printf '%s' "$payload" | jq -r '.session_id // ""')" = "$(jq -r '.owner_session_id // ""' "$req")" ] || { trace STOP_SESSION_MISMATCH "$req"; exit 0; }
+    [ "$stop_session" = "$(jq -r '.owner_session_id // ""' "$req")" ] || { trace STOP_SESSION_MISMATCH "$req"; exit 0; }
     [ "$agent_type" = "$(jq -r '.agent_definition // ""' "$req")" ] || { trace STOP_AGENT_TYPE_MISMATCH "$req"; exit 0; }
     printf '%s' "$summary" | jq -e --arg a "$stop_agent" '.agent_ids | all(. == $a)' >/dev/null 2>&1 || { trace STOP_TRANSCRIPT_AGENT_MISMATCH "$req"; exit 0; }
     if [ "$(jq -r '.session_intent' "$req")" = RESUME ]; then
@@ -434,6 +469,7 @@ case "$event" in
       trace "$hold" "$req" "$(printf '%s' "$summary" | jq -c '{background_pending:(.background.pending // []), background_resolved:(.background.resolved // [])}')"
       exit 0
     fi
+    # 보고가 없으면 결속된 전사만으로 NO_REPORT를 남긴다. 외부 행의 존재는 보류/완료 어느 쪽의 근거도 아니다.
     # 알려진 재개 포장이면 벗긴 본문이 Agent 가 받은 payload 다. 그 밖에는 메시지 전체가 payload 여야 한다.
     # (명령 치환이 끝의 개행을 지우지 않도록 표식 문자를 붙였다 뗀다 — 해시는 바이트 단위다.)
     wrapper=none

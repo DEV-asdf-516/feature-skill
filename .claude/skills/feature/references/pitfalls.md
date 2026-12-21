@@ -77,13 +77,12 @@
 - REQUIRED DEC 가 여러 unit 을 잇는 것은 막히지 않으므로, 꼭 필요한 연결인지는 `--contract-impact` 의 참조 확산을 보고 정한다(`impl-docs.md` 4번). gap 해결로 경로가 더 필요하면 남은 unit 전용 IMP 를 검토한다.
 - 초안의 수용 여부와 영향은 `feature-run.sh --feature <id> --contract-impact` 의 마지막 "미수용 초안 기준" 절에서 확인한다. `feature-contract check`·`ownership` 을 따로 부르면 러너가 사용하는 기준선·gap 입력이 빠져 판정이 달라질 수 있다.
 - gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 같은 문제로 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 명시 재시작(사용자 허락 뒤 `doc-gap-resume.json` archive 이동)을 하면 적용된 범위 확장 경로가 projection 에서 빠져 `SCOPE_MANIFEST_CHANGED` 로 멈추고, 사유의 `[원인 후보]` 가 빠진 경로를 보인다. 유지하려면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
-- 워커 gap 범위 확장으로 더한 경로는 projection 에만 있고 정본 IMP 의 changes 에는 없다. 뒤에 계약 변경으로 impl 재합의가 열리면 검증자가 "DEC change_refs 경로가 IMP changes 에 없다"로 막고, 그 경로를 완료 unit 의 IMP 에 넣으면 그 unit 과 뒤 unit 사슬이 `UNIT_CHECKPOINT_CHAIN_STALE` 이 된다(feature_009에서 발생. 계약 변경 승인만으로 사슬 복구는 시작되지 않으므로 별도 계획을 받는다). IMP 는 그대로 두고 "승인된 확장으로 이미 범위 안"이라는 scope=impl 결정을 원장에 남긴 뒤, 완료 unit 영향 확정을 사용자에게 받는다.
 
 ## 5. 러너 사본과 셀프 호스팅
 
 - 스킬 저장소 자신을 /feature 로 고칠 때는 이 기기의 공용 런타임을 바꾸지 않고 러너 사본(`../feature-skill-runner-<sha>`)으로 돌린다. 이 저장소의 `.claude/` 는 설치본이 아니라 소스라서 `feature-skill init` 이 거부한다.
 - 러너 사본 없이 원본에서 돌리려고 원본 `config.sh` 의 `TEST_CMD`·`LINT_CMD` 를 임시로 채우면 그 값이 피처 worktree 스냅숏(B)에 들어간다. 작업 트리의 config.sh 를 복사해 쓰는 스모크가 그 값으로 돌아 피처와 무관하게 실패했다(feature_008 unit 02). 러너 사본을 쓰고, 이미 그렇게 시작했으면 워커 진입 전에 worktree 쪽 두 줄을 `CHANGE_ME` 로 되돌린다(finalize 가 원본도 같은 값으로 되돌린다). 원본에서 도는 러너는 실행 중에 고친 스크립트·프롬프트를 바로 읽는다는 점도 같다.
-- 관리 명령(`install.sh`·`update`·`init`·`rollback`)을 시험할 때는 `HOME`·`FEATURE_SKILL_HOME`·`CLAUDE_CONFIG_DIR` 을 모두 임시 디렉터리로 돌린다(`tests/shared-layout-fixture.sh` 의 `shared_layout_home`). 실제 홈에 닿으면 `tests/run-smokes.sh` 가 실패로 끝낸다.
+- 관리 명령(`install.sh`·`update`·`init`·`rollback`)을 시험할 때는 `HOME`·`FEATURE_SKILL_HOME`·`CLAUDE_CONFIG_DIR` 을 모두 임시 디렉터리로 돌린다(`tests/shared-layout-fixture.sh` 의 `shared_layout_home`). `tests/run-smokes.sh` 는 임시 HOME 을 따로 만들고 그 안의 보호 위치에 쓰면 실패한다. 관리 명령 테스트는 그와 별도로 전용 임시 경로를 쓴다.
 - 러너 사본(git archive)에는 Rust 런타임(`.claude/skills/feature/bin/`, git 무시)이 없어 러너가 G0 에서 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다. 사본을 만든 뒤 사본의 `rust/` 에서 `cargo build --locked --release` 를 하고(cargo·rustc 가 PATH 에 있어야 한다) `bash -c 'source "$1/.claude/skills/feature/scripts/lib/runtime-artifact.sh" && runtime_artifact_stage_build "$1/rust" "$1/.claude/skills/feature/bin"' _ <사본>` 으로 스테이징한다. 이미 검증된 런타임(`tests/run-smokes.sh` 가 스테이징한 bin/)이 같은 소스에서 나왔으면 같은 방식으로 `runtime_artifact_copy <그 bin> <사본>/.claude/skills/feature/bin` 을 불러 복사해도 된다. 이 모듈은 bash 전용이다 — zsh 에서 직접 source 하면 실행 파일 목록이 나뉘지 않아 실패한다.
 - 러너 사본의 TEST 래퍼는 러너가 부르는 환경 그대로 시험하고, 중첩 테스트에 `FEATURE_PROJECT_ROOT` 와 `CLAUDE_PID` 를 물려주지 않는다.
 - 기준선 점검 때 `FEATURE_PROJECT_ROOT` 를 미끼 git 저장소로 export 해 미끼가 비어 있는지 본다.
@@ -156,3 +155,5 @@
 - 설계가 DONE 뒤 finalize 전 실측을 정했으면 worktree 를 건드리지 않고 사본에서 잰다. 기준선은 `git archive <bootstrap tree>`, 수정 후는 worktree 를 `.git`·의존성 폴더·`.agent-work` 를 빼고 rsync 한다. 측정 전후 worktree 의 `git status --porcelain` 과 `git diff` 해시가 같은지 보고, 결과는 `.agent-work/notes.md` 에 적는다.
 - 같은 저장소에 다른 피처 worktree 가 진행 중이면 finalize 질문에 반영 순서와 feature-scope.json 범위 겹침을 함께 묻는다.
 - 원본 스킬(embedded)로 도는 피처가 둘 이상이면 하나를 finalize 하는 순간 다른 피처의 러너 스크립트·프롬프트·`config.sh` 가 바뀐다. 워커 프롬프트 변경은 `WORKER_SESSION_MISMATCH`, config 덮어쓰기는 `CHANGE_ME` 거부로 나타났다(feature_008 finalize → feature_009). 진행 중인 피처가 끝난 뒤 finalize 하거나 피처마다 러너 사본을 쓴다. 이미 겹쳤으면 지문 입력 파일만 피처 시작 시점으로 잠시 되돌리고(백업 보관) 그 피처의 finalize 전에 복원한다 — 복원하지 않으면 병합 검사가 그 임시 값 때문에 실패한다.
+
+- Claude Advisor가 섞인 요청에서는 최상위 usage와 본 모델 iteration 합을 다시 더하지 않는다. 캐시 TTL 분해가 빠진 요청은 검증된 세부 내역으로만 복구하고, 이미 확인한 다른 구성 요소의 비용까지 버리지 않는다.

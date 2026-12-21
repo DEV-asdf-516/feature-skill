@@ -236,7 +236,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
       reported_cost_usd: (rows | map(.cost_usd // 0) | add // 0),
       estimated_cost_usd: (rows | map(.estimated_cost_usd // 0) | add // 0),
       combined_cost_usd_estimate: (rows | map((.cost_usd // 0) + (.estimated_cost_usd // 0)) | add // 0),
-      cost_unknown_invocations: (rows | map(select(.cost_usd == null and .estimated_cost_usd == null)) | length)
+      cost_unknown_invocations: (rows | map(select(usage_cost_unknown)) | length)
     };
     def pick_cost: {invocations, reported_cost_usd, estimated_cost_usd, combined_cost_usd_estimate, cost_unknown_invocations};
     # worker_sessions 의 세대·unit 지표 — usage_summary 묶음(metrics)의 값을 옮기기만 한다(다시 계산하지 않는다)
@@ -316,10 +316,10 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
             note: "native 행(호출) 수의 분류다. rejected = 출처가 결속된 불수용 실행(사용량은 합계에 포함, 수용·성공 수에는 불포함) / rejected_unbound_requests = 사용량 출처 미결속 거부 요청(합계 미포함 — 건수만)"
           },
           observed: (if ($usage | length) == 0 then null
-                     else ($sum | {invocations, reported_cost_usd, estimated_cost_usd, combined_cost_usd_estimate, cost_unknown_invocations, usage_unobserved_invocations, pricing_bases}) end),
+                     else ($sum | {invocations, reported_cost_usd, estimated_cost_usd, combined_cost_usd_estimate, cost_unknown_invocations, usage_unobserved_invocations, incomplete_invocations, partial_cost_invocations, advisor_requests, known_advisor_estimated_cost_usd, unknown_components, cost_unknown_reasons, pricing_bases}) end),
           # usage.jsonl 의 읽을 수 없는 줄 = 호출은 있었는데 비용·횟수를 읽지 못한 것. 그때 이 절의 모든 합계·횟수는 읽힌 줄만 센 하한값이다(빠진 줄을 0 달러로 더한 값이 아니다)
           unreadable_usage_records: bad("usage"),
-          totals_are_lower_bound: (bad("usage") > 0),
+          totals_are_lower_bound: (bad("usage") > 0 or ($sum.incomplete_invocations // 0)>0),
           by_role: (($sum.by_role // {}) | map_values(pick_cost)),
           by_model: (($sum.by_model // {}) | map_values(pick_cost)),
           worker_fix_turns: {
@@ -356,7 +356,12 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
                          note: "이 피처에 귀속되는 부모 요청 행이 없다 — 0 달러가 아니라 미관측이다"}
                    else $parent end) + {collection: $pcol}),
           combined_known_cost_usd_estimate: ((($sum.combined_cost_usd_estimate // 0) + (if $parent == null or $parent.main_orchestrator == null then 0 else ($parent.main_orchestrator.attributed.total_estimated_cost_usd // $parent.main_orchestrator.attributed.estimated_cost_usd) end)) as $t
-            | if ($usage | length) == 0 and ($parent == null or $parent.main_orchestrator == null) then null else $t end),
+            | ($parent.main_orchestrator.attributed // {}) as $pa
+            | (if $pa.known_cost_requests != null then $pa.known_cost_requests
+               else (($pa.requests // 0) - ($pa.cost_unknown_requests // 0))
+                  + (($pa.auxiliary.iterations // 0) - ($pa.auxiliary.cost_unknown_iterations // 0)) end) as $pn
+            | if (($sum.reported_observed_invocations // 0) + ($sum.estimated_observed_invocations // 0) + $pn) == 0
+              then null else $t end),
           combined_known_cost_note: "자식 combined 추정 + 부모 귀속(attributed) 추정(본 요청 + 보조 호출 추정 — 보조 호출 추정 불가 횟수는 not_included). 아래 값은 더하지 않았다(0 달러 아님) — API 표준 요금 환산 추정치이고 실제 청구액이 아니다",
           not_included: {parent_shared: ($parent.main_orchestrator.shared // null), parent_unattributed_in_window: ($parent.main_orchestrator.unattributed_in_window // null),
                          parent_unobserved_sessions: ($parent.unobserved_sessions // []), child_cost_unknown_invocations: ($sum.cost_unknown_invocations // 0),

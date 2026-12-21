@@ -164,9 +164,17 @@ fn cost_separates_reported_estimated_and_unobserved_and_never_shows_zero_for_mis
     );
     assert_eq!(cost["stale"], json!(false));
 
-    // usage.jsonl newer than the summary: later calls are not included.
-    set_mtime(&dir.join("usage.jsonl"), base + Duration::from_secs(5));
+    // Either ledger can be collected independently after the snapshot.
+    let later = base + Duration::from_secs(5);
+    set_mtime(&dir.join("usage.jsonl"), later);
     assert_eq!(feature_cost(&snap, "t1").unwrap()["stale"], json!(true));
+    set_mtime(&dir.join("usage.jsonl"), base);
+    let parent_ledger = dir.join("parent-usage.jsonl");
+    fs::write(&parent_ledger, "{}\n").unwrap();
+    set_mtime(&parent_ledger, later);
+    assert_eq!(feature_cost(&snap, "t1").unwrap()["stale"], json!(true));
+    set_mtime(&summary, later);
+    assert_eq!(feature_cost(&snap, "t1").unwrap()["stale"], json!(false));
 
     // Missing amounts stay null and the attributed parent estimate is shown separately.
     fs::write(
@@ -219,6 +227,30 @@ fn cost_separates_reported_estimated_and_unobserved_and_never_shows_zero_for_mis
         feature_cost(&snap, "t1").unwrap()["main_orchestrator"],
         json!({ "status": "partial", "estimated_cost_usd": 0.4, "estimated_observed_requests": 1 })
     );
+    fs::write(
+        &summary,
+        json!({ "estimated_cost_usd": 1.25, "estimated_observed_invocations": 1,
+                "incomplete_invocations": 1, "partial_cost_invocations": 1,
+                "cost_unknown_reasons": {"CACHE_TTL_SPLIT_MISSING": 1},
+                "main_orchestrator": {"status": "partial", "attributed": {
+                    "known_cost_requests": 1, "cost_unknown_requests_including_auxiliary": 1,
+                    "total_estimated_cost_usd": 4.7734114}}})
+        .to_string(),
+    )
+    .unwrap();
+    let cost = feature_cost(&snap, "t1").unwrap();
+    assert_eq!(cost["estimated_cost_usd"], json!(1.25));
+    assert_eq!(cost["incomplete_invocations"], json!(1));
+    assert_eq!(cost["partial_cost_invocations"], json!(1));
+    assert_eq!(
+        cost["cost_unknown_reasons"]["CACHE_TTL_SPLIT_MISSING"],
+        json!(1)
+    );
+    assert_eq!(
+        cost["main_orchestrator"]["estimated_observed_requests"],
+        json!(1)
+    );
+    assert_eq!(cost["main_orchestrator"]["cost_unknown_requests"], json!(1));
     fs::remove_dir_all(root).unwrap();
 }
 

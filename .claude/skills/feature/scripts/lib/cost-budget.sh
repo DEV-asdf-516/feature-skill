@@ -55,7 +55,7 @@ cost_budget_spend() {
     | ($all | map(select(type != "object")) | length) as $bad
     | ($all | map(objects) | usage_dedup | map(select($role == "" or .role == $role))) as $rows
     | {known: ($rows | map((.cost_usd // 0) + (.estimated_cost_usd // 0)) | add // 0),
-       unknown: (($rows | map(select(.cost_usd == null and .estimated_cost_usd == null)) | length) + $bad)}')" || return 1
+       unknown: (($rows | map(select(usage_cost_unknown)) | length) + $bad)}')" || return 1
   if [ -n "$role" ]; then
     jq -nc --arg role "$role" --argjson c "$child" \
       '{scope: ("role:" + $role), child: $c.known, parent_attributed: null, shared: null, unattributed: null,
@@ -67,7 +67,7 @@ cost_budget_spend() {
   # 요약·수집 결과는 세션·지표가 많으면 커진다 — 인자(--argjson)가 아니라 stdin 으로 넘긴다
   { printf '%s\n' "${p:-null}"; printf '%s\n' "${coll:-null}"; } | jq -nc --argjson c "$child" '
     def est($b): ($b.total_estimated_cost_usd // $b.estimated_cost_usd // 0);
-    def unk($b): (($b.cost_unknown_requests // 0) + ($b.auxiliary.cost_unknown_iterations // 0));
+    def unk($b): ($b.cost_unknown_requests_including_auxiliary // (($b.cost_unknown_requests // 0) + ($b.auxiliary.cost_unknown_iterations // 0)));
     input as $p | input as $coll
     | ($p.main_orchestrator // null) as $m
     | (if $m == null then 0 else est($m.attributed) end) as $pa

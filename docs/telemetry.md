@@ -123,3 +123,10 @@ interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설
 - 기록: 판정마다 `.agent-work/tool-output.jsonl` 한 행(`tool_use_id`, `session_id`, `original_bytes`, `delivered_bytes`, `approx_tokens`(bytes/4 근사), `action` replaced|passthrough, `reason`, `raw_path`, `raw_sha256`)이 남는다. 출력 본문은 싣지 않는다. 결과 블록을 읽기 전에 거른 호출의 행은 프로젝트 쪽 `.agent-work` 에 남는다.
   줄어든 byte 는 표현 크기일 뿐 토큰·비용 절감이 아니다(원문 파일을 다시 읽으면 오히려 늘 수 있다. 부모 사용량 보고로 비교한다).
 - 끄기: `FEATURE_TOOL_OUTPUT_COMPACT=0`(Claude Code 를 띄우는 환경에 둔다. 원출력 그대로, 기록 없음). 실제 설치 버전의 `updatedToolOutput` 지원·Bash 응답 모양은 스모크(fixture)로 증명되지 않으므로 설치 버전에서 러너 호출 하나의 표시 결과로 확인한다.
+
+
+### Claude Advisor가 섞인 요청
+
+네이티브 훅은 인계 뒤 요청 ID별 마지막 기록의 모델과 숫자 필드만 캡처한다. `usage.iterations`의 `message` 합은 최상위 토큰과 비교하고, `advisor_message`는 같은 모델이더라도 별도 호출로 센다. 최상위 캐시 분해가 불완전하면 합과 각 TTL 내역을 검증한 본 모델 세부 항목에서만 복구한다. 모순되거나 가격표가 없는 항목은 미확인 사유로 남긴다.
+
+새 자식 원장의 `usage_breakdown`에는 본 요청 수, Advisor 수, 알려진 부분의 금액, 모델별 집계, 미확인 구성 요소 수와 사유가 있다. `estimated_cost_usd`는 알려진 부분의 합이며 청구액이 아니다. 예산에는 알려진 금액을 한 번만 더하고, 일부가 미확인이면 기존 warn/stop 정책을 적용한다. 집계는 같은 호출의 토큰·금액 누락을 별도 호출로 세지 않는다. 모델별 통계의 호출 수는 그 모델이 포함된 호출 수이므로, 여러 모델을 쓴 실행에서는 모델별 호출 수를 더해 전체 호출 수를 구할 수 없다. 기존 원장과 상세 배열이 없는 캡처는 종전 규칙으로 읽는다.

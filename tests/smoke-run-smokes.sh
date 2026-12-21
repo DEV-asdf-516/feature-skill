@@ -19,12 +19,12 @@
 #  12. 중첩 실행기가 도는 중 바깥 실행기에 TERM(셸 래퍼·exec) → 143, 안쪽 스모크·TERM 무시 자식 잔존 없음
 #  13. 서로 다른 실행기 사이 정리 예산 상속 — a: bounded_group_run 이 물려주는 CLEANUP_GRACE_TICKS 값, b: 바깥 run-smokes 한도 초과 → 스모크 안
 #      bounded_group_run(유예 10초)의 TERM 무시 테스트 그룹 잔존 없음
-#  14. Rust 런타임 빌드 단계(가짜 cargo) — cargo fmt·clippy·test·release 빌드를 실행마다 한 번 순서대로, 스테이징한 런타임을 스모크·중첩 실행기가 같이 받음,
+#  14. Rust 런타임 빌드 단계(가짜 cargo) — cargo fmt·clippy·test·release 빌드를 실행마다 한 번 순서대로, 스테이징한 런타임은 공유하고 실행별 HOME 은 분리,
 #      cargo 단계 실패 → exit 1·스모크 미실행
 #  15. 호출 쪽 NTFY_*(주제·서버·토큰·curl 경로)·CLAUDE_PID·모델/effort 강제 변수 → 스모크에 전달되지 않음, 다른 변수는 그대로.
-#      하네스 설정(고정 목록 — config.sh 줄 모양·유무와 무관)과 CODEX_APP_SERVER_* 도 전달되지 않고, PATH·HOME 은 그대로, 설정 파일이 없어도 오류 출력이 없다.
+#      하네스 설정(고정 목록 — config.sh 줄 모양·유무와 무관)과 CODEX_APP_SERVER_* 도 전달되지 않고, PATH 와 실행별 격리 HOME 유지, 설정 파일이 없어도 오류 출력이 없다.
 #      격리 목록은 배포 설정 템플릿(HEAD 의 config.sh — 작업 트리의 사용자 설정이 아니다)과 어긋나지 않는다(템플릿의 모든 설정 이름이 목록에 있다)
-#  16. 실제 홈 보호(가짜 홈) — 위치를 돌리지 않고 feature-skill update 를 부르는 스모크 → 그 명령이 실패하고 홈에 파일이 생기지 않음,
+#  16. 격리 홈 — 위치를 돌리지 않고 feature-skill update 를 부르면 실패, 기본 위치 쓰기는 감지, 호출자 홈·XDG·Claude 위치의 동시 갱신은 무관,
 #      감시하는 위치를 바꾸는 스모크 → 스모크는 통과해도 exit 1 과 그 위치, 바꾸지 않으면 exit 0
 #  17. 사례 묶음(# smoke-shards) → 묶음마다 작업 하나가 같은 예산에서 동시에, 파일 결과 줄은 하나(묶음 줄은 들여 씀), summary.txt 는 파일 단위, plan.json·run.json
 #  18. 묶음의 사례 기록 누락·중복 → INCONCLUSIVE(cases)·exit 125, 다른 묶음은 통과
@@ -318,6 +318,11 @@ build_case() { # name — run-smokes 사본 + 런타임 모듈 + 가짜 rust/ �
   cp "$(dirname "$SRC")/../rust/Cargo.lock" "$CASE/rust/"
   cat > "$CASE/fakebin/cargo" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$FEATURE_SKILL_HOME" >> $(printf %q "$CASE/pids/cargo-stores.log")
+# cargo test 에서 실행한 도구가 등록부를 쓰려는 상황을 모사한다.
+if [ "\$1" = test ] && mkdir -p "\$FEATURE_SKILL_HOME/watch" 2>/dev/null; then
+  printf 'leaked\n' > "\$FEATURE_SKILL_HOME/watch/projects.json"
+fi
 case "\$1" in
   metadata) printf '%s\n' '{"packages":[{"name":"toon-format","version":"0.7.0","license":"MIT"}]}'; exit 0;;
 esac
@@ -329,21 +334,35 @@ EOF
     "$(jq -r .target "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json")" > "$CASE/fakebin/rustc"
   chmod +x "$CASE/fakebin/cargo" "$CASE/fakebin/rustc"
 }
-RT_BODY='printf "%s\n" "$FEATURE_SMOKE_RUNTIME_DIR" > "$PIDS/$(basename "$0").rt"; [ -x "$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" ]'
+RT_BODY='name="$(basename "$0")"; printf "%s\n" "$FEATURE_SMOKE_RUNTIME_DIR" > "$PIDS/$name.rt"
+printf "%s\n" "$HOME" > "$PIDS/$name.home"; [ -x "$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" ]'
 build_case build-once
 smoke smoke-a.sh "$RT_BODY"; smoke smoke-b.sh "$RT_BODY"
 mkdir -p "$CASE/inner/tests"; cp "$SRC" "$CASE/inner/tests/run-smokes.sh"
 printf '#!/usr/bin/env bash\nPIDS=%q\n%s\n' "$CASE/pids" "$RT_BODY" > "$CASE/inner/tests/smoke-inner.sh"
 smoke smoke-nest.sh "bash $(printf %q "$CASE/inner/tests/run-smokes.sh")"
-(cd "$CASE" && env -u FEATURE_SMOKE_RUNTIME_DIR PATH="$CASE/fakebin:$PATH" bash tests/run-smokes.sh -j 4 > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
+caller_store="$CASE/caller-store"
+mkdir -p "$caller_store/watch"
+printf 'before\n' > "$caller_store/watch/projects.json"
+(cd "$CASE" && env -u FEATURE_SMOKE_RUNTIME_DIR FEATURE_SKILL_HOME="$caller_store" PATH="$CASE/fakebin:$PATH" bash tests/run-smokes.sh -j 4 > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
 [ "$RC" = 0 ] && ok "14: 빌드 뒤 스모크 전부 통과" || fail "14: exit $RC (0 기대) — $OUT"
 want_steps="$(printf '%s\n' 'fmt --all -- --check' 'clippy --locked --all-targets -- -D warnings' 'test --locked' 'build --locked --release')"
 [ "$(cat "$CASE/pids/cargo.log" 2>/dev/null)" = "$want_steps" ] && ok "14: cargo 단계 넷을 한 번씩·순서대로(중첩 실행기는 빌드하지 않음)" || fail "14: cargo 호출 — $(cat "$CASE/pids/cargo.log" 2>/dev/null)"
+build_logs="$(logs_of)"
+[ "$(cat "$caller_store/watch/projects.json")" = before ] \
+  && [ "$(sort -u "$CASE/pids/cargo-stores.log")" = "$build_logs/no-store/feature-skill" ] \
+  && ok "14: 모든 cargo 단계와 스테이징도 쓸 수 없는 저장소를 받음(호출자 등록부 보존)" \
+  || fail "14: cargo 에 호출자 저장소가 새었음"
 staged="$(cd "$CASE" && pwd)/.claude/skills/feature/bin"
 for f in smoke-a.sh smoke-b.sh smoke-inner.sh; do
   [ "$(cat "$CASE/pids/$f.rt" 2>/dev/null)" = "$staged" ] || fail "14: $f 가 받은 런타임 '$(cat "$CASE/pids/$f.rt" 2>/dev/null)' ≠ '$staged'"
 done
 ( source "$SKILL_DIR/scripts/lib/runtime-artifact.sh"; runtime_artifact_verify "$staged" ) && ok "14: 스모크·중첩 스모크가 같은 스테이징 런타임(검증 통과)을 받음" || fail "14: 스테이징된 런타임이 검증을 통과하지 못함"
+outer_home="$(cat "$CASE/pids/smoke-a.sh.home")"
+inner_home="$(cat "$CASE/pids/smoke-inner.sh.home")"
+[ -n "$outer_home" ] && [ -n "$inner_home" ] && [ "$outer_home" != "$inner_home" ] \
+  && [ "$outer_home" = "$(cat "$CASE/pids/smoke-b.sh.home")" ] \
+  && ok "14: 같은 실행의 HOME 은 공유하고 중첩 실행의 HOME 은 분리" || fail "14: 중첩 실행과 HOME 을 분리하지 않음"
 build_case build-fail
 smoke smoke-touch.sh 'touch "$PIDS/started"'
 (cd "$CASE" && env -u FEATURE_SMOKE_RUNTIME_DIR FAKE_CARGO_FAIL=clippy PATH="$CASE/fakebin:$PATH" bash tests/run-smokes.sh > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
@@ -357,7 +376,7 @@ run_case NTFY_TOPIC=leak NTFY_URL=https://example.invalid NTFY_TOKEN=secret NTFY
 [ "$RC" = 0 ] && [ "$(cat "$CASE/pids/env.txt" 2>/dev/null)" = KEEP_ME ] \
   && ok "15: NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 스모크에 전달되지 않고 다른 변수는 그대로" || fail "15: 스모크가 받은 변수 '$(tr '\n' ' ' < "$CASE/pids/env.txt" 2>/dev/null)' — exit $RC — $OUT"
 [ -z "$(grep -iE 'no such file|sed:' <<< "$OUT")" ] && ok "15: 설정 파일이 없는 저장소에서도 오류 출력이 없음" || fail "15: 설정 파일이 없을 때 오류 출력 — $OUT"
-# 하네스 설정은 저장소 config.sh 의 줄 모양(앞 공백·export)이나 줄의 유무와 무관하게 스모크에 전달되지 않고, config.sh 가 PATH·HOME 을 대입해도 일반 환경 변수는 그대로다
+# 하네스 설정은 저장소 config.sh 의 줄 모양(앞 공백·export)이나 줄의 유무와 무관하게 스모크에 전달되지 않고, config.sh 가 대입한 PATH·HOME 도 읽지 않는다.
 new_case env-isolation-config
 mkdir -p "$CASE/.claude/skills/feature"
 printf '%s\n' '  WORKER_MODEL="claude-opus-5-5"' '  export TEST_CMD="CHANGE_ME"' 'PATH="/nonexistent"' 'HOME="/nonexistent"' > "$CASE/.claude/skills/feature/config.sh"
@@ -365,8 +384,8 @@ smoke smoke-env.sh 'env | grep -oE "^(WORKER_MODEL|TEST_CMD|REVIEWER_MODEL|WORKE
 run_case WORKER_MODEL=claude-override TEST_CMD=false REVIEWER_MODEL=leak WORKER_SESSION_ROTATE_INPUT_TOKENS=1 CODEX_APP_SERVER_RPC_TIMEOUT_SEC=1 CODEX_APP_SERVER_NODE_BIN=/bin/false KEEP_ME=1
 [ "$RC" = 0 ] && [ "$(cat "$CASE/pids/env.txt" 2>/dev/null)" = KEEP_ME ] \
   && ok "15: 하네스 설정(들여쓴 대입·들여쓴 export·설정 줄 없음)과 App Server 변수는 스모크에 전달되지 않고 다른 변수는 그대로" || fail "15: 스모크가 받은 변수 '$(tr '\n' ' ' < "$CASE/pids/env.txt" 2>/dev/null)' — exit $RC — $OUT"
-[ "$(cat "$CASE/pids/general.txt" 2>/dev/null)" = "$(printf '%s\npath-set' "$HOME")" ] \
-  && ok "15: config.sh 가 PATH·HOME 을 대입해도 일반 환경 변수는 스모크에 그대로 전달" || fail "15: 일반 환경 변수가 바뀜 — $(tr '\n' ' ' < "$CASE/pids/general.txt" 2>/dev/null)"
+[ "$(cat "$CASE/pids/general.txt" 2>/dev/null)" = "$(printf '%s\npath-set' "$(cd "$(logs_of)/home" && pwd -P)")" ] \
+  && ok "15: config.sh 가 PATH·HOME 을 대입해도 PATH 와 격리 HOME 유지" || fail "15: 일반 환경 변수가 바뀜 — $(tr '\n' ' ' < "$CASE/pids/general.txt" 2>/dev/null)"
 # 격리 목록과 배포 설정 템플릿의 어긋남 — 로더와 같은 줄 모양(앞 공백·export 허용)으로 읽은 설정 이름이 모두 격리 목록(또는 NTFY_·CODEX_APP_SERVER_ 접두어)에 있어야 한다.
 # 템플릿은 작업 트리의 config.sh 가 아니라 배포본과 같은 HEAD 의 것이다 — 사용자가 그 파일에 둔 줄(PATH·HOME 등)은 설정이 아니다
 isolated_settings="$(sed -n '/local harness_settings="/,/"$/p' "$SRC" | sed 's/local harness_settings=//' | tr -d '"\\')"
@@ -384,7 +403,7 @@ printf '%s\n' 'WORKER_MODEL="x"' '  export NEW_HARNESS_SETTING=1' 'NTFY_NEW=1' >
 [ "$(unlisted_settings "$WORK/drift-config.sh")" = NEW_HARNESS_SETTING ] \
   && ok "15: 템플릿에 새 설정(들여쓴 export 줄)이 생기면 어긋남 검사가 잡음" || fail "15: 어긋남 검사가 새 설정을 놓침: $(unlisted_settings "$WORK/drift-config.sh")"
 
-# ---- 16. 실제 홈의 공용 런타임 위치 — 만들 수 없는 저장소 경로와 실행 전후 비교
+# ---- 16. 호출자 홈과 분리 — 만들 수 없는 저장소 경로와 격리 홈 쓰기 감지
 home_case() { # name — 관리 위치 넷 중 셋이 있는 가짜 홈(feature-patch 는 링크, 명령 링크는 없음)
   new_case "$1"; FAKE_HOME="$CASE/home"
   mkdir -p "$FAKE_HOME/.claude/skills/feature" "$FAKE_HOME/.local/share/feature-skill/versions" "$FAKE_HOME/.local/bin" "$CASE/elsewhere"
@@ -400,19 +419,45 @@ smoke smoke-update.sh "bash $(printf %q "$SKILL_DIR/scripts/feature-skill.sh") u
 run_home
 [ "$RC" = 1 ] && grep -q '^FAIL tests/smoke-update.sh [0-9]*s$' <<< "$OUT" && grep -q '저장소 디렉터리를 만들거나 쓸 수 없다' "$CASE/pids/update.out" \
   && ok "16: 위치를 돌리지 않은 update 는 저장소를 만들지 못하고 실패" || fail "16: 위치를 돌리지 않은 update — exit $RC — $(cat "$CASE/pids/update.out" 2>/dev/null) — $OUT"
-[ "$(find "$FAKE_HOME" | sort)" = "$before" ] && ! grep -q '실제 홈' <<< "$OUT" && ok "16: 홈에 생긴 파일 없음" || fail "16: 홈이 바뀌었다 — $(find "$FAKE_HOME" | sort)"
+[ "$(find "$FAKE_HOME" | sort)" = "$before" ] && ! grep -q '보호된 공용 런타임 위치에 썼다' <<< "$OUT" && ok "16: 홈에 생긴 파일 없음" || fail "16: 홈이 바뀌었다 — $(find "$FAKE_HOME" | sort)"
 home_case home-untouched
 smoke smoke-pass.sh "$PASS_BODY"
 run_home
 [ "$RC" = 0 ] && ok "16: 바뀌지 않은 홈 → exit 0" || fail "16: 바뀌지 않은 홈인데 exit $RC — $OUT"
-for change in '.claude/skills/feature|echo x >> "$HOME/.claude/skills/feature/SKILL.md"' '.claude/skills/feature-patch|echo x >> "$HOME/.claude/skills/feature-patch/SKILL.md"' \
-    '.local/share/feature-skill|touch "$HOME/.local/share/feature-skill/versions/new"' '.local/bin/feature-skill|ln -s /nowhere "$HOME/.local/bin/feature-skill"'; do
+for change in '.claude/skills/feature|mkdir -p "$HOME/.claude/skills/feature" && echo x >> "$HOME/.claude/skills/feature/SKILL.md"' '.claude/skills/feature-patch|mkdir -p "$HOME/.claude/skills/feature-patch" && echo x >> "$HOME/.claude/skills/feature-patch/SKILL.md"' \
+    '.local/share/feature-skill|mkdir -p "$HOME/.local/share/feature-skill/versions" && touch "$HOME/.local/share/feature-skill/versions/new"' '.local/bin/feature-skill|mkdir -p "$HOME/.local/bin" && ln -s /nowhere "$HOME/.local/bin/feature-skill"'; do
   home_case "home-changed-$(tr '/.' '__' <<< "${change%%|*}")"
   smoke smoke-change.sh "${change#*|}"
   run_home
-  [ "$RC" = 1 ] && grep -q '^PASS tests/smoke-change.sh ' <<< "$OUT" && [ "$(grep -A9 '실제 홈의 공용 런타임 위치가 바뀌었다' <<< "$OUT" | grep '^  /')" = "  $FAKE_HOME/${change%%|*}" ] \
+  [ "$RC" = 1 ] && grep -q '^PASS tests/smoke-change.sh ' <<< "$OUT" && [ "$(grep -A9 '보호된 공용 런타임 위치에 썼다' <<< "$OUT" | grep '^  /')" = "  $(cd "$(logs_of)/home" && pwd -P)/${change%%|*}" ] \
     && ok "16: ${change%%|*} 변경 → exit 1 과 그 위치" || fail "16: ${change%%|*} 변경 — exit $RC — $OUT"
 done
+
+# 같은 실행 구간에 호출자 Watch 가 등록부를 갱신해도 독립 실행 결과는 바뀌지 않는다.
+home_case home-concurrent
+export SMOKE_CALLER_XDG="$CASE/caller-xdg" SMOKE_CALLER_CLAUDE="$CASE/caller-claude" SMOKE_CALLER_STORE="$CASE/caller-store"
+mkdir -p "$SMOKE_CALLER_XDG/feature-skill/watch"
+echo before > "$SMOKE_CALLER_XDG/feature-skill/watch/projects.json"
+smoke smoke-concurrent.sh '
+  [ -z "${XDG_DATA_HOME+x}${CLAUDE_CONFIG_DIR+x}${CODEX_HOME+x}" ] &&
+  [ -z "${XDG_CONFIG_HOME+x}${XDG_CACHE_HOME+x}${XDG_STATE_HOME+x}" ] &&
+  [ "$CARGO_HOME" = "$PIDS/cargo" ] && [ "$RUSTUP_HOME" = "$PIDS/rustup" ] &&
+  [ "$FEATURE_SKILL_HOME" != "$SMOKE_CALLER_STORE" ] && echo ready > "$PIDS/running" || exit 9
+  for n in 1 2 3 4 5 6 7 8 9 10; do [ -e "$PIDS/changed" ] && exit 0; sleep 0.1; done
+  exit 7'
+(
+  wait_file "$CASE/pids/running" || exit 1
+  echo after > "$SMOKE_CALLER_XDG/feature-skill/watch/projects.json"
+  touch "$CASE/pids/changed"
+) &
+writer_pid=$!
+run_case HOME="$FAKE_HOME" XDG_DATA_HOME="$SMOKE_CALLER_XDG" CLAUDE_CONFIG_DIR="$SMOKE_CALLER_CLAUDE" \
+  FEATURE_SKILL_HOME="$SMOKE_CALLER_STORE" CARGO_HOME="$CASE/pids/cargo" RUSTUP_HOME="$CASE/pids/rustup" \
+  XDG_CONFIG_HOME="$CASE/config" XDG_CACHE_HOME="$CASE/cache" XDG_STATE_HOME="$CASE/state" CODEX_HOME="$CASE/codex"
+wait "$writer_pid"; writer_rc=$?
+[ "$RC" = 0 ] && [ "$writer_rc" = 0 ] && [ "$(cat "$SMOKE_CALLER_XDG/feature-skill/watch/projects.json")" = after ] \
+  && ok "16: 호출자 등록부 동시 수정과 독립, 도구 경로만 유지" || fail "16: 호출자 위치와 분리 실패 — exit $RC, writer $writer_rc — $OUT"
+unset SMOKE_CALLER_XDG SMOKE_CALLER_CLAUDE SMOKE_CALLER_STORE
 
 # ---- 17. 사례 묶음(# smoke-shards) — 묶음마다 작업 하나, 같은 예산에서 동시에, 파일 결과 줄은 묶음이 모두 끝난 뒤 하나
 # 두 묶음은 서로의 표식을 기다린다(동시에 돌지 않으면 10초 안에 끝나지 않는다)

@@ -15,8 +15,8 @@
 # 호출 쪽의 NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 지우고 실행한다(실제 알림·판정 오염 방지). 로그는 작업별 파일로 남기고, 실패한 것은 끝 20줄과 재현 명령을 보여 준다.
 # 진행: SMOKE_PROGRESS_SEC(초, 기본 30, 0 이면 끔)마다 stderr 에 완료/전체·실행·대기·실패 수와 오래 도는 작업(마지막 통과 기록·경과)을 적는다 — 결과 줄·summary.txt 와 섞이지 않는다.
 # 기록: 로그 디렉터리에 plan.json(계획)·run.json(작업별 시작·끝·종료 코드·CPU·로그, 최대 동시 작업 수, cargo 단계 시간)을 남긴다.
-# 공용 런타임의 실제 위치도 지킨다: 스모크에는 만들 수 없는 저장소 경로(FEATURE_SKILL_HOME)를 준다 — 위치를 돌리지 않은 관리 명령은 첫 쓰기 전에 실패한다.
-# 그리고 실행 전후에 호출한 사용자의 저장소·진입 문서 둘·명령 링크의 목록과 해시를 비교해, 바뀌었으면 그 위치를 적고 실패로 끝낸다.
+# 공용 런타임의 실제 위치도 지킨다: 스모크와 Rust 검사에는 만들 수 없는 저장소 경로(FEATURE_SKILL_HOME)를 준다 — 위치를 돌리지 않은 관리 명령은 첫 쓰기 전에 실패한다.
+# 실행마다 빈 HOME 을 주고, 공용 런타임 기본 위치·진입 문서·명령 링크가 거기에 생겼으면 그 위치를 적고 실패로 끝낸다.
 # 스모크마다 SMOKE_TIMEOUT_SEC(초, 기본 1200) 한도를 두고, 넘은 스모크는 프로세스 그룹째 끝내 TIMEOUT 으로 적는다.
 #   한도는 작업 시작 때 단조 시계로 정한 마감 시각이다(묶음은 남은 한도를 소수점까지 센다). 감시자는 마감까지 남은 시간만 자고,
 #   스모크가 스스로 끝났어도 끝 시각이 마감을 넘었으면 TIMEOUT 이다 — 통과한 파일의 구간 합집합은 한도를 넘지 않는다.
@@ -26,7 +26,7 @@
 # 스모크에는 그 절반(최소 1)을 CLEANUP_GRACE_TICKS 로 물려준다 — 스모크가 부른 중첩 실행기(이 실행기든 러너의 bounded_group_run 이든)가 바깥보다 먼저 자기 그룹을 정리하게 하는
 # 공통 계약이다(scripts/fast-check.sh bounded_group_run 도 같다).
 # 스모크 자신의 종료 코드도 같은 계약으로 읽는다: exit 124 → TIMEOUT(exit 124), exit 125·129 이상(신호 종료) → INCONCLUSIVE(exit N) — 일반 실패(1)로 바꾸지 않는다.
-# 종료 코드: TIMEOUT(한도 초과·스모크 exit 124)이 있으면 124 → 결과 줄 누락(MISSING)·INCONCLUSIVE·설정 오류·집계 실패 125 → 실패·실제 홈 위치 변경·선택된 작업 0건 1 → 전부 통과 0.
+# 종료 코드: TIMEOUT(한도 초과·스모크 exit 124)이 있으면 124 → 결과 줄 누락(MISSING)·INCONCLUSIVE·설정 오류·집계 실패 125 → 실패·격리 홈의 공용 런타임 위치 쓰기·선택된 작업 0건 1 → 전부 통과 0.
 #   작업 집합은 실행 순서를 정하기 전에 확정하고 MISSING·결과 단위 대조의 기준으로 쓴다. 순서 정렬이 실패하거나 집합과 다른 목록을 내면 계획 순서로 돈다.
 #   계획·판정·집계의 목록 계산은 중간 명령의 실패까지 본다 — 일부만 낸 목록을 정상으로 읽지 않는다(실행 전 실패 125, 사례 기록을 읽지 못한 묶음 INCONCLUSIVE).
 #   TIMEOUT 은 감시자의 마감 도달(종료 코드)·끝 시각 초과·한도 소진·스모크 exit 124 로 정하고 표식 파일은 run_one 이 죽었을 때를 위한 사본이다 — 집계는 표식과 결과 줄을 작업 ID 로 합쳐 한 번씩 센다.
@@ -314,9 +314,20 @@ print_plan() {
 }
 if [ "$PLAN_ONLY" = 1 ]; then print_plan; exit 0; fi
 
-LOGS="$(mktemp -d "${TMPDIR:-/tmp}/feature-smokes-XXXXXX")"
+LOGS="$(mktemp -d "${TMPDIR:-/tmp}/feature-smokes-XXXXXX")" || config_error "로그 디렉터리를 만들지 못했다"
+LOGS="$(cd "$LOGS" && pwd -P)" || config_error "로그 경로를 찾지 못했다"
+# 빌드 도구만 기존 설치·캐시를 계속 쓴다. 나머지는 실행마다 빈 경로여야
+# 실제 홈의 Watch 등록부에 쓰지도, 사용자의 정상 갱신을 실패로 오인하지도 않는다.
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+mkdir "$LOGS/home" || config_error "격리 홈을 만들지 못했다: $LOGS/home"
+HOME="$(cd "$LOGS/home" && pwd -P)" || config_error "격리 홈 경로를 찾지 못했다"
+export HOME
+# 명시한 위치를 지워야 스모크가 자체 HOME 으로 바꿀 때에도 기본 경로가 따라간다.
+unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME CLAUDE_CONFIG_DIR CODEX_HOME
 mkdir -p "$LOGS/pgids" "$LOGS/running" "$LOGS/cases" "$LOGS/shards" "$LOGS/times" && : > "$LOGS/summary.txt" && : > "$LOGS/jobs.txt" && : > "$LOGS/jobs.detail.tsv" && : > "$LOGS/no-store" \
-  && : > "$LOGS/cargo.tsv"
+  && : > "$LOGS/cargo.tsv" || config_error "스모크 로그와 격리 경로를 준비하지 못했다: $LOGS"
+# 자식 스모크뿐 아니라 Rust 테스트와 스테이징에서도 호출자의 저장소를 쓰면 안 된다.
+export FEATURE_SKILL_HOME="$LOGS/no-store/feature-skill"
 printf '%s\n' "$complete_files" | awk NF > "$LOGS/complete-files"
 shard_files="$(printf '%s\n' "$job_lines" | awk -F'|' '$2 != "" && !seen[$1]++ { print $1 }')" || { echo "[run-smokes] 묶음 목록을 읽지 못했다(awk)" >&2; exit 125; }
 for f in $shard_files; do
@@ -455,16 +466,16 @@ run_one() { # job-line logs-dir timeout-sec grace-ticks
   fi
   printf '%s\t%s\t%s\n' "$s" "$id" "$log" > "$2/running/$name"
   # 스모크가 물려받으면 실제 외부 호출·판정 오염이 되는 호출 쪽 변수를 지운다: 알림(NTFY_* 전부 — 주제·서버·토큰·curl 경로),
-  # 메인 Claude Code 세션(CLAUDE_PID·CLAUDE_CODE_SESSION_ID·CLAUDE_CONFIG_DIR — 실제 세션 전사를 결속하거나 읽지 않게), 모델·effort 강제. 필요한 스모크는 자기 값을 명시한다.
+  # 메인 Claude Code 세션(CLAUDE_PID·CLAUDE_CODE_SESSION_ID — 실제 세션 전사를 결속하거나 읽지 않게), 모델·effort 강제. 필요한 스모크는 자기 값을 명시한다.
   # native 자동 재개가 띄운 러너의 표식(FEATURE_CONTINUATION_PARENT·_GENERATION)과 러너 내부 변수(FEATURE_NATIVE_DEFER_PRINT·RUN_TAG 등)도 지운다 — 러너의 targeted test·verify 로 돈 스모크 안의 러너가 재개 실행 오인(75)·dispatch 미출력·태그 오염으로 끝나지 않게.
   # 호출 쪽이 준 사례 선택(SMOKE_CASES·SMOKE_CASE_LOG)도 지운다 — 묶음 작업만 자기 값을 받는다.
   # (run_one 은 xargs 가 띄운 새 셸에서 돈다 — 여기서 계산한다)
   local v unset_args=() case_env=()
-  for v in $(compgen -v NTFY_) CLAUDE_PID CLAUDE_CODE_SESSION_ID CLAUDE_CONFIG_DIR CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL \
+  for v in $(compgen -v NTFY_) CLAUDE_PID CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SUBAGENT_MODEL_FORCE CLAUDE_CODE_EFFORT_LEVEL \
       FEATURE_CONTINUATION_PARENT FEATURE_CONTINUATION_GENERATION FEATURE_PROJECT_ROOT FEATURE_LIVE_TEE FEATURE_NATIVE_DEFER_PRINT FEATURE_ORIGIN_ROOT \
       CONTRACT_FEATURE_ID RUN_TAG NATIVE_WORKER_SITE TEST_LOG WORKER_CALL_REASON SMOKE_CASES SMOKE_CASE_LOG; do unset_args+=(-u "$v"); done
   # 하네스 설정(config.sh 템플릿의 설정 이름 전부, NTFY_*·CODEX_APP_SERVER_* 는 접두어)도 지운다 — 런타임은 환경 값을 config.sh 보다 우선하므로(줄이 없는 설정도),
-  # 사용자 셸 프로필이 export 한 값이 스모크 픽스처의 설정을 덮지 않게. 설정 파일을 읽지 않는 고정 집합이라 PATH·HOME 같은 일반 환경 변수는 건드리지 않는다.
+  # 사용자 셸 프로필이 export 한 값이 스모크 픽스처의 설정을 덮지 않게. 설정 파일을 읽지 않는 고정 집합이라 PATH·격리 HOME 은 건드리지 않는다.
   # 템플릿에 설정이 늘면 이 목록도 늘린다 — tests/smoke-run-smokes.sh 사례 15 가 템플릿과 이 목록의 어긋남을 잡는다.
   local harness_settings="DESIGN_REVISION_MODEL DESIGNER_EFFORT VALIDATOR_MODEL VALIDATOR_EFFORT VALIDATOR_PROFILE WORKER_MODEL WORKER_EFFORT REVIEWER_MODEL REVIEWER_EFFORT FIXER_MODEL FIXER_EFFORT \
       CLAUDE_BIN CODEX_BIN DESIGNER_CLI VALIDATOR_CLI WORKER_CLI REVIEWER_CLI FIXER_CLI CLAUDE_BACKEND CODEX_BACKEND CODEX_APP_GUARD_REVIEWED_SHA256 \
@@ -489,7 +500,7 @@ run_one() { # job-line logs-dir timeout-sec grace-ticks
   case "$-" in *m*) monitor_was_on=1;; esac
   set -m
   ( publish_self "$rec.group" || { : > "$unowned"; exit 125; }; [ ! -e "$2/stop" ] || exit 0
-    exec env "${unset_args[@]}" ${case_env[@]+"${case_env[@]}"} CLEANUP_GRACE_TICKS="$child_grace" FEATURE_SKILL_HOME="$2/no-store/feature-skill" "$interp" "$t" ) > "$log" 2>&1 < /dev/null &
+    exec env "${unset_args[@]}" ${case_env[@]+"${case_env[@]}"} CLEANUP_GRACE_TICKS="$child_grace" "$interp" "$t" ) > "$log" 2>&1 < /dev/null &
   cmd_pid=$!
   [ "$monitor_was_on" = 1 ] || set +m
   # 감시자: 자기 pid 를 게시하고 표식을 확인한 뒤 마감까지 남은 시간을 잔다. 다 자면 마감 도달(exit 2)이고 시간 초과 표식도 남긴다. sleep 이 실패하면 마감까지 잤는지 모르니
@@ -660,21 +671,13 @@ trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
-# 중첩 실행에서는 바깥 실행기가 준 FEATURE_SKILL_HOME 이 들어온다 — 기본 위치도 함께 본다
-real_locations() {
-  local config
-  printf '%s\n' "$HOME/.local/share/feature-skill" "${XDG_DATA_HOME:-$HOME/.local/share}/feature-skill" "${FEATURE_SKILL_HOME:-$HOME/.local/share/feature-skill}" "$HOME/.local/bin/feature-skill"
-  for config in "$HOME/.claude" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; do printf '%s\n' "$config/skills/feature" "$config/skills/feature-patch"; done
-}
-location_state() { # path → stdout: 목록·해시. 링크는 대상 전체가 아니라 링크 자신과 그 너머의 SKILL.md(링크를 지나 쓰인 진입 문서)만 본다
-  if [ -L "$1" ]; then readlink "$1"; [ ! -f "$1/SKILL.md" ] || shasum -a 256 "$1/SKILL.md"
-  elif [ -d "$1" ]; then (cd "$1" && { find . ; find . -type l -exec readlink {} \; ; find . -type f -exec shasum -a 256 {} + ; } | LC_ALL=C sort)
-  elif [ -e "$1" ]; then shasum -a 256 "$1"; fi
-}
-real_state() { # → stdout: 위치마다 "<해시>\t<경로>"
+# 중첩 실행도 자기 빈 홈과 no-store 를 쓴다. 평소에는 보호 경로가 모두 없으므로
+# 대규모 설치본의 목록과 해시를 훑지 않고, 쓰기 흔적(깨진 링크 포함)의 유무만 본다.
+home_writes() {
   local path
-  real_locations | awk '!seen[$0]++' | while IFS= read -r path; do
-    printf '%s\t%s\n' "$(location_state "$path" 2>&1 | shasum -a 256 | cut -d' ' -f1)" "$path"
+  for path in "$HOME/.local/share/feature-skill" "$HOME/.claude/skills/feature" \
+      "$HOME/.claude/skills/feature-patch" "$HOME/.local/bin/feature-skill" "$LOGS/no-store/feature-skill"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then printf '%s\n' "$path"; fi
   done
 }
 
@@ -720,7 +723,6 @@ else
   echo "스모크 ${n_files}개(작업 ${n_jobs}개 — 사례 묶음으로 나눔), 동시 ${JOBS}개, 한도 ${SMOKE_TIMEOUT_SEC}s, 프로파일 ${PROFILE} — 로그: ${LOGS}"
 fi
 [ "$PROFILE" = full ] || [ "$PROFILE" = release ] || echo "선택 실행($PROFILE): 고른 작업만 돈다 — 전체 검증은 인자 없이 또는 --full"
-real_before="$(real_state)"
 if [ "$SMOKE_PROGRESS_SEC" -gt 0 ]; then progress_loop "$SMOKE_PROGRESS_SEC" "$n_jobs" & progress_pid=$!; fi
 # 전경 명령이 끝날 때까지 trap 이 미뤄지지 않도록 xargs 를 배경에서 돌리고 wait 로 기다린다
 printf '%s\n' "$ordered" | xargs -P "$JOBS" -I{} bash -c 'run_one "$1" "$2" "$3" "$4"' _ {} "$LOGS" "$SMOKE_TIMEOUT_SEC" "$CLEANUP_GRACE_TICKS" &
@@ -786,13 +788,12 @@ if [ "$fails" != 0 ] || [ "$job_fails" != 0 ]; then
     esac
   done
 fi
-real_changed="$({ printf '%s\n' "$real_before"; echo; real_state; } | awk -F'\t' '!after && $0 == "" { after = 1; next } !after { was[$2] = $1; next } was[$2] != $1 { print $2 }')" \
-  || real_changed="(실행 전후 비교 실패 — awk)"
-[ -z "$real_changed" ] || { echo "[FAIL] 스모크가 도는 동안 실제 홈의 공용 런타임 위치가 바뀌었다:"; printf '%s\n' "$real_changed" | sed 's/^/  /'; } >&2
+home_changed="$(home_writes)"
+[ -z "$home_changed" ] || { echo "[FAIL] 스모크가 격리 홈의 보호된 공용 런타임 위치에 썼다:"; printf '%s\n' "$home_changed" | sed 's/^/  /'; } >&2
 exit_code=0
 if [ "$timeouts" != 0 ]; then exit_code=124
 elif [ -n "$agg_err" ] || [ -n "$missing" ] || [ -n "$dups" ] || [ "$inconclusive" != 0 ]; then exit_code=125
-elif [ "$fails" != 0 ] || [ "$job_fails" != 0 ] || [ -n "$real_changed" ]; then exit_code=1; fi
+elif [ "$fails" != 0 ] || [ "$job_fails" != 0 ] || [ -n "$home_changed" ]; then exit_code=1; fi
 # 실행 결과를 JSON 으로 남긴다(작업별 시작·끝·CPU·로그, 최대 동시 작업 수, cargo 단계 시간)
 jq -R -s --arg plan "$LOGS/plan.json" --arg wall "$wall" --argjson rc "$exit_code" --arg missing "$missing" --arg cargo "$(cat "$LOGS/cargo.tsv")" --arg mono0 "$RUN_MONO0" '
   (split("\n") | map(select(. != "") | split("\t") | {id:.[0], file:.[1], cases:(.[2] | split("+") | map(select(. != ""))),
