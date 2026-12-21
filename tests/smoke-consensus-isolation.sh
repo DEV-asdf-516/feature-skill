@@ -32,6 +32,16 @@ TMP="${TMPDIR:-/tmp}/feature-smoke-isolation-$$"
 mkdir -p "$TMP/bin" "$TMP/state" "$TMP/repo/.claude/hooks"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
+# 특수 규칙이 공통 DIRECT_MISMATCH 검사를 빠뜨리면 정상 지적이 응답 오류가 된다.
+for target in design impl; do
+  validator_prompt="$SKILL_SRC/prompts/validator-review-$target.md"
+  grep -qE '^\*\*Runtime-behavior claims .*DIRECT_MISMATCH .*conflict_refs[ ]*=' "$validator_prompt" \
+    || fail "$target: 런타임 주장 DIRECT_MISMATCH 규칙에 conflict_refs 지시 없음"
+done
+grep -qE 'Guarantees outside the code.s control.*DIRECT_MISMATCH .*conflict_refs[ ]*=' "$SKILL_SRC/prompts/validator-review-impl.md" \
+  || fail "impl: 통제 불가능한 보장 DIRECT_MISMATCH 규칙에 conflict_refs 지시 없음"
+pass "설계·구현 검증 프롬프트의 특수 DIRECT_MISMATCH 규칙이 conflict_refs 를 요구"
+
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT CLAUDE_PID
 source "$PROJECT_SRC/tests/contract-fixture.sh"
 FC() { "$SKILL_SRC/bin/feature-contract" "$@"; }
@@ -230,6 +240,26 @@ verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1" REVISE_DOC "" "source:src/u01
 rc="$(run_loop)"
 [ "$rc" -eq 1 ] && grep -q 'REFS_UNRESOLVED' "$TMP/loop.log" && ! grep -q '^designer ' "$MOCK_LOG" || { tail -20 "$TMP/loop.log"; fail "F: 없는 source 줄 범위가 exit 1 이 아님 ($rc)"; }
 pass "F: 존재하지 않는 source: 줄 범위 → 검증자 응답 오류 exit 1(디자이너 0회)"
+
+# ===== 사례 H: 동일한 실제 계약 위치를 근거·충돌 양쪽에 쓰는 런타임 주장 =====
+runtime_issue="$(issue ROUND_1 "" "Record the observed target, inputs and result" | jq -c '
+  .category = "IMPLEMENTATION_IMPOSSIBLE"
+  | .basis_refs = ["contract:DES-001/statement"]')"
+reset_case 2
+verdict 1 BLOCK "$(jq -c '.conflict_refs = []' <<< "$runtime_issue")"
+rc="$(run_loop)"
+[ "$rc" -eq 1 ] && grep -q '근거·연계 필드' "$TMP/loop.log" && ! grep -q '^designer ' "$MOCK_LOG" \
+  || { tail -20 "$TMP/loop.log"; fail "H: conflict_refs 없는 런타임 BLOCK 이 형식 오류 exit 1 이 아님 ($rc)"; }
+
+reset_case 2
+verdict 1 BLOCK "$runtime_issue"
+verdict 2 PASS
+rc="$(run_loop)"
+[ "$rc" -eq 0 ] && [ "$(status)" = PASS ] && [ "$(grep -c '^designer ' "$MOCK_LOG")" -eq 1 ] \
+  || { tail -20 "$TMP/loop.log"; fail "H: 같은 실제 계약 위치가 든 BLOCK 이 수정자에게 전달되지 않음 ($rc)"; }
+jq -e '.blocking_issues[0] | .basis_refs == ["contract:DES-001/statement"] and .conflict_refs == .basis_refs' \
+  .agent-work/reviews/designer-input-design-round-01.json >/dev/null || fail "H: 러너가 conflict_refs 를 보존하지 않음"
+pass "H: conflict_refs 없는 런타임 BLOCK 은 거부, 같은 실제 위치를 인용한 BLOCK 은 정상 수정 흐름으로 전달"
 
 # ===== 사례 G: 디자이너 candidate 와 프로젝트 계약 preflight =====
 cat > "$TMP/bin/preflight" <<'EOF'
