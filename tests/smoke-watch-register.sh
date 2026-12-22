@@ -137,7 +137,12 @@ refused() { # label NAME=value... — init 과 러너가 모두 등록하지 않
 refused "FEATURE_SKILL_HOME" FEATURE_SKILL_HOME="$REAL/store"
 refused "XDG_DATA_HOME" FEATURE_SKILL_HOME= XDG_DATA_HOME="$REAL/data"
 refused "기본 홈" FEATURE_SKILL_HOME= XDG_DATA_HOME= HOME="$REAL/home"
-refused "저장소를 만든 때와 TMPDIR 이 다른 실행의 홈" FEATURE_SKILL_HOME="$REAL/store" TMPDIR="$REAL/tmp"
+FIXED="$(mktemp -d /tmp/smoke-watch-register-XXXXXX)" || fail "W5: /tmp 아래 위치 준비 실패"
+trap 'shared_layout_remove "$TMP" "$FIXED"' EXIT
+for made_in in "$FIXED" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)"; do
+  [ -n "$made_in" ] || continue
+  (git() { echo "$made_in/proj/.git"; }; refused "저장소를 만든 때($made_in)와 TMPDIR 이 다른 실행의 홈" FEATURE_SKILL_HOME="$REAL/store" TMPDIR="$REAL/tmp") || exit 1
+done
 init_call="register --via INIT --path $A/proj"; run_call="register --via RUN --worktree $A/proj-feature-f1 --work-dir .agent-work"
 [ "$(registered -- watch_register_init "$A/proj")" = "$init_call" ] && [ "$(registered -- watch_register_run)" = "$run_call" ] || fail "W5: 임시 홈의 등록을 막음"
 [ "$(git() { echo "$REAL/proj/.git"; }; registered FEATURE_SKILL_HOME="$REAL/store" -- watch_register_run)" = "$run_call" ] || fail "W5: 원본이 임시가 아닌 임시 worktree 의 등록을 막음"
