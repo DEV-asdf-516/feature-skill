@@ -21,7 +21,8 @@
 #   C3. --supersede-doc-gap → 체크포인트를 옮기지 않고 SUPERSEDED 로 닫는다(파일·기록 보존)
 # =============================================================
 # 공유 상태가 필요한 절은 같은 묶음에서 실행한다: K2는 f1, P22는 P21의 피처를 이어 쓴다.
-# smoke-shards: lifecycle | gap | safety | recovery | designer
+# J1(discard). 승인된 계약 변경이 폐기한 PREPARED 요청의 unit 은 사슬 복구 계획에 들어가고, 승인된 복구가 그 unit 을 새로 호출한다.
+# smoke-shards: lifecycle | gap | safety | recovery | designer | discard
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIVE_TEE CLAUDE_PID CLAUDE_CODE_SESSION_ID
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,12 +35,13 @@ fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 source "$PROJECT_SRC/tests/case-select.sh"
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 FC_BIN="$SKILL_SRC/bin/feature-contract"
 fc() { "$FC_BIN" "$@"; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | awk '{print $1}'; }
 
 P="$WORK/p"; mkdir -p "$P/.claude/hooks" "$P/.claude/skills" "$P/src"
-cp -R "$SKILL_SRC" "$P/.claude/skills/feature" || fail "스킬 복사 실패"
+cp -R "$SKILL_SRC" "$P/.claude/skills/feature" && config_fixture_reset "$P/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$P/.claude/hooks/" 2>/dev/null || echo "core rules" > "$P/.claude/hooks/core_rules.md"
 printf '{"hooks":{}}\n' > "$P/.claude/settings.json"
 mkdir -p "$P/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$P/.codex/hooks/worker_guard.sh" && chmod +x "$P/.codex/hooks/worker_guard.sh"
@@ -1112,5 +1114,37 @@ printf '(.approach.decisions[] | select(.id == "%s") | .contract) |= . + " Refin
   || { tail -20 "$TMP/run.log" >&2; fail "D6: 승인된 unit 02 만 다듬은 candidate 가 추가 승인 없이 수용되지 않음 ($(calls))"; }
 pass "D6(P1-3): lock 재확정 적용 뒤 새 lock 전에도 디자이너 candidate 의 unit 01 무효화를 멈추고 초안 계획에 보이며, 승인된 unit 02 만 다듬으면 그대로 수용"
 smoke_case_done designer; fi
+
+if smoke_case discard; then
+# ===== J1. 승인된 계약 변경이 폐기한 PREPARED 요청 =====
+use f30
+expect "J1 준비" 3 DESIGN_MISSING
+printf '%s\n' "$CONTRACT_FIXTURE_REQUEST" > "$AW/request.txt"
+contract_fixture_design "$WT" f30 "${UNITS[@]}" && expect "J1 설계" 3 IMPL_DOCS_MISSING
+contract_fixture_json f30 IMPL "${UNITS[@]}" | jq '.units |= map(.targeted_test.argv = ["grep", "-q", "worker " + .id, {"01-core":"src/a.txt", "02-more":"src/b.txt", "03-last":"src/c.txt"}[.id]])' > "$TMP/impl.json"; contract_fixture_write "$WT" "$TMP/impl.json"
+: > "$MOCK_STATE/fail-03"; rc="$(run)"; mv "$MOCK_STATE/fail-03" "$MOCK_STATE/fail-03.used"
+U3="$AW/units/03-last"; [ -f "$AW/units/02-more/done.json" ] && [ -f "$U3/worker-before.tree" ] || fail "J1 준비: unit 02 완료·unit 03 시도가 없음(rc $rc)"
+# 그 호출을 '발행만 되고 보내지 않은 native 요청'으로 바꾼다: 호출 뒤 기록을 옮기고 같은 label·tree 의 요청을 쓴다
+[ ! -f "$U3/worker-after.tree" ] || mv "$U3/worker-after.tree" "$TMP/j1-after.tree"
+ND="$AW/native-agent"; mkdir -p "$ND/requests"; fake_request PREPARED
+jq --arg l "$(jq -r '.calls | keys_unsorted | last' "$AW/worker-delivered.json")" --arg t "$(cat "$U3/worker-before.tree")" --arg w "$WT" \
+  '.label = $l | .slot = "WORKER|03-last|worker" | .pre_state = {before_tree:$t} | .worktree_root = $w | .feature_id = "f30" | .session_key = "feature-worker"' \
+  "$ND/requests/native-smoke.json" > "$TMP/j1.json" && cp "$TMP/j1.json" "$ND/requests/native-smoke.json" || fail "J1: 요청 준비 실패"
+jq '.slot = "WORKER|03-last|worker"' "$ND/pending.json" > "$TMP/j1.json" && cp "$TMP/j1.json" "$ND/pending.json" || fail "J1: 포인터 준비 실패"
+DEC1="$(jq -r '[.approach.decisions[] | select(.implementation_refs | index("IMP-001"))][0].id' "$AW/feature-contract.json")"
+jq --arg d "$DEC1" '(.approach.decisions[] | select(.id == $d) | .contract) |= . + " J1."' "$AW/feature-contract.json" > "$TMP/edit.json"; put "$TMP/edit.json"
+stop_for_change "J1 계획"
+expect "J1 적용" 0 - --contract-change-apply "$(jq -r .plan_id "$(latest_plan)")"
+[ "$(jq -r '.state + "/" + .abandoned_from_state' "$ND/requests/native-smoke.json")" = ABANDONED/PREPARED ] && [ ! -e "$ND/pending.json" ] || fail "J1: 요청이 폐기되지 않음"
+expect "J1 사슬 정지" 2 UNIT_CHECKPOINT_CHAIN_STALE
+pv="$(plan_json)"; kid="$(jq -r '.chain_recovery.plan_id // empty' <<< "$pv")"
+[ "$(jq -r .verdict <<< "$pv")" = NO_CANDIDATE ] && grep -q "사슬 복구 계획 $kid" "$TMP/run.log" \
+  && [ "$(jq -c '[.chain_recovery.plan.units[]? | [.id, .action]]' <<< "$pv")" = '[["01-core","rerun"],["02-more","revalidate"],["03-last","resume"]]' ] \
+  || fail "J1: 폐기된 요청의 unit 이 복구 계획에 없음: $(jq -c .chain_recovery <<< "$pv")"
+printf '%s\n' "$kid" > "$P/.claude/ALLOW_CHAIN_RECOVERY"; : > "$MOCK_LOG"
+expect "J1 복구" 0 -
+[ "$(calls)" = 'worker 01-core|worker 03-last|reviewer' ] && [ -f "$AW/recovery/approved/$kid/results/03-last/retired/worker-before.tree" ] || fail "J1: 승인된 복구의 호출이 다름: $(calls)"
+pass "J1: 승인된 계약 변경이 폐기한 PREPARED 요청의 unit → 복구 계획에 포함, 승인 뒤 새 호출로 완료"
+smoke_case_done discard; fi
 
 echo "[SMOKE PASS] smoke-contract-change 전체 통과"

@@ -36,11 +36,39 @@ feature-run.sh / consensus-loop.sh / impl-review-loop.sh
 | sandbox | 읽기 전용 역할(검증자·리뷰어) `read-only`, 편집 역할(워커·디자이너·수정자) `workspace-write` — 프로세스 인자(`-c sandbox_mode`)와 thread 요청 양쪽. turn 단위 `sandboxPolicy` 는 보내지 않는다(사용자 codex 설정의 workspace-write 세부를 덮어쓰지 않기 위해) |
 | 승인 | `approvalPolicy: "never"`. 서버가 승인·입력을 요청하면 **거절 응답**을 보내고 turn 을 중단한 뒤 그 호출을 수용하지 않는다(`CODEX_APP_SERVER_REQUEST_DENIED`) |
 | 모델·effort | 역할의 full model ID 와 effort 를 프로세스 인자·`thread/start`/`thread/resume`·`turn/start` 에 매번 넣는다. 서버 응답의 모델·sandbox·승인·cwd 가 요청과 다르면 turn 을 보내기 전에 멈춘다(`CODEX_APP_SERVER_SETTINGS_MISMATCH`) |
+| 서비스 등급 | 역할의 `<ROLE>_SERVICE_TIER` 가 있을 때만 프로세스 인자·`thread/resume`·`turn/start` 에 넣는다. 응답의 등급이 다르거나 없으면 turn 을 보내기 전에 멈춘다(`CODEX_APP_SERVER_SETTINGS_MISMATCH`, 아래 "역할별 서비스 등급") |
 | 워커 하위 Agent 금지 | `-c agents.enabled=false -c features.multi_agent_v2=false -c features.multi_agent=false` 를 **워커 호출의 자식 프로세스 인자에만** 붙인다(사용자 전역 설정 파일은 바꾸지 않는다). 전달만으로 믿지 않는다 — 런타임이 그 프로세스에서 유효 설정(`config/read`, cwd = 작업 루트)과 기능 상태(`experimentalFeature/list`, 끝 페이지까지 · thread 를 연 뒤에는 그 thread 기준으로 한 번 더)를 읽어 셋 모두 `false` 인 것을 확인한 뒤에만 `turn/start` 를 보낸다. 확인하지 못하면 모델 0회로 멈춘다(아래 "워커의 하위 Agent 금지") |
 | 편집 역할의 필수 훅 | 워커·수정자·디자이너 호출은 그 프로세스에서 `hooks/list` 로 `PreToolUse` 의 `worker_guard.sh` 가 등록·활성·신뢰 상태인 것을 확인한 뒤에만 `turn/start` 를 보낸다. 확인하지 못하면 `FAILED_BEFORE_SEND`(모델 0회)다(아래 "편집 역할의 필수 훅 게이트"). 읽기 전용 역할은 대상이 아니다 |
 | 스키마 | 호출자의 JSON Schema 파일을 `turn/start.outputSchema` 로 그대로 보낸다. 서버가 `outputSchema` 를 지원하지 않으면 실행 전에 멈춘다(무스키마 실행 없음). 받은 결과는 기존 Shell 스키마·계약 검사를 그대로 거친다 |
 | 결과 | 이 호출의 thread id · turn id 에 결속된 **완료(`item/completed`) agentMessage** 중 `phase: final_answer`(없으면 phase 없는 마지막 메시지). 델타, 다른 turn·thread 의 이벤트, 이전 호출의 파일은 결과가 아니다 |
 | 완료 판정 | `turn/completed.status == "completed"` + 위 최종 메시지. 자식 프로세스 종료 코드로 판정하지 않는다 |
+
+## 역할별 서비스 등급
+
+`config.sh` 의 선택 설정 `DESIGNER_SERVICE_TIER` · `VALIDATOR_SERVICE_TIER` · `WORKER_SERVICE_TIER` · `REVIEWER_SERVICE_TIER` · `FIXER_SERVICE_TIER` 로 역할마다 따로 정한다. 그 역할이 실제로 Codex App Server 로 돌 때만 쓰인다 — native Agent·`claude -p`·`legacy_exec` 역할의 인자와 동작은 값이 있어도 그대로다.
+
+- **값**: `fast` 와 `priority` 는 둘 다 `priority` 다. 다른 값은 별칭을 추측하지 않고 적은 그대로 보낸다.
+- **미설정(빈 값 또는 줄 없음)**: 아무것도 보내지 않는다. `-c service_tier` 인자도 `serviceTier` 키도 없고, 빈 문자열이나 `null` 도 보내지 않는다. codex 자체 설정(`~/.codex/config.toml` 의 `service_tier` 등)이 그대로 적용된다.
+
+| 자리 | 등급이 있을 때 | 없을 때 |
+|---|---|---|
+| 호출 기록·세션 원장·워커 저널의 `service_tier` | 유효값 | 키 없음 |
+| 프로세스 인자 | `-c service_tier="<값>"` | 없음 |
+| `thread/start` | 키 없음 — 새 thread 의 등급은 프로세스 인자가 정한다 | 키 없음 |
+| `thread/resume` · `turn/start` 의 `serviceTier` | 같은 값. 재개한 thread 에 남은 다른 등급은 인자만으로 바뀌지 않아 재개 요청에도 넣는다 | 키 없음 |
+
+- **응답 확인**: `thread/start`·`thread/resume` 응답에 등급이 있으면 기록의 `settings_echo.service_tier` 에 남긴다. 등급을 요청한 호출은 응답이 다르거나 등급이 없으면 `turn/start` 전에 `CODEX_APP_SERVER_SETTINGS_MISMATCH` 로 멈춘다(모델 0회, `legacy_exec` 대체 없음. 메시지는 `serviceTier <응답>≠<요청>`). 요청하지 않은 역할에 codex 기본 등급이 보이는 것은 충돌이 아니다. `status` 는 `requested_tier` 와 `answered_tier` 를 따로 보여 준다.
+- **복구**: 그 등급을 지원하지 않는 모델도 이 중단으로 끝난다. 설정을 비우거나 모델이 지원하는 등급으로 바꾸고, 계정·codex 설정이 등급을 막는지 확인한 뒤 재실행한다. 워커는 첫 호출 전에 저널이 등급을 기록하므로, 설정을 바꾸면 아래 "도중 변경"의 `WORKER_SESSION_MISMATCH` 도 풀어야 한다.
+- **도중 변경**: 세션과 완료 결과는 유효 등급까지 같을 때만 이어 쓴다. 미설정과 명시한 등급 사이의 변경도 변경이고, `fast` 와 `priority` 의 표기 차이는 변경이 아니다. 필드가 없거나 `null`·빈 값인 기록(이 설정 이전의 기록 포함)은 미설정이다. 다르면 이전 결과를 쓰지 않고 자동 재개·새 세션·재전송 없이 멈추며, 메시지가 `service_tier <기록>→<현재>` 를 적는다.
+
+  | 기록 | 코드 | 복구 |
+  |---|---|---|
+  | 세션 원장 | `SESSION_LEDGER_MISMATCH` | 등급을 되돌려 재실행하거나 새 attempt/단계로 시작 |
+  | 워커 저널 | `WORKER_SESSION_MISMATCH`(exit 2) | 등급을 되돌려 재실행하거나, 의도한 변경이면 사용자가 `--new` 등 재시작 방식을 정한다 |
+  | 소비되지 않은 읽기 전용 완료 결과(같은 key · 같은 역할과 label 의 다른 key) | `CODEX_TURN_RESULT_UNCONSUMED` | 등급을 되돌려 재실행하면 새 turn 없이 그 결과를 쓴다. 버리려면 사용자가 확인한 뒤 `discard` |
+
+- **사전 검사**: `v2/TurnStartParams.json` 의 `serviceTier` 는 등급을 쓰지 않아도 필수 필드다. 없으면 `CODEX_APP_SERVER_PROTOCOL_UNSUPPORTED` 가 필드 이름을 알린다 — codex 를 업그레이드한다. 이 검사 이전의 캐시는 쓰지 않는다.
+- **비용 추정**: 등급을 구분하지 않는다. `usage.jsonl` 의 추정 비용은 등급과 무관하게 standard 요금 가정이다.
 
 ## 호출 기록과 상태
 
@@ -68,7 +96,7 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 |---|---|
 | `PREPARED` · `THREAD_READY` · `FAILED_BEFORE_SEND` · `ACCEPTED` | 진행(전송 전 상태는 모델 0회가 기록으로 확정돼 있다) |
 | `SEND_UNCONFIRMED` · `RUNNING` · `UNKNOWN` | `CODEX_TURN_UNCERTAIN` — 새 turn·fresh thread 없이 멈춘다 |
-| `RESULT_READY` | 읽기 전용 역할이고 입력 지문(prompt·schema·모델·thread)이 같고 로그가 마감됐으면(`log_failure` 가 없고 `log_state` 가 `closed`·`recovered` 이거나 그 필드가 없는 옛 기록) **새 turn 없이** 그 결과를 호출자 검사로 넘긴다. 편집 역할이거나 입력이 다르거나 로그가 마감되지 않았으면 `CODEX_TURN_RESULT_UNCONSUMED`. `log_state` 는 런타임이 `SEND_UNCONFIRMED` 에서 `open` 으로 쓰고 종료 처리에서 로그 writer 를 모두 거둔 뒤 `closed`(실패면 `failed`)로 바꾼다 — 방금 실행한 호출도 `RESULT_READY` 인데 마감되지 않았으면 Shell 이 `UNKNOWN` 으로 고친다 |
+| `RESULT_READY` | 읽기 전용 역할이고 입력 지문(prompt·schema·모델·서비스 등급·thread)이 같고 로그가 마감됐으면(`log_failure` 가 없고 `log_state` 가 `closed`·`recovered` 이거나 그 필드가 없는 옛 기록) **새 turn 없이** 그 결과를 호출자 검사로 넘긴다. 편집 역할이거나 입력이 다르거나 로그가 마감되지 않았으면 `CODEX_TURN_RESULT_UNCONSUMED`. `log_state` 는 런타임이 `SEND_UNCONFIRMED` 에서 `open` 으로 쓰고 종료 처리에서 로그 writer 를 모두 거둔 뒤 `closed`(실패면 `failed`)로 바꾼다 — 방금 실행한 호출도 `RESULT_READY` 인데 마감되지 않았으면 Shell 이 `UNKNOWN` 으로 고친다 |
 | `CONSUMED` · `TURN_FAILED` · `REJECTED` | 읽기 전용 역할의 재개 호출이었다면 `SESSION_RESUME_UNCERTAIN`(수용되지 않은 응답 위에 같은 thread 로 다시 보내지 않는다). 그 외는 진행 |
 
 **호출마다 key 가 바뀌는 역할(합의 루프의 검증자).** key 는 `validator-<target>-round-NN-<invocation id>` 라 재실행 때마다 다르다. 그래서 같은 key 의 기록뿐 아니라 **같은 역할·같은 label**(호출 지점마다 고정 — 예 `design-validator-round-01`)의 기록도 같은 규칙으로 본다: 불명 기록이 있으면 `CODEX_TURN_UNCERTAIN`, 완료 결과를 남긴 기록(`RESULT_READY`)은 입력 지문이 같을 때만 새 turn 없이 쓰고 다르면 `CODEX_TURN_RESULT_UNCONSUMED` 다. 메시지에 나오는 key 가 `status`/`reconcile`/`discard` 의 인자다.
@@ -182,16 +210,16 @@ key(세션 이름)마다 가장 최근 호출 하나를 `.agent-work/.session-<k
 | `CODEX_TURN_IN_PROGRESS` | 같은 key 의 호출을 다른 실행이 준비 중이다 | 그 실행이 끝나기를 기다린다 |
 | `SESSION_BACKEND_MISMATCH` | 같은 key 가 다른 Codex backend 의 세션·marker 에 결속돼 있다 | 진행 중인 피처는 시작한 backend 로 마친다(`CODEX_BACKEND` 를 되돌린다). 새 backend 는 새 attempt/`--new` 부터 |
 | `SESSION_CLI_MISMATCH` | 같은 key 가 claude CLI·native Agent 세션에 결속돼 있다 | 모델 설정을 되돌리거나 새 attempt/`--new` |
-| `SESSION_LEDGER_MISMATCH` | 원장의 모델·effort·계약·project_root·sandbox·schema 가 현재와 다르다 | 설정을 되돌리거나 새 attempt/단계로 시작. 자동 fresh·thread fork 없음 |
+| `SESSION_LEDGER_MISMATCH` | 원장의 모델·effort·서비스 등급·계약·project_root·sandbox·schema 가 현재와 다르다 | 설정을 되돌리거나 새 attempt/단계로 시작. 자동 fresh·thread fork 없음 |
 | `RUNTIME_ARTIFACT_INVALID` | 설치된 런타임 실행 파일(`bin/`)의 검증 실패 — manifest 없음·읽기 실패, 실행 파일 없음·일반 파일 아님·실행 권한 없음, SHA-256·크기가 manifest 와 다름, 다른 OS/arch 용, `--runtime-info` 실패·kind·ABI·기능 세대 불일치(메시지가 실패한 검사 이름을 적는다). 사전 검사가 역할과 무관하게 모델 호출 전에 멈춘다(`codex exec` 대체 없음) | `references/exit-states-resume.md` 의 `RUNTIME_ARTIFACT_INVALID` 절. 설치된 파일을 손으로 고치거나 검증을 건너뛰는 설정은 없다 |
-| `CODEX_APP_SERVER_UNSUPPORTED` / `_SCHEMA_UNAVAILABLE` / `_PROTOCOL_UNSUPPORTED` | 설치된 codex 의 app-server 가 없거나 필요한 메서드·필드(`outputSchema` 등)가 없다 | codex 업그레이드. 메시지가 빠진 항목을 나열한다 |
+| `CODEX_APP_SERVER_UNSUPPORTED` / `_SCHEMA_UNAVAILABLE` / `_PROTOCOL_UNSUPPORTED` | 설치된 codex 의 app-server 가 없거나 필요한 메서드·필드(`outputSchema`·`serviceTier` 등)가 없다 | codex 업그레이드. 메시지가 빠진 항목을 나열한다 |
 | `CODEX_APP_SERVER_AGENTS_POLICY_UNSUPPORTED` / `_UNVERIFIABLE` | codex 가 워커의 하위 Agent 금지 설정 키를 받지 않거나, 적용 여부를 읽을 조회(`config/read` · `experimentalFeature/list`)가 없다 | codex 업그레이드. 금지를 확인하지 못한 채 워커를 돌리지 않는다(서버 미기동) |
 | `CODEX_APP_SERVER_AGENTS_POLICY_NOT_ENFORCED` / `_UNVERIFIED` | 워커 프로세스의 유효 설정·기능 상태에서 하위 Agent 가 꺼져 있지 않거나(값은 기록의 `agents_policy.observed`), 그 조회가 실패했다. `turn/start` 전(모델 0회) | 사용자에게 보고한다. 사용자 codex 설정·관리 정책이 덮어쓰기를 막는지 확인 — 권한·설정을 바꿔 우회하지 않는다 |
 | `CODEX_APP_SERVER_HOOK_GATE_NOT_ACTIVE` | 편집 역할의 필수 훅(`PreToolUse` 의 `worker_guard.sh`)이 그 프로세스에서 등록·활성·신뢰 상태가 아니다(사유는 기록의 `hook_gate.reason`). `turn/start` 전(모델 0회) | 사용자에게 보고한다. 사용자가 codex 에서 프로젝트 신뢰·훅 검토 상태를 확인한다. 하네스·오케스트레이터는 `~/.codex/config.toml` 을 고치거나 trust 를 대신 승인하지 않는다. `codex-app-server.sh hooks` 로 판정만 다시 볼 수 있다 |
 | `CODEX_APP_SERVER_HOOK_GATE_UNVERIFIED` / `_UNVERIFIABLE` | `hooks/list` 조회가 실패했거나 응답을 판정할 수 없다 / 설치된 codex 에 `hooks/list` 가 없거나, 검증된 런타임 실행 파일의 `--runtime-info` 가 다른 훅 게이트 세대를 보고하거나 보고하지 않는다(편집 역할만, 실행 파일 검증 통과 뒤). 모델 0회 | 조회 실패는 원인을 고치고 재실행. 조회 수단이 없으면 codex 업그레이드, 런타임 세대가 다르면 메시지의 복구 명령. 확인 없이 편집 역할을 돌리지 않는다 |
 | `CODEX_APP_SERVER_SUBAGENT_OBSERVED` | 금지 확인을 지났는데 워커 turn 중 하위 Agent 활동이 관측됐다(turn 중단, 결과 불수용) | 기록의 `subagent_activity` 와 원본 이벤트 로그·작업 트리 변경을 사용자에게 보고한다. 자동 재실행 없음 |
 | `CODEX_APP_SERVER_HOOK_FILES_CHANGED` | 편집 역할의 turn 전후로 가드 스크립트 또는 훅 정의 파일이 바뀌었다(결과 불수용). 그 turn 의 나머지 도구 호출은 가드 없이 돌았을 수 있다 — 범위 안 변경이 있어도 다음 리뷰어·검증자 전달·세션 확정 없음, 같은 key 의 재실행도 어느 역할이든 호출 전 게이트에서 모델 0회로 같은 사유 | 기록의 `hook_files.changed` 와 그 파일·작업 트리 변경을 사용자에게 보고한다. 가드를 되돌리는 것만으로는 풀리지 않는다 — 사용자가 변경을 확인한 뒤 `discard <key>`. 자동 원복 없음 |
-| `CODEX_APP_SERVER_SPAWN_FAILED` / `_INIT_FAILED` / `_THREAD_ERROR` / `_THREAD_MISMATCH` / `_THREAD_NOT_UNIQUE` / `_SETTINGS_MISMATCH` | `turn/start` 전 실패(모델 0회) | 원인(로그인·설정·thread 소실)을 고치고 재실행하면 새 호출로 이어 간다 |
+| `CODEX_APP_SERVER_SPAWN_FAILED` / `_INIT_FAILED` / `_THREAD_ERROR` / `_THREAD_MISMATCH` / `_THREAD_NOT_UNIQUE` / `_SETTINGS_MISMATCH` | `turn/start` 전 실패(모델 0회) | 원인(로그인·설정·thread 소실, `_SETTINGS_MISMATCH` 의 `serviceTier` 는 "역할별 서비스 등급"의 복구)을 고치고 재실행하면 새 호출로 이어 간다 |
 | `CODEX_APP_SERVER_RPC_TIMEOUT` / `_EXITED` / `_EVENT_PARSE` | 발생 시점이 전송 전이면 위와 같고, 전송 뒤면 `UNKNOWN` 이다 | 기록의 상태로 구분한다(`status`) |
 | `CODEX_APP_SERVER_TURN_FAILED` / `_TURN_INTERRUPTED` / `_TURN_START_ERROR` | turn 이 결과 없이 끝났다 | stderr 로그의 원인(모델 오류·한도)을 확인 |
 | `CODEX_APP_SERVER_RESULT_MISSING` / `_RESULT_NOT_JSON` / `_ITEM_CONFLICT` | 완료했지만 쓸 최종 메시지가 없다 | 원본 이벤트 로그 확인 |

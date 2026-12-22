@@ -243,7 +243,7 @@ fn runtime_info_is_the_runtime_self_description() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "{\"kind\":\"feature-watch\",\"abi\":1,\"generation\":2}\n"
+        "{\"kind\":\"feature-watch\",\"abi\":1,\"generation\":3}\n"
     );
 }
 

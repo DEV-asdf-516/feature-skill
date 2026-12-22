@@ -1157,7 +1157,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${NATIVE_BRIDGE_MAIN_PID:-}" != "$$" ]; 
       native_dispatch_evidence
       [ "$NATIVE_EVID" = DENIED ] || echo "[WARN] 요청 state 가 $state 이고 거부가 확인되지 않았다($NATIVE_EVID: $NATIVE_EVID_DETAIL) — Agent 가 아직 돌고 있을 수 있다. 그 Agent 가 나중에 남기는 변경은 이 요청과 무관한 변경으로 잡힌다." >&2;;
   esac
-  native_request_set '.state="ABANDONED" | .abandoned_at=$now | .abandoned_from_state=$from' --arg now "$(date '+%FT%T%z')" --arg from "$state"
+  # 이전 state 는 요청 잠금 안에서 읽는다 — 위에서 읽은 뒤 dispatch 가 겹쳤는데 PREPARED 로 남으면 보낸 적 없는 요청으로 증명돼 버린다
+  native_request_set '.abandoned_from_state=.state | .state="ABANDONED" | .abandoned_at=$now
+      | if $v == "" then . else .abandoned_dispatch_evidence={verdict:$v, detail:$d} end' --arg now "$(date '+%FT%T%z')" --arg v "$NATIVE_EVID" --arg d "$NATIVE_EVID_DETAIL"
   mkdir -p "$(native_dir)/abandoned" && mv "$(native_pending_file)" "$(native_dir)/abandoned/$2.pending.json"
   echo "[OK] native 요청 $2 를 치웠다 — 재실행하면 같은 호출 지점이 새 요청을 발행한다."
 fi

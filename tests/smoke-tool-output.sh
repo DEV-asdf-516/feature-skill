@@ -194,7 +194,7 @@ FAKE
 chmod +x "$FAKEBIN/sha256sum"
 echo 0 > "$TMP/sha.count"; result_block 0 DONE "" "" >/dev/null
 o="$(payload tu_shamm "$VALID_BIG" "" | PATH="$FAKEBIN:$PATH" SHA_COUNT="$TMP/sha.count" hook)"
-[ "$(cat "$TMP/sha.count")" = 2 ] || fail "T3: 가짜 sha256sum 이 저장 전·후 두 번 호출되지 않음: $(cat "$TMP/sha.count")"
+[ "$(cat "$TMP/sha.count")" = 2 ] || fail "T3: 가짜 sha256sum 이 저장 전·후 두 번 호출되지 않음: $(cat "$TMP/sha.count") / $(row_of tu_shamm "$LEDGER")"
 [ -z "$o" ] && jq -e '.action == "passthrough" and .reason == "RAW_SHA_MISMATCH" and .tool_use_id == "tu_shamm"' <<< "$(row_of tu_shamm "$LEDGER")" >/dev/null \
   || fail "T3: 원문 sha 가 어긋났는데 교체하거나 RAW_SHA_MISMATCH 행이 없음: $o / $(row_of tu_shamm "$LEDGER")"
 

@@ -104,6 +104,11 @@ reason() { jq -r '.reason' .agent-work/run-state.json; }
 status() { jq -r '.status' .agent-work/run-state.json; }
 calls() { grep -c "^$1" "$MOCK_LOG" 2>/dev/null || true; }
 gap() { jq -r "$1" .agent-work/doc-gap-resume.json; }
+names_close() { # label — 정지 사유가 지금 체크포인트를 대상으로 한 공식 닫기 명령을 안내하고 파일을 옮기라고 하지 않는다
+  local d; d="$(jq -r .detail .agent-work/run-state.json)"
+  grep -qF -- "--supersede-doc-gap $FID:$(gap .event_id):$(shasum -a 256 .agent-work/doc-gap-resume.json | cut -c1-64) " <<< "$d" && ! grep -qE 'doc-gap-resume\.json 을 (옮기고|치우고)' <<< "$d" \
+    || fail "$1: 안내가 대상이 붙은 --supersede-doc-gap 이 아님: $d"
+}
 block_of() { # prompt-file → [RESOLVED GAPS] 블록 본문
   awk '/^\[RESOLVED GAPS\]$/{f=1; next} /^\[\/RESOLVED GAPS\]$/{f=0} f' "$1"
 }
@@ -178,15 +183,18 @@ jq -e '.active==true and .unit_id=="02-drop" and .repeated[0].key=="02-drop#1" a
 # [리뷰 2] 반복 판정은 세션 수용 앞 — 근거 파일의 session_accepted:false 가 그 순서의 증거(위 jq)
 [ "$(gap .next_step)" = WORKER_PENDING ] && [ "$(gap '.gaps|length')" = 1 ] || fail "C: 새 체크포인트가 기록되거나 사용자 답 상태가 바뀜 ($(gap .next_step))"
 grep -q '02-drop#1' .agent-work/run-state.json && grep -q 'resolved-gap-repeated.json' .agent-work/run-state.json || fail "C: detail 에 ID·근거 파일이 없음"
+names_close C
 [ "$(tail -1 src/u02.txt)" = "worker 02-drop #2" ] || fail "C: 워커 변경이 원복됨"
 [ ! -f .agent-work/.session-feature-worker.gen1 ] && jq -e '.generation==1' .agent-work/worker-session.json >/dev/null || fail "C: 세션이 초기화/교체됨"
 # 재실행 → 모델 0회, 같은 사유
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = RESOLVED_GAP_REPEATED ] && [ ! -s "$MOCK_LOG" ] || fail "C(재실행): 근거 파일이 있는데 모델이 호출됨: $(paste -sd'|' "$MOCK_LOG")"
+names_close "C(재실행)"
 # [리뷰 2/우회 차단] 근거 파일만 지우고 코드를 되돌리지 않은 재실행도 모델 0회 — 체크포인트 source_tree 와 다르므로 DOC_GAP_SOURCE_CHANGED
 cp "$guard" "$TMP/guard.bak"; rm -f "$guard"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SOURCE_CHANGED ] && [ ! -s "$MOCK_LOG" ] || { tail -10 "$TMP/run.log"; fail "C(가드 삭제 우회): 코드 미복구인데 모델이 호출됨 또는 사유 불일치 ($rc/$(reason)/$(paste -sd'|' "$MOCK_LOG"))"; }
+names_close "C(가드 삭제 우회)"
 [ "$(tail -1 src/u02.txt)" = "worker 02-drop #2" ] || fail "C(가드 삭제 우회): 자동 원복됨"
 cp "$TMP/guard.bak" "$guard"
 # 변경을 확인한 뒤 턴 이전 tree 로 되돌려야 가드가 풀린다 — 반복 턴의 변경(u02.txt 마지막 줄 "#2")을 되돌림 → 가드 비활성화 → 같은 세션으로 재호출 → DONE

@@ -1135,25 +1135,25 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
     exit 0
   fi
   impact_rc=0; contract_change_plan_resolved include || impact_rc=$?
+  # A chain already stopped under its accepted contract can be planned
+  # without any new draft or agreement call. No approval is consumed by this preview.
+  impact_chain=""; impact_chain_rc=2   # 0 복구 계획 / 1 계획이 막힌 까닭 / 2 복구할 것이 없음
+  if [ "$impact_rc" = 10 ] && [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$FEATURE_SCOPE_LOCK" ]; then
+    source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+    impact_chain_rc=0; impact_chain="$(chain_recovery_plan)" || impact_chain_rc=$?
+  fi
   if [ "$COST_REPORT_JSON" = 1 ]; then
     case "$impact_rc" in
       0) [ "$(jq -r '.verdict' "$CONTRACT_CHANGE_PLAN")" = DEFER ] || contract_change_plan_keep > /dev/null || exit 1
          cat "$CONTRACT_CHANGE_PLAN" >&3; contract_change_plan_drop; exit 0;;
       10)
-        # A chain already stopped under its accepted contract can be planned
-        # without any new draft or agreement call. Existing output is unchanged
-        # for ordinary runs and no approval is consumed by this preview.
-        impact_chain=""
-        if [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$FEATURE_SCOPE_LOCK" ] &&
-            [ ! -e "$WORK_DIR/recovery/active.json" ] && [ ! -L "$WORK_DIR/recovery/active.json" ] &&
-            [ ! -e "$(native_pending_file)" ] && [ ! -L "$(native_pending_file)" ] && ! doc_gap_pending; then
-          source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
-          impact_chain="$(chain_recovery_plan)" || impact_chain=""
-        fi
-        if [ -n "$impact_chain" ]; then
+        if [ "$impact_chain_rc" = 0 ]; then
           jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" \
              --argjson plan "$impact_chain" --arg id "$(printf '%s\n' "$impact_chain" | sha256_stdin)" \
              '{version:$v, verdict:"NO_CANDIDATE", chain_recovery:{plan_id:$id, plan:$plan}}' >&3
+        elif [ "$impact_chain_rc" = 1 ]; then
+          jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" --argjson blocked "$impact_chain" \
+             '{version:$v, verdict:"NO_CANDIDATE", chain_recovery:{blocked:$blocked}}' >&3
         else
           jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" '{version:$v, verdict:"NO_CANDIDATE"}' >&3
         fi
@@ -1171,7 +1171,10 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
          APPROVAL_REQUIRED|UNKNOWN) echo "  적용(사용자 승인 뒤에만, .claude/ALLOW_CONTRACT_CHANGE 에 계획 ID): bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --runner-approval --contract-change-apply $(jq -r '.plan_id' "$CONTRACT_CHANGE_PLAN")";;
        esac
        contract_change_plan_drop;;
-    10) ;;
+    10) case "$impact_chain_rc" in
+          0) echo "■■ 사슬 복구 계획 $(printf '%s\n' "$impact_chain" | sha256_stdin) (승인 뒤에만 적용)"; printf '%s\n' "$impact_chain";;
+          1) echo "■■ $(chain_recovery_blocked_text "$impact_chain")";;
+        esac;;
     *) echo "■■ 변경 계획: 계산하지 못함 — $CONTRACT_CHANGE_DETAIL";;
   esac
   if doc_gap_pending && impact_gap_target="$(contract_doc_gap_supersede_target)"; then
@@ -2140,7 +2143,7 @@ while :; do
       fi
       # 범위 확장 요청은 사용자 답을 기다리는(WAITING_USER) unit 워커 gap 에만 받는다 — 이미 수리된 체크포인트 위의 요청을 조용히 무시하거나 적용하지 않는다(모델 0회)
       if [ "$gap_step" != WAITING_USER ] && [ -f "$DOC_GAP_SCOPE_EXT_FILE" ]; then
-        stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청($DOC_GAP_SCOPE_EXT_FILE)이 있지만 DOC_GAP 체크포인트가 이미 수리됐다($gap_step — 지문 고정) — 확장은 사용자 답을 기다리는 unit 워커 gap 에서만 적용한다. 요청 파일을 치우고 재실행하거나, 파일을 더 넣어야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 적용 없음"
+        stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청($DOC_GAP_SCOPE_EXT_FILE)이 있지만 DOC_GAP 체크포인트가 이미 수리됐다($gap_step — 지문 고정) — 확장은 사용자 답을 기다리는 unit 워커 gap 에서만 적용한다. 요청 파일을 치우고 재실행하거나, 파일을 더 넣어야 하면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의). 자동 적용 없음"
       fi
       case "$gap_step" in
         WAITING_USER)
@@ -2170,7 +2173,7 @@ while :; do
           else
             case $? in
               1) ;;
-              2) stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청을 적용할 수 없다(모델 호출 0회, manifest·체크포인트 단계는 그대로 WAITING_USER) — $DOC_GAP_EXT_DETAIL. 허용되는 것은 이 unit 워커 gap 의 unit(과 진행 흔적 없는 뒤 unit)의 scope 에 정확한 파일 경로를 더하는 것뿐이고, 그 목록은 사용자가 확인한 것으로 gap 의 답 USER_DECISION(질문 문구 그대로·실제 결정)의 scope_extension 과 같아야 한다. 요청($DOC_GAP_SCOPE_EXT_FILE)을 고치거나 답을 --record-decision 으로 다시 기록해(replaces 에 지금 답의 id) 재실행하거나, 범위·분할 자체를 바꿔야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음. $(decision_record_guide DOC_GAP)";;
+              2) stop_need_user DOC_GAP_SCOPE_EXTENSION_INVALID "범위 확장 요청을 적용할 수 없다(모델 호출 0회, manifest·체크포인트 단계는 그대로 WAITING_USER) — $DOC_GAP_EXT_DETAIL. 허용되는 것은 이 unit 워커 gap 의 unit(과 진행 흔적 없는 뒤 unit)의 scope 에 정확한 파일 경로를 더하는 것뿐이고, 그 목록은 사용자가 확인한 것으로 gap 의 답 USER_DECISION(질문 문구 그대로·실제 결정)의 scope_extension 과 같아야 한다. 요청($DOC_GAP_SCOPE_EXT_FILE)을 고치거나 답을 --record-decision 으로 다시 기록해(replaces 에 지금 답의 id) 재실행하거나, 범위·분할 자체를 바꿔야 하면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의). 자동 원복 없음. $(decision_record_guide DOC_GAP)";;
               3) stop_need_user DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE "범위에 더하려는 파일에 이 피처가 만들지 않은 변경이 있다(워커 기준선 → gap 시점, 모델 호출 0회, 확장 미적용) — $DOC_GAP_EXT_DETAIL. 누가 바꿨는지(다른 세션·사용자) 확인하기 전에는 이 피처의 범위로 가져오지 않는다. 변경의 소유자를 확인한 뒤 ① 그 변경을 정리(커밋·이동)하고 기준선과 같게 만든 뒤 재실행하거나 ② 그 파일을 요청에서 빼고 재실행. 자동 원복 없음";;
               *) env_error "DOC_GAP 범위 확장 기록·적용 실패${DOC_GAP_EXT_DETAIL:+ — $DOC_GAP_EXT_DETAIL} — doc-gap-resume.json 의 scope_extension 과 manifest 를 손으로 고치지 않는다(재실행하면 기록된 해시로 이어 간다)";;
             esac
@@ -2192,9 +2195,9 @@ while :; do
               case $? in
                 2)
                   if [ "$DOC_GAP_PREFLIGHT_KIND" = DOC_GAP_LOCATION_UNRESOLVED ]; then
-                    stop_need_user DOC_GAP_LOCATION_UNRESOLVED "이 체크포인트의 gap(현재 gap, 또는 gap 해결로 바뀐 DEC 가 가진 key 의 gap) 위치를 파일 경로로 확정할 수 없다 — 유효하지 않은 완료 unit 이 없어도 위치를 모르는 gap 의 해결은 승인하지 않는다. '무관한 unit 의 계약 변경'으로 단정하지 않고, 경로를 추정하거나 저장소를 검색하지도 않는다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. ① 그 DEC 변경이 이 gap 의 해결이 아니면 DEC 를 gap 발생 시점으로 되돌리고 재실행 ② 위치가 확정된 다른 gap 의 해결이면 그 gap 의 key 를 resolved_gap_refs 에 넣고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다 ③ 위치를 확정할 수 없는 gap 의 해결로만 설명되는 DEC 이거나 유효하지 않은 unit 없이 현재 gap 의 위치만 미확정이면 러너가 연결을 정할 수 없다: 사용자 확인 뒤 명시적으로 재시작(doc-gap-resume.json 을 옮기고 재실행 → impl 재합의). 자동 원복·자동 재합의 없음"
+                    stop_need_user DOC_GAP_LOCATION_UNRESOLVED "이 체크포인트의 gap(현재 gap, 또는 gap 해결로 바뀐 DEC 가 가진 key 의 gap) 위치를 파일 경로로 확정할 수 없다 — 유효하지 않은 완료 unit 이 없어도 위치를 모르는 gap 의 해결은 승인하지 않는다. '무관한 unit 의 계약 변경'으로 단정하지 않고, 경로를 추정하거나 저장소를 검색하지도 않는다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. ① 그 DEC 변경이 이 gap 의 해결이 아니면 DEC 를 gap 발생 시점으로 되돌리고 재실행 ② 위치가 확정된 다른 gap 의 해결이면 그 gap 의 key 를 resolved_gap_refs 에 넣고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다 ③ 위치를 확정할 수 없는 gap 의 해결로만 설명되는 DEC 이거나 유효하지 않은 unit 없이 현재 gap 의 위치만 미확정이면 러너가 연결을 정할 수 없다: $(contract_doc_gap_keep_hint) 재실행(impl 재합의). 자동 원복·자동 재합의 없음"
                   fi
-                  stop_need_user DOC_GAP_SCOPE_EXCEEDED "DOC_GAP($(doc_gap_field '[.gaps[].key] | join(",")')) 해결 과정에서 그 gap 으로 설명되지 않는 완료 unit 의 계약 변경이 있다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ 결정(DEC) 변경 가운데 ⓒ 그 DEC 의 resolved_gap_refs 에 gap key($(doc_gap_field '[.gaps[] | "[" + .key + "]"] | join(" / ")'))가 있는 것에만 적용된다. ① 의도하지 않은 변경이면 그 DEC 를 gap 발생 시점으로 되돌리고 재실행 ② gap 해결로 고친 DEC 인데 key 만 빠졌으면 resolved_gap_refs 에 해당 key 를 넣고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다(체크포인트를 치울 필요 없음) ③ gap 과 무관하게 의도한 변경이면 새 구현 제안이다: doc-gap-resume.json 을 옮기고 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음";;
+                  stop_need_user DOC_GAP_SCOPE_EXCEEDED "DOC_GAP($(doc_gap_field '[.gaps[].key] | join(",")')) 해결 과정에서 그 gap 으로 설명되지 않는 완료 unit 의 계약 변경이 있다(모델 호출 0회, 체크포인트는 WAITING_USER 그대로 — 지문을 고정하지 않았다). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ 결정(DEC) 변경 가운데 ⓒ 그 DEC 의 resolved_gap_refs 에 gap key($(doc_gap_field '[.gaps[] | "[" + .key + "]"] | join(" / ")'))가 있는 것에만 적용된다. ① 의도하지 않은 변경이면 그 DEC 를 gap 발생 시점으로 되돌리고 재실행 ② gap 해결로 고친 DEC 인데 key 만 빠졌으면 resolved_gap_refs 에 해당 key 를 넣고 재실행 — 둘 다 같은 체크포인트에서 다시 평가된다(체크포인트를 치울 필요 없음) ③ gap 과 무관하게 의도한 변경이면 새 구현 제안이다: $(contract_doc_gap_keep_hint) 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음";;
                 *) env_error "DOC_GAP 수리 사전 검사 실패(후보 상태 구성·unit 계약 진단) — 체크포인트는 바뀌지 않았다";;
               esac
             fi
@@ -2232,7 +2235,7 @@ while :; do
             gap_diag="$(doc_gap_units_diagnosis)" || env_error "완료 unit 진단 실패"
             if doc_gap_diagnosis_classify "$gap_diag"; then :; else
               [ "$?" -eq 2 ] || env_error "완료 unit 진단 분류 실패"
-              stop_need_user "$DOC_GAP_PREFLIGHT_KIND" "이미 수리된(WORKER_PENDING — 지문 고정) DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'))에서 gap 으로 설명되지 않는 완료 unit 이 있다(모델 호출 0회). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ 결정(DEC) 변경 가운데 ⓒ 그 DEC 의 resolved_gap_refs 에 gap key($(doc_gap_field '[.gaps[] | "[" + .key + "]"] | join(" / ")'))가 있는 것에만 적용된다. 이 체크포인트의 지문은 수리 시점 문서에 고정돼 있다 — 문서를 더 고치면 고정된 지문과 달라져 provenance 불일치로 멈춘다(새 지문을 묵시적으로 발급하지 않는다). ① unit 산출물(units/<id>/)이 수리 뒤 바뀌었으면 원 상태로 되돌리고 재실행 ② 문서를 고쳐야 하면 사용자 확인 뒤 명시적으로 재시작(doc-gap-resume.json 을 옮기고 재실행 → impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음"
+              stop_need_user "$DOC_GAP_PREFLIGHT_KIND" "이미 수리된(WORKER_PENDING — 지문 고정) DOC_GAP 체크포인트($(doc_gap_field '[.gaps[].key] | join(",")'))에서 gap 으로 설명되지 않는 완료 unit 이 있다(모델 호출 0회). $DOC_GAP_PREFLIGHT_DETAIL. 사용자 해결 예외는 ⓐ gap 의 경로가 scope 에 속한 unit 의 ⓑ 결정(DEC) 변경 가운데 ⓒ 그 DEC 의 resolved_gap_refs 에 gap key($(doc_gap_field '[.gaps[] | "[" + .key + "]"] | join(" / ")'))가 있는 것에만 적용된다. 이 체크포인트의 지문은 수리 시점 문서에 고정돼 있다 — 문서를 더 고치면 고정된 지문과 달라져 provenance 불일치로 멈춘다(새 지문을 묵시적으로 발급하지 않는다). ① unit 산출물(units/<id>/)이 수리 뒤 바뀌었으면 원 상태로 되돌리고 재실행 ② 문서를 고쳐야 하면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 자동 원복·자동 재실행 없음"
             fi
           fi
           # 리뷰 DOC_GAP: review-gap 워커 1회. 재시작 안전성 — 이 gap 의 워커가 이미 끝났다고 **증명될 때만** 재호출 없이 리뷰로 간다.
@@ -2249,7 +2252,7 @@ while :; do
               log "review-gap 워커 결과 재사용 — 같은 실행 식별자(${gap_identity:0:12}…)의 DONE 기록·결과 파일·after tree 가 현재와 일치 — 재호출 없이 리뷰로"
               doc_gap_set_step REVIEW_PENDING "$cur_tree" || env_error "doc-gap-resume.json 갱신 실패"; STAGE=review; continue;;
             11) stop_need_user DOC_GAP_SOURCE_CHANGED "review-gap 워커 단계의 source worktree 가 기록된 tree($gap_why)와 다르다(현재 $cur_tree) — 조용히 진행하지 않는다. 그 tree 로 되돌리고 재실행하거나, 변경을 유지하려면 $(contract_doc_gap_keep_hint) 새 리뷰. 자동 원복 없음";;
-            12) stop_need_user WORKER_OUTCOME_UNCERTAIN "review-gap 워커($(basename "$gap_review"))의 기존 결과를 이 gap 의 완료로 확정할 수 없다 — $gap_why. 같은 워커를 자동 재호출하지 않고 결과도 재사용하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 doc-gap-resume.json 을 치우고 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
+            12) stop_need_user WORKER_OUTCOME_UNCERTAIN "review-gap 워커($(basename "$gap_review"))의 기존 결과를 이 gap 의 완료로 확정할 수 없다 — $gap_why. 같은 워커를 자동 재호출하지 않고 결과도 재사용하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 $(contract_doc_gap_keep_hint) 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
             *) env_error "review-gap 워커 실행 기록 판정 실패 (verdict $gap_verdict)";;
           esac
           # 후속 경계 세션 교체 판단: 세션 전제 확인 뒤, 이 gap 의 워커 실행 기록을 남기기 전(결속 근거 = 체크포인트의 source tree)
@@ -2276,7 +2279,7 @@ while :; do
           case "$gap_verdict" in
             0) ;;
             11) stop_need_user DOC_GAP_SOURCE_CHANGED "review-gap 워커 완료 뒤 리뷰가 시작되기 전에 source worktree 가 기록된 after tree($gap_why)와 달라졌다(현재 $cur_tree) — 워커 결과를 그 위의 리뷰로 조용히 잇지 않는다. 그 tree 로 되돌리고 재실행하거나, 변경을 유지하려면 $(contract_doc_gap_keep_hint) 새 리뷰. 자동 원복 없음";;
-            12) stop_need_user WORKER_OUTCOME_UNCERTAIN "리뷰 대기(REVIEW_PENDING) 중인 review-gap 워커($(basename "$gap_review"))의 완료를 확정할 수 없다 — $gap_why. 리뷰로 진행하지 않고 워커도 자동 재호출하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 doc-gap-resume.json 을 치우고 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
+            12) stop_need_user WORKER_OUTCOME_UNCERTAIN "리뷰 대기(REVIEW_PENDING) 중인 review-gap 워커($(basename "$gap_review"))의 완료를 확정할 수 없다 — $gap_why. 리뷰로 진행하지 않고 워커도 자동 재호출하지 않는다(모델 호출 0회, 체크포인트를 손으로 고치지 않는다). 작업 트리와 $WORK_DIR/review-gap-result.json 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 $(contract_doc_gap_keep_hint) 재실행(impl 지문이 stale 이면 impl 재합의를 거친다). 자동 원복 없음";;
             *) env_error "review-gap 워커 완료 기록 판정 실패 (verdict $gap_verdict)";;
           esac
           STAGE=review; continue;;

@@ -168,6 +168,15 @@ dr delivery_record_accept "$REC" "$K" call-7 false 1 || fail "D7: blocks 가 없
 p="$(dr delivery_record_plan "$REC" "$K" 1 "$NOW")"; plan_is_empty "$p" || fail "D7: 손상 기록 수용 뒤 계획이 비어 있지 않음: $p"
 pass "D7. 자료형이 틀리거나 필드가 없는 기록 → 빈 계획, 발행은 새 기록, 수용까지 오류 없음"
 
+# ---- D9 unit·발행 횟수 ----
+cp "$TMP/good.json" "$REC"; ledger agent-1 call-2; p="$(dr delivery_record_plan "$REC" "$K" 1 "$NOW")"
+for args in "call-8 05-five" "call-9 06-six" "call-8 05-five" "call-2 "; do
+  dr delivery_record_issue "$REC" "${args%% *}" "$K" "$p" "$NOW" "${args#* }" || fail "D9: issue 실패($args)"
+done
+jq -e '(.calls | keys_unsorted | .[-3:]) == ["call-9","call-8","call-2"] and .calls["call-8"].issued == 2 and .calls["call-8"].unit == "05-five" and .calls["call-9"].issued == 1
+  and (.calls["call-2"] | has("unit") | not) and .calls["call-2"].issued == (($g[0].calls["call-2"].issued // 1) + 1)' --slurpfile g "$TMP/good.json" "$REC" >/dev/null || fail "D9: unit·발행 횟수·발행 순서가 다름: $(jq -c '.calls | map_values(del(.blocks))' "$REC")"
+pass "D9. 호출 기록은 unit 과 발행 횟수를 남기고 같은 label 을 다시 발행하면 마지막 순서로 옮긴다"
+
 # ---- D8 큰 누적 기록 ----
 dr delivery_copy_put "$(jq -r .text <<< "$B_CORE")" > /dev/null || fail "D8: 사본 준비 실패"   # D5 가 바꾼 사본을 되돌린다
 Z64="$(printf '0%.0s' $(seq 1 64))"

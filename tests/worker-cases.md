@@ -21,7 +21,7 @@ fixture 준비(temp 저장소: install.sh + 실제 config.sh 복사, base/ 커�
 → PASS/FAIL
 ```
 
-`run_worker` 는 feature-run.sh 안에 있던 함수를 본문 그대로 `scripts/worker-invoke.sh` 로 옮긴 것이다(feature-run.sh 가 source). 테스트용 워커 구현·프롬프트·CLI 인자 복제는 없다 — 실행 파일만 `real-claude`/`real-codex` 래퍼(중첩 세션 차단 변수 `CLAUDECODE` 해제, 인자 그대로 통과)로 감싼다. codex 워커의 service tier 는 production 호출이 플래그를 넘기지 않으므로 codex 전역 설정(`~/.codex/config.toml` 의 `service_tier`)이 그대로 상속되며, 시작 출력의 `Worker fast tier` 는 그 값을 관측해 보고만 한다.
+`run_worker` 는 feature-run.sh 안에 있던 함수를 본문 그대로 `scripts/worker-invoke.sh` 로 옮긴 것이다(feature-run.sh 가 source). 테스트용 워커 구현·프롬프트·CLI 인자 복제는 없다 — 실행 파일만 `real-claude`/`real-codex` 래퍼(중첩 세션 차단 변수 `CLAUDECODE` 해제, 인자 그대로 통과)로 감싼다. codex 워커의 service tier 는 App Server 로 돌고 `config.sh` 의 `WORKER_SERVICE_TIER` 가 있으면 production 호출이 그 등급을 보내고, 없으면 codex 전역 설정(`~/.codex/config.toml` 의 `service_tier`)이 그대로 상속된다. 시작 출력의 `Worker fast tier` 는 어느 쪽인지와 그 값을 보고만 한다.
 
 ## 실행 전제
 

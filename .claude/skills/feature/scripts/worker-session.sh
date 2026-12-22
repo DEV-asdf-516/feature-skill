@@ -551,7 +551,7 @@ worker_handoff_gate_for_fresh() { # journal contract_fingerprint
 }
 ensure_feature_worker_session() {
   local journal="$WORK_DIR/worker-session.json" sid_file="$WORK_DIR/.session-$FEATURE_WORKER_SESSION"
-  local cli model effort fp legacy jsid backend
+  local cli model effort tier fp legacy jsid backend
   cli="$(role_cli WORKER)" || env_error "WORKER CLI 라우팅 실패"
   backend="$(role_backend WORKER)" || env_error "WORKER backend 라우팅 실패"
   # native 워커의 절대 컨텍스트 상한 형식 검증 — 워커 요청을 새로 내는 모든 경로가 거치는 호출 전 게이트라 첫 호출(저널 생성) 전에도 모델 0회로 멈춘다.
@@ -563,6 +563,7 @@ ensure_feature_worker_session() {
   fi
   worker_rotation_policy_check   # 교체 정책 설정 형식(모든 backend) — 워커 호출 전에 모델 0회로 멈춘다. 계약 지문에는 들어가지 않는다
   model="$(role_model WORKER)"; effort="$(role_effort WORKER)"
+  tier="$(role_service_tier WORKER)" || env_error "WORKER 서비스 등급 확인 실패"
   fp="$(worker_contract_fingerprint)" || env_error "워커 세션 계약 지문 계산 실패 — 워커 규칙 또는 필수 워커 스킬(WORKER_SKILLS) 로드 실패"
   if [ ! -f "$journal" ]; then
     if [ -f "$WORK_DIR/worker-session.migrate" ]; then
@@ -575,10 +576,11 @@ ensure_feature_worker_session() {
         stop_need_user WORKER_SESSION_MISSING "완료된 unit 체크포인트가 있는데 worker-session.json 이 없다(이 변경 이전의 fresh-워커 실행이거나 저널 삭제) — 자동으로 fresh 세션을 만들어 잇지 않는다. --new 로 새로 시작하거나, 이어 돌리려면 사용자가 $WORK_DIR/worker-session.migrate 파일을 만들고 재실행"
       fi
     fi
-    jq -n --arg session "$FEATURE_WORKER_SESSION" --arg cli "$cli" --arg backend "$backend" --arg model "$model" --arg effort "$effort" \
+    jq -n --arg session "$FEATURE_WORKER_SESSION" --arg cli "$cli" --arg backend "$backend" --arg model "$model" --arg effort "$effort" --arg tier "$tier" \
       --arg fp "$fp" --arg now "$(date '+%FT%T%z')" --argjson v "$WORKER_SESSION_VERSION" \
       '{version:$v, session:$session, cli:$cli, backend:$backend, model:$model, effort:$effort, contract_fingerprint:$fp,
-        generation:1, session_bound:false, session_id:null, last_completed_unit_id:null, last_completed_tree:null, created_at:$now}' \
+        generation:1, session_bound:false, session_id:null, last_completed_unit_id:null, last_completed_tree:null, created_at:$now}
+        + (if $tier=="" then {} else {service_tier:$tier} end)' \
       > "$journal.tmp" && mv "$journal.tmp" "$journal" || env_error "worker-session.json 기록 실패"
     log "Feature Worker 세션 저널 생성: $journal (cli $cli, backend $backend, $model/$effort)"
     return 0
@@ -588,11 +590,12 @@ ensure_feature_worker_session() {
   local mism
   # backend 필드는 저널 포맷의 호환 확장이다(버전 불변): 없는 저널은 cli 에서 유도한다(claude → claude_cli, codex → codex_cli). 그래서 `claude -p` 로
   # 진행 중이던 피처를 native 로 바꿔 실행하면 여기서 멈춘다 — 묵시적 마이그레이션 없음.
-  mism="$(jq -r --arg cli "$cli" --arg backend "$backend" --arg model "$model" --arg effort "$effort" --arg fp "$fp" \
+  mism="$(jq -r --arg cli "$cli" --arg backend "$backend" --arg model "$model" --arg effort "$effort" --arg tier "$tier" --arg fp "$fp" \
     '[ (select(.cli!=$cli)       | "cli \(.cli)→\($cli)"),
        ((.backend // (if .cli=="codex" then "codex_cli" else "claude_cli" end)) as $jb | select($jb!=$backend) | "backend \($jb)→\($backend)"),
        (select(.model!=$model)   | "model \(.model)→\($model)"),
        (select(.effort!=$effort) | "effort \(.effort)→\($effort)"),
+       ((.service_tier // "") as $jt | select($jt!=$tier) | [$jt, $tier] | map(if .=="" then "미설정" else . end) | "service_tier \(.[0])→\(.[1])"),
        (select(.contract_fingerprint!=$fp) | "워커 규칙·프롬프트 계약 지문") ] | join(", ")' "$journal")"
   [ -z "$mism" ] || stop_need_user WORKER_SESSION_MISMATCH "Feature Worker 세션 전제가 저널(worker-session.json)과 다르다($mism) — 다른 전제의 세션을 자동 resume 하지 않고 자동으로 새 세션을 만들지도 않는다. 설정·규칙을 피처 시작 시점으로 되돌려 재실행하거나, 의도한 변경이면 --new(또는 사용자가 재시작 방식을 명시)"
   if [ "$backend" = claude_native ]; then

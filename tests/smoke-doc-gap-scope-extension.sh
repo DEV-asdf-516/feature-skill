@@ -15,7 +15,7 @@
 #       consensus-impl.json·완료 unit 01 의 done.json·계약 스냅샷 불변
 #   S6. 후속 gap(unit 03)이 앞 확장 기록을 prior_scope_extensions 로 승계 → 두 번째 확장(사슬: 앞 approved == 다음 base) → DONE, 완료 unit 영향 확정 요구 없음
 #   S2. 미승인 추가(manifest 손편집) + 요청 → DOC_GAP_SCOPE_EXTENSION_INVALID / 요청 없이 손편집만 → 워커 진입 projection 대조가 SCOPE_MANIFEST_CHANGED(모델 0)
-#   S3. 허용 범위 밖 요청(완료 unit·gap unit 누락·하네스 게이트·이미 scope·gitignore·디렉터리·비정규 경로·glob·없는 unit·지문 불일치·알 수 없는 필드·key 불일치)
+#   S3. 허용 범위 밖 요청(완료 unit·gap unit 누락·하네스 게이트·이미 scope·gitignore·요구 출처·디렉터리·비정규 경로·glob·없는 unit·지문 불일치·알 수 없는 필드·key 불일치)
 #       → DOC_GAP_SCOPE_EXTENSION_INVALID, 모델 0, manifest·체크포인트 불변 / 검사 정책 입력·하네스 게이트 판정(함수)
 #   S4. 중복·중단: journal 만 기록된 채 중단 → 이어 적용 / 네 파일 중 둘만 바뀐 채 중단 → 나머지만 적용(중복 없음) / 적용 도중 제3의 내용 → INVALID /
 #       APPLIED 뒤 요청이 남은 채 중단 → 소비만 / APPLIED 뒤 다른 요청 → INVALID / APPLIED 뒤 새 답 → INVALID
@@ -77,8 +77,10 @@ export MOCK_FC="$CONTRACT_FIXTURE_BIN"
 FID=smoke-scope-ext
 export CONTRACT_FEATURE_ID="$FID"
 mkdir -p .agent-work/reviews && printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
+echo "spec" > cfg/spec.md   # 요구 출처(SRC-002) — S3 이 이 경로의 확장을 거부한다
 contract_fixture_json "$FID" IMPL "01-intake:src/u01.txt:$TMP/bin/test-unit" "02-drop:src/u02.txt:$TMP/bin/test-unit" "03-tail:src/u03.txt:$TMP/bin/test-unit" \
-  | jq '.units |= [to_entries[] | .value.targeted_test.argv += [(.key + 1 | tostring | "0" + .)] | .value] | .units[2].targeted_test.argv += ["tools/unit-check.sh"]' > "$TMP/contract.json" \
+  | jq '.units |= [to_entries[] | .value.targeted_test.argv += [(.key + 1 | tostring | "0" + .)] | .value] | .units[2].targeted_test.argv += ["tools/unit-check.sh"]
+      | .request.sources += [{id:"SRC-002", kind:"SPEC_DOCUMENT", path:"cfg/spec.md"}] | .request.requirements[0].source_refs += ["SRC-002"]' > "$TMP/contract.json" \
   && contract_fixture_write "$TMP/repo" "$TMP/contract.json" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패"
 
 # --- 공용 mock CLI (역할은 스키마로 판별) ---
@@ -162,6 +164,11 @@ status() { jq -r '.status' .agent-work/run-state.json; }
 calls() { grep -c "^$1" "$MOCK_LOG" 2>/dev/null || true; }
 seq_calls() { paste -sd'|' "$MOCK_LOG"; }
 gap() { jq -r "$1" .agent-work/doc-gap-resume.json; }
+names_close() { # label — 정지 사유가 지금 체크포인트를 대상으로 한 공식 닫기 명령을 안내하고 파일을 옮기라고 하지 않는다
+  local d; d="$(jq -r .detail .agent-work/run-state.json)"
+  grep -qF -- "--supersede-doc-gap $FID:$(gap .event_id):$(shasum -a 256 .agent-work/doc-gap-resume.json | cut -c1-64) " <<< "$d" && ! grep -qE 'doc-gap-resume\.json 을 (옮기고|치우고)' <<< "$d" \
+    || fail "$1: 안내가 대상이 붙은 --supersede-doc-gap 이 아님: $d"
+}
 sha() { if [ -f "$1" ]; then shasum -a 256 "$1" | cut -c1-64; else echo MISSING; fi; }
 manifests_sha() { for f in feature-scope.json feature-scope.lock.json implementation-units.json implementation-units.lock.json; do sha ".agent-work/$f"; done | paste -sd, -; }
 no_reconsensus() {
@@ -275,6 +282,7 @@ bad_case() { # label request-writer...
   "$@"
   local rc; rc="$(run_runner)"
   [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SCOPE_EXTENSION_INVALID ] || { tail -15 "$TMP/run.log"; fail "S3($label): INVALID 기대, 실제 rc $rc/$(reason)"; }
+  names_close "S3($label)"
   [ ! -s "$MOCK_LOG" ] || fail "S3($label): 모델이 호출됨: $(seq_calls)"
   [ "$(manifests_sha)" = "$BASE_M" ] && [ "$(gap '.scope_extension // "none"')" = none ] && [ "$(gap .next_step)" = WAITING_USER ] || fail "S3($label): manifest·체크포인트가 바뀜"
   [ -f .agent-work/doc-gap-scope-extension.json ] || fail "S3($label): 거부한 요청을 소비함"
@@ -300,6 +308,8 @@ grep -q '실행 중인 스킬' .agent-work/run-state.json || fail "S3: 실행 �
   || fail "S3: 하네스 게이트 판정 불일치 — $(cat "$TMP/harness.out")"
 bad_case already-in-scope req_bound '{"02-drop":["src/u02.txt"]}'
 bad_case gitignored req_bound '{"02-drop":["ignored/x.txt"]}'
+bad_case request-source req_bound '{"02-drop":["cfg/spec.md"]}'
+grep -q '요구 출처(SRC-002).*합의가 무효' .agent-work/run-state.json || fail "S3: 요구 출처 사유가 없음"
 bad_case directory req_bound '{"02-drop":["cfg"]}'
 bad_case dotdot req_bound '{"02-drop":["../x.txt"]}'
 bad_case glob req_bound '{"02-drop":["src/*.txt"]}'
@@ -317,7 +327,7 @@ bad_case version-1 v1_req
 ( source "$LOADER" >/dev/null 2>&1; TEST_CMD="./tools/check.sh --all"; LINT_CMD="echo x"; FAST_CHECK_CMD="tools/fast.sh --files"; UNIT_CHECK_CMD=""; RISK_VERIFY_CMD=""; UNIT_CHECK_POLICY_PATHS="rules/ cfg/lint.yml"
   _doc_gap_ext_policy_path tools/check.sh && _doc_gap_ext_policy_path tools/fast.sh && _doc_gap_ext_policy_path rules/a.yml && _doc_gap_ext_policy_path cfg/lint.yml \
   && ! _doc_gap_ext_policy_path cfg/build.conf && ! _doc_gap_ext_policy_path rulesx/a.yml ) || fail "S3: 검사 정책 입력 판정 불일치"
-pass "S3: 허용 범위 밖 요청 18종(제어 문자 경로·옛 요청 version 포함) → DOC_GAP_SCOPE_EXTENSION_INVALID(모델 0, manifest·체크포인트·요청 불변), 검사 정책 입력·하네스 게이트 판정"
+pass "S3: 허용 범위 밖 요청 19종(제어 문자 경로·옛 요청 version 포함) → DOC_GAP_SCOPE_EXTENSION_INVALID(모델 0, manifest·체크포인트·요청 불변), 검사 정책 입력·하네스 게이트 판정"
 
 # ===== S4: 중복·중단 =====
 to_waiting_02 S4; answer_ext 02 '{"02-drop":["cfg/build.conf"]}'; write_request '{"02-drop":["cfg/build.conf"]}'
@@ -338,6 +348,7 @@ lib _doc_gap_ext_validate .agent-work/doc-gap-scope-extension.json && lib _doc_g
 jq '.files += ["cfg/other.conf"]' .agent-work/feature-scope.json > "$TMP/s.json" && mv "$TMP/s.json" .agent-work/feature-scope.json
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SCOPE_EXTENSION_INVALID ] && [ ! -s "$MOCK_LOG" ] && [ "$(gap .scope_extension.state)" = APPLYING ] || fail "S4c: 제3의 내용 → INVALID(모델 0, APPLYING 유지) 기대, 실제 rc $rc/$(reason)"
+names_close S4c
 pass "S4c: 적용 도중 manifest 가 적용 전·후 어느 쪽도 아닌 내용 → 이어 쓰지 않고 INVALID"
 s4_applied() { # label — APPLIED + 같은 요청이 남은 중단 상태
   to_waiting_02 "$1"; answer_ext 02 '{"02-drop":["cfg/build.conf"]}'; write_request '{"02-drop":["cfg/build.conf"]}'
@@ -348,9 +359,11 @@ s4_applied() { # label — APPLIED + 같은 요청이 남은 중단 상태
 s4_applied S4e; write_request '{"02-drop":["cfg/build.conf","src/u03.txt"]}'
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SCOPE_EXTENSION_INVALID ] && [ ! -s "$MOCK_LOG" ] && [ "$(manifests_sha)" = "$APPLIED_M" ] || fail "S4e: APPLIED 뒤 다른 요청 → INVALID 기대, 실제 rc $rc/$(reason)"
+names_close S4e
 s4_applied S4f; bind 02 '{"02-drop":["cfg/build.conf"]}' '코드 안'
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SCOPE_EXTENSION_INVALID ] && [ ! -s "$MOCK_LOG" ] && grep -q '마지막 답' .agent-work/run-state.json || fail "S4f: 승인 뒤 새 답 → INVALID 기대, 실제 rc $rc/$(reason)"
+names_close S4f
 s4_applied S4d
 rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(manifests_sha)" = "$APPLIED_M" ] && [ ! -f .agent-work/doc-gap-scope-extension.json ] \
@@ -383,6 +396,7 @@ to_waiting_02 S7b; answer 02
 write_request '{"02-drop":["cfg/build.conf"]}'
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = DOC_GAP_SCOPE_EXTENSION_INVALID ] && [ ! -s "$MOCK_LOG" ] || fail "S7b: 수리된(WORKER_PENDING) 체크포인트 위 요청 → INVALID 기대, 실제 rc $rc/$(reason)"
+names_close S7b
 pass "S7: 리뷰 DOC_GAP·이미 수리된 체크포인트 위의 범위 확장 요청 → INVALID(모델 0)"
 
 # ===== S8: 원장 기존 줄이 바뀌면(append-only 위반) manifest 를 고치기 전에 멈춘다 =====

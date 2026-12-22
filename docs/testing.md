@@ -51,7 +51,7 @@ if smoke_case C2; then
 - 사례 선택 없이 직접 실행(`bash tests/smoke-….sh`)하면 종전처럼 모든 사례를 한 프로세스에서 순서대로 돈다.
 - 새 묶음을 만들면 `bash tests/run-smokes.sh --plan <파일>` 로 작업 목록을, `bash tests/run-smokes.sh <파일>` 로 각 묶음이 혼자 통과하는지를 확인한다.
 
-나뉜 파일: `smoke-native-continuation`(C1~C22, 8묶음), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
+나뉜 파일: `smoke-native-continuation`(C1~C22, 8묶음), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R5~R6 의 3묶음). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
 
 install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 S 로 지점 S + 4 개를 정하고, 지점마다 일반 실패와 강제 종료를 넣어 2 × (S + 4) 건을 지점·유형별로 기록한다. 각 몫은 자기 기대 집합과 기록이 정확히 같아야 통과하고, 기록에서 한 건을 빼거나 겹친 사본을 대조가 거부하는지도 매번 확인한다.
 
@@ -113,8 +113,9 @@ bash tests/smoke-unit-contract.sh         # unit 유효 계약 스냅샷: 절 �
 bash tests/smoke-doc-gap-scope-extension.sh # unit 워커 gap 의 범위 확장(사용자가 확인한 파일만 projection 원본·lock 에 추가, 검증자·디자이너 0, [CHANGED CONTRACT] 전달, 무효·미승인·외부 변경·중복·중단 복구·후속 gap 승계). LLM 호출 없음
 bash tests/smoke-resolved-gap-context.sh  # unit 미결정 해결 후 재개 프롬프트(ID·질문·답), 동일 ID·질문·위치 재질문 → RESOLVED_GAP_REPEATED(세션 미수용, 턴 이전 tree 복구 후 재개), 다른 위치·새 질문 오탐 없음. LLM 호출 없음
 bash tests/run-smokes.sh smoke-native          # native Agent 전 구간: 브리지·훅, 자동 재개(깨우기 대기 예산 포함), 백그라운드 대기 중 중간 종료, 워커(unit·가드·세대 교체), 파이프라인 종단. LLM 호출 없음
+bash tests/run-smokes.sh smoke-native-discard-recovery # 버린 워커 요청이 있는 사슬 복구: 계획·승인·중단·재개, 증명되지 않는 시도의 사유별 거부, 이전 형식의 기록. LLM 호출 없음
 bash tests/run-smokes.sh smoke-runtime         # 런타임 로더, 실행 파일 검증, 업그레이드. LLM 호출 없음
-bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. LLM 호출 없음
+bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. INCONCLUSIVE 는 아래 "차등 시험의 판정 불가". LLM 호출 없음
 bash tests/smoke-contract-authoring.sh         # 계약 초안 작성·수용과 단계 진입. LLM 호출 없음
 bash tests/smoke-feature-contract.sh           # 계약 codec·canonical·스키마·검사기·diff·journal. LLM 호출 없음
 bash tests/smoke-consensus-isolation.sh        # 합의 루프의 판정 격리. LLM 호출 없음
@@ -132,8 +133,13 @@ bash tests/worker-regression.sh      # 워커 material-contract 충실도. 사�
 bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = 직렬, 최대 4)으로 사례를 동시에 돌린다. 승인 1회로 전체 실행
 ```
 
+### 차등 시험의 판정 불가
+
+`smoke-app-server-parity` 의 가짜 서버는 호출 기록이 `RUNNING` 이 된 뒤에 이벤트를 보낸다. 한도(`FAKE_PARITY_SYNC_MS`) 안에 그 상태를 보지 못하면 로그에 `parity-wait-expired` 를 남기고 보낸다. 이런 사례는 비교하지 않고 `INCONCLUSIVE: <사례>: …` 줄로 알리며, 통과 수에도 넣지 않는다. 실패한 사례가 있으면 1, 없으면 125 로 끝난다. 두 런타임의 차이로 읽지 않는다. 이 스모크만 다시 돌리고, 같은 사례가 되풀이되면 런타임이 `RUNNING` 을 기록하는지 본다.
+
 ### 두 배치의 픽스처
 
+- **사본의 설정**: 작업 트리의 스킬을 복사한 스모크는 바로 `config_fixture_reset <사본의 config.sh>` 를 부른다(`tests/config-fixture.sh`). 사용자의 알림 토픽이나 명령이 사본에 남지 않게 한다. 빠뜨리면 `smoke-config-fixture` 가 파일과 줄을 대며 실패한다.
 - **프로젝트 사본**: 기존 파이프라인 스모크는 사본 배치를 계속 시험한다. `bash tests/embedded-install.sh <git 저장소> [소스 트리]` 가 사본을 만든다. 테스트 전용이며 있는 파일을 덮어쓰므로 새 저장소에만 쓴다.
 - **공용 배치**: `tests/shared-layout-fixture.sh` 를 source 한다(`tests/runtime-fixture.sh` 를 먼저). `shared_layout_version` 이 작업 트리로 버전을 조립하고 `shared_layout_project` 가 그 버전을 쓰는 프로젝트를, `shared_layout_feature` 가 결속된 피처를 만든다. 실제 두 버전이 필요하면 `shared_layout_repository` 로 임시 소스 저장소를 만들어 `update` 로 설치한다.
 - **실제 홈 보호**: 관리 명령을 쓰는 스모크는 맨 앞에서 `shared_layout_home <임시 디렉터리>` 를 부르고 `shared_layout_manage` 로만 실행한다. `tests/run-smokes.sh` 는 실행별 빈 `HOME` 아래로 XDG·Claude·Codex 경로를 돌리고, 스모크와 Rust 테스트·스테이징에는 쓸 수 없는 저장소 경로를 준다. Rust 도구 설치·캐시(`CARGO_HOME`, `RUSTUP_HOME`)는 기존 값을 유지한다. 격리 홈의 기본 저장소·진입 문서·명령 링크가 생기면 실패하며, 호출자 홈의 런타임과 Watch 등록부는 읽거나 해시하지 않는다. 중첩 실행도 별도 홈을 쓴다.

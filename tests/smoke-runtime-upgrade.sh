@@ -212,7 +212,7 @@ t0="$(turns)"
 rust_era "$SKILL2"
 ro_call acc > "$TMP/u2.log" 2>&1 || fail "U2: ACCEPTED 세션의 재개 호출 실패: $(tail -5 "$TMP/u2.log")"
 grep -q "^rpc thread/resume thread=$acc_thread " "$FAKE_LOG" && [ "$(turns)" -eq $((t0 + 1)) ] || fail "U2: JS 시절 ACCEPTED 세션이 같은 thread 로 재개되지 않음"
-jq -e --arg rs "$(shasum -a 256 < "$SKILL2/bin/feature-codex-app-server" | cut -d' ' -f1)" '.preflight_version == 4 and .runtime_sha256 == $rs and (has("node_version") | not)' \
+jq -e --arg rs "$(shasum -a 256 < "$SKILL2/bin/feature-codex-app-server" | cut -d' ' -f1)" '.preflight_version == 5 and .runtime_sha256 == $rs and (has("node_version") | not)' \
   .agent-work/.codex-app-server-preflight.json >/dev/null || fail "U2: JS 시절 사전 검사 캐시가 다시 만들어지지 않음"
 accept cons > "$TMP/u2.log" 2>&1 && [ "$(state_of cons)" = ACCEPTED ] && [ -f .agent-work/.session-cons.codex.json ] && [ ! -e .agent-work/.session-cons.codex.json.new ] \
   || fail "U2: JS 시절 수용 중단이 확정되지 않음: $(tail -5 "$TMP/u2.log")"

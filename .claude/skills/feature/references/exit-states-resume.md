@@ -176,6 +176,8 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 정본·`contract-state.json`·원장은 그대로이고 초안도 그대로 남는다. detail 의 앞 진단(규칙 코드·pointer·ID)과 전체 진단 `contract-draft.rejection.json` 을 보고 초안을 고친 뒤 재실행한다(모델 0회). base 가 낡았으면 `--contract-draft` 로 새 초안을 받아 변경을 다시 넣는다
 
 `CHANGE_*`·`DECISION_*` 규칙(파일 연산·`change_refs`·DELEGATED 소유 unit)은 `references/impl-docs.md` 2번·3번, `CONTRACT_VERSION_REQUIRED` 는 `references/pipeline-contracts.md` 의 "계약 문서 버전" 대로 고친다. `CHANGE_DELETE_DENIED` 는 표기만 바꿔 넘기지 않는다 — 삭제가 꼭 필요한 요구면 사용자와 수행 계획을 정한다(impl-docs "파일 삭제가 필요할 때").
+`CHANGE_REQUEST_SOURCE` 는 이 피처가 자기 요구 출처 파일을 고치려 한다는 뜻이다(진단에 경로와 출처 ID). 고치면 설계·구현 합의가 무효가 되므로, 요구를 바꾸지 않는 별도 문서로 옮겨 출처로 쓰거나 그 수정을 `changes` 에서 빼고 finalize 뒤에 한다.
+`EVIDENCE_MISSING_FILE` 의 문구가 git ignore 를 말하면 파일은 있지만 워커 진입 기준선 tree 에 들어가지 않는다. 그대로 두면 워커 진입이 거부하므로 근거에서 빼고 그 사실을 `reason` 이나 문장에 적는다. 두 진단은 초안·디자이너 candidate 수용과 `--contract-impact` 미리 보기에서만 나온다
 
 규칙이 `CONTRACT_PREFLIGHT_VIOLATION` 이면 구조가 아니라 프로젝트의 계약 preflight(`config.sh` 의 `CONTRACT_PREFLIGHT_CMD`)가 계약 오류로 판정한 것이다. 진단의 `id`(레코드)·`path`·`check`(관련 검사)·message 대로 계약을 고친다. 검사 대상에서 파일을 빼거나 검사 정책을 바꿔야 풀리는 진단이면 사용자 승인을 먼저 받는다 — 하네스는 어떤 파일도 스스로 제외하지 않는다
 
@@ -301,7 +303,7 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
   - `NO_EFFECT`·`SAFE` 면 승인이 필요 없고, 일반 실행이 기존 경로로 수용한다.
 - `CONTRACT_CHANGE_PLAN_UNKNOWN`: 그 ID 의 계획 파일이 없다. 일반 실행이나 `--contract-impact` 가 보인 ID 전체를 쓴다.
 
-`--contract-impact --json` 의 판정: 후보가 없으면 `NO_CANDIDATE`, 거부되는 초안만 있으면 `DEFER`(`defer_reason` `DRAFT_REJECTED` — 일반 실행은 `CONTRACT_DRAFT_INVALID`), 거부되는 초안과 새 결정이 함께면 결정만의 계획에 `draft_rejected` 가 붙는다(계획 ID 는 게이트와 같다). 끝나지 않은 적용·보관·복원 기록이 있으면 `INTERRUPTED`(`reason` `CONTRACT_CHANGE_INTERRUPTED`, exit 2)다. 미리 보기는 그 중간 상태로 계획하지 않고 복구도 하지 않는다. 일반 실행이 G0 에서 기록대로 마저 한 뒤 다시 본다.
+`--contract-impact --json` 의 판정: 후보가 없으면 `NO_CANDIDATE`(복구할 사슬이 있으면 `chain_recovery` 가 붙는다 — `UNIT_CHECKPOINT_CHAIN_STALE`), 거부되는 초안만 있으면 `DEFER`(`defer_reason` `DRAFT_REJECTED` — 일반 실행은 `CONTRACT_DRAFT_INVALID`), 거부되는 초안과 새 결정이 함께면 결정만의 계획에 `draft_rejected` 가 붙는다(계획 ID 는 게이트와 같다). 끝나지 않은 적용·보관·복원 기록이 있으면 `INTERRUPTED`(`reason` `CONTRACT_CHANGE_INTERRUPTED`, exit 2)다. 미리 보기는 그 중간 상태로 계획하지 않고 복구도 하지 않는다. 일반 실행이 G0 에서 기록대로 마저 한 뒤 다시 본다.
 
 ### `CONTRACT_CHANGE_INTERRUPTED` — exit 2 `NEED_USER`
 
@@ -520,6 +522,33 @@ unit 워커가 전체 범위 안이지만 현재 unit 의 scope 밖 경로를 �
 3. 승인 기록과 이전 작업은 `.agent-work/recovery/approved/<id>/` 에 남는다. 현재 소스 위에서 새 시도를 분리한다. 후속 완료 기록은 새 근거로 재검증되기 전에는 완료로 소비하지 않는다. 복구 완료 후 기존 리뷰와 최종 TEST/LINT 를 그대로 거친다.
 4. 실행이 끊기면 같은 피처를 일반 재실행한다. 현재 상태와 승인·검증 증거가 다르거나 결과가 불확실하면 원복·재호출하지 않는다. `detail` 과 보존본으로 차이를 확인한다. 계획이 없으면 유실 위험이 있는 명령 대신 왜 계획할 수 없는지 확인한다. 사용자가 취소를 승인한 경우 원본의 `.claude/ALLOW_CHAIN_RECOVERY_CANCEL`에 활성 복구 ID 한 줄을 적고 실행한다. 대기 중인 native 요청이 없을 때 취소로 기록하며, 이미 바뀐 코드는 되감지 않고 복구 증거도 남긴다. 검사 결과를 처음부터 기록하지 못한 경우, 취소 뒤 새 재개 ID를 승인하면 불확실한 시도를 보관하고 검사만 다시 실행한다. 이미 기록된 판정은 새로 추정하지 않는다.
 
+**버린 워커 요청.** 호출 전 기록만 있고 호출 뒤 기록이 없는 unit 은, 바로 그 시도의 native 요청이 버려졌고(`discard` 또는 승인된 계약 변경) 끝났으며 남긴 변경이 없음이 기록으로 증명될 때만 `resume` 으로 계획에 들어간다.
+
+**활성 복구 중에 버린 워커 요청.** 같은 증명이 있고 지금 작업 트리가 호출 전 tree 와 같으면, 재실행이 그 시도의 `worker-before.tree` 를 `.agent-work/recovery/approved/<id>/results/<unit>/discarded/<요청 ID>/` 로 옮기고 새 요청을 낸다. 복구를 다시 승인받지 않는다. 다음은 버렸더라도 `WORKER_OUTCOME_UNCERTAIN` 으로 멈추고 새 요청을 내지 않는다.
+
+- 증명이 없는 시도. `detail` 이 아래 `reason` 을 함께 적는다
+- 이미 수용한 결과가 있는 unit
+- 사용자가 답한 질문을 전달한 요청
+- 마지막 검사 실패 뒤의 추가 수정 시도
+- `test-fix` 시도
+
+**계획이 막힌 경우.** `--contract-impact --json` 은 `verdict` `NO_CANDIDATE` 와 함께 `chain_recovery.blocked` = `{unit, attempt, reason, evidence}` 를 낸다. 일반 미리 보기와 정지 `detail` 도 같은 사유를 적는다. `attempt` 는 `worker` 나 `test-fix-<n>`, `evidence` 는 확인할 기록의 경로(worktree 기준)다. 복구할 것이 없으면 `chain_recovery` 자체가 없다. 사유를 사용자에게 알리고, 기록을 만들거나 고쳐서 통과시키지 않는다.
+
+`reason` 의 뜻:
+
+- `DISCARD_RECORD_MISSING`: 이 시도를 버렸다는 보관 포인터나 요청 파일이 없다
+- `DISCARD_RECORD_MISMATCH`: 포인터·요청·발행 기록의 ID·경로·역할·호출 지점·피처·worktree·state 가 서로 다르거나, 버린 시도에 결과 파일이 있다
+- `TREE_MISMATCH`: 요청의 호출 전 tree 와 unit 의 기록이 다르거나, unit 시작 tree 와의 차이가 unit 범위 밖이다
+- `WORKTREE_CHANGED`: 지금 작업 트리가 그 시도의 호출 전 tree 와 다르다(남은 변경)
+- `REQUEST_MAY_BE_RUNNING`: 보낸 요청이고 거부도 결과 캡처도 확인되지 않아 Agent 가 아직 돌 수 있다
+- `LATER_ATTEMPT`: 버린 요청 뒤에 이 unit 의 다른 호출(또는 어느 unit 인지 모르는 호출)이 기록돼 있다
+- `CALL_RECORD_MISSING`: `worker-delivered.json` 이 없거나 틀렸거나 그 요청의 label 이 없다
+- `TEST_FIX_UNFINISHED`: 끝나지 않은 test-fix 시도가 있다. 버렸더라도 증명되지 않는다
+- `REQUEST_PENDING`: 처리되지 않은 native 요청이 있다. 그 요청부터 처리한다
+- `QUESTION_PENDING`: 열린 DOC_GAP 이 있다. 그 질문부터 처리한다
+- `COMPLETION_EVIDENCE_INVALID`: 완료 기록을 읽을 수 없거나 링크다
+- `STATE_UNREADABLE`: 판정에 필요한 다른 상태를 읽을 수 없거나 판정 도중 바뀌었다
+
 ### `UNIT_TEST_RETRIES_EXHAUSTED` — exit 2 `NEED_USER`
 
 unit 의 `targeted_test` 가 `MAX_TEST_RETRIES` 회 수정 뒤에도 실패. `units/<id>/targeted-test-NN.log` 를 정리해 사용자 보고(Unit 정적 검사가 설정돼 있고 같은 회차에 위반도 남았으면 detail 에 그 진단 로그가 함께 적힌다 — 한도는 둘이 공유한다)
@@ -548,7 +577,7 @@ unit 의 `targeted_test` 회차가 코드 위반이 아닌 이유로 끝났다. 
 기록된 실행의 식별자가 지금의 리뷰 내용·미결정·사용자 결정·계약과 다르거나, 시작만 기록됐는데(STARTED) 결과 파일이 시작 기록 당시와 다른 내용으로 남아 있거나(유효한 JSON 인지와 무관 — CLI 가 실제로 돌았다, 게이트·세션 수용 완료 여부 불명. 빈 파일·파일 없음은 결과가 아니므로 tree 가 그대로면 워커부터 다시 돈다), 완료 기록(DONE)의 결과 파일이 기록 당시와 다르다.
 **리뷰 대기(REVIEW_PENDING) 재개도 같은 증명을 요구한다** — `worker_run` 이 없거나 DONE 이 아니거나, 식별자·결과 파일 해시가 완료 기록과 다르면 리뷰로 들어가지 않는다(이 검증 이전에 만들어진 `worker_run` 없는 REVIEW_PENDING 체크포인트도 여기에 해당한다).
 **빠른 검사 수정 턴(check-fix) 재개에서도 같은 사유를 쓴다**(`check-fix.pending.json`, 모델 0회): 그 턴이 CLI 호출 중에 중단돼 호출 후 tree 기록이 없거나 유효한 결과 JSON 이 없는데 작업 트리가 호출 전 tree 와 다르다. 변경을 확인하고 호출 전 tree 로 명시적으로 되돌린 뒤 재실행하면 검사부터 다시 돈다.
-이때는 결과를 재사용하지도 워커를 자동 재호출하지도 않는다 — 사용자가 작업 트리와 `review-gap-result.json` 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 `doc-gap-resume.json` 을 치우고 재실행한다(체크포인트를 손으로 고치지 않는다)
+이때는 결과를 재사용하지도 워커를 자동 재호출하지도 않는다 — 사용자가 작업 트리와 `review-gap-result.json` 을 확인한 뒤, 그 호출을 버리고 새 리뷰부터 다시 하려면 사용자 승인 뒤 `--supersede-doc-gap <대상>`(detail 이 명령과 대상을 보인다)으로 체크포인트를 닫고 재실행한다(체크포인트를 손으로 고치지 않는다)
 
 ### `DOC_GAP_SCOPE_EXCEEDED` — exit 2 `NEED_USER`
 
@@ -557,22 +586,22 @@ unit 의 `targeted_test` 회차가 코드 위반이 아닌 이유로 끝났다. 
 **이 검사는 지문을 고정하기 전에 한다** — 실패하면 체크포인트는 `WAITING_USER` 그대로이고(수리 지문 없음), detail 이 바뀐 unit·바뀐 DEC·연결된 key 를 구분해 알려 준다. 사용자가 DEC 를 되돌리거나 key 를 보완한 초안을 수용해 재실행하면 **같은 체크포인트에서 다시 평가**된다(체크포인트를 치우지 않는다).
 앞서 해결한 gap 은 다음 gap 체크포인트의 `prior_gaps`(원본 리뷰 경로·내용 해시, 이슈 ID·key, 사용자 결정, 그 해결의 입력 지문)로 넘어가 같은 조건으로 계속 인정된다. 단 앞선 해결은 그 답 USER_DECISION 이 원장에 그대로 있고 원본 리뷰 JSON 이 기록 당시 내용이며 그 리뷰에 그 id 의 DOC_GAP 이 있을 때만 센다(연결이 깨지면 그 해결로는 덮지 않는다).
 gap 과 연결되지 않은 unit 의 레코드, key 가 없는 DEC 변경은 덮이지 않고 그 unit 의 완료 체크포인트는 재사용되지 않는다(러너는 레코드와 gap 의 관계를 추정하지 않는다). detail 의 unit·레코드 목록을 사용자에게 보고하고, 의도하지 않은 변경이면 gap 발생 시점으로 되돌리는 초안을 수용한 뒤 재실행, gap 해결로 고친 DEC 인데 key 만 빠졌으면 사용자 확인 뒤 `resolved_gap_refs` 를 채워
-재실행(둘 다 같은 체크포인트), gap 과 무관하게 의도한 변경이면 새 구현 제안이므로 `doc-gap-resume.json` 을 치우고 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 이미 `WORKER_PENDING` 이상으로 고정된 체크포인트에서 정본을 다시 고쳤으면 러너는 새 지문을 묵시적으로 발급하지 않는다
-— 고정 시점 상태로 되돌리거나 사용자 확인 뒤 명시적으로 재시작한다. 오케스트레이터가 임의로 되돌리지 않는다
+재실행(둘 다 같은 체크포인트), gap 과 무관하게 의도한 변경이면 새 구현 제안이므로 사용자 승인 뒤 `--supersede-doc-gap <대상>`(detail 이 명령과 대상을 보인다)으로 체크포인트를 닫고 재실행(impl 재합의 → 그 unit 부터 변경 계약으로 다시 돈다). 이미 `WORKER_PENDING` 이상으로 고정된 체크포인트에서 정본을 다시 고쳤으면 러너는 새 지문을 묵시적으로 발급하지 않는다
+— 고정 시점 상태로 되돌리거나 같은 명령으로 닫고 재실행한다. 오케스트레이터가 임의로 되돌리지 않는다
 unit 워커 gap 을 풀려고 projection 이나 정본 changes 에 파일을 손으로 더했으면 되돌리고 `UNDECIDED` 절의 범위 확장 요청으로 다시 한다 — detail 에 요청 형식과 이 체크포인트의 값이 있다
 
 ### `DOC_GAP_LOCATION_UNRESOLVED` — exit 2 `NEED_USER`
 
 gap 의 위치를 파일 경로로 확정할 수 없다(모델 0회, 체크포인트는 `WAITING_USER` 그대로) — ⓐ gap 해결로 바뀐 DEC 의 `resolved_gap_refs` 에 있는 key 의 gap, 또는 ⓑ 수리하려는 **현재 gap**(유효하지 않은 완료 unit 이 하나도 없어도 멈춘다. 앞서 해결된 `prior_gaps` 는 ⓑ 에 넣지 않는다).
 `paths` 가 없는 옛 체크포인트에서만 생긴다 — 리뷰 gap 은 내용이 확인된 원본 리뷰의 `code_refs`, 그 밖에는 자유 문자열 위치를 해석하며(근거 참조 `basis_refs` 는 코드 위치로 쓰지 않는다), basename 뿐인 위치가 잠긴 scope·units manifest 의 파일 0개 또는 2개 이상과 맞는 경우다.
-러너는 경로를 추정하거나 저장소를 검색하지 않고, 이것을 "무관한 unit 의 계약 변경"(`DOC_GAP_SCOPE_EXCEEDED`)으로 단정하지도 않는다. detail 의 원문·후보를 사용자에게 그대로 보고한다: 그 DEC 변경이 이 gap 의 해결이 아니면 되돌리고 재실행, 위치가 확정된 다른 gap 의 해결이면 그 key 를 `resolved_gap_refs` 에 넣고 재실행(같은 체크포인트), 그 gap 의 해결로만 설명되거나 ⓑ 이면 사용자 확인 뒤 명시적으로 재시작(`doc-gap-resume.json` 을 옮기고 재실행 →
+러너는 경로를 추정하거나 저장소를 검색하지 않고, 이것을 "무관한 unit 의 계약 변경"(`DOC_GAP_SCOPE_EXCEEDED`)으로 단정하지도 않는다. detail 의 원문·후보를 사용자에게 그대로 보고한다: 그 DEC 변경이 이 gap 의 해결이 아니면 되돌리고 재실행, 위치가 확정된 다른 gap 의 해결이면 그 key 를 `resolved_gap_refs` 에 넣고 재실행(같은 체크포인트), 그 gap 의 해결로만 설명되거나 ⓑ 이면 사용자 승인 뒤 `--supersede-doc-gap <대상>`(detail 이 명령과 대상을 보인다)으로 체크포인트를 닫고 재실행(
 impl 재합의). 체크포인트를 손으로 고치지 않는다
 
 ### `DOC_GAP_SCOPE_EXTENSION_INVALID` — exit 2 `NEED_USER`
 
-범위 확장 요청(`doc-gap-scope-extension.json`)을 적용할 수 없다(모델 0회, 체크포인트는 `WAITING_USER`, manifest 불변 — 적용 도중이면 기록된 지점에서 멈춤): 형식·버전·알 수 없는 필드 / `gap_tag`·`gap_impl_fingerprint` 가 이 체크포인트와 다름 / gap unit 키 없음 / 완료·진행 중이거나 gap unit 앞의 unit / 허용되지 않는 경로(하네스 게이트·VCS 영역·gitignore·디렉터리·conventions·검사 정책 입력·이미 그 unit scope 에 있음·비정규 경로·glob) / projection 손편집(원본≠lock, gap 시점과 다름) / 리뷰·review-gap·verify 의 gap 또는 이미 수리된 체크포인트 / 이미 기록된 확장 위의 다른 요청 / 적용 도중 projection 이 적용 전·후 어느 쪽도 아닌 내용이 됨 / 확장을 기록한 뒤 그 gap 의 답 USER_DECISION 또는 정본 implementation 절이 바뀜 / 기록·적용 뒤 설정·무시 규칙이 바뀌어 추가 경로를 막아야 함(검사 정책 입력·gitignore 등) — 설정·무시 규칙을 기록 때로 되돌리거나 사용자 확인 뒤 impl 재합의.
+범위 확장 요청(`doc-gap-scope-extension.json`)을 적용할 수 없다(모델 0회, 체크포인트는 `WAITING_USER`, manifest 불변 — 적용 도중이면 기록된 지점에서 멈춤): 형식·버전·알 수 없는 필드 / `gap_tag`·`gap_impl_fingerprint` 가 이 체크포인트와 다름 / gap unit 키 없음 / 완료·진행 중이거나 gap unit 앞의 unit / 허용되지 않는 경로(하네스 게이트·VCS 영역·gitignore·디렉터리·conventions·이 계약의 요구 출처 파일·검사 정책 입력·이미 그 unit scope 에 있음·비정규 경로·glob) / projection 손편집(원본≠lock, gap 시점과 다름) / 리뷰·review-gap·verify 의 gap 또는 이미 수리된 체크포인트 / 이미 기록된 확장 위의 다른 요청 / 적용 도중 projection 이 적용 전·후 어느 쪽도 아닌 내용이 됨 / 확장을 기록한 뒤 그 gap 의 답 USER_DECISION 또는 정본 implementation 절이 바뀜 / 기록·적용 뒤 설정·무시 규칙이 바뀌어 추가 경로를 막아야 함(검사 정책 입력·gitignore 등) — 설정·무시 규칙을 기록 때로 되돌리거나 사용자 확인 뒤 impl 재합의.
 답 결속 거부: 그 gap 의 마지막 답 USER_DECISION 이 gap 의 질문 문구를 담지 않음 / 답이 비었거나 꺾쇠 플레이스홀더(`<…>`) 그대로 / 답에 승인 목록 `scope_extension` 이 없음 / 그 목록이 요청 `unit_files` 와 unit·경로 집합으로 다름(detail 에 요청과 같은 목록 표기가 있다 — 사용자에게 그 목록을 확인받은 뒤 `--record-decision` 으로 답을 다시 기록한다. 기존 답이 있으므로 `replaces` 에 그 id 를 넣는다).
-detail 의 사유를 사용자에게 보고하고, 요청을 고치거나(파일 목록은 사용자 확인) 의도하지 않은 변경을 되돌린 뒤 재실행한다. 분할·범위 자체를 바꿔야 하면 사용자 확인 뒤 `doc-gap-resume.json` 을 옮기고 재실행(impl 재합의). `doc-gap-resume.json` 의 `scope_extension`·projection·lock 을 손으로 고치지 않는다 — 적용 도중 중단은 재실행이 기록된 해시로 이어 간다
+detail 의 사유를 사용자에게 보고하고, 요청을 고치거나(파일 목록은 사용자 확인) 의도하지 않은 변경을 되돌린 뒤 재실행한다. 분할·범위 자체를 바꿔야 하면 사용자 승인 뒤 `--supersede-doc-gap <대상>`(detail 이 명령과 대상을 보인다)으로 체크포인트를 닫고 재실행(impl 재합의). `doc-gap-resume.json` 의 `scope_extension`·projection·lock 을 손으로 고치지 않는다 — 적용 도중 중단은 재실행이 기록된 해시로 이어 간다
 
 ### `DOC_GAP_SCOPE_EXTENSION_FOREIGN_CHANGE` — exit 2 `NEED_USER`
 
@@ -583,12 +612,12 @@ detail 의 사유를 사용자에게 보고하고, 요청을 고치거나(파일
 unit 미결정을 사용자가 `decisions.jsonl` 에 답하고 러너가 재개한 워커 턴이, 그 **같은 ID·같은 질문·같은 위치**(`doc-gap-resume.json` 의 `<unit-id>#<n>` ↔ 답 USER_DECISION 의 `link.key`, `decision_needed` 와 `location` 문자열 완전 일치)를 다시 `undecided` 로 냈다.
 재개 프롬프트의 `[RESOLVED GAPS]` 블록에 ID·원 질문·답·그 key 를 가진 DEC id 가 들어갔는데도 반복한 것이므로 판정은 **세션 수용(`role_session_accept`) 앞**에서 하고 그 턴은 수용하지 않는다 — 자동 재시도·세션 초기화·자동 원복 없이 멈춘다. 근거는 `units/<id>/resolved-gap-repeated.json`(ID·답·반환된 항목·결과 경로·반복 턴 전/후 tree `expected`/`observed`).
 재실행은 사용자가 그 턴의 코드 변경(`git diff <expected> <observed>`)을 확인하고 **작업 트리를 `expected` 로 되돌린 뒤**에만 같은 세션의 워커 턴으로 돈다(가드가 자동 비활성화; 파일 삭제는 복구가 아니다 — 가드 파일만 지우고 재실행하면 재개 턴 직전의 체크포인트 `source_tree` 검사가 `DOC_GAP_SOURCE_CHANGED` 로 모델 호출 0회에 멈춘다.
-approach DEC 를 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 `doc-gap-resume.json` 을 치우고 impl 재합의). 표현만 비슷한 **새** 질문, 같은 문구라도 **다른 위치**의 미결정은 완전 일치가 아니므로 정상 `UNDECIDED` 다. 이미 확정된 세션에 남은 반복 턴의 문맥은 되돌릴 수 없어 재개 프롬프트 서열(합의 문서 → 현재 코드 → 세션 기억)이 덮는다
+approach DEC 를 더 고쳐야 하면 사용자 승인 뒤 `--supersede-doc-gap <대상>`(detail 이 명령과 대상을 보인다)으로 체크포인트를 닫고 impl 재합의). 표현만 비슷한 **새** 질문, 같은 문구라도 **다른 위치**의 미결정은 완전 일치가 아니므로 정상 `UNDECIDED` 다. 이미 확정된 세션에 남은 반복 턴의 문맥은 되돌릴 수 없어 재개 프롬프트 서열(합의 문서 → 현재 코드 → 세션 기억)이 덮는다
 
 ### `WORKER_SESSION_MISMATCH` — exit 2 `NEED_USER`
 
 Feature Worker 세션의 전제가 기록과 다르다(모델 호출 0회). 러너는 다른 전제의 세션을 자동 resume 하지도, 자동으로 fresh 세션을 만들지도 않는다. detail 이 다음 중 어느 경우인지 알려 준다.
-- 세션 전제 불일치: cli·모델·effort·워커 규칙 지문이 `worker-session.json` 저널과 다르거나, 저널의 버전이 다르다.
+- 세션 전제 불일치: cli·모델·effort·Codex 서비스 등급(`WORKER_SERVICE_TIER` 의 유효값 — 저널에 없으면 미설정)·워커 규칙 지문이 `worker-session.json` 저널과 다르거나, 저널의 버전이 다르다.
 - 수용된 세션 소실·불일치: 저널의 세션 ID 와 CLI 세션 파일이 다르거나, `session_bound=true` 인데 세션 파일(codex 는 세션 원장)이 없거나, 원장은 확정됐는데 저널이 미결속이다.
 - 세션 교체(handoff) 검증 실패: `worker-handoff.json` 이 스키마와 다르거나 없거나, 계약 지문이 현재 규칙·프롬프트와 다르거나, 이관 시점 tree 와 현재 작업 트리가 다르다.
 

@@ -165,6 +165,40 @@ contract_operations_tree() { # [baseline-tree — 호출자가 이미 읽은 값
   printf '%s' "$tree"
 }
 
+# 초안·candidate 수용의 검사 인자: 근거 경로와 변경 연산을 같은 tree 하나로 본다 — 기록된 워커 기준선, 없으면 워커 진입이 기록할 스냅샷(수용마다 한 번).
+# 그래서 ignore 된 근거 파일이 워커 진입이 아니라 여기서 걸린다. request 출처 경로는 종전대로 작업 트리에서 읽는다.
+contract_accept_args() { # DESIGN|IMPL candidate.json → CONTRACT_CHECK_ARGS. 0 / 1 기준선 손상·스냅샷 실패(stderr)
+  local tree
+  contract_check_args
+  tree="$(contract_operations_tree)" || return 1
+  contract_baseline_args "$tree" && contract_structure_args "$1" "$2" "$tree"
+}
+
+# 수용에서만 하는 보고 둘 — 이미 수용된 계약의 단계 게이트는 하지 않는다. 0 / 1 실행 실패
+#   ignore 된 근거: 검사기의 EVIDENCE_MISSING_FILE 문구를 원인·결과·대안으로 바꾼다(파일은 있는데 git 이 무시할 때만)
+#   출처 변경: 요구 출처 파일의 바이트는 합의 지문에 들어가므로, 이 피처가 그 파일을 고치면 합의가 무효가 된다 → CHANGE_REQUEST_SOURCE
+contract_accept_reports() { # candidate.json diagnostics-file 임시-디렉터리
+  local path ignored=""
+  jq -r --slurpfile c "$1" 'select(.rule == "EVIDENCE_MISSING_FILE" and (.pointer | contains("/evidence/")))
+    | .pointer | split("/")[1:] | map(tonumber? // .) as $p | $c[0] | getpath($p)' "$2" > "$3/missing-evidence" || return 1
+  while IFS= read -r path; do
+    [ ! -f "$path" ] || ! git check-ignore -q -- "./$path" 2>/dev/null || ignored="$ignored$path"$'\n'
+  done < "$3/missing-evidence"
+  jq -c --slurpfile c "$1" --arg ignored "$ignored" '($ignored | split("\n") | map(select(. != ""))) as $ignored
+    | if .rule == "EVIDENCE_MISSING_FILE" and (.pointer | contains("/evidence/")) then
+        (.pointer | split("/")[1:] | map(tonumber? // .)) as $p | ($c[0] | getpath($p)) as $path
+        | if any($ignored[]; . == $path) then .message = "\($path) is ignored by git, so it is not in the baseline tree and worker entry would refuse this contract; do not cite it as evidence, write the fact in the reason or statement text instead" else . end
+      else . end' "$2" > "$3/diags.reported" || return 1
+  jq -c '[.request.sources[]? | objects | select(.path | type == "string")] as $sources
+    | .implementation.points? | arrays | to_entries[] | .key as $i | .value | objects | .id as $id
+    | .changes? | arrays | to_entries[] | .key as $j | .value | objects | .path as $path
+    | $sources[] | select(.path == $path)
+    | {rule:"CHANGE_REQUEST_SOURCE", pointer:"/implementation/points/\($i)/changes/\($j)/path",
+       message:"\($path) is also request source \(.id); editing it would invalidate the design and implementation agreements. Keep the requirement in a separate document this feature does not change, or make this edit after finalize",
+       id:$id, path:$path}' "$1" >> "$3/diags.reported" || return 1
+  cat "$3/diags.reported" > "$2"
+}
+
 # 수용 직전의 프로젝트 계약 preflight(scripts/contract-preflight.sh — fast-check.sh 를 source 한 실행에만 있다). 미설정이면 그 파일 없이도 생략이고,
 # 설정돼 있는데 게이트가 없으면 생략이 아니라 환경 오류다.
 contract_preflight_step() { # DESIGN|IMPL candidate.json diagnostics-file → contract_preflight_gate 의 종료 코드(0 / 1 위반 / 2 환경 / 3 실행 오류)
@@ -212,12 +246,12 @@ contract_draft_accept_in() { # feature-id design-accepted 임시-디렉터리 �
     0)
       stage="$(jq -r '.stage' "$tmp/candidate.json")" || return 2
       case "$stage" in IMPL) target=impl;; *) stage=DESIGN; target=design;; esac
-      contract_check_args
-      contract_baseline_args && contract_structure_args "$stage" "$tmp/candidate.json" || return 2
+      contract_accept_args "$stage" "$tmp/candidate.json" || return 2
       [ -z "$cur" ] || { before="$CONTRACT_FILE"; CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE"); }
       CONTRACT_CHECK_ARGS+=(--before "$before")
       feature_contract check --stage "$stage" --feature-id "$fid" "${CONTRACT_CHECK_ARGS[@]}" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac
+      contract_accept_reports "$tmp/candidate.json" "$tmp/diags" "$tmp" || return 2
       if [ "$(contract_state_get '.request_frozen != null')" = true ]; then
         contract_state_get '.request_frozen | tojson' > "$tmp/request-frozen.json" || return 2
         frozen=(--request-frozen "$tmp/request-frozen.json")
@@ -306,11 +340,11 @@ contract_candidate_accept_in() { # contract_candidate_accept 의 인자 + 임시
     0)
       stage="$(jq -r '.stage' "$tmp/candidate.json")" || return 2
       case "$stage" in IMPL) ;; *) stage=DESIGN;; esac
-      contract_check_args
-      contract_baseline_args && contract_structure_args "$stage" "$tmp/candidate.json" || return 2
+      contract_accept_args "$stage" "$tmp/candidate.json" || return 2
       CONTRACT_CHECK_ARGS+=(--stale-base "$CONTRACT_FILE" --before "$CONTRACT_FILE")
       feature_contract check --stage "$stage" --feature-id "$fid" "${CONTRACT_CHECK_ARGS[@]}" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac
+      contract_accept_reports "$tmp/candidate.json" "$tmp/diags" "$tmp" || return 2
       feature_contract ownership --role DESIGNER --target "$target" "$CONTRACT_FILE" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac;;
     2) cat "$tmp/candidate.json" >> "$tmp/diags";;

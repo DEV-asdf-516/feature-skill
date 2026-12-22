@@ -215,7 +215,7 @@ run_worker() { # prompt-file [unit-dir]
   # 되돌려졌으면 가드를 비활성화하고 같은 세션의 워커 턴을 다시 돈다. 가드 파일 삭제는 복구가 아니다(문서 계약).
   if [ -n "$unit_dir" ]; then
     require_resolved_gap_repeated_guard_resolved "$unit_dir" \
-      || stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id: 직전 워커 턴이 이미 사용자가 결정한 미결정($(jq -r '[.repeated[].key] | join(",")' "$unit_dir/resolved-gap-repeated.json"))을 같은 질문·같은 위치로 다시 반환해 멈췄고, 그 턴의 코드 변경이 아직 남아 있다(기대 tree: $(jq -r .expected "$unit_dir/resolved-gap-repeated.json") / 현재: $(snapshot_worktree_tree)). 변경을 확인(git diff <expected> <observed>)한 뒤 작업 트리를 기대 tree 로 되돌리고 원장의 답과 정본 DEC 반영(resolved_gap_refs 에 그 gap key 를 가진 DEC 가 이 unit closure 에 실제로 있는지)을 확인해 재실행하면 같은 세션의 워커 턴이 다시 돈다 — 자동 원복·자동 재시도·세션 초기화 없음(근거: $unit_dir/resolved-gap-repeated.json). 계약을 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 doc-gap-resume.json 을 치우고 재실행(impl 재합의)"
+      || stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id: 직전 워커 턴이 이미 사용자가 결정한 미결정($(jq -r '[.repeated[].key] | join(",")' "$unit_dir/resolved-gap-repeated.json"))을 같은 질문·같은 위치로 다시 반환해 멈췄고, 그 턴의 코드 변경이 아직 남아 있다(기대 tree: $(jq -r .expected "$unit_dir/resolved-gap-repeated.json") / 현재: $(snapshot_worktree_tree)). 변경을 확인(git diff <expected> <observed>)한 뒤 작업 트리를 기대 tree 로 되돌리고 원장의 답과 정본 DEC 반영(resolved_gap_refs 에 그 gap key 를 가진 DEC 가 이 unit closure 에 실제로 있는지)을 확인해 재실행하면 같은 세션의 워커 턴이 다시 돈다 — 자동 원복·자동 재시도·세션 초기화 없음(근거: $unit_dir/resolved-gap-repeated.json).$(! doc_gap_pending || printf ' 계약을 더 고쳐야 하면 %s 재실행(impl 재합의)' "$(contract_doc_gap_keep_hint)")"
   fi
   # 세션 전제(저널) 확정·검증 — 불일치는 모델 호출 0회로 멈춘다
   ensure_feature_worker_session
@@ -421,7 +421,7 @@ The block above (same as $IMPL_CONTEXT_FILE) is a compressed index of the implem
         # 반복 턴(또는 다른 무엇)이 남긴 source 변경이 있으면 모델 호출 0회로 멈춘다. 가드 파일만 지우고 코드를 되돌리지 않는 우회를 막는다.
         # 판정 근거는 doc-gap-resume.json 의 source_tree(WAITING_USER 단계의 같은 검사와 동일 계약, DOC_GAP_SOURCE_CHANGED).
         doc_gap_source_unchanged \
-          || stop_need_user DOC_GAP_SOURCE_CHANGED "unit $unit_id 재개 워커 턴 직전 source worktree 가 체크포인트 tree($(doc_gap_field '.source_tree'))와 다르다(현재 $(snapshot_worktree_tree)) — 직전 턴(반복 미결정 등)의 변경이 남아 있으면 확인한 뒤 그 tree 로 명시적으로 되돌리고 재실행, 변경을 유지하려면 doc-gap-resume.json 을 치우고 재실행. 자동 restore·자동 재호출 없음"
+          || stop_need_user DOC_GAP_SOURCE_CHANGED "unit $unit_id 재개 워커 턴 직전 source worktree 가 체크포인트 tree($(doc_gap_field '.source_tree'))와 다르다(현재 $(snapshot_worktree_tree)) — 직전 턴(반복 미결정 등)의 변경이 남아 있으면 확인한 뒤 그 tree 로 명시적으로 되돌리고 재실행, 변경을 유지하려면 $(contract_doc_gap_keep_hint) 재실행. 자동 restore·자동 재호출 없음"
         printf '%s\n' "$resolved_gaps" > "$unit_dir/resolved-gaps.json"
         gap_context="$(unit_resolved_gap_context "$resolved_gaps")"
         log "unit $unit_id: 해결된 미결정 $(printf '%s' "$resolved_gaps" | jq 'length')건을 재개 프롬프트에 전달 ($(printf '%s' "$resolved_gaps" | jq -r '[.[].key] | join(",")'))"
@@ -498,7 +498,7 @@ $feature_contract
   stamp="$(date '+%Y%m%d-%H%M%S')"; raw="$out_dir/$tag-$stamp.log"
   mkdir -p "$out_dir"
   # 전달 결정은 호출 발행 전에 한 번만 기록한다(calls·bases). native 재실행 pass 는 이 구간을 건너뛰고 다시 정하지 않는다 — 세션 항목은 수용 뒤에만 바뀐다
-  delivery_record_issue "$WORK_DIR/worker-delivered.json" "$tag-$stamp" "$FEATURE_WORKER_SESSION" "$delivery_plan" "$delivery_blocks" \
+  delivery_record_issue "$WORK_DIR/worker-delivered.json" "$tag-$stamp" "$FEATURE_WORKER_SESSION" "$delivery_plan" "$delivery_blocks" "$unit_id" \
     || env_error "워커 전달 기록(worker-delivered.json) 발행 기록 실패"
   index_before="$(compute_index_fingerprint)" || env_error "워커 호출 전 git index 지문 계산 실패"
   scope_hash_before="$(feature_scope_hash)"
@@ -743,7 +743,7 @@ $feature_contract
         > "$unit_dir/resolved-gap-repeated.json.tmp" && mv "$unit_dir/resolved-gap-repeated.json.tmp" "$unit_dir/resolved-gap-repeated.json" \
         || env_error "resolved-gap-repeated.json 기록 실패"
       log "[RESOLVED_GAP_REPEATED] unit $unit_id: 이미 결정된 미결정을 같은 질문·같은 위치로 재반환(세션 미수용) — $(printf '%s' "$repeated" | jq -r '[.[] | "[\(.key)] (\(.location)) \(.question) → \(.answer)"] | join(" ; ")')"
-      stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id 워커가 사용자가 이미 결정한 미결정($(printf '%s' "$repeated" | jq -r '[.[].key] | join(",")'))을 같은 질문·같은 위치로 다시 반환했다 — 이 턴은 수용하지 않았고 자동 재시도·세션 초기화·자동 원복 없음. 그 턴의 코드 변경(git diff $before_tree $after_tree)을 확인한 뒤 작업 트리를 $before_tree 로 되돌리고, 결정이 이 unit closure 의 DEC(resolved_gap_refs 에 그 gap key)에 실제로 반영됐는지 확인해 재실행(같은 세션 워커 턴 재개; 근거: $unit_dir/resolved-gap-repeated.json, 결과 $result). 계약을 더 고쳐야 하면 기존 post-DOC_GAP 계약대로 doc-gap-resume.json 을 치우고 재실행(impl 재합의)"
+      stop_need_user RESOLVED_GAP_REPEATED "unit $unit_id 워커가 사용자가 이미 결정한 미결정($(printf '%s' "$repeated" | jq -r '[.[].key] | join(",")'))을 같은 질문·같은 위치로 다시 반환했다 — 이 턴은 수용하지 않았고 자동 재시도·세션 초기화·자동 원복 없음. 그 턴의 코드 변경(git diff $before_tree $after_tree)을 확인한 뒤 작업 트리를 $before_tree 로 되돌리고, 결정이 이 unit closure 의 DEC(resolved_gap_refs 에 그 gap key)에 실제로 반영됐는지 확인해 재실행(같은 세션 워커 턴 재개; 근거: $unit_dir/resolved-gap-repeated.json, 결과 $result). 계약을 더 고쳐야 하면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의)"
     fi
   fi
   # ---------- 결과 수용: 모든 게이트(index·manifest·기준선·write-set)와 결과 계약 검사·반복 미결정 판정을 지난 뒤에만 ----------

@@ -5,6 +5,7 @@
 #   tests/smoke-native-worker.sh          A·B·C·D·G2·G3·E·G7
 #   tests/smoke-native-worker-rotation.sh E2·N (세션 교체 판단)
 #   tests/smoke-native-worker-guards.sh   F·G·H·I·J·K·L·M
+# tests/smoke-native-discard-recovery.sh 도 unit 다섯 개로 이 파일을 쓴다.
 #
 # native Agent 워커 스모크 (모델 호출 0회 — 실제 feature-run.sh + 훅 입력·Agent 전사 fixture + mock codex)
 # WORKER 만 claude 모델(CLAUDE_BACKEND=native)로 두고 나머지 역할은 codex mock 으로 고정한다. "메인 세션 + Claude Code" 는 sim_agent 가 흉내 낸다
@@ -91,10 +92,12 @@ sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.
 cd "$TMP/repo" || exit 1
 git init -q
 printf '.agent-work/\n.claude/\n' > .gitignore
-mkdir -p src && for u in 01 02 03; do echo "base $u" > "src/u$u.txt"; done; echo "outside base" > src/outside.txt
+# unit 목록은 source 하는 파일이 먼저 정할 수 있다(앞의 셋 이상 — id 앞의 두 자리가 파일·테스트 이름이다)
+NATIVE_WORKER_UNITS="${NATIVE_WORKER_UNITS:-01-intake 02-drop 03-reassign}"
+mkdir -p src && for u in $NATIVE_WORKER_UNITS; do echo "base ${u%%-*}" > "src/u${u%%-*}.txt"; done; echo "outside base" > src/outside.txt
 git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
 mkdir -p .agent-work/reviews
-# 계약 정본: 공용 fixture 의 3-unit IMPL 계약(targeted test argv = ["bash", "$TMP/bin/test-NN"]). projection 은 러너가 만든다
+# 계약 정본: 공용 fixture 의 IMPL 계약(unit 은 NATIVE_WORKER_UNITS)(targeted test argv = ["bash", "$TMP/bin/test-NN"]). projection 은 러너가 만든다
 source "$PROJECT_SRC/tests/contract-fixture.sh"
 FID=smoke-native-worker
 printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
@@ -102,13 +105,15 @@ export CONTRACT_FEATURE_ID="$FID"
 contract_accept_file() { # contract-json-file — 초안(base 포함)을 쓰고 러너 없이 수용한다(오케스트레이터의 초안 수용과 같은 함수)
   contract_fixture_write "$TMP/repo" "$1" && contract_fixture_accept "$TMP/repo" "$FID" 1 || fail "픽스처: 계약 수용 실패($1)"
 }
-for u in 01 02 03; do
+unit_specs=()
+for u in $NATIVE_WORKER_UNITS; do
+  unit_specs+=("$u:src/u${u%%-*}.txt:$TMP/bin/test-${u%%-*}"); u="${u%%-*}"
   # tamper-$u.sh: 테스트 픽스처 — 그 unit 의 targeted test 가 한 번 실행하고 지우는 스크립트(수용과 완료 사이의 상태 변조를 흉내 낸다)
   printf '%s\n' '#!/usr/bin/env bash' "echo test-$u >> \"$MOCK_LOG\"" "[ ! -f \"$MOCK_STATE/fail-test-$u\" ] || { rm -f \"$MOCK_STATE/fail-test-$u\"; echo \"unit $u test failed\"; exit 1; }" \
     "[ ! -f \"$MOCK_STATE/tamper-$u.sh\" ] || { bash \"$MOCK_STATE/tamper-$u.sh\"; rm -f \"$MOCK_STATE/tamper-$u.sh\"; }" > "$TMP/bin/test-$u"
   chmod +x "$TMP/bin/test-$u"
 done
-contract_fixture_json "$FID" IMPL "01-intake:src/u01.txt:$TMP/bin/test-01" "02-drop:src/u02.txt:$TMP/bin/test-02" "03-reassign:src/u03.txt:$TMP/bin/test-03" \
+contract_fixture_json "$FID" IMPL "${unit_specs[@]}" \
   | jq '.units[0].title = "접수" | .units[1].title = "Drop" | .units[2].title = "재배정"' > "$TMP/contract.json"
 contract_accept_file "$TMP/contract.json"
 consensus_pass() { # 합의 PASS 체크포인트를 현재 정본으로 만든다(codex mock 검증자 PASS) — CLI 기록은 비운다

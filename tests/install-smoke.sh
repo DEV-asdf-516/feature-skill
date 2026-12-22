@@ -1460,6 +1460,19 @@ ref_require done-finalize.md '**아직 수행하지 않은 파일 삭제.**'
 for f in $(grep -ohE 'references/[a-z0-9-]+\.md' "$ENTRY" "$REFS"/*.md "$SOURCE_ROOT/README.md" | sort -u); do
   [ -s "$SRC_SKILL/$f" ] || fail "문서 링크: $f 가 없음"
 done
+# 함정 문서의 절은 번호로 인용된다 — 번호 열 개가 순서대로 있고, 저장소의 모든 인용이 있는 절을 가리킨다
+pitfall_sections="$(sed -n 's/^## \([0-9]*\)\. .*/\1/p' "$REFS/pitfalls.md" | paste -sd' ' -)"
+[ "$pitfall_sections" = '1 2 3 4 5 6 7 8 9 10' ] || fail "함정 문서: 절 번호가 1~10 이 아님: $pitfall_sections"
+pitfall_cites="$(grep -rohE --include='*.md' --include='*.sh' --include='*.mjs' --include='*.py' --include='*.rs' 'pitfalls\.md`? *(§ ?[0-9]+|[0-9]+ ?(절|번))' "$SRC_SKILL" "$SOURCE_ROOT/.claude/hooks" "$SOURCE_ROOT/docs" "$SOURCE_ROOT/tests" "$SOURCE_ROOT/README.md" | sed 's/^pitfalls\.md//' | grep -oE '[0-9]+' | sort -un)"
+[ -n "$pitfall_cites" ] || fail "함정 문서: 절 인용 추출 실패"
+for n in $pitfall_cites; do case " $pitfall_sections " in *" $n "*) ;; *) fail "함정 문서: 인용된 $n 절이 없음";; esac; done
+# gap 체크포인트는 공식 명령으로 닫는다 — 파일을 옮기거나 치우라는 안내가 참조 문서·정지 문구에 다시 생기지 않는다. 끝난 TODO 절도 돌아오지 않는다
+moves="$(grep -rnE 'doc-gap-resume\.json`? ?(을 )?(archive ?로 ?)?(옮기고|옮겨|치우고|치운 뒤|이동)' "$ENTRY" "$REFS" "$SRC_SKILL/scripts" | cut -c1-200 || true)"
+[ -z "$moves" ] || fail "DOC_GAP 안내: 체크포인트 파일을 옮기라고 함: $moves"
+for r in DOC_GAP_SCOPE_EXCEEDED DOC_GAP_LOCATION_UNRESOLVED DOC_GAP_SCOPE_EXTENSION_INVALID RESOLVED_GAP_REPEATED; do
+  awk -v r="\`$r\`" '/^### / { on = index($0, r) > 0 } on' "$REFS/exit-states-resume.md" | grep -Fq -- '--supersede-doc-gap' || fail "DOC_GAP 안내: '$r' 절에 --supersede-doc-gap 이 없음"
+done
+! grep -q '^## 버린 native 워커 요청' "$SOURCE_ROOT/docs/TODO.md" || fail "TODO: 끝난 '버린 native 워커 요청' 절이 남음"
 # (f) 줄 길이: Read 도구는 한 줄이 2,000자를 넘으면 뒷부분을 잘라 보여 준다 — 진입 문서·참조 문서의 어느 줄도 그 근처에 가지 않게 한다(코드 블록 포함).
 #     표의 한 행은 나눌 수 없으므로 긴 설명은 표가 아니라 절(### reason)과 문단으로 쓴다.
 #     로케일·awk 구현에 따라 length 가 문자/바이트로 갈리므로 LC_ALL=C 의 바이트로 고정해 센다(바이트 ≥ 문자 수 — 1,500바이트 이하면 1,500자 이하다).

@@ -16,6 +16,7 @@
 #   T 완료 분기 / B 세션·backend 변경 / I 격리·설치 / U 사용량 / L 리뷰 루프·합의 루프 통합(불명 편집 결과는 다음 리뷰어·검증자로 가지 않는다) / X 단독 명령(상대·절대·심볼릭 링크 경로, worktree 루트)
 #   A thread 보관(호출 끝 archive·재개 전 unarchive — 표시 정리라 판정 불변, 불명은 보관하지 않음)
 #   W 최종 메시지 공백 폭주 감시(감지 → turn/interrupt, 결과 불수용, 재전송 없음)
+#   TR 역할별 서비스 등급(인자·재개·turn 요청, 역할 격리, 미설정 불변, 필드 없음·응답 불일치 중단, 등급이 다른 세션 원장·완료 결과·워커 저널)
 #   V 사전 검사 캐시와 런타임 실행 파일의 결속(SHA-256·ABI — JS 시절·다른 실행 파일의 캐시는 다시 만든다)
 # =============================================================
 set -u
@@ -1001,7 +1002,7 @@ jq -n --arg b "$TMP/bin/codex" '{record_version:1, preflight_version:3, ok:true,
   capabilities:{reconcile:true, token_usage:true, agents_policy_verify:true, hooks_list:true, compaction_notify:false}, agents_policy:null, checked_at:"2026-01-01T00:00:00+0000"}' > "$PREFLIGHT_CACHE"
 cli preflight > "$TMP/v1.out" 2> "$TMP/v1.err" || { cat "$TMP/v1.err"; fail "V1: JS 시절 캐시 위의 preflight 실패"; }
 real_sha="$(rt_sha)"
-jq -e --arg s "$real_sha" '.preflight_version == 4 and .runtime_sha256 == $s and .runtime_abi == 1 and (has("node_version") | not)' "$PREFLIGHT_CACHE" >/dev/null \
+jq -e --arg s "$real_sha" '.preflight_version == 5 and .runtime_sha256 == $s and .runtime_abi == 1 and (has("node_version") | not)' "$PREFLIGHT_CACHE" >/dev/null \
   || fail "V1: JS 시절 캐시(preflight_version 3, node_version)가 다시 만들어지지 않음: $(cat "$PREFLIGHT_CACHE")"
 jq '.smoke_mark = 1' "$PREFLIGHT_CACHE" > "$TMP/v1.cache" && cp "$TMP/v1.cache" "$PREFLIGHT_CACHE"
 cli preflight > "$TMP/v1.out" 2> "$TMP/v1.err" || { cat "$TMP/v1.err"; fail "V1: 같은 실행 파일의 preflight 실패"; }
@@ -1591,6 +1592,245 @@ verdict="$(cli reconcile rc2 2>"$TMP/rc7r.err")" || { cat "$TMP/rc7r.err"; fail 
 [ "$(execs)" -eq 0 ] || fail "RC: codex exec 가 호출됨"
 pass "RC1~RC12: 로그 무결성 실패(log_failure · log_state=failed) 기록은 LOG_FAILED(기록·결과 불변), log_state 를 쓰는 런타임의 기록은 저널을 우선하고 이벤트 로그 누락·손상만으로는 막지 않아 로그 미마감(크래시)이어도 RECOVERED·log_state=recovered(RESULT_READY+open 포함), 그 로그에 서버 요청 줄이 있으면 REQUEST_DENIED, 거절 기록(turn ID 확정 전·후 강제 종료)이 있는 호출의 완료 turn 은 reconcile 이 REQUEST_DENIED(기록·결과 불변, 새 turn 0), server_requests 가 빠져도 request_denial·turn_interrupts·거절 종료 코드로 같은 판정, 저널에 거절 흔적이 없으면 이벤트 로그의 서버 요청 줄로 같은 판정(손상된 줄이 섞여도 요청 줄 우선), 로그를 못 읽거나 손상(빈 파일·실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄)이면 INSUFFICIENT_EVIDENCE, 온전한 로그에 요청이 없을 때만 종전 복구 — W9~W11 의 OUTPUT_DEGENERATE 판정은 위 W 절 그대로"
 for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
+
+# ===== TR1~TR5: 역할별 서비스 등급 — 가짜 서버가 받은 argv·JSON-RPC 원문($FAKE_STATE/wire.jsonl)으로 본다. 키 부재는 has() 로 가른다(null 과 다르다) =====
+WIRE="$FAKE_STATE/wire.jsonl"; TIER_ROLES="DESIGNER VALIDATOR WORKER REVIEWER FIXER"
+cp "$CFG" "$TMP/tier-config.keep"
+tier_model() { case "$1" in DESIGNER) echo gpt-tier-designer;; VALIDATOR) echo gpt-tier-validator;; WORKER) echo gpt-tier-worker;; REVIEWER) echo gpt-tier-reviewer;; FIXER) echo gpt-tier-fixer;; esac; }
+tier_drop() { grep -vE '^(DESIGNER|VALIDATOR|WORKER|REVIEWER|FIXER)_SERVICE_TIER=' "$CFG" > "$TMP/tier-config" && cp "$TMP/tier-config" "$CFG" || fail "TR: 등급 줄 제거 실패"; }
+tier_config() { # [NAME value]... — 다섯 역할 모두 App Server, 등급 줄은 준 것만 있다
+  cp "$TMP/tier-config.keep" "$CFG"; tier_drop
+  config_fixture_set "$CFG" DESIGN_REVISION_MODEL gpt-tier-designer VALIDATOR_MODEL gpt-tier-validator WORKER_MODEL gpt-tier-worker REVIEWER_MODEL gpt-tier-reviewer FIXER_MODEL gpt-tier-fixer \
+    DESIGNER_CLI codex VALIDATOR_CLI codex WORKER_CLI codex REVIEWER_CLI codex FIXER_CLI codex
+  [ "$#" -eq 0 ] || config_fixture_set "$CFG" "$@"
+}
+tier_call() { # ROLE key
+  case "$1" in
+    VALIDATOR|REVIEWER) ( set -e; source "$LOADER"; run_readonly_json_role "$1" "$2" "smoke-$2" "$SCHEMA" "$TMP/side/$2.json" prompt "" ) ;;
+    *) edit_call "$1" "$2" "$TMP/side/$2.log" "$WORKER_SCHEMA_FILE" "$TMP/side/$2-result.json" ;;
+  esac > "$TMP/tier.log" 2>&1
+}
+tier_accept() { ( set -e; source "$LOADER"; role_session_accept "$1" "$2" smoke-accept ) > "$TMP/tier.log" 2>&1; }
+tier_query() { ( set -e; source "$LOADER"; role_service_tier "$1" ); }
+# 모델의 서버 프로세스마다 한 줄: argv 의 등급 인자(없으면 -), 그리고 요청마다 method=값(키가 없으면 absent)
+tier_wire() { # model
+  jq -rs --arg m "$1" '
+    def key($o; $k): if ($o | has($k)) then ($o[$k] | tojson) else "absent" end;
+    (map(select(.argv != null and (.argv | index("--listen")) != null and (.argv | index("model=\"" + $m + "\"")) != null))) as $servers | . as $all
+    | $servers[] | .pid as $p | .argv as $a
+    | ([$a | to_entries[] | select(.value | startswith("service_tier=")) | (if $a[.key - 1] == "-c" then .value else "BAD" end)] | if length == 0 then "-" else join(",") end)
+      + " " + ([$all[] | select(.pid == $p) | .request // empty | select(.method | IN("thread/start", "thread/resume", "turn/start")) | "\(.method)=\(key(.params; "serviceTier"))"] | join(" "))' "$WIRE"
+}
+TIER_OFF_NEW='- thread/start=absent turn/start=absent'; TIER_OFF_RESUME='- thread/resume=absent turn/start=absent'
+TIER_ON_NEW='service_tier="priority" thread/start=absent turn/start="priority"'; TIER_ON_RESUME='service_tier="priority" thread/resume="priority" turn/start="priority"'
+
+# TR1(AC-09): 다섯 역할이 App Server, 워커만 fast — 신규·재개 모두 워커에만 실린다
+reset_case; tier_config WORKER_SERVICE_TIER fast
+for role in $TIER_ROLES; do
+  k="tier-$role"
+  tier_call "$role" "$k" && tier_accept "$role" "$k" && tier_call "$role" "$k" || { cat "$TMP/tier.log"; fail "TR1: $role 신규·재개 호출 실패"; }
+  want="$TIER_OFF_NEW"$'\n'"$TIER_OFF_RESUME"; [ "$role" != WORKER ] || want="$TIER_ON_NEW"$'\n'"$TIER_ON_RESUME"
+  [ "$(tier_wire "$(tier_model "$role")")" = "$want" ] || fail "TR1: $role 이 보낸 등급이 다름: $(tier_wire "$(tier_model "$role")")"
+done
+jq -e '.service_tier == "priority" and .settings_echo.service_tier == "priority"' "$(rec tier-WORKER)" >/dev/null && jq -e '(has("service_tier") | not) and (.settings_echo | has("service_tier") | not)' "$(rec tier-REVIEWER)" >/dev/null \
+  || fail "TR1: 호출 기록의 요청·응답 등급이 다름"
+# 전송 로그는 실제로 받은 요청과 같다(재개 호출 — turn/start 는 프롬프트·스키마만 지문으로 바뀐다)
+for role in WORKER REVIEWER; do
+  sent="$(jq -c 'select(.method == "thread/resume" or .method == "turn/start") | [.method, (.params | has("serviceTier")), .params.serviceTier]' "$(jq -r .sent_log "$(rec "tier-$role")")")"
+  got="$(jq -cs --arg m "$(tier_model "$role")" '(map(select(.argv != null and (.argv | index("model=\"" + $m + "\"")) != null)) | last | .pid) as $p | .[] | select(.pid == $p) | .request // empty
+    | select(.method == "thread/resume" or .method == "turn/start") | [.method, (.params | has("serviceTier")), .params.serviceTier]' "$WIRE")"
+  [ -n "$sent" ] && [ "$sent" = "$got" ] || fail "TR1: $role 의 전송 로그와 받은 요청이 다름: $sent / $got"
+done
+cli status tier-WORKER > "$TMP/tier.status"; grep -q 'requested_tier=priority  answered_tier=priority' "$TMP/tier.status" || fail "TR1: status 에 요청·응답 등급이 없음: $(cat "$TMP/tier.status")"
+[ "$(execs)" -eq 0 ] || fail "TR1: codex exec 가 호출됨"
+pass "TR1: 워커만 fast — 인자·재개 요청·turn/start 에 priority(thread/start 에는 없음), 나머지 네 역할은 인자·키 없음, 기록·전송 로그·status 일치"
+
+# TR2(AC-10): 역할 하나씩만 켠다 — 다른 역할과 다음 호출로 새지 않는다
+for on in $TIER_ROLES; do
+  reset_case; tier_config "${on}_SERVICE_TIER" priority
+  for role in $TIER_ROLES; do
+    tier_call "$role" "one-$role" || { cat "$TMP/tier.log"; fail "TR2: $on 만 켠 $role 호출 실패"; }
+    want="$TIER_OFF_NEW"; [ "$role" != "$on" ] || want="$TIER_ON_NEW"
+    [ "$(tier_wire "$(tier_model "$role")")" = "$want" ] || fail "TR2: $on 만 켰는데 $role 이 보낸 등급이 다름: $(tier_wire "$(tier_model "$role")")"
+  done
+done
+pass "TR2: 다섯 역할을 하나씩 켜면 그 역할만 등급을 보낸다"
+
+# TR3(AC-10): 모두 빈 값 = 줄 없음 = 종전 인자·요청. 재개·완료 결과 재사용도 그대로다
+tier_plain() { # → 신규·재개 호출이 보낸 것 전부(pid·호출 id 만 뺀다)
+  reset_case
+  tier_call REVIEWER plain && tier_accept REVIEWER plain && tier_call REVIEWER plain && tier_call WORKER plainw || { cat "$TMP/tier.log" >&2; return 1; }
+  jq -c 'del(.pid) | if .request.params.clientUserMessageId? then .request.params.clientUserMessageId = "<id>" else . end' "$WIRE"
+}
+tier_config; missing="$(tier_plain)" || fail "TR3: 줄이 없는 설정의 호출 실패"
+jq -e '(has("service_tier") | not)' "$(rec plain)" >/dev/null || fail "TR3: 등급이 없는데 기록에 키가 있음"
+tier_config DESIGNER_SERVICE_TIER "" VALIDATOR_SERVICE_TIER "" WORKER_SERVICE_TIER "" REVIEWER_SERVICE_TIER "" FIXER_SERVICE_TIER ""
+empty="$(tier_plain)" || fail "TR3: 빈 설정의 호출 실패"
+[ -n "$missing" ] && [ "$missing" = "$empty" ] || fail "TR3: 빈 값과 줄 없음이 다른 것을 보냄: $(diff <(printf '%s' "$missing") <(printf '%s' "$empty"))"
+[ "$(jq -c 'select(.argv != null and (.argv | index("--listen")) != null) | .argv' <<< "$missing" | sed -n 1p)" = \
+  '["app-server","-c","sandbox_mode=\"read-only\"","-c","approval_policy=\"never\"","-c","model=\"gpt-tier-reviewer\"","-c","model_reasoning_effort=\"high\"","--listen","stdio://"]' ] \
+  || fail "TR3: 등급 없는 인자가 종전과 다름: $(jq -c 'select(.argv != null) | .argv' <<< "$missing")"
+[ "$(jq -r 'select(.request.method? | IN("thread/start", "thread/resume", "turn/start")) | "\(.request.method):\(.request.params | keys_unsorted | join(","))"' <<< "$missing" | sed -n 1,4p)" = \
+  "$(printf '%s\n' thread/start:model,cwd,approvalPolicy,sandbox,ephemeral turn/start:threadId,input,cwd,approvalPolicy,model,effort,clientUserMessageId,outputSchema \
+    thread/resume:threadId,model,cwd,approvalPolicy,sandbox,excludeTurns turn/start:threadId,input,cwd,approvalPolicy,model,effort,clientUserMessageId,outputSchema)" ] \
+  || fail "TR3: 등급 없는 요청의 키가 종전과 다름: $(jq -r 'select(.request.method?) | "\(.request.method):\(.request.params | keys_unsorted | join(","))"' <<< "$missing")"
+reset_case; tier_call REVIEWER again || fail "TR3: 재사용 준비 호출 실패"
+jq '.state = "RESULT_READY"' "$(rec again)" > "$TMP/tier.rec" && cp "$TMP/tier.rec" "$(rec again)"
+[ -f "$(jq -r .result_tmp "$(rec again)")" ] || cp "$TMP/side/again.json" "$(jq -r .result_tmp "$(rec again)")"
+tier_call REVIEWER again && [ "$(turns)" -eq 1 ] || { cat "$TMP/tier.log"; fail "TR3: 등급이 없는 완료 결과가 재사용되지 않음(turn $(turns))"; }
+pass "TR3: 빈 값·줄 없음은 같은 인자·요청(종전 모양)이고 재개·결과 재사용도 그대로다"
+
+# TR4(AC-10): 유효값 — 별칭은 fast 하나, App Server 가 아닌 역할은 값이 있어도 없음과 같다(legacy 인자 불변). 줄이 없어도 set -u 로 읽힌다
+for pair in fast=priority priority=priority flex=flex Fast=Fast; do
+  tier_config WORKER_SERVICE_TIER "${pair%%=*}"; [ "$(tier_query WORKER)" = "${pair#*=}" ] || fail "TR4: ${pair%%=*} 의 유효값이 ${pair#*=} 가 아님: $(tier_query WORKER)"
+done
+tier_config DESIGNER_SERVICE_TIER fast; [ "$(tier_query DESIGNER)" = priority ] && [ -z "$(tier_query WORKER)" ] || fail "TR4: 디자이너 등급을 DESIGNER_SERVICE_TIER 에서 읽지 않음"
+tier_config
+for role in $TIER_ROLES; do out="$(bash -uc 'source "$1"; set -u; unset "${2}_SERVICE_TIER"; role_service_tier "$2"' _ "$LOADER" "$role" 2>&1)" && [ -z "$out" ] || fail "TR4: 줄이 없는 $role 의 조회가 실패하거나 값을 냄: $out"; done
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >> "%s"\nprintf "%%s\\n" '"'"'{"type":"result","result":"ok","session_id":"fake","total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":1}}'"'"'\n' "$TMP/legacy.args" > "$TMP/bin/legacy-cli"; chmod +x "$TMP/bin/legacy-cli"
+legacy_args() { # ROLE — 그 역할이 legacy 실행 파일에 넘긴 인자(호출마다 다른 UUID 만 지운다)
+  reset_case; : > "$TMP/legacy.args"; edit_call "$1" legacy "$TMP/side/legacy.log" > "$TMP/tier.log" 2>&1
+  [ -s "$TMP/legacy.args" ] || { cat "$TMP/tier.log" >&2; return 1; }
+  sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}/<uuid>/g' "$TMP/legacy.args"
+}
+for kind in legacy_exec claude_cli claude_native; do
+  case "$kind" in
+    legacy_exec) set -- CODEX_BACKEND legacy_exec CODEX_BIN "$TMP/bin/legacy-cli" ;;
+    claude_cli) set -- FIXER_MODEL claude-sonnet-5-5 FIXER_CLI "" CLAUDE_BIN "$TMP/bin/legacy-cli" ;;
+    claude_native) set -- CLAUDE_BACKEND native FIXER_MODEL claude-sonnet-5-5 FIXER_CLI "" ;;
+  esac
+  tier_config "$@"; [ "$kind" = claude_native ] || off="$(legacy_args FIXER)" || fail "TR4($kind): 등급 없는 호출 실패"
+  tier_config "$@" FIXER_SERVICE_TIER fast
+  out="$(tier_query FIXER)" && [ -z "$out" ] || fail "TR4($kind): App Server 가 아닌 역할에 유효 등급이 있음: $out"
+  [ "$kind" != claude_native ] || continue
+  on="$(legacy_args FIXER)" && [ "$on" = "$off" ] && ! grep -qi 'service.\{0,1\}tier' <<< "$on" || fail "TR4($kind): 등급이 인자를 바꿈: $(diff <(printf '%s' "$off") <(printf '%s' "$on"))"
+done
+pass "TR4: 별칭은 fast→priority 하나, legacy_exec·claude -p·native 역할은 등급이 있어도 인자·유효값이 그대로, 줄이 없어도 set -u 로 읽힌다"
+
+# TR5(AC-12): 스키마에 필드 없음·예전 사전 검사 캐시·다른 응답·응답 없음은 원인을 구분해 turn 전에 멈춘다
+tier_config WORKER_SERVICE_TIER fast REVIEWER_SERVICE_TIER fast
+for cached in no yes; do
+  reset_case; mv "$PREFLIGHT_CACHE" "$TMP/tier-cache" 2>/dev/null || true
+  if [ "$cached" = yes ]; then
+    cli preflight > "$TMP/tier.log" 2>&1 && jq '.preflight_version = 4' "$PREFLIGHT_CACHE" > "$TMP/tier-cache" && cp "$TMP/tier-cache" "$PREFLIGHT_CACHE" || fail "TR5: 예전 캐시 준비 실패"
+  fi
+  : > "$FAKE_LOG"
+  FAKE_SCHEMA_DROP=serviceTier tier_call REVIEWER drop && fail "TR5(캐시 $cached): serviceTier 필드가 없는데 호출됨"
+  expect_fail "TR5(캐시 $cached)" "$TMP/tier.log" CODEX_APP_SERVER_PROTOCOL_UNSUPPORTED 'field:v2/TurnStartParams.json#serviceTier'
+  [ "$(turns)" -eq 0 ] && [ "$(spawns)" -eq 0 ] && [ "$(execs)" -eq 0 ] || fail "TR5(캐시 $cached): 서버·turn·exec 가 생김"
+done
+for role in REVIEWER WORKER; do
+  for sc in settings_tier:flex settings_tier_none:null settings_tier_null:null; do
+    reset_case; k="wrong-$role"
+    for mode in new resume; do
+      if [ "$mode" = resume ]; then tier_call "$role" "$k" && tier_accept "$role" "$k" || { cat "$TMP/tier.log"; fail "TR5: $role 재개 준비 실패"; }; fi
+      t0="$(turns)"
+      FAKE_SCENARIO="${sc%%:*}" tier_call "$role" "$k" && fail "TR5($role $mode ${sc%%:*}): 다른 등급 응답인데 성공"
+      [ "$(jq -r .mode "$(rec "$k")")" = "$mode" ] && [ "$(state_of "$k")" = FAILED_BEFORE_SEND ] && [ "$(code_of "$k")" = CODEX_APP_SERVER_SETTINGS_MISMATCH ] \
+        && [ "$(jq -r .outcome.detail "$(rec "$k")")" = "serviceTier ${sc#*:}≠priority" ] || fail "TR5($role $mode ${sc%%:*}): 상태·코드·사유가 다름: $(jq -c '[.mode,.state,.outcome]' "$(rec "$k")")"
+      [ "$(turns)" -eq "$t0" ] && [ "$(execs)" -eq 0 ] || fail "TR5($role $mode ${sc%%:*}): turn 이나 codex exec 가 불림"
+      jq -e --arg a "${sc#*:}" 'if $a == "null" then (.settings_echo | has("service_tier") | not) else .settings_echo.service_tier == $a end' "$(rec "$k")" >/dev/null || fail "TR5($role $mode ${sc%%:*}): 응답 등급 기록이 다름"
+    done
+  done
+done
+tier_config; reset_case
+FAKE_SCENARIO=settings_tier tier_call REVIEWER unset && tier_accept REVIEWER unset && FAKE_SCENARIO=settings_tier tier_call REVIEWER unset || { cat "$TMP/tier.log"; fail "TR5: 등급을 정하지 않은 역할이 서버 기본 등급 때문에 멈춤"; }
+cli status unset > "$TMP/tier.status"; grep -q 'requested_tier=-  answered_tier=flex' "$TMP/tier.status" || fail "TR5: status 가 요청하지 않은 등급과 응답 등급을 구분하지 않음: $(cat "$TMP/tier.status")"
+cp "$TMP/tier-config.keep" "$CFG"
+pass "TR5: 필드 없음(예전 캐시 포함)은 PROTOCOL_UNSUPPORTED, 다른·없는 응답은 신규·재개 모두 SETTINGS_MISMATCH(turn·exec 0회), 미설정 역할은 서버 기본 등급과 무관하게 완료"
+
+# ===== TR6~TR8(AC-11): 세션 원장·완료 결과·워커 저널은 유효 등급이 같을 때만 이어 쓴다. 기록의 unset 은 키 없음(옛 기록과 같다), null·empty 는 키만 있는 기록이다 =====
+TIER_SETTINGS="unset fast priority flex"
+tier_eff() { case "$1" in unset|null|empty) ;; fast) printf priority ;; *) printf '%s' "$1" ;; esac; }
+tier_text() { local v; v="$(tier_eff "$1")"; printf '%s' "${v:-미설정}"; }
+tier_set() { if [ "$2" = unset ]; then tier_config; else tier_config "$1_SERVICE_TIER" "$2"; fi; }   # ROLE 등급
+tier_made() { case "$1" in null|empty) echo unset ;; *) echo "$1" ;; esac; }
+tier_age() { # record 등급 — null·empty 로 저장된 기록을 만든다. 그 밖에는 저장된 키의 유무와 값을 확인한다
+  case "$2" in
+    null) jq '.service_tier = null' "$1" > "$TMP/tier.age" && cp "$TMP/tier.age" "$1" ;;
+    empty) jq '.service_tier = ""' "$1" > "$TMP/tier.age" && cp "$TMP/tier.age" "$1" ;;
+    *) jq -e --arg t "$(tier_eff "$2")" 'if $t == "" then (has("service_tier") | not) else .service_tier == $t end' "$1" >/dev/null ;;
+  esac
+}
+
+LEDGER=.agent-work/.session-sess.codex.json
+for was in $TIER_SETTINGS null empty; do
+  reset_case; tier_set REVIEWER "$(tier_made "$was")"
+  tier_call REVIEWER sess && tier_accept REVIEWER sess || { cat "$TMP/tier.log"; fail "TR6($was): 준비 실패"; }
+  tier_age "$LEDGER" "$was" || fail "TR6($was): 원장의 등급이 다름: $(cat "$LEDGER")"
+  for now in $TIER_SETTINGS; do
+    tier_set REVIEWER "$now"; t0="$(turns)"; s0="$(spawns)"; before="$(cat "$LEDGER" "$(rec sess)" "$TMP/side/sess.json")"
+    if [ "$(tier_eff "$was")" = "$(tier_eff "$now")" ]; then
+      tier_call REVIEWER sess && [ "$(turns)" -eq $((t0 + 1)) ] && [ "$(jq -r .mode "$(rec sess)")" = resume ] && tier_accept REVIEWER sess || { cat "$TMP/tier.log"; fail "TR6($was→$now): 같은 유효 등급의 세션을 재개하지 않음"; }
+    else
+      tier_call REVIEWER sess && fail "TR6($was→$now): 다른 등급의 세션을 재개함"
+      expect_fail "TR6($was→$now)" "$TMP/tier.log" SESSION_LEDGER_MISMATCH "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
+      [ "$(turns)" -eq "$t0" ] && [ "$(spawns)" -eq "$s0" ] && [ "$(cat "$LEDGER" "$(rec sess)" "$TMP/side/sess.json")" = "$before" ] || fail "TR6($was→$now): 전송했거나 원장·기록·이전 결과가 바뀜"
+    fi
+  done
+  [ "$(execs)" -eq 0 ] || fail "TR6($was): codex exec 가 호출됨"
+done
+pass "TR6: 세션 원장 — 유효 등급이 같으면 재개, 다르면 양방향 모두 SESSION_LEDGER_MISMATCH(서버·turn 0회), 필드 없음·null·빈 값은 미설정"
+
+tier_result_call() { ( set -e; source "$LOADER"; run_readonly_json_role REVIEWER "$1" smoke-res "$SCHEMA" "$2" prompt "" ) > "$TMP/tier.log" 2>&1; }   # key out — label 은 고정
+for was in $TIER_SETTINGS null empty; do
+  reset_case; tier_set REVIEWER "$(tier_made "$was")"
+  ( source "$LOADER"; codex_app_invoke REVIEWER readonly res smoke-res "$SCHEMA" "$TMP/side/res.json" prompt ) > "$TMP/tier.log" 2>&1 && [ "$(state_of res)" = RESULT_READY ] && tier_age "$(rec res)" "$was" || { cat "$TMP/tier.log"; fail "TR7($was): 준비 실패"; }
+  result="$(jq -r .result_tmp "$(rec res)")"; cp "$(rec res)" "$TMP/tier-res.rec"; cp "$result" "$TMP/tier-res.out"
+  for now in $TIER_SETTINGS; do
+    tier_set REVIEWER "$now"
+    for key in res res-other; do
+      cp "$TMP/tier-res.rec" "$(rec res)"; cp "$TMP/tier-res.out" "$result"; out="$TMP/side/out-$now-$key.json"
+      if [ "$(tier_eff "$was")" = "$(tier_eff "$now")" ]; then
+        tier_result_call "$key" "$out" && [ "$(state_of res)" = CONSUMED ] && [ "$(jq -c . "$out")" = "$(jq -c . "$TMP/tier-res.out")" ] || { cat "$TMP/tier.log"; fail "TR7($was→$now, $key): 같은 유효 등급의 결과를 다시 쓰지 않음"; }
+      else
+        tier_result_call "$key" "$out" && fail "TR7($was→$now, $key): 다른 등급의 결과를 씀"
+        expect_fail "TR7($was→$now, $key)" "$TMP/tier.log" CODEX_TURN_RESULT_UNCONSUMED "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
+        cmp -s "$(rec res)" "$TMP/tier-res.rec" && cmp -s "$result" "$TMP/tier-res.out" && [ ! -e "$out" ] || fail "TR7($was→$now, $key): 이전 결과·기록이 바뀌었거나 결과가 넘어감"
+      fi
+      [ "$(turns)" -eq 1 ] && [ "$(spawns)" -eq 1 ] && [ "$(execs)" -eq 0 ] && [ ! -e "$(rec res-other)" ] || fail "TR7($was→$now, $key): 새 호출이 생김"
+    done
+  done
+done
+pass "TR7: 소비되지 않은 완료 결과 — 같은 key·같은 역할과 label 의 다른 key 모두 유효 등급이 같을 때만 쓰고, 다르면 CODEX_TURN_RESULT_UNCONSUMED(기록·결과 불변, turn 0회)"
+
+JOURNAL=.agent-work/worker-session.json
+tier_journal() { # ensure_feature_worker_session 한 번 — 저널이 없으면 만들고 있으면 대조한다
+  ( set -e
+    source "$LOADER"
+    SKILL_DIR="$TMP/repo/.claude/skills/feature"; WORKER_SCHEMA="$SKILL_DIR/schemas/worker-result.schema.json"
+    log() { echo "$*"; }; env_error() { echo "[ENV] $*" >&2; exit 1; }
+    stop_need_user() { echo "[STOP] $1 $2" >&2; exit 2; }; stop_need_docs() { exit 3; }
+    source "$SKILL_DIR/scripts/worker-invoke.sh"
+    ensure_feature_worker_session
+  ) > "$TMP/tier.log" 2>&1
+}
+tier_journal_away() { [ ! -e "$JOURNAL" ] || mv "$JOURNAL" "$TMP/tier-journal.old"; }
+reset_case
+for was in $TIER_SETTINGS null empty; do
+  tier_journal_away; tier_set WORKER "$(tier_made "$was")"
+  tier_journal && tier_age "$JOURNAL" "$was" || { cat "$TMP/tier.log"; fail "TR8($was): 저널 준비 실패"; }
+  before="$(cat "$JOURNAL")"
+  for now in $TIER_SETTINGS; do
+    tier_set WORKER "$now"; tier_journal; rc=$?
+    if [ "$(tier_eff "$was")" = "$(tier_eff "$now")" ]; then
+      [ "$rc" -eq 0 ] || { cat "$TMP/tier.log"; fail "TR8($was→$now): 같은 유효 등급의 저널에서 멈춤(rc=$rc)"; }
+    else
+      [ "$rc" -eq 2 ] || { cat "$TMP/tier.log"; fail "TR8($was→$now): 다른 등급의 저널로 이어 감(rc=$rc)"; }
+      expect_fail "TR8($was→$now)" "$TMP/tier.log" WORKER_SESSION_MISMATCH "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
+    fi
+    [ "$(cat "$JOURNAL")" = "$before" ] || fail "TR8($was→$now): 저널이 바뀜"
+  done
+done
+for kind in legacy_exec claude_native; do
+  case "$kind" in legacy_exec) set -- CODEX_BACKEND legacy_exec ;; claude_native) set -- CLAUDE_BACKEND native WORKER_MODEL claude-opus-5-5 WORKER_CLI "" ;; esac
+  tier_journal_away; tier_config "$@" WORKER_SERVICE_TIER fast
+  tier_journal && jq -e 'has("service_tier") | not' "$JOURNAL" >/dev/null || { cat "$TMP/tier.log"; fail "TR8($kind): App Server 가 아닌 워커의 저널에 등급이 있음"; }
+  tier_config "$@"; tier_journal || { cat "$TMP/tier.log"; fail "TR8($kind): 쓰이지 않는 등급의 변경이 저널을 막음"; }
+done
+[ "$(turns)" -eq 0 ] && [ "$(execs)" -eq 0 ] || fail "TR8: 모델 호출이 생김"
+tier_journal_away; cp "$TMP/tier-config.keep" "$CFG"
+pass "TR8: 워커 저널 — 유효 등급이 같을 때만 이어 가고, 다르면 WORKER_SESSION_MISMATCH(저널 불변), App Server 가 아닌 워커의 저널에는 등급이 없다"
 
 # ===== 종합: 이 스모크 전체에서 codex exec 는 한 번도 불리지 않았다(각 사례가 초기화하므로 사례별로 이미 확인) =====
 rm -rf "$TMP"

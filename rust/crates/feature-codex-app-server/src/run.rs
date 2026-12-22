@@ -218,6 +218,10 @@ fn server_args(rec: &JsValue) -> Vec<String> {
         "-c".into(),
         format!("model_reasoning_effort=\"{}\"", s("effort")),
     ];
+    if get(r, "service_tier").is_some() {
+        args.push("-c".into());
+        args.push(format!("service_tier=\"{}\"", s("service_tier")));
+    }
     if truthy(get(r, "disable_agents"))
         && let Some(JsValue::Array(items)) = get(r, "agents_policy_overrides")
     {
@@ -1402,10 +1406,11 @@ async fn body(
             .map_err(|e| e.message)?;
     }
     let th = if resume {
-        let p = common(
-            vec![("excludeTurns", JsValue::Bool(true))],
-            vec![("threadId", rec_thread.clone())],
-        );
+        let mut extra = vec![("excludeTurns", JsValue::Bool(true))];
+        if let Some(tier) = get(r, "service_tier") {
+            extra.push(("serviceTier", tier.clone()));
+        }
+        let p = common(extra, vec![("threadId", rec_thread.clone())]);
         cx.request("thread/resume", p, rpc_ms).await
     } else {
         let p = common(vec![("ephemeral", JsValue::Bool(false))], vec![]);
@@ -1454,7 +1459,7 @@ async fn body(
             )
             .await);
     }
-    let echo_vals = [
+    let mut echo_vals = vec![
         ("model", or_null(get(t, "model"))),
         ("model_provider", or_null(get(t, "modelProvider"))),
         ("reasoning_effort", or_null(get(t, "reasoningEffort"))),
@@ -1464,6 +1469,10 @@ async fn body(
         ("ephemeral", or_null(get(get(t, "thread"), "ephemeral"))),
         ("cli_version", or_null(get(get(t, "thread"), "cliVersion"))),
     ];
+    let answered_tier = or_null(get(t, "serviceTier"));
+    if !matches!(answered_tier, JsValue::Null) {
+        echo_vals.push(("service_tier", answered_tier));
+    }
     let e = |k: &str| {
         echo_vals
             .iter()
@@ -1507,6 +1516,14 @@ async fn body(
             s("effort")
         ));
     }
+    let requested_tier = get(r, "service_tier");
+    if requested_tier.is_some() && !same(Some(&e("service_tier")), requested_tier) {
+        mism.push(format!(
+            "serviceTier {}≠{}",
+            ts(&e("service_tier")),
+            s("service_tier")
+        ));
+    }
     let cwd_ok = matches!(e("cwd"), JsValue::String(ref c) if same_real(&c.to_utf8_lossy(), &s("project_root")));
     if !cwd_ok {
         mism.push(format!("cwd {}≠{}", ts(&e("cwd")), s("project_root")));
@@ -1514,7 +1531,7 @@ async fn body(
     if !matches!(e("ephemeral"), JsValue::Bool(false)) {
         mism.push(format!("ephemeral {}≠false", ts(&e("ephemeral"))));
     }
-    let echo = obj(echo_vals.to_vec());
+    let echo = obj(echo_vals.clone());
     cx.st
         .patch(vec![
             ("thread_id", Pv::V(JsValue::String(tid.clone()))),
@@ -1632,6 +1649,7 @@ async fn body(
         ("approvalPolicy", jstr("never")),
         ("model", or_null(get(r, "model"))),
         ("effort", or_null(get(r, "effort"))),
+        ("serviceTier", or_null(get(r, "service_tier"))),
         ("clientUserMessageId", or_null(get(r, "invocation_id"))),
     ];
     let mut log_params = params.clone();
@@ -1653,6 +1671,7 @@ async fn body(
             let src = match k {
                 "cwd" => "project_root",
                 "clientUserMessageId" => "invocation_id",
+                "serviceTier" => "service_tier",
                 "model" | "effort" => k,
                 _ => "",
             };
@@ -1663,7 +1682,13 @@ async fn body(
         }
         JsValue::Object(o)
     };
-    let optional = ["cwd", "model", "effort", "clientUserMessageId"];
+    let optional = [
+        "cwd",
+        "model",
+        "effort",
+        "serviceTier",
+        "clientUserMessageId",
+    ];
     let params = strip_undefined(params, &optional);
     let log_params = strip_undefined(log_params, &optional);
     cx.st

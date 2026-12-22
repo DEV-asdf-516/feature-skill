@@ -3,10 +3,11 @@
 # .claude/skills/feature/scripts/lib/state/delivery-record.sh
 # 전달 블록 기록 — 같은 실제 세션에 이미 실은 블록(kind·key·렌더링 바이트 sha)을 다시 싣지 않기 위한 최적화 상태.
 # scripts/lib/bootstrap.sh 가 정해진 순서로 source 한다 — 직접 실행하지 않는다.
-# 기록 형식(version 3): {version, calls:{label:{session_key, blocks:[{kind,key,sha}], withdrawn:[{kind,key}]}}, bases:{label: call|null},
+# 기록 형식(version 3): {version, calls:{label:{session_key, blocks:[{kind,key,sha}], withdrawn:[{kind,key}], issued, unit?}}, bases:{label: call|null},
 #   sessions:{key:{session_id, call, compaction, runtime_id, generation, blocks:[{kind,key,sha}], extras}}}
 # calls·bases 는 호출 전에(issue), sessions 는 세션 수용 뒤에만(accept) 쓴다. 다른 버전·읽을 수 없는 기록·자료형이 틀린 기록·없거나 바뀐 사본은 빈 계획(전문 전달)이다.
-# 어떤 게이트도 이 기록을 읽지 않는다. 사본은 $WORK_DIR/delivered/<sha12>.txt 에만 쓴다.
+# calls 의 순서는 발행 순서다. issued 는 그 label 을 발행한 횟수, unit 은 워커 호출의 unit id(없을 수 있다). 사슬 복구(chain_recovery_discarded_request)만 이 셋을 읽어
+#   버린 요청 뒤에 같은 unit 의 호출이 더 있었는지 본다 — 없거나 틀린 기록은 증명이 아니다. 그 밖의 어떤 게이트도 이 기록을 읽지 않는다. 사본은 $WORK_DIR/delivered/<sha12>.txt 에만 쓴다.
 # 누적 기록(calls 는 호출마다 는다)은 명령행 인자로 넘기지 않는다 — 단일 인자 크기 한도(Linux 128KB)에 걸려 jq 가 실행되지 않는다.
 # =============================================================
 DELIVERY_RECORD_VERSION=3
@@ -57,8 +58,8 @@ delivery_record_plan() { # record session-key generation|'' blocks-json → stdo
        extras:($e.extras // null)}' <<< "$blocks"
 }
 
-delivery_record_issue() { # record label session-key plan-json blocks-json → calls[label]·bases[label] 기록, 실은 블록의 사본
-  local record="$1" label="$2" key="$3" plan="$4" blocks="$5" current targets i text
+delivery_record_issue() { # record label session-key plan-json blocks-json [unit-id] → calls[label]·bases[label] 기록, 실은 블록의 사본
+  local record="$1" label="$2" key="$3" plan="$4" blocks="$5" unit="${6:-}" current targets i text
   current="$(jq -c --argjson v "$DELIVERY_RECORD_VERSION" "$DELIVERY_RECORD_VALID_JQ"' select(record_valid)' "$record" 2>/dev/null)" || current=""
   [ -n "$current" ] || current='{}'
   # 전문으로 실은 블록은 모두 사본을 (다시) 쓴다 — 사본이 없어 전문으로 실은 블록이 다음 호출에서 다시 생략될 수 있게. native 재실행 pass 는 발행 때 계획을 쓰므로 계획이 바뀌지 않는다
@@ -70,11 +71,12 @@ delivery_record_issue() { # record label session-key plan-json blocks-json → c
     delivery_copy_put "$text" > /dev/null || return 1
   done
   jq -c '[.[] | {kind, key, sha}]' <<< "$blocks" \
-    | jq --slurpfile cur <(printf '%s' "$current") --slurpfile p <(printf '%s' "$plan") --argjson v "$DELIVERY_RECORD_VERSION" --arg l "$label" --arg k "$key" '
+    | jq --slurpfile cur <(printf '%s' "$current") --slurpfile p <(printf '%s' "$plan") --argjson v "$DELIVERY_RECORD_VERSION" --arg l "$label" --arg k "$key" --arg u "$unit" '
         . as $b | $p[0] as $p
         | $cur[0] | .version = $v | .calls = (.calls // {}) | .bases = (.bases // {}) | .sessions = (.sessions // {})
+        | (.calls[$l] | if . == null then 0 else .issued // 1 end) as $issued | .calls |= del(.[$l])
         | .calls[$l] = {session_key:$k, blocks:[$b[] | select(. as $x | any($p.omit[]; .kind == $x.kind and .key == $x.key and .sha == $x.sha) | not)],
-                        withdrawn:$p.withdrawn}
+                        withdrawn:$p.withdrawn, issued:($issued + 1)} + (if $u == "" then {} else {unit:$u} end)
         | .bases[$l] = $p.base' > "$record.tmp" \
     && mv "$record.tmp" "$record"
 }

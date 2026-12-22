@@ -24,7 +24,7 @@
 3. 결과가 준비되면(`RESULT_READY`) **러너가 스스로 재개한다**(아래 "자동 재개"). 진행은 자동 재개가 소유한다 — 메인은 같은 `feature-run.sh` 명령을 다시 실행하지 않는다(hand-back·완료 알림을 본 뒤에도 같다). 재개 결과는 `[FEATURE-CONTINUATION]` 알림 또는 `[FEATURE-ENVELOPE v1]` envelope 으로 온다 — `NEXT_NATIVE` envelope 이 dispatch 안내를 담고 있으면 그 한 줄을 2번처럼 보낸다(이 문서를 다시 읽지 않는다). 보내지 말라는 envelope·그 밖의 종료면 envelope 의 다음 행동과 SKILL.md 의 표를 따른다.
    - 진행 상태를 보려면 읽기 전용 명령 `bash <skill_dir>/scripts/native-continuation.sh status --dir <worktree>/.agent-work/native-agent` 만 쓴다(러너를 띄우지 않는다). 같은 명령의 재실행은 알림이 수동 모드·감시자 시작 불가 또는 상실(`NATIVE_CONTINUATION_UNAVAILABLE`·`SUPERVISOR_LOST`)·dispatch 거부·소유 세션 종료(`OWNER_SESSION_GONE`)·대기 상한 초과(`NATIVE_WAIT_TIMEOUT`)를 알릴 때만 맞다. 재개 러너가 락을 쥐고 있을 때 재실행하면 러너가 거부하며 그 자동 재개 요청 id 와 위 상태 명령을 알린다(종료 코드는 그대로 1).
    - hand-back 텍스트는 결과의 근거가 아니다 — 러너가 읽는 것은 훅이 캡처한 원문뿐이다. 도구 호출 자체가 **오류·거부**로 돌아오면(다른 훅의 거부 포함) 다시 보내지 않고 바로 같은 명령을 재실행한다 — 러너가 그 호출의 거부 여부를 판정한다(아래 "dispatch 상태").
-4. 러너 출력에 `[주의] … 자동 재개 감시가 없는 실행` 이 있으면(`FEATURE_NATIVE_CONTINUATION=manual`·하위 루프 단독 실행) Agent 가 끝난 뒤 같은 `feature-run.sh` 명령을 재실행한다. 완료 알림은 쉬고 있는 메인 세션을 깨우지 않으므로(`pitfalls.md` 7절) 알림을 기다리지 않는다 — dispatch 와 같은 응답에서 요청 state 가 `RESULT_READY` 가 되기를 기다렸다 끝나는 대기 스크립트를 Bash 백그라운드로 띄우고, 그 종료로 다시 불렸을 때 재실행한다.
+4. 러너 출력에 `[주의] … 자동 재개 감시가 없는 실행` 이 있으면(`FEATURE_NATIVE_CONTINUATION=manual`·하위 루프 단독 실행) Agent 가 끝난 뒤 같은 `feature-run.sh` 명령을 재실행한다. 완료 알림은 쉬고 있는 메인 세션을 깨우지 않고 다음 사용자 메시지에 붙어 올 수 있으므로 알림을 기다리지 않는다 — dispatch 와 같은 응답에서 요청 state 가 `RESULT_READY` 가 되기를 기다렸다 끝나는 대기 스크립트를 Bash 백그라운드로 띄우고, 그 종료로 다시 불렸을 때 재실행한다.
 
 - **재실행 pass 의 전달 결정**: 워커·리뷰어의 블록 생략 계획(전달 기록 — `scripts/lib/state/delivery-record.sh`)은 요청을 발행할 때 한 번만 정하고 요청 pre-state 에 저장한다(워커 `delivery`, 리뷰어 `delivery_plan`). 재실행 pass 는 그 값으로 발행 때와 같은 payload 를 만들고 기록·사본을 다시 보지 않는다 — 그 사이 기록이나 사본이 사라져도 같다. 발행 기록이 없는 블록은 수용 때 세션 항목에 올리지 않는다. 저장된 계획이 없는 리뷰어 요청은 호출 전 상태 없음으로 멈춘다(payload 지문 대조 `NATIVE_PROMPT_HASH_MISMATCH` 는 그대로다).
 
@@ -129,6 +129,8 @@ Claude Code 는 세션을 시작할 때 `.claude/agents/` 의 정의를 읽는�
 `NATIVE_STALE_REQUEST` 의 "스킬이 바뀌었다"는 프로젝트 사본의 파일이 바뀐 경우다. 공용 런타임의 버전은 바뀌지 않으므로 `feature-skill update` 나 `rollback` 이 대기 중인 요청을 낡게 만들지 않는다.
 
 복구는 사용자가 정한다(`NATIVE_DISPATCH_DENIED` 의 재시도는 `redispatch` — 위 절). 요청을 버리고 같은 호출 지점에서 새 요청을 받으려면, 사용자 승인 뒤 **피처 worktree 루트에서** `bash <skill_dir>/scripts/native-agent-bridge.sh discard <request_id>` 를 실행한다 — 작업 트리가 요청의 호출 전 tree 와 같을 때만 치운다. Agent 가 남긴 변경이 있으면 거부하므로, 변경을 유지할지 되돌릴지 사용자가 먼저 정한다(자동 원복 없음).
+
+`discard` 는 요청 파일에 버리기 전 state(`abandoned_from_state`)를, `DISPATCHING`·`DISPATCHED` 였으면 실행 여부 판정(`abandoned_dispatch_evidence` — `verdict` 는 `DENIED`·`EXECUTED`·`UNKNOWN`)도 남긴다. 나중의 사슬 복구는 이 기록으로 버린 시도가 끝났는지 판정한다. 보낸 적 없는 요청(`PREPARED`), 거부가 확인된 요청, 결과 캡처 파일이 있는 요청만 끝난 것으로 본다. 그 밖의 요청은 아직 돌 수 있으므로 복구 계획이 막힌다(`references/exit-states-resume.md` 의 `UNIT_CHECKPOINT_CHAIN_STALE`). 버린 요청은 완료나 PASS 의 근거가 아니다. `requests/`·`abandoned/`·`worker-delivered.json` 을 고치거나 치우지 않는다.
 
 ## 경고 `NATIVE_ORIGIN_CHANGED` (중단 아님)
 

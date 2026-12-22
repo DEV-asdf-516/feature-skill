@@ -156,25 +156,59 @@ chain_recovery_check_ignored_copy() { # preservation directory, canonical plan
   [ "$expected" = "$actual" ]
 }
 
+# Why no plan can be made. Evidence names worktree-relative records only.
+chain_recovery_blocked() { # reason, unit or '', attempt tag or '', record paths...
+  local reason="$1" unit="$2" attempt="$3"
+  shift 3
+  jq -ncS --arg r "$reason" --arg u "$unit" --arg a "$attempt" \
+    '{unit:(if $u == "" then null else $u end), attempt:(if $a == "" then null else $a end), reason:$r, evidence:$ARGS.positional}' --args "$@"
+}
+
+chain_recovery_blocked_text() { # blocked object
+  jq -r '"사슬 복구 계획을 만들 수 없음: \(.reason) — unit \(.unit // "없음"), 시도 \(.attempt // "없음"), 확인할 근거: \(if (.evidence | length) == 0 then "없음" else .evidence | join(", ") end)"' <<< "$1"
+}
+
+# A request or question that is still open owns the next step of the feature.
+chain_recovery_blocked_by_open_work() { # prints the blocked object, or returns 1 when nothing is open
+  local pending="$WORK_DIR/native-agent/pending.json" unit='' attempt='' request=''
+  if [ -e "$pending" ] || [ -L "$pending" ]; then
+    if native_worker_pending; then
+      unit="$(native_worker_pending_scope)"; attempt="$(native_worker_pending_tag)"
+      unit_ids | grep -qxF -- "$unit" || unit=''
+      [[ -n "$unit" && "$attempt" =~ ^(worker|test-fix-[0-9]+)$ ]] || attempt=''
+    fi
+    request="$(native_pending_field '.request_id | strings | select(test("^[A-Za-z0-9_-]+$"))')" || request=''
+    [ -z "$request" ] || request="$WORK_DIR/native-agent/requests/$request.json"
+    chain_recovery_blocked REQUEST_PENDING "$unit" "$attempt" "$pending" ${request:+"$request"}
+  elif doc_gap_pending; then
+    chain_recovery_blocked QUESTION_PENDING "$(doc_gap_field '.unit_id // ""')" '' "$DOC_GAP_RESUME"
+  else
+    return 1
+  fi
+}
+
 # Plan a recovery against the already accepted, locked implementation contract.
 # The old approval of a contract change is NOT an approval to consume this plan.
 # A "revalidate" entry is only a candidate; it cannot certify a future result.
+# 0: plan / 1: blocked object (chain_recovery_blocked) / 2: nothing to recover, no output
 chain_recovery_plan() {
-  local id ids tree idx binding feature repo head mode evidence affected=0 later=0
+  local id ids tree idx binding feature repo head mode evidence affected=0 later=0 blocked='' ud
   local units='[]' prior_done ignored paths text_sha marker
-  [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$FEATURE_SCOPE_LOCK" ] || return 1
-  ids="$(unit_ids)" && [ -n "$ids" ] || return 1
-  repo="$(pwd -P)" && head="$(git rev-parse --verify HEAD)" || return 1
+  if ! { [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$FEATURE_SCOPE_LOCK" ] && ids="$(unit_ids)" && [ -n "$ids" ]; }; then
+    chain_recovery_blocked STATE_UNREADABLE '' '' "$UNITS_MANIFEST_LOCK" "$FEATURE_SCOPE_LOCK"; return 1
+  fi
   feature="${CONTRACT_FEATURE_ID:-${FEATURE_ID:-}}"
-  [ -n "$feature" ] || return 1
-  binding="$(chain_recovery_contract_binding)" || return 1
-  tree="$(snapshot_worktree_tree chain-recovery-plan)" && idx="$(compute_index_fingerprint)" || return 1
+  if ! { repo="$(pwd -P)" && head="$(git rev-parse --verify HEAD)" && [ -n "$feature" ] &&
+      binding="$(chain_recovery_contract_binding)" &&
+      tree="$(snapshot_worktree_tree chain-recovery-plan)" && idx="$(compute_index_fingerprint)"; }; then
+    chain_recovery_blocked STATE_UNREADABLE '' ''; return 1
+  fi
   for id in $ids; do
-    [[ "$id" =~ ^[0-9]+-[a-z0-9][a-z0-9-]*$ ]] || return 1
-    evidence=''; prior_done=''; text_sha=''
+    [[ "$id" =~ ^[0-9]+-[a-z0-9][a-z0-9-]*$ ]] || { chain_recovery_blocked STATE_UNREADABLE '' '' "$UNITS_MANIFEST_LOCK"; return 1; }
+    evidence=''; prior_done=''; text_sha=''; ud="$WORK_DIR/units/$id"
     if [ -f "$WORK_DIR/units/$id/done.json" ]; then
-      evidence="$(chain_recovery_done_evidence "$id")" || return 1
-      prior_done="$(sha256_stdin < "$WORK_DIR/units/$id/done.json")" || return 1
+      evidence="$(chain_recovery_done_evidence "$id")" && prior_done="$(sha256_stdin < "$ud/done.json")" ||
+        { chain_recovery_blocked COMPLETION_EVIDENCE_INVALID "$id" '' "$ud/done.json"; return 1; }
       if unit_done_valid "$id"; then
         if [ "$affected" = 0 ]; then mode=preserve; else mode=revalidate; later=1; fi
       else
@@ -182,27 +216,35 @@ chain_recovery_plan() {
         mode=rerun; affected=1
         marker="$WORK_DIR/units/$id/reverify.json"
         if [ -f "$marker" ] && [ ! -L "$marker" ] && [ ! -f "$WORK_DIR/units/$id/worker-rerun-owed.json" ]; then
-          text_sha="$(sha256_stdin < "$marker")" || return 1
+          text_sha="$(sha256_stdin < "$marker")" || { chain_recovery_blocked STATE_UNREADABLE "$id" '' "$marker"; return 1; }
         fi
       fi
     elif [ -e "$WORK_DIR/units/$id/done.json" ] || [ -L "$WORK_DIR/units/$id/done.json" ]; then
-      return 1
+      chain_recovery_blocked COMPLETION_EVIDENCE_INVALID "$id" '' "$ud/done.json"; return 1
     elif [ -f "$WORK_DIR/units/$id/before.tree" ]; then
       # A known partial attempt is carried forward in the worktree. Do not
       # consume its previous result as a new contract's implementation.
-      evidence="$(chain_recovery_wip_evidence "$id")" || return 1
+      # Whether anything has to be recovered is known only after the last unit.
+      if ! evidence="$(chain_recovery_wip_evidence "$id")"; then
+        blocked="${blocked:-$evidence}"
+      elif [ -f "$ud/worker-before.tree" ] && [ ! -f "$ud/worker-after.tree" ] && [ "$(cat "$ud/worker-before.tree")" != "$tree" ]; then
+        blocked="${blocked:-$(chain_recovery_blocked WORKTREE_CHANGED "$id" worker "$ud/worker-before.tree")}"
+      fi
       mode=resume; affected=1
     else
       mode=continue; affected=1
     fi
     units="$(jq -c --arg id "$id" --arg mode "$mode" --arg evidence "$evidence" --arg done "$prior_done" --arg text_sha "$text_sha" \
-      '. + [{id:$id, action:$mode, prior_evidence:(if $evidence == "" then null else $evidence end), prior_done:(if $done == "" then null else $done end), text_approval:(if $text_sha == "" then null else $text_sha end)}]' <<< "$units")" || return 1
+      '. + [{id:$id, action:$mode, prior_evidence:(if $evidence == "" then null else $evidence end), prior_done:(if $done == "" then null else $done end), text_approval:(if $text_sha == "" then null else $text_sha end)}]' <<< "$units")" || { chain_recovery_blocked STATE_UNREADABLE "$id" '' "$ud"; return 1; }
   done
   [ "$affected" = 1 ] && [ "$later" = 1 ] || return 2
-  paths="$(chain_recovery_ignored_paths)" && ignored="$(chain_recovery_ignored_manifest "$paths")" || return 1
-  [ "$binding" = "$(chain_recovery_contract_binding)" ] &&
-    [ "$idx" = "$(compute_index_fingerprint)" ] &&
-    [ "$tree" = "$(snapshot_worktree_tree chain-recovery-plan)" ] || return 1
+  ! chain_recovery_blocked_by_open_work || return 1
+  [ -z "$blocked" ] || { printf '%s\n' "$blocked"; return 1; }
+  paths="$(chain_recovery_ignored_paths)" && ignored="$(chain_recovery_ignored_manifest "$paths")" ||
+    { chain_recovery_blocked STATE_UNREADABLE '' '' "$UNITS_MANIFEST_LOCK"; return 1; }
+  [ "$tree" = "$(snapshot_worktree_tree chain-recovery-plan)" ] || { chain_recovery_blocked WORKTREE_CHANGED '' ''; return 1; }
+  [ "$binding" = "$(chain_recovery_contract_binding)" ] && [ "$idx" = "$(compute_index_fingerprint)" ] ||
+    { chain_recovery_blocked STATE_UNREADABLE '' '' "$CONTRACT_FILE" "$CONTRACT_STATE"; return 1; }
   jq -ncS --arg feature "$feature" --arg repo "$repo" --arg head "$head" \
     --arg tree "$tree" --arg idx "$idx" --arg binding "$binding" --argjson units "$units" --argjson ignored "$ignored" \
     '{version:1, feature:$feature, worktree:$repo, head:$head, tree:$tree, index:$idx, contract_binding:$binding, units:$units,
@@ -2315,32 +2357,153 @@ chain_recovery_catch_up() { # already valid completed unit
   chain_recovery_progress_record "$id"
 }
 
+# A worker request ends as ABANDONED through discard or an approved contract
+# change. Prove that the request of the unit's last worker call is that one, has
+# ended and left nothing behind. Whether the current tree still equals the tree
+# before the call, and whether a request is open, is judged by the plan: earlier
+# units legitimately change the tree before the turn of this unit comes.
+chain_recovery_discarded_request() { # unit → stdout: request ID / 1 blocked object
+  local id="$1" ud="$WORK_DIR/units/$1" nd="$WORK_DIR/native-agent" record="$WORK_DIR/worker-delivered.json" slot="WORKER|$1|worker"
+  local f filter rid candidates='' order label place best=0 chosen='' chosen_label='' unrecorded='' pointer request fields line
+  local verdict pre_tree before_tree ended key root path before start violations same_label=0
+  before="$ud/worker-before.tree"
+  for f in "$nd" "$nd/abandoned" "$nd/requests" "$record"; do
+    [ ! -L "$f" ] || { chain_recovery_blocked STATE_UNREADABLE "$id" worker "$f"; return 1; }
+  done
+  # Collect from both sides, so that a damaged pointer or request is reported
+  # as damaged instead of looking like a missing discard.
+  for f in "$nd"/abandoned/*.pending.json "$nd"/requests/*.json; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rid="${f##*/}"
+    case "$f" in
+      "$nd"/abandoned/*) rid="${rid%.pending.json}"; filter='.slot == $s';;
+      *) rid="${rid%.json}"; filter='.slot == $s and .state == "ABANDONED"';;
+    esac
+    jq -es --arg s "$slot" "length == 1 and (.[0] | $filter)" "$f" >/dev/null 2>&1 || continue
+    grep -qxF -- "$rid" <<< "$candidates" || candidates="$candidates$rid"$'\n'
+  done
+  [ -n "$candidates" ] || { chain_recovery_blocked DISCARD_RECORD_MISSING "$id" worker "$before" "$nd/abandoned"; return 1; }
+  order="$(jq -r '.calls | keys_unsorted[]' "$record" 2>/dev/null)" || order=''
+  while IFS= read -r rid; do
+    [ -n "$rid" ] || continue
+    label="$(jq -r '.label | strings' "$nd/requests/$rid.json" 2>/dev/null)" || label=''
+    place="$(grep -nxF -- "$label" <<< "$order" | cut -d: -f1)"; place="${place:-0}"
+    if [ "$place" = 0 ]; then unrecorded="$unrecorded$rid $label"$'\n'
+    elif [ "$place" -gt "$best" ]; then same_label=0; best="$place"; chosen="$rid"; chosen_label="$label"
+    elif [ "$place" = "$best" ]; then same_label=1
+    fi
+  done <<< "$candidates"
+  # A request missing from the call record may be the newer one, and its label
+  # says nothing about the order (the clock may have moved back). An older
+  # recorded discard must not vouch for it, so the unrecorded one is judged and
+  # ends in a block.
+  read -r rid label <<< "$unrecorded" || true
+  if [ -n "$rid" ]; then chosen="$rid"; chosen_label="$label"; fi
+  rid="$chosen"; pointer="$nd/abandoned/$rid.pending.json"; request="$nd/requests/$rid.json"
+  for f in "$pointer" "$request"; do
+    if [ ! -e "$f" ] && [ ! -L "$f" ]; then chain_recovery_blocked DISCARD_RECORD_MISSING "$id" worker "$f"; return 1; fi
+    if [ -L "$f" ] || [ ! -f "$f" ]; then chain_recovery_blocked STATE_UNREADABLE "$id" worker "$f"; return 1; fi
+  done
+  fields="$(jq -rn --slurpfile p "$pointer" --slurpfile r "$request" --arg id "$rid" --arg s "$slot" --arg feature "${CONTRACT_FEATURE_ID:-${FEATURE_ID:-}}" '
+    if ($p | length) != 1 or ($r | length) != 1 or ($p[0] | type) != "object" or ($r[0] | type) != "object" then error("not one record") else . end
+    | $p[0] as $p | $r[0] as $r
+    | if $p.request_id == $id and $r.request_id == $id and $p.role == "WORKER" and $r.role == "WORKER" and $p.slot == $s and $r.slot == $s
+        and ($r.request_path | type) == "string" and $p.request_path == $r.request_path and $r.backend == "claude_native" and $r.state == "ABANDONED"
+        and (($r.feature_id // "") as $f | $f == "" or $f == $feature)
+        and ($r.label | type == "string" and test("^worker-[0-9]{8}-[0-9]{6}$"))
+      then "MATCH", $r.label, ($r.pre_tree | tostring), ($r.pre_state | if type == "object" then .before_tree else null end | tostring),
+        ($r.abandoned_from_state == "PREPARED" or ($r.abandoned_dispatch_evidence | type == "object" and .verdict == "DENIED")),
+        ($r.session_key | tostring), ($r.worktree_root | tostring), $r.request_path
+      else "MISMATCH" end' 2>/dev/null)" || { chain_recovery_blocked STATE_UNREADABLE "$id" worker "$pointer" "$request"; return 1; }
+  { IFS= read -r verdict; IFS= read -r label; IFS= read -r pre_tree; IFS= read -r before_tree; IFS= read -r ended; IFS= read -r key; IFS= read -r root; IFS= read -r path; } <<< "$fields" || true
+  if [ "$verdict" != MATCH ] || [ "$(cd "$root" 2>/dev/null && pwd -P)" != "$(pwd -P)" ] ||
+     [ "${path##*/}" != "$rid.json" ] || [ "$(cd "${path%/*}" 2>/dev/null && pwd -P)" != "$(cd "$nd/requests" && pwd -P)" ]; then
+    chain_recovery_blocked DISCARD_RECORD_MISMATCH "$id" worker "$pointer" "$request"; return 1
+  fi
+  if [ -e "$ud/worker-result.json" ] || [ -L "$ud/worker-result.json" ]; then
+    chain_recovery_blocked DISCARD_RECORD_MISMATCH "$id" worker "$ud/worker-result.json" "$request"; return 1
+  fi
+  start="$(cat "$ud/before.tree")"
+  if ! [[ "$pre_tree" =~ ^[0-9a-f]{40,64}$ ]] || [ "$before_tree" != "$pre_tree" ] || [ "$(cat "$before")" != "$pre_tree" ] ||
+     ! git cat-file -e "$pre_tree^{tree}" 2>/dev/null || ! git cat-file -e "$start^{tree}" 2>/dev/null; then
+    chain_recovery_blocked TREE_MISMATCH "$id" worker "$before" "$request" "$ud/before.tree"; return 1
+  fi
+  if [ "$start" != "$pre_tree" ]; then
+    [ -f "$ud/scope.json" ] && [ ! -L "$ud/scope.json" ] && feature_scope_valid_file "$ud/scope.json" &&
+      line="$(read_worker_baseline_tree)" &&
+      violations="$(SCOPE_MANIFEST_OVERRIDE="$ud/scope.json" feature_scope_violations "$start" "$pre_tree" "$line")" ||
+      { chain_recovery_blocked STATE_UNREADABLE "$id" worker "$ud/scope.json"; return 1; }
+    [ -z "$violations" ] || { chain_recovery_blocked TREE_MISMATCH "$id" worker "$ud/before.tree" "$before" "$ud/scope.json"; return 1; }
+  fi
+  f="$nd/results/$rid.capture.json"
+  if [ "$ended" != true ] && { [ ! -f "$f" ] || [ -L "$f" ]; }; then
+    chain_recovery_blocked REQUEST_MAY_BE_RUNNING "$id" worker "$request" "$f"; return 1
+  fi
+  verdict="$(jq -rs --argjson v "$DELIVERY_RECORD_VERSION" --arg l "$label" --arg k "$key" --arg u "$id" "$DELIVERY_RECORD_VALID_JQ"'
+    if length != 1 or (.[0] | record_valid | not) then "MISSING" else
+      (.[0].calls // {}) as $c | ($c | keys_unsorted) as $order | ($order | index($l)) as $i
+      | if $i == null or $c[$l].session_key != $k then "MISSING"
+        elif ($c[$l] | if has("issued") then .issued else 1 end) != 1 or any($order[$i + 1:][]; $c[.] | (has("unit") | not) or .unit == $u) then "LATER"
+        elif ($c[$l] | has("unit") and .unit != $u) then "MISMATCH" else "LAST" end end' "$record" 2>/dev/null)" || verdict=MISSING
+  [ "$verdict" != LAST ] || [ "$same_label" = 0 ] || verdict=LATER
+  case "$verdict" in
+    LAST) printf '%s' "$rid";;
+    LATER) chain_recovery_blocked LATER_ATTEMPT "$id" worker "$record" "$request"; return 1;;
+    MISMATCH) chain_recovery_blocked DISCARD_RECORD_MISMATCH "$id" worker "$record" "$request"; return 1;;
+    *) chain_recovery_blocked CALL_RECORD_MISSING "$id" worker "$record" "$request"; return 1;;
+  esac
+}
+
 # Only terminal attempts may be retired. A before-tree with no after-tree is an
-# uncertain outcome and cannot be turned into a fresh request automatically.
-chain_recovery_wip_evidence() { # id
-  local dir="$WORK_DIR/units/$1" f tag digest found=0
-  [ -f "$dir/before.tree" ] && [ ! -L "$dir" ] && [ ! -L "$dir/before.tree" ] || return 1
-  ( set -o pipefail
-    {
-      digest="$(sha256_stdin < "$dir/before.tree")" || exit 1
-      printf '%s\0' "$digest"
-      for f in "$dir"/worker-before.tree "$dir"/test-fix-*-before.tree; do
-        [ ! -L "$f" ] || exit 1
-        [ -e "$f" ] || continue
-        [ -f "$f" ] || exit 1
-        tag="${f%-before.tree}"
-        [ -f "$tag-after.tree" ] && [ ! -L "$tag-after.tree" ] || exit 1
-        [ ! -L "$tag-result.json" ] || exit 1
-        printf '%s\0' "${tag##*/}"
-        for f in "$tag-before.tree" "$tag-after.tree" "$tag-result.json"; do
-          if [ -f "$f" ]; then digest="$(sha256_stdin < "$f")" || exit 1; else digest=missing; fi
-          printf '%s\0' "$digest"
-        done
-        found=1
-      done
-      [ "$found" = 1 ] || exit 1
-    } | sha256_stdin
-  )
+# uncertain outcome, unless the records prove that this very worker request was
+# discarded. A test-fix attempt has no such proof.
+chain_recovery_wip_evidence() { # id → stdout: digest / 1 blocked object
+  local id="$1" dir="$WORK_DIR/units/$1" f tag name digest rid nd="$WORK_DIR/native-agent"
+  local parts=() files=()
+  [ -f "$dir/before.tree" ] && [ ! -L "$dir" ] && [ ! -L "$dir/before.tree" ] && digest="$(sha256_stdin < "$dir/before.tree")" ||
+    { chain_recovery_blocked STATE_UNREADABLE "$id" '' "$dir/before.tree"; return 1; }
+  parts=("$digest")
+  for f in "$dir"/worker-before.tree "$dir"/test-fix-*-before.tree; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    tag="${f%-before.tree}"; name="${tag##*/}"
+    for f in "$tag-before.tree" "$tag-after.tree" "$tag-result.json"; do
+      if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then chain_recovery_blocked STATE_UNREADABLE "$id" "$name" "$f"; return 1; fi
+    done
+    if [ -f "$tag-after.tree" ]; then
+      parts+=("$name"); files=("$tag-before.tree" "$tag-after.tree" "$tag-result.json")
+    elif [ "$name" = worker ]; then
+      rid="$(chain_recovery_discarded_request "$id")" || { printf '%s\n' "$rid"; return 1; }
+      parts+=(discarded-worker); files=("$tag-before.tree" "$nd/abandoned/$rid.pending.json" "$nd/requests/$rid.json")
+    else
+      chain_recovery_blocked TEST_FIX_UNFINISHED "$id" "$name" "$tag-before.tree" "$tag-after.tree"; return 1
+    fi
+    for f in "${files[@]}"; do
+      digest=missing
+      [ ! -f "$f" ] || digest="$(sha256_stdin < "$f")" || { chain_recovery_blocked STATE_UNREADABLE "$id" "$name" "$f"; return 1; }
+      parts+=("$digest")
+    done
+  done
+  [ "${#parts[@]}" -gt 1 ] || { chain_recovery_blocked DISCARD_RECORD_MISSING "$id" '' "$dir/before.tree" "$dir/worker-before.tree"; return 1; }
+  printf '%s\0' "${parts[@]}" | sha256_stdin
+}
+
+# Only the plain first request of this recovery's attempt may be issued again.
+# An accepted result, an answered question or the extra attempt after a late
+# failure keeps its own rules, even when its request was discarded.
+chain_recovery_retire_discarded_worker() { # unit, after chain_recovery_wip_evidence and the current tree were checked
+  local id="$1" ud="$WORK_DIR/units/$1" dest rid f
+  dest="$(chain_recovery_result_dir)/results/$id"
+  [ ! -L "$dest" ] && chain_recovery_attempt_phase "$id" attempt.ready || return 1
+  for f in "$dest"/accepted-* "$dest/late.json" "$dest/late.ready" "$ud"/test-fix-*-before.tree "$ud"/test-fix-*-after.tree "$ud"/test-fix-*-result.json; do
+    [ ! -e "$f" ] && [ ! -L "$f" ] || return 1
+  done
+  ! chain_recovery_open_worker_gap "$id" || return 1
+  rid="$(chain_recovery_discarded_request "$id")" &&
+    jq -e '(.pre_state.answered_gap_binding // "") == ""' "$WORK_DIR/native-agent/requests/$rid.json" >/dev/null || return 1
+  dest="$dest/discarded"
+  [ ! -L "$dest" ] && [ ! -L "$dest/$rid" ] && mkdir -p "$dest/$rid" || return 1
+  dest="$dest/$rid/worker-before.tree"
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] && mv "$ud/worker-before.tree" "$dest"
 }
 
 chain_recovery_status() { # read-only, also used by --contract-impact

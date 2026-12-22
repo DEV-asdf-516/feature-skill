@@ -15,6 +15,8 @@
 #   S4. 템플릿 — 작업 트리의 config.sh 를 바꿔도 템플릿·reset 은 HEAD 의 것을 쓴다. git 저장소가 아니면 reset 이 실패하고 호출한 셸을 끝내며 파일은 그대로다
 #   S5. 부작용 — 모든 사례가 끝난 뒤, 설정 파일의 상대 경로 파일이 실행 위치·저장소 루트·호출 위치·설정 위치 어디에도 없다
 #   S7. reset 은 템플릿 뒤에 BASELINE_CHECK="0" 을 넣는다 — 작업 트리 템플릿의 기본값(1)을 HEAD 로 둔 저장소에서도 픽스처는 0 이다(S3·S4·S6 의 기대값도 이 한 줄만 다르다)
+#   S8. 복사 검사 — 스킬 폴더를 통째로 복사하는 tests/*.sh 는 같은 문장이나 바로 다음 문장에서 reset(또는 config.sh 전체 덮어쓰기)을 한다. 빠뜨린 파일은 이름과 줄이 나온다
+#   S9. 사용자 config.sh 에 알림 토픽과 명령 치환이 있어도 smoke-contract-change·-txn·native-pipeline 의 준비 구간이 만든 사본에는 그 줄이 없고 명령도 실행되지 않는다
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -152,3 +154,59 @@ bash -c 'source "$1/tests/config-fixture.sh" && config_fixture_reset "$2"' _ "$R
 [ "$(values "$TMP/s7.cfg" BASELINE_CHECK)" = BASELINE_CHECK=0 ] && [ "$(grep -c '^BASELINE_CHECK=' "$TMP/s7.cfg")" = 1 ] \
   || fail "S7: 기본값 1 템플릿에서 reset 한 픽스처가 BASELINE_CHECK=0 한 줄이 아님: $(grep -n 'BASELINE_CHECK' "$TMP/s7.cfg")"
 pass "S7: 템플릿 기본값이 1 이어도 reset 픽스처는 BASELINE_CHECK=0 으로 고정"
+
+# ===== S8 =====
+unreset_copies() { # tests 디렉터리 → 작업 트리의 스킬을 복사하고 설정을 바꾸지 않은 문장(파일:줄)
+  python3 - "$1" <<'PY'
+import glob, os, re, sys
+COPY = re.compile(r'(?:^|&&|\|\||[;({]|\bdo\b|\bthen\b)\s*(?:cp\s+(?:-\w+\s+)*-\w*[RraA]\w*|rsync\s+-\S+|ditto)\s+"?([^\s"]+)')
+SKILL = re.compile(r'\.claude/skills/feature/?$')
+TREE = re.compile(r'^\$\{?(?:PROJECT_SRC|ROOT|SOURCE_ROOT|root)\}?/\.claude(?:/skills)?/?\.?$')
+ASSIGN = re.compile(r'^\s*(?:local\s+|export\s+)?(\w+)="?[^\s]*\.claude/skills/feature"?(?:\s|;|$)')
+RESET = re.compile(r'config_fixture_reset|> *"[^"]*/config\.sh"')
+for path in sorted(glob.glob(os.path.join(sys.argv[1], '*.sh'))):
+    # 유료 회귀는 사용자 설정으로 돈다(config-fixture.sh 머리말)
+    if re.fullmatch(r'(validator|reviewer|worker)-regression\.sh', os.path.basename(path)): continue
+    text = open(path, encoding='utf-8').read()
+    statements, start, buf = [], 0, ''
+    for n, line in enumerate(text.split('\n'), 1):
+        if not buf:
+            if not line.strip() or line.lstrip().startswith('#'): continue
+            start = n
+        if line.endswith('\\'): buf += line[:-1] + ' '; continue
+        statements.append((start, buf + line)); buf = ''
+    names = {m.group(1) for _, s in statements for m in [ASSIGN.match(s)] if m} | {'SKILL_SRC'}
+    for i, (n, s) in enumerate(statements):
+        sources = [m.group(1) for m in COPY.finditer(s)]
+        hit = any((SKILL.search(x) and not x.startswith('$TMP/')) or TREE.match(x) or x.strip('${}/.') in names for x in sources)
+        near = s + '\n' + (statements[i + 1][1] if i + 1 < len(statements) else '')
+        if hit and not RESET.search(near): print(f'{os.path.basename(path)}:{n}')
+    if 'copytree(' in text and not RESET.search(text): print(f'{os.path.basename(path)}:copytree')
+PY
+}
+found="$(unreset_copies "$PROJECT_SRC/tests")" || fail "S8: 복사 검사를 실행하지 못함"
+[ -z "$found" ] || fail "S8: 스킬을 복사하고 config_fixture_reset 을 부르지 않는 곳: $(tr '\n' ' ' <<< "$found")"
+S8="$TMP/s8"; mkdir -p "$S8"
+printf '%s\n' 'SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"' 'cp -R "$SKILL_SRC" "$P/.claude/skills/feature" || fail "복사 실패"' 'CFG="$P/config"' 'config_fixture_reset "$CFG"' > "$S8/smoke-no-reset.sh"
+printf '%s\n' 'SRC2="$PROJECT_SRC/.claude/skills/feature"' 'mkdir -p "$P" && cp -a "$SRC2" "$P/x"' 'echo next' > "$S8/smoke-other-name.sh"
+printf '%s\n' 'cp -R "$PROJECT_SRC/.claude" "$P/.claude"' > "$S8/smoke-whole-tree.sh"
+printf '%s\n' 'cp -R "$PROJECT_SRC/.claude/skills/feature" "$P/x" \' '  && config_fixture_reset "$P/x/config.sh"' 'cp -R "$SKILL_SRC" "$P/y"' 'config_fixture_reset "$P/y/config.sh"' > "$S8/smoke-reset.sh"
+[ "$(unreset_copies "$S8" | paste -sd' ' -)" = 'smoke-no-reset.sh:2 smoke-other-name.sh:2 smoke-whole-tree.sh:1' ] || fail "S8: reset 이 없는 사본만 이름을 대지 않음: $(unreset_copies "$S8")"
+pass "S8: 스킬을 복사하는 tests/*.sh 는 모두 설정을 바꾸고, 빠뜨린 파일은 이름이 나온다"
+
+# ===== S9 =====
+REPO9="$TMP/repo9"; SK9="$REPO9/.claude/skills/feature"; USER9="$TMP/s9-user-ran"
+mkdir -p "$REPO9/tests" "$SK9/scripts/lib" "$REPO9/.claude/hooks"
+cp "$PROJECT_SRC"/tests/{config-fixture,contract-fixture,case-select}.sh "$REPO9/tests/" && cp "$PROJECT_SRC/.claude/skills/feature/scripts/lib/runtime.sh" "$SK9/scripts/lib/" \
+  && cp "$PROJECT_SRC/.claude/hooks/feature_native_agent.sh" "$REPO9/.claude/hooks/" && cp "$TMP/template.cfg" "$SK9/config.sh" || fail "S9: 저장소 준비 실패"
+(cd "$REPO9" && git init -q -b main && git add -Af && git -c user.email=smoke@test -c user.name=smoke commit -qm template) || fail "S9: 커밋 실패"
+{ cat "$TMP/template.cfg"; printf '%s\n' 'NTFY_TOPIC="s9-user-topic"' "  TEST_CMD=\"\$(printf s9-user >> '$USER9')\"" "printf s9-user >> '$USER9'"; } > "$SK9/config.sh"
+for name in smoke-contract-change smoke-contract-change-txn smoke-native-pipeline; do
+  end="$(grep -n 'rm -f "$CFG.bak"' "$PROJECT_SRC/tests/$name.sh" | head -1 | cut -d: -f1)"; [ -n "$end" ] || fail "S9: $name 의 준비 구간을 찾지 못함"
+  { head -n "$end" "$PROJECT_SRC/tests/$name.sh"; printf '%s\n' 'cp "$CFG" "$S9_OUT"'; } > "$REPO9/tests/$name.sh"
+  (cd "$TMP/caller" && S9_OUT="$TMP/s9-$name.cfg" bash "$REPO9/tests/$name.sh") > "$TMP/s9.log" 2>&1 && [ -s "$TMP/s9-$name.cfg" ] || fail "S9: $name 의 준비 구간 실패: $(cat "$TMP/s9.log")"
+  ! grep -q s9-user "$TMP/s9-$name.cfg" || fail "S9: $name 의 사본에 사용자 줄이 남음: $(grep s9-user "$TMP/s9-$name.cfg")"
+  [ "$(values "$TMP/s9-$name.cfg" NTFY_TOPIC)" = NTFY_TOPIC= ] || fail "S9: $name 의 사본에 알림 토픽이 있음"
+  [ ! -e "$USER9" ] || fail "S9: $name 에서 사용자 명령이 실행됨"
+done
+pass "S9: 세 스모크의 준비 구간은 사용자 토픽·명령을 사본에 남기지 않고 실행하지도 않음"

@@ -273,8 +273,9 @@ run_unit() { # unit-id
         if [ ! -f "$(chain_recovery_result_dir)/results/$id/attempt.ready" ]; then
           local old_wip
           if ! chain_recovery_attempt_phase "$id" retirement.started; then
-            old_wip="$(chain_recovery_wip_evidence "$id")" &&
-              [ "$old_wip" = "$(jq -er --arg u "$id" '.units[] | select(.id == $u) | .prior_evidence' <<< "$CHAIN_RECOVERY_PLAN")" ] ||
+            old_wip="$(chain_recovery_wip_evidence "$id")" ||
+              stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 승인 시점의 진행 중 작업 또는 워커 증거를 더는 확인할 수 없습니다. $(chain_recovery_blocked_text "$old_wip")"
+            [ "$old_wip" = "$(jq -er --arg u "$id" '.units[] | select(.id == $u) | .prior_evidence' <<< "$CHAIN_RECOVERY_PLAN")" ] ||
               stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 승인 시점의 진행 중 작업 또는 워커 증거가 달라졌습니다."
           fi
           chain_recovery_retire_attempt "$id" \
@@ -301,10 +302,11 @@ run_unit() { # unit-id
     [ "$u" != "$id" ] || seen=1
   done
   if [ -n "$later" ] && [ -z "${CHAIN_RECOVERY_PLAN:-}" ]; then
-    local recovery_plan recovery_id recovery_flag
+    local recovery_plan recovery_id recovery_flag plan_rc=0 recovery_why=""
     source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
-    if ! doc_gap_pending && [ ! -e "$(native_pending_file)" ] && [ ! -L "$(native_pending_file)" ] &&
-        recovery_plan="$(chain_recovery_plan)"; then
+    recovery_plan="$(chain_recovery_plan)" || plan_rc=$?
+    [ "$plan_rc" != 1 ] || recovery_why=" $(chain_recovery_blocked_text "$recovery_plan")."
+    if [ "$plan_rc" = 0 ]; then
       recovery_id="$(printf '%s\n' "$recovery_plan" | sha256_stdin)"
       recovery_flag="$LAUNCH_ROOT/.claude/ALLOW_CHAIN_RECOVERY"
       if [ -f "$recovery_flag" ] && [ ! -L "$recovery_flag" ] && [ "$(cat "$recovery_flag")" = "$recovery_id" ]; then
@@ -327,7 +329,7 @@ run_unit() { # unit-id
       marker="$(cat "$unit_dir/before.tree")" || marker=""
       if [[ "$marker" =~ ^[a-f0-9]{40,64}$ ]]; then recovery_before="$marker"; fi
     fi
-    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id 를 다시 실행해야 하는데 뒤 unit(${later% })의 완료 체크포인트가 있다 — 뒤 unit 은 옛 $id 결과 위에 작성됐고 그 코드가 worktree 에 남아 있어 $id 재실행 결과와 맞는다는 보장이 없다. 보존된 시작 tree: $recovery_before. 자동 원복·자동 replay 없음. 계약이 이미 적용됐다면 --contract-impact --json 에서 승인 가능한 복구 계획을 확인하세요. 계획이 없으면 남은 요청과 체크포인트부터 확인하고, 기존 작업이나 완료 기록을 원복·삭제하지 마세요"
+    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id 를 다시 실행해야 하는데 뒤 unit(${later% })의 완료 체크포인트가 있다 — 뒤 unit 은 옛 $id 결과 위에 작성됐고 그 코드가 worktree 에 남아 있어 $id 재실행 결과와 맞는다는 보장이 없다. 보존된 시작 tree: $recovery_before.$recovery_why 자동 원복·자동 replay 없음. 계약이 이미 적용됐다면 --contract-impact --json 에서 승인 가능한 복구 계획을 확인하세요. 계획이 없으면 남은 요청과 체크포인트부터 확인하고, 기존 작업이나 완료 기록을 원복·삭제하지 마세요"
   fi
   mkdir -p "$unit_dir"
   unit_json "$id" > "$unit_dir/unit.json.tmp" && mv "$unit_dir/unit.json.tmp" "$unit_dir/unit.json" || env_error "unit $id: unit.json 기록 실패"
@@ -380,6 +382,21 @@ run_unit() { # unit-id
     [ -f "$unit_dir/$fix_tag-result.json" ] || break
     latest="$fix_tag"; fixes=$fix_i
   done
+  # 활성 복구 중에 버린 요청: 버린 시도임이 증명되고 그 뒤 작업 트리가 그대로면 그 시도를 보관하고 시도가 없던 것으로 진행한다. 증명이 없거나 첫 워커 요청이 아니면 아래에서 그대로 멈춘다.
+  local unproven=""
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -z "$np_tag" ] && [ -n "$last_attempt" ] && [ ! -e "$unit_dir/$last_attempt-after.tree" ]; then
+    if ! unproven="$(chain_recovery_wip_evidence "$id")"; then
+      unproven=" $(chain_recovery_blocked_text "$unproven")."
+    elif [ "$cur_tree" != "$(cat "$unit_dir/worker-before.tree")" ]; then
+      unproven=" $(chain_recovery_blocked_text "$(chain_recovery_blocked WORKTREE_CHANGED "$id" worker "$unit_dir/worker-before.tree")")."
+    else
+      unproven=""
+      if chain_recovery_retire_discarded_worker "$id"; then
+        log "unit $id: 복구 중에 버린 워커 요청임을 확인 — 그 시도를 복구 보관본으로 옮기고 새 요청을 발행한다"
+        last_attempt=""
+      fi
+    fi
+  fi
   # Reconcile durable acceptances before the retry counter can lose a
   # numbered slot whose local files disappeared, even if its tree was a no-op.
   if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
@@ -435,7 +452,7 @@ run_unit() { # unit-id
          ! chain_recovery_worker_accepted "$id" "$last_attempt" "$unit_dir"; } ||
        { chain_recovery_worker_accepted "$id" "$last_attempt" "$unit_dir" &&
          [ "$(cat "$unit_dir/$last_attempt-after.tree")" != "$cur_tree" ]; }; then
-      stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 마지막 복구 워커 시도 또는 수용 시점과 현재 소스가 다릅니다. 작업과 기록은 그대로이며 자동 재호출하지 않았습니다."
+      stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 마지막 복구 워커 시도 또는 수용 시점과 현재 소스가 다릅니다. 작업과 기록은 그대로이며 자동 재호출하지 않았습니다.$unproven"
     fi
   fi
   if [ -n "$np_tag" ]; then
@@ -466,7 +483,7 @@ run_unit() { # unit-id
     # run_worker 는 CLI 반환 직후(게이트 전에) after-tree 를 기록한다 — before-tree 만 있고 after-tree 가 없는 시도는
     # CLI 호출 중에 죽은 것이고, 그 위에 tree 까지 바뀌었으면 세션이 얼마나 진행됐는지 알 수 없다.
     # (게이트 중단·실행 실패는 after-tree 가 남으므로 여기 걸리지 않고 기존 가드·재호출 규칙을 따른다.)
-    stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 직전 시도($last_attempt)가 CLI 호출 중에 중단됐고(after-tree 없음) 작업 트리만으로 직전 호출의 완료 여부를 확인할 수 없다 — 대화 세션이 얼마나 진행됐는지 알 수 없으므로 새 세션을 만들거나 같은 세션을 자동 재호출하지 않고 원복도 하지 않는다. 변경을 확인한 뒤 호출 전 tree 로 명시적으로 되돌리고 재실행하거나, 변경을 유지하려면 사용자가 정리 방식을 명시하라"
+    stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 직전 시도($last_attempt)가 CLI 호출 중에 중단됐고(after-tree 없음) 작업 트리만으로 직전 호출의 완료 여부를 확인할 수 없다 — 대화 세션이 얼마나 진행됐는지 알 수 없으므로 새 세션을 만들거나 같은 세션을 자동 재호출하지 않고 원복도 하지 않는다. 변경을 확인한 뒤 호출 전 tree 로 명시적으로 되돌리고 재실행하거나, 변경을 유지하려면 사용자가 정리 방식을 명시하라.$unproven"
   fi
   if [ -n "$np_tag" ]; then
     # 같은 호출 지점(같은 태그)으로 돌아가 캡처된 결과를 받는다. run_worker 가 호출 전 상태를 요청에서 복원해 범위·결과 게이트를 원래 기준으로 돌린다.

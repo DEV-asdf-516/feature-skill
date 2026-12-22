@@ -16,6 +16,11 @@ feature_config_defaults_apply() { # 정의되지 않은 이름에만 값을 준�
   done
   [ -n "${CLAUDE_BIN+x}" ] || CLAUDE_BIN="claude"
   [ -n "${CODEX_BIN+x}" ] || CODEX_BIN="codex"
+  [ -n "${DESIGNER_SERVICE_TIER+x}" ] || DESIGNER_SERVICE_TIER=""
+  [ -n "${VALIDATOR_SERVICE_TIER+x}" ] || VALIDATOR_SERVICE_TIER=""
+  [ -n "${WORKER_SERVICE_TIER+x}" ] || WORKER_SERVICE_TIER=""
+  [ -n "${REVIEWER_SERVICE_TIER+x}" ] || REVIEWER_SERVICE_TIER=""
+  [ -n "${FIXER_SERVICE_TIER+x}" ] || FIXER_SERVICE_TIER=""
   [ -n "${MAX_SPEC_ROUNDS+x}" ] || MAX_SPEC_ROUNDS=1
   [ -n "${MAX_IMPL_ROUNDS+x}" ] || MAX_IMPL_ROUNDS=1
   [ -n "${MAX_TEST_RETRIES+x}" ] || MAX_TEST_RETRIES=1

@@ -266,6 +266,65 @@ feature_finalize_latest_record() { # source-root id
   local f; f="$(ls -1d "$(feature_finalize_archive_dir "$1" "$2")"/*/finalize.json 2>/dev/null | sed 's|/finalize\.json$||' | sort | tail -1)"
   [ -n "$f" ] && printf '%s/finalize.json' "$f"
 }
+# 원본이 될 수 있는 working tree(물리 경로, 한 줄에 하나) — main 이 먼저, 그다음 지금 있는 연결된 worktree. cwd 의 저장소 기준
+feature_origin_roots() {
+  local list path
+  feature_main_root || return 1
+  list="$(git worktree list --porcelain)" || return 1
+  while IFS= read -r path; do
+    [ ! -d "$path" ] || (cd "$path" && pwd -P) || return 1
+  done <<< "$(sed -n 's/^worktree //p' <<< "$list" | sed 1d)"
+}
+feature_finalize_archives() { # origin-root id → stdout: 그 원본에 있는 그 피처의 archive 디렉터리. 최신이 먼저
+  { ls -1d "$(feature_finalize_archive_dir "$1" "$2")"/*/ 2>/dev/null || true; } | sed 's|/$||' | sort -r
+}
+feature_finalize_record_check() { # origin-root id archive-dir → 0 쓸 수 있는 기록 / 1 stdout: 쓸 수 없는 까닭
+  local rec="$3/finalize.json" fields feature_ok has_source source bound
+  [ -f "$rec" ] || { echo "finalize.json 이 없다"; return 1; }
+  fields="$(jq -rs --arg id "$2" 'if length == 1 and (.[0] | type) == "object" then .[0] | .feature == $id, has("source_root"), (.source_root // "") else error("not a record") end' "$rec" 2>/dev/null)" \
+    || { echo "finalize.json 을 읽을 수 없다"; return 1; }
+  { read -r feature_ok; read -r has_source; IFS= read -r source; } <<< "$fields"
+  [ "$feature_ok" = true ] || { echo "finalize.json 의 feature 가 $2 가 아니다"; return 1; }
+  [ "$has_source" = false ] || [ -n "$source" ] || { echo "finalize.json 의 source_root 가 비어 있어 원본을 가리키지 않는다"; return 1; }
+  [ -z "$source" ] || [ "$(cd "$source" 2>/dev/null && pwd -P)" = "$1" ] || { echo "finalize.json 의 원본($source)이 기록이 있는 원본과 다르다"; return 1; }
+  jq -e '(.base_tree | type == "string" and . != "") and (.feature_tree | type == "string" and . != "")' "$rec" >/dev/null 2>&1 \
+    || { echo "finalize.json 에 base_tree 또는 feature_tree 가 없다"; return 1; }
+  [ -f "$3/feature.patch" ] && [ -r "$3/feature.patch" ] && [ -s "$3/feature.patch" ] || { echo "feature.patch 가 없거나 비었다"; return 1; }
+  binding_read "$3" || { echo "RUNTIME_BINDING_INVALID: 런타임 결속을 읽을 수 없거나 archive 의 사본끼리 다르다($BINDING_SOURCE)"; return 1; }
+  [ -n "$BINDING_JSON" ] || return 0
+  bound="$(jq -r .origin_root <<< "$BINDING_JSON")"
+  [ "$(cd "$bound" 2>/dev/null && pwd -P)" = "$1" ] || { echo "RUNTIME_BINDING_INVALID: 런타임 결속의 원본($bound)이 기록이 있는 원본과 다르다"; return 1; }
+}
+# finalize 된 피처의 원본을 정하고 그 원본의 최신 유효 기록을 고른다 — patch 스크립트와 진입 명령의 버전 선택이 같이 쓴다.
+# 지금 working tree 에 기록이 있으면 그 원본, 없으면 기록을 가진 유일한 원본. 유효한 기록이 없어도 다른 원본으로 넘어가지 않는다.
+# 반환 0 stdout: finalize.json 경로 / 2 어느 원본에도 기록이 없음 / 1 원본을 정할 수 없거나 유효한 기록이 없음. 까닭은 stderr
+feature_finalize_select_record() { # id
+  local id="$1" top roots root origin holders="" dir cause causes=""
+  top="$(git rev-parse --show-toplevel)" && top="$(cd "$top" && pwd -P)" && roots="$(feature_origin_roots)" \
+    || { echo "[FAIL] feature $id 의 원본 후보(저장소의 working tree 목록)를 읽을 수 없다" >&2; return 1; }
+  while IFS= read -r root; do
+    [ -z "$(feature_finalize_archives "$root" "$id")" ] || holders="$holders$root"$'\n'
+  done <<< "$roots"
+  holders="${holders%$'\n'}"
+  [ -n "$holders" ] || { echo "[INFO] feature $id 의 finalize 기록이 이 저장소의 어느 원본에도 없다" >&2; return 2; }
+  origin="$holders"
+  if grep -qxF -- "$top" <<< "$holders"; then origin="$top"; fi
+  case "$origin" in *$'\n'*)
+    echo "[FAIL] feature $id 의 finalize 기록이 여러 원본에 있어 하나로 정할 수 없다 — 아래 원본 가운데 하나에서 실행한다:" >&2
+    sed 's/^/  /' <<< "$holders" >&2
+    return 1 ;;
+  esac
+  while IFS= read -r dir; do
+    if cause="$(feature_finalize_record_check "$origin" "$id" "$dir")"; then
+      [ -z "$causes" ] || printf '[WARN] 더 최근의 finalize 기록을 쓸 수 없어 건너뛴다:\n%s' "$causes" >&2
+      printf '%s/finalize.json\n' "$dir"
+      return 0
+    fi
+    causes="$causes  $dir: $cause"$'\n'
+  done <<< "$(feature_finalize_archives "$origin" "$id")"
+  printf '[FAIL] feature %s 의 유효한 finalize 기록이 원본 %s 에 없다 — 다른 원본이나 기본 버전으로 대신하지 않는다:\n%s' "$id" "$origin" "$causes" >&2
+  return 1
+}
 # FINALIZED 기록의 source_after_tree 와 지금 원본 tree 가 같은가 — finalize 이후 커밋 전에 오케스트레이터가 확인한다.
 # (worktree 가 있는 DONE 은 verify_approved_fingerprint, worktree 를 정리한 FINALIZED 는 이 함수.) 기록이 없거나 다르면 1.
 feature_finalized_source_current() { # id [source-root]

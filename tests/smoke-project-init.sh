@@ -32,7 +32,8 @@ export CALLS="$TMP/calls"; : > "$CALLS"
 for cli in claude codex cargo; do printf '#!/bin/sh\necho "%s $*" >> "$CALLS"\nexit 1\n' "$cli" > "$TMP/bin/$cli"; chmod +x "$TMP/bin/$cli"; done
 export PATH="$TMP/bin:$PATH"
 
-shared_layout_repository "$SOURCE" TEST_CMD CHANGE_ME LINT_CMD CHANGE_ME || fail "소스 저장소 준비 실패"
+shared_layout_repository "$SOURCE" TEST_CMD CHANGE_ME LINT_CMD CHANGE_ME \
+  DESIGNER_SERVICE_TIER "" VALIDATOR_SERVICE_TIER "" WORKER_SERVICE_TIER "" REVIEWER_SERVICE_TIER "" FIXER_SERVICE_TIER "" || fail "소스 저장소 준비 실패"
 shared_layout_manage "$SOURCE/.claude/skills/feature/scripts/feature-skill.sh" update --source "$SOURCE" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" B > "$TMP/out" 2>&1 || fail "버전 B 설치 실패"
 VB="$(readlink "$STORE/current")"; VB="${VB##*/}"; VERSION="$STORE/versions/$VB"; TEMPLATE="$VERSION/templates/project"
 
@@ -86,7 +87,21 @@ run_at "$P" init
 grep -q '필수 설정을 채운다' "$TMP/out" || fail "I2: 남은 사용자 단계를 알리지 않음"
 mkdir -p "$P/sub/dir"; before="$(digest "$P")"; run_at "$P/sub/dir" init
 [ "$RC" = 0 ] && [ "$(digest "$P")" = "$before" ] || fail "I2: 하위 디렉터리에서 실행한 init 이 저장소 루트를 쓰지 않음(rc $RC)"
-pass "I2: 다시 실행한 init 은 내용·시각을 바꾸지 않고 남은 단계를 알린다"
+# 역할별 서비스 등급: 새 프로젝트에는 빈 값 다섯 줄이 있고, 사용자가 정한 값과 지운 줄은 init 을 두 번 실행해도 그대로다. 줄이 없어도 로더와 조회가 set -u 로 돈다
+tiers_of() { # dir — 역할마다 유효 등급 한 칸
+  (cd "$1" && bash -uc 'source "$1/scripts/lib/bootstrap.sh"; set -u; for r in DESIGNER VALIDATOR WORKER REVIEWER FIXER; do printf "%s|" "$(role_service_tier "$r")"; done' _ "$VERSION") 2>&1
+}
+TIERED="$W/tiered"; shared_layout_initialized "$TIERED" TEST_CMD=true LINT_CMD=true > "$TMP/out" 2>&1 || fail "I2: 등급 프로젝트 준비 실패"
+[ "$(grep -cE '^(DESIGNER|VALIDATOR|WORKER|REVIEWER|FIXER)_SERVICE_TIER=""$' "$TIERED/.claude/feature/config.sh")" = 5 ] && [ "$(tiers_of "$TIERED")" = "|||||" ] || fail "I2: 새 프로젝트의 서비스 등급이 빈 값 다섯 줄이 아님: $(tiers_of "$TIERED")"
+grep -vE '^[A-Z]+_SERVICE_TIER=' "$TIERED/.claude/feature/config.sh" > "$TMP/untiered" && cat "$TMP/untiered" > "$TIERED/.claude/feature/config.sh"
+[ "$(tiers_of "$TIERED")" = "|||||" ] || fail "I2: 등급 줄이 없는 프로젝트의 조회가 실패하거나 값을 냄: $(tiers_of "$TIERED")"
+config_fixture_set "$TIERED/.claude/feature/config.sh" WORKER_MODEL gpt-6-luna WORKER_SERVICE_TIER fast
+cp "$TIERED/.claude/feature/config.sh" "$TMP/tiered.keep"
+for _ in 1 2; do
+  run_at "$TIERED" init; [ "$RC" = 0 ] && cmp -s "$TIERED/.claude/feature/config.sh" "$TMP/tiered.keep" || fail "I2: init 이 사용자의 등급 설정을 바꿈(rc $RC)"
+done
+[ "$(tiers_of "$TIERED")" = "||priority|||" ] || fail "I2: 워커만 켠 프로젝트의 유효 등급이 다름: $(tiers_of "$TIERED")"
+pass "I2: 다시 실행한 init 은 내용·시각을 바꾸지 않고 남은 단계를 알린다. 서비스 등급은 새 프로젝트에 빈 값으로 들어가고 사용자가 정한 값·지운 줄은 그대로다"
 
 # ===== I3 =====
 ONE="$W/one"

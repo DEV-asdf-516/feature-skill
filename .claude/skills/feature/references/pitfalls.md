@@ -7,22 +7,17 @@
 - 1회용 플래그(`ALLOW_COMMIT`·`ALLOW_PUSH`·`ALLOW_DELETE`·`ALLOW_RESTORE`·`ALLOW_REAL_LLM_REGRESSION`)는 사용자 지시를 직접 받은 오케스트레이터만 만든다. 플래그 생성과 그것을 쓰는 명령은 따로 실행한다.
 - 분류기가 플래그 생성이나 사용을 막으면 사용자 허락을 받은 뒤 한 번만 다시 시도한다. 다른 경로로 우회하지 않는다.
 - `pre_bash_guard.sh` 는 Bash 명령 문자열을 그대로 패턴 매칭한다. 삭제·원복·커밋 관련 문자열이 heredoc·주석·프롬프트 본문에 있어도 막힌다.
-- 그런 문자열이 든 스크립트나 프롬프트는 Write 도구로 파일에 쓰고 `bash 파일` 로 실행하며, 메모리·문서 글도 Bash 본문이 아니라 Edit·Write 로 쓴다. 문자열을 쪼개 패턴을 피하지 않는다(가드 우회로 거부된다).
-- 필수 파일 삭제의 시점과 검증 방법은 하네스가 정할 수 없으므로 사용자에게 확인한다(절차: `impl-docs.md` 의 "파일 삭제가 필요할 때").
+- 그런 문자열이 든 스크립트나 프롬프트는 Write 도구로 파일에 쓰고 `bash 파일` 로 실행하며, 메모리·문서 글도 Bash 본문이 아니라 Edit·Write 로 쓴다. 문자열을 쪼개 패턴을 피하지 않는다. 가드는 쪼갠 문자열을 알아채지 못하지만 그것은 가드 우회다.
 - 커밋 승인(`ALLOW_COMMIT`)은 푸시를 허용하지 않는다. 사용자가 푸시를 따로 지시했을 때만 `ALLOW_PUSH` 를 만들고, 한 명령에 둘이 있으면 두 플래그가 모두 있어야 통과하며 모든 가드 검사를 통과한 뒤에만 함께 소모된다.
 - 커밋을 수정자에게 위임하는 것은 러너 인계용 native 수정자가 아니라 오케스트레이터가 `claude -p` 로 따로 띄우는 세션이다. 위임할 때는 오케스트레이터 명령 문자열에 커밋 리터럴을 넣지 말고 "커밋한다"고 지시하며, "단계별 별도 Bash 호출·커밋은 단독 호출 1회·중괄호 확장 금지"를 명시한다. `--allowedTools` 는 가변 인자라 뒤 프롬프트를 삼키므로 그 뒤에 `--output-format text` 를 두고 `< /dev/null` 을 붙인다.
 - 커밋·푸시 플래그는 이 프로젝트 저장소(같은 git common dir — 피처 worktree 포함) 것이다. 커밋·푸시가 든 명령은 `[cd 경로 &&] git … [&& git …]` 형태만 받는다(메시지는 따옴표나 `"$(cat <<'EOF' … EOF)"`). 가드는 작업 경로·맨 앞 `cd`·`git -C` 로 대상 저장소를 정해 다르면 플래그를 남긴 채 막고, 형태 밖(`;`·`||`·`if`·서브셸·`pushd`·`bash -c`·다른 명령 연결)이나 변수·명령 치환이 든 경로·`--git-dir`·`GIT_DIR` 는 대상을 확정할 수 없다며 막는다. 셸 문법 해석을 넓히지 않는다. 다른 저장소의 커밋·푸시는 사용자에게 그 저장소에서 직접 실행할 명령을 주고, 이 저장소가 대상이면 경로를 그대로 적은 단독 명령으로 다시 실행한다. 막힌 뒤 남은 플래그는 지우는 명령을 사용자에게 준다.
-- linked worktree(`.claude/worktrees/<이름>`)에서 커밋할 때도 플래그는 메인 체크아웃의 `.claude/` 에 만든다. worktree 의 `.claude/` 에 만든 플래그는 가드가 읽지도 소모하지도 않고 남으니, 잘못 만들었으면 지우는 명령을 사용자에게 준다.
+- linked worktree(`.claude/worktrees/<이름>`)에서 커밋할 때도 플래그는 메인 체크아웃의 `.claude/` 에 만든다. worktree 의 `.claude/` 에 만든 플래그는 가드가 읽지도 소모하지도 않고 남으니, 잘못 만들었으면 지우는 명령을 사용자에게 준다. 계약 변경 승인(`ALLOW_CONTRACT_CHANGE`)만 두 곳에서 읽는다: 가드는 메인 체크아웃의 `.claude/`, 러너는 자기가 시작된 트리의 `.claude/`. worktree 세션에서 적용하거나 gap 을 닫을 때는 승인받은 같은 대상을 두 곳에 모두 쓴다.
 - 수정자가 범위 밖에 scratch 파일이나 `sed -i -E` 백업(`<파일>-E`)을 남기면 `SCOPE_VIOLATION` 이다. 본 파일과 diff 로 부산물인지 확인하고 삭제는 사용자에게 맡긴다.
 - 새 결정을 `decisions.jsonl` 에 직접 append 할 때(`exit-states-resume.md` 의 "사용자 답 기록")는 먼저 원장을 다시 읽는다(러너가 DISPOSITION 을 추가할 수 있다).
 - 가드 동작을 바꾸면 `tests/smoke-bash-guard.sh`(커밋·푸시·저장소 결속·삭제·원복·플래그 소모)와 `tests/install-smoke.sh` 의 훅 항목(프로젝트에 둔 삭제·대기 가드, codex `worker_guard.sh`)으로 회귀를 확인한다.
-
-- 워커 진입 뒤 계약 변경은 러너가 수용 전에 계획으로 멈춘다(`CONTRACT_CHANGE_*`). 계획 ID 는 변경 대상의 식별자이지 승인 증거가 아니다 — 사용자에게 계획을 보이고 승인받은 뒤에만 `.claude/ALLOW_CONTRACT_CHANGE` 에 그 ID 를 쓰고 `--contract-change-apply` 를 실행한다. 계획 파일을 고쳐 조치를 바꾸면 적용이 거부된다.
-- DOC_GAP 범위 확장을 적용한 뒤 gap 체크포인트를 옮기면 완료 unit 이 다시 돈다(`CHECKPOINT_MISSING` 으로 멈춘다). pending gap 을 닫을 때는 파일을 옮기지 말고 `--supersede-doc-gap <피처:gap event_id:체크포인트 sha>` 를 쓴다(대상은 `--contract-impact` 가 보여 준다).
-- gap 답 대기 중이라도 그 gap 의 key·`link.kind` 와 다른 답 모양 줄은 답이 아니라 새 결정이다(`CONTRACT_CHANGE_*` 로 멈춘다). 답은 `--record-decision` 으로 기록한다.
-- DONE 피처의 계약은 바꾸지 않는다(`CONTRACT_CHANGE_BLOCKED`/`FEATURE_FINISHED`). 변경은 새 피처로 한다.
+- 파일 삭제가 필요하면 `impl-docs.md` 의 "파일 삭제가 필요할 때", 계약 변경 승인·gap 닫기·답 기록·끝난 피처는 `exit-states-resume.md` 의 `CONTRACT_CHANGE_*`·`CHECKPOINT_MISSING`·`UNDECIDED` 절을 본다.
 - `pre_bash_guard.sh` 의 계약 변경 승인 가드도 명령 문자열을 그대로 본다. `rg -- '--contract-change-apply' README.md` 처럼 옵션 이름을 찾기만 하는 명령도 대상 없는 적용으로 막힌다. 실행 경로(러너·launcher·`feature-skill exec`)로 좁히면 우회로가 생기므로 넓게 막는다 — 옵션 이름 검색은 `rg -- 'contract-change-apply'` 처럼 앞의 `--` 를 빼고 한다.
-- 프로젝트의 `.claude/hooks/pre_bash_guard.sh` 는 프로젝트 소유 파일이라 업데이트가 바꾸지 않는다. settings.json 의 matcher 만 맞추면 이전 훅이 그대로 돈다. `feature-skill status` 가 능력 표식(`# feature-skill-capability: …`)이 없는 훅을 불일치로 알리고, `feature-skill init` 은 배포본 그대로였던 이전 훅만 갱신한다(고친 훅은 병합 안내만). 링크인 훅 파일과 `.claude/hooks` 가 링크를 지나 프로젝트 밖(공유 폴더)을 가리키는 훅은 init 이 만들거나 바꾸지 않는다 — status 안내대로 직접 병합한다. 존재·실행 권한 검사는 능력 표식이 있는 훅(지금은 `pre_bash_guard.sh`)만 한다.
+- 프로젝트의 `.claude/hooks/pre_bash_guard.sh` 는 프로젝트 소유 파일이라 업데이트가 바꾸지 않는다. settings.json 의 matcher 만 맞추면 이전 훅이 그대로 돈다. `feature-skill status` 가 능력 표식(`# feature-skill-capability: …`)이 없는 훅을 불일치로 알리고, `feature-skill init` 은 배포본 그대로였던 이전 훅만 갱신한다(고친 훅은 병합 안내만). 링크인 훅 파일과 `.claude/hooks` 가 링크를 지나 프로젝트 밖(공유 폴더)을 가리키는 훅은 init 이 만들거나 바꾸지 않는다 — status 안내대로 직접 병합한다. 존재·실행 권한 검사는 배포본에 능력 표식이 있는 훅만 한다.
 - 승인된 계약 변경이 lock 을 재확정하면(RELOCK_PROJECTION) 그 전·후 manifest 지문이 `contract-change/applied/<계획 ID>/manifests-rebase.json` 에 남고, 범위 확장 사슬 검사는 그 기록을 따라 앞 확장의 승인 지문과 새 체크포인트를 잇는다. 이 기록이나 `applied.jsonl` 의 그 줄을 지우면 확장이 붙은 답이 거부된다. 확장이 걸린 unit 의 id 를 바꾸거나 없애는 변경은 계획(초안)과 디자이너 candidate 판정이 `SCOPE_EXTENSION_UNATTRIBUTED` 로 수용 전에 막는다. 두 lock 이 보관된 재확정 창에서도 확장 귀속은 lock 유무와 무관하게 검사한다. 승인 하나에 여러 unit 이 들어 있으면 승계가 승인 단위라 같은 승인의 다른 완료 unit 확장까지 잃기 때문이다. id 변경 승계는 지원하지 않으니 id 를 유지하고 범위만 바꾼다.
 
 ## 2. 설정과 설치
@@ -35,7 +30,7 @@
 - 새 러너 reason 은 `exit-states-resume.md` 에 그 reason 이 든 절 제목을 둔다. 없으면 install-smoke 가 실패한다.
 - 쉘 문자열에서 `$VAR` 바로 뒤에 한글이 오면 `${VAR}` 로 쓴다. zsh 에서 `$T:path` 는 수식어로 깨지므로 `"${T}:path"` 로 쓴다.
 - macOS bash 3.2 에는 `mapfile` 이 없고, 인자 없는 `eslint --fix` 는 저장소 전체를 고친다.
-- `config.sh` 는 `BASH_SOURCE` 를 쓰므로 zsh 에서 직접 source 하지 말고 `bash -c '...'` 로 감싼다.
+- 로더(`scripts/lib/bootstrap.sh`)는 `BASH_SOURCE` 로 자기 위치를 찾아 bash 에서만 돈다. zsh 에서 직접 source 하지 말고 `bash -c '...'` 로 감싼다.
 - 러너는 피처가 결속된 버전의 것으로 돌린다: `feature-skill entry` 가 준 `<skill_dir>` 의 스크립트나 `feature-skill run`. `current` 링크 경로로 부르지 않는다(거부된다). 이관이 보류된 프로젝트는 종전대로 그 프로젝트 사본의 러너를 쓴다.
 - 설치된 버전 디렉터리(`~/.local/share/feature-skill/versions/…`)의 파일을 고치지 않는다. 한 글자만 달라도 그 버전에 결속된 모든 프로젝트의 피처가 `RUNTIME_VERSION_INVALID` 로 멈춘다. 런타임을 고치려면 소스 저장소의 `main` 에 커밋하고 `feature-skill update` 를 실행한다(커밋하지 않은 변경은 설치되지 않는다).
 - 버전에 새 파일을 더할 때 직접 실행하는 파일이면 `scripts/lib/release.sh` 의 권한 규칙에, 단독 명령이면 `scripts/feature-skill.sh` 의 exec 목록에, 프로젝트에 두는 템플릿이면 `lib/manage/project.sh` 의 목록에도 넣는다. 빠지면 읽기 전용으로 설치되거나 명령이 거부된다.
@@ -58,7 +53,6 @@
 
 ## 4. 계약·지문·체크포인트
 
-- 프롬프트·스키마·검사기 변경 시 `runtime.sh` 의 해당 계약·검사기 버전 규칙을 따른다. 리뷰 검사기만 바꾸면 `REVIEW_CHECKER_VERSION` 을 올리고, 출력 스키마를 바꾸면 회귀 fixture 의 `schema_version` 도 맞춘다.
 - 워커 진입 뒤 impl 재합의가 필요한 범위·unit 변경은 남은 unit 전체에서 필요한 변경을 모아 한 번에 계획하고, `--contract-impact` 로 재실행 영향을 확인해 사용자 결정을 받는다.
 - 프로젝트 사본이나 러너 사본으로 도는 피처에서는 native 워커·수정자가 도는 동안 사본의 파일을 바꾸지 않는다(`NATIVE_STALE_REQUEST` 로 결과가 버려진다. 공용 버전은 바뀌지 않으므로 `feature-skill update` 는 언제 해도 된다). 걸리면 범위 경로의 `git diff <pre_tree>` 패치를 `.agent-work/notes/` 에 보관하고, 허락 뒤 `ALLOW_RESTORE` 를 따로 만들어 범위 파일만 `git restore --source=<pre_tree> --worktree --` 한 뒤 러너가 준 `discard` 로 재실행한다.
 - 검증자가 local 표현·단순 문구 차이만 blocking 으로 올리면 현재 검증자 계약과 근거로 REJECT 한다. 명시적 material convention 위반이나 구현 불가한 계약 모순을 경미한 표현 차이로 처리하지 않는다.
@@ -67,17 +61,15 @@
 - 함수를 `if recheck` 처럼 조건으로 부르면 그 호출 트리에서 `set -e` 가 꺼진다. 항상 0 을 돌려주는 검사는 일반 문장으로 부른다.
 - 사용자 결정으로 goal 의 요구 일부를 빼거나 대체하면, 첫 설계 실행 전에 초안의 `request.amendments`(대체하는 원 요구·범위·유지되는 것 — `supersedes`·`excluded_subjects`)를 scope=design 결정과 함께 쓴다. 해석을 REQ 문장에만 적으면 설계 검증자가 막는다.
 - `evidence.path` 는 저장소 루트 기준 상대 경로로 쓰고 `start_line`·`end_line` 을 분리한다. 셀프 호스팅 시 스킬 내부 파일도 `.claude/skills/feature/scripts/…` 로 인용한다.
-- `evidence.path` 는 워커 진입 기준선 tree 에 든 파일만 쓴다. 초안 수용은 파일시스템으로 확인해 gitignore 된 `node_modules/`·`.agent-work/`(스파이크 결과 등)를 통과시키지만, 워커 진입 게이트(`check --stage IMPL --baseline-tree`)는 `EVIDENCE_MISSING_FILE` 로 `CONTRACT_INVALID` 를 낸다. design 절에 들어 있으면 design·impl 검증자가 다시 돈다. 그런 사실은 `reason` 이나 문장에 적는다.
+- gitignore 된 파일(`node_modules/`·스파이크 결과 등)은 `evidence.path` 의 근거로 쓸 수 없다. 그런 사실은 `reason` 이나 문장에 적는다.
 - 테스트 결정에 "기존 기대값은 이 목록일 때만 바꾼다"를 둘 때는 REQUIRED 결정(문구·동작·적용 backend)이 깨는 기존 단언까지 목록에 미리 넣는다. 빠지면 워커가 맞게 구현하고도 `UNDECIDED` 로 멈춘다.
-- 워커 gap 답을 approach 에 동기화할 때는 그 unit closure 에만 있는 DEC 에 적는다. 완료 unit 도 closure 로 가진 공용 레코드(공용 DEC·TST 등)를 고치면 그 unit 들이 다시 돈다. 고친 뒤 `--contract-impact` 요약의 재실행 unit 을 확인한다.
 - 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
 - 그렇게 더한 DEC 가 완료 unit closure 에 들어가면 그 unit 의 완료는 gap 해결 지문(`resolved_impl_fingerprint`)이 현재 impl 합의 지문과 같을 때만 유효하다(`unit_contract_drift_covered`). 그 뒤 impl 계약을 조금이라도 바꾸면(그 DEC 문구 손질 포함) 그 unit 이 stale, 뒤 unit 은 `UNIT_CHECKPOINT_CHAIN_STALE` 이다. 리뷰 gap DEC 는 다시 고칠 일 없는 문구로 쓰고, 그 뒤 리뷰 교착의 CONTRACT_CHANGE 는 그 unit 부터 재실행하는 비용으로 알린다.
-- 워커 gap 답을 기다리는 동안 사용자가 worktree 파일을 지우면(워커가 못 지우는 부산물 정리 포함) `DOC_GAP_SOURCE_CHANGED` 다. 변경을 유지하려면 사용자 승인 뒤 `doc-gap-resume.json` 을 archive 로 옮겨야 하고 impl 재합의가 한 번 돈다. 삭제가 답인 gap 은 질문할 때 이 비용을 함께 알린다.
 - 처리되지 않은 native 워커 요청이 남은 채 재합의가 필요한 계약 변경을 수용시키면 러너는 `NATIVE_PENDING_CONTRACT_STALE` 로 멈춘다(요청 dispatch·재합의 0회). 계약 변경 전에 남은 요청이 있는지 보고, 멈췄으면 `exit-states-resume.md` 의 같은 절대로 사용자 결정 뒤 그 요청을 `discard` 하고 재실행한다.
-- `SPEC_DOCUMENT` 의 출처 파일을 같은 피처의 IMP `changes` 에 넣지 않는다. 워커가 파일을 수정하면 요청 출처 지문이 바뀌어 설계 합의가 무효가 되고, 대기 중인 워커 결과가 `NATIVE_PENDING_CONTRACT_STALE` 로 거부될 수 있다. 요청의 기준 문서는 변경 대상과 분리한다. 이미 겹쳤다면 문서 수정을 finalize 뒤로 미루는 계약 변경의 영향을 `--contract-impact` 로 확인한다.
-- REQUIRED DEC 가 여러 unit 을 잇는 것은 막히지 않으므로, 꼭 필요한 연결인지는 `--contract-impact` 의 참조 확산을 보고 정한다(`impl-docs.md` 4번). gap 해결로 경로가 더 필요하면 남은 unit 전용 IMP 를 검토한다.
+- 이 피처가 고칠 문서는 `SPEC_DOCUMENT` 출처로 쓰지 않는다. 초안 수용이 `CHANGE_REQUEST_SOURCE` 로 알리면 `impl-docs.md` 대로 출처를 분리하거나 그 문서 수정을 finalize 뒤로 미룬다.
 - 초안의 수용 여부와 영향은 `feature-run.sh --feature <id> --contract-impact` 의 마지막 "미수용 초안 기준" 절에서 확인한다. `feature-contract check`·`ownership` 을 따로 부르면 러너가 사용하는 기준선·gap 입력이 빠져 판정이 달라질 수 있다.
-- gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 같은 문제로 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 명시 재시작(사용자 허락 뒤 `doc-gap-resume.json` archive 이동)을 하면 적용된 범위 확장 경로가 projection 에서 빠져 `SCOPE_MANIFEST_CHANGED` 로 멈추고, 사유의 `[원인 후보]` 가 빠진 경로를 보인다. 유지하려면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
+- 계약 버전 규칙은 `pipeline-contracts.md`, 결정의 참조 확산은 `impl-docs.md` 4번, 답을 기다리는 동안 바뀐 소스는 `exit-states-resume.md` 의 `DOC_GAP_SOURCE_CHANGED` 절을 본다.
+- DOC_GAP 재시작: gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 다시 시작하려면 사용자 승인 뒤 `--supersede-doc-gap` 으로 닫는다. 확장이 적용된 체크포인트 파일을 옮겼다면 먼저 `CHECKPOINT_MISSING` 으로 멈추니 그 파일을 되돌린다. `SCOPE_MANIFEST_CHANGED` 의 `[원인 후보]` 가 빠진 확장 경로를 보이면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
 
 ## 5. 러너 사본과 셀프 호스팅
 
@@ -97,10 +89,10 @@
 - native 경로를 타는 스모크는 `CLAUDE_PID` 를 unset 한다. 안 하면 세션 안에서 돌릴 때 방금 만든 임시 정의가 등록 증거 게이트에 걸린다.
 - Claude Code 전사·훅 입력을 흉내 내는 fixture 는 실제 전사에서 모양을 먼저 확인한다. 부모 전사는 같은 `message.id` 의 assistant 레코드마다 content 블록이 하나씩이고, 한 요청에 tool_use 가 여럿일 수 있다. 구현의 가정을 기대값으로 굳힌 fixture 는 결함을 정답으로 고정한다.
 - 스모크는 `NTFY_*` 환경을 물려받지 않게 한다. `tests/run-smokes.sh` 가 이미 제거하므로 새 스모크를 직접 돌릴 때도 같은 방식으로 실행한다.
-- 작업 트리에서 스킬을 복사한 스모크는 `config_fixture_reset` 으로 사본의 `config.sh` 를 HEAD 템플릿으로 통째로 바꾸고, 작업 트리 `config.sh` 를 기대값으로 읽지 않는다(`config_fixture_template`). 사용자가 그 파일에 둔 명령 치환·알림 토픽이 사본에서 실행·발송되기 때문이다. 그래서 커밋 전 템플릿 변경(새 설정 줄)은 일반 스모크 사본에 없으니, 그 설정을 쓰는 스모크는 `config_fixture_set` 으로 줄을 넣는다. 실제 사용자 설정을 복사하는 것은 유료 회귀뿐이다.
+- 커밋하지 않은 `config.sh` 템플릿 변경(새 설정 줄)은 `config_fixture_reset` 한 스모크 사본에 없다. 그 설정을 쓰는 스모크는 `config_fixture_set` 으로 줄을 넣고, 작업 트리의 `config.sh` 를 기대값으로 읽지 않는다.
 - 저장소 사본에서 회귀 스크립트를 돌리는 스모크는 `tests/regression.config.sh` 를 비워 고정한다. 회귀 설정 변경이 `CHANGE_ME` 거부나 가짜 CLI 고정을 우회하지 않는지 먼저 본다.
 - 유료 실모델 회귀는 사용자 승인 뒤 `ALLOW_REAL_LLM_REGRESSION` 으로만 돌린다. 프롬프트·스키마를 고친 뒤에는 회귀가 필요하다고 보고하고 명령만 알려 준다.
-- 실모델 회귀가 깨지면 이슈별로 문서 줄 근거를 들어 검증자 과잉(OVERREACH)·fixture 이관(FIXTURE_MIGRATION)·둘 다(BOTH)로 분류한 뒤 고친다. fixture 이관은 원래 쟁점을 그대로 둔다.
+- 실모델 회귀가 깨지면 이슈별로 문서 줄 근거를 들어 `tests/validator-cases.md` 의 이름대로 검증자 과잉(`VALIDATOR_OVERREACH`)이나 fixture 이관(`FIXTURE_NEEDS_CODE_SPEC_MIGRATION`)으로 분류한 뒤 고친다. fixture 이관은 원래 쟁점을 그대로 둔다.
 - 픽스처·expected·프롬프트는 회귀 결과에 맞춰 느슨하게 고치지 않는다. 바꾸는 것은 계약 변경이라 사용자 결정이다.
 - 회귀 하네스의 로그는 대상 저장소 밖에 쓴다. 안에 쓰면 읽기 전용 위반으로 전부 무효가 된다.
 - 회귀의 `-j N` 풀은 첫 사례를 단독으로 먼저 돌린다. 병렬을 너무 올리지 않는다(상한은 `tests/regression-pool.sh`).
@@ -114,27 +106,23 @@
 - 러너는 Bash 도구 타임아웃을 넘기므로 `nohup` 으로 띄우고 Monitor 로 `run-state.json` 을 본다. macOS 에는 `setsid`·`timeout` 이 없다(러너를 `timeout` 으로 감싸면 exit 127 로 실행조차 안 된다).
 - 결과는 `summary.txt`·`*.status`·프로세스 목록 같은 1차 자료로만 판정한다.
 - 종료 대기는 scratchpad 의 스크립트 파일로 돌린다. 인라인 `pgrep -f`·`pkill -f` 는 자기 셸 래퍼의 명령줄과 겹친다. 그래서 대기는 끝나지 않고 pkill 은 자기 셸을 죽인다. `pre_bash_guard.sh` 가 Claude 세션(오케스트레이터·native·claude 워커)의 Bash 명령 안의 `-f`·`--full` 형태를 막는다. codex 워커의 `worker_guard.sh` 에는 이 규칙이 없다.
-- native 워커가 끝나지 않는 백그라운드 명령을 남기면 Claude Code 는 그 Agent 의 다음 `SubagentHandback` 을 거부한다. 그러면 다음 요청에서 워커가 평문으로만 답하고 러너는 `NATIVE_REPORT_UNUSABLE`(ENV_ERROR)로 멈춘다. 워커 전사에서 종결 알림이 없는 백그라운드 task 를 찾는다. 부작용 없는 대기 루프면 TERM 으로 끊고, 그 Agent 의 finished 알림을 받은 뒤 같은 명령으로 재실행한다.
-- `runner-watch.sh`(띄우는 법·STALL 처리는 SKILL.md·`pipeline-contracts.md`)는 진단 도구일 뿐 native 자동 재개의 필수 조건이 아니다. 스모크가 멈추면 러너 종료 알림도 오지 않는다.
-- STALL 로 중단을 정했을 때 걸린 테스트 프로세스만 죽이지 않는다 — 러너가 INCONCLUSIVE 로 멈춘다(수정 턴은 없지만 결과가 불명). STALL 출력의 프로세스 줄로 걸린 자식을 확인해 보고하고, 러너와 자손 전체를 TERM 한다.
-- `SendMessage` 로 재개한 Agent 의 완료 알림은 쉬고 있는 세션을 깨우지 않고 다음 사용자 메시지에 붙어 올 수 있다. 자동·수동 재개 절차는 `references/native-agent.md` 를 따른다.
+- native 워커가 끝나지 않는 백그라운드 명령을 남기면 Claude Code 는 그 Agent 의 다음 `SubagentHandback` 을 거부한다. 그러면 다음 요청에서 워커가 평문으로만 답하고 러너는 `NATIVE_REPORT_UNUSABLE`(ENV_ERROR)로 멈춘다. 워커 전사에서 종결 알림이 없는 백그라운드 task 를 찾아 요청 state·task id 와 함께 사용자에게 보고한다. 끊을지는 사용자가 정한다(`native-agent.md` 의 "그 밖의 중단"). 끊기로 하면 TERM 으로 끊고, 그 Agent 의 finished 알림을 받은 뒤 같은 명령으로 재실행한다.
+- 러너 무진행 감시와 STALL 처리는 `pipeline-contracts.md`, Agent 완료 뒤 재개는 `native-agent.md` 를 본다.
 
 ## 8. 산출물 전달
 
 - 외부 리뷰용 `*.patch` 는 수정할 때마다 같은 턴에 다시 만든다. 실제 index 를 건드리지 않게 임시 index 로 만든다.
-- 절차: `.git/index` 를 scratchpad 로 복사 → `GIT_INDEX_FILE=<사본> git add -A -- . ':!*.patch' ':!*.DS_Store'` → `GIT_INDEX_FILE=<사본> git diff --cached HEAD > <patch>` → `git apply --check -R` 로 확인.
+- 절차: `git rev-parse --git-path index` 가 준 파일을 scratchpad 로 복사(linked worktree 에는 `.git/index` 경로가 없다) → `GIT_INDEX_FILE=<사본> git add -A -- . ':!*.patch' ':!*.DS_Store'` → `GIT_INDEX_FILE=<사본> git diff --cached HEAD > <patch>` → `git apply --check -R` 로 확인.
 - 어느 patch 가 현재 작업 것인지는 추정이므로 새 작업이면 파일명을 사용자에게 확인한다.
-- 피처의 `source_root` 가 linked worktree(데스크톱 앱의 `.claude/worktrees/<이름>`)면 finalize archive 는 그 worktree 의 `.agent-work/archive/` 에 남지만, `feature-patch.sh` 는 `feature_main_root`(메인 체크아웃) 아래만 찾아 "finalize 기록도 없다" 로 실패한다. 고쳐지기 전에는 스크립트의 archive 분기와 같은 명령을 `source_root` 기준으로 돌리고, 게시 파일은 세션이 읽을 수 있는 폴더로 복사해 올린다.
+- `/feature-patch` 출력이 이 세션이 읽을 수 없는 폴더(다른 원본의 `.agent-work/`)에 있으면 읽을 수 있는 폴더로 복사해 게시한다.
 
 ## 9. 구현 문서와 worker 환경
 
 - 기준선에 포맷 위반이 있으면 구현 계약 확정 전에 확인한다. 이번 피처에서 수정할 위반 경로는 사용자와 확인해 해당 IMP 의 changes 에 넣고, 범위 밖 포맷 변경은 워커에게 맡기지 않는다.
 - 계약 작성 계획은 활성 검사와 선언된 정책 경로만 보인다. 변경 범위의 기존 파일에 이미 있는 기준선 위반은 구현 계약 확정 전에 직접 확인하고, 필요한 검사 정책 변경은 사용자와 확인해 해당 IMP 와 적용 순서에 포함한다.
-- 검사기마다 대상 선정·제외 규칙이 다르고 하네스는 그 내용을 모른다. 생성 파일·스킬 파일을 제외하기로 했으면 `impl-docs.md` 의 "검사 대상이 달라지는 계약" 대로 활성 검사마다 확인한다.
 - 공용 타입에 필수 필드를 더하면 worktree 에서 임시로 넣고 컴파일러(`tsc --noEmit` 등)로 깨지는 파일을 모두 모아 범위에 넣는다. grep 은 보조다.
 - unit 이 문구·상수·출력 형식을 바꾸고 `targeted_test` 가 스모크 전체를 돌리면, 그 값을 grep·비교하는 다른 테스트를 문서 확정 전에 모아 그 unit 범위에 넣는다. 바꿀 문자열·상수 이름으로 tests 를 검색하고, 형식이 바뀌면(pretty → compact JSON 등) 공백에 기대는 단언도 찾는다. 빠뜨리면 unit 마다 범위 밖 단언 때문에 `UNDECIDED` → 범위 확장 왕복이 생긴다(한 피처에서 7회 났다).
 - 메서드 설명·삭제 예정 표시 등 불필요한 주석을 구현 계약에 요구하지 않는다. 필요한 주석은 프로젝트 conventions 와 실제 주석 검사 규칙을 따른다.
-- `targeted_test` 는 unit 의 observable behavior 를 검증하게 한다. 설정된 `UNIT_CHECK_CMD` 가 이미 검사하는 lint·타입 검사를 이유 없이 중복하지 않고, 필요한 검사가 빠져 최종 verify 에서만 드러나지 않도록 확인한다.
 - 셸이 필요한 `targeted_test` 는 argv 계약에 맞춰 unit 진입 전에 실행 가능한 스크립트를 호출한다. `pipefail` 아래에서는 `head` 로 출력을 끊지 말고 명령 종료 코드와 출력 검사를 분리한다(EPIPE). 선택적으로 생성되는 파일은 존재하는 경로만 도구에 넘긴다.
 - 새 검사 스크립트는 실행 전에 문법과 진입 가능 여부를 확인하고, 기존 코드가 새 요구를 위반하는 경우 해당 검사에서 의도한 이유로 실패하는지 확인한다.
 - 새 worktree 에 없는 ignored 의존성·테스트 입력·로컬 설정은 필요한 것만 워커 진입 전에 설치하거나 준비한다. 복사 전 필요한 경로와 민감 정보 여부를 확인한다. `UNIT_CHECK_ERROR` 등 환경 오류는 환경을 복구한 뒤 기존 재개 절차를 따르고, ignored 입력은 트리 지문에 포함되지 않음을 유의한다.
@@ -148,13 +136,12 @@
 - 결과 파일을 만드는 스크립트 unit 의 `targeted_test` 는 파일이 비어 있지 않은지만 보지 말고 알려진 값 하나 이상(예: 시나리오별 호출 수가 0 이 아님)을 단언한다. 존재만 보면 수정자가 실행하지 않고 고친 집계 결함이 최종 검증까지 통과한다.
 - 기준 구현과의 parity 를 요구하는 계약은 그 구현의 실제 동작을 실행해 확인한 뒤 쓴다. 확인 안 한 서술(예: "JS 는 이 입력을 U+FFFD 로 쓴다")이 REQUIRED 결정에 들어가면 리뷰가 attempt 마다 같은 이슈를 다시 낸다.
 - REQUIRED 결정에 "모두 예산 안에 끝내고 join 한다" 같은 절대 문구를 쓸 때는 사용자 공간에서 보장할 수 없는 경우(커널 안에서 막힌 write 등)를 예외로 함께 적는다. 빠지면 FIX 로 닫을 수 없는 리뷰 이슈가 교착까지 간다.
-- 두 런타임 출력을 비교하는 parity 스모크에서 fake 서버가 응답 직후 이벤트를 바로 보내면, 읽기 덩어리 차이 때문에 부하가 클 때만 결과가 갈린다(실패 사례가 매번 다르다). 사례 목록이 아니라 스위치 하나로 모든 사례의 응답–이벤트 경계를 고정하고, 단독 재실행 통과를 근거로 삼지 않는다.
+- 두 런타임 출력을 비교하는 스모크에 사례를 더할 때는 응답과 이벤트의 읽기 경계를 고정하는 스위치(`FAKE_PARITY_SYNC_MS`)를 함께 쓴다. 실패나 `INCONCLUSIVE` 를 단독 재실행 통과로 덮지 않는다(판정 불가의 뜻은 저장소의 `docs/testing.md`).
+- 검사 대상 제외와 `targeted_test` 작성은 `impl-docs.md` 를 본다.
 
 ## 10. finalize 와 동시 피처
 
-- 실측은 가능하면 DONE 전에 끝낸다. DONE 이후 변경은 `references/done-finalize.md` 의 재승인 절차를 따르고, 검증된 코드와 다른 변경을 승인된 결과로 간주하지 않는다.
 - 설계가 DONE 뒤 finalize 전 실측을 정했으면 worktree 를 건드리지 않고 사본에서 잰다. 기준선은 `git archive <bootstrap tree>`, 수정 후는 worktree 를 `.git`·의존성 폴더·`.agent-work` 를 빼고 rsync 한다. 측정 전후 worktree 의 `git status --porcelain` 과 `git diff` 해시가 같은지 보고, 결과는 `.agent-work/notes.md` 에 적는다.
 - 같은 저장소에 다른 피처 worktree 가 진행 중이면 finalize 질문에 반영 순서와 feature-scope.json 범위 겹침을 함께 묻는다.
 - 원본 스킬(embedded)로 도는 피처가 둘 이상이면 하나를 finalize 하는 순간 다른 피처의 러너 스크립트·프롬프트·`config.sh` 가 바뀐다. 워커 프롬프트 변경은 `WORKER_SESSION_MISMATCH`, config 덮어쓰기는 `CHANGE_ME` 거부로 나타났다(feature_008 finalize → feature_009). 진행 중인 피처가 끝난 뒤 finalize 하거나 피처마다 러너 사본을 쓴다. 이미 겹쳤으면 지문 입력 파일만 피처 시작 시점으로 잠시 되돌리고(백업 보관) 그 피처의 finalize 전에 복원한다 — 복원하지 않으면 병합 검사가 그 임시 값 때문에 실패한다.
-
-- Claude Advisor가 섞인 요청에서는 최상위 usage와 본 모델 iteration 합을 다시 더하지 않는다. 캐시 TTL 분해가 빠진 요청은 검증된 세부 내역으로만 복구하고, 이미 확인한 다른 구성 요소의 비용까지 버리지 않는다.
+- DONE 이후 변경의 재승인은 `done-finalize.md`, Advisor 가 섞인 요청의 사용량은 저장소의 `docs/telemetry.md` 를 본다.

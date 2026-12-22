@@ -76,17 +76,27 @@ done
 REAL_CLAUDE="$(command -v "$CONFIGURED_CLAUDE_BIN" || true)"
 REAL_CODEX="$(command -v "$CONFIGURED_CODEX_BIN" || true)"
 
-# fast/service tier: production 워커 호출(run_edit_role)은 service tier 플래그를 넘기지 않는다. codex 는 자기 전역 설정
-# (${CODEX_HOME:-~/.codex}/config.toml 의 service_tier)을 스스로 읽으므로, 여기서는 그 값을 관측해 보고만 한다 — 호출 경로를 복제하지 않는다.
+# fast/service tier: 워커가 Codex App Server 로 돌고 config.sh WORKER_SERVICE_TIER 가 있으면 production 호출이 그 등급을 보낸다(유효값은 role_service_tier 가 정한다).
+# 보내지 않으면 codex 가 자기 전역 설정(${CODEX_HOME:-~/.codex}/config.toml 의 service_tier)을 스스로 읽으므로 그 값을 관측해 보고만 한다.
+worker_service_tier() ( # config.sh 를 source 하지 않으므로 라우팅이 읽는 대입문만 옮겨 router.sh 에 묻는다
+  for name in WORKER_MODEL WORKER_CLI CLAUDE_BACKEND CODEX_BACKEND WORKER_SERVICE_TIER; do printf -v "$name" '%s' "$(read_assignment "$name")"; done
+  source "$SOURCE_ROOT/.claude/skills/feature/scripts/lib/backend/router.sh" && role_service_tier WORKER
+)
 fast_tier_line() {
   local cfg="${CODEX_HOME:-$HOME/.codex}/config.toml" tier=""
   case "$WORKER_CLI_KIND" in
     codex)
+      tier="$(worker_service_tier)" || return 1
+      case "$tier" in
+        "") ;;
+        priority) printf 'enabled (config.sh WORKER_SERVICE_TIER — production 호출이 service_tier="priority" 를 보냄)'; return 0;;
+        *)        printf 'disabled (config.sh WORKER_SERVICE_TIER — production 호출이 service_tier="%s" 를 보냄)' "$tier"; return 0;;
+      esac
       [ -f "$cfg" ] && tier="$(sed -n 's/^[[:space:]]*service_tier[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | tail -1)"
       case "$tier" in
-        fast|priority) printf 'enabled (codex config service_tier="%s" — production 호출이 플래그 없이 그대로 상속)' "$tier";;
-        "")            printf 'disabled (production 호출에 service tier 플래그 없음; codex config service_tier 미설정)';;
-        *)             printf 'disabled (production 호출에 service tier 플래그 없음; codex config service_tier="%s")' "$tier";;
+        fast|priority) printf 'enabled (codex config service_tier="%s" — 이번 설정의 호출은 등급을 보내지 않아 그대로 상속)' "$tier";;
+        "")            printf 'disabled (이번 설정의 호출은 등급을 보내지 않음; codex config service_tier 미설정)';;
+        *)             printf 'disabled (이번 설정의 호출은 등급을 보내지 않음; codex config service_tier="%s")' "$tier";;
       esac;;
     claude) printf 'disabled (claude 호출 경로에 service tier 옵션 없음)';;
   esac

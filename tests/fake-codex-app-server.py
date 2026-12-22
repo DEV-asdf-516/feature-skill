@@ -9,7 +9,9 @@
 # 환경 변수:
 #   FAKE_LOG       호출 로그(한 줄 하나): "spawn <argv>", "rpc <method> ..."
 #   FAKE_STATE     상태 디렉터리 — threads.json, reply-default.txt(최종 메시지, 없으면 {"ok":true})
-#   FAKE_SCENARIO  crash_after_turn_started: turn/start 응답과 turn/started 뒤 turn 을 완료로 기록하고 종료한다(호출은 불명, reconcile 로 복구)
+#                  wire.jsonl — 받은 것 그대로 한 줄에 JSON 하나: {"pid","argv"}(모든 실행) · {"pid","request"}(서버가 받은 method 있는 메시지). FAKE_STATE 가 없으면 쓰지 않는다
+#   FAKE_SCENARIO  settings_tier(serviceTier 를 flex 로 답한다) · settings_tier_none(그 키를 내지 않는다) · settings_tier_null(null 로 답한다). 기본은 -c service_tier 로 받은 값, 없으면 키 없음
+#                  crash_after_turn_started: turn/start 응답과 turn/started 뒤 turn 을 완료로 기록하고 종료한다(호출은 불명, reconcile 로 복구)
 # =============================================================
 import json
 import os
@@ -25,9 +27,9 @@ REQUESTS = ["initialize", "thread/start", "thread/resume", "turn/start", "turn/i
 NOTIFICATIONS = ["thread/started", "turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta",
                  "thread/tokenUsage/updated", "error", "configWarning", "thread/compacted"]
 FIELDS = {
-    "v2/TurnStartParams.json": ["threadId", "input", "outputSchema", "effort", "model", "clientUserMessageId", "cwd", "approvalPolicy"],
-    "v2/ThreadStartParams.json": ["ephemeral", "sandbox", "approvalPolicy", "cwd", "model"],
-    "v2/ThreadResumeParams.json": ["threadId", "excludeTurns", "sandbox", "approvalPolicy", "cwd", "model"],
+    "v2/TurnStartParams.json": ["threadId", "input", "outputSchema", "effort", "model", "serviceTier", "clientUserMessageId", "cwd", "approvalPolicy"],
+    "v2/ThreadStartParams.json": ["ephemeral", "sandbox", "approvalPolicy", "cwd", "model", "serviceTier"],
+    "v2/ThreadResumeParams.json": ["threadId", "excludeTurns", "sandbox", "approvalPolicy", "cwd", "model", "serviceTier"],
 }
 SANDBOX = {"read-only": {"type": "readOnly", "networkAccess": False},
            "workspace-write": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False}}
@@ -38,6 +40,13 @@ def log(line):
         f.write(line + "\n")
 
 
+def wire(entry):
+    if os.environ.get("FAKE_STATE") and os.path.isdir(STATE):
+        with open(os.path.join(STATE, "wire.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"pid": os.getpid(), **entry}, ensure_ascii=False) + "\n")
+
+
+wire({"argv": argv})
 if argv[:1] == ["--version"]:
     print("codex-cli 9.9.9-fake-py")
     sys.exit(0)
@@ -110,9 +119,16 @@ def thread_view(tid, t):
 
 
 def thread_response(tid, t, p):
-    return {"thread": thread_view(tid, t), "model": p.get("model"), "modelProvider": "openai", "approvalPolicy": p.get("approvalPolicy"),
+    response = {"thread": thread_view(tid, t), "model": p.get("model"), "modelProvider": "openai", "approvalPolicy": p.get("approvalPolicy"),
             "approvalsReviewer": "user", "cwd": p.get("cwd"), "sandbox": SANDBOX.get(p.get("sandbox")),
             "reasoningEffort": conf.get("model_reasoning_effort")}
+    if "settings_tier" in SCENARIO:
+        response["serviceTier"] = "flex"
+    elif "settings_tier_null" in SCENARIO:
+        response["serviceTier"] = None
+    elif "settings_tier_none" not in SCENARIO and "service_tier" in conf:
+        response["serviceTier"] = conf["service_tier"]
+    return response
 
 
 def effective():
@@ -186,6 +202,7 @@ for line in sys.stdin:
     if method is None:
         log("approval-response " + json.dumps(msg.get("result", msg.get("error"))))
         continue
+    wire({"request": msg})
     if method == "initialize":
         opt_out = set((p.get("capabilities") or {}).get("optOutNotificationMethods") or [])
         log("rpc initialize client=%s" % (p.get("clientInfo") or {}).get("name"))

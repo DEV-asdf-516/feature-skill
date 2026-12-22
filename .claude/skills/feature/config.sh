@@ -65,6 +65,14 @@ CLAUDE_BACKEND="native"
 # 기본값은 app_server 다. 이 줄이 없거나 빈 값이어도 app_server 로 동작한다 — legacy_exec 는 명시했을 때만이다.
 # 진행 중인 피처의 세션(.session-*)은 backend 를 바꿔도 자동으로 옮겨 가지 않는다 — SESSION_BACKEND_MISMATCH / WORKER_SESSION_MISMATCH 로 멈춘다.
 CODEX_BACKEND="app_server"
+# 역할별 Codex 서비스 등급(선택). 그 역할이 실제로 Codex App Server 로 돌 때만 쓴다 — Claude 모델과 legacy_exec 역할에는 영향이 없다.
+# fast 와 priority 는 둘 다 priority 로 보내고, 다른 값은 적은 그대로 보낸다. 환경 변수가 있으면 그 값이 우선한다. 빈 값(또는 줄 없음)이면 아무것도 보내지 않아 codex 자체 설정이 그대로 적용된다.
+# 서버가 요청과 다른 등급을 답하면 모델 호출 전에 멈춘다(CODEX_APP_SERVER_SETTINGS_MISMATCH — references/codex-app-server.md).
+DESIGNER_SERVICE_TIER="${DESIGNER_SERVICE_TIER:-}"
+VALIDATOR_SERVICE_TIER="${VALIDATOR_SERVICE_TIER:-}"
+WORKER_SERVICE_TIER="${WORKER_SERVICE_TIER:-}"
+REVIEWER_SERVICE_TIER="${REVIEWER_SERVICE_TIER:-}"
+FIXER_SERVICE_TIER="${FIXER_SERVICE_TIER:-}"
 CODEX_APP_SERVER_RPC_TIMEOUT_SEC="${CODEX_APP_SERVER_RPC_TIMEOUT_SEC:-120}"   # initialize · thread/start · thread/resume · turn/start '응답' 대기 한도(초). turn/start 응답이 이 안에 없으면 불명(UNKNOWN)으로 멈춘다
 CODEX_APP_SERVER_TURN_TIMEOUT_SEC="${CODEX_APP_SERVER_TURN_TIMEOUT_SEC:-0}"   # turn 완료 대기 한도(초). 0 = 한도 없음(codex exec 와 같다). 넘으면 재전송 없이 불명(UNKNOWN)으로 멈춘다
 CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT="${CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT:-2000}"   # 최종 메시지가 공백 문자만 이만큼(자) 이어지면 turn 을 중단하고 결과를 쓰지 않는다(출력 폭주 감시, 재전송 없음). 0 = 끔

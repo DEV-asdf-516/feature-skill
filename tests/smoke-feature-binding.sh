@@ -11,7 +11,7 @@
 #   B3. 같은 피처의 동시 첫 시작: 기록은 하나, 진 쪽은 RUNTIME_BINDING_MISMATCH. feature.json 만 있는 중단된 생성은 다음 시작이 결속한다
 #   B4. 실패 코드(MISSING·INVALID·MISMATCH·VERSION_MISSING·VERSION_INVALID) — 러너의 모든 모드·단독 명령·entry/run/exec 에서 쓰기·모델 호출 없음. 안내된 update 가 같은 id 를 되살린다
 #   B5. 동시 update·여러 피처의 동시 시작: 모든 피처가 완전한 한 버전에 결속되고 그 버전만 돌았다
-#   S1. B 가 기본일 때 A 피처의 entry·run·exec·안내된 경로·worktree 안 실행·비용 조회·patch·reapprove·finalize·재시도·진단은 A, 새 id 는 기본 버전. archive 가 결속을 보존한다
+#   S1. B 가 기본일 때 A 피처의 entry·run·exec·안내된 경로·worktree 안 실행·비용 조회·patch(연결된 원본 포함)·reapprove·finalize·재시도·진단은 A, 새 id 는 기본 버전. archive 가 결속을 보존한다
 #   W1. WORK_DIR 을 바꾼 프로젝트: 지정한 경로의 worktree 안에서도 관례 경로에서도 결속된 A 를 고르고, 기록만 사라지면 어느 위치에서도 기본 버전으로 대신하지 않는다
 #   S2. 프로젝트 사본·초기화 안 된 저장소·저장소 밖·다른 저장소의 entry, 결속 없는 archive, 잘못된 exec 이름
 #   S3. native 요청·이어가기 기록의 runtime_id, 기록된 러너 경로, 압축 복구의 명령, 후속 대기의 버전 검증
@@ -228,7 +228,7 @@ git -C "$PROJ" worktree add -q --detach "$W/plain-linked" >/dev/null 2>&1 || fai
 cp "$CFG" "$TMP/config.good"; echo 'false' >> "$CFG"; echo 'false' >> "$W/plain-linked/.claude/feature/config.sh"   # 선택은 자기 작업 트리의 설정을 먼저 본다 — 둘 다 실패하게 한다
 entry_is "S1(피처 없이, 원본, 설정 실패)" "$PROJ" "$B" "$VB" --skill feature-patch
 entry_is "S1(피처 없이, linked worktree, 설정 실패)" "$W/plain-linked" "$B" "$VB" --skill feature-patch
-cat "$TMP/config.good" > "$CFG"
+cat "$TMP/config.good" > "$CFG"; cat "$TMP/config.good" > "$W/plain-linked/.claude/feature/config.sh"
 on_a() { # label cwd want-rc cmd… — A 만 돌고 결속은 그대로
   local label="$1" cwd="$2" want="$3"; shift 3
   run_in "$cwd" "$@"
@@ -274,6 +274,49 @@ on_a "다른 피처의 worktree 에서 finalize 뒤 비용 조회" "$(tree_of b2
 on_a "archive 지정 진단" "$PROJ" 0 bash "$LAUNCHER" run --feature s1 --finalize-diagnose --archive-dir "$ARCHIVE"
 on_a "finalize 뒤 patch" "$PROJ" 0 bash "$LAUNCHER" exec feature-patch.sh --feature s1 --summary --feature
 entry_is "S1(finalize 뒤 patch entry)" "$PROJ" "$A" "$VA" --skill feature-patch --feature s1
+# 연결된 원본의 피처도 main·그 원본·제3의 worktree 에서 같은 기록과 결속 버전을 쓴다
+LO="$W/linked-origin"; git -C "$PROJ" worktree add -q --detach "$LO" >/dev/null 2>&1 || fail "S1: 연결된 원본 준비 실패"
+run_in "$LO" bash "$A/scripts/feature-run.sh" --feature lo; WL="$(tree_of lo)"; [ "$RC" = 3 ] && bound_to "$WL" "$VA" || fail "S1: 연결된 원본의 피처 준비 실패(rc $RC)"
+echo "연결된 원본의 변경" > "$WL/lo.txt"
+entry_is "S1(연결된 원본, finalize 전 patch entry)" "$PROJ" "$A" "$VA" --skill feature-patch --feature lo
+on_a "연결된 원본, finalize 전 patch" "$PROJ" 0 bash "$LAUNCHER" exec feature-patch.sh --feature lo
+LP="$LO/.agent-work/feature-patch/lo"; [ "$(jq -r .origin_root "$LP/meta.json")" = "$LO" ] || fail "S1: finalize 전 patch 의 원본이 다름"
+mark_done "$WL" "$A"; on_a "연결된 원본의 finalize" "$LO" 0 bash "$LAUNCHER" run --feature lo --finalize
+LA="$(ls -d "$LO/.agent-work/archive/worktree/lo"/*)"
+trees_state() { local tree; for tree in "$PROJ" "$LO" "$W/plain-linked"; do GIT_OPTIONAL_LOCKS=0 git -C "$tree" status --porcelain; shasum "$(git -C "$tree" rev-parse --absolute-git-dir)/index"; done; }
+trees_before="$(trees_state)"
+patch_same() { # label cwd archive — entry·exec·직접 실행이 같은 기록과 A 를 쓴다
+  local way
+  entry_is "S1($1, patch entry)" "$2" "$A" "$VA" --skill feature-patch --feature lo
+  for way in "$LAUNCHER exec feature-patch.sh" "$A/scripts/feature-patch.sh"; do
+    echo stale > "$LP/patch.txt"
+    # shellcheck disable=SC2086
+    on_a "$1, $way" "$2" 0 bash $way --feature lo
+    cmp -s "$3/feature.patch" "$LP/patch.txt" && jq -e --arg root "$LO" --arg origin "finalize archive $(basename "$3") (FINALIZED)" --slurpfile rec "$3/finalize.json" \
+      '.origin_root == $root and .origin == $origin and .base_tree == $rec[0].base_tree and .feature_tree == $rec[0].feature_tree' "$LP/meta.json" >/dev/null || fail "S1($1, $way): 연결된 원본의 기록과 다름"
+  done
+}
+for cwd in "$PROJ" "$LO" "$W/plain-linked"; do patch_same "$cwd" "$cwd" "$LA"; done
+on_a "명시 루트의 patch" / 0 env FEATURE_PROJECT_ROOT="$PROJ" bash "$LAUNCHER" exec feature-patch.sh --feature lo
+# 더 최근의 손상된 기록은 건너뛰고, 유효한 기록이 없으면 기본 버전으로 대신하지 않는다
+BAD="$LO/.agent-work/archive/worktree/lo/99990101-000000"; cp -R "$LA" "$BAD"; jq '.runtime.created_at = "다름"' "$LA/finalize.json" > "$BAD/finalize.json"
+patch_same "더 최근의 손상된 기록" "$PROJ" "$LA"
+cp "$LA/finalize.json" "$TMP/lo.good"; echo '{' > "$LA/finalize.json"
+for way in "$LAUNCHER entry --skill feature-patch" "$LAUNCHER exec feature-patch.sh" "$A/scripts/feature-patch.sh"; do
+  # shellcheck disable=SC2086
+  refused "S1(유효한 기록 없음: $way)" "$PROJ" "feature lo 의 유효한 finalize 기록이 원본 $LO 에 없다" bash $way --feature lo
+  grep -qF "$BAD: RUNTIME_BINDING_INVALID" "$TMP/out" && grep -qF "$LA: finalize.json" "$TMP/out" || fail "S1: 기록마다의 원인이 없음: $(cat "$TMP/out")"
+done
+cat "$TMP/lo.good" > "$LA/finalize.json"; mv "$BAD" "$TMP/lo-bad"
+# 같은 id 의 기록이 두 원본에 있으면 제3의 worktree 에서는 멈춘다
+TWIN="$PROJ/.agent-work/archive/worktree/lo/20260101-000000"; mkdir -p "$TWIN"; cp "$LA/feature.patch" "$TWIN/"; jq --arg root "$PROJ" 'del(.runtime) | .source_root = $root' "$LA/finalize.json" > "$TWIN/finalize.json"
+for way in "$LAUNCHER entry --skill feature-patch" "$LAUNCHER exec feature-patch.sh" "$A/scripts/feature-patch.sh"; do
+  # shellcheck disable=SC2086
+  refused "S1(두 원본의 같은 id: $way)" "$W/plain-linked" "feature lo 의 finalize 기록이 여러 원본에 있어" bash $way --feature lo
+done
+patch_same "두 원본의 같은 id, 연결된 원본" "$LO" "$LA"
+entry_is "S1(두 원본의 같은 id, main 의 결속 없는 기록)" "$PROJ" "$B" "$VB" --skill feature-patch --feature lo
+[ "$(trees_state)" = "$trees_before" ] || fail "S1: patch 가 어느 working tree 의 status 나 index 를 바꿈"
 for args in "feature-run.sh --feature s1 --finalize" "feature-run.sh --feature s1 --finalize-diagnose" "feature-patch.sh --feature s1"; do
   # shellcheck disable=SC2086
   refused "S1(다른 버전으로 archive 읽기: $args)" "$PROJ" "RUNTIME_BINDING_MISMATCH: .*$ARCHIVE" bash "$B/scripts/"$args
@@ -314,7 +357,9 @@ run_in "$PROJ" bash "$LAUNCHER" run --feature old --finalize-diagnose
 ran "S2(결속 없는 archive)" "$B"
 # WORK_DIR 을 바꾼 프로젝트의 archive
 git init -q "$W/custom"; mkdir -p "$W/custom/.claude/feature" "$W/custom/.state/archive/worktree/done/20260101-000000"
-{ cat "$CFG"; echo 'WORK_DIR=".state"'; } > "$W/custom/.claude/feature/config.sh"; cp "$ARCHIVE/finalize.json" "$W/custom/.state/archive/worktree/done/20260101-000000/"
+{ cat "$CFG"; echo 'WORK_DIR=".state"'; } > "$W/custom/.claude/feature/config.sh"
+echo "done patch" > "$W/custom/.state/archive/worktree/done/20260101-000000/feature.patch"
+jq --arg root "$W/custom" '.feature = "done" | .source_root = $root | .runtime.origin_root = $root' "$ARCHIVE/finalize.json" > "$W/custom/.state/archive/worktree/done/20260101-000000/finalize.json"
 entry_is "S2(설정된 WORK_DIR 의 archive)" "$W/custom" "$A" "$VA" --skill feature-patch --feature done
 # 프로젝트 사본·초기화 안 된 저장소
 EMB="$W/embedded"; git init -q -b main "$EMB"; mkdir -p "$EMB/.claude/skills" "$EMB/.claude/hooks"

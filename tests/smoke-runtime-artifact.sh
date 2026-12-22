@@ -42,11 +42,11 @@ for name in feature-contract feature-codex-app-server feature-watch; do
   jq -e --arg k "$name" --slurpfile m "$MANIFEST" '.kind == $k and .abi == $m[0].abi and .generation == $m[0].generation' <<< "$out" > /dev/null \
     && ok "R1: $name kind·abi·generation 이 manifest 와 같음" || fail "R1: $name 자기 기술이 manifest 와 다름: $out"
   case "$name" in
-    feature-contract) want='{"kind":"feature-contract","abi":1,"generation":2,"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0","codec":{"crate":"toon-format","version":"0.7.0"},"contract_schema_versions":[1,2]}'
+    feature-contract) want='{"kind":"feature-contract","abi":1,"generation":3,"schema_version":1,"canon_version":1,"checker_version":1,"toon":"4.4.0","codec":{"crate":"toon-format","version":"0.7.0"},"contract_schema_versions":[1,2]}'
       jq -e --slurpfile m "$MANIFEST" '.codec.crate == $m[0].codec.crate and .codec.version == $m[0].codec.version' <<< "$out" > /dev/null \
         && ok "R1: feature-contract codec 이 manifest 의 codec 과 같음" || fail "R1: feature-contract codec 이 manifest 와 다름: $out";;
-    feature-watch) want='{"kind":"feature-watch","abi":1,"generation":2}';;
-    *) want='{"kind":"feature-codex-app-server","abi":1,"generation":2,"hook_gate":3,"record_version":1,"runtime_version":"1"}';;
+    feature-watch) want='{"kind":"feature-watch","abi":1,"generation":3}';;
+    *) want='{"kind":"feature-codex-app-server","abi":1,"generation":3,"hook_gate":3,"record_version":1,"runtime_version":"1"}';;
   esac
   [ "$out" = "$want" ] && ok "R1: $name 출력 바이트가 계약과 같음" || fail "R1: $name 출력 '$out' ≠ '$want'"
 done
@@ -98,15 +98,15 @@ d="$(fresh size)"; set_manifest "$d" '.binaries["feature-contract"].size += 1'; 
 case "$(uname -m)" in arm64|aarch64) other=x86_64-unknown-linux-gnu;; *) other=aarch64-apple-darwin;; esac
 d="$(fresh arch)"; set_manifest "$d" '.target = $t' --arg t "$other"; expect "다른 OS/arch manifest($other)" "$d" target
 d="$(fresh m-abi)"; set_manifest "$d" '.abi = 2'; expect "manifest abi 2" "$d" abi
-d="$(fresh m-gen)"; set_manifest "$d" '.generation = 1'; expect "manifest generation 1(이전 세대)" "$d" generation
+d="$(fresh m-gen)"; set_manifest "$d" '.generation = 2'; expect "manifest generation 2(이전 세대)" "$d" generation
 d="$(fresh no-rustc)"; set_manifest "$d" 'del(.rustc)'; expect "manifest rustc 없음" "$d" manifest
 d="$(fresh no-codec)"; set_manifest "$d" 'del(.codec)'; expect "manifest codec 출처 없음" "$d" manifest
 d="$(fresh bad-codec-sum)"; set_manifest "$d" '.codec.checksum = "xyz"'; expect "manifest codec checksum 형식 오류" "$d" manifest
 d="$(fresh bad-codec-lic)"; set_manifest "$d" '.codec.license = 1'; expect "manifest codec license 형식 오류" "$d" manifest
 d="$(fresh info-fail)"; stub "$d" feature-contract '' 3; expect "--runtime-info 실패" "$d" runtime-info
-d="$(fresh kind)"; stub "$d" feature-codex-app-server '{"kind":"feature-contract","abi":1,"generation":2}'; expect "다른 kind stub" "$d" kind
-d="$(fresh abi)"; stub "$d" feature-contract '{"kind":"feature-contract","abi":2,"generation":2}'; expect "abi 2 stub" "$d" abi
-d="$(fresh gen)"; stub "$d" feature-codex-app-server '{"kind":"feature-codex-app-server","abi":1,"generation":1}'; expect "generation 1 stub(이전 세대)" "$d" generation
+d="$(fresh kind)"; stub "$d" feature-codex-app-server '{"kind":"feature-contract","abi":1,"generation":3}'; expect "다른 kind stub" "$d" kind
+d="$(fresh abi)"; stub "$d" feature-contract '{"kind":"feature-contract","abi":2,"generation":3}'; expect "abi 2 stub" "$d" abi
+d="$(fresh gen)"; stub "$d" feature-codex-app-server '{"kind":"feature-codex-app-server","abi":1,"generation":2}'; expect "generation 2 stub(이전 세대)" "$d" generation
 
 # ---- R7. 한 프로세스 안의 재검증 — 통과는 경로가 아니라 내용에 묶인다(같은 inode 를 바꾼 경우·교체한 경우 모두 다시 검사)
 R7_SKILL="$WORK/r7-skill"; mkdir -p "$R7_SKILL/bin" && cp -p "$RT"/* "$R7_SKILL/bin/"
@@ -136,7 +136,7 @@ r7="$(FEATURE_SKILL_DIR="$R7_SKILL" bash -c '
 
 # ---- R7s. 같은 재검증의 공용 배치 짝 — 사본(.runtime-gen-*)을 만들지 않는다
 R7S_VERSION="$WORK/r7s-version"; mkdir -p "$R7S_VERSION/bin" && cp -p "$RT"/* "$R7S_VERSION/bin/" && echo '{}' > "$R7S_VERSION/release-manifest.json"
-R7S_SWAP="$(fresh r7s-swap)"; stub "$R7S_SWAP" feature-contract '{"kind":"feature-contract","abi":1,"generation":2}' "\$(touch $WORK/r7s-ran; echo 0)"
+R7S_SWAP="$(fresh r7s-swap)"; stub "$R7S_SWAP" feature-contract '{"kind":"feature-contract","abi":1,"generation":3}' "\$(touch $WORK/r7s-ran; echo 0)"
 [ "$(verify_detail "$R7S_SWAP")" = OK ] && [ -e "$WORK/r7s-ran" ] || fail "R7s: 전제 — 바꿔 넣을 런타임이 그 자체로 유효하지 않거나 실행 흔적을 남기지 않음: $(verify_detail "$R7S_SWAP")"
 mv "$WORK/r7s-ran" "$WORK/r7s-ran.premise"
 r7s="$(FEATURE_SKILL_DIR="$R7S_VERSION" bash -c '

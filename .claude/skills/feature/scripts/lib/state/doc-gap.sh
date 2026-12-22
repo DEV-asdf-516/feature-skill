@@ -454,14 +454,16 @@ _doc_gap_ext_policy_path() { # path → 0 이면 정책 입력
     | any($c1, $c2, $c3, $c4, $c5, $tts[]; norm | (test($plain) or test($dyn)))' 2>/dev/null)" || return 2
   case "$out" in true) return 0;; false) return 1;; *) return 2;; esac
 }
-# 추가 경로 하나의 설정·환경 의존 판정(하네스 게이트·VCS 영역 / conventions 파일 / 검사 정책 입력 / 디렉터리 / gitignore) → 사유(막을 경로가 아니면 빈 출력).
+# 추가 경로 하나의 설정·환경 의존 판정(하네스 게이트·VCS 영역 / conventions 파일 / 요구 출처 파일 / 검사 정책 입력 / 디렉터리 / gitignore) → 사유(막을 경로가 아니면 빈 출력).
 #   manifest 의 진행 상태(부분 적용)와 무관하다 — 최초 검증과 중단 복구(APPLYING)·APPLIED 재개가 같은 판정을 쓴다(그 사이 설정·.gitignore·.git/info/exclude 가 바뀔 수 있다).
 #   반환 1 = 판정 실패 — 그때 stdout 은 실패 사유다(호출자가 detail 에 싣는다). git check-ignore 는 0 = 무시됨(거부), 1 = 무시 안 됨(진행), 그 밖(심볼릭 링크 아래 경로 등)은 판정 실패다.
 _doc_gap_ext_protected_why() { # path
-  local conv_rel prc=0 err
+  local conv_rel prc=0 err sources
   conv_rel="${CONVENTIONS_FILE:-}"; conv_rel="${conv_rel#"$PROJECT_ROOT"/}"
   if _doc_gap_ext_harness_path "$1"; then printf '%s' "하네스 게이트·VCS 영역(WORK_DIR·.git·.codex·.claude 의 hooks/settings/agents/ALLOW_*·실행 중인 스킬)"; return 0; fi
   if [ -n "$conv_rel" ] && [ "$1" = "$conv_rel" ]; then printf '%s' "conventions 파일(합의·계약 입력)"; return 0; fi
+  sources="$(jq -r --arg p "$1" '[.request.sources[] | select(.path == $p) | .id] | join(", ")' "$CONTRACT_FILE" 2>/dev/null)" || { printf '%s' "요구 출처 판정 실패($1) — $CONTRACT_FILE 을 읽을 수 없다"; return 1; }
+  if [ -n "$sources" ]; then printf '%s' "이 계약의 요구 출처($sources) — 고치면 설계·구현 합의가 무효가 된다. 요구를 이 피처가 바꾸지 않는 별도 문서에 두거나 finalize 뒤에 고친다"; return 0; fi
   _doc_gap_ext_policy_path "$1" || prc=$?
   case "$prc" in
     0) printf '%s' "검사 정책 입력(검사·테스트 명령·unit targeted_test 가 가리키는 파일 — 따옴표·./·저장소 루트·\$변수/ 표기 포함 — 또는 UNIT_CHECK_POLICY_PATHS) — 규칙 완화 여부를 러너가 판정할 수 없다"; return 0;;
@@ -638,16 +640,16 @@ _doc_gap_ext_roll_forward() {
   want_impl="$(doc_gap_field '.scope_extension.contract_sha256 // ""')" || return 4
   want_fz="$(doc_gap_field '.scope_extension.approved_frozen_hash // ""')" || return 4
   [ -n "$want_impl" ] && [ -n "$want_fz" ] \
-    || { DOC_GAP_EXT_DETAIL="scope_extension 기록(APPLYING)에 정본 sha·예상 승인 지문이 없다 — 온전하지 않은 기록에 승인 지문을 새로 만들지 않는다. 체크포인트를 손으로 고치지 않는다 — 확장을 버리려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
+    || { DOC_GAP_EXT_DETAIL="scope_extension 기록(APPLYING)에 정본 sha·예상 승인 지문이 없다 — 온전하지 않은 기록에 승인 지문을 새로 만들지 않는다. 체크포인트를 손으로 고치지 않는다 — 확장을 버리려면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의)"; return 2; }
   [ "$(_doc_gap_file_sha "$CONTRACT_FILE")" = "$want_impl" ] \
-    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록(APPLYING)한 뒤 계약 정본이 바뀌었다 — 이어 적용하지 않는다(manifest 를 쓰지 않았고 새 승인 지문을 만들지 않는다). 정본을 기록 때 내용으로 되돌리고 재실행하거나, 새 구현 제안이면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의). 자동 원복 없음"; return 2; }
+    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록(APPLYING)한 뒤 계약 정본이 바뀌었다 — 이어 적용하지 않는다(manifest 를 쓰지 않았고 새 승인 지문을 만들지 않는다). 정본을 기록 때 내용으로 되돌리고 재실행하거나, 새 구현 제안이면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의). 자동 원복 없음"; return 2; }
   for ((i = 0; i < n; i++)); do
     f="$(jq -r --argjson i "$i" '.scope_extension.manifests[$i].path' "$DOC_GAP_RESUME")"
     base="$(jq -r --argjson i "$i" '.scope_extension.manifests[$i].base_sha256' "$DOC_GAP_RESUME")"
     target="$(jq -r --argjson i "$i" '.scope_extension.manifests[$i].approved_sha256' "$DOC_GAP_RESUME")"
     cur="$(_doc_gap_file_sha "$f")" || return 4
     [ "$cur" != "$target" ] || continue
-    [ "$cur" = "$base" ] || { DOC_GAP_EXT_DETAIL="범위 확장 적용 도중 $f 가 적용 전(${base:0:12}…)도 적용 후(${target:0:12}…)도 아닌 내용(${cur:0:12}…)이 됐다 — 이어 쓰지 않는다(자동 원복 없음). 누가 바꿨는지 확인한 뒤 그 파일을 기록된 적용 전 또는 적용 후 내용으로 되돌리고 재실행하거나, 확장을 버리려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
+    [ "$cur" = "$base" ] || { DOC_GAP_EXT_DETAIL="범위 확장 적용 도중 $f 가 적용 전(${base:0:12}…)도 적용 후(${target:0:12}…)도 아닌 내용(${cur:0:12}…)이 됐다 — 이어 쓰지 않는다(자동 원복 없음). 누가 바꿨는지 확인한 뒤 그 파일을 기록된 적용 전 또는 적용 후 내용으로 되돌리고 재실행하거나, 확장을 버리려면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의)"; return 2; }
     tmp="$f.scope-ext.tmp"
     _doc_gap_ext_transform "$f" "$uf" > "$tmp" || { rm -f "$tmp"; return 4; }
     [ "$(_doc_gap_file_sha "$tmp")" = "$target" ] || { rm -f "$tmp"; DOC_GAP_EXT_DETAIL="$f 의 확장 결과가 기록된 적용 후 해시와 다르다(같은 입력의 결정적 변환이어야 한다) — 쓰지 않았다"; return 4; }
@@ -682,20 +684,20 @@ doc_gap_scope_extension_apply() {
       _doc_gap_ext_journal "$req_sha" || return 4;;
     APPLYING|APPLIED)
       if [ -n "$req_sha" ] && [ "$req_sha" != "$(doc_gap_field '.scope_extension.request_sha256 // ""')" ]; then
-        DOC_GAP_EXT_DETAIL="이 체크포인트의 범위 확장은 이미 기록됐다($st, $(doc_gap_field '.scope_extension.gap_tag')) — 내용이 다른 새 요청($DOC_GAP_SCOPE_EXT_FILE)은 받지 않는다(한 체크포인트의 확장은 한 번). 그 요청 파일을 치우고 재실행하거나, 파일을 더 넣어야 하면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"
+        DOC_GAP_EXT_DETAIL="이 체크포인트의 범위 확장은 이미 기록됐다($st, $(doc_gap_field '.scope_extension.gap_tag')) — 내용이 다른 새 요청($DOC_GAP_SCOPE_EXT_FILE)은 받지 않는다(한 체크포인트의 확장은 한 번). 그 요청 파일을 치우고 재실행하거나, 파일을 더 넣어야 하면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의)"
         return 2
       fi;;
     *) DOC_GAP_EXT_DETAIL="알 수 없는 scope_extension.state: $st"; return 2;;
   esac
   # 승인 결속: 그 gap 의 답 줄이 기록 때와 같아야 한다(승인 뒤 결정이 바뀌었으면 그 확장은 다른 결정의 것이다)
   [ "$(_doc_gap_answer_sha "$(doc_gap_field '.scope_extension.gap_tag')")" = "$(doc_gap_field '.scope_extension.decision_sha256')" ] \
-    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록한 뒤 gap $(doc_gap_field '.scope_extension.gap_tag') 의 답(원장의 마지막 답 USER_DECISION)이 바뀌었다 — 승인된 결정이 아니다. 기록 뒤 붙인 답을 확인하고, 결정을 바꾸려면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
+    || { DOC_GAP_EXT_DETAIL="범위 확장을 기록한 뒤 gap $(doc_gap_field '.scope_extension.gap_tag') 의 답(원장의 마지막 답 USER_DECISION)이 바뀌었다 — 승인된 결정이 아니다. 기록 뒤 붙인 답을 확인하고, 결정을 바꾸려면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의)"; return 2; }
   # 경로 판정 재확인: 기록(APPLYING)·적용(APPLIED) 뒤 설정(검사 명령·targeted test·UNIT_CHECK_POLICY_PATHS·conventions·실행 중인 스킬)이나
   # 무시 규칙(.gitignore·.git/info/exclude)·디렉터리 여부가 바뀌어 추가 경로를 막아야 하면 이어 적용·요청 소비·수리를 하지 않는다 —
   # 최초 검증 때의 판정을 재개에 그대로 쓰지 않는다(manifest 부분 적용 상태에서도 같은 판정). 판정 자체가 실패하면(check-ignore 오류) 멈춘다(4).
   local pr
   pr="$(_doc_gap_ext_protected_reasons "$(doc_gap_field '.scope_extension.unit_files | tojson')")" || { DOC_GAP_EXT_DETAIL="범위 확장 재개 전 경로 판정 실패 — ${pr:-사유 없음}"; return 4; }
-  [ -z "$pr" ] || { DOC_GAP_EXT_DETAIL="범위 확장을 기록($(doc_gap_field '.scope_extension.state'))한 뒤 다시 본 보호 판정에서 추가 경로가 막힌다 — $pr. 이어 적용·요청 소비·수리를 하지 않았다(manifest 는 지금 상태 그대로, 자동 원복 없음). 설정·무시 규칙(.gitignore·.git/info/exclude)을 기록 때로 되돌리고 재실행하거나, 그 파일을 범위에 둘 수 없으면 사용자 확인 뒤 doc-gap-resume.json 을 옮기고 재실행(impl 재합의)"; return 2; }
+  [ -z "$pr" ] || { DOC_GAP_EXT_DETAIL="범위 확장을 기록($(doc_gap_field '.scope_extension.state'))한 뒤 다시 본 보호 판정에서 추가 경로가 막힌다 — $pr. 이어 적용·요청 소비·수리를 하지 않았다(manifest 는 지금 상태 그대로, 자동 원복 없음). 설정·무시 규칙(.gitignore·.git/info/exclude)을 기록 때로 되돌리고 재실행하거나, 그 파일을 범위에 둘 수 없으면 $(contract_doc_gap_keep_hint) 재실행(impl 재합의)"; return 2; }
   if [ "$(doc_gap_field '.scope_extension.state')" != APPLIED ]; then _doc_gap_ext_preconditions || return $?; _doc_gap_ext_roll_forward || return $?; fi
   if [ -n "$req_sha" ]; then mv "$DOC_GAP_SCOPE_EXT_FILE" "$WORK_DIR/doc-gap-scope-extension.used.$(date '+%Y%m%d-%H%M%S').json" || return 4; fi
   return 0

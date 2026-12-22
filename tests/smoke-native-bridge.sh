@@ -874,6 +874,7 @@ idd2="$(req_get '.request_id')"; sim_pre; sim_main_result "$SIM_TU" user-rejecte
 role_ro VALIDATOR "validator-design-12-b" "design-validator-round-12" "$TMP/d1b.json"; [ "$RC" = 43 ] && grep -q 'NATIVE_DISPATCH_DENIED' "$TMP/last.log" || fail "D1: 사용자 거절(user-rejected)이 거부로 판정되지 않음 (rc $RC)"
 ( bash "$BR" discard "$idd2" ) > "$TMP/last.log" 2>&1 || { cat "$TMP/last.log"; fail "D1: 거부된 요청의 discard 실패"; }
 [ ! -e "$ND/pending.json" ] && [ "$(jq -r '.state + "/" + .abandoned_from_state' "$ND/requests/$idd2.json")" = "ABANDONED/DISPATCHING" ] || fail "D1: discard 가 요청을 치우지 않음"
+[ "$(jq -r '.abandoned_dispatch_evidence.verdict' "$ND/requests/$idd2.json")" = DENIED ] || fail "D1: discard 가 확인한 거부 판정을 남기지 않음"
 # 모르는 형태의 오류(거부 종류 없음)는 거부가 아니다 — 불명으로 남는다
 role_ro VALIDATOR "validator-design-12-c" "design-validator-round-12" "$TMP/d1b.json"; [ "$RC" = 42 ] || fail "D1: 요청 재발행 실패"
 idd3="$(req_get '.request_id')"; sim_pre
@@ -882,6 +883,7 @@ role_ro VALIDATOR "validator-design-12-d" "design-validator-round-12" "$TMP/d1b.
 [ "$RC" = 42 ] && grep -q "알려진 '실행 전 거부' 종류가 아니다" "$TMP/last.log" || { cat "$TMP/last.log"; fail "D1: 거부 종류 없는 도구 오류가 불명(42)으로 남지 않음 (rc $RC)"; }
 ( bash "$BR" redispatch "$idd3" ) > /dev/null 2>&1 && fail "D1: 거부 종류 없는 오류에 redispatch 가 통과함"
 ( bash "$BR" discard "$idd3" ) > "$TMP/last.log" 2>&1 && grep -q 'Agent 가 아직 돌고 있을 수 있다' "$TMP/last.log" || { cat "$TMP/last.log"; fail "D1: 불명 요청의 discard 가 실패했거나 경고가 없음"; }
+jq -e '.abandoned_dispatch_evidence | .verdict == "UNKNOWN" and (.detail | length > 0)' "$ND/requests/$idd3.json" >/dev/null || fail "D1: discard 가 불명 판정을 남기지 않음"
 [ ! -s "$CLI_LOG" ] || fail "D1: CLI 가 호출됨: $(cat "$CLI_LOG")"
 pass "D1. 다른 PreToolUse 훅이 거부한 호출 → DISPATCHED 로 굳지 않음, 거부 확인 시 43(state 불변)·명시적 redispatch(같은 요청)/discard, 불명은 재전송 불가"
 
@@ -1259,7 +1261,7 @@ run_to "$TMP/repo" bash "$ABS_BR" discard native-nope
 [ "$RC" = 1 ] && grep -q '요청 ID 불일치' "$TMP/last.log" && [ -f "$ND/pending.json" ] || { cat "$TMP/last.log"; fail "S1: 절대 경로 discard 가 다른 요청 id 를 거부하지 않음 (rc $RC)"; }
 # 절대 경로 discard 는 제한 시간 안에 exit 0 으로 끝나고 요청을 ABANDONED 로 치운다
 run_to "$TMP/repo" bash "$ABS_BR" discard "$ids1"
-[ "$RC" = 0 ] && [ ! -e "$ND/pending.json" ] && [ "$(jq -r '.state + "/" + .abandoned_from_state' "$ND/requests/$ids1.json")" = "ABANDONED/PREPARED" ] && [ -f "$ND/abandoned/$ids1.pending.json" ] \
+[ "$RC" = 0 ] && [ ! -e "$ND/pending.json" ] && [ "$(jq -r '.state + "/" + .abandoned_from_state' "$ND/requests/$ids1.json")" = "ABANDONED/PREPARED" ] && [ -f "$ND/abandoned/$ids1.pending.json" ] && [ "$(jq 'has("abandoned_dispatch_evidence")' "$ND/requests/$ids1.json")" = false ] \
   || { tail -5 "$TMP/last.log"; fail "S1: 절대 경로 discard 가 끝나지 않았거나(124=제한 시간) 요청을 치우지 않음 (rc $RC)"; }
 # 상대 경로도 같은 결과
 role_ro VALIDATOR "validator-design-21-b" "design-validator-round-21" "$TMP/s1.json"; [ "$RC" = 42 ] || fail "S1: 요청 재발행 실패"

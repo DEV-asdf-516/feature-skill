@@ -144,6 +144,11 @@ reason() { jq -r '.reason' .agent-work/run-state.json; }
 status() { jq -r '.status' .agent-work/run-state.json; }
 calls() { grep -c "^$1" "$MOCK_LOG" 2>/dev/null || true; }
 gap() { jq -r "$1" .agent-work/doc-gap-resume.json; }
+names_close() { # label — 정지 사유가 지금 체크포인트를 대상으로 한 공식 닫기 명령을 안내하고 파일을 옮기라고 하지 않는다
+  local d; d="$(jq -r .detail .agent-work/run-state.json)"
+  grep -qF -- "--supersede-doc-gap $FID:$(gap .event_id):$(shasum -a 256 .agent-work/doc-gap-resume.json | cut -c1-64) " <<< "$d" && ! grep -qE 'doc-gap-resume\.json 을 (옮기고|치우고)' <<< "$d" \
+    || fail "$1: 안내가 대상이 붙은 --supersede-doc-gap 이 아님: $d"
+}
 index_hash() { git ls-files --stage -v -z | shasum -a 256 | cut -c1-64; }
 no_reconsensus() { # 검증자·디자이너·impl consensus 가 끼지 않았다
   [ "$(calls validator)" -eq 0 ] || fail "$1: 검증자가 호출됨 ($(paste -sd'|' "$MOCK_LOG"))"
@@ -487,6 +492,7 @@ printf '\n' >> .agent-work/review-gap-result.json
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = WORKER_OUTCOME_UNCERTAIN ] && [ ! -s "$MOCK_LOG" ] && [ "$(gap .next_step)" = WORKER_PENDING ] \
   || { tail -5 "$TMP/run.log"; fail "J-1: 결과 파일이 달라졌는데 WORKER_OUTCOME_UNCERTAIN(모델 0회)이 아님 ($rc/$(reason)): $(paste -sd'|' "$MOCK_LOG")"; }
+names_close J-1
 cp "$TMP/j.result" .agent-work/review-gap-result.json
 printf '\n' >> "$REVIEW_J"
 rc="$(run_runner)"
@@ -530,6 +536,7 @@ k_uncertain() { # label grep-pattern
   rc="$(run_runner)"
   [ "$rc" -eq 2 ] && [ "$(reason)" = WORKER_OUTCOME_UNCERTAIN ] && [ ! -s "$MOCK_LOG" ] && [ "$(gap .next_step)" = REVIEW_PENDING ] && grep -q "$2" .agent-work/run-state.json \
     || { tail -5 "$TMP/run.log"; fail "$1: REVIEW_PENDING 에서 WORKER_OUTCOME_UNCERTAIN(모델 0회)이 아님 ($rc/$(reason)): $(paste -sd'|' "$MOCK_LOG")"; }
+  names_close "$1"
 }
 printf '\n' >> .agent-work/review-gap-result.json; k_uncertain K-1 '완료 기록 당시와 다르'; cp "$TMP/k.result" .agent-work/review-gap-result.json
 printf '\n' >> "$REVIEW_K"; k_uncertain K-2 '식별자'; cp "$TMP/k.review" "$REVIEW_K"
@@ -597,6 +604,7 @@ for attempt in 1 2; do   # 실패한 실행이 지문을 고정하지 않으므�
     || fail "N($attempt): 사전 검사 실패인데 체크포인트가 바뀜(WAITING_USER·지문 없음이어야 한다): $(cat .agent-work/doc-gap-resume.json)"
   grep -q '유효하지 않은 완료 unit: 02-drop\.' .agent-work/run-state.json && grep -q 'DEC-905' .agent-work/run-state.json && grep -q '그 gap 의 경로가 이 unit scope 밖' .agent-work/run-state.json && grep -q 'WAITING_USER 그대로' .agent-work/run-state.json \
     || fail "N($attempt): 바뀐 unit·결정·복구 안내가 detail 에 없음: $(jq -r .detail .agent-work/run-state.json)"
+  names_close "N($attempt)"
   [ ! -e .agent-work/.doc-gap-resume.candidate.json ] || fail "N($attempt): 후보 파일 잔재가 남음"
 done
 ( source "$LOADER"; impl_docs_accepted ) && fail "N: 사전 검사 실패 상태에서 impl 문서가 승인된 것으로 판정됨(후보 상태가 실제 승인으로 새어 나감)"

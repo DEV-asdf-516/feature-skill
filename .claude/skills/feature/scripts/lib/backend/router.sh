@@ -65,6 +65,16 @@ role_backend() { # ROLE → claude_native | claude_cli | codex_cli | codex_app_s
       esac ;;
   esac
 }
+role_service_tier() { # ROLE → Codex App Server 로 도는 역할의 유효 서비스 등급(미설정·다른 backend 면 출력 없음)
+  local v="${1}_SERVICE_TIER" backend tier
+  backend="$(role_backend "$1")" || return 1
+  [ "$backend" = codex_app_server ] || return 0
+  tier="${!v:-}"
+  case "$tier" in
+    fast|priority) printf 'priority' ;;
+    *) printf '%s' "$tier" ;;
+  esac
+}
 role_bin() { # ROLE → 실행 파일 (native Agent 는 실행 파일이 없다 — 빈 값)
   case "$(role_backend "$1")" in claude_cli) printf '%s' "$CLAUDE_BIN" ;; codex_cli|codex_app_server) printf '%s' "$CODEX_BIN" ;; claude_native) printf '' ;; *) return 1 ;; esac
 }

@@ -15,6 +15,8 @@
 // 환경 변수:
 //   FAKE_LOG      호출 로그(한 줄 하나): "spawn <argv>", "rpc <method> <요약>", "approval-response <json>"
 //   FAKE_STATE    상태 디렉터리: threads.json(thread·turn·누적 사용량), reply-<n>.txt / reply-default.txt(n 번째 turn 의 최종 메시지)
+//                 wire.jsonl — 받은 것 그대로 한 줄에 JSON 하나: {"pid","argv"}(모든 실행) · {"pid","request"}(서버가 받은 method 있는 메시지). FAKE_STATE 가 없으면 쓰지 않는다.
+//                 키 부재와 null 은 이 파일로 가른다(FAKE_LOG 는 요약이다)
 //                 edit-<n>.sh(n 번째 turn 에서만 도는 편집) · scenario-<n>.txt(n 번째 turn 에만 거는 시나리오)
 //   FAKE_SCENARIO 쉼표로 구분한 시나리오 이름(아래 has() 참조)
 //   FAKE_USAGE_SCALE  이 프로세스의 turn 이 내는 사용량 토큰 수에 곱하는 정수(기본 1) — turn 마다 다른 크기의 사용량을 만들 때 쓴다
@@ -26,6 +28,9 @@
 // thread 보관(실제 서버 codex-cli 0.172.0 관측과 같은 의미): thread/archive · thread/unarchive.
 //   보관된 thread 는 thread/resume 이 거부하고, 보관 안 된 thread 의 unarchive·이미 보관된 thread 의 archive 는 오류다.
 //   시나리오: archive_unsupported(두 메서드 모두 method not found) / archive_error / unarchive_error / unarchive_hang(응답 없음)
+//
+// 서비스 등급: -c service_tier 로 띄웠으면 thread/start · thread/resume 응답의 serviceTier 로 그 값을 돌려주고, 없으면 그 키를 내지 않는다.
+//   settings_tier(인자와 무관하게 flex 로 답한다) / settings_tier_none(키를 내지 않는다) / settings_tier_null(null 로 답한다)
 //
 // 알림 opt-out: initialize 의 capabilities.optOutNotificationMethods 에 든 알림은 보내지 않는다(실제 서버와 같다).
 // 최종 메시지 공백 폭주(출력 스키마 JSON 이 공백만 계속 내는 퇴화 흉내):
@@ -39,6 +44,7 @@
 //   ws_other_turn_first  ws_other_turn 과 같은 delta 를 이 호출의 turn 의 delta 보다 먼저 보낸다(감지 순서를 뒤집는다)
 //   FAKE_PARITY_SYNC_MS  차등 시험용 동기화 스위치(ms 한도) — 같은 바이트가 두 런타임에서 같은 읽기 경계로 관측되게 한다:
 //                     ① 모든 시나리오에서 turn/start 응답 뒤 이벤트는 호출 기록(FAKE_RECORD)이 RUNNING 이 된 뒤(또는 한도 뒤)에 보낸다.
+//                        한도가 지나 보낼 때는 그 전에 FAKE_LOG 에 "parity-wait-expired …" 를 남긴다 — 읽기 경계를 보장하지 못했으므로 차등 시험은 그 사례를 비교하지 않는다.
 //                        응답과 이벤트가 한 읽기에 묶이는 것이 본론인 시나리오(approval_same_write·approval_self_complete — 한 번의 write)와
 //                        응답 전 이벤트가 본론인 reorder·approval_hold_response 는 그대로 쓴다.
 //                     ② reorder 가 아닌 위 공백 시나리오는 공백 delta 뒤 나머지(사용량·완료)를 이 turn 의 turn/interrupt 를 받을 때까지(받으면 응답 뒤,
@@ -75,13 +81,16 @@ const scenario = new Set((process.env.FAKE_SCENARIO || '').split(',').map((s) =>
 const has = (s) => scenario.has(s);
 const log = (line) => fs.appendFileSync(LOG, `${line}\n`);
 
+const wire = (entry) => { if (process.env.FAKE_STATE && fs.existsSync(STATE)) fs.appendFileSync(path.join(STATE, 'wire.jsonl'), `${JSON.stringify({ pid: process.pid, ...entry })}\n`); };
+wire({ argv });
+
 const REQUESTS = ['initialize', 'thread/start', 'thread/resume', 'turn/start', 'turn/interrupt', 'thread/read', 'thread/turns/list', 'thread/items/list', 'config/read', 'experimentalFeature/list', 'hooks/list',
   'thread/archive', 'thread/unarchive'];
 const NOTIFICATIONS = ['thread/started', 'turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'item/reasoning/textDelta', 'thread/tokenUsage/updated', 'model/rerouted', 'error', 'configWarning', 'thread/compacted'];
 const FIELDS = {
-  'v2/TurnStartParams.json': ['threadId', 'input', 'outputSchema', 'effort', 'model', 'clientUserMessageId', 'cwd', 'approvalPolicy'],
-  'v2/ThreadStartParams.json': ['ephemeral', 'sandbox', 'approvalPolicy', 'cwd', 'model'],
-  'v2/ThreadResumeParams.json': ['threadId', 'excludeTurns', 'sandbox', 'approvalPolicy', 'cwd', 'model'],
+  'v2/TurnStartParams.json': ['threadId', 'input', 'outputSchema', 'effort', 'model', 'serviceTier', 'clientUserMessageId', 'cwd', 'approvalPolicy'],
+  'v2/ThreadStartParams.json': ['ephemeral', 'sandbox', 'approvalPolicy', 'cwd', 'model', 'serviceTier'],
+  'v2/ThreadResumeParams.json': ['threadId', 'excludeTurns', 'sandbox', 'approvalPolicy', 'cwd', 'model', 'serviceTier'],
 };
 
 if (argv[0] === '--version') { console.log('codex-cli 9.9.9-fake'); process.exit(0); }
@@ -156,9 +165,10 @@ let pendingInterrupt = null;  // {turnId, finish} — ws_flood 가 중단을 기
 let pendingStart = null;      // {turnId, run} — FAKE_PARITY_SYNC_MS: RUNNING 을 기다리며 미룬 turn/start 응답 뒤 이벤트
 let pendingWsSync = null;     // {turnId, rest} — FAKE_PARITY_SYNC_MS: 공백 delta 뒤 완료를 미룬 turn
 const threadView = (id, t) => ({ id, ephemeral: has('ephemeral_true'), cliVersion: '9.9.9-fake', cwd: t.cwd, createdAt: 0, updatedAt: 0, modelProvider: 'openai', preview: '', projectId: 'p', sessionId: id, source: 'appServer', status: { type: 'idle' }, turns: [] });
+const answeredTier = () => (has('settings_tier') ? 'flex' : has('settings_tier_none') ? undefined : has('settings_tier_null') ? null : conf.service_tier);
 const threadResponse = (id, t, p) => ({ thread: threadView(id, t), model: has('settings_model') ? 'some-other-model' : p.model, modelProvider: 'openai',
   approvalPolicy: has('settings_approval') ? 'on-request' : p.approvalPolicy, approvalsReviewer: 'user', cwd: p.cwd,
-  sandbox: has('settings_sandbox') ? { type: 'dangerFullAccess' } : SANDBOX[p.sandbox], reasoningEffort: conf.model_reasoning_effort ?? null });
+  sandbox: has('settings_sandbox') ? { type: 'dangerFullAccess' } : SANDBOX[p.sandbox], reasoningEffort: conf.model_reasoning_effort ?? null, serviceTier: answeredTier() });
 
 function runTurn(id, p) {
   const s = load(); const t = s.threads[p.threadId];
@@ -205,7 +215,10 @@ function runTurn(id, p) {
     const run = () => { clearTimeout(timer); if (pendingStart?.turnId === turnId) pendingStart = null; fn(); };
     const poll = () => {
       let st = null; try { st = JSON.parse(fs.readFileSync(process.env.FAKE_RECORD, 'utf8')).state; } catch { st = null; }
-      if (st === 'RUNNING' || Date.now() >= until) run(); else timer = setTimeout(poll, 10);
+      if (st === 'RUNNING') { run(); return; }
+      if (Date.now() < until) { timer = setTimeout(poll, 10); return; }
+      log(`parity-wait-expired turn=${turnId} state=${st}`);
+      run();
     };
     pendingStart = { turnId, run };
     poll();
@@ -308,6 +321,7 @@ rl.on('line', (line) => {
     if (pendingApproval && msg.result?.decision && msg.result.decision.startsWith('accept')) { const a = pendingApproval; pendingApproval = null; a.finish('completed'); }
     return;
   }
+  wire({ request: msg });
   switch (msg.method) {
     case 'initialize':
       optOut = new Set(p.capabilities?.optOutNotificationMethods || []);

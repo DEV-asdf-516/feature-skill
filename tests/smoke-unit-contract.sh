@@ -361,6 +361,15 @@ pass "C3: TOON 표현·key 순서만 다른 초안 → canonical 정본 불변, 
 state_sum() { find .agent-work -type f ! -name live.log ! -path '.agent-work/.unit-contract/*' ! -path '.agent-work/.projection/*' ! -path '.agent-work/contract-change/plans/*' | sort | xargs shasum | shasum | cut -d' ' -f1; }
 preview() { : > "$MOCK_LOG"; bash "$RUN" --contract-impact "$@" > "$TMP/impact.log" 2>&1; echo $?; }
 preview_has() { grep -q -- "$1" "$TMP/impact.log"; }
+accepted_preview() { # 수용 뒤 미리 보기에서 첫 줄과 사슬 복구 계획 두 줄(제목·계획)만 뺀 나머지. 제목이 정확히 한 번이 아니거나 바로 다음 줄이 그 제목의 계획이 아니면 1
+  local n heading plan
+  [ "$(grep -c '^■■ 사슬 복구 계획 ' "$TMP/impact.log")" -eq 1 ] || return 1
+  n="$(grep -n '^■■ 사슬 복구 계획 ' "$TMP/impact.log" | cut -d: -f1)"
+  heading="$(sed -n "${n}p" "$TMP/impact.log")"; plan="$(sed -n "$((n + 1))p" "$TMP/impact.log")"
+  case "$plan" in '{'*'}') ;; *) return 1;; esac
+  case "$heading" in "■■ 사슬 복구 계획 $(printf '%s\n' "$plan" | shasum -a 256 | cut -d' ' -f1) "*) ;; *) return 1;; esac
+  sed -e '1d' -e "${n},$((n + 1))d" "$TMP/impact.log"
+}
 restore_rv; sum0="$(state_sum)"
 rc="$(preview)"
 [ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(state_sum)" = "$sum0" ] || { cat "$TMP/impact.log"; fail "R18a: 미리 보기가 exit 0·모델 0회·상태 불변이 아님(rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
@@ -398,7 +407,7 @@ printf '%s\n' "$draft_part" | grep -q 'impl: 무효' && printf '%s\n' "$draft_pa
 [ "$(sed -n 2p <<< "$draft_part")" = '  프로젝트 계약 preflight: SKIPPED — CONTRACT_PREFLIGHT_CMD 미설정(통과가 아니다)' ] || fail "R18d: 미설정 preflight 가 초안 기준 절의 둘째 줄에 SKIPPED 로 나오지 않음"
 # 실제 수용 뒤 일반 미리 보기와 같은 판정이어야 한다(미리 보기와 수용이 같은 함수 — 초안 기준 절의 제목과 preflight 줄은 뺀다)
 contract_fixture_accept "$TMP/repo" "$FID" 1 > /dev/null 2>&1 || fail "R18d: 초안 수용 실패"
-rc="$(preview)"; after_accept="$(sed '1d' "$TMP/impact.log")"
+rc="$(preview)"; after_accept="$(accepted_preview)" || { cat "$TMP/impact.log"; fail "R18d: 수용 뒤 미리 보기에 사슬 복구 계획이 정확히 한 번 나오지 않음"; }
 [ "$(printf '%s\n' "$draft_part" | sed '1,2d')" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18d: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
 pass "R18d(R24): 미수용 초안 — 정본 기준(유효·[초안 있음])과 초안 기준(impl 무효·02 stale·바뀐 DEC)을 분리, 초안 기준 = 실제 수용 뒤 판정, 정본·초안·상태·모델 불변"
 
@@ -415,7 +424,7 @@ printf '%s\n' "$draft_part" | grep -q '01-unit: 완료였지만 계약이 바뀌
   || { cat "$TMP/impact.log"; fail "R18e: 공유 레코드 초안의 간접 영향(01·02 stale, 03·04 유지)이 보고되지 않음"; }
 contract_fixture_accept "$TMP/repo" "$FID" 1 > /dev/null 2>&1 || fail "R18e: 초안 수용 실패"
 [ "$(statuses)" = "01=STALE 02=STALE 03=CURRENT 04=CURRENT" ] || fail "R18e: 수용 뒤 상태가 미리 보기와 다름: $(statuses)"
-rc="$(preview)"; after_accept="$(sed '1d' "$TMP/impact.log")"
+rc="$(preview)"; after_accept="$(accepted_preview)" || { cat "$TMP/impact.log"; fail "R18e: 수용 뒤 미리 보기에 사슬 복구 계획이 정확히 한 번 나오지 않음"; }
 [ "$(printf '%s\n' "$draft_part" | sed '1,2d')" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18e: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
 pass "R18e(R24): 공유 레코드 초안 — 간접 영향 unit(01·02)만 stale, 무관 unit(03·04) 완료 유지, 초안 기준 = 수용 뒤 판정, 모델·상태 불변"
 
@@ -431,7 +440,7 @@ draft_part="$(sed -n '/^■■ 미수용 초안 기준/,$p' "$TMP/impact.log")"
 [ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] && [ "$(state_sum)" = "$sum4" ] && [ "$(grep -cxF -- "$SPREAD_LINE" "$TMP/impact.log")" -eq 1 ] && grep -qxF -- "$SPREAD_LINE" <<< "$draft_part" && ! grep -qE 'DEC-00[1-4] \(' <<< "$draft_part" \
   || { cat "$TMP/impact.log"; fail "R18f: 초안의 확산(DEC-005 만, 직접·전이·경로)이 초안 기준 절에만 보고되지 않거나 모델·상태가 바뀜(rc $rc)"; }
 contract_fixture_accept "$TMP/repo" "$FID" 1 > /dev/null 2>&1 || fail "R18f: 초안 수용 실패"
-rc="$(preview)"; after_accept="$(sed '1d' "$TMP/impact.log")"
+rc="$(preview)"; after_accept="$(accepted_preview)" || { cat "$TMP/impact.log"; fail "R18f: 수용 뒤 미리 보기에 사슬 복구 계획이 정확히 한 번 나오지 않음"; }
 [ "$(sed '1,2d' <<< "$draft_part")" = "$after_accept" ] || { printf '초안 기준:\n%s\n수용 뒤:\n%s\n' "$draft_part" "$after_accept"; fail "R18f: 초안 기준 미리 보기와 실제 수용 뒤 판정이 다름"; }
 pass "R18f: 여러 unit 에 걸친 결정만 직접·전이 unit·참조 경로와 함께 보고, 초안 기준 = 수용 뒤 판정, 모델·상태 불변"
 

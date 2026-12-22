@@ -55,6 +55,9 @@ sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BIN=.*|CO
   s|^REVIEWER_MODEL=.*|REVIEWER_MODEL=\"gpt-5.6-sol\"|; s|^FIXER_MODEL=.*|FIXER_MODEL=\"claude-sonnet-5-5\"|; s|^VALIDATOR_PROFILE=.*|VALIDATOR_PROFILE=\"none\"|; \
   s|^UNIT_CHECK_CMD=.*|UNIT_CHECK_CMD=\"tools/unit-check.sh\"|" "$CFG" && rm -f "$CFG.bak"
 
+# 워커만 등급을 켠다. native 수정자의 값은 App Server 역할이 아니므로 어디에도 쓰이지 않아야 한다
+config_fixture_set "$CFG" DESIGNER_SERVICE_TIER "" VALIDATOR_SERVICE_TIER "" WORKER_SERVICE_TIER fast REVIEWER_SERVICE_TIER "" FIXER_SERVICE_TIER fast
+
 cd "$TMP/repo" || exit 1
 ROOT="$(pwd)"
 git init -q
@@ -69,6 +72,7 @@ python3 -c 'for n in range(1, 101): print(f"ref-{n} ${{WORK_DIR}} " + "z" * 1100
 cat > tools/unit-check.sh <<EOS
 #!/usr/bin/env bash
 echo unit-check >> "$MOCK_LOG"
+[ ! -e "$TMP/block-check" ] || { echo "blocked"; exit 2; }   # 검사 실행 오류 — 워커 unit 01 의 turn 과 unit 02 의 호출 사이에서 러너를 멈춘다
 exit 0
 EOS
 chmod +x tools/unit-check.sh
@@ -90,7 +94,7 @@ contract_fixture_json "$FID" IMPL "01-core:src/a.txt:$TMP/bin/unit-test" "02-mor
 printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}' "$V" > "$FAKE_STATE/reply-1.txt"
 cp "$FAKE_STATE/reply-1.txt" "$FAKE_STATE/reply-2.txt"
 printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}' > "$FAKE_STATE/reply-3.txt"
-printf 'echo "worker line" >> src/a.txt\n' > "$FAKE_STATE/edit-3.sh"
+printf 'echo "worker line" >> src/a.txt\n: > "%s"\n' "$TMP/block-check" > "$FAKE_STATE/edit-3.sh"
 cp "$FAKE_STATE/reply-3.txt" "$FAKE_STATE/reply-4.txt"
 printf 'echo "worker line 2" >> src/b.txt\n' > "$FAKE_STATE/edit-4.sh"
 printf '{"schema_version":%s,"verdict":"REQUEST_CHANGES","issues":[{"id":"R-01","action":"FIX_CODE","category":"CONTRACT_VIOLATION","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:IMP-001"],"code_refs":["src/a.txt:L1-L1"],"reachable_scenario":"","impact":"i","why_blocks_now":"x","required_outcome":"y","origin":"ROUND_1","previous_issue_id":"","fix_ref":"","user_question":"","options":[]}]}' "$RV" > "$FAKE_STATE/reply-5.txt"
@@ -146,6 +150,16 @@ pass "E0. 검증자 turn/start 응답 소실 → ENV_ERROR, key 가 바뀐 재�
 # ================= E1. Codex App Server(검증자·워커·리뷰어) + native 수정자 종단 =================
 # 1차 실행: Codex 역할은 Shell 이 직접 실행하므로 한 번의 실행으로 design 검증(E0 에서 복구한 결과 재사용) → impl 검증 → 워커 unit 2개 → 검사 → 리뷰어 Round 1 까지 가고,
 # native 수정자 요청에서 exit 42 로 돌아온다.
+# 그 사이 워커 unit 01 의 turn 뒤에 한 번 멈춰 워커 등급을 바꿔 본다 — 다른 등급이면 모델 0회로 멈추고, 표기만 다른 fast→priority 는 같은 세션으로 이어 간다
+run
+[ "$RC" != 0 ] && [ "$(turns)" -eq 3 ] && [ "$(jq -r .service_tier .agent-work/worker-session.json)" = priority ] || fail "E1: 워커 unit 01 뒤에서 멈추지 않음 (rc $RC, turn $(turns))"
+mv "$TMP/block-check" "$TMP/unblocked"
+for tier in "" flex; do
+  config_fixture_set "$CFG" WORKER_SERVICE_TIER "$tier"; run
+  [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && grep -qF "service_tier priority→${tier:-미설정}" "$TMP/run.log" && [ "$(turns)" -eq 3 ] && ! grep -q '^rpc thread/resume ' "$FAKE_LOG" \
+    || fail "E1: 워커 등급을 '${tier:-미설정}' 으로 바꾼 재실행이 WORKER_SESSION_MISMATCH(모델 0회)가 아님 (rc $RC, $(reason), turn $(turns))"
+done
+config_fixture_set "$CFG" WORKER_SERVICE_TIER priority
 run
 [ "$RC" = 42 ] || fail "E1: 1차 실행이 native 수정자 요청(exit 42)에서 멈추지 않음 (rc $RC, $(status) / $(reason))"
 [ "$(req_get '.slot')" = "FIXER||impl-fix-a01-round-01" ] && [ "$(req_get '.session_intent')" = NEW ] || fail "E1: 대기 중인 요청이 수정자가 아님: $(req_get '.slot')"
@@ -194,6 +208,12 @@ roles="$(jq -sr '[.[] | "\(.role):\(.backend)"] | group_by(.) | map("\(.[0])=\(l
 jq -s -e '[.[] | select(.backend=="codex_app_server")] | (map(select(.usage_observation_status=="complete" and .input_effective==1000)) | length)==5
   and (map(select(.usage_observation_status!="complete" and .input_effective==null and .estimated_cost_usd==null)) | length)==1' .agent-work/usage.jsonl >/dev/null || fail "E1: App Server 사용량 행 불일치: $(jq -c '{role,label,usage_observation_status,input_effective,usage_error}' .agent-work/usage.jsonl)"
 ( source "$LOADER"; usage_summary ) | jq -e '.invocations==7 and .by_source["codex-app-server"].invocations==6 and .by_cli.claude_native.invocations==1 and .cost_unknown_invocations==1' >/dev/null || fail "E1: usage_summary 가 두 backend 를 함께 집계하지 않음"
+# 서비스 등급: 한 실행 안에서 워커의 두 호출(신규·재개)에만 실린다 — 받은 argv·요청 원문으로 보고 키 부재는 has() 로 가른다
+tiers="$(jq -rs '. as $all | map(select(.argv != null and (.argv | index("--listen")) != null)) | map(. as $s | [$all[] | select(.pid == $s.pid) | .request // empty | select(.method | IN("thread/start", "thread/resume", "turn/start"))] as $r
+  | select($r | length > 0) | "\($r[0].params.model) \([$s.argv[] | select(startswith("service_tier="))] | join(",")) \([$r[] | "\(.method)=\(if (.params | has("serviceTier")) then (.params.serviceTier | tojson) else "absent" end)"] | join(" "))") | group_by(.) | map("\(length)x \(.[0])") | .[]' "$FAKE_STATE/wire.jsonl" | LC_ALL=C sort)"
+[ "$tiers" = "$(printf '%s\n' '1x gpt-5.6-sol  thread/resume=absent turn/start=absent' '1x gpt-5.6-sol  thread/start=absent turn/start=absent' \
+  '1x gpt-6-luna service_tier="priority" thread/resume="priority" turn/start="priority"' '1x gpt-6-luna service_tier="priority" thread/start=absent turn/start="priority"' \
+  '2x gpt-6-astra  thread/start=absent turn/start=absent')" ] || fail "E1: 역할별 서비스 등급 전달이 다름: $tiers"
 [ "$(grep -c '^full-test$' "$MOCK_LOG")" = 1 ] || fail "E1: 최종 테스트가 1회가 아님: $(cat "$MOCK_LOG")"
 ! grep -q '^EXEC ' "$FAKE_LOG" || fail "E1: codex exec 가 호출됨: $(grep '^EXEC' "$FAKE_LOG")"
 [ ! -s "$CLI_LOG" ] || fail "E1: claude CLI 가 불림: $(cat "$CLI_LOG")"

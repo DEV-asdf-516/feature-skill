@@ -43,7 +43,7 @@
 
 CODEX_APP_LEDGER_VERSION=2
 CODEX_APP_RECORD_VERSION=1
-CODEX_APP_PREFLIGHT_VERSION=4   # 사전 검사 캐시의 형식·판정 기준. 올리면 예전 캐시(하위 Agent 금지 검증 능력·hooks/list 지원 여부 미기록, JS 런타임의 node_version 캐시 포함)를 다시 만든다
+CODEX_APP_PREFLIGHT_VERSION=5   # 사전 검사 캐시의 형식·판정 기준. 올리면 예전 캐시(하위 Agent 금지 검증 능력·hooks/list 지원 여부 미기록, serviceTier 필드 미확인, JS 런타임의 node_version 캐시 포함)를 다시 만든다
 # 워커 자식 프로세스에만 붙이는 설정 덮어쓰기(-c). 사용자 전역 설정(~/.codex/config.toml)은 읽기만 하고 바꾸지 않는다.
 #   agents.enabled=false            하위 Agent 도구 금지
 #   features.multi_agent_v2=false   켜져 있으면 agents.enabled=false 를 무시하는 경로 — 이 프로세스에서만 끈다
@@ -151,7 +151,7 @@ codex_app_preflight() {
   for m in turn/completed item/completed; do
     printf '%s\n' "$notes" | grep -qxF "$m" || missing="$missing notification:$m"
   done
-  for f in "v2/TurnStartParams.json:outputSchema" "v2/TurnStartParams.json:effort" "v2/TurnStartParams.json:model" "v2/TurnStartParams.json:clientUserMessageId" \
+  for f in "v2/TurnStartParams.json:outputSchema" "v2/TurnStartParams.json:effort" "v2/TurnStartParams.json:model" "v2/TurnStartParams.json:clientUserMessageId" "v2/TurnStartParams.json:serviceTier" \
            "v2/ThreadStartParams.json:ephemeral" "v2/ThreadStartParams.json:sandbox" "v2/ThreadStartParams.json:approvalPolicy" "v2/ThreadStartParams.json:cwd" \
            "v2/ThreadResumeParams.json:excludeTurns" "v2/ThreadResumeParams.json:sandbox"; do
     jq -e --arg k "${f#*:}" '.properties | has($k)' "$tmp/${f%%:*}" >/dev/null 2>&1 || missing="$missing field:${f%%:*}#${f#*:}"
@@ -263,6 +263,9 @@ codex_app_hook_gate_help() { # record
 
 # ---------- 기록 갱신 (Shell 쪽 전이: CONSUMED / ACCEPTED / DISCARDED) ----------
 codex_app_record_field() { jq -r "$2" "$1" 2>/dev/null; } # record jq-filter
+codex_app_tier_change() { # record|ledger 유효등급 → 등급이 다를 때만 " (service_tier 기록→현재)". 없음·null·빈 값은 미설정이다
+  jq -r --arg tier "$2" '(.service_tier // "") as $was | select($was != $tier) | [$was, $tier] | map(if . == "" then "미설정" else . end) | " (service_tier \(.[0])→\(.[1]))"' "$1" 2>/dev/null
+}
 codex_app_set_state() { # record state [jq-추가식 [소유 invocation_id]]
   # 네 번째 인자(빈 문자열 포함)를 주면 기록의 invocation_id 가 그것과 같을 때만 고친다 — 비교와 재작성이 같은 읽기 위에서 이뤄지고 반영은 이름 변경 한 번이다(런타임 Journal 과 같은 소유 규칙).
   # 다른 호출의 기록이면 아무것도 쓰지 않고 3 을 돌려준다.
@@ -334,11 +337,11 @@ codex_app_logs_settled() { # record
   jq -e '((has("log_state") | not) or .log_state == "closed" or .log_state == "recovered") and ((.log_failure // null) == null)' "$1" >/dev/null 2>&1
 }
 
-# 완료 결과를 남긴 기록(RESULT_READY)을 이번 호출의 결과로 써도 되는가 — 읽기 전용 역할이고 입력 지문(역할·모델·effort·sandbox·root·prompt·schema·thread)이 같고 결과 파일이 기록한 지문과 같고 로그가 마감됐을 때만.
-codex_app_result_reusable() { # record role model effort sandbox prompt_sha schema_sha mode thread
+# 완료 결과를 남긴 기록(RESULT_READY)을 이번 호출의 결과로 써도 되는가 — 읽기 전용 역할이고 입력 지문(역할·모델·effort·서비스 등급·sandbox·root·prompt·schema·thread)이 같고 결과 파일이 기록한 지문과 같고 로그가 마감됐을 때만.
+codex_app_result_reusable() { # record role model effort tier sandbox prompt_sha schema_sha mode thread
   local f
-  jq -e --arg role "$2" --arg model "$3" --arg effort "$4" --arg sandbox "$5" --arg root "$PROJECT_ROOT" --arg ps "$6" --arg ss "$7" --arg mode "$8" --arg tid "$9" \
-    '.role==$role and .role_kind=="readonly" and .model==$model and .effort==$effort and .sandbox==$sandbox and .project_root==$root
+  jq -e --arg role "$2" --arg model "$3" --arg effort "$4" --arg tier "$5" --arg sandbox "$6" --arg root "$PROJECT_ROOT" --arg ps "$7" --arg ss "$8" --arg mode "$9" --arg tid "${10}" \
+    '.role==$role and .role_kind=="readonly" and .model==$model and .effort==$effort and (.service_tier // "")==$tier and .sandbox==$sandbox and .project_root==$root
      and .prompt_sha256==$ps and .schema_sha256==$ss and .mode==$mode and ($mode=="new" or .thread_id==$tid)' "$1" >/dev/null 2>&1 || return 1
   codex_app_logs_settled "$1" || return 1
   f="$(codex_app_record_field "$1" '.result_tmp')"
@@ -350,8 +353,9 @@ codex_app_result_reusable() { # record role model effort sandbox prompt_sha sche
 #           CODEX_APP_GATE_CODE(멈춘 사유 코드 — 호출자 진단용)
 codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
   local role="$1" kind="$2" key="$3" label="$4" schema="$5" base="$6" prompt="$7"
-  local model effort sandbox ledger rec st cv prompt_sha schema_sha inv baseline='null' opt disable_agents=false rpc_ms turn_ms deny_ms watchdog wd_out pid prev_mode prev_kind required_hook='null'
+  local model effort tier sandbox ledger rec st cv prompt_sha schema_sha inv baseline='null' opt disable_agents=false rpc_ms turn_ms deny_ms watchdog wd_out pid prev_mode prev_kind required_hook='null'
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cv="$(role_contract_version "$role")"
+  tier="$(role_service_tier "$role")" || return 1
   case "$kind" in readonly) sandbox="read-only";; edit) sandbox="workspace-write";; *) echo "[FAIL] codex_app_begin: kind '$kind'" >&2; return 1;; esac
   # 읽기 전용 역할: 호출 전 작업 트리·index 를 먼저 잰다 — sandbox(read-only)가 1차 강제이고, 호출 뒤 대조가 2차 확인이다(native Agent 의 NATIVE_READONLY_VIOLATION 과 같은 뜻).
   # 둘 중 하나라도 재지 못하면 사후 대조가 성립하지 않으므로 기록·서버·turn 을 만들기 전에 멈춘다(검사를 건너뛴 채 실행하지 않는다).
@@ -387,9 +391,9 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
     jq -e --argjson v "$CODEX_APP_LEDGER_VERSION" --arg key "$key" --arg role "$role" \
       '.version==$v and .key==$key and .role==$role and .cli=="codex" and (.thread_id|type=="string" and length>0)' "$ledger" >/dev/null 2>&1 \
       || { CODEX_APP_GATE_CODE=SESSION_LEDGER_INVALID; echo "[FAIL] codex 세션 원장이 깨졌거나 key/role/버전이 다름: $ledger — 자동 새 세션 전환 없이 중단(원장 확인 뒤 사용자가 정리)." >&2; return 1; }
-    jq -e --arg model "$model" --arg effort "$effort" --arg cv "$cv" --arg root "$PROJECT_ROOT" --arg sandbox "$sandbox" --arg ss "$schema_sha" \
-      '.model==$model and .effort==$effort and ((.contract_version // "")|tostring)==$cv and .project_root==$root and .sandbox==$sandbox and .schema_sha256==$ss' "$ledger" >/dev/null 2>&1 \
-      || { CODEX_APP_GATE_CODE=SESSION_LEDGER_MISMATCH; echo "[FAIL] SESSION_LEDGER_MISMATCH: $key 원장(model/effort/contract/project_root/sandbox/schema)이 현재 설정과 다름 — 설정을 되돌리거나 새 attempt/단계로 시작한다(자동 resume·자동 fresh·thread fork 없음)." >&2; return 1; }
+    jq -e --arg model "$model" --arg effort "$effort" --arg tier "$tier" --arg cv "$cv" --arg root "$PROJECT_ROOT" --arg sandbox "$sandbox" --arg ss "$schema_sha" \
+      '.model==$model and .effort==$effort and (.service_tier // "")==$tier and ((.contract_version // "")|tostring)==$cv and .project_root==$root and .sandbox==$sandbox and .schema_sha256==$ss' "$ledger" >/dev/null 2>&1 \
+      || { CODEX_APP_GATE_CODE=SESSION_LEDGER_MISMATCH; echo "[FAIL] SESSION_LEDGER_MISMATCH: $key 원장(model/effort/service_tier/contract/project_root/sandbox/schema)이 현재 설정과 다름$(codex_app_tier_change "$ledger" "$tier") — 설정을 되돌리거나 새 attempt/단계로 시작한다(자동 resume·자동 fresh·thread fork 없음)." >&2; return 1; }
     CODEX_APP_MODE=resume; CODEX_APP_THREAD="$(jq -r '.thread_id' "$ledger")"
   fi
   # ---- 같은 호출 지점(역할 + label)의 다른 key 기록 ----
@@ -406,13 +410,13 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
         echo "[STOP] CODEX_TURN_UNCERTAIN: 같은 호출 지점($role / $label)의 직전 Codex 호출(key $sib_key, invocation $(codex_app_record_field "$sib" '.invocation_id'), 상태 $sib_state)의 turn 이 실행·완료됐는지 알 수 없다 — thread $(codex_app_record_field "$sib" '.thread_id // "?"') / turn $(codex_app_record_field "$sib" '.turn_id // "미확정"'). key 가 달라도 같은 프롬프트를 다시 보내지 않는다(모델 호출 0회)." >&2
         codex_app_uncertain_help "$sib_key" "$sib"; return 1 ;;
       RESULT_READY)
-        if [ "$kind" = readonly ] && [ "$CODEX_APP_MODE" = new ] && codex_app_result_reusable "$sib" "$role" "$model" "$effort" "$sandbox" "$prompt_sha" "$schema_sha" new ""; then
+        if [ "$kind" = readonly ] && [ "$CODEX_APP_MODE" = new ] && codex_app_result_reusable "$sib" "$role" "$model" "$effort" "$tier" "$sandbox" "$prompt_sha" "$schema_sha" new ""; then
           CODEX_APP_REC="$sib"; CODEX_APP_REUSE=1; CODEX_APP_INV="$(codex_app_record_field "$sib" '.invocation_id')"
           echo "[INFO] codex app-server($role / $label): 직전 호출($CODEX_APP_INV, key $sib_key)이 완료 결과를 남기고 멈췄다 — 입력 지문이 같아 새 turn 없이 그 결과를 호출자 검사로 넘긴다." >&2
           return 0
         fi
         CODEX_APP_GATE_CODE=CODEX_TURN_RESULT_UNCONSUMED
-        echo "[STOP] CODEX_TURN_RESULT_UNCONSUMED: 같은 호출 지점($role / $label)의 직전 Codex 호출(key $sib_key)은 turn 을 완료했지만 그 결과가 호출자 검사를 거치지 않았고, 이번 호출의 입력 지문이 그 호출과 다르다 — 새 turn 을 보내지 않는다(모델 호출 0회)." >&2
+        echo "[STOP] CODEX_TURN_RESULT_UNCONSUMED: 같은 호출 지점($role / $label)의 직전 Codex 호출(key $sib_key)은 turn 을 완료했지만 그 결과가 호출자 검사를 거치지 않았고, 이번 호출의 입력 지문이 그 호출과 다르다$(codex_app_tier_change "$sib" "$tier") — 새 turn 을 보내지 않는다(모델 호출 0회)." >&2
         codex_app_uncertain_help "$sib_key" "$sib"; return 1 ;;
     esac
   done
@@ -445,13 +449,13 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
         echo "[STOP] CODEX_TURN_UNCERTAIN: 직전 Codex 호출($key, invocation $(codex_app_record_field "$rec" '.invocation_id'), 상태 $st)의 turn 이 실행·완료됐는지 알 수 없다 — thread $(codex_app_record_field "$rec" '.thread_id // "?"') / turn $(codex_app_record_field "$rec" '.turn_id // "미확정"'). 같은 프롬프트를 다시 보내지 않고 fresh thread 도 만들지 않는다(모델 호출 0회)." >&2
         codex_app_uncertain_help "$key" "$rec"; return 1 ;;
       RESULT_READY)
-        if [ "$kind" = readonly ] && codex_app_result_reusable "$rec" "$role" "$model" "$effort" "$sandbox" "$prompt_sha" "$schema_sha" "$CODEX_APP_MODE" "$CODEX_APP_THREAD"; then
+        if [ "$kind" = readonly ] && codex_app_result_reusable "$rec" "$role" "$model" "$effort" "$tier" "$sandbox" "$prompt_sha" "$schema_sha" "$CODEX_APP_MODE" "$CODEX_APP_THREAD"; then
           CODEX_APP_REUSE=1; CODEX_APP_INV="$(codex_app_record_field "$rec" '.invocation_id')"
-          echo "[INFO] codex app-server($key): 직전 호출($CODEX_APP_INV)이 완료 결과를 남기고 멈췄다 — 입력 지문(prompt·schema·모델·thread)이 같아 새 turn 없이 그 결과를 호출자 검사로 넘긴다." >&2
+          echo "[INFO] codex app-server($key): 직전 호출($CODEX_APP_INV)이 완료 결과를 남기고 멈췄다 — 입력 지문(prompt·schema·모델·서비스 등급·thread)이 같아 새 turn 없이 그 결과를 호출자 검사로 넘긴다." >&2
           return 0
         fi
         CODEX_APP_GATE_CODE=CODEX_TURN_RESULT_UNCONSUMED
-        echo "[STOP] CODEX_TURN_RESULT_UNCONSUMED: 직전 Codex 호출($key, invocation $(codex_app_record_field "$rec" '.invocation_id'))은 turn 을 완료했지만 그 결과가 호출자 검사를 거치지 않았다(결과: $(codex_app_record_field "$rec" '.result_tmp')). $([ "$kind" = edit ] && echo '편집 역할은 호출 전 기준(tree·index)을 다시 세울 수 없어 자동으로 잇지 않는다' || echo '이번 호출의 입력 지문이 그 호출과 다르다') — 새 turn 을 보내지 않는다(모델 호출 0회)." >&2
+        echo "[STOP] CODEX_TURN_RESULT_UNCONSUMED: 직전 Codex 호출($key, invocation $(codex_app_record_field "$rec" '.invocation_id'))은 turn 을 완료했지만 그 결과가 호출자 검사를 거치지 않았다(결과: $(codex_app_record_field "$rec" '.result_tmp')). $([ "$kind" = edit ] && echo '편집 역할은 호출 전 기준(tree·index)을 다시 세울 수 없어 자동으로 잇지 않는다' || echo '이번 호출의 입력 지문이 그 호출과 다르다')$(codex_app_tier_change "$rec" "$tier") — 새 turn 을 보내지 않는다(모델 호출 0회)." >&2
         codex_app_uncertain_help "$key" "$rec"; return 1 ;;
       CONSUMED|TURN_FAILED|REJECTED)
         if [ "$prev_kind" = readonly ] && [ "$prev_mode" = resume ] && [ "$kind" = readonly ] && [ "$CODEX_APP_MODE" = resume ]; then
@@ -492,7 +496,7 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
   mkdir -p "$(dirname "$base")" || return 1
   printf '%s' "$prompt" > "$base.invocation-$inv.prompt.txt" || return 1
   jq -n --argjson v "$CODEX_APP_RECORD_VERSION" --arg inv "$inv" --arg key "$key" --arg role "$role" --arg kind "$kind" --arg label "$label" \
-    --arg mode "$CODEX_APP_MODE" --arg tid "$CODEX_APP_THREAD" --arg root "$PROJECT_ROOT" --arg model "$model" --arg effort "$effort" --arg sandbox "$sandbox" \
+    --arg mode "$CODEX_APP_MODE" --arg tid "$CODEX_APP_THREAD" --arg root "$PROJECT_ROOT" --arg model "$model" --arg effort "$effort" --arg tier "$tier" --arg sandbox "$sandbox" \
     --arg cv "$cv" --argjson da "$disable_agents" --arg schema "$schema" --arg ss "$schema_sha" --arg pf "$base.invocation-$inv.prompt.txt" --arg ps "$prompt_sha" \
     --argjson pb "$(printf '%s' "$prompt" | wc -c | tr -d ' ')" --arg rt "$base.invocation-$inv.result.tmp" --arg ev "$base.appserver.jsonl" --arg sl "$base.appserver.sent.jsonl" \
     --arg el "$base.stderr.log" --arg bin "$CODEX_BIN" --arg cver "$(jq -r '.codex_version // ""' "$(codex_app_preflight_cache)" 2>/dev/null)" --argjson opt "$opt" --argjson wd "$watchdog" \
@@ -504,7 +508,8 @@ codex_app_begin() { # ROLE kind(readonly|edit) key label schema base prompt
       prompt_file:$pf, prompt_sha256:$ps, prompt_bytes:$pb, result_tmp:$rt, events_log:$ev, sent_log:$sl, stderr_log:$el,
       codex_bin:$bin, codex_version:$cver, opt_out_notifications:$opt, timeouts:{rpc_ms:$rpc, turn_ms:$turn, shutdown_ms:5000, deny_grace_ms:$deny}, watchdog:$wd,
       usage_baseline:$base, runner_pid:$pid, pre_tree:(if $pt=="" then null else $pt end), pre_index:(if $pi=="" then null else $pi end),
-      created_at:$now, updated_at:$now, history:[{state:"PREPARED", at:$now}] }' > "$rec.new-$inv" || return 1
+      created_at:$now, updated_at:$now, history:[{state:"PREPARED", at:$now}] }
+    + (if $tier=="" then {} else {service_tier:$tier} end)' > "$rec.new-$inv" || return 1
   # 원자적 생성: 그 사이 다른 실행이 같은 key 의 기록을 만들었으면 덮어쓰지 않고 멈춘다.
   if ! ln "$rec.new-$inv" "$rec" 2>/dev/null; then
     rm -f "$rec.new-$inv"; CODEX_APP_GATE_CODE=CODEX_TURN_IN_PROGRESS
@@ -633,7 +638,8 @@ codex_app_stage_ledger() { # ROLE key
   jq -n --argjson v "$CODEX_APP_LEDGER_VERSION" --arg key "$2" --arg now "$(date '+%FT%T%z')" --slurpfile r "$rec" '
     $r[0] as $x | {version:$v, backend:"app_server", key:$key, role:$x.role, cli:"codex", model:$x.model, effort:$x.effort, sandbox:$x.sandbox,
       contract_version:$x.contract_version, project_root:$x.project_root, schema_sha256:$x.schema_sha256, thread_id:$x.thread_id, codex_version:$x.codex_version,
-      created_by_invocation:$x.invocation_id, created_at:$now, last_accepted_label:"", last_accepted_at:"", last_accepted_invocation:"", last_accepted_turn_id:""}' \
+      created_by_invocation:$x.invocation_id, created_at:$now, last_accepted_label:"", last_accepted_at:"", last_accepted_invocation:"", last_accepted_turn_id:""}
+    + (if ($x.service_tier // "")=="" then {} else {service_tier:$x.service_tier} end)' \
     > "$ledger.new.tmp" && mv "$ledger.new.tmp" "$ledger.new"
 }
 
@@ -745,7 +751,7 @@ codex_app_cli_status() { # [key]
   local f found=0
   for f in "$WORK_DIR"/.session-${1:-*}.codex-turn.json; do
     [ -f "$f" ] || continue; found=1
-    jq -r '"\(.key)  state=\(.state)  role=\(.role)/\(.role_kind)  mode=\(.mode)  invocation=\(.invocation_id)\n  thread=\(.thread_id // "-")  turn=\(.turn_id // "-")  turn_status=\(.turn_status // "-")  outcome=\(.outcome.code // "-") \(.outcome.detail // "")\n  model=\(.model)/\(.effort)  sandbox=\(.sandbox)  prompt_sha256=\(.prompt_sha256[0:12])  label=\(.label)\n  events=\(.events_log)\n  stderr=\(.stderr_log)\n  result=\(.result_tmp)\n  history=\([.history[] | "\(.state)@\(.at)"] | join(" → "))"' "$f"
+    jq -r '"\(.key)  state=\(.state)  role=\(.role)/\(.role_kind)  mode=\(.mode)  invocation=\(.invocation_id)\n  thread=\(.thread_id // "-")  turn=\(.turn_id // "-")  turn_status=\(.turn_status // "-")  outcome=\(.outcome.code // "-") \(.outcome.detail // "")\n  model=\(.model)/\(.effort)  requested_tier=\(.service_tier // "-")  answered_tier=\(.settings_echo.service_tier // "-")  sandbox=\(.sandbox)  prompt_sha256=\(.prompt_sha256[0:12])  label=\(.label)\n  events=\(.events_log)\n  stderr=\(.stderr_log)\n  result=\(.result_tmp)\n  history=\([.history[] | "\(.state)@\(.at)"] | join(" → "))"' "$f"
     echo "  record=$f"
   done
   [ "$found" = 1 ] || echo "Codex App Server 호출 기록 없음($WORK_DIR/.session-${1:-*}.codex-turn.json)"

@@ -21,6 +21,8 @@
 #        이후 기존 REQ 를 고친 초안은 OWNERSHIP_REQUEST_FROZEN 으로 거부된다
 # 계약 버전 2 의 구조 규칙과 버전 경계(가짜 CLI 호출 기록으로 모델 호출 수를 본다 — 기준 JS 와 비교하는 smoke-feature-contract.sh 에는 두지 않는다):
 #   B0. 템플릿은 유효한 버전 2 계약 / B1. 잘못된 파일 연산 초안은 모델 0회로 거부·저장물 불변 / B2. 올바른 초안의 호출 수는 평범한 계약·버전 1 피처와 같다
+#   E1. ignore 된 근거(design·approach 절)와 요구 출처를 고치는 계약은 초안·미리 보기·디자이너 candidate 에서 같은 진단으로 거부(모델 0회, 저장물 불변).
+#       추적된 근거·ignore 되지 않은 새 근거·ignore 된 요구 원문 출처·바꾸지 않는 출처는 수용
 #   B3. change_refs·DELEGATED 소유 규칙과 decision-spread·closure / B4. 초안·미리 보기·디자이너 candidate·저장된 계약 게이트의 같은 진단
 #   B5. 구현 계약을 쓰는 반환의 [SKILL REFERENCE] 줄에 계약 작성 계획(contract-plan.json) 경로·요약(design_pass·B4 의 plan_line), 만들 수 없으면 unavailable
 #   B6. impl 합의 에스컬레이션(ASK_USER·DEADLOCK·MAX_ROUNDS)의 참조 줄에 계획이 있고 design 합의 에스컬레이션에는 없다
@@ -434,6 +436,61 @@ new_feature oldv1
 CONTRACT_FIXTURE_SCHEMA_VERSION=1 contract_fixture_json oldv1 IMPL "${UNITS2[@]}" | jq "$TRUE_TESTS" > "$TMP/case.json"; put2 "$TMP/case.json"; seed_v1
 expect2 "B2 버전 1" 0 null; [ "$(calls)" = "$want_calls" ] || fail "B2: 버전 1 피처의 호출이 다름: $(calls)"
 pass "B2: 생성·수정·symbol REMOVE·delete 산문·앞 unit 생성 파일 수정·root 생성 초안 수용 — 호출이 평범한 버전 2 계약·버전 1 피처와 같다($want_calls)"
+
+# ===== E1. 워커 진입에서 깨질 근거와 합의를 깨는 출처 변경 =====
+new_feature early
+mkdir -p "$WT/local" "$WT/docs" && echo ignored > "$WT/local/cache.txt" && echo spec > "$WT/docs/spec.md" && echo new > "$WT/docs/new.md" || fail "E1: 파일 준비 실패"
+ev() { printf '{path:"%s", start_line:1, end_line:1, kind:"FACT", fact:"The first line."}' "$1"; }
+early_sum() { local f; for f in feature-contract.json contract-state.json decisions.jsonl; do [ ! -f "$AW/$f" ] || shasum "$AW/$f"; done; tree_sum; }
+says_early() { # 이름 진단-파일 기대-진단({rule,pointer,id}) 문구… — impl 디자이너가 범위를 바꿀 때 함께 나오는 소유권 진단은 빼고 본다
+  local label="$1" file="$2" want="$3" text; shift 3
+  jq -e --argjson want "$want" '[.diagnostics[] | select(.rule != "OWNERSHIP_SCOPE_CHANGED") | {rule, pointer, id}] == [$want]' "$file" >/dev/null || fail "E1 $label: 진단이 다름: $(jq -c .diagnostics "$file")"
+  for text in "$@"; do jq -e --arg t "$text" '.diagnostics[0].message | contains($t)' "$file" >/dev/null || fail "E1 $label: 진단 문구에 '$text' 가 없음: $(jq -r '.diagnostics[0].message' "$file")"; done
+}
+early_bad() { # 이름 계약-json 기대-진단 문구… — 미리 보기와 실제 수용이 같은 진단, 모델 0회, 저장물 불변
+  local label="$1" before; put2 "$2"; shift 2
+  : > "$MOCK_LOG"; before="$(early_sum)"
+  run2 --contract-impact > /dev/null; cp "$TMP/run.log" "$TMP/preview.log"
+  expect2 "E1 $label" 3 CONTRACT_DRAFT_INVALID
+  says_early "$label" "$AW/contract-draft.rejection.json" "$@"
+  grep -qxF -- "    $(jq -c '.diagnostics[0]' "$AW/contract-draft.rejection.json")" "$TMP/preview.log" || { tail -20 "$TMP/preview.log" >&2; fail "E1 $label: 미리 보기의 진단이 다름"; }
+  [ ! -s "$MOCK_LOG" ] && [ "$(early_sum)" = "$before" ] || fail "E1 $label: 모델이 불렸거나 저장물이 바뀜: $(calls)"
+}
+candidate_bad() { # 이름 target 계약-json 기대-진단 문구…
+  local label="$1" target="$2" before rc=0; fc encode "$3" > "$TMP/early-cand.toon"; shift 3
+  before="$(early_sum)"
+  ( cd "$WT" && source "$LOADER2" && contract_candidate_accept "$target" "$ID" "$TMP/early-cand.toon" "$(contract_file_sha "$CONTRACT_FILE")" "$TMP/no-dispositions.jsonl" 1 '[]' "$TMP/early-rejection.json" ) > "$TMP/out" 2>&1 || rc=$?
+  [ "$rc" = 1 ] || { cat "$TMP/out" >&2; fail "E1 $label: candidate 가 거부되지 않음(rc $rc)"; }
+  says_early "$label" "$TMP/early-rejection.json" "$@"
+  [ "$(early_sum)" = "$before" ] || fail "E1 $label: 거부했는데 저장물이 바뀜"
+}
+early_want() { jq -nc --arg r "$1" --arg p "$2" --arg i "$3" '{rule:$r, pointer:$p, id:$i}'; }
+IGNORED_SAYS=("local/cache.txt" "ignored by git" "worker entry would refuse" "reason or statement text")
+SOURCE_SAYS=("docs/spec.md" "SRC-002" "invalidate the design and implementation agreements" "separate document" "after finalize")
+GOOD_SOURCES='.request.sources += [{id:"SRC-002", kind:"SPEC_DOCUMENT", path:"docs/spec.md"}, {id:"SRC-003", kind:"SPEC_DOCUMENT", path:".agent-work/request.txt"}]
+  | .request.requirements[0].source_refs += ["SRC-002", "SRC-003"] | .design.contracts[0].evidence = ['"$(ev src/b.txt), $(ev docs/new.md)"']'
+WANT_DES="$(early_want EVIDENCE_MISSING_FILE /design/contracts/0/evidence/2/path DES-001)"
+contract_fixture_json early DESIGN "${UNITS2[@]}" | jq "$GOOD_SOURCES" > "$TMP/early-design.json"
+jq ".design.contracts[0].evidence += [$(ev local/cache.txt)]" "$TMP/early-design.json" > "$TMP/case.json"
+early_bad 'design 절의 ignore 된 근거' "$TMP/case.json" "$WANT_DES" "${IGNORED_SAYS[@]}"
+jq ".design.contracts[0].evidence += [$(ev local/none.txt)]" "$TMP/early-design.json" > "$TMP/case.json"
+early_bad '없는 근거는 종전 문구' "$TMP/case.json" "$WANT_DES" "is not an existing regular file"
+: > "$MOCK_LOG"; put2 "$TMP/early-design.json"
+expect2 "E1 정상 설계(추적·새 근거, ignore 된 요구 원문 출처)" 3 IMPL_DOCS_MISSING; [ "$(calls)" = validator ] || fail "E1: 정상 설계의 호출이 다름: $(calls)"
+jq ".design.contracts[0].evidence += [$(ev local/cache.txt)]" "$AW/feature-contract.json" > "$TMP/case.json"
+candidate_bad 'candidate 의 ignore 된 근거' design "$TMP/case.json" "$WANT_DES" "${IGNORED_SAYS[@]}"
+contract_fixture_json early IMPL "${UNITS2[@]}" | jq "$GOOD_SOURCES | $TRUE_TESTS"' | .implementation.points[].changes[].operation = "MODIFY"' > "$TMP/early-impl.json"
+ADD_SOURCE='.implementation.points[1].changes += [{kind:"EXACT_FILE", path:"docs/spec.md", operation:"MODIFY", purpose:"Update the document."}]'
+WANT_SRC="$(early_want CHANGE_REQUEST_SOURCE /implementation/points/1/changes/1/path IMP-002)"
+jq ".approach.decisions[0].evidence = [$(ev local/cache.txt)]" "$TMP/early-impl.json" > "$TMP/case.json"
+early_bad 'approach 절의 ignore 된 근거' "$TMP/case.json" "$(early_want EVIDENCE_MISSING_FILE /approach/decisions/0/evidence/0/path DEC-001)" "${IGNORED_SAYS[@]}"
+jq "$ADD_SOURCE" "$TMP/early-impl.json" > "$TMP/case.json"
+early_bad '출처 변경' "$TMP/case.json" "$WANT_SRC" "${SOURCE_SAYS[@]}"
+: > "$MOCK_LOG"; put2 "$TMP/early-impl.json"
+expect2 "E1 바꾸지 않는 출처" 0 null; [ "validator|$(calls)" = "$want_calls" ] || fail "E1: 바꾸지 않는 출처의 호출이 다름: $(calls)"
+jq "$ADD_SOURCE" "$AW/feature-contract.json" > "$TMP/case.json"
+candidate_bad 'candidate 의 출처 변경' impl "$TMP/case.json" "$WANT_SRC" "${SOURCE_SAYS[@]}"
+pass "E1: ignore 된 근거·요구 출처 변경은 초안·미리 보기·candidate 에서 원인·결과·대안과 함께 거부(모델 0회, 저장물 불변), 정상 근거와 바꾸지 않는 출처는 수용"
 
 # ===== B3. 결정의 구조 규칙과 확산 보고 — 문서에 대한 계약 명령 =====
 contract_fixture_json dec IMPL "01-core:src/a.txt,src/shared.txt:tests/a.sh" "02-more:src/b.txt,src/shared.txt:tests/b.sh" "03-tail:src/gen/old.txt:tests/c.sh" | jq "$TRUE_TESTS"'

@@ -10,6 +10,7 @@
 # 모든 사례에서 두 구현 모두: turn/interrupt 는 1회 이하, 가짜 서버 프로세스가 남지 않는다. turn/start 를 받은 순간 기록은 SEND_UNCONFIRMED 다.
 # 사례:
 #   P0 기준 JS 사본의 SHA256SUMS 검증과 e596faf git blob 대조
+#   W1 가짜 서버가 RUNNING 을 기다리다 한도를 넘긴 사례 — 비교하지 않고 사례 이름과 함께 판정 불가. 실패가 없으면 스모크는 125 로 끝난다
 #   P1 run — 정상·출력 스키마·재개(되살림)·보관 실패/미지원·사용량(누락·손상·중복·되감김)·결과 선택(중복 item·final 없음·delta 만)·외부 이벤트·순서 뒤바뀜·
 #      thread 유일성·설정 불일치·초기화 실패·잡음 줄·서버 비정상 종료(응답 전·시작 뒤·완료 전·부분 줄·완료 직후)·재라우팅·turn 실패/중단
 #   P2 프레이밍 — CRLF·빈 줄·줄 가운데에서 나뉜 조각·여러 메시지 한 번에 쓰기·파이프를 쥔 손자 프로세스·초과 줄 폐기(Rust 계약 별도 검사)
@@ -35,7 +36,7 @@ RUST="$FEATURE_SMOKE_RUNTIME_DIR/feature-codex-app-server"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-app-server-parity-XXXXXX")"
 WORK="$(cd "$WORK" && pwd -P)"
 trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
-fails=0; cases=0
+fails=0; cases=0; inconclusive=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 command -v node > /dev/null 2>&1 || { echo "node 가 없다 — 기준 JS·가짜 서버를 실행할 수 없다" >&2; exit 1; }
 
@@ -119,8 +120,14 @@ run_side() { # side dir cmd file env...
   fi
 }
 
+# 가짜 서버가 RUNNING 을 기다리다 한도를 넘긴 사례는 두 런타임이 같은 읽기 경계를 봤다는 보장이 없다 — 비교하지 않고 판정 불가로 센다
 compare() { # label base — js/ 와 rs/ 의 산출물을 비교한다
-  local label="$1" b="$2" f k
+  local label="$1" b="$2" f k expired
+  expired="$(grep -hs '^parity-wait-expired ' "$b"/js/fake.log "$b"/js/seed.log "$b"/rs/fake.log "$b"/rs/seed.log | paste -sd'|' -)"
+  if [ -n "$expired" ]; then
+    echo "INCONCLUSIVE: $label: 가짜 서버가 RUNNING 을 기다리다 한도를 넘겼다 — 비교하지 않음($expired)" >&2
+    inconclusive=$((inconclusive + 1)); return 0
+  fi
   [ "$(cat "$b/js/rc")" = "$(cat "$b/rs/rc")" ] || fail "$label: exit JS $(cat "$b/js/rc") / Rust $(cat "$b/rs/rc") — JS err: $(tail -c 300 "$b/js/err") / Rust err: $(tail -c 300 "$b/rs/err")"
   for f in out:lines err:lines rec.json:json sent.jsonl:lines events.jsonl:lines stderr.log:lines fake.log:lines result.tmp:raw recon.sent:lines recon.events:lines; do
     k="${f#*:}"; f="${f%%:*}"
@@ -164,6 +171,21 @@ pcase() {
   done
   compare "$name" "$b"
 }
+
+finish() { # 실패가 있으면 1, 없고 판정 불가가 있으면 125
+  echo "----"
+  [ "$fails" = 0 ] || { echo "smoke-app-server-parity: 실패 $fails / $cases (판정 불가 $inconclusive)"; exit 1; }
+  [ "$inconclusive" = 0 ] || { echo "smoke-app-server-parity: 판정 불가 $inconclusive — 비교한 $cases 사례는 모두 같음"; exit 125; }
+  echo "smoke-app-server-parity: $cases 사례 모두 같음"
+}
+
+# ---- W1. 기다림 한도 초과 — 기록이 RUNNING 이 되지 않는 1ms 한도의 사례. 이 스모크의 집계에는 넣지 않는다
+( pcase "expired wait" "FAKE_PARITY_SYNC_MS=1 FAKE_RECORD=/dev/null" '.'; echo "counts $fails $cases $inconclusive"; finish ) > "$WORK/expired.out" 2>&1; rc=$?
+[ "$rc" = 125 ] && grep -q '^INCONCLUSIVE: expired wait: ' "$WORK/expired.out" && grep -qx 'counts 0 0 1' "$WORK/expired.out" \
+  || fail "W1: 한도를 넘긴 사례가 판정 불가(125)가 아님(exit $rc): $(cat "$WORK/expired.out")"
+( inconclusive=1; fail "W1 표본"; finish ) > /dev/null 2>&1; rc=$?
+[ "$rc" = 1 ] || fail "W1: 실패와 판정 불가가 함께 있을 때 exit 1 이 아님($rc)"
+echo "ok: W1 기다림 한도 초과는 판정 불가"
 
 # ---- P1. run 기본 경로
 pcase "normal" "" '.'
@@ -465,6 +487,4 @@ for kind in missing bad null array number; do
 done
 echo "ok: P7 reconcile"
 
-echo "----"
-[ "$fails" = 0 ] || { echo "smoke-app-server-parity: 실패 $fails / $cases"; exit 1; }
-echo "smoke-app-server-parity: $cases 사례 모두 같음"
+finish

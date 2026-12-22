@@ -14,6 +14,7 @@ set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 source "$PROJECT_SRC/tests/case-select.sh"
+source "$PROJECT_SRC/tests/config-fixture.sh"
 TMP="${TMPDIR:-/tmp}/feature-smoke-cc-txn-$$"
 mkdir -p "$TMP" && TMP="$(cd "$TMP" && pwd -P)"
 [ -n "${SMOKE_KEEP:-}" ] || trap 'rm -rf "$TMP"' EXIT
@@ -28,7 +29,7 @@ prefix_is() { # 원장 ledger-JSON — 원장의 앞 lines 줄이 ledger 의 지
 
 P="$TMP/p"; FIX="$TMP/fix"; AW="$P/.agent-work"; UNDO="$TMP/undo"; HELD=""
 mkdir -p "$P/.claude/skills" "$P/.claude/hooks" "$FIX"
-cp -R "$SKILL_SRC" "$P/.claude/skills/feature" || fail "스킬 복사 실패"
+cp -R "$SKILL_SRC" "$P/.claude/skills/feature" && config_fixture_reset "$P/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
 echo "core rules" > "$P/.claude/hooks/core_rules.md"
 CFG="$P/.claude/skills/feature/config.sh"
 sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; \

@@ -12,7 +12,7 @@
 #   인정한다: 그 뒤 다른 내용은 그 자체로 유효해도 실행하지 않고 changed 로 거부한다(사용하는 쪽은 실행 직전에 runtime_artifact_verify 를 부른다).
 # =============================================================
 FEATURE_RUNTIME_ABI=1
-FEATURE_RUNTIME_GENERATION=2
+FEATURE_RUNTIME_GENERATION=3
 FEATURE_RUNTIME_MANIFEST_VERSION=1
 FEATURE_RUNTIME_BINARIES="feature-contract feature-codex-app-server feature-watch"
 FEATURE_RUNTIME_CODEC_CRATE="toon-format"

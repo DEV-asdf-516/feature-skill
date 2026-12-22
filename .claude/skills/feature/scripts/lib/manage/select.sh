@@ -14,10 +14,15 @@ _select_work_dir() { # config-file project-root → stdout: 프로젝트 설정�
   printf '%s\n' "${value:-.agent-work}"
 }
 
-_select_archive() { # config-file root id archive-dir → stdout: 그 피처의 archive 디렉터리(없으면 빈 값)
-  local WORK_DIR record
+_select_archive() { # config-file root id archive-dir action → stdout: 그 피처의 archive 디렉터리(없으면 빈 값). 1 설정 평가 실패 / 3 patch 의 기록을 정할 수 없음(까닭은 stderr)
+  local WORK_DIR record rc=0
   if [ -n "$4" ]; then printf '%s\n' "$4"; return 0; fi
   WORK_DIR="$(_select_work_dir "$1" "$2")" || return 1
+  if [ "$5" = feature-patch ]; then
+    record="$(cd "$2" && feature_finalize_select_record "$3")" || rc=$?
+    case "$rc" in 0) dirname "$record" ;; 2) ;; *) return 3 ;; esac
+    return 0
+  fi
   ! record="$(feature_finalize_latest_record "$2" "$3")" || dirname "$record"
 }
 
@@ -31,7 +36,7 @@ _select_bound() { # BINDING_JSON 의 버전 → SELECT_VERSION SELECT_DIR
 }
 
 select_runtime() { # [--feature id] [--branch b] [--worktree d] [--action a] [--archive-dir d] → SELECT_DIR(물리 경로) SELECT_LAYOUT SELECT_VERSION
-  local id="" branch="" worktree="" action="" archive="" top main tree origin root config="" work_dir state
+  local id="" branch="" worktree="" action="" archive="" top main tree origin root config="" work_dir state rc=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --feature) id="$2" ;;
@@ -104,8 +109,10 @@ select_runtime() { # [--feature id] [--branch b] [--worktree d] [--action a] [--
   elif [ -n "$id" ]; then
     case "$action" in
       finalize|apply-unapproved|finalize-diagnose|cost-report|feature-patch)
-        root="$origin"; [ "$action" != feature-patch ] || root="$main"   # 각 명령이 archive 를 찾는 곳
-        archive="$(_select_archive "$config" "$root" "$id" "$archive")" || store_fail "프로젝트 설정에서 WORK_DIR 을 평가하지 못했다(위 오류 참고): $config"
+        root="$origin"; [ "$action" != feature-patch ] || root="$top"   # 각 명령이 archive 를 찾는 곳. patch 는 실행한 working tree 를 기준으로 원본을 고른다
+        archive="$(_select_archive "$config" "$root" "$id" "$archive" "$action")" || rc=$?
+        [ "$rc" != 3 ] || exit 1
+        [ "$rc" = 0 ] || store_fail "프로젝트 설정에서 WORK_DIR 을 평가하지 못했다(위 오류 참고): $config"
         if [ -n "$archive" ]; then
           binding_read "$archive" || { binding_invalid_message; exit 1; }
           [ -n "$BINDING_JSON" ] || echo "[INFO] 이 archive 에는 런타임 결속이 없다(프로젝트 사본이 만든 기록) — 기본 버전으로 읽는다: $archive" >&2

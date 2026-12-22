@@ -24,6 +24,7 @@
    - `MODIFY`: 지금 있는 파일, 또는 같은 unit·앞 unit 의 `CREATE` 가 만드는 파일. 함수·분기를 없애는 것은 그 파일의 `MODIFY` 이고 symbol 의 `REMOVE` 로 적는다.
    - `DELETE`: 항상 거부된다(`CHANGE_DELETE_DENIED`) — 아래 "파일 삭제가 필요할 때".
    "지금"은 워커 진입 기준선 tree(진입 전이면 현재 작업 트리)다. gitignore 된 파일은 없는 것으로 본다. 어긋나면 `CHANGE_OPERATION_MISMATCH` 다.
+   이 계약의 `request.sources` 가 `path` 로 가리키는 파일은 `changes` 에 넣지 않는다(`CHANGE_REQUEST_SOURCE`). 출처 파일의 내용은 합의 지문에 들어가므로, 고치면 설계·구현 합의가 무효가 된다. 요구를 이 피처가 바꾸지 않는 별도 문서에 두고 그 문서를 출처로 쓰거나, 그 수정을 finalize 뒤로 미룬다. 워커 gap 의 범위 확장도 같은 이유로 그 경로를 거부한다.
    정확한 파일명을 미리 정할 수 없는 생성 경로(마이그레이션 등)만 `NEW_FILE_ROOT`(디렉터리 접두, `/` 로 끝남)로 최소한만 두며, **그 아래는 워커 진입 기준선(`worker-baseline.tree`)에 없던 경로의 생성·수정(A/M)만 허용**된다 — 이 피처가 만든 파일은 이후 라운드의 수정자·worker-fix 가 다시 고칠 수 있지만 삭제·유형 변경(D/T)은 위반이고, 기준선에 있던 파일의 수정·삭제도 `SCOPE_VIOLATION` 이다(소유 분류는 호출별 A/M 이 아니라 기준선 존재 여부).
    **파일 삭제가 필요할 때.** 경로가 범위 안이라는 것과 역할이 그 연산을 할 수 있다는 것은 다르다. 워커·수정자·디자이너는 어느 backend 에서도 파일을 지우지 못한다(역할 규칙과 훅). 요구에 실제 파일 삭제가 꼭 필요하면:
    1. 편집 역할의 권한 밖임을 사용자에게 알리고 누가, 언제(finalize 전·후), 어떻게 지우고 확인할지 묻는다.
@@ -48,7 +49,7 @@
      abstraction 을 잡는다.
    - **REQUIRED — material decision 또는 사용자·convention 이 명시적으로 고정한 구현 계약만.** 예: "Extend the existing NotificationRepository; do not add a separate repository", "Call the external API once per batch", "Use a Redis lock", "Change state A then B inside one transaction", "Record FAILED without retry".
      항상 REQUIRED: 외부 관찰 동작·영속 데이터 정합성·보안/권한/개인정보 경계가 갈리는 선택, 사용자가 명시한 방식·기존 코드 재사용. 동등한 local expression 을 diff 동일성 목적으로 REQUIRED 로 선결정하지 않는다 — 그런 문장은 리뷰어가 material 계약으로 취급하지 않는다.
-     근거는 `evidence`(path·줄 범위·fact) 또는 표준 기법 + `reason` 이다. 경로는 저장소 상대 경로다 — 수용 검사기가 worktree 안의 실제 파일인지와 줄 범위를 확인하고(EVIDENCE 규칙), 맞지 않으면 `CONTRACT_DRAFT_INVALID` 로 돌려보낸다. `fact` 가 참인지는 검사하지 않는다(Phase 0 4번 D).
+     근거는 `evidence`(path·줄 범위·fact) 또는 표준 기법 + `reason` 이다. 경로는 저장소 상대 경로다 — 수용 검사기가 워커 진입 기준선 tree(진입 전이면 현재 작업 트리에서 gitignore 된 파일을 뺀 것)에 있는 파일인지와 줄 범위를 확인하고(EVIDENCE 규칙), 맞지 않으면 `CONTRACT_DRAFT_INVALID` 로 돌려보낸다. gitignore 된 파일(`node_modules/`·`.agent-work/` 의 결과물 등)은 근거로 인용할 수 없다(`EVIDENCE_MISSING_FILE`) — 그런 사실은 `reason` 이나 문장에 적는다. design·implementation 절의 `evidence` 도 같다. `fact` 가 참인지는 검사하지 않는다(Phase 0 4번 D).
    - **DELEGATED — material contract 를 지키는 범위의 local implementation expression.** private helper 추출 여부, local 이름, local intermediate 유무, if/switch, for/stream, 동등 overload, 작은 local collection 표현.
      "아무렇게나" 가 아니다 — 워커는 명시적 project convention → 이미 선택된 material contract → 직접 범위의 명백한 기존 표현 → 언어·플랫폼 관용 표현 → 가장 단순한 직접 구현 순으로 정하며, 새 abstraction 을 만들어 자유도를 소비하는 것은 DELEGATED 의 기본 권한이 아니다.
      DELEGATED DEC 는 한 unit 의 IMP 만 직접 참조하고 `change_refs` 를 갖지 않는다(`DECISION_DELEGATED_MULTI_UNIT`·`DECISION_CHANGE_REF_MODE`). 여러 unit 에 걸리면 소유 unit 별로 나누고, "local 표현은 워커가 정한다"는 일반 규칙은 이미 모든 unit 에 적용되므로 따로 적지 않는다. 여러 unit 이 함께 지킬 불변식은 `REQUIRED` 로 둔다.
