@@ -2,7 +2,7 @@
 # managed-by: feature-skill native-agent — do not edit by hand (the runner rewrites it from the model and effort in config.sh)
 name: feature-worker
 description: feature-skill pipeline only — runs only from a handoff request issued by feature-run.sh (unit implementation). Do not use for general tasks.
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: medium
 tools: Read, Grep, Glob, Edit, Write, Bash
 disallowedTools: advisor

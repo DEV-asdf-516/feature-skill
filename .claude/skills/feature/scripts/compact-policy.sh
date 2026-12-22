@@ -27,7 +27,7 @@ usage_error() { echo "[COMPACT-POLICY] 사용법 오류: $1" >&2; exit 2; }
 
 model_window() { # model → 창 크기(토큰), 모르면 무출력
   case "$1" in
-    claude-opus-5-5|claude-sonnet-5-5|claude-fable-5-2) echo 1000000;;
+    claude-opus-5-5|claude-opus-5-6|claude-sonnet-5-5|claude-fable-5-2) echo 1000000;;
   esac
 }
 
