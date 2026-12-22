@@ -22,7 +22,7 @@ DESIGNER_EFFORT="medium"
 VALIDATOR_MODEL="gpt-6.3-astra"     # 명세 검증자
 VALIDATOR_EFFORT="medium" # 게이트 모드(구현을 막을 최소 사유만 판정)지만 문서 주장을 직접 호출 경로·conventions 와 교차 확인하므로 low 로 내리지 않는다. 전체 보안·아키텍처 감사는 별도 수동 audit 에서만 high
 VALIDATOR_PROFILE="guided"      # 판정 전략 오버레이(prompts/validator-overlays/<이름>.md). 명시 값이 모델별 기본값(validator_profile 헬퍼)보다 우선한다. 빈 값 = 모델별 기본값. compact | guided | conservative | none
-WORKER_MODEL="claude-opus-5-5"       # 구현 담당
+WORKER_MODEL="claude-opus-5-6"       # 구현 담당
 WORKER_EFFORT="medium"
 REVIEWER_MODEL="gpt-6-sol"  # 구현 리뷰 담당
 REVIEWER_EFFORT="high"
