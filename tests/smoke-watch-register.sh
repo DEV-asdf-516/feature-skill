@@ -9,6 +9,7 @@
 #   W2. 러너의 일반 실행(DESIGN_MISSING 에서 멈춘 첫 실행)은 원본과 worktree 의 WORK_DIR 을 등록하고, --contract-impact·--record-decision 은 등록 기록을 바꾸지 않는다
 #   W3. 등록 기록 디렉터리에 쓸 수 없어도 init·러너의 종료 코드·stdout·FEATURE-RESULT 블록·run-state.json 이 W1·W2 와 같고 WARN 줄이 없다
 #   W4. --new 는 이전 부모와 현재 부모 결속을 분리하고 첫 문서 대기부터 AskUserQuestion 을 기록한다
+#   W5. init·러너는 임시 디렉터리 아래 저장소를 임시가 아닌 감시 목록에 등록하지 않는다. 임시 홈의 등록과, 원본이 임시가 아닌 임시 worktree 의 등록은 유지한다
 # =============================================================
 set -u
 unset FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_SKILL_DEBUG_HOOK FEATURE_SKILL_DEBUG_AT WORK_DIR CLAUDE_PID
@@ -115,3 +116,29 @@ jq -es 'map(.state) == ["pending"]' "$AW"/user-questions/*.json >/dev/null \
   || fail "W4: 재시작 직후 문서 대기에서 새 질문이 기록되지 않음"
 [ ! -s "$CALLS" ] || fail "W4: 모델 CLI 가 불렸다: $(cat "$CALLS")"
 pass "W4: --new 는 이전 결속만 archive 하고 문서 대기 전 현재 부모를 새 실행에 결속한다"
+
+# ===== W5 =====
+# 실제 홈에 쓰지 않게, 등록 실행 파일은 받은 인자만 적는 대역이고 임시가 아닌 위치는 없는 경로(/no-such-root)다.
+REAL=/no-such-root; REGISTERED="$TMP/registered"
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$REGISTERED" > "$TMP/bin/feature-watch" && chmod +x "$TMP/bin/feature-watch" || fail "W5: 대역 준비 실패"
+registered() { # [NAME=value...] -- function args… → stdout: 등록 실행 파일이 받은 인자
+  : > "$REGISTERED"
+  (while [ "$1" != -- ]; do export "${1?}"; shift; done; shift
+    runtime_bin() { printf '%s\n' "$TMP/bin/$1"; }
+    ROOT="$A/proj-feature-f1"; WORK_DIR=.agent-work
+    . "$PROJECT_SRC/.claude/skills/feature/scripts/lib/watch-register.sh" && "$@") || fail "W5: 등록 함수가 실패를 돌려줌: $*"
+  cat "$REGISTERED"
+}
+refused() { # label NAME=value... — init 과 러너가 모두 등록하지 않는가
+  local label="$1" calls; shift
+  calls="$(registered "$@" -- watch_register_init "$A/proj")$(registered "$@" -- watch_register_run)"
+  [ -z "$calls" ] || fail "W5: 임시 저장소를 $label 에 등록함: $calls"
+}
+refused "FEATURE_SKILL_HOME" FEATURE_SKILL_HOME="$REAL/store"
+refused "XDG_DATA_HOME" FEATURE_SKILL_HOME= XDG_DATA_HOME="$REAL/data"
+refused "기본 홈" FEATURE_SKILL_HOME= XDG_DATA_HOME= HOME="$REAL/home"
+refused "저장소를 만든 때와 TMPDIR 이 다른 실행의 홈" FEATURE_SKILL_HOME="$REAL/store" TMPDIR="$REAL/tmp"
+init_call="register --via INIT --path $A/proj"; run_call="register --via RUN --worktree $A/proj-feature-f1 --work-dir .agent-work"
+[ "$(registered -- watch_register_init "$A/proj")" = "$init_call" ] && [ "$(registered -- watch_register_run)" = "$run_call" ] || fail "W5: 임시 홈의 등록을 막음"
+[ "$(git() { echo "$REAL/proj/.git"; }; registered FEATURE_SKILL_HOME="$REAL/store" -- watch_register_run)" = "$run_call" ] || fail "W5: 원본이 임시가 아닌 임시 worktree 의 등록을 막음"
+pass "W5: 임시 저장소는 임시가 아닌 감시 목록에 자동 등록하지 않고, 임시 홈과 임시가 아닌 원본의 등록은 유지한다"
