@@ -405,6 +405,8 @@ _parent_usage_observe() { # worktree out_dir
 }
 
 # parent_usage_collect <worktree> → <WORK_DIR>/parent-usage.jsonl 에 새 요청·바뀐 요청의 행만 덧붙인다. stdout = 수집 요약 JSON
+#   sessions[].incomplete = 이번 수집이 그 세션을 온전히 읽지 못한 이유(전사를 읽지 못함·원장 요청이 지금 전사에 없음·중간 손상 줄·id 없는 assistant 레코드) — 비면 온전하다.
+#   원장에 행이 있어도 그 뒤의 지출은 원장에 없을 수 있다. 끝에 이어진 읽을 수 없는 줄은 쓰는 중인 줄이라 이유가 아니다.
 parent_usage_collect() {
   local wt="${1%/}" wd ledger tmp rc=0
   wd="$(_parent_usage_wd "$wt")"; ledger="$wd/parent-usage.jsonl"
@@ -425,7 +427,13 @@ parent_usage_collect() {
         ($rows | map(.request_key)) as $seen
         | {ledger: $ledger, observed_requests: ($rows | length), appended: ($new | length),
            sessions: [$s[] | . as $x | $x + {requests: ([$rows[] | select(.session_id == $x.session_id)] | length),
-                       not_reobserved: ([$k[0] | keys[] | select(startswith($x.session_id + ":")) | select(. as $key | $seen | index($key) | not)] | length)}]}'
+                       not_reobserved: ([$k[0] | keys[] | select(startswith($x.session_id + ":")) | select(. as $key | $seen | index($key) | not)] | length)}
+                     | ((.parse_stats.unparsable_lines // 0) - (.parse_stats.trailing_unparsable_lines // 0)) as $broken
+                     | . + {incomplete: [
+                         if .status != "observed" then "이번 수집에서 전사를 읽지 못함(\(.unobserved_reason // "사유 없음"))" else empty end,
+                         if .not_reobserved > 0 then "원장의 요청 \(.not_reobserved)건이 지금 전사에 없음" else empty end,
+                         if $broken > 0 then "전사 중간의 읽을 수 없는 줄 \($broken)줄" else empty end,
+                         if (.parse_stats.unidentified_records // 0) > 0 then "message.id 없는 assistant 레코드 \(.parse_stats.unidentified_records)건" else empty end]}]}'
     fi
   else
     rc=1

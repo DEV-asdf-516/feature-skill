@@ -468,4 +468,160 @@ jq -e --argjson prev "$before" --slurpfile report "$WDA/post-run-report.json" '
 [ "$(shasum -a 256 "$WDA/run-state.json")" = "$proof_before" ] || fail "P11: frozen terminal run-state changed"
 pass "P11: frozen terminal re-open updates reporting without rewriting run-state; ordinary frozen exit stays read-only"
 
+# ===== P12~P18. 일반 중단: 러너의 실제 종료 함수가 수집부터 요약 발행까지 한다 — 중단 전에 collect 를 부르지 않는다 =====
+for fn in write_state report_usage_on_exit stop_need_user stop_need_docs stop_native_required env_error on_unexpected_exit; do
+  sed -n "/^${fn}() {/,/^}/p" "$runner"
+done > "$TMP/stop-functions.sh"
+stop_run() { # worktree 문장 → RC, $TMP/stop.log, $TMP/collects(수집 호출 수) — 러너와 같은 셸 옵션
+  RC=0; : > "$TMP/collects"
+  WORK_DIR=.agent-work COLLECTS="$TMP/collects" bash -c 'set -euo pipefail; cd "$1"; ROOT="$1"
+    source "$2/scripts/lib/telemetry.sh"; source "$2/scripts/lib/parent-usage.sh"; source "$3"
+    eval "$(declare -f parent_usage_collect | sed "1s/parent_usage_collect/real_collect/")"
+    parent_usage_collect() { echo x >> "$COLLECTS"; real_collect "$@"; }
+    STATE="$WORK_DIR/run-state.json"; STAGE=worker; RUN_STATE_LOADED=1; NATIVE_CONTINUATION_STATUS=armed; NATIVE_CONTINUATION_WAIT_CMD=""
+    log() { printf "%s\n" "$*"; }; skill_reference_hint() { :; }; feature_result_block() { printf "RESULT %s\n" "$*"; }
+    native_continuation_arm() { :; }; native_request_file() { echo req-x.json; }; native_request_field() { echo DISPATCHED; }
+    native_print_dispatch() { echo DISPATCH-GUIDE; }
+    eval "$4"' _ "$1" "$SKILL_SRC" "$TMP/stop-functions.sh" "$2" > "$TMP/stop.log" 2>&1 || RC=$?
+}
+collects() { grep -c x "$TMP/collects" || true; }
+stop_feature() { # id session → worktree·결속·자식 호출 1건(0.002 USD)
+  git -C "$REPO" worktree add -q -b "feature/$1" "$TMP/repo-feature-$1" || fail "$1: worktree 생성 실패"
+  mkdir -p "$TMP/repo-feature-$1/.agent-work"
+  printf '{"feature":"%s"}\n' "$1" > "$TMP/repo-feature-$1/.agent-work/feature.json"
+  jq -nc --arg s "$2" '{session_id: $s, kind: "run", started_at: "2026-01-01T00:00:00Z"}' > "$TMP/repo-feature-$1/.agent-work/parent-sessions.jsonl"
+  jq -nc '{schema_version: 6, cli: "codex", role: "WORKER", label: "w1", invocation_id: "i1", input_uncached: 10, cache_read: 5, cache_write: 0, output: 3, estimated_cost_usd: 0.002, cost_kind: "estimated", usage_observation_status: "complete", success: true}' \
+    > "$TMP/repo-feature-$1/.agent-work/usage.jsonl"
+}
+session_file() { printf '%s' "$CLAUDE_DIR/projects/proj/$1.jsonl"; }
+run_req() { asst "$1" "$2" "$(tu "tu-$1" Bash "$(bash_in "bash .claude/skills/feature/scripts/feature-run.sh --feature $3 # SECRET-TOOL-INPUT")")"; }
+parent_of() { jq -c '.main_orchestrator | [.status, .attributed.requests, ((.attributed.total_estimated_cost_usd // 0) * 1000000 | round)]' "$1/usage-summary.json"; }
+child_of() { jq -c '[.invocations, .estimated_cost_usd, .combined_cost_usd_estimate, .cache_read, .output]' "$1/usage-summary.json"; }
+rows_of() { [ ! -f "$1/parent-usage.jsonl" ] && echo 0 || jq -s 'length' "$1/parent-usage.jsonl"; }
+stop_feature fc sess-c; stop_feature fd sess-c
+WTC="$TMP/repo-feature-fc"; WDC="$WTC/.agent-work"; WTD="$TMP/repo-feature-fd"; WDD="$WTD/.agent-work"; TC="$(session_file sess-c)"
+CHILD_ROW='[1,0.002,0.002,5,3]'
+
+# P12(AC-01)
+run_req c1 00:20:00 fc > "$TC"
+readonly_parent="$(cd "$REPO" && bash .claude/skills/feature/scripts/feature-run.sh --feature fc --cost-report --json 2>/dev/null \
+  | jq -c '.parent.main_orchestrator | [.status, .attributed.requests, (.attributed.total_estimated_cost_usd * 1000000 | round)]')"
+[ "$readonly_parent" = '["observed",1,640]' ] && [ ! -e "$WDC/parent-usage.jsonl" ] || fail "P12: 읽기 전용 보고의 기준값 불일치: $readonly_parent"
+stop_run "$WTC" 'stop_need_user UNIT_TEST_COMMAND_INVALID "테스트 명령"'
+[ "$RC" = 2 ] && grep -qxF 'RESULT 2 NEED_USER UNIT_TEST_COMMAND_INVALID 테스트 명령' "$TMP/stop.log" \
+  && jq -e '.status == "NEED_USER" and .reason == "UNIT_TEST_COMMAND_INVALID"' "$WDC/run-state.json" >/dev/null || fail "P12: 원래 중단이 바뀜(rc $RC): $(cat "$TMP/stop.log")"
+[ "$(parent_of "$WDC")" = "$readonly_parent" ] && [ "$(rows_of "$WDC")" = 1 ] || fail "P12: 첫 중단의 부모 요약이 읽기 전용 보고와 다름: $(parent_of "$WDC") (원장 $(rows_of "$WDC")행)"
+[ "$(child_of "$WDC")" = "$CHILD_ROW" ] || fail "P12: 자식 집계가 바뀜: $(child_of "$WDC")"
+grep -qF '메인 오케스트레이터 귀속 추정 $0.0006(요청 1건, observed' "$TMP/stop.log" || fail "P12: 종료 로그에 부모 추정이 없음: $(cat "$TMP/stop.log")"
+[ ! "$WDC/parent-usage.jsonl" -nt "$WDC/usage-summary.json" ] || fail "P12: 요약이 원장보다 오래돼 Watch 가 '이후 호출 미포함' 으로 표시한다"
+pass "P12(AC-01): 예산 설정·원장 없이 첫 NEED_USER 에서 부모 1건 0.00064 USD(읽기 전용 보고와 같음), 자식 0.002 USD·exit 2 유지"
+
+# P13(AC-02) — 자식 호출 전의 native 인계
+run_req d1 00:20:10 fd >> "$TC"; mv "$WDD/usage.jsonl" "$TMP/child-d.jsonl"
+stop_run "$WTD" stop_native_required
+[ "$RC" = 42 ] && grep -qxF DISPATCH-GUIDE "$TMP/stop.log" && grep -q '^RESULT 42 NATIVE_AGENT_REQUIRED DISPATCHED ' "$TMP/stop.log" || fail "P13: native 인계가 바뀜(rc $RC): $(cat "$TMP/stop.log")"
+[ "$(jq '.invocations' "$WDD/usage-summary.json")" = 0 ] && [ "$(parent_of "$WDD")" = '["observed",1,640]' ] || fail "P13: 자식 0건의 부모 추정 불일치"
+grep -q '"observed_requests"\|"appended"\|SECRET' "$TMP/stop.log" && fail "P13: 수집 JSON·본문이 출력에 섞임: $(cat "$TMP/stop.log")"
+mv "$TMP/child-d.jsonl" "$WDD/usage.jsonl"
+pass "P13(AC-02): 자식 호출 전 NATIVE_AGENT_REQUIRED 는 exit 42·인계 안내 그대로, 요약은 자식 0건 + 부모 추정, 수집 JSON 은 출력에 없음"
+
+# P14(AC-03) — 재개 뒤 다시 중단
+stop_run "$WTC" 'stop_need_user R d'
+first="$(rows_of "$WDC")"
+stop_run "$WTC" 'stop_need_user R d'
+[ "$(rows_of "$WDC")" = "$first" ] && [ "$(parent_of "$WDC")" = '["observed",1,640]' ] || fail "P14: 같은 전사의 재중단이 행을 더함($first → $(rows_of "$WDC"))"
+{ run_req c2 00:21:00 fc; asst c3 00:21:10 "$(tu tu-late Agent '{"subagent_type":"feature-worker","description":"w","prompt":"SECRET-DISPATCH-PROMPT"}')"; } >> "$TC"
+stop_run "$WTC" 'stop_need_user R d'
+[ "$(rows_of "$WDC")" = $((first + 2)) ] && [ "$(parent_of "$WDC")" = '["observed",2,1280]' ] || fail "P14: 추가된 부모 요청이 한 번만 반영되지 않음: $(parent_of "$WDC") (원장 $(rows_of "$WDC")행)"
+mkdir -p "$WDC/native-agent/requests"
+jq -nc '{request_id: "req-late", state: "CONSUMED", dispatch_attempt: {n: 1, tool: "Agent", tool_use_id: "tu-late", session_id: "sess-c", at: "2026-01-01T00:21:10Z"}}' > "$WDC/native-agent/requests/req-late.json"
+stop_run "$WTC" 'stop_need_user R d'
+[ "$(rows_of "$WDC")" = $((first + 3)) ] && [ "$(parent_of "$WDC")" = '["observed",3,1920]' ] || fail "P14: 바뀐 귀속 근거가 한 번만 반영되지 않음: $(parent_of "$WDC") (원장 $(rows_of "$WDC")행)"
+run_req c4 00:21:20 fc >> "$TC"
+lib "cd '$WTC'; source '$SKILL_SRC/scripts/lib/cost-budget.sh'; PROJECT_ROOT='$WTC'; cost_budget_spend .agent-work" | jq -e '.total_known > 0.004' >/dev/null || fail "P14: 예산 지출 계산 실패"
+budget_rows="$(rows_of "$WDC")"
+stop_run "$WTC" 'stop_need_user COST_BUDGET_EXCEEDED d'
+[ "$budget_rows" = $((first + 4)) ] && [ "$(rows_of "$WDC")" = "$budget_rows" ] && [ "$(parent_of "$WDC")" = '["observed",4,2560]' ] || fail "P14: 예산 검사가 수집한 원장 뒤의 중단이 다시 세거나 빠뜨림: $(parent_of "$WDC") (원장 $budget_rows → $(rows_of "$WDC")행)"
+[ "$(child_of "$WDC")" = "$CHILD_ROW" ] || fail "P14: 자식 집계가 바뀜: $(child_of "$WDC")"
+pass "P14(AC-03): 같은 전사의 재중단은 추가 0행, 추가 요청·바뀐 귀속 근거는 다음 요약에 한 번만, 예산 검사가 만든 원장도 같다"
+
+# P15(AC-04) — 한 부모 세션의 A·B·공유·미귀속
+before_d="$(shasum -a 256 "$WDD/parent-usage.jsonl" "$WDD/usage-summary.json")"
+{ run_req d2 00:22:00 fd
+  asst s1 00:22:10 "$(tu tu-s1 Bash "$(bash_in "diff $WTC/src/x.txt $WTD/src/x.txt")")"
+  asst n1 00:22:20 "$(tu tu-n1 Bash "$(bash_in "ls /tmp")")"
+  run_req c5 00:22:30 fc; } >> "$TC"
+stop_run "$WTC" 'stop_need_user R d'
+[ "$(parent_of "$WDC")" = '["observed",5,3200]' ] && jq -e '.main_orchestrator | .shared.requests == 1 and .unattributed_in_window.requests == 1' "$WDC/usage-summary.json" >/dev/null \
+  || fail "P15: A 추정액에 A 전용이 아닌 요청이 섞임: $(jq -c '.main_orchestrator | [.attributed.requests, .shared.requests, .unattributed_in_window.requests]' "$WDC/usage-summary.json")"
+[ "$(child_of "$WDC")" = "$CHILD_ROW" ] && [ "$(shasum -a 256 "$WDD/parent-usage.jsonl" "$WDD/usage-summary.json")" = "$before_d" ] || fail "P15: 자식 합계나 B 의 원장·요약이 바뀜"
+pass "P15(AC-04): A 추정액은 A 귀속분만, 공유·미귀속은 따로, 자식 합계와 B 의 원장·요약 불변"
+
+# P16(AC-05) — 전사 누락·일부 관측·수집 실패. 원래 중단은 그대로다
+stop_feature fe sess-none; WTE="$TMP/repo-feature-fe"; WDE="$WTE/.agent-work"
+stop_run "$WTE" 'stop_need_docs DESIGN_MISSING d'
+[ "$RC" = 3 ] && grep -qxF 'RESULT 3 NEED_DOCS DESIGN_MISSING d' "$TMP/stop.log" && [ "$(jq -r '.main_orchestrator.status' "$WDE/usage-summary.json")" = unobserved ] \
+  && [ "$(child_of "$WDE")" = "$CHILD_ROW" ] && grep -qF '메인 오케스트레이터 미관측' "$TMP/stop.log" || fail "P16: 전사 누락이 미관측이 아니거나 중단이 바뀜(rc $RC): $(cat "$TMP/stop.log")"
+stop_run "$WTE" 'parent_usage_collect() { return 1; }; stop_need_user R d'
+[ "$RC" = 2 ] && [ "$(jq -r '.main_orchestrator.status' "$WDE/usage-summary.json")" = unobserved ] || fail "P16: 근거 없는 수집 실패가 미관측이 아님(rc $RC)"
+{ run_req e1 00:23:00 fe; asst e2 00:23:10 "$(tu tu-e2 Read "$(read_in "$WTE/src/x.txt")")" "$U_DEF" claude-unknown-9; } > "$(session_file sess-none)"
+stop_run "$WTE" 'env_error "환경"'
+[ "$RC" = 1 ] && grep -qxF 'RESULT 1 ENV_ERROR ENV_ERROR 환경' "$TMP/stop.log" && [ "$(parent_of "$WDE")" = '["partial",2,640]' ] && grep -qF '부분 집계' "$TMP/stop.log" \
+  || fail "P16: 일부 관측이 부분 집계가 아니거나 중단이 바뀜(rc $RC): $(parent_of "$WDE")"
+known='["partial",5,3200]'; ledger_c="$(shasum -a 256 "$WDC/parent-usage.jsonl")"
+for how in 'echo SECRET-JQ-ERROR >&2; return 1' 'exit 9' 'echo "$NO_SUCH_VARIABLE"' 'echo SECRET-HALF-OUTPUT; return 5'; do
+  stop_run "$WTC" "parent_usage_collect() { $how; }; stop_need_user R d"
+  [ "$RC" = 2 ] && grep -qxF 'RESULT 2 NEED_USER R d' "$TMP/stop.log" && jq -e '.status == "NEED_USER" and .reason == "R"' "$WDC/run-state.json" >/dev/null || fail "P16: 수집 실패($how)가 중단을 바꿈(rc $RC): $(cat "$TMP/stop.log")"
+  [ "$(parent_of "$WDC")" = "$known" ] && [ "$(child_of "$WDC")" = "$CHILD_ROW" ] && [ "$(shasum -a 256 "$WDC/parent-usage.jsonl")" = "$ledger_c" ] || fail "P16: 수집 실패($how)가 확인한 금액을 부분 집계로 보존하지 않음: $(parent_of "$WDC")"
+  [ "$(grep -c '\[WARN\].*수집 실패' "$TMP/stop.log")" = 1 ] && ! grep -q SECRET "$TMP/stop.log" || fail "P16: 수집 실패 경고가 없거나 본문을 담음: $(cat "$TMP/stop.log")"
+done
+cp "$TC" "$TMP/sess-c.keep"
+{ printf '%s\n' '{"type":"assistant","message":{"id":"broken'; run_req c6 00:24:00 fc; } >> "$TC"
+stop_run "$WTC" 'stop_need_user R d'
+[ "$(parent_of "$WDC")" = '["partial",6,3840]' ] || fail "P16: 중간이 손상된 전사가 부분 집계가 아님: $(parent_of "$WDC")"
+mv "$TC" "$TMP/sess-c.gone"
+stop_run "$WTC" 'stop_need_user R d'
+[ "$RC" = 2 ] && [ "$(parent_of "$WDC")" = '["partial",6,3840]' ] || fail "P16: 사라진 전사가 확인한 금액을 부분 집계로 보존하지 않음: $(parent_of "$WDC")"
+{ cat "$TMP/sess-c.keep"; run_req c6 00:24:00 fc; } > "$TC"
+stop_run "$WTC" 'on_unexpected_exit 7; exit 7'
+[ "$RC" = 7 ] && grep -q '^RESULT 7 ENV_ERROR ENV_ERROR ' "$TMP/stop.log" && [ "$(parent_of "$WDC")" = '["observed",6,3840]' ] || fail "P16: 예기치 않은 종료의 보고 불일치(rc $RC): $(parent_of "$WDC")"
+pass "P16(AC-05): 전사 누락은 미관측, 일부 관측·중간 손상·사라진 전사·수집 실패는 확인액을 부분 집계로 보존, 상태·사유·종료 코드 유지, 경고에 본문 없음"
+
+# P17(AC-06) — 수집 횟수와 쓰기 금지 경로
+stop_run "$WTC" "trap 'rc=\$?; on_unexpected_exit \"\$rc\"' EXIT; env_error x"
+[ "$RC" = 1 ] && [ "$(collects)" = 1 ] || fail "P17: 일반 중단의 수집이 한 번이 아님($(collects)회, rc $RC)"
+[ ! -e "$WDC/post-run-report.json" ] || fail "P17: 일반 중단이 사후 보고서를 만듦"
+run_req c7 00:25:00 fc >> "$TC"
+derived="$(shasum -a 256 "$WDC/parent-usage.jsonl" "$WDC/usage-summary.json")"
+printf '%s\n' '{"status":"DONE","updated_at":"2026-01-01T00:25:00Z"}' > "$WDC/run-state.json"; done_state="$(shasum -a 256 "$WDC/run-state.json")"
+stop_run "$WTC" 'STATE_WRITES_FROZEN=1; stop_need_user R d'
+[ "$RC" = 2 ] && [ "$(collects)" = 0 ] && [ "$(shasum -a 256 "$WDC/parent-usage.jsonl" "$WDC/usage-summary.json")" = "$derived" ] || fail "P17: 동결된 거부가 원장·요약을 바꿈($(collects)회)"
+(cd "$REPO" && bash .claude/skills/feature/scripts/feature-run.sh --feature fc --cost-report) > "$TMP/cr17.txt" 2>&1 || fail "P17: --cost-report 실패"
+[ "$(shasum -a 256 "$WDC/parent-usage.jsonl" "$WDC/usage-summary.json")" = "$derived" ] || fail "P17: --cost-report 가 원장·요약을 바꿈"
+for frozen in 0 1; do
+  stop_run "$WTC" "STATE_WRITES_FROZEN=$frozen; BASELINE_NOTICE=.agent-work/baseline-notice.json; baseline_notice_write() { :; }
+    source '$SKILL_SRC/scripts/lib/runtime.sh'; source '$SKILL_SRC/scripts/post-run-report.sh'; source '$TMP/end-functions.sh'; report_terminal_usage"
+  [ "$RC" = 0 ] && [ "$(collects)" = 1 ] || fail "P17: 완료 보고(동결 $frozen)의 수집이 한 번이 아님($(collects)회, rc $RC): $(cat "$TMP/stop.log")"
+  [ "$(parent_of "$WDC")" = '["observed",7,4480]' ] && grep -qF '귀속 추정 $0.0045(요청 7건' "$TMP/stop.log" \
+    && [ "$(jq '.cost_summary.parent.main_orchestrator.attributed.total_estimated_cost_usd' "$WDC/post-run-report.json")" = "$(jq '.main_orchestrator.attributed.total_estimated_cost_usd' "$WDC/usage-summary.json")" ] \
+    || fail "P17: 사후 보고서·요약·로그의 부모 추정액이 다름: $(parent_of "$WDC")"
+done
+[ "$(shasum -a 256 "$WDC/run-state.json")" = "$done_state" ] || fail "P17: 완료 보고가 run-state 를 바꿈"
+pass "P17(AC-06): 일반 중단·완료·완료 재조회의 수집은 한 번씩, 세 보고의 부모 추정액이 같고, 동결 거부·--cost-report 는 원장·요약 불변"
+
+# P18 — 실제 러너의 첫 중단(NEED_DOCS)과 읽기 전용 미리 보기
+run_req z1 00:26:00 fz > "$(session_file sess-z)"
+RC=0; (cd "$REPO" && CLAUDE_CODE_SESSION_ID=sess-z bash .claude/skills/feature/scripts/feature-run.sh --feature fz) > "$TMP/run-z.log" 2>&1 < /dev/null || RC=$?
+WDZ="$TMP/repo-feature-fz/.agent-work"
+[ "$RC" = 3 ] && [ "$(jq -r '.status' "$WDZ/run-state.json")" = NEED_DOCS ] || fail "P18: 첫 실행이 NEED_DOCS 로 멈추지 않음(rc $RC): $(tail -5 "$TMP/run-z.log")"
+[ "$(parent_of "$WDZ")" = '["observed",1,640]' ] && [ "$(jq '.invocations' "$WDZ/usage-summary.json")" = 0 ] || fail "P18: 실제 러너의 첫 중단 요약에 부모 추정이 없음: $(tail -5 "$TMP/run-z.log")"
+grep -q '"observed_requests"\|SECRET' "$TMP/run-z.log" "$WDZ/live.log" "$WDZ/usage-summary.json" "$WDZ/parent-usage.jsonl" && fail "P18: 수집 JSON·본문이 로그·요약·원장에 들어감"
+run_req z2 00:26:10 fz >> "$(session_file sess-z)"; derived="$(shasum -a 256 "$WDZ/parent-usage.jsonl" "$WDZ/usage-summary.json")"
+echo '{}' > "$TMP/bad-decision.json"
+(cd "$REPO" && CLAUDE_CODE_SESSION_ID=sess-z bash .claude/skills/feature/scripts/feature-run.sh --feature fz --contract-impact) > "$TMP/impact-z.log" 2>&1 < /dev/null || true
+(cd "$REPO" && CLAUDE_CODE_SESSION_ID=sess-z bash .claude/skills/feature/scripts/feature-run.sh --feature fz --record-decision "$TMP/bad-decision.json") > "$TMP/decision-z.log" 2>&1 < /dev/null || true
+[ "$(shasum -a 256 "$WDZ/parent-usage.jsonl" "$WDZ/usage-summary.json")" = "$derived" ] || fail "P18: --contract-impact·--record-decision 이 원장·요약을 바꿈"
+[ ! -e "$TMP/model-calls.log" ] || fail "P18: 모델 CLI 가 호출됨"
+pass "P18: 실제 러너의 첫 NEED_DOCS 가 부모 추정을 남기고, --contract-impact·--record-decision 은 원장·요약을 바꾸지 않으며 모델 0회"
+
 echo "[SMOKE DONE] tests/smoke-parent-usage.sh"

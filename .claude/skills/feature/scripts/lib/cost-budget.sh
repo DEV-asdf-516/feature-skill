@@ -46,7 +46,7 @@ _cost_budget_limits() {
 #   role 이 없으면 피처 지출(자식 + 부모 귀속 — 부모 원장을 먼저 collect 한다), 있으면 그 역할의 자식 행만(부모 항목은 null).
 #   usage.jsonl 의 읽을 수 없는 줄은 추정 불가 행으로 센다. 부모 수집·요약 실패는 parent_unavailable, 귀속 가능한 부모 요청이 없는 부모 요약은 parent_unobserved(둘 다 미관측)이다 — 0 달러로 세지 않는다.
 #   과거 관측(원장 행)과 이번 관측의 완전성은 따로 본다: unobserved_sessions 는 원장에 행이 한 번도 없는 결속 세션, parent_incomplete 는 원장에 행이 있어도
-#   이번 수집이 그 세션을 온전히 읽지 못한 세션(전사를 읽지 못함·원장 요청이 지금 전사에 없음·중간 손상 줄·id 없는 assistant 레코드)이다 — 그 뒤의 지출은 원장에 없을 수 있다.
+#   이번 수집이 그 세션을 온전히 읽지 못한 세션(parent_usage_collect 의 sessions[].incomplete)이다 — 그 뒤의 지출은 원장에 없을 수 있다.
 #   부모의 추정 불가 요청·보조 호출은 귀속·공유·창 안 미귀속 모두 unknown_rows 에 센다. 부모 귀속 지출에는 보조 호출(side iteration)의 추정 비용을 포함한다(본 요청 행에 접지 않은 별도 값).
 cost_budget_spend() {
   local wd="$1" role="${2:-}" child fid p="" coll=""
@@ -73,11 +73,7 @@ cost_budget_spend() {
     | (if $m == null then 0 else est($m.attributed) end) as $pa
     | [($p.unobserved_sessions // [])[].session_id] as $never
     | [($coll.sessions // [])[] | select(.session_id as $s | $never | index($s) | not)
-       | {session_id,
-          reasons: ([if .status != "observed" then "이번 수집에서 전사를 읽지 못함(\(.unobserved_reason // "사유 없음"))" else empty end,
-                     if (.not_reobserved // 0) > 0 then "원장의 요청 \(.not_reobserved)건이 지금 전사에 없음" else empty end,
-                     if ((.parse_stats.unparsable_lines // 0) - (.parse_stats.trailing_unparsable_lines // 0)) > 0 then "전사 중간의 읽을 수 없는 줄 \((.parse_stats.unparsable_lines // 0) - (.parse_stats.trailing_unparsable_lines // 0))줄" else empty end,
-                     if (.parse_stats.unidentified_records // 0) > 0 then "message.id 없는 assistant 레코드 \(.parse_stats.unidentified_records)건" else empty end])}
+       | {session_id, reasons: .incomplete}
        | select((.reasons | length) > 0)] as $inc
     | {scope: "feature", child: $c.known, parent_attributed: $pa,
        shared: (if $m == null then null else est($m.shared) end), unattributed: (if $m == null then null else est($m.unattributed_in_window) end),
