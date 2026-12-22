@@ -104,7 +104,7 @@ interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설
 
 - 후보: 현행 기본(설정 없음), `100000`, `150000`, `200000`, `300000`. `config.sh` 의 `ORCHESTRATOR_AUTO_COMPACT_WINDOW` 에 비교할 후보 하나를 적어 둘 수 있다(비어 있으면 기본 동작, 적용하지 않고 기록·검사에만 쓴다).
 - 조회: `feature-skill exec compact-policy.sh status`: claude 버전, 이 명령을 띄운 프로세스의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`·`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`·`DISABLE_AUTO_COMPACT`·`DISABLE_COMPACT`(실행 중인 세션의 값이라는 증거가 아니다), 프로젝트 `.claude/settings.json`·`.claude/settings.local.json`·사용자 settings 의 `autoCompactWindow`·`autoCompactEnabled`·`env`.
-- 검사: `feature-skill exec compact-policy.sh plan [<tokens>|default] [--model <id>]`: 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-sonnet-5-5`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
+- 검사: `feature-skill exec compact-policy.sh plan [<tokens>|default] [--model <id>]`: 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-opus-5-6`·`claude-sonnet-5-5`·`claude-sonnet-5-6`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
 - 적용(사람이 직접, 공식 경로 중 하나): 프로젝트 `.claude/settings.local.json` 의 `{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<tokens>"}}`, 또는 세션에서 `/autocompact <tokens>`(사용자 모델별 설정에 저장, 전역 변경). 지금 셸에 export 해도 이미 떠 있는 세션에는 적용되지 않는다.
 - 우선순위(문서화된 순서): `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 환경 변수 > `/autocompact` > `--autocompact` > `autoCompactWindow`. settings 의 `env` 블록은 세션 시작 때 환경 변수가 된다.
 - 범위·한계: window 는 하위 에이전트에도 적용된다(부모 전용 제어가 아니다). 설정한 window 는 실제 압축 시점이나 엄격한 토큰 상한이 아니다. 실행 중인 세션이 새 값을 쓰는지는 그 세션의 `/autocompact` 로 확인하고, 효과는 `parent-usage.sh` 보고의 압축 횟수, thrashing, 압축 뒤 구간 비용으로 비교한다(실모델 비교는 사용자 승인 뒤).

@@ -61,7 +61,7 @@ claude_model_pricing() { # model → 가격 JSON / 가격표에 없으면 1
     claude-fable-5-2|claude-mythos-5-2) printf '%s' '{"input":8,"cache_read":0.2,"cache_write_5m":10,"cache_write_1h":16,"output":40}' ;;
     claude-opus-5-5|claude-opus-5-6) printf '%s' '{"input":4,"cache_read":0.2,"cache_write_5m":5,"cache_write_1h":8,"output":20}' ;;
     claude-opus-5)     printf '%s' '{"input":5,"cache_read":0.5,"cache_write_5m":6.25,"cache_write_1h":10,"output":25}' ;;
-    claude-sonnet-5-5) printf '%s' '{"input":2,"cache_read":0.1,"cache_write_5m":2.5,"cache_write_1h":4,"output":10}' ;;
+    claude-sonnet-5-5|claude-sonnet-5-6) printf '%s' '{"input":2,"cache_read":0.1,"cache_write_5m":2.5,"cache_write_1h":4,"output":10}' ;;
     claude-sonnet-5)   printf '%s' '{"input":2,"cache_read":0.2,"cache_write_5m":2.5,"cache_write_1h":4,"output":10}' ;;
     *) return 1 ;;
   esac

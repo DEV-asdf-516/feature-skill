@@ -26,7 +26,7 @@ WORKER_MODEL="claude-opus-5-6"       # 구현 담당
 WORKER_EFFORT="medium"
 REVIEWER_MODEL="gpt-6-sol"  # 구현 리뷰 담당
 REVIEWER_EFFORT="high"
-FIXER_MODEL="claude-sonnet-5-5"     # 리뷰 이슈 수정 담당
+FIXER_MODEL="claude-sonnet-5-6"     # 리뷰 이슈 수정 담당
 FIXER_EFFORT="high"
 
 # --- CLI 실행 형식 ---

@@ -2,7 +2,7 @@
 # managed-by: feature-skill native-agent — do not edit by hand (the runner rewrites it from the model and effort in config.sh)
 name: feature-fixer
 description: feature-skill pipeline only — runs only from a handoff request issued by feature-run.sh (review issue fixes). Do not use for general tasks.
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 effort: high
 tools: Read, Grep, Glob, Edit, Write, Bash
 disallowedTools: advisor
