@@ -130,7 +130,7 @@
 - 워커의 `.claude/` 아래 쓰기는 권한 모드가 정한다(auto 모드는 분류기 판정 — orch-cost 의 native 워커·수정자가 `.claude/hooks/*`·`.claude/settings.json`·`.claude/skills/feature/**` 를 고쳤다). 거부되면 워커가 `UNDECIDED` 로 멈춘다. 그때 그 경로의 산출물은 scope 에서 빼고 오케스트레이터가 원본에 두며, worktree 에 파일을 더하면 `DOC_GAP_SOURCE_CHANGED` 가 난다.
 - verify 가 대량 실패하면 먼저 테스트 결과 파일의 root cause 를 확인한다. 환경 오류는 코드 결함으로 넘기지 않고 `exit-states-resume.md` 의 해당 재개 절차에 따른다.
 - 복구용 diff 는 `reviews/impl-attempt-NN/fix-diff-round-NN.patch` 이고 `git apply -R` 로 역적용한다. 워커가 남긴 범위 밖 변경은 되돌리지 말고 보고한다.
-- codex 검증 turn 이 `max_output_tokens` 로 `TURN_FAILED` 가 나면 final_answer 의 공백 퇴화를 의심한다. `codex-app-server.sh status` 와 jsonl 앞부분을 읽고, 깨지기 전에 쓴 이슈가 실제 문서 실수면 직접 확인해 고친 뒤 AskUserQuestion 허락을 받아 한 번만 재실행한다.
+- codex 검증 turn 이 공백 퇴화로 끝나면(`CODEX_APP_SERVER_OUTPUT_DEGENERATE`, 감시가 못 잡는 퇴화는 `max_output_tokens` 의 `TURN_FAILED`) 재실행 전에 jsonl 앞부분에서 깨지기 전에 쓴 이슈를 읽는다. 실제 문서 실수면 직접 확인해 고치고, 재실행은 AskUserQuestion 허락 뒤 한 번만 한다.
 - 테스트가 프레임워크의 자동 파일 생성(예: 스키마 변경을 마이그레이션 파일로 저장하는 기능)을 일으키는지 구현 문서 단계에서 확인해 테스트 하네스 인자로 끈다. 늦게 발견하면 워커가 못 지우는 부산물이 범위 안에 남아 gap 과 `DOC_GAP_SOURCE_CHANGED` 로 번진다.
 - 승인 시안이 있는 UI 는 approach 에 요소 사이 간격을 빠짐없이 적는다. 상태에 따라 나타나는 요소(실패 문구 등)와 그 아래 줄의 관계가 비어 있으면, 리뷰어는 세로 띠만 보고 "겹침"으로 판정하고 수정자는 시안 배치를 바꿔 승인까지 간다. 리뷰 중 이런 수정이 나오면 DONE 뒤 실제 화면을 찍어 시안과 비교해 사용자에게 묻는다.
 - 결과 파일을 만드는 스크립트 unit 의 `targeted_test` 는 파일이 비어 있지 않은지만 보지 말고 알려진 값 하나 이상(예: 시나리오별 호출 수가 0 이 아님)을 단언한다. 존재만 보면 수정자가 실행하지 않고 고친 집계 결함이 최종 검증까지 통과한다.
