@@ -19,6 +19,7 @@
 #  12. 중첩 실행기가 도는 중 바깥 실행기에 TERM(셸 래퍼·exec) → 143, 안쪽 스모크·TERM 무시 자식 잔존 없음
 #  13. 서로 다른 실행기 사이 정리 예산 상속 — a: bounded_group_run 이 물려주는 CLEANUP_GRACE_TICKS 값, b: 바깥 run-smokes 한도 초과 → 스모크 안
 #      bounded_group_run(유예 10초)의 TERM 무시 테스트 그룹 잔존 없음
+#      c: 바로 끝나는 명령 200회 → 감시자 때문에 멈추지 않고 감시자의 sleep 잔존 없음
 #  14. Rust 런타임 빌드 단계(가짜 cargo) — cargo fmt·clippy·test·release 빌드를 실행마다 한 번 순서대로, 스테이징한 런타임은 공유하고 실행별 HOME 은 분리,
 #      cargo 단계 실패 → exit 1·스모크 미실행
 #  15. 호출 쪽 NTFY_*(주제·서버·토큰·curl 경로)·CLAUDE_PID·모델/effort 강제 변수 → 스모크에 전달되지 않음, 다른 변수는 그대로.
@@ -59,6 +60,8 @@
 #  41. --affected 기본 기준점: 심볼릭 origin/HEAD·심볼릭 아닌 origin/HEAD → 그 기준, 없음 → origin/main, 읽지 못함(0000)·손상·끊긴 심볼릭 → 전체
 #      기본값은 같은 이름의 로컬 브랜치·태그를 피하고, 원격 HEAD 존재 여부 조회 오류는 전체로 전환한다.
 #  42. 실제 smoke-native-continuation 의 C10·C11 → 같은 묶음(C8+C9+C10+C11)으로 선택
+#  43. --strict-selectors — 이름이 서로 포함되는 두 파일에서 정확한 이름만 받고, 잘못된 선택자는 모두 모아 exit 125(빌드·스모크 0회),
+#      --plan --json 과 실제 실행의 작업·진단이 같고, 엄격하지 않은 실행의 결과는 그대로다
 # 사례 1~13 의 실행기 사본은 바깥 실행의 런타임(FEATURE_SMOKE_RUNTIME_DIR — tests/runtime-fixture.sh)을 물려받아 빌드하지 않는다.
 # =============================================================
 set -u
@@ -299,6 +302,13 @@ budget_of() { # 상속 예산(빈 값 = 없음) grace-sec → bounded_group_run 
 got="$(budget_of '' 10) $(budget_of 25 10) $(budget_of 100 2) $(budget_of 1 10) $(budget_of abc 10) $(budget_of 08 10)"
 [ "$got" = "50 12 10 1 50 4" ] && ok "13a: bounded_group_run 은 grace 와 상속 예산 중 짧은 쪽의 절반(최소 1)을 물려준다(잘못된 예산은 무시)" \
   || fail "13a: 물려준 예산 '$got' ('50 12 10 1 50 4' 기대)"
+# 13c: 바로 끝나는 명령 — 감시자가 신호를 잃어 멈추거나(한도 뒤 시간 초과로 적힘) 감시자의 sleep 이 고아로 남지 않는다. 한도 6203초는 이 사례만 쓴다
+( d="$(mktemp -d "$WORK/quick-XXXXXX")"; WORK_DIR="$d"; FEATURE_SKILL_DIR="$SKILL_DIR"; source "$FAST_CHECK"
+  for ((q = 0; q < 200; q++)); do bounded_group_run quick 6203 1 "$d/t.timeout" "$d/t.log" "$d" true; [ "$BOUNDED_TIMED_OUT:$BOUNDED_EXIT_CODE" = 0:0 ] || exit 1; done; echo done > "$CASE/pids/quick" ) > /dev/null 2>&1 &
+quick=$!; n=0; while [ ! -e "$CASE/pids/quick" ] && kill -0 "$quick" 2>/dev/null && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+[ -e "$CASE/pids/quick" ] && ok "13c: 바로 끝나는 명령 200회 — 멈춤·잘못된 시간 초과 없음" || { kill -KILL "$quick" 2>/dev/null; fail "13c: 바로 끝나는 명령에서 감시자가 끝나지 않음(${n}틱)"; }
+left="$(ps -axo pid=,command= | awk '$2 == "sleep" && $3 == "6203" { print $1 }')"
+[ -z "$left" ] && ok "13c: 감시자의 sleep 잔존 없음" || { fail "13c: 고아 sleep $(wc -w <<< "$left")개"; kill -KILL $left 2>/dev/null; }
 # 13b: 바깥 run-smokes 의 한도 초과가, 스모크 안에서 bounded_group_run(유예 10초)이 돌리는 TERM 무시 테스트 그룹을 남기지 않는다
 new_case cross-runner
 GROUP_BODY='trap "" TERM; ( trap "" TERM; exec sleep 600 ) & echo $! > ignore-child.pid; echo $$ > ignore.pid; sleep 600'
@@ -583,6 +593,12 @@ git -C "$CASE" add tests/smoke-docs.sh && git -C "$CASE" -c user.email=s@t -c us
 mkdir -p "$CASE/docs"; echo '# 새 문서' > "$CASE/docs/guide.md"; affected_plan
 grep -q '작업 tests/smoke-docs.sh' <<< "$OUT" && ! grep -q '작업 tests/smoke-one.sh' <<< "$OUT" && ! grep -q '전체로 전환' <<< "$OUT" \
   && ok "22: docs/ 문서 변경 → 문서를 glob 으로 검사하는 스모크(이름 참조가 없어도)" || fail "22: 문서 변경 — $OUT"
+# 참조가 스모크가 아니라 그 스모크가 source 하는 도우미에만 있어도 고른다
+printf '# .claude/hooks\n' > "$CASE/tests/hook-fixture.sh"; printf '#!/usr/bin/env bash\nsource tests/hook-fixture.sh\n' > "$CASE/tests/smoke-hooked.sh"
+git -C "$CASE" add -A && git -C "$CASE" -c user.email=s@t -c user.name=s commit -qm hooked && git -C "$CASE" branch -f base HEAD
+mkdir -p "$CASE/.claude/hooks"; echo ':' > "$CASE/.claude/hooks/guard.sh"; affected_plan
+grep -q '작업 tests/smoke-hooked.sh' <<< "$OUT" && ! grep -q '작업 tests/smoke-one.sh' <<< "$OUT" && ! grep -q '전체로 전환' <<< "$OUT" \
+  && ok "22: 훅 변경 → 참조가 도우미에만 있는 스모크도" || fail "22: 도우미를 거친 참조 — $OUT"
 echo x > "$CASE/unknown.cfg"; affected_plan
 grep -q '전체로 전환: 미분류 경로: unknown.cfg' <<< "$OUT" && ok "22: 미분류 경로 → 전체" || fail "22: 미분류 — $OUT"
 (cd "$CASE" && bash tests/run-smokes.sh --affected --base no-such-ref --plan > out.txt 2>&1); OUT="$(cat "$CASE/out.txt")"
@@ -1067,6 +1083,50 @@ for c in C10 C11; do
   (cd "$CASE" && bash tests/run-smokes.sh --plan "smoke-native-continuation:$c" > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
   [ "$RC" = 0 ] && grep -qx '  작업 tests/smoke-native-continuation.sh@C8+C9+C10+C11' <<< "$OUT" && ok "42: $c 선택 → C10·C11 묶음" || fail "42: $c 선택 — exit $RC — $OUT"
 done
+
+# ---- 43. 엄격한 선택자 — safety 사례는 smoke-change.sh 에만 있고, 'smoke-change' 는 smoke-change-txn.sh 의 이름에도 들어 있다
+new_case strict
+shard_smoke smoke-change.sh 'safety | rest' 'if smoke_case safety; then touch "$PIDS/ran-safety"; smoke_case_done safety; fi
+if smoke_case rest; then touch "$PIDS/ran-rest"; smoke_case_done rest; fi'
+smoke smoke-change-txn.sh 'touch "$PIDS/ran-txn"'; smoke smoke-plain.sh 'touch "$PIDS/ran-plain"'
+strict() { (cd "$CASE" && bash tests/run-smokes.sh --strict-selectors "$@" > out.txt 2> err.txt); RC=$?; OUT="$(cat "$CASE/out.txt" "$CASE/err.txt")"; }
+strict_plan() { strict --plan --json "$@"; PLAN="$(cat "$CASE/out.txt")"; }
+nothing_ran() { [ -z "$(ls "$CASE/pids")" ]; }
+strict smoke-change:safety
+[ "$RC" = 125 ] && nothing_ran && grep -q 'tests/smoke-change.sh:safety' <<< "$OUT" && ok "43: 부분 이름 smoke-change:safety → 125, 정확한 표기를 알려 주고 실행 안 함" || fail "43: 부분 이름 — exit $RC — $OUT"
+strict_plan smoke-change:safety
+[ "$RC" = 125 ] && jq -e '.jobs == [] and (.errors | length) == 1 and .errors[0].code == "NOT_EXACT" and .errors[0].selector == "smoke-change:safety" and (.errors[0].candidates | index("tests/smoke-change.sh:safety") != null)' <<< "$PLAN" > /dev/null \
+  && ok "43: 계획도 같은 진단(NOT_EXACT)" || fail "43: 계획 진단 — exit $RC — $PLAN"
+strict_plan tests/smoke-change.sh:safety
+[ "$RC" = 0 ] && jq -e '[.jobs[].id] == ["tests/smoke-change.sh@safety"] and .errors == [] and .strict == true' <<< "$PLAN" > /dev/null && nothing_ran && ok "43: 정확한 경로 → 그 묶음 하나, 계획은 실행하지 않음" || fail "43: 정확한 경로 계획 — exit $RC — $PLAN"
+strict tests/smoke-change.sh:safety
+[ "$RC" = 0 ] && [ "$(ls "$CASE/pids")" = ran-safety ] && ok "43: 실행도 safety 묶음만(txn·rest 미실행)" || fail "43: 정확한 경로 실행 — exit $RC, $(ls "$CASE/pids") — $OUT"
+jq -e '.caller == null' "$(logs_of)/run.json" > /dev/null || fail "43: 직접 돌린 실행의 caller 가 null 이 아님"
+new_case strict-caller
+smoke smoke-caller.sh 'printf "%s" "${FEATURE_TEST_RUN-unset}" > "$PIDS/caller"'
+FEATURE_TEST_RUN=runner:units/01/targeted-test-01.log strict smoke-caller.sh
+[ "$RC" = 0 ] && [ "$(cat "$CASE/pids/caller")" = unset ] && jq -e '.caller == "runner:units/01/targeted-test-01.log"' "$(logs_of)/plan.json" > /dev/null && jq -e '.caller == "runner:units/01/targeted-test-01.log"' "$(logs_of)/run.json" > /dev/null \
+  && ok "43: 부른 쪽은 plan.json·run.json 에 남고 스모크에는 전달되지 않음" || fail "43: caller 기록 — exit $RC — $OUT"
+smoke smoke-bad.sh "$FAIL_BODY"; strict smoke-bad.sh smoke-caller.sh
+[ "$RC" = 1 ] && grep -qF 'bash tests/run-smokes.sh --strict-selectors tests/smoke-bad.sh' <<< "$OUT" && grep -q '^실패 종류: \[일반 실패\] tests/smoke-bad.sh$' <<< "$OUT" \
+  && ok "43: 실패한 작업의 재현 명령은 정확한 선택자, 끝에 실패 종류" || fail "43: 재현 명령·실패 종류 — exit $RC — $OUT"
+CASE="$WORK/strict"; rm -f "$CASE/pids"/*
+strict_plan tests/smoke-change.sh:safety smoke-change.sh:safety tests/smoke-plain.sh
+[ "$RC" = 0 ] && jq -e '([.jobs[].id] | sort) == ["tests/smoke-change.sh@safety", "tests/smoke-plain.sh"]' <<< "$PLAN" > /dev/null && ok "43: 같은 작업을 두 번 골라도 한 번" || fail "43: 중복 선택자 — exit $RC — $PLAN"
+strict tests/smoke-plain.sh smoke-nope tests/smoke-plain.sh:x tests/smoke-change.sh:nope tests/smoke-change.sh:
+[ "$RC" = 125 ] && nothing_ran && ok "43: 정상 선택자와 섞여도 아무것도 실행하지 않음" || fail "43: 혼합 — exit $RC, $(ls "$CASE/pids") — $OUT"
+strict_plan tests/smoke-plain.sh smoke-nope tests/smoke-plain.sh:x tests/smoke-change.sh:nope tests/smoke-change.sh:
+[ "$RC" = 125 ] && jq -e '[.errors[] | [.selector, .code]] == [["smoke-nope","NO_MATCH"],["tests/smoke-plain.sh:x","CASE_NOT_SPLIT"],["tests/smoke-change.sh:nope","CASE_NOT_FOUND"],["tests/smoke-change.sh:","EMPTY_CASE"]]' <<< "$PLAN" > /dev/null \
+  && ok "43: 잘못된 선택자를 모두 모아 원인별로 알림" || fail "43: 진단 목록 — exit $RC — $PLAN"
+strict_plan; [ "$RC" = 125 ] && jq -e '[.errors[].code] == ["NO_SELECTORS"]' <<< "$PLAN" > /dev/null && ok "43: 선택자 없는 엄격 실행 → 125" || fail "43: 선택자 없음 — exit $RC — $PLAN"
+strict_plan --bogus tests/smoke-plain.sh; [ "$RC" = 125 ] && jq -e '[.errors[].code] == ["OPTION_INVALID"]' <<< "$PLAN" > /dev/null && ok "43: 알 수 없는 옵션 → 125, JSON 진단" || fail "43: 옵션 오류 — exit $RC — $PLAN"
+strict_plan 'tests/smoke-change.sh:safety rest'; [ "$RC" = 125 ] && jq -e '[.errors[].code] == ["INVALID"]' <<< "$PLAN" > /dev/null && ok "43: 공백으로 이은 사례 → 125" || fail "43: 공백 사례 — exit $RC — $PLAN"
+strict 'smoke-plain.sh; touch pids/injected'
+[ "$RC" = 125 ] && nothing_ran && ok "43: 셸 문자가 든 선택자를 해석하지 않음" || fail "43: 셸 문자 — exit $RC, $(ls "$CASE/pids") — $OUT"
+(cd "$CASE" && bash tests/run-smokes.sh smoke-change:rest > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
+[ "$RC" = 1 ] && nothing_ran && grep -q '사례 선택 실패' <<< "$OUT" && ok "43: 엄격하지 않은 실행의 거부(exit 1)는 그대로" || fail "43: 기존 거부 — exit $RC — $OUT"
+(cd "$CASE" && bash tests/run-smokes.sh smoke-change > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
+[ "$RC" = 0 ] && [ -e "$CASE/pids/ran-txn" ] && [ -e "$CASE/pids/ran-rest" ] && [ ! -e "$CASE/pids/ran-plain" ] && ok "43: 엄격하지 않은 부분 이름은 종전대로 둘 다 실행" || fail "43: 기존 부분 이름 — exit $RC — $OUT"
 
 echo "----"
 [ "$fails" = 0 ] || { echo "실패 $fails (작업 디렉터리: $WORK)"; exit 1; }

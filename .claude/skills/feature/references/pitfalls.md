@@ -73,14 +73,15 @@
 - 계약 버전 규칙은 `pipeline-contracts.md`, 결정의 참조 확산은 `impl-docs.md` 4번, 답을 기다리는 동안 바뀐 소스는 `exit-states-resume.md` 의 `DOC_GAP_SOURCE_CHANGED` 절을 본다.
 - DOC_GAP 재시작: gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 다시 시작하려면 사용자 승인 뒤 `--supersede-doc-gap` 으로 닫는다. 확장이 적용된 체크포인트 파일을 옮겼다면 먼저 `CHECKPOINT_MISSING` 으로 멈추니 그 파일을 되돌린다. `SCOPE_MANIFEST_CHANGED` 의 `[원인 후보]` 가 빠진 확장 경로를 보이면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
 - 합의 에스컬레이션(`DEADLOCK`·`MAX_ROUNDS`)의 답이 일부 unit 에만 걸리면, 일반 실행 전에 그 unit 을 사용자에게 확인받아 그 unit 레코드의 `user_decision_refs` 로 묶는다. 검증자 요구를 기각한 답도 같다.
-  `--record-decision` 이 출력하는 다음 단계에는 이 절차가 없다. 묶지 않고 돌리면 그 결정이 전역 입력이 되어 완료 unit 전부가 `UNIT_CONTRACT_IMPACT_REQUIRED` 로 멈춘다. 이미 멈췄으면 계약을 다시 고치지 말고(Round 1 부터 재합의한다) 영향 확정을 받는다.
+  완료된 unit 이 있으면 `--record-decision` 이 출력하는 다음 단계에도 이 절차가 나온다. 묶지 않고 돌리면 그 결정이 전역 입력이 되어 완료 unit 전부가 `UNIT_CONTRACT_IMPACT_REQUIRED` 로 멈춘다. 이미 멈췄으면 계약을 다시 고치지 말고(Round 1 부터 재합의한다) 영향 확정을 받는다.
 - 모든 unit 이 끝나고 리뷰 수정이나 손 수정이 들어간 뒤에 계약 변경으로 새 unit 을 붙이기 전에, 마지막 unit 의 워커 컨텍스트(`usage.jsonl` 의 `context_peak`)가 세션 교체 기준을 넘었는지 본다.
-  넘었으면 새 unit 을 시작할 때 세션을 교체하는데, 이관 기준 tree 가 마지막 unit 의 완료 시점이라 지금 작업 트리와 맞을 수 없어 `WORKER_SESSION_MISMATCH` 로 멈춘다. 재실행이나 교체 기준값 변경으로는 풀리지 않는다.
+  넘었으면 새 unit 을 시작할 때 세션을 교체하는데, 이관 기준 tree 가 마지막 unit 의 완료 시점이라 지금 작업 트리와 달라 `WORKER_SESSION_MISMATCH` 로 멈춘다. `--new` 로 처음부터 하지 않는다. detail 이 보여 주는 바뀐 경로를 사용자가 승인하면 승인 값으로 완료 unit 을 유지한 채 이어 간다(`exit-states-resume.md` 의 그 절).
 
 ## 5. 러너 사본과 셀프 호스팅
 
+- 이 저장소의 unit `targeted_test` 는 `["bash","tests/run-smokes.sh","--strict-selectors","tests/smoke-….sh:<사례>"]` 로 적는다. 부분 이름은 다른 스모크를 함께 고르고, 워커가 끝난 뒤에야 `사례 선택 실패` 로 드러난다. 그 실패를 코드 실패로 보고 수정 턴과 계약 변경을 거치느라 24분 30초를 쓴 적이 있다.
 - 스킬 저장소 자신을 /feature 로 고칠 때는 이 기기의 공용 런타임을 바꾸지 않고 러너 사본(`../feature-skill-runner-<sha>`)으로 돌린다. 이 저장소의 `.claude/` 는 설치본이 아니라 소스라서 `feature-skill init` 이 거부한다.
-- 러너 사본 없이 원본에서 돌리려고 원본 `config.sh` 의 `TEST_CMD`·`LINT_CMD` 를 임시로 채우면 그 값이 피처 worktree 스냅숏(B)에 들어간다. 작업 트리의 config.sh 를 복사해 쓰는 스모크가 그 값으로 돌아 피처와 무관하게 실패했다(feature_008 unit 02). 러너 사본을 쓰고, 이미 그렇게 시작했으면 워커 진입 전에 worktree 쪽 두 줄을 `CHANGE_ME` 로 되돌린다(finalize 가 원본도 같은 값으로 되돌린다). 원본에서 도는 러너는 실행 중에 고친 스크립트·프롬프트를 바로 읽는다는 점도 같다.
+- 이 저장소의 `TEST_CMD`·`LINT_CMD`·`CONTRACT_PREFLIGHT_CMD` 는 `.claude/feature/config.sh` 에 있다(스킬이 이 저장소 안에서 돌 때만 로더가 읽는다). 배포 템플릿인 `.claude/skills/feature/config.sh` 를 임시로 채우지 않는다. 그 값이 피처 worktree 스냅숏(B)에 들어가고, 작업 트리의 config.sh 를 복사해 쓰는 스모크가 그 값으로 돌아 피처와 무관하게 실패했다(feature_008 unit 02, 뒤 두 피처에서도 반복). 원본에서 도는 러너는 실행 중에 고친 스크립트·프롬프트를 바로 읽는다는 점도 같다.
 - 관리 명령(`install.sh`·`update`·`init`·`rollback`)을 시험할 때는 `HOME`·`FEATURE_SKILL_HOME`·`CLAUDE_CONFIG_DIR` 을 모두 임시 디렉터리로 돌린다(`tests/shared-layout-fixture.sh` 의 `shared_layout_home`). `tests/run-smokes.sh` 는 임시 HOME 을 따로 만들고 그 안의 보호 위치에 쓰면 실패한다. 관리 명령 테스트는 그와 별도로 전용 임시 경로를 쓴다.
 - 러너 사본(git archive)에는 Rust 런타임(`.claude/skills/feature/bin/`, git 무시)이 없어 러너가 G0 에서 `RUNTIME_ARTIFACT_INVALID` 로 멈춘다. 사본을 만든 뒤 사본의 `rust/` 에서 `cargo build --locked --release` 를 하고(cargo·rustc 가 PATH 에 있어야 한다) `bash -c 'source "$1/.claude/skills/feature/scripts/lib/runtime-artifact.sh" && runtime_artifact_stage_build "$1/rust" "$1/.claude/skills/feature/bin"' _ <사본>` 으로 스테이징한다. 이미 검증된 런타임(`tests/run-smokes.sh` 가 스테이징한 bin/)이 같은 소스에서 나왔으면 같은 방식으로 `runtime_artifact_copy <그 bin> <사본>/.claude/skills/feature/bin` 을 불러 복사해도 된다. 이 모듈은 bash 전용이다 — zsh 에서 직접 source 하면 실행 파일 목록이 나뉘지 않아 실패한다.
 - 러너 사본의 TEST 래퍼는 러너가 부르는 환경 그대로 시험하고, 중첩 테스트에 `FEATURE_PROJECT_ROOT` 와 `CLAUDE_PID` 를 물려주지 않는다.
@@ -105,7 +106,7 @@
 - 워커 회귀 사례는 unit 1개·작은 diff·문서에 기대 힌트 없음이어야 하고, 계약 DEC `evidence` 줄 범위가 base 의 실제 줄과 맞아야 한다.
 - 메인 세션이 검사 명령을 직접 돌릴 때는 `set -o pipefail` 이나 `PIPESTATUS` 로 명령 자체의 종료 코드를 지킨다. `| tail`·`| head` 같은 필터로 끝나는 파이프라인의 성공을 검사 통과로 보고하지 않는다.
 - 공용 저장소(`<home>/…`)에 새로 쓰는 런타임 동작은 bash `store_home` 과 같은 위치를 쓰는지 계약 전에 확인한다. `FEATURE_SKILL_HOME` 이 없을 때 `store_home` 은 실행 중인 버전이 든 저장소이고 `release_home` 은 XDG 기본값이다. 후자만 따르면 `FEATURE_SKILL_HOME` 을 비우고 임시 저장소로 도는 스모크(`smoke-shared-layout.sh`)가 실제 홈에 쓴다. 저장소 전체를 훑는 기존 단언(`smoke-project-init.sh` I3 등)도 계약 전에 grep 으로 모아 범위에 넣는다(feature_009).
-- 피처가 새로 만든 스모크는 리뷰 전에 파일마다 묶음 시간의 합을 잰다. 최종 검사에서 한 파일이라도 파일 한도를 넘으면 러너는 `VERIFY_TIMEOUT` 으로 멈추고, 같은 실행에서 난 일반 실패도 verify-fix 로 가지 않는다.
+- 피처가 새로 만든 스모크는 리뷰 전에 파일마다 묶음 시간의 합을 잰다. 최종 검사에서 한 파일이라도 파일 한도를 넘으면 러너는 `VERIFY_TIMEOUT` 으로 멈추고, 같은 실행에서 난 일반 실패도 verify-fix 로 가지 않는다. 일반 실패가 함께 있었는지는 detail 에 실리는 로그 끝의 `실패 종류:` 줄로 본다.
   묶음이 하나씩 이어 돌아도 한도 안에 들도록 파일을 나누고, 나눈 뒤에는 사례 ID 와 본문을 나누기 전 파일과 대조한다.
 
 ## 7. 백그라운드 작업과 알림

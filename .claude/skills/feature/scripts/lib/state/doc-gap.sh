@@ -743,6 +743,14 @@ _doc_gap_ext_carry_locked() {
 # 사용자 안내(중단 사유에 덧붙인다): unit 워커 gap 일 때만 요청 파일 형식과 이 체크포인트의 값을 낸다. 그 밖에는 빈 출력.
 doc_gap_scope_extension_hint() {
   [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_field '.origin // ""')" = worker ] && [ -n "$(doc_gap_field '.unit_id // ""')" ] || return 0
+  # 확장 요청 때 거부될 경로는 사용자에게 선택지로 내기 전에 알린다
+  local p why barred=""
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    why="$(_doc_gap_ext_protected_why "$p" 2>/dev/null)" || why=""
+    [ -z "$why" ] || barred="$barred${barred:+, }$p($why)"
+  done < <(jq -r --slurpfile s "$WORK_DIR/units/$(doc_gap_field '.unit_id')/scope.json" '[.gaps[].paths[]?] | unique - $s[0].files | .[]' "$DOC_GAP_RESUME" 2>/dev/null)
+  [ -z "$barred" ] || printf ' [범위 확장 불가] 이 gap 의 경로 가운데 %s 는 승인해도 unit scope 에 더할 수 없다 — 범위 확장을 선택지로 내지 않는다. 그 파일의 변경이 꼭 필요하면 사용자가 직접 고치거나, 그 변경을 요구하는 계약 조항을 바꾼다.' "$barred"
   printf ' 결정이 이 unit scope 밖 파일(설정·인접 코드 등)을 요구하면 implementation-units.json·feature-scope.json 을 직접 고치지 않는다 — 사용자에게 추가할 정확한 파일 목록을 확인받아 ① 요청 파일 %s 에 {"version":%s,"gap_tag":"<위 key>","gap_impl_fingerprint":"%s","unit_files":{"%s":["<저장소 상대 경로>"]}} 를 쓰고(진행 흔적 없는 뒤 unit 도 키로 지정 가능) ② 아래 입력의 그 gap 항목에 같은 목록을 "scope_extension":[{"unit":"%s","paths":["<저장소 상대 경로>"]}] 로 더해 --record-decision 으로 기록한 뒤 ③ approach DEC 를 반영하고 재실행한다(러너가 검증·적용 — 파일 추가만, 승인 목록과 요청이 다르면 기록도 적용도 하지 않는다, 검증자·디자이너·impl 재합의 없음). %s' \
     "$DOC_GAP_SCOPE_EXT_FILE" "$DOC_GAP_SCOPE_EXT_VERSION" "$(doc_gap_field '.gap_impl_fingerprint')" "$(doc_gap_field '.unit_id')" "$(doc_gap_field '.unit_id')" "$(decision_record_guide DOC_GAP)"
 }

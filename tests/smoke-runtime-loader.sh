@@ -83,6 +83,22 @@ echo "$probe" | grep -qx "FEATURE_SKILL_DIR=$SK" || fail "L2: FEATURE_SKILL_DIR 
 [ "$(git status --porcelain)" = "$before" ] && [ ! -e "$ROOT/.agent-work" ] || fail "L2: 로드가 작업 트리를 바꿨거나 .agent-work 를 만들었다"
 pass "L2: 설정 전용 config 로드 — rc 0·무출력, 핵심 함수·버전 상수·논리 경로, 부작용 없음"
 
+# ===== L2b: 스킬의 소스 저장소 — 저장소 자신의 설정은 .claude/feature/config.sh, 배포 템플릿은 그대로 =====
+SELF="$TMP/self"; mkdir -p "$SELF/.claude/skills" "$SELF/.claude/hooks" "$SELF/.claude/feature" "$SELF/rust/crates/feature-contract"
+cp -R "$SKILL_SRC" "$SELF/.claude/skills/feature" && config_fixture_reset "$SELF/.claude/skills/feature/config.sh" || fail "L2b: 스킬 복사 실패"
+config_fixture_set "$SELF/.claude/skills/feature/config.sh" TEST_CMD true LINT_CMD true
+cp "$ROOT/.claude/hooks/core_rules.md" "$SELF/.claude/hooks/" && cp "$PROJECT_SRC/.claude/feature/config.sh" "$SELF/.claude/feature/config.sh" || fail "L2b: 픽스처 준비 실패"
+SELF="$(cd "$SELF" && pwd)"   # TMPDIR 끝의 '/' 로 생기는 '//' 를 없앤다 — 로더는 cd·pwd 로 정한 경로를 보고한다
+self_probe() { ( cd "$SELF" && bash -c 'set -euo pipefail; source "$1"; printf "%s|%s|%s|%s" "${FEATURE_CONFIG_FILE#"$2"/}" "$TEST_CMD" "$CONTRACT_PREFLIGHT_CMD" "${WORKER_MODEL:+set}"' _ "$SELF/.claude/skills/feature/scripts/lib/bootstrap.sh" "$SELF" ) 2>&1; }
+[ "$(self_probe)" = '.claude/skills/feature/config.sh|true||set' ] || fail "L2b: rust 소스가 없는 저장소가 스킬의 config.sh 를 쓰지 않음: $(self_probe)"
+: > "$SELF/rust/crates/feature-contract/Cargo.toml"
+[ "$(self_probe)" = '.claude/feature/config.sh|bash tests/run-smokes.sh|bash tests/contract-preflight.sh|set' ] || fail "L2b: 소스 저장소가 자기 설정을 쓰지 않음: $(self_probe)"
+# 설치된 공용 런타임에는 config.sh 가 없고 templates/project/config.sh 가 있다. 둘 다 없으면 설정 없이 진행하지 않는다
+mkdir -p "$TMP/shared-rt/templates/project" "$TMP/empty-rt" && cp "$TMP/good/config.sh" "$TMP/shared-rt/templates/project/config.sh"
+self_source() { bash -c 'set -uo pipefail; PROJECT_ROOT="$1"; FEATURE_SKILL_DIR="$1"; source "$2"; rc=$?; printf "%s|%s|%s" "$rc" "${TEST_CMD-}" "${WORKER_MODEL:+set}"' _ "$1" "$PROJECT_SRC/.claude/feature/config.sh" 2>/dev/null; }
+[ "$(self_source "$TMP/shared-rt")" = '0|bash tests/run-smokes.sh|set' ] && [ "$(self_source "$TMP/empty-rt")" = '1||' ] || fail "L2b: 공용 런타임 배치의 템플릿을 읽지 않거나, 템플릿이 없는데 성공함: $(self_source "$TMP/shared-rt") / $(self_source "$TMP/empty-rt")"
+pass "L2b: 스킬 소스 저장소는 .claude/feature/config.sh 를 쓰고(템플릿 값 위에 저장소의 검사 명령), 다른 저장소는 종전대로, 공용 런타임 배치의 템플릿도 읽는다"
+
 # ===== L3 =====
 for def in 'render_prompt() { :; }' '  function role_backend { :; }'; do
   reset_case

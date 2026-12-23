@@ -197,14 +197,26 @@ sha="$(shasum -a 256 "$AGENTS/feature-worker.md" 2>/dev/null | awk '{print $1}')
 pass "P6: prepare-agents 의 정의는 요청 발행 때의 ensure 가 그대로 받는다(재기록 없음 — 세션 원장의 정의 해시가 어긋나지 않는다)"
 
 # ---------- G1~G6: 요청 발행 직전 게이트 ----------
-sleep 600 & FAKE_PID=$!
-disown "$FAKE_PID" 2>/dev/null || true   # 정리 때의 kill 알림(Terminated)을 출력에 남기지 않는다
+fake_session() { ( cd "$1" && exec sleep 600 ) & FAKE_PID=$!; disown "$FAKE_PID" 2>/dev/null || true; }   # 폴더 — 그 폴더에서 연 메인 세션. disown: 정리 때의 kill 알림(Terminated)을 출력에 남기지 않는다
+fake_session "$TMP/repo"
 age_all
 CLAUDE_PID="$FAKE_PID" role_ro v-g1 smoke-g1
 [ "$RC" = 42 ] && [ -f "$ND/pending.json" ] && [ "$(jq -r '.state' "$(req_file)")" = PREPARED ] && [ "$(jq -r '.agent_definition_written' "$(req_file)")" = null ] \
   || fail "G1: 프로세스 시작 전에 있던 정의인데 요청을 발행하지 않음(rc=$RC)"
 pass "G1: 정의가 메인 프로세스보다 먼저 있었으면(등록 증거) 종전대로 요청을 발행한다(exit 42, PREPARED)"
 reset_native
+
+# 상위 폴더에서 연 세션은 이 프로젝트의 .claude/agents 를 읽지 않는다 — 요청을 내면 Agent 호출이 'Agent type not found' 로 실패한다
+kill "$FAKE_PID"; fake_session "$TMP"
+CLAUDE_PID="$FAKE_PID" role_ro v-g1p smoke-g1p
+[ "$RC" = 43 ] && [ "$(rejection_code)" = NATIVE_AGENT_RESTART_REQUIRED ] && [ ! -f "$ND/pending.json" ] && [ "$(req_count)" = 0 ] && grep -qF "$TMP/repo" "$ND/last-rejection.txt" \
+  || fail "G1p: 상위 폴더 세션에서 요청을 발행했거나 열어야 할 폴더 안내가 없음(rc=$RC): $(cat "$ND/last-rejection.txt" 2>/dev/null)"
+reset_native
+mkdir -p "$TMP/repo/src/deep"; kill "$FAKE_PID"; fake_session "$TMP/repo/src/deep"
+CLAUDE_PID="$FAKE_PID" role_ro v-g1s smoke-g1s
+[ "$RC" = 42 ] && [ -f "$ND/pending.json" ] || fail "G1p: 프로젝트 안쪽 폴더에서 연 세션을 막음(rc=$RC): $(cat "$ND/last-rejection.txt" 2>/dev/null)"
+reset_native; rmdir "$TMP/repo/src/deep"; kill "$FAKE_PID"; fake_session "$TMP/repo"; age_all
+pass "G1p: 상위 폴더에서 연 세션 → 요청 없이 exit 43 과 열어야 할 폴더 안내, 프로젝트 안쪽 폴더에서 연 세션은 그대로 발행"
 
 freshen "$AGENTS/feature-validator.md"
 CLAUDE_PID="$FAKE_PID" role_ro v-g2 smoke-g2
@@ -521,6 +533,7 @@ stopped() { # label — 요청 전에 재시작 요구로 멈췄다
 }
 defs_state() { (cd "$DEFS" && for f in *.md; do printf '%s %s %s\n' "$f" "$(mtime "$f")" "$(shasum -a 256 < "$f")"; done); }
 definition_of() { ls "$DEFS" | grep "^feature-$1-"; }
+kill "$FAKE_PID"; fake_session "$PROJ"   # 여기부터의 메인 세션은 이 프로젝트에서 열렸다
 shared_start "$VA" n1; shared_run "$VA" n1; stopped "N1(처음 쓴 정의)"
 [ "$(ls "$DEFS" | sed -E 's/-[0-9a-f]{12}\.md$//' | paste -sd' ' -)" = "feature-designer feature-fixer feature-validator feature-worker" ] || fail "N1: 정의 이름이 feature-<역할>-<12자리>.md 가 아님: $(ls "$DEFS")"
 for f in "$DEFS"/*.md; do

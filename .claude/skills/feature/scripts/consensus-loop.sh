@@ -143,6 +143,10 @@ save_consensus_checkpoint() { # round next_step review snapshot [candidate-base]
 # 사용자 판단으로 넘어가는 종료(ASK_USER/DEADLOCK/MAX_ROUNDS)는 라운드 중간에서 이어가지 않는다 — 체크포인트를 초기 상태로 되돌린다(파일 삭제 대신 덮어쓰기).
 # 이 초기 상태는 "합의를 다시 돌린다면 Round 1 부터" 라는 뜻일 뿐 재검증 예약이 아니다: 재개는 아래 사용자 에스컬레이션 체크포인트가 먼저 판정한다.
 reset_consensus_checkpoint() { save_consensus_checkpoint 1 "VALIDATOR_PENDING" "" ""; }
+designer_disposed_since_checkpoint() { # 저장된 디자이너 차례의 candidate 가 수용됐는가 — 수용은 disposition 을 원장에 함께 남긴다(contract_candidate_accept)
+  jq -se --arg s "$TARGET" --argjson r "$round" --arg at "$(jq -r '.updated_at // ""' "$RESUME_STATE")" \
+    'any(.[]; .type == "DISPOSITION" and .role == "DESIGNER" and .stage == $s and .round == $r and .recorded_at >= $at)' "$DECISIONS_JOURNAL" > /dev/null 2>&1
+}
 restart_from_round_1() { round=1; next_step="VALIDATOR_PENDING"; prev_review=""; prev_snapshot=""; }
 # 사용자 에스컬레이션 종료: 마지막 실제 리뷰·blocker·발생 시점 지문을 user-escalation-resume-<target>.json(WAITING_USER)에 **먼저** 남기고, 그 뒤에 합의 체크포인트를 초기화한다.
 # (DEADLOCK/MAX_ROUNDS 는 리뷰 경로가 체크포인트에만 있었으므로 순서가 바뀌면 근거가 사라진다.) 기록 뒤 초기화 전에 죽어도 재실행은 WAITING_USER 를 먼저 본다.
@@ -246,6 +250,11 @@ if [ -f "$RESUME_STATE" ]; then
           # native Agent 디자이너의 인계 요청이 진행 중이다(재실행 pass) — 문서가 바뀐 것은 그 Agent 의 결과일 수 있다. '호출 중 죽음'으로 보고 건너뛰지 않고
           # 호출 지점으로 가서 캡처된 결과를 검증·수용한다(호출 전 문서 지문·source tree 는 요청에 저장된 값으로 scope 가드를 그대로 적용).
           echo "[$(date '+%F %T')] 디자이너 native 요청 진행 중 — 호출 지점에서 결과를 확인한다"
+        elif [ "$next_step" = DESIGNER_PENDING ] && [ "$saved_editable" != "$cur_editable" ] && ! designer_disposed_since_checkpoint; then
+          # 디자이너가 고친 것이 아니다(이 차례의 disposition 이 원장에 없다) — 오케스트레이터가 수용시킨 새 계약이다. 종결 라운드로 넘기면 새 계약의
+          # 문제를 고칠 디자이너 차례 없이 MAX_ROUNDS 로 멈춘다. 저장된 리뷰는 옛 계약에 대한 것이므로 상위 입력이 바뀐 때와 같이 처음부터 본다.
+          echo "[$(date '+%F %T')] 디자이너 차례에 계약이 초안 수용으로 바뀌었다 — 저장된 리뷰는 옛 계약에 대한 것이라 무효, Round 1 부터 다시 검증"
+          restart_from_round_1
         elif [ "$next_step" = DESIGNER_PENDING ] && [ "$saved_editable" != "$cur_editable" ]; then
           # 디자이너 candidate 가 수용된 뒤 체크포인트를 옮기기 전에 죽었다. 같은 수정을 다시 시키면 disposition 중복·이중 수정 위험.
           echo "[WARN] 디자이너 호출 중 문서 변경 흔적 감지 — 같은 수정을 재실행하지 않고 다음 검증 라운드로 진행"
@@ -260,6 +269,24 @@ if [ -f "$RESUME_STATE" ]; then
     echo "[WARN] 합의 체크포인트 계약 버전 불일치 — 현재 계약으로 Round 1 부터 다시 검증"
   fi
 fi
+
+# 검증자 응답의 형식·근거·ref 위반: 판정으로 쓰지 않고 멈춘다(자동 재호출 없음). 위반 내용은 사용자에게만 보인다. 같은 입력으로 다시 부르는 검증자에게는
+# 버린 응답의 판정·id·분류·ref 를 알리지 않고 형식 요건만 다시 준다(검증자는 계속 fresh). 러너는 consensus-failure.txt 를 읽어 종료 사유에 싣는다(호출 전에 러너가 비운다).
+validator_response_reject() { # 위반 내용
+  local fp="$fp_editable|$fp_upstream" prior='[]' n next msg
+  if [ -f "$rejected" ]; then prior="$(jq -c --arg fp "$fp" 'if .input_fingerprint == $fp then .rejections else [] end' "$rejected")" || exit 1; fi
+  n=$(( $(jq 'length' <<< "$prior") + 1 ))
+  cp "$review" "${rejected%.json}-$n.json" \
+    && jq -n --arg fp "$fp" --argjson prior "$prior" --arg v "$1" --arg r "${rejected%.json}-$n.json" --arg at "$(date '+%FT%T%z')" \
+      '{version:1, input_fingerprint:$fp, rejections:($prior + [{violation:$v, review:$r, rejected_at:$at}])}' > "$rejected.tmp" && mv "$rejected.tmp" "$rejected" \
+    || { echo "[FAIL] 검증자 응답 거부 기록 실패: $rejected" >&2; exit 1; }
+  if [ "$n" = 1 ]; then next="같은 명령으로 한 번 재실행하면 새 검증자가 형식 요건을 다시 받고 처음부터 판정한다(자동 재호출 없음)"
+  else next="같은 입력에서 $n 번째 응답 오류다 — 재실행하지 말고 기록($rejected)의 위반을 사용자에게 보고한다"; fi
+  msg="$1 — 검증자 응답 오류로 중단: ${rejected%.json}-$n.json. 계약은 바뀌지 않았다. $next"
+  echo "[FAIL] $msg" >&2
+  printf '%s\n' "$msg" > "$WORK_DIR/consensus-failure.txt"
+  exit 1
+}
 
 while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   tag=$(printf '%02d' "$round")
@@ -286,6 +313,13 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # 공통 계약(validator-review-*.md) 뒤에 프로필 오버레이를 붙인다. 오버레이는 envsubst 를 거치지 않는다(치환 변수 없음).
   # 검증자 입력의 계약은 payload 한 번뿐이다(feature-contract payload): [FEATURE CONTRACT] TOON(design: request·design / impl: 전체), [REQUEST SOURCES] request.txt 원문 +
   # path SRC 목록, [USER DECISIONS] 이 target 의 scoped USER_DECISION(compact JSON lines — PASS/upstream 지문과 같은 scope 필터). 원장의 DISPOSITION 은 넘기지 않는다.
+  fp_editable="$(consensus_editable_fingerprint "$TARGET")"; fp_upstream="$(consensus_upstream_fingerprint "$TARGET")"
+  rejected="$WORK_DIR/reviews/validator-$TARGET-round-$tag.rejected.json"
+  if [ -f "$rejected" ] && jq -e --arg fp "$fp_editable|$fp_upstream" '.input_fingerprint == $fp' "$rejected" > /dev/null; then
+    prev_context="$prev_context
+
+[RESPONSE FORMAT] The runner discarded an earlier response for this round because of its form. Its content is withheld and says nothing about the contract: review from scratch. Requirements for every response: it matches the output schema; verdict BLOCK has at least one blocking issue and verdict PASS has none; issue ids are unique; each blocking issue fills exactly the evidence, link and question fields its action, category, evidence_type and origin require and leaves the others empty; every ref names an existing contract record, decision, or repository-relative path with a valid line range (no '..'), and a revision_ref is inside this round's contract diff."
+  fi
   validator_payload="$WORK_DIR/reviews/validator-payload-$TARGET-round-$tag.txt"
   contract_validator_payload "$TARGET" "$validator_payload" || { echo "[FAIL] 검증자 입력(payload) 생성 실패: $validator_payload" >&2; exit 1; }
   validator_prompt=$(PROJECT_CONVENTIONS="$PROJECT_CONVENTIONS" WORK_DIR="$WORK_DIR" PREV_CONTEXT="$prev_context" \
@@ -299,7 +333,6 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # 라운드 간 상태는 위 prev_context 의 파일로만 넘긴다. 디자이너는 판정자가 아니라 문서 수정자이므로 stage 세션을 그대로 이어간다(아래).
   # native Agent 로 라우팅되면 이 호출은 요청을 발행하고 exit 42 로 나가거나(1차), 캡처된 결과를 물질화하고 돌아온다(재실행 pass).
   # NATIVE_INPUT_FP: 요청 발행 뒤 합의 문서·상위 입력이 바뀌었으면 낡은 판정이다(브리지가 불수용). 다른 backend 는 이 값을 쓰지 않는다.
-  fp_editable="$(consensus_editable_fingerprint "$TARGET")"; fp_upstream="$(consensus_upstream_fingerprint "$TARGET")"
   NATIVE_INPUT_FP="$fp_editable|$fp_upstream"
   # G3: 호출 전 정본 sha·원장. native 재실행 pass 에서는 요청 발행 때 저장한 값을 쓴다.
   if native_resume_active VALIDATOR "$TARGET-validator-round-$tag"; then
@@ -316,7 +349,7 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   if [ "$(role_backend VALIDATOR)" = claude_native ]; then
     schema_errors="$(json_schema_violations "$SCHEMA_FILE" "$review")" || { echo "[FAIL] 검증자 출력 스키마 검사 실행 실패: $review" >&2; exit 1; }
     [ "$(jq 'length' <<< "$schema_errors")" -eq 0 ] \
-      || { echo "[FAIL] 검증자 응답이 스키마($SCHEMA_FILE)와 다름 — 응답 오류로 중단: $review / 위반: $(jq -c '.[0:5]' <<< "$schema_errors")" >&2; exit 1; }
+      || validator_response_reject "검증자 응답이 스키마($SCHEMA_FILE)와 다름: $(jq -c '.[0:5]' <<< "$schema_errors")"
   fi
 
   verdict=$(jq -er '.verdict' "$review") || { echo "[FAIL] 리뷰 JSON이 스키마와 다름: $review" >&2; exit 1; }
@@ -328,7 +361,7 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   prev_ids_json='[]'
   [ -z "$prev_review" ] || prev_ids_json=$(jq -c '[.blocking_issues[].id]' "$prev_review")
   dup_ids=$(jq -r '[.blocking_issues[].id] | group_by(.) | map(select(length>1) | .[0]) | join(",")' "$review")
-  [ -z "$dup_ids" ] || { echo "[FAIL] 중복 blocker id($dup_ids) — 검증자 응답 오류로 중단: $review" >&2; exit 1; }
+  [ -z "$dup_ids" ] || validator_response_reject "중복 blocker id($dup_ids)"
   bad=$(jq -r --arg round "$round" --argjson prev "$prev_ids_json" '
     .blocking_issues[] | select(
       (.evidence_type=="DIRECT_MISMATCH" and ((.conflict_refs|length)==0 or .impact=="")) or
@@ -344,15 +377,14 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
         (.origin!="UNRESOLVED_PREVIOUS" and (.revision_ref=="" or .previous_issue_id!=""))))
     ) | .id' "$review")
   if [ -n "$bad" ]; then
-    echo "[FAIL] 근거·연계 필드가 빠지거나 어긋난 blocker($(echo "$bad" | paste -sd, -)) — 검증자 응답 오류로 중단: $review" >&2
-    exit 1
+    validator_response_reject "근거·연계 필드가 빠지거나 어긋난 blocker($(echo "$bad" | paste -sd, -)): $(jq -c --arg ids "$bad" '($ids | split("\n")) as $w | [.blocking_issues[] | select(.id | IN($w[])) | {id, action, category, evidence_type, origin, previous_issue_id, revision_ref, conflict_refs:(.conflict_refs | length), code_refs:(.code_refs | length), options:(.options | length)}]' "$review")"
   fi
   # ref 실재(contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD>·code_refs)와 Round 2+ revision_ref ∈ 라운드 diff — 기존 입장 검사 뒤에 본다
   contract_check_args
   refs_rc=0; refs_out="$(feature_contract refs --stage "$TARGET" "${CONTRACT_CHECK_ARGS[@]}" ${contract_diff:+--diff "$contract_diff"} "$CONTRACT_FILE" "$review")" || refs_rc=$?
   case "$refs_rc" in
     0) ;;
-    2) echo "[FAIL] 실재하지 않는 ref 또는 diff 밖 revision_ref — 검증자 응답 오류로 중단: $review / $(printf '%s\n' "$refs_out" | awk 'NR <= 5' | paste -sd' ' -)" >&2; exit 1;;
+    2) validator_response_reject "실재하지 않는 ref 또는 diff 밖 revision_ref: $(printf '%s\n' "$refs_out" | awk 'NR <= 5' | paste -sd' ' -)";;
     *) echo "[FAIL] 검증자 ref 검사 실행 실패: $review" >&2; exit 1;;
   esac
   ids=$(jq -r '[.blocking_issues[].id] | sort | join(",")' "$review")
@@ -363,9 +395,9 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   # 모순 응답은 재시도 없이 즉시 실패 — 스키마만 통과했다고 올바른 리뷰로 간주하지 않는다
   if { [ "$verdict" = "PASS" ] && [ -n "$ids" ]; } \
      || { [ "$verdict" = "BLOCK" ] && [ -z "$ids" ]; }; then
-    echo "[FAIL] 모순 리뷰 응답: verdict=$verdict / blocking=${ids:-0건} — 응답 오류로 중단: $review" >&2
-    exit 1
+    validator_response_reject "모순 리뷰 응답: verdict=$verdict / blocking=${ids:-0건}"
   fi
+  [ ! -f "$rejected" ] || mv "$rejected" "${rejected%.json}.used.$(date '+%Y%m%d-%H%M%S')-$$.json" || { echo "[FAIL] 검증자 응답 거부 기록 정리 실패: $rejected" >&2; exit 1; }
 
   if [ "$verdict" = "PASS" ] && [ -z "$ids" ]; then
     echo "=== [$TARGET] 문서 합의 완료 (round $round) ==="
@@ -447,7 +479,8 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   designer_payload="$WORK_DIR/reviews/designer-payload-$TARGET-round-$tag.txt"
   contract_validator_payload "$TARGET" "$designer_payload" || { echo "[FAIL] 디자이너 사용자 결정 입력 생성 실패" >&2; exit 1; }
   candidate_diagnostics=none
-  [ ! -f "$candidate_rejection" ] || candidate_diagnostics="$(jq -c '.diagnostics' "$candidate_rejection")"
+  # 다른 정본 위의 거부 기록(초안 수용으로 계약이 바뀌기 전)은 이 candidate 의 진단이 아니다
+  [ ! -f "$candidate_rejection" ] || candidate_diagnostics="$(jq -r --arg b "$candidate_base" 'if .base_sha256 == $b then (.diagnostics | tojson) else "none" end' "$candidate_rejection")" || exit 1
   designer_prompt=$(REVIEW_FILE="$designer_input" WORK_DIR="$WORK_DIR" ROUND="$round" CANDIDATE_FILE="$candidate_file" DISPOSITIONS_FILE="$dispositions_file" \
     CONTRACT_TEMPLATE="$SKILL_DIR/templates/feature-contract.toon" CONTRACT_SCHEMA="$SKILL_DIR/schemas/feature-contract.schema.json" \
     USER_DECISIONS="$(contract_payload_block "$designer_payload" USER_DECISIONS)" CANDIDATE_DIAGNOSTICS="$candidate_diagnostics" \
@@ -480,8 +513,8 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
       0) if jq -e '.unattributed_extensions != ""' <<< "$candidate_effect" >/dev/null; then
            # 승인으로 해결할 수 없는 변경이다. 다음 디자이너에게 기존 거부 진단을 전달한다.
            CONTRACT_GATE_DETAIL="SCOPE_EXTENSION_UNATTRIBUTED — 승인된 확장의 unit ID와 경로를 유지한다. $(jq -r .unattributed_extensions <<< "$candidate_effect")"
-           jq -n --arg at "$(date '+%FT%T%z')" --arg c "$candidate_file" --arg d "$dispositions_file" --arg m "$CONTRACT_GATE_DETAIL" \
-             '{version:1,rejected_at:$at,candidate:$c,dispositions:$d,diagnostics:[{rule:"SCOPE_EXTENSION_UNATTRIBUTED",pointer:"/units",message:$m}]}' \
+           jq -n --arg at "$(date '+%FT%T%z')" --arg c "$candidate_file" --arg d "$dispositions_file" --arg m "$CONTRACT_GATE_DETAIL" --arg b "$candidate_base" \
+             '{version:1,rejected_at:$at,base_sha256:$b,candidate:$c,dispositions:$d,diagnostics:[{rule:"SCOPE_EXTENSION_UNATTRIBUTED",pointer:"/units",message:$m}]}' \
              > "$candidate_rejection.tmp.$$" && mv "$candidate_rejection.tmp.$$" "$candidate_rejection" || exit 1
            accept_rc=1
          elif jq -e '((.units_rerun + .units_in_progress_rerun) | length) > 0 or .projection_relock or .projection_unknown' <<< "$candidate_effect" >/dev/null; then
@@ -520,7 +553,15 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
   [ "$accept_rc" -gt 1 ] || candidate_preflight_retire "$candidate_preflight"
   case "$accept_rc" in
     0) ;;
-    1) echo "[STOP] DESIGNER_CANDIDATE_REJECTED: 디자이너($TARGET round $round) candidate·disposition 을 수용하지 않았다 — 정본·원장 불변: $CONTRACT_GATE_DETAIL (진단: $candidate_rejection). 재실행하면 디자이너가 이 진단을 받아 다시 고친다(자동 재호출 없음)" >&2
+    1) reject_next="재실행하면 디자이너가 이 진단을 받아 다시 고친다(자동 재호출 없음)"
+       if jq -e '[.diagnostics[] | select(.stale != true) | .rule] | length > 0 and all(. == "OWNERSHIP_SCOPE_CHANGED")' "$candidate_rejection" > /dev/null; then
+         # 디자이너에게는 범위를 바꿀 권한이 없다 — 검증자가 요구한 파일이 범위 밖이면 몇 번을 다시 불러도 같은 거부다. 범위는 오케스트레이터 초안이 정한다
+         scope_delta="$(feature_contract decode "$candidate_file" | jq -r --slurpfile b "$CONTRACT_FILE" '
+           def paths: [.implementation.points[]?.changes[]?.path] | unique;
+           (paths) as $a | ($b[0] | paths) as $o | "추가 \($a - $o | if . == [] then "없음" else join(", ") end) / 제외 \($o - $a | if . == [] then "없음" else join(", ") end)"')" || scope_delta="계산 실패"
+         reject_next="그대로 재실행해도 풀리지 않는다 — 걸린 것은 범위 변경 하나이고 디자이너는 범위를 바꿀 수 없다(바뀌는 경로: $scope_delta). 이 경로를 사용자에게 보이고 승인받으면 feature-run.sh --feature ${CONTRACT_FEATURE_ID:-<id>} --contract-draft --from-candidate $candidate_file 로 이 candidate 를 초안으로 쓴 뒤 일반 실행한다(새 계약으로 검증자부터 다시 확인한다). 거절하면 범위를 그대로 두고 풀 방법을 정해 초안에 쓴다"
+       fi
+       echo "[STOP] DESIGNER_CANDIDATE_REJECTED: 디자이너($TARGET round $round) candidate·disposition 을 수용하지 않았다 — 정본·원장 불변: $CONTRACT_GATE_DETAIL (진단: $candidate_rejection). $reject_next" >&2
        jq -n --arg t "$TARGET" --arg r "$round" --slurpfile j "$candidate_rejection" '{phase:$t, status:"DESIGNER_CANDIDATE_REJECTED", round:($r|tonumber), diagnostics:$j[0].diagnostics}' > "$WORK_DIR/state.json"
        exit 2;;
     *) echo "[FAIL] 디자이너 candidate 수용 중 오류: $candidate_file" >&2; exit 1;;

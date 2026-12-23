@@ -28,6 +28,8 @@
 #   B6. impl 합의 에스컬레이션(ASK_USER·DEADLOCK·MAX_ROUNDS)의 참조 줄에 계획이 있고 design 합의 에스컬레이션에는 없다
 #   F1~F4. 프로젝트 계약 preflight(CONTRACT_PREFLIGHT_CMD): 생성 파일 커버리지·API 시그니처·주석 규칙 위반 거부, 실행 오류·읽기 전용 위반, PASS·UNKNOWN 수용과 기록, 직전 기록 재사용 없음·게이트 누락
 #   F5. 디자이너 candidate 의 preflight 실행 오류를 러너가 NEED_USER 로 전하고, 고친 뒤 디자이너 0회로 수용
+#   F6. 수용 때 UNKNOWN 이던 unit 은 그 unit 진입에서 다시 확인 — 틀리면 그 unit 의 워커 0회 / F7. 이 저장소의 어댑터(tests/contract-preflight.sh)를 초안·candidate 수용에 연결
+#   D1. 디자이너의 범위 변경 거부 → --contract-draft --from-candidate 초안으로 이어서 완료, 지금 정본의 것이 아닌 candidate 는 거부
 #   V1. 첫 버전 1 초안·버전 내려가기 거부 / V2. 버전 1 design PASS 재사용 / V3. 버전 1 IMPL 의 초안·완료 unit·열린 gap 이어가기
 # =============================================================
 set -u
@@ -242,6 +244,17 @@ rc="$(run f1 --contract-draft)"
 [ "$rc" = 1 ] && cmp -s "$AW/contract-draft.toon" "$TMP/draft.keep" || fail "A10: 이미 있는 초안을 덮었거나 exit 1 이 아님(rc $rc)"
 unchanged "A10 --contract-draft"
 [ "$(cat "$AW/run-state.json")" = "$state_before" ] || fail "A10: --contract-draft 가 run-state 를 바꿈"
+grep -q -- '--replace-draft' "$TMP/run.log" || fail "A10: 남은 초안의 거부 안내에 --replace-draft 가 없음"
+rc="$(run f1 --contract-draft --replace-draft)"
+[ "$rc" = 0 ] && [ "$(fc decode "$AW/contract-draft.toon")" = "$(cat "$AW/feature-contract.json")" ] && cmp -s "$AW"/contract-drafts/replaced-*.toon "$TMP/draft.keep" \
+  || { cat "$TMP/run.log" >&2; fail "A10: --replace-draft 가 이전 초안을 보관하고 새로 쓰지 않음(rc $rc)"; }
+unchanged "A10 --replace-draft"
+for extra in "--replace-draft" "--from-candidate x.toon"; do rc="$(run f1 $extra)"; [ "$rc" = 1 ] || fail "A10: --contract-draft 없는 $extra 가 거부되지 않음(rc $rc)"; done
+# 거부 기록까지 맞춘 파일이라도 reviews/ 밖이면 받지 않는다
+cp "$AW/contract-draft.toon" "$TMP/outside.toon"
+jq -n --arg b "$(sha < "$AW/feature-contract.json")" --arg c "$(sha < "$TMP/outside.toon")" '{version:1, base_sha256:$b, candidate_sha256:$c, diagnostics:[{rule:"OWNERSHIP_SCOPE_CHANGED"}]}' > "$TMP/outside.rejection.json"
+rc="$(run f1 --contract-draft --replace-draft --from-candidate "$TMP/outside.toon")"
+[ "$rc" = 1 ] && [ "$(fc decode "$AW/contract-draft.toon")" = "$(cat "$AW/feature-contract.json")" ] || fail "A10: candidate 가 아닌 파일을 초안으로 받거나 있던 초안을 옮김(rc $rc)"
 for extra in --new --finalize --contract-impact --reapprove --new-review-attempt --contract-draft; do
   rc="$(run f1 --contract-show "$extra")"; [ "$rc" = 1 ] || fail "A10: --contract-show $extra 가 거부되지 않음(rc $rc)"
 done
@@ -324,7 +337,7 @@ EOM
 # claude: 디자이너 — 최신 candidate 에 $MOCK_STATE/designer.jq 를 적용한다
 cat > "$TMP/bin/claude" <<'EOM'
 #!/usr/bin/env bash
-echo designer >> "$MOCK_LOG"
+echo designer >> "$MOCK_LOG"; printf '%s\n' "$@" > "$MOCK_STATE/designer.prompt"
 cand="$(ls -t .agent-work/reviews/designer-candidate-*.toon | head -1)"
 "$MOCK_FC" decode "$cand" | jq -f "$MOCK_STATE/designer.jq" > "$MOCK_STATE/cand.json" && "$MOCK_FC" encode "$MOCK_STATE/cand.json" > "$cand"
 printf '{"issue_id":"B-01","disposition":"ACCEPT","reason":"fixed"}\n' > "$(dirname "$cand")/$(basename "$cand" .toon | sed 's/designer-candidate-/designer-dispositions-/').jsonl"
@@ -722,7 +735,8 @@ pass "F2: 종료 코드·깨진 결과·모순·타임아웃·없는 명령·소
 
 # F3. 수용 — 생성 파일이 정상 검사 대상인 프로젝트(PASS), 판정 불가(UNKNOWN), 설계 초안(SKIPPED)
 : > "$WT/config/lint-ignore"; mode coverage; cfg_before="$(cd "$WT" && cat config/*)"
-expect2 "F3 PASS" 0 null
+TARGETED_TEST_TIMEOUT_SEC=77 expect2 "F3 PASS" 0 null
+grep -q "\[CONFIG\] 환경 변수가 config.sh 의 값 대신 쓰인다: .*TARGETED_TEST_TIMEOUT_SEC='77'(config.sh '1800')" "$TMP/run.log" || fail "F3: 셸 export 가 설정을 덮은 사실이 로그에 없음"
 [ "$(ran)" = 1 ] && [ "$(calls)" = 'validator|worker 01-core|worker 02-more|reviewer' ] && jq -e '.status == "PASS" and .items == []' "$AW/contract-preflight/last.json" >/dev/null && [ "$(cd "$WT" && cat config/*)" = "$cfg_before" ] \
   || fail "F3 PASS: 실행 1회·종전 호출·PASS 기록이 아니거나 검사 설정이 바뀜: $(ran) / $(calls)"
 pf_ready pfu; mode unknown
@@ -767,5 +781,90 @@ mode ok; expect2 "F5 고친 뒤" 0 null
 [ "$(calls)" = 'validator|worker 01-core|worker 02-more|reviewer' ] && [ "$(ran)" = 1 ] && jq -e '.approach.decisions[0].contract | endswith(" Revised.")' "$AW/feature-contract.json" >/dev/null \
   && [ "$(jq -s '[.[] | select(.type == "DISPOSITION")] | length' "$AW/decisions.jsonl")" = 1 ] || fail "F5: 저장한 candidate 가 디자이너 없이 수용되지 않음: $(calls) / $(ran)"
 pass "F5: 디자이너 candidate 의 preflight 실행 오류 → 러너 NEED_USER CONTRACT_PREFLIGHT_ERROR(정본·원장 불변), 고친 뒤 디자이너 0회로 저장한 candidate 수용 → DONE"
+
+# F6. 수용 때 판정하지 못한 unit 의 진입 재확인
+cat > "$TMP/bin/late" <<'EOM'
+#!/usr/bin/env bash
+echo "run ${CONTRACT_PREFLIGHT_UNIT:-accept}" >> "$PF/calls"
+s=UNKNOWN; rc=0; if [ -n "${CONTRACT_PREFLIGHT_UNIT:-}" ]; then s="$(cat "$PF/late")"; fi; [ "$s" != FAIL ] || rc=1
+jq -nc --arg s "$s" '{version:1, items:[{status:"PASS", code:"OK", message:"m", record_id:"01-core"}, {status:$s, code:"LATE_FILE", message:"needs the file of 01-core", record_id:"02-more"}]}' > "$CONTRACT_PREFLIGHT_RESULT"
+exit $rc
+EOM
+chmod +x "$TMP/bin/late"
+pf_ready pfl; set_preflight "$TMP/bin/late"; mode late; echo FAIL > "$PF/late"
+# 수용 뒤에 거부된 후보가 마지막 기록을 덮어도 정본의 수용 기록으로 판단한다: 01 의 워커가 끝나기 전에 last.json 을 다른 후보의 것으로 바꾼다
+sed -i.bak 's|^    echo "worker $unit" >> "$MOCK_LOG";|    if [ -f "$MOCK_STATE/clobber" ]; then printf "%s" "{\\"candidate_sha256\\":\\"0\\",\\"items\\":[]}" > .agent-work/contract-preflight/last.json; fi; &|' "$TMP/bin/codex" && mv "$TMP/bin/codex.bak" "$TMP/codex.before-clobber" && chmod +x "$TMP/bin/codex" || fail "F6: 픽스처 준비 실패"
+: > "$MOCK_STATE/clobber"
+expect2 "F6 늦은 오류" 2 UNIT_TEST_COMMAND_INVALID
+mv "$MOCK_STATE/clobber" "$MOCK_STATE/clobber.used"; grep -q '"candidate_sha256":"0"' "$AW/contract-preflight/last.json" || fail "F6: 픽스처 — 마지막 기록이 바뀌지 않음"
+[ "$(calls)" = 'validator|worker 01-core' ] && [ "$(paste -sd'|' "$PF/calls")" = 'run accept|run 02-more' ] || fail "F6: 02 의 워커가 불렸거나 재확인이 한 번이 아님: $(calls) / $(cat "$PF/calls")"
+jq -r .detail "$AW/run-state.json" | grep -q 'LATE_FILE: needs the file of 01-core' && [ "$(jq -r .test_retries "$AW/run-state.json")" = 0 ] && [ ! -e "$AW/units/02-more/done.json" ] \
+  && jq -e '.status == "UNKNOWN"' "$AW/contract-preflight/accepted/$(sha < "$AW/feature-contract.json").json" >/dev/null || fail "F6: 사유·수정 한도·수용 기록이 다름: $(jq -c '{detail,test_retries}' "$AW/run-state.json")"
+echo PASS > "$PF/late"; mode late; expect2 "F6 앞 unit 결과를 고친 뒤" 0 null
+[ "$(calls)" = 'worker 02-more|reviewer' ] && [ "$(cat "$PF/calls")" = 'run 02-more' ] || fail "F6: 고친 뒤 02 부터 이어지지 않음: $(calls) / $(cat "$PF/calls")"
+pass "F6: 수용 때 UNKNOWN 이던 unit 은 진입에서 한 번 다시 확인 — 틀리면 그 unit 의 워커·수정 턴 0회로 UNIT_TEST_COMMAND_INVALID, 풀리면 그대로 진행(UNKNOWN 없는 unit 은 재확인 없음)"
+
+# F8. 검증자 응답 오류 — 러너의 종료 사유에 위반이 실리고, 그대로 재실행하면 이어서 끝난다
+pf_ready pfv; mode ok; echo 'AGAIN invariant' > "$MOCK_STATE/block"
+expect2 "F8 응답 오류" 1 ENV_ERROR
+[ "$(calls)" = validator ] && jq -r .detail "$AW/run-state.json" | grep -q '근거·연계 필드가 빠지거나 어긋난 blocker(B-01).*검증자 응답 오류로 중단.*한 번 재실행하면 새 검증자가' || fail "F8: 종료 사유에 위반과 다음 행동이 없음: $(jq -r .detail "$AW/run-state.json") / $(calls)"
+: > "$MOCK_LOG"; expect2 "F8 재실행" 0 null
+[ "$(calls)" = 'validator|worker 01-core|worker 02-more|reviewer' ] || fail "F8: 재실행이 검증자부터 이어지지 않음: $(calls)"
+pass "F8: 검증자 응답 오류 → ENV_ERROR 의 detail 에 위반과 다음 행동, 같은 명령의 재실행으로 완료"
+
+# F7. 이 저장소의 어댑터 — 실제 실행기의 계획으로 스모크 선택을 확인한다
+( cd "$P2" && mkdir -p tests && cp "$PROJECT_SRC/tests/run-smokes.sh" "$PROJECT_SRC/tests/contract-preflight.sh" tests/ \
+  && for n in smoke-change smoke-change-txn; do printf '#!/usr/bin/env bash\nexit 0\n' > "tests/$n.sh"; done \
+  && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm smokes ) || fail "F7: 픽스처 준비 실패"
+smoke_argv() { jq -c --argjson a "$1" "${2:-.} | .units[0].targeted_test.argv = \$a" "$TMP/pf.json"; }
+creates() { printf '.implementation.points[%s].changes += [{kind:"EXACT_FILE", path:"tests/smoke-new.sh", operation:"CREATE", purpose:"New smoke."}]' "$1"; }   # 어느 IMP(= unit)가 새 스모크를 만드는가
+pf_ready pfs; set_preflight "bash tests/contract-preflight.sh"; f7_sha="$(sha < "$AW/feature-contract.json")"
+f7_reject() { # 이름 argv 코드 [계약 변경 jq]
+  smoke_argv "$2" "${4:-.}" > "$TMP/case.json"; put2 "$TMP/case.json"; : > "$MOCK_LOG"; expect2 "F7 $1" 3 CONTRACT_DRAFT_INVALID
+  jq -e --arg c "$3" '(.diagnostics | length) == 1 and .diagnostics[0].rule == "CONTRACT_PREFLIGHT_VIOLATION" and .diagnostics[0].id == "01-core" and (.diagnostics[0].message | startswith($c + ": ") and contains("/units/0/targeted_test/argv"))' "$AW/contract-draft.rejection.json" >/dev/null \
+    || fail "F7 $1: 진단이 다름: $(jq -c .diagnostics "$AW/contract-draft.rejection.json")"
+  [ ! -s "$MOCK_LOG" ] && [ "$(sha < "$AW/feature-contract.json")" = "$f7_sha" ] || fail "F7 $1: 모델이 불렸거나 정본이 바뀜: $(calls)"
+}
+f7_reject '없는 이름' '["bash","tests/run-smokes.sh","--strict-selectors","tests/smoke-nope.sh"]' SMOKE_NO_MATCH
+f7_reject '부분 이름' '["bash","tests/run-smokes.sh","--strict-selectors","smoke-chan"]' SMOKE_NOT_EXACT
+f7_reject '엄격하지 않은 선택' '["bash","tests/run-smokes.sh","tests/smoke-change.sh"]' SMOKE_STRICT_REQUIRED
+f7_reject '계획만' '["bash","tests/run-smokes.sh","--strict-selectors","--plan","tests/smoke-change.sh"]' SMOKE_PLAN_ONLY
+f7_reject '뒤 unit 이 만들 파일' '["bash","tests/run-smokes.sh","--strict-selectors","tests/smoke-new.sh"]' SMOKE_NO_MATCH "$(creates 1)"
+f7_good='["bash","tests/run-smokes.sh","--strict-selectors","tests/smoke-change.sh"]'
+smoke_argv "$f7_good" > "$TMP/pf-good.json"; put2 "$TMP/pf-good.json"; : > "$MOCK_LOG"; : > "$MOCK_STATE/block"
+echo '.units[0].targeted_test.argv[3] = "smoke-chan"' > "$MOCK_STATE/designer.jq"
+expect2 "F7 candidate" 2 DESIGNER_CANDIDATE_REJECTED
+[ "$(calls)" = 'validator|designer' ] && [ "$(sha < "$AW/feature-contract.json")" = "$(fc canon --sha "$TMP/pf-good.json")" ] && [ ! -s "$AW/decisions.jsonl" ] \
+  && jq -e 'any(.diagnostics[]; .rule == "CONTRACT_PREFLIGHT_VIOLATION" and (.message | startswith("SMOKE_NOT_EXACT: ")))' "$AW/reviews/designer-candidate-impl-round-01.rejection.json" >/dev/null \
+  || fail "F7: 잘못된 candidate 가 정본·원장 불변으로 거부되지 않음: $(calls)"
+rc="$(run2 --contract-draft --from-candidate .agent-work/reviews/designer-candidate-impl-round-01.toon)"
+[ "$rc" = 1 ] && [ ! -e "$AW/contract-draft.toon" ] && grep -q '범위 변경만으로 거부된 것이 아니다' "$TMP/run.log" || fail "F7: 범위가 아닌 이유로 거부된 candidate 를 초안으로 받음(rc $rc)"
+# 앞 unit 이 만들기로 한 파일은 UNKNOWN 으로 수용하고, 01 이 만들지 않았으면 02 진입에서 틀린 선택으로 멈춘다
+pf_ready pfn; set_preflight "bash tests/contract-preflight.sh"
+smoke_argv '["true"]' "$(creates 0) | .units[1].targeted_test.argv = [\"bash\",\"tests/run-smokes.sh\",\"--strict-selectors\",\"tests/smoke-new.sh\"]" > "$TMP/case.json"; put2 "$TMP/case.json"; : > "$MOCK_LOG"
+expect2 "F7 앞 unit 이 만들 파일" 2 UNIT_TEST_COMMAND_INVALID
+[ "$(calls)" = 'validator|worker 01-core' ] && jq -e '[.items[] | [.record_id, .status, .code]] == [["02-more","UNKNOWN","SMOKE_NO_MATCH"]]' "$AW/contract-preflight/accepted/$(sha < "$AW/feature-contract.json").json" >/dev/null \
+  && jq -e '[.items[] | [.record_id, .status]] == [["02-more","FAIL"]]' "$AW/contract-preflight/units/02-more/last.json" >/dev/null || fail "F7: 앞 unit 이 만들 파일의 선택이 UNKNOWN → 진입 재확인 FAIL 이 아님: $(calls) / $(jq -c .items "$AW/contract-preflight/last.json")"
+pass "F7: 이 저장소의 어댑터 — 없는 이름·부분 이름·엄격하지 않은 선택·계획만 내는 argv 는 초안에서 모델 0회로, 디자이너 candidate 에서도 정본·원장 불변으로 거부, 앞 unit 이 만들 파일은 UNKNOWN 뒤 진입에서 재확인"
+
+# D1. 디자이너의 범위 변경 → 승인 뒤 그 candidate 를 초안으로
+set_preflight ""; design_pass scope
+contract_fixture_json scope IMPL "${UNITS2[@]}" | jq "$TRUE_TESTS"' | .implementation.points[].changes[].operation = "MODIFY"' > "$TMP/scope.json"; put2 "$TMP/scope.json"
+echo '.implementation.points[0].changes += [{kind:"EXACT_FILE", path:"src/gen/old.txt", operation:"MODIFY", purpose:"Registration the change needs."}]' > "$MOCK_STATE/designer.jq"
+: > "$MOCK_STATE/block"; : > "$MOCK_LOG"
+expect2 "D1 범위 변경" 2 DESIGNER_CANDIDATE_REJECTED
+d1_cand=".agent-work/reviews/designer-candidate-impl-round-01.toon"; d1_canon="$(sha < "$AW/feature-contract.json")"
+grep -q 'src/gen/old.txt' "$TMP/run.log" && grep -qF -- "--contract-draft --from-candidate $d1_cand" "$TMP/run.log" || { tail -5 "$TMP/run.log" >&2; fail "D1: 바뀐 경로·쓸 명령 안내가 없음"; }
+rc="$(run2 --contract-draft --from-candidate "$d1_cand")"
+[ "$rc" = 0 ] && cmp -s "$AW/contract-draft.toon" "$WT/$d1_cand" && [ "$(cat "$AW/contract-draft.base")" = "$d1_canon" ] && [ "$(sha < "$AW/feature-contract.json")" = "$d1_canon" ] || { cat "$TMP/run.log" >&2; fail "D1: candidate 가 초안이 되지 않았거나 정본이 바뀜(rc $rc)"; }
+# 디자이너가 아니라 초안이 계약을 바꿨다 — 새 계약의 첫 검증에서 나온 문제에도 디자이너 차례가 있어야 한다(종결 라운드로 넘기면 MAX_ROUNDS 로 멈춘다)
+echo '.approach.decisions[0].contract += " Revised."' > "$MOCK_STATE/designer.jq"; : > "$MOCK_STATE/block"
+: > "$MOCK_LOG"; expect2 "D1 승인한 범위" 0 null
+! grep -q 'OWNERSHIP_SCOPE_CHANGED' "$MOCK_STATE/designer.prompt" || fail "D1: 새 계약의 디자이너가 옛 계약의 거부 진단을 받음"
+grep -q '디자이너 차례에 계약이 초안 수용으로 바뀌었다' "$TMP/run.log" || fail "D1: 새 계약을 Round 1 부터 본다는 로그가 없음"
+[ "$(calls)" = 'validator|designer|validator|worker 01-core|worker 02-more|reviewer' ] && jq -e 'any(.implementation.points[0].changes[]; .path == "src/gen/old.txt")' "$AW/feature-contract.json" >/dev/null || fail "D1: 새 범위로 검증자부터 이어지지 않음: $(calls)"
+rc="$(run2 --contract-draft --from-candidate "$d1_cand")"
+[ "$rc" = 1 ] && [ ! -e "$AW/contract-draft.toon" ] || fail "D1: 정본이 바뀐 뒤의 옛 candidate 를 초안으로 받음(rc $rc)"
+pass "D1: 디자이너의 범위 변경 → 바뀐 경로와 --from-candidate 안내, 그 초안은 새 계약으로 Round 1 부터(지적에 디자이너 차례가 있음) 완료, 옛 candidate 는 거부"
 
 echo "[SMOKE OK] contract authoring"

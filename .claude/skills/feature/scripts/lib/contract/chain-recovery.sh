@@ -3034,7 +3034,7 @@ chain_recovery_revalidate() { # unit ID, [mode]; 0 reused, 1 approved rerun, 2 n
     { "${out[@]}" RETRY_CHECK GIT_EXEC_ERROR false '' "$UNITS_MANIFEST_LOCK"; return; }
   argv0="${argv[0]}"
   case "${argv0##*/}" in true|:) "${out[@]}" RERUN_REQUIRED NOOP_TEST false '' "$UNITS_MANIFEST_LOCK"; return;; esac
-  unit_test_command_require "$id" "$argv0"
+  unit_test_command_require "$id" "$argv0"; argv[0]="$UNIT_TEST_ARGV0"
   # Reserve the attempt before starting either check. Only a fully recorded
   # verdict, or an actually observed timeout/inconclusive outcome, closes it.
   mkdir -p "$dest" && receipt="$(mktemp "$dest/revalidate-receipt.XXXXXX")" && nonce="${receipt##*/}" &&

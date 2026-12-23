@@ -817,7 +817,8 @@ $feature_contract
     ! declare -F check_fix_pending_close_undecided >/dev/null || check_fix_pending_close_undecided "$tag" "$result" "$after_tree"
     log "워커 미결정 항목 — 사용자 결정 필요:"; doc_gap_report
     local gap_guide; gap_guide="$(doc_gap_scope_extension_hint)"; [ -n "$gap_guide" ] || gap_guide=" $(decision_record_guide DOC_GAP)"
-    stop_need_user UNDECIDED "워커${unit_id:+ (unit $unit_id)} 의 undecided 항목을 사용자에게 질문 → 답을 --record-decision 으로 원장(decisions.jsonl)에 기록하고(명령과 입력은 이 안내 끝에 있다) → 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 key 를 넣은 초안(--contract-draft)을 수용 → 재실행(검증자·디자이너 없이 ${unit_id:+unit $unit_id 부터 }워커 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — scope=design 결정과 request amendment·design 절 변경으로 기록한다(정상 design → impl 재합의, 이 gap 우회 경로 아님). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")').$gap_guide"
+    local gap_site="${unit_id:+unit $unit_id}"
+    stop_need_user UNDECIDED "워커 (${gap_site:-$tag}) 의 undecided 항목을 사용자에게 질문 → 답을 --record-decision 으로 원장(decisions.jsonl)에 기록하고(명령과 입력은 이 안내 끝에 있다) → 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 key 를 넣은 초안(--contract-draft)을 수용 → 재실행(검증자·디자이너 없이 ${unit_id:+unit $unit_id 부터 }워커 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — scope=design 결정과 request amendment·design 절 변경으로 기록한다(정상 design → impl 재합의, 이 gap 우회 경로 아님). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")').$gap_guide"
   fi
 }
 

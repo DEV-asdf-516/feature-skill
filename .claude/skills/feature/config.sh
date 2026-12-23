@@ -128,6 +128,8 @@ LINT_CMD="CHANGE_ME"
 # 스킬은 언어 독립이므로 자체 코드 검사를 갖지 않는다. 커버리지 % 임계치도 두지 않는다 — 숫자 채우기용 테스트를 유발한다.
 TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"   # unit targeted test 실행 1회당 한도(초, 양의 정수). 넘으면 테스트 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(UNIT_TEST_TIMEOUT)로 멈춘다
 VERIFY_TIMEOUT_SEC="${VERIFY_TIMEOUT_SEC:-3600}"   # 최종 verify(TEST_CMD + 그 성공 뒤 LINT_CMD 합산) 한도(초, 양의 정수). 넘으면 프로세스 그룹을 끝내고 수정 턴 없이 NEED_USER(VERIFY_TIMEOUT)로 멈춘다
+# 실패한 테스트의 출력에 이 확장 정규식이 있으면 코드 실패가 아니라 환경 장애다: 워커 수정 턴과 MAX_TEST_RETRIES 를 쓰지 않고 *_INCONCLUSIVE 로 멈춘다(통과로 세지 않는다). 빈 값이면 끈다.
+TEST_ENV_FAILURE_PATTERN="Gradle build daemon has been stopped: stop command received|Could not find a valid Docker environment|Cannot connect to the Docker daemon"
 BASELINE_CHECK="${BASELINE_CHECK:-1}"   # 기준선 사전 검사(기본 1 = 켬). 워커가 코드를 바꾸기 전 tree 에서 TEST_CMD 와 LINT_CMD 를 따로 돌려(TEST 가 실패해도 LINT 실행, VERIFY_TIMEOUT_SEC 합산 한도) 기존 실패·검사 불가·검사 부산물(작업 트리·index 변경)을 모델 0회로 미리 멈춘다. 첫 유료 호출 전(design/impl, tree·두 명령·PATH·ignored 입력 내용이 같은 PASS 기록이 있으면 생략)과 워커 진입 때(늘 다시) 돈다. 0 이면 끔 — [CHECKS] 줄에 BASELINE=OFF, 기존 실패는 검사하지 않은 것이고 최종 verify 는 그대로 통과해야 한다
 
 # --- 프로젝트 빠른 검사 (선택) ---
@@ -185,7 +187,8 @@ RISK_VERIFY_TIMEOUT_SEC=600  # 제한 시간(초, 양의 정수). 넘으면 실�
 # --- 프로젝트 계약 preflight (선택) ---
 # 구조·소유권 검사를 통과한 구현 계약 후보(오케스트레이터 초안·디자이너 candidate, stage IMPL)를 수용하기 직전에 한 번 실행하는 프로젝트 명령.
 # 하네스가 판단할 수 없는 것(생성 파일이 활성 검사마다 어떻게 다뤄지는지, 계약이 가정한 API·타입이 실제와 맞는지 등) 가운데 프로젝트에 필요한 것만 검사한다.
-# 위의 검사들과 다르다: 코드가 아니라 계약을 검사하고, unit·리뷰·최종 검증에서는 돌지 않는다. --contract-impact 는 실행하지 않고 NOT RUN 으로만 표시한다.
+# 위의 검사들과 다르다: 코드가 아니라 계약을 검사하고, unit·리뷰·최종 검증에서는 돌지 않는다. 예외 하나 — 수용 때 record_id 가 unit id 인 항목이 UNKNOWN 이었으면
+# 그 unit 의 첫 워커 호출 전에 한 번 더 돌고(CONTRACT_PREFLIGHT_UNIT=<unit id>), 그 unit 의 FAIL 이면 UNIT_TEST_COMMAND_INVALID 로 멈춘다. --contract-impact 는 실행하지 않고 NOT RUN 으로만 표시한다.
 # 비어 있으면(또는 이 줄이 없는 기존 config.sh 면) 미설정 = 실행하지 않고 "생략(SKIPPED)" 으로만 로그에 남긴다(통과로 세지 않는다).
 # 환경 변수: CONTRACT_PREFLIGHT_CONTRACT(후보 계약 canonical JSON 의 절대 경로) · CONTRACT_PREFLIGHT_BASE_TREE(변경 연산의 기준 git tree id) ·
 #       CONTRACT_PREFLIGHT_PLAN(계약 작성 계획 JSON 의 절대 경로) · CONTRACT_PREFLIGHT_ROOT(worktree 루트 = 실행 위치) · CONTRACT_PREFLIGHT_RESULT(결과 JSON 을 쓸 경로).

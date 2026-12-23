@@ -362,7 +362,8 @@ contract_candidate_accept_in() { # contract_candidate_accept 의 인자 + 임시
     esac
   fi
   if [ -n "$blocking" ]; then
-    jq -s --arg at "$(date '+%FT%T%z')" --arg c "$cand" --arg d "$disp" '{version:1, rejected_at:$at, candidate:$c, dispositions:$d, diagnostics:.}' "$tmp/diags" \
+    jq -s --arg at "$(date '+%FT%T%z')" --arg c "$cand" --arg d "$disp" --arg b "$base" --arg cs "$(contract_file_sha "$cand")" \
+      '{version:1, rejected_at:$at, candidate:$c, candidate_sha256:$cs, base_sha256:$b, dispositions:$d, diagnostics:.}' "$tmp/diags" \
       > "$rejection.tmp.$$" && mv "$rejection.tmp.$$" "$rejection" || return 2
     CONTRACT_GATE_DETAIL="$(printf '%s\n' "$blocking" | awk 'NR <= 20' | paste -sd' ' -)"
     return 1

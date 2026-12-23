@@ -247,6 +247,21 @@ jq -e --arg t "$n_tree" '.source_tree == $t' .agent-work/worker-handoff.json >/d
   || fail "N-재평가-외부: handoff source_tree 가 완료 tree 가 아님(재실행 시점 tree 를 인정함): $(cat .agent-work/worker-handoff.json)"
 pass "N-재평가-외부. 완료 직후 중단 + 외부 변경 → source tree 는 완료 tree, 새 세대 검증에서 WORKER_SESSION_MISMATCH(새 요청 없음)"
 
+# (이관 뒤 변경의 승인) 정지 안내가 바뀐 경로와 승인 값을 준다. 틀린 값·승인 뒤 또 바뀐 tree 는 받지 않고, 맞는 값이면 완료 unit 을 유지한 채 다음 unit 으로 간다
+accept_value() { jq -r .detail .agent-work/run-state.json | sed -n 's/.*다시 묻는다): \([0-9a-f]\{64\}\).*/\1/p'; }
+n_accept="$(accept_value)"
+[ -n "$n_accept" ] && jq -r .detail .agent-work/run-state.json | grep -q 'src/u02.txt' || fail "N-이관승인: 안내에 바뀐 경로나 승인 값이 없음: $(jq -r .detail .agent-work/run-state.json)"
+printf '%064d\n' 0 > .agent-work/worker-handoff.accept
+run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_count)" = "$n" ] || fail "N-이관승인: 틀린 값을 받아들임 (rc $RC, $(reason))"
+printf '%s\n' "$n_accept" > .agent-work/worker-handoff.accept; echo "another edit" >> src/u02.txt
+run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(req_count)" = "$n" ] || fail "N-이관승인: 승인 뒤 또 바뀐 tree 를 받아들임 (rc $RC, $(reason))"
+n_done="$(cat .agent-work/units/01-intake/done.json)"
+accept_value > .agent-work/worker-handoff.accept
+run; expect_req 02-drop worker NEW "N-이관승인"
+[ "$(cat .agent-work/units/01-intake/done.json)" = "$n_done" ] && [ ! -e .agent-work/worker-handoff.accept ] \
+  && jq -e '.generation == 2 and (.handoff_accepts | length) == 1' .agent-work/worker-session.json >/dev/null || fail "N-이관승인: 완료 unit·저널의 승인 기록이 다름: $(cat .agent-work/worker-session.json)"
+pass "N-이관승인. 이관 뒤 변경 → 바뀐 경로와 승인 값 안내, 틀린 값·그 뒤의 변경은 거부, 맞는 값이면 완료 unit 을 유지하고 다음 unit 의 새 세션으로 간다"
+
 # (경계 재평가 — 신뢰할 완료 tree 없음) 완료 tree 증거가 없는 체크포인트(이전 형식) + 저널 뒤처짐 → 교체하지 않고 같은 Agent RESUME
 n_recheck_setup "N-재평가-증거없음"
 n_interrupted_after_done

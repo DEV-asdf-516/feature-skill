@@ -37,6 +37,7 @@
 #                 바꾸지 않고, 합의 통과·gap 해결·범위 확장 적용은 다음 일반 실행이 판정한다. 다른 모드와 함께 쓸 수 없다.
 #                 종료 코드: 0 DECISION_RECORDED·DECISION_UNCHANGED / 3 DECISION_INPUT_INVALID / 1 인자·worktree·락 / 무결성 게이트는 기존 사유 그대로.
 #     --contract-draft : 계약 정본을 TOON 으로 encode 해 .agent-work/contract-draft.toon 과 기준 sha(.base)에 쓴다(초안이 있으면 덮지 않는다). 수용은 다음 일반 실행.
+#       --replace-draft : 있던 초안을 contract-drafts/ 아래로 보관하고 새로 쓴다. --from-candidate <파일> : 정본 대신 범위 변경으로 거부된 디자이너 candidate 를 초안으로 쓴다(사용자 승인 뒤).
 #     --contract-show  : 계약 정본을 TOON 으로 stdout 에 낸다. 둘 다 기존 worktree 만 찾는 읽기 전용 모드다(부트스트랩·락·run-state 없음, 모델 0회).
 #     --worktree: 피처 전용 git worktree 에서 실행(권장). 없으면 --branch 로 생성. 다른 세션의 미커밋 변경과 물리적으로 분리.
 #     --new     : 이전 피처 산출물을 archive/ 로 mv 하고 처음부터 시작
@@ -326,7 +327,7 @@ feature_result_block() { # exit_code status reason detail
 }
 
 # ---------- 인자 ----------
-NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""; RECORD_DECISION_INPUT=""
+NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""; REPLACE_DRAFT=0; DRAFT_FROM_CANDIDATE=""; RECORD_DECISION_INPUT=""
 APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""; COST_REPORT=0; COST_REPORT_JSON=0; CONTRACT_CHANGE_APPLY=""; SUPERSEDE_DOC_GAP=0; SUPERSEDE_DOC_GAP_TARGET=""; CONTRACT_CHANGE_HOLD=0; CONTRACT_CHANGE_RESTORE=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -361,6 +362,10 @@ while [ $# -gt 0 ]; do
     --contract-draft|--contract-show)
       [ -z "$CONTRACT_READONLY" ] || { echo "[FAIL] --contract-draft 와 --contract-show 는 함께 쓸 수 없다" >&2; exit 1; }
       CONTRACT_READONLY="${1#--contract-}";;
+    --replace-draft) REPLACE_DRAFT=1;;
+    --from-candidate)
+      [ -n "${2:-}" ] || { echo "[FAIL] --from-candidate 뒤에 디자이너 candidate 경로가 필요하다" >&2; exit 1; }
+      DRAFT_FROM_CANDIDATE="$2"; shift;;
     --review-resolution)
       # worktree 로 옮겨 가기 전의 현재 디렉터리 기준 경로를 절대 경로로 고정한다
       [ -f "${2:-}" ] || { echo "[FAIL] --review-resolution 의 결정 파일이 없다: ${2:-}" >&2; exit 1; }
@@ -455,6 +460,8 @@ fi
 # --contract-impact 처럼 기존 worktree 만 찾는다 — 부트스트랩·러너 락·run-state·live.log·live 뷰어를 거치지 않는다.
 #   --contract-draft : 정본을 encode 해 contract-draft.toon 에, 그 sha 를 contract-draft.base 에 쓴다(초안이 이미 있으면 덮지 않는다). 수용은 다음 일반 실행(G1)이 한다.
 #   --contract-show  : 정본을 TOON 으로 stdout 에 낸다(정본·state 불변).
+{ [ "$REPLACE_DRAFT" = 0 ] && [ -z "$DRAFT_FROM_CANDIDATE" ]; } || [ "$CONTRACT_READONLY" = draft ] \
+  || { echo "[FAIL] --replace-draft 와 --from-candidate 는 --contract-draft 와 함께 쓴다" >&2; exit 1; }
 if [ -n "$CONTRACT_READONLY" ]; then
   [ "$NEW" = 0 ] && [ "$FINALIZE" = 0 ] && [ "$CONTRACT_IMPACT" = 0 ] && [ "$REAPPROVE" = 0 ] && [ -z "$REVIEW_RESOLUTION_INPUT" ] && [ "$NEW_REVIEW_ATTEMPT" = 0 ] \
     || { echo "[FAIL] --contract-$CONTRACT_READONLY 는 읽기 전용 모드다 — --new / --finalize / --contract-impact / --reapprove / --review-resolution / --new-review-attempt 와 함께 쓸 수 없다" >&2; exit 1; }
@@ -474,11 +481,28 @@ if [ -n "$CONTRACT_READONLY" ]; then
     exit 0
   fi
   source "$SKILL_DIR/scripts/fast-check.sh"
-  [ ! -e "$CONTRACT_DRAFT" ] || { echo "[FAIL] 초안이 이미 있다($(pwd -P)/$CONTRACT_DRAFT) — 덮지 않는다. 그 초안을 고쳐 일반 실행으로 수용하거나, 버리려면 직접 옮긴 뒤 다시 실행" >&2; exit 1; }
+  if [ -n "$DRAFT_FROM_CANDIDATE" ]; then
+    # 디자이너 candidate 는 그것이 고친 정본 위에서만 초안이 된다 — 거부 기록의 기준 sha·candidate sha 와 지금 파일을 대조한다
+    draft_rejection="${DRAFT_FROM_CANDIDATE%.toon}.rejection.json"
+    case "$DRAFT_FROM_CANDIDATE" in *..*) false;; "$WORK_DIR"/reviews/designer-candidate-*.toon|"$(pwd -P)/$WORK_DIR"/reviews/designer-candidate-*.toon) [ -f "$DRAFT_FROM_CANDIDATE" ] && [ ! -L "$DRAFT_FROM_CANDIDATE" ];; *) false;; esac \
+      || { echo "[FAIL] --from-candidate 는 $WORK_DIR/reviews/designer-candidate-*.toon 만 받는다: $DRAFT_FROM_CANDIDATE" >&2; exit 1; }
+    # 범위 변경만 오케스트레이터가 승인받아 쓸 수 있다 — 요구 절 수정·preflight 위반·형식 오류로 거부된 candidate 는 디자이너가 다시 고친다
+    jq -e '[.diagnostics[] | select(.stale != true) | .rule] | length > 0 and all(. == "OWNERSHIP_SCOPE_CHANGED")' "$draft_rejection" > /dev/null 2>&1 \
+      || { echo "[FAIL] 이 candidate 는 범위 변경만으로 거부된 것이 아니다($draft_rejection) — 초안으로 쓰지 않는다. 재실행하면 디자이너가 진단을 받아 다시 고친다" >&2; exit 1; }
+    jq -e --arg b "$(contract_file_sha "$CONTRACT_FILE")" --arg c "$(contract_file_sha "$DRAFT_FROM_CANDIDATE")" '.base_sha256 == $b and .candidate_sha256 == $c' "$draft_rejection" > /dev/null 2>&1 \
+      || { echo "[FAIL] 이 candidate 는 지금 정본의 것이 아니다(거부 기록 $draft_rejection 의 기준 sha·candidate sha 와 다름) — 초안으로 쓰지 않는다. --contract-draft 로 현재 정본에서 다시 시작한다" >&2; exit 1; }
+  fi
+  if [ -e "$CONTRACT_DRAFT" ]; then
+    [ "$REPLACE_DRAFT" = 1 ] || { echo "[FAIL] 초안이 이미 있다($(pwd -P)/$CONTRACT_DRAFT) — 덮지 않는다. 그 초안을 고쳐 일반 실행으로 수용하거나, 쓰지 않을 초안이면 같은 명령에 --replace-draft 를 붙인다(지우지 않고 $CONTRACT_DRAFTS_DIR 아래로 보관한 뒤 새로 쓴다)" >&2; exit 1; }
+    draft_kept="$CONTRACT_DRAFTS_DIR/replaced-$(date '+%Y%m%d-%H%M%S')-$$"
+    mkdir -p "$CONTRACT_DRAFTS_DIR" && mv "$CONTRACT_DRAFT" "$draft_kept.toon" && { [ ! -f "$CONTRACT_DRAFT_BASE" ] || mv "$CONTRACT_DRAFT_BASE" "$draft_kept.base"; } \
+      || { echo "[FAIL] 이전 초안을 보관하지 못함: $draft_kept.toon" >&2; exit 1; }
+    echo "[contract-draft] 이전 초안을 보관했다: $(pwd -P)/$draft_kept.toon"
+  fi
   contract_file_sha "$CONTRACT_FILE" > "$CONTRACT_DRAFT_BASE.tmp.$$" && mv "$CONTRACT_DRAFT_BASE.tmp.$$" "$CONTRACT_DRAFT_BASE" \
-    && feature_contract encode "$CONTRACT_FILE" > "$CONTRACT_DRAFT.tmp.$$" && mv "$CONTRACT_DRAFT.tmp.$$" "$CONTRACT_DRAFT" \
+    && if [ -n "$DRAFT_FROM_CANDIDATE" ]; then cp "$DRAFT_FROM_CANDIDATE" "$CONTRACT_DRAFT.tmp.$$"; else feature_contract encode "$CONTRACT_FILE" > "$CONTRACT_DRAFT.tmp.$$"; fi && mv "$CONTRACT_DRAFT.tmp.$$" "$CONTRACT_DRAFT" \
     || { echo "[FAIL] 초안을 쓰지 못함: $(pwd -P)/$CONTRACT_DRAFT" >&2; exit 1; }
-  echo "[contract-draft] 초안: $(pwd -P)/$CONTRACT_DRAFT (기준 정본 sha $(cat "$CONTRACT_DRAFT_BASE")) — 고친 뒤 일반 실행이 수용한다"
+  echo "[contract-draft] 초안: $(pwd -P)/$CONTRACT_DRAFT (기준 정본 sha $(cat "$CONTRACT_DRAFT_BASE")${DRAFT_FROM_CANDIDATE:+, 내용은 디자이너 candidate $DRAFT_FROM_CANDIDATE}) — 고친 뒤 일반 실행이 수용한다"
   echo "$(contract_plan_hint)"
   exit 0
 fi
@@ -911,12 +935,16 @@ env_error() {
 # [Modified: 리뷰 3] 예기치 않은 종료(set -e·시그널 등 명시적 종료 함수를 거치지 않은 경로)에도 비용 보고를 남긴다. 명시적 경로(DONE/stop_need_user/
 # stop_need_docs/env_error)는 이미 report_usage_on_exit 를 불렀고 상태를 기록했으므로, 여기서는 상태가 아직 ENV_ERROR 가 아닐 때만 1회 보고한다(이중 출력 없음).
 # 결과 블록은 명시적 종료가 이미 냈으면 다시 내지 않는다. 동결된(DONE·사용자 수용) 실행의 exit 1 은 재승인 거부·인자 조합 거부다 — 상태를 쓰지 않으므로 블록도 내지 않는다.
+# 사유를 이미 아는 exit 1 은 '예기치 않은 종료'가 아니다 — 그 문장을 결과 블록의 detail 로 쓴다
+FEATURE_EXIT_DETAIL=""
+fail_known() { FEATURE_EXIT_DETAIL="$*"; echo "[FAIL] $*" >&2; exit 1; }
 on_unexpected_exit() { # rc
+  local why="${FEATURE_EXIT_DETAIL:-예기치 않은 종료 (exit $1)}"
   if ! jq -e '.status=="ENV_ERROR"' "$STATE" >/dev/null 2>&1; then
-    write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "예기치 않은 종료 (exit $1)"
+    write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "$why"
     [ -z "${WORK_DIR:-}" ] || report_usage_on_exit
   fi
-  [ "${STATE_WRITES_FROZEN:-0}" = 1 ] || feature_result_block "$1" ENV_ERROR ENV_ERROR "예기치 않은 종료 (exit $1)"
+  [ "${STATE_WRITES_FROZEN:-0}" = 1 ] || feature_result_block "$1" ENV_ERROR ENV_ERROR "$why"
 }
 # 미리 보기는 어느 종료 경로(preflight 의 env_error·예기치 않은 종료 포함)에서도 run-state·usage-summary 를 쓰지 않는다 —
 # 조회가 DONE 을 ENV_ERROR 로 덮으면 다음 일반 재실행이 DONE 조기 종료를 지나쳐 다시 돈다. 사유는 로그·종료 코드로만 남는다.
@@ -1321,7 +1349,7 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
           jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" '{version:$v, verdict:"NO_CANDIDATE"}' >&3
         fi
         exit 0;;
-      *) echo "[FAIL] 변경 계획을 계산하지 못함: $CONTRACT_CHANGE_DETAIL" >&2; exit 1;;
+      *) fail_known "변경 계획을 계산하지 못함: $CONTRACT_CHANGE_DETAIL";;
     esac
   fi
   contract_impact_report
@@ -1502,7 +1530,7 @@ if [ "$CONTRACT_CHANGE_HOLD" = 1 ]; then
   case "$contract_rc" in
     0) log "CONTRACT_CHANGE_HELD: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 CONTRACT_CHANGE_HELD "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
     1) [ ! -f "$CONTRACT_CHANGE_HOLD_TXN" ] || stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL"   # 보관을 시작한 뒤 멈췄다 — 기록이 남는다
-       echo "[FAIL] --contract-change-hold: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
+       fail_known "--contract-change-hold: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)";;
     *) env_error "변경 후보 보관 실패($ROOT/$CONTRACT_CHANGE_DIR/held/)";;
   esac
 fi
@@ -1511,7 +1539,7 @@ if [ -n "$CONTRACT_CHANGE_RESTORE" ]; then
   case "$contract_rc" in
     0) log "CONTRACT_CHANGE_RESTORED: $CONTRACT_CHANGE_DETAIL"; feature_result_block 0 CONTRACT_CHANGE_RESTORED "" "$CONTRACT_CHANGE_DETAIL"; exit 0;;
     1) [ ! -f "$CONTRACT_CHANGE_RESTORE_TXN" ] || stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL"   # 복원을 시작한 뒤 멈췄다 — 기록이 남는다
-       echo "[FAIL] --contract-change-restore: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
+       fail_known "--contract-change-restore: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)";;
     *) env_error "보관본 복원 실패($CONTRACT_CHANGE_RESTORE)";;
   esac
 fi
@@ -1523,7 +1551,7 @@ if [ "$SUPERSEDE_DOC_GAP" = 1 ]; then
     1) if [ "$CONTRACT_CHANGE_REASON" = CONTRACT_CHANGE_APPROVAL_REQUIRED ]; then
          stop_need_user "$CONTRACT_CHANGE_REASON" "$CONTRACT_CHANGE_DETAIL"
        fi
-       echo "[FAIL] --supersede-doc-gap: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)" >&2; exit 1;;
+       fail_known "--supersede-doc-gap: $CONTRACT_CHANGE_DETAIL (아무것도 바꾸지 않았다)";;
     *) env_error "DOC_GAP 체크포인트 갱신 실패($DOC_GAP_RESUME)";;
   esac
 fi
@@ -1624,8 +1652,14 @@ if [ -x "$live_viewer" ] && claim_live_launch_lock; then
   live_launched=0
   case "$(uname)" in
     Darwin)
-      osascript -e "tell application \"Terminal\" to do script \"$live_command\"" \
-        >/dev/null 2>&1 && live_launched=1
+      # Terminal 이 응답하지 않으면(자동화 권한 대기·잠긴 화면) AppleEvent 는 120초를 기다린다. 뷰어는 편의 기능이라 러너를 세우지 않는다
+      osascript -e "tell application \"Terminal\" to do script \"$live_command\"" >/dev/null 2>&1 </dev/null & live_osa=$!
+      live_wait=0
+      while kill -0 "$live_osa" 2>/dev/null && [ "$live_wait" -lt 50 ]; do sleep 0.1; live_wait=$((live_wait + 1)); done
+      if kill -0 "$live_osa" 2>/dev/null; then
+        kill "$live_osa" 2>/dev/null || true; wait "$live_osa" 2>/dev/null || true
+        log "[WARN] Terminal 이 5초 안에 응답하지 않아 라이브 뷰어를 띄우지 않았다 — 직접 보려면: $live_command"
+      elif wait "$live_osa"; then live_launched=1; fi
       ;;
     Linux)
       (x-terminal-emulator -e "$live_viewer" "${live_args[@]}" \
@@ -1968,8 +2002,27 @@ log "시작 stage: $STAGE (test_retries=$TEST_RETRIES, fast_check_retries=$FAST_
 # 선택 검사가 빠졌다는 사실을 실행 도중이 아니라 시작할 때 알 수 있게, 실제 게이트가 쓰는 같은 판정 함수(scripts/fast-check.sh 의 *_configured)로
 # 유효 설정을 한 줄 출력한다. 출력은 stdout 전용이다 — 워커 프롬프트·검사 계획·정책 지문에 넣지 않는다.
 # REQUIRED_CHECKS(config.sh, 선택)에 든 검사가 미설정이면 모델 호출 0회로 멈춘다. DONE 재실행·--finalize 는 이 지점 전에 끝나므로 영향이 없다.
+# 셸에 남은 export 는 config.sh 의 NAME="${NAME:-기본값}" 줄을 이긴다. 값이 기본값과 다른 것만 보인다(알림 설정은 비밀일 수 있어 뺀다).
+# 프로젝트 설정에 줄이 없는 이름은 이 버전의 템플릿에서 기본값을 읽는다 — 줄이 없는 설정도 환경 값이 쓰인다.
+config_env_overrides() {
+  local n d f out="" seen=" " tab tmpl="$FEATURE_SKILL_DIR/templates/project/config.sh"
+  tab="$(printf '\t')"; [ -f "$tmpl" ] || tmpl="$FEATURE_SKILL_DIR/config.sh"
+  for f in "$FEATURE_CONFIG_FILE" "$tmpl"; do
+    while IFS="$tab" read -r n d; do
+      case "$n" in ''|NTFY_*) continue;; esac
+      case "$seen" in *" $n "*) continue;; esac
+      [ "$f" = "$FEATURE_CONFIG_FILE" ] || ! grep -q "^$n=" "$FEATURE_CONFIG_FILE" || continue
+      seen="$seen$n "
+      case "$(declare -p "$n" 2>/dev/null)" in "declare -"*x*" $n="*) ;; *) continue;; esac
+      [ "${!n}" = "$d" ] || out="$out${out:+ · }$n='${!n}'(config.sh '$d')"
+    done < <(sed -n "s/^\([A-Z][A-Z0-9_]*\)=\"\\\${\1:-\([^}\"]*\)}\".*/\1$tab\2/p" "$f")
+  done
+  printf '%s' "$out"
+}
 check_settings_gate() {
-  local name summary="" missing="" bad=""
+  local name summary="" missing="" bad="" overridden
+  overridden="$(config_env_overrides)"
+  [ -z "$overridden" ] || log "[CONFIG] 환경 변수가 config.sh 의 값 대신 쓰인다: $overridden"
   for name in UNIT_CHECK FAST_CHECK RISK_VERIFY; do
     if check_configured_by_name "$name"; then summary="$summary $name=ENABLED"; else summary="$summary $name=SKIPPED"; fi
   done
@@ -2081,6 +2134,7 @@ source "$SKILL_DIR/scripts/unit-run.sh"
 
 
 # ---------- 합의 단계 사용자 에스컬레이션 안내 ----------
+consensus_failure_note() { [ ! -s "$WORK_DIR/consensus-failure.txt" ] || printf ' — %s' "$(cat "$WORK_DIR/consensus-failure.txt")"; }   # 합의 루프가 이번 실행에 남긴 실패 사유
 # 합의 루프가 exit 2 로 돌아왔을 때의 NEED_USER detail. 사용자 에스컬레이션(WAITING_USER)이면 답 없는 blocker 를 채운 --record-decision 입력을 끝에 준다.
 # 그 외 exit 2(DESIGNER_SCOPE_VIOLATION 등)는 에스컬레이션 체크포인트가 없으므로 state.json 을 보라는 안내만 한다.
 escalation_detail() { # target docs
@@ -2198,6 +2252,7 @@ while :; do
   case "$STAGE" in
 
     design)
+      : > "$WORK_DIR/consensus-failure.txt" || env_error "합의 실패 사유 파일 초기화 실패"
       set +e; FEATURE_RELEASE_VERIFIED_BY="$$" bash "$SKILL_DIR/scripts/consensus-loop.sh" design; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
@@ -2206,7 +2261,7 @@ while :; do
            contract_request_freeze || env_error "request 동결 기록 실패($CONTRACT_STATE)"
            STAGE=impl;;
         2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "설계 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail design '정본의 design 절')";;
-        *) env_error "consensus-loop design 실패 (exit $rc)";;
+        *) env_error "consensus-loop design 실패 (exit $rc)$(consensus_failure_note)";;
       esac;;
 
     impl)
@@ -2220,6 +2275,7 @@ while :; do
         1) stop_need_docs CONTRACT_INVALID "계약 정본이 impl 게이트(check --stage IMPL)를 통과하지 못했다(검증자 호출 전, 모델 0회): $CONTRACT_GATE_DETAIL — --contract-draft 로 초안을 받아 고친 뒤 재실행";;
         *) env_error "계약 impl 게이트 검사 실패($CONTRACT_FILE)";;
       esac
+      : > "$WORK_DIR/consensus-failure.txt" || env_error "합의 실패 사유 파일 초기화 실패"
       set +e; FEATURE_RELEASE_VERIFIED_BY="$$" bash "$SKILL_DIR/scripts/consensus-loop.sh" impl; rc=$?; set -e
       native_propagate_rc "$rc"
       case $rc in
@@ -2232,7 +2288,7 @@ while :; do
            fi
            STAGE=worker;;
         2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "구현 문서 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail impl '정본의 implementation·approach 절')";;
-        *) env_error "consensus-loop impl 실패 (exit $rc)";;
+        *) env_error "consensus-loop impl 실패 (exit $rc)$(consensus_failure_note)";;
       esac;;
 
     worker)
@@ -2660,10 +2716,10 @@ while :; do
       # 감싸는 셸은 TERM 을 미뤄(trap :) 안쪽 명령이 정리를 마치고 끝날 때까지 그룹 리더로 남는다(유예 동안 기다린다). 시작한 명령의 종료 코드는 로그 옆 .status 에 남는다
       set +e
       bounded_group_run verify "$verify_limit" 10 "${test_log%.log}.timeout" "$test_log" "$PWD" \
-        env "${BASELINE_ENV_UNSET_ARGS[@]}" bash -c 'trap : TERM; echo "start test" >> "$3"; bash -o pipefail -c "$1"; rc=$?; echo "exit test $rc" >> "$3"; [ "$rc" = 0 ] || exit "$rc"
+        env "${BASELINE_ENV_UNSET_ARGS[@]}" "FEATURE_TEST_RUN=runner:$test_log" bash -c 'trap : TERM; echo "start test" >> "$3"; bash -o pipefail -c "$1"; rc=$?; echo "exit test $rc" >> "$3"; [ "$rc" = 0 ] || exit "$rc"
           echo "[$(date "+%F %T")] [feature-run] 린트: $2"; echo "start lint" >> "$3"; bash -o pipefail -c "$2"; rc=$?; echo "exit lint $rc" >> "$3"; exit "$rc"' verify "$TEST_CMD" "$LINT_CMD" "$verify_status_file"
       set -e
-      test_outcome_classify; rc="$BOUNDED_EXIT_CODE"
+      test_outcome_classify "$test_log"; rc="$BOUNDED_EXIT_CODE"
       ! baseline_role_trees_reach "$verify_tree" || verify_owned=true
       if [ "$TEST_OUTCOME" = FAIL ]; then
         verify_attr="$(baseline_attribution "$verify_status_file" "$verify_owned" "$verify_digest")" || env_error "최종 검증 실패의 기준선 귀속 계산 실패"
@@ -2678,6 +2734,7 @@ while :; do
       # 시간 초과·불명 종료는 코드 위반이 아니다 — 워커·리뷰어를 부르지 않고 수정 한도도 쓰지 않은 채 사용자에게 돌려준다(review 로 돌아가지 않는다)
       verify_stop_detail="최종 verify — 로그 $test_log, 한도 ${verify_limit}s(TEST_CMD+LINT_CMD 합산), 원인 $TEST_OUTCOME_CAUSE, exit $rc, 그룹 정리 $BOUNDED_GROUP_CLEANUP. 워커·리뷰어 호출 없음, 수정 한도 차감 없음(test_retries=$TEST_RETRIES). 멈춘 원인을 확인한 뒤 같은 명령으로 재실행하면 승인 지문이 유효할 때 모델 재호출 없이 verify 부터 다시 돈다(한도는 VERIFY_TIMEOUT_SEC)"
       [ "$BOUNDED_GROUP_CLEANUP" != left ] || verify_stop_detail="$verify_stop_detail. 테스트 프로세스 그룹이 정리 뒤에도 남아 있다 — 직접 확인하라"
+      verify_stop_detail="$verify_stop_detail. 마지막 출력(같은 실행의 다른 실패가 있을 수 있다): $(test_log_tail "$test_log")"
       case "$TEST_OUTCOME" in
         TIMEOUT) stop_need_user VERIFY_TIMEOUT "$verify_stop_detail";;
         INCONCLUSIVE) stop_need_user VERIFY_INCONCLUSIVE "$verify_stop_detail";;

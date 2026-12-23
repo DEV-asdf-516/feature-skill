@@ -215,7 +215,11 @@ FIX/DISPUTE 면 발생 시점 이후 source·index·합의 입력·리뷰 계약
 ### `DESIGNER_CANDIDATE_REJECTED` — exit 2 `NEED_USER`
 
 디자이너가 고친 candidate(`reviews/designer-candidate-<target>-round-NN.toon`)·disposition 파일을 러너가 수용하지 않았다 — decode·검사(downstream stale 포함)·소유권(DESIGNER: request 절 수정, impl 디자이너의 범위·units 변경 등)·disposition 형식 위반. 정본·원장은 그대로이고 합의 체크포인트는 `DESIGNER_PENDING` 이다.
-진단은 `reviews/designer-candidate-<target>-round-NN.rejection.json` 과 `state.json` 에 있다. 사용자에게 보고하고 재실행하면 디자이너가 그 진단을 받아 다시 고친다(자동 재호출 없음). 검증자 요구 자체가 범위·요구 변경을 필요로 하면 사용자 결정 경로(`ASK_USER`)로 다룬다
+진단은 `reviews/designer-candidate-<target>-round-NN.rejection.json` 과 `state.json` 에 있다. 사용자에게 보고하고 재실행하면 디자이너가 그 진단을 받아 다시 고친다(자동 재호출 없음). 검증자 요구 자체가 요구 변경을 필요로 하면 사용자 결정 경로(`ASK_USER`)로 다룬다
+
+진단이 `OWNERSHIP_SCOPE_CHANGED` 하나뿐이면 재실행으로 풀리지 않는다. 디자이너는 범위를 바꿀 권한이 없어서 검증자가 범위 밖 파일을 요구하는 한 같은 거부가 반복된다. detail 이 더해지거나 빠지는 경로를 보인다.
+- 그 경로를 사용자에게 보이고 승인받는다. 승인하면 `feature-run.sh --feature <id> --contract-draft --from-candidate <detail 의 candidate 경로>` 로 그 candidate 를 초안으로 쓰고 일반 실행한다. 디자이너를 다시 부르지 않고 새 계약의 검증자부터 돈다. 정본이 그 뒤에 바뀌었으면 명령이 거부한다.
+- 거절하면 범위를 그대로 두고 검증자 요구를 푸는 방법을 사용자와 정해 `--contract-draft` 초안에 쓴다.
 
 ### `CONTRACT_PREFLIGHT_ERROR` — exit 2 `NEED_USER`
 
@@ -378,7 +382,10 @@ pending gap 을 파일 이동 없이 닫으려면 `--supersede-doc-gap <대상>`
 
 ### `UNIT_TEST_COMMAND_INVALID` — exit 2 `NEED_USER`
 
-unit 진입에서 targeted test `argv[0]` 을 실행할 수 없다 — worktree 안 경로인데 실행 가능한 일반 파일이 아니거나(앞 unit 이 만들기로 한 파일을 만들지 않은 경우 포함), PATH 에서 찾을 수 없다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(모델 0회).
+unit 진입에서 targeted test 를 실행할 수 없다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(모델 0회). 두 경우다.
+- `argv[0]`: worktree 안 경로인데 실행 가능한 일반 파일이 아니거나(앞 unit 이 만들기로 한 파일을 만들지 않은 경우 포함), PATH 에도 worktree 루트의 실행 파일에도 없다. PATH 에 없는 이름이 worktree 루트의 실행 파일이면 러너가 `./<이름>` 으로 실행한다. 같은 이름의 파일에 실행 권한이 없으면 detail 이 고칠 argv 를 알려 준다.
+- 선택자: 계약 수용 때 프로젝트 계약 preflight 가 판정하지 못한(`UNKNOWN`) 이 unit 의 선택을 앞 unit 이 끝난 지금 다시 확인하니 틀렸다. 기록은 `contract-preflight/units/<id>/last.json` 이다.
+
 명령을 설치하거나, 앞 unit 의 구현을 사용자와 확인하거나, 초안으로 계약의 `targeted_test` 를 고친 뒤 재실행한다
 
 ### `LEGACY_FEATURE_CONTRACT` — exit 2 `NEED_USER`
@@ -401,7 +408,7 @@ unit 진입에서 targeted test `argv[0]` 을 실행할 수 없다 — worktree 
 
 리뷰 승인 뒤 최종 verify(TEST_CMD 다음 그 성공 뒤 LINT_CMD)가 코드 위반이 아닌 이유로 끝났다. 러너는 두 명령을 한 프로세스 그룹에서 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, 두 명령 합산) 한도로 돌린다. LINT_CMD 단계에서 일어났어도 같은 reason 이다.
 - `VERIFY_TIMEOUT` — 한도를 넘겨 감시자가 그룹을 끝냈거나(원인 `watchdog`), 명령이 exit 124 로 끝났다(하위 실행기의 시간 초과 — 원인 `exit_124`).
-- `VERIFY_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`), exit 126·127(명령을 실행하지 못함: 권한·미설치·경로 — 원인 `exit_126`/`exit_127`, worktree 에 의존성·ignored 입력이 없는지 먼저 본다) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
+- `VERIFY_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`), exit 126·127(명령을 실행하지 못함: 권한·미설치·경로 — 원인 `exit_126`/`exit_127`, worktree 에 의존성·ignored 입력이 없는지 먼저 본다) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다. 일반 실패 코드라도 로그에 `config.sh` 의 `TEST_ENV_FAILURE_PATTERN` 이 있으면(외부에서 멈춘 빌드 데몬, Docker 없음 등) 원인 `environment(<일치한 문구>)` 로 여기에 온다.
 
 워커·리뷰어를 부르지 않았고 수정 한도(`test_retries`)도 차감하지 않았다. review 로 돌아가지 않았고 DONE 도 아니다.
 보고할 것: detail 의 로그 경로(`reviews/verify-*.log`)·한도·원인·종료 코드·그룹 정리 여부. 실행 기록은 `reviews/verify.history.jsonl` 의 `status`(`TIMEOUT`/`INCONCLUSIVE`)·`timeout_sec`·`cause`·`group_cleanup` 이다.
@@ -616,7 +623,7 @@ unit 의 `targeted_test` 가 `MAX_TEST_RETRIES` 회 수정 뒤에도 실패. `un
 
 unit 의 `targeted_test` 회차가 코드 위반이 아닌 이유로 끝났다. 러너는 테스트를 자기 프로세스 그룹에서 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800) 한도로 돌린다.
 - `UNIT_TEST_TIMEOUT` — 한도를 넘겨 감시자가 그룹을 끝냈거나(원인 `watchdog`), 테스트 명령이 exit 124 로 끝났다(하위 실행기의 시간 초과 — 원인 `exit_124`).
-- `UNIT_TEST_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`), exit 126·127(명령을 실행하지 못함: 권한·미설치·경로 — 원인 `exit_126`/`exit_127`, worktree 에 의존성·ignored 입력이 없는지 먼저 본다) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다.
+- `UNIT_TEST_INCONCLUSIVE` — 감시자 없이 exit 125(하위 실행기가 결과를 확정하지 못함 — 원인 `exit_125`), exit 126·127(명령을 실행하지 못함: 권한·미설치·경로 — 원인 `exit_126`/`exit_127`, worktree 에 의존성·ignored 입력이 없는지 먼저 본다) 또는 exit 129 이상(신호 종료·크래시 — 원인 `signal`)으로 끝났다. 일반 실패 코드라도 로그에 `config.sh` 의 `TEST_ENV_FAILURE_PATTERN` 이 있으면(외부에서 멈춘 빌드 데몬, Docker 없음 등) 원인 `environment(<일치한 문구>)` 로 여기에 온다.
 
 같은 회차에 Unit 정적 검사 위반이 있어도 이쪽이 우선한다. 워커·수정자를 부르지 않았고 수정 한도(`test_retries`)도 차감하지 않았다. done.json 은 쓰지 않았다.
 보고할 것: detail 의 로그 경로(`units/<id>/targeted-test-NN.log`)·한도·원인·종료 코드·그룹 정리 여부. 실행 기록은 `units/<id>/targeted-test.history.jsonl` 의 `status`(`TIMEOUT`/`INCONCLUSIVE`)·`timeout_sec`·`cause`·`group_cleanup` 이다.
@@ -680,9 +687,11 @@ Feature Worker 세션의 전제가 기록과 다르다(모델 호출 0회). 러�
 - 수용된 세션 소실·불일치: 저널의 세션 ID 와 CLI 세션 파일이 다르거나, `session_bound=true` 인데 세션 파일(codex 는 세션 원장)이 없거나, 원장은 확정됐는데 저널이 미결속이다.
 - 런타임 재결속 뒤: 지문 차이가 끝난 재결속의 버전 차이로만 설명되면 멈추지 않는다. 다음 워커 호출 직전에 옛 세션 기록을 `.gen<N>` 으로 보관하고 새 세대의 세션을 시작한다. 규칙도 함께 바뀌었거나 옛 버전 디렉터리가 설치돼 있지 않으면 이 reason 으로 멈춘다. 옛 버전은 `RUNTIME_VERSION_MISSING` 절대로 다시 설치한다.
 - 세션 교체(handoff) 검증 실패: `worker-handoff.json` 이 스키마와 다르거나 없거나, 계약 지문이 현재 규칙·프롬프트와 다르거나, 이관 시점 tree 와 현재 작업 트리가 다르다.
+  이관 시점 tree 와만 다르면(리뷰가 승인한 수정·사용자 편집이 그 뒤에 쌓인 경우) detail 이 바뀐 경로와 승인 값을 준다. 바뀐 경로와 diff 를 사용자에게 보이고 의도한 변경이라는 답을 받은 뒤 `.agent-work/worker-handoff.accept` 에 그 값 한 줄을 쓰고 같은 명령으로 재실행한다. 완료 unit 과 계약은 그대로이고 새 세션이 지금 tree 에서 이어 간다.
+  값은 그 저널·이관 기록·두 tree 에만 맞는다. 그 뒤에 작업 트리가 또 바뀌면 새 값으로 다시 묻는다. 이관 시점 tree 가 저장소에 없으면 값을 내지 않는다.
 
 detail 을 그대로 보고하고 멈춘다. 복구 방식은 사용자가 정한다: 설정·규칙·세션 파일·작업 트리를 기록 시점으로 되돌린 뒤 재실행(같은 세션으로 재개)하거나, 의도한 변경이면 `--new` 등 재시작 방식을 명시한다.
-오케스트레이터는 `worker-session.json`·`worker-handoff.json`·세션 파일·체크포인트를 손으로 고치지 않고, 작업 트리를 대신 되돌리지 않는다.
+오케스트레이터는 `worker-session.json`·`worker-handoff.json`·세션 파일·체크포인트를 손으로 고치지 않고, 작업 트리를 대신 되돌리지 않는다. 사용자 승인 없이 승인 값을 쓰지 않는다.
 세션 저널·결속·교체 계약의 원문은 `pipeline-contracts.md` 의 "구현 단위 직렬 실행 (worker stage)" 절이다 — 이 reason 에서는 그 절도 함께 읽는다.
 
 ### `WORKER_SESSION_MISSING` — exit 2 `NEED_USER`
@@ -707,6 +716,7 @@ detail 을 보고하고 사용자가 고른다: 원인(가격표에 없는 모�
 
 원인 확인 후 재실행. 진행 금지
 
+- detail 에 `검증자 응답 오류로 중단` 이 있으면 검증자의 응답이 형식·근거 규칙을 어긴 것이다. 계약과 코드는 바뀌지 않았고 고칠 것도 없다. detail 이 재실행을 안내하면 같은 명령을 한 번 재실행한다(검증자 1회분의 비용이 다시 든다). 새 검증자는 형식 요건만 다시 받고 버린 응답의 내용은 받지 않는다. 같은 입력에서 두 번째부터는 detail 이 재실행하지 말라고 알린다. 그때는 `reviews/validator-<target>-round-NN.rejected.json` 의 위반을 모두 사용자에게 보고하고 결정을 받는다.
 - `PROJECT_PATH_INVALID` · `RUNTIME_VERSION_*` · `RUNTIME_BINDING_*` · `RUNTIME_REBIND_INCOMPLETE` · `MIGRATION_INTERRUPTED` 는 러너가 무언가를 쓰기 전에 멈춘 것이다. 그래서 `run-state.json`·결과 블록·`[SKILL REFERENCE]` 줄이 없고 stdout/stderr 의 `[FAIL]` 줄이 전부다. 이전 실행의 `run-state.json` 을 이번 결과로 읽지 않는다.
 - 로그에 `CODEX_TURN_UNCERTAIN` · `CODEX_TURN_RESULT_UNCONSUMED` · `SESSION_RESUME_UNCERTAIN` · `SESSION_BACKEND_MISMATCH` · `CODEX_APP_SERVER_*` 가 있으면 Codex 역할 호출(App Server backend)이 멈춘 것이다.
   `references/codex-app-server.md` 를 읽고 그 절차를 따른다. 그대로 재실행해도 모델 호출 0회로 같은 사유가 나온다 — 호출 기록(`.session-<key>.codex-turn.json`)·세션 원장을 손으로 고치거나 지우지 않고,
@@ -834,7 +844,8 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 detail 은 정의마다 사유 하나를 단다. `(이번 실행이 새로 만듦)`·`(이번 실행이 고쳐 씀)` 은 이번 실행이 정의를 썼다, `시작 후 수정` 은 정의가 그 프로세스 시작 뒤에 수정됐다, `수정 시각을 읽지 못함` 은 파일 시각을 읽지 못했다, `정밀도 부족: 선후 불명` 은 두 시각이 너무 가까워(같은 시각 포함, 또는 초 단위 추정만 있음) 선후를 정할 수 없다는 뜻이다. 시각 사유는 파일 수정 시각과 프로세스 시작 시각을 함께 보인다(`ps 추정 ±1초` 는 정밀 조회가 안 된 시작이다).
 러너는 요청을 만들지 않고 멈췄다. 피처 시작 때의 확인은 Codex 검증자 같은 유료 호출보다 먼저 한다. 모델 호출은 0회이고, dispatch 할 것도 없다. `PREPARED` 요청이 남아 있으면 그 요청은 그대로 둔다. 합의·리뷰 루프를 단독으로 실행했을 때는 같은 사유가 `NEED_USER` 가 아니라 exit 43 과 `[STOP] NATIVE_AGENT_RESTART_REQUIRED` 줄로 온다. 대응은 같다. 정의 이름은 공용 런타임에서 `feature-<역할>-<내용 id>`, 프로젝트 사본에서 `feature-<역할>` 이다. detail 이 "정의 파일이 없다" 또는 "내용이 요청 발행 때와 다르다" 면 재시작 전에 정의 복구가 먼저다. 사용자 결정 뒤 요청 발행 때 설정으로 `prepare-agents` 를 실행하거나, 설정 변경이 의도였다면 `discard` 한다(`references/native-agent.md`).
 
-- 네 사유 모두 대응은 같다. detail 의 정의와 사유를 사용자에게 보여 주고 **Claude Code 세션 재시작(같은 대화 재개)** 을 요청한다. 재시작한 세션에서 같은 명령을 재실행한다. 같은 세션에서 기다리거나 재시작 없이 다시 돌려도 두 시각의 순서는 바뀌지 않으므로 같은 사유로 멈춘다. `수정 시각을 읽지 못함` 이면 그 파일이 있고 읽을 수 있는지 먼저 확인한다.
+- detail 이 세션을 연 폴더가 다르다고 하면 재시작만으로는 풀리지 않는다. Claude Code 는 세션을 연 폴더와 그 상위, 홈의 `.claude/agents/` 만 읽는다. 상위 폴더에서 연 세션에는 프로젝트의 정의가 등록되지 않아 Agent 호출이 `Agent type '…' not found` 로 끝난다. detail 이 알려 주는 프로젝트 폴더에서 세션을 새로 열어 달라고 요청한다.
+- 그 밖의 네 사유는 대응이 같다. detail 의 정의와 사유를 사용자에게 보여 주고 **Claude Code 세션 재시작(같은 대화 재개)** 을 요청한다. 재시작한 세션에서 같은 명령을 재실행한다. 같은 세션에서 기다리거나 재시작 없이 다시 돌려도 두 시각의 순서는 바뀌지 않으므로 같은 사유로 멈춘다. `수정 시각을 읽지 못함` 이면 그 파일이 있고 읽을 수 있는지 먼저 확인한다.
 - 정의 파일을 손으로 고치거나 수정 시각을 바꾸지 않는다. 다른 Agent·`claude -p`·backend 변경으로 대체하지도 않는다. 예방과 판정 근거는 `references/native-agent.md` 의 "agent 정의 사전 준비" 가 기준이다.
 
 ### `NATIVE_CONTINUATION_UNAVAILABLE` — 결과 뒤 자동 재개 감시자를 띄우지 못했다

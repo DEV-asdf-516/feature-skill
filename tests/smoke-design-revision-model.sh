@@ -135,7 +135,9 @@ rc=0; MOCK_DESIGNER_MODE=scope bash "$LOOP" impl > "$TMP/e.log" 2>&1 || rc=$?
 [ "$rc" = 2 ] && [ "$(jq -r .status .agent-work/state.json)" = DESIGNER_CANDIDATE_REJECTED ] || { tail -20 "$TMP/e.log"; fail "E. 파생 scope 변경이 DESIGNER_CANDIDATE_REJECTED 가 아님 ($rc)"; }
 same || fail "E. 거부 뒤 정본·state·원장이 바뀜"
 jq -e 'any(.diagnostics[]; .rule == "OWNERSHIP_SCOPE_CHANGED")' .agent-work/reviews/designer-candidate-impl-round-01.rejection.json >/dev/null || fail "E. 진단 파일에 OWNERSHIP_SCOPE_CHANGED 가 없음"
-pass "E. impl 디자이너의 파생 feature scope 변경 → DESIGNER_CANDIDATE_REJECTED"
+grep -q '^\[STOP\] DESIGNER_CANDIDATE_REJECTED: .*그대로 재실행해도 풀리지 않는다.*src/other.sh.*--contract-draft --from-candidate .*designer-candidate-impl-round-01.toon' "$TMP/e.log" || { tail -5 "$TMP/e.log"; fail "E. 범위 변경 거부가 재실행으로 풀리지 않는다는 안내·바뀐 경로·쓸 명령이 없음"; }
+grep -q '재실행하면 디자이너가 이 진단을 받아 다시 고친다' "$TMP/d.log" && ! grep -q -- '--from-candidate' "$TMP/d.log" || fail "E. 디자이너가 고칠 수 있는 거부(D)의 안내가 바뀜"
+pass "E. impl 디자이너의 파생 feature scope 변경 → DESIGNER_CANDIDATE_REJECTED, 재실행 대신 candidate 를 초안으로 쓰는 명령 안내"
 
 # --- F. 디자이너가 정본을 직접 고침 → CONTRACT_TAMPERED ---
 reset_case design; echo BLOCK > "$MOCK_VERDICT_FILE"

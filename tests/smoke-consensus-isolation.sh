@@ -232,7 +232,23 @@ verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1")"
 verdict 2 BLOCK "$(issue REVISION_REGRESSION "" "불변식 v2" REVISE_DOC contract:REQ-001)"
 rc="$(run_loop)"
 [ "$rc" -eq 1 ] && grep -q 'REFS_REVISION_NOT_IN_DIFF' "$TMP/loop.log" || { tail -20 "$TMP/loop.log"; fail "E: diff 밖 revision_ref 가 exit 1 이 아님 ($rc)"; }
-pass "E: revision_ref 가 라운드 diff 밖 ID(REQ-001) → 검증자 응답 오류 exit 1"
+grep -q '검증자 응답 오류로 중단.*같은 명령으로 한 번 재실행하면 새 검증자가 형식 요건을 다시 받고' "$TMP/loop.log" && grep -q 'REFS_REVISION_NOT_IN_DIFF' .agent-work/consensus-failure.txt || fail "E: 다음 행동 안내나 러너에 줄 사유 파일이 없음"
+verdict 3 PASS
+rc="$(run_loop)"
+[ "$rc" -eq 0 ] && [ "$(grep -c '^validator ' "$MOCK_LOG")" -eq 3 ] && [ "$(grep -c '^designer ' "$MOCK_LOG")" -eq 1 ] || { tail -20 "$TMP/loop.log"; fail "E: 재실행이 같은 라운드의 검증자부터 이어지지 않음 ($rc)"; }
+r3="$MOCK_STATE/validator-3.prompt"
+grep -q '^\[RESPONSE FORMAT\] .*Its content is withheld' "$r3" && ! grep -q '^\[RESPONSE FORMAT\]' "$MOCK_STATE/validator-2.prompt" || fail "E: 다시 부른 검증자가 형식 요건을 받지 못했거나 처음부터 받음"
+# 두 프롬프트의 차이는 고정된 형식 요건 한 단락뿐이다 — 버린 응답의 판정·id·분류·ref 는 어디에도 없다
+without_format() { grep -v '^\[RESPONSE FORMAT\]' "$1" | sed 's/-round-02-[0-9a-f-]*//g'; }   # 두 쪽 모두 grep 을 거쳐 파일 끝 줄바꿈이 같다
+diff <(without_format "$MOCK_STATE/validator-2.prompt") <(without_format "$r3") | grep '^[<>]' | grep -v '^[<>] *$' > "$TMP/prompt.diff"
+[ ! -s "$TMP/prompt.diff" ] && ! grep '^\[RESPONSE FORMAT\]' "$r3" | grep -q 'REFS_\|REVISION_REGRESSION\|B-01\|REQ-001\|DIRECT_MISMATCH' || fail "E: 다시 부른 검증자가 버린 응답의 내용을 받음: $(head -5 "$TMP/prompt.diff")"
+ls .agent-work/reviews/validator-design-round-02.rejected.used.*.json >/dev/null 2>&1 || fail "E: 유효한 응답 뒤에 거부 기록이 남음"
+# 같은 입력에서 두 번째 응답 오류 → 재실행 안내 대신 사용자 보고, 두 위반이 모두 남는다
+reset_case 2
+for n in 1 2; do verdict "$n" BLOCK "$(issue ROUND_1 "" "불변식 v1" REVISE_DOC "" "source:src/u0$n.txt:L1-L9")"; rc="$(run_loop)"; [ "$rc" -eq 1 ] || fail "E2: 응답 오류 $n 회차가 exit 1 이 아님 ($rc)"; done
+grep -q '2 번째 응답 오류다 — 재실행하지 말고' "$TMP/loop.log" && [ "$(jq '.rejections | length' .agent-work/reviews/validator-design-round-01.rejected.json)" = 2 ] \
+  && [ "$(jq -r '.rejections[].review' .agent-work/reviews/validator-design-round-01.rejected.json | while read -r f; do [ -s "$f" ] && echo ok; done | grep -c ok)" = 2 ] || { tail -5 "$TMP/loop.log"; fail "E2: 두 번째 응답 오류가 보고로 바뀌지 않았거나 앞 위반이 사라짐"; }
+pass "E: revision_ref 가 라운드 diff 밖 ID(REQ-001) → 검증자 응답 오류 exit 1, 재실행한 검증자는 형식 요건만 받고 이어서 통과, 두 번째 오류부터는 사용자 보고"
 
 # ===== 사례 F: 존재하지 않는 source 줄 범위 =====
 reset_case 2

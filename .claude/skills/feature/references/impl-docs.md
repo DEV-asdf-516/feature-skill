@@ -13,6 +13,11 @@
 쓰기 직전에 Phase 0 3번(피처 worktree `conventions.md` 직접 Read·대조 — 경로는 러너 `[SKILL REFERENCE]` 줄의 `[CONVENTIONS]` 뒤)과 4번(material decision 마다 요구 출처 · 컨벤션 대조 · 실제 코드 경로 · 근거 경로)을 그 원문대로 거친다 — 이 반환에서 러너가 phase0-design.md 를 함께 가리키므로 여기에 다시 적지 않는다. 구현 계약에서 그 대조 대상은 `REQUIRED` DEC 로 정하는 구조·호출 흐름·이름과 근거(`evidence`)로 인용하는 기존 코드다. design 에 없는 제품 동작을 구현 계약에서 새로 추가하지 않는다.
 수용 검사(관계·구조·소유·근거·placeholder, 설정했으면 프로젝트 preflight)에 걸리면 `CONTRACT_DRAFT_INVALID` 로 돌아온다 — 진단의 규칙 코드·pointer·ID·path·units 대로 고친다. 재실행 전에 `--contract-impact` 로 같은 검사 결과와 unit 영향을 모델 0회로 볼 수 있다. 자연어 값은 Concise English, 코드 인용·사용자 원문은 원문 그대로다.
 
+검사는 형식(`SHAPE_SCHEMA`) 오류가 있으면 거기서 멈추므로 아래는 처음부터 맞춘다. 전체 정의는 `<skill_dir>/schemas/feature-contract.schema.json` 이다.
+- 내용이 없어도 빈 배열로 적는 필수 필드: `request.amendments`, IMP 의 `symbols`·`evidence`, DEC 의 `evidence`, `control_flow` 를 쓴 DEC 의 `forbidden`, AMD 의 `supersedes`·`adds`·`affected_subjects`·`excluded_subjects`.
+- DES `kind`: BEHAVIOR · API · DATA · ERROR · CONCURRENCY · SECURITY · INVARIANT. AC `mode`: AUTOMATED · MANUAL. `evidence.kind`: FACT · PRECEDENT. symbol `action`: ADD · MODIFY · REMOVE · USE. `reuse.choice`: REUSE · EXTEND · NEW.
+- DEC `mode`: REQUIRED(이때 `change_refs` 필수) · DELEGATED. DEC `category`: EXTERNAL_BEHAVIOR · API_CONTRACT · PERSISTENCE · RESPONSIBILITY_PLACEMENT · REUSE · SECURITY · CONCURRENCY · TRANSACTION_LOCK · EXECUTION_MODEL · ERROR_SEMANTICS · IO_COST · ABSTRACTION · CONTROL_FLOW · USER_OR_CONVENTION · LOCAL_EXPRESSION.
+
 설계 단계에서 연 근거는 다시 탐색하지 않는다: design 절을 쓸 때 열어 둔 `evidence`(path·줄 범위)는 그 뒤 그 경로가 바뀌지 않았으면(`git status`·`git diff -- <경로>` 로 확인한다 — 설계와 구현 계약 사이에는 워커가 돌지 않는다) 같은 사실을 다시 탐색하지 않고 그 범위만 다시 열어 대조한다. 바뀌었거나 범위가 불명확하면 다시 탐색한다. 이것은 오케스트레이터의 탐색 재사용일 뿐이다 — 검증자의 독립 대조를 대신하지 않고, 별도 증거 장부를 만들지 않는다.
 
 1. **`implementation` 절 — 무엇을** 구현하는가(도메인 지식)를 **material implementation contract** 수준으로 확정한다. 계획서가 아니지만 코드 blueprint 도 아니다 — 워커가 제품·아키텍처·책임 경계·재사용 관계·비용 특성을 새로 선택하지 않을 만큼만 구체화한다.
@@ -22,6 +27,7 @@
 2. **변경 범위 — IMP 의 `changes`.** 이번 피처가 변경·생성하는 **정확한 경로**와 그 경로에 하는 파일 연산 `operation` 을 IMP 마다 적는다. 러너가 워커 진입 때 정본에서 실행 projection `feature-scope.json`(모든 changes 의 합집합)과 `implementation-units.json`(unit 별 scope)을 만들고 `feature-scope.lock.json`·`implementation-units.lock.json` 으로 확정한다 — 두 파일은 작성 대상이 아니다.
    - `CREATE`: 지금 없는 경로. `NEW_FILE_ROOT` 는 이것만 받는다(`CHANGE_OPERATION_KIND`).
    - `MODIFY`: 지금 있는 파일, 또는 같은 unit·앞 unit 의 `CREATE` 가 만드는 파일. 함수·분기를 없애는 것은 그 파일의 `MODIFY` 이고 symbol 의 `REMOVE` 로 적는다.
+   - **바뀌는 동작을 단언하는 기존 테스트도 범위다.** 바꾸는 symbol·문구·상수·목록·개수를 테스트 디렉터리에서 검색해, 결과가 달라질 테스트와 고정값 파일을 그 동작을 바꾸는 unit 의 `changes` 에 `MODIFY` 로 적는다. 등록·export·문서 목록처럼 개수를 세는 검사도 같다. 빠지면 워커는 범위 밖 테스트를 고칠 수 없어 `DOC_GAP` 으로 멈추고, 답·범위 확장·재개를 한 번씩 더 거친다.
    - `DELETE`: 항상 거부된다(`CHANGE_DELETE_DENIED`) — 아래 "파일 삭제가 필요할 때".
    "지금"은 워커 진입 기준선 tree(진입 전이면 현재 작업 트리)다. gitignore 된 파일은 없는 것으로 본다. 어긋나면 `CHANGE_OPERATION_MISMATCH` 다.
    이 계약의 `request.sources` 가 `path` 로 가리키는 파일은 `changes` 에 넣지 않는다(`CHANGE_REQUEST_SOURCE`). 출처 파일의 내용은 합의 지문에 들어가므로, 고치면 설계·구현 합의가 무효가 된다. 요구를 이 피처가 바꾸지 않는 별도 문서에 두고 그 문서를 출처로 쓰거나, 그 수정을 finalize 뒤로 미룬다. 워커 gap 의 범위 확장도 같은 이유로 그 경로를 거부한다.
@@ -73,6 +79,8 @@
 4. **`units` 절** — 위 두 절이 확정된 **뒤에** 그 구현 범위를 워커가 소화할 수 있는 **기능 단위(implementation unit)** 로 자른 실행 계획. impl 합의의 입력이라 impl PASS 지문에 포함되며, 바꾸면 impl 재합의를 거친다. unit 은 새 설계 판단이 아니다 — design·implementation·approach 절이 계속 source of truth 이고 unit 은 "이번 워커 호출이 그중 어느 계약을 구현하는가"만 정한다.
    unit 마다 `id`(순번 prefix + kebab, 유일, 배열 순서대로 증가)·`title`·`goal`·`implementation_refs`(그 unit 이 소유하는 IMP — IMP 하나는 unit 하나만 소유)·`test_refs`·필요하면 `dependency_refs`(소유하지 않지만 의존하는 DES·DEC 등)·`targeted_test` 를 적는다.
    - **targeted test 는 셸 문자열이 아니라 argv 다.** `{argv:[…], cwd:"WORKTREE_ROOT", env_policy:"PROJECT_ISOLATED", timeout_sec?}` — 셸 해석 없이 실행되고(공백·`;` 가 든 인자도 그대로), 하네스 내부 변수(`FEATURE_PROJECT_ROOT` 등)는 테스트 프로세스에 보이지 않으며 PATH 는 보인다. `argv[0]` 이 worktree 안 경로면 unit 진입 때 실행 가능한 파일이어야 하고(아니면 `UNIT_TEST_COMMAND_INVALID`), 자기 unit 의 changes 가 만드는 경로를 `argv[0]` 으로 쓰면 수용·게이트에서 거부된다.
+   - **targeted test 로 무엇을 고르는가.** 이 unit 의 동작을 증명하고 다음 unit 이 그 위에서 진행할 수 있는 작업만 고른다. 앞 unit 의 목록을 그대로 복사하지 않는다. 앞 unit 의 테스트를 다시 고르는 때는 이 unit 이 그 테스트가 보는 코드·공용 fixture·설정·정책을 바꾸거나, 영향이 없다고 설명할 수 없을 때다(모르면 고른다. 이름이나 경로가 다르다는 것만으로 빼지 않는다). 뺀 테스트는 최종 `TEST_CMD` 가 돈다.
+     선택자는 실행기가 받는 정확한 이름으로 적는다. 부분 이름·패턴은 뜻밖의 테스트를 고르거나, 틀린 것이 워커가 끝난 뒤에야 드러난다. 격리·시간 한도·환경이 같은 선택은 한 번의 호출에 합친다. 실행기에 실행 없이 계획만 내는 옵션이 있으면 초안을 쓰기 전에 그것으로 확인하고, `CONTRACT_PREFLIGHT_CMD` 가 선택을 검사하는 프로젝트면 수용 때 같은 검사를 받는다.
    - **분할 규칙.** unit 은 하나의 완결된 사용자/도메인 동작 또는 강하게 결합된 동작 묶음이다(접수+담당자 지정 / 환불 요청+상태 조회 / 환불 승인·반려·취소 …). Repository → Service → Controller 같은 레이어·파일·클래스 종류 기준 분할은 금지. 한 unit 이 끝나면 그 동작의 targeted test 가 가능해야 하고, 뒤 unit 은 앞 unit 이 만든 실제 코드를 쓸 수 있으며, 같은 파일을 여러 unit 이 순차 수정해도 된다.
      Jira subtask 와 1:1 로 강제하지 않는다. 한 워커가 여러 독립 기능을 동시에 구현해야 하면 너무 큰 것이고, 메서드·파일 하나 수준이면 너무 작다. **독립 화면·독립 기능이 여럿 한 unit 에 몰리면 응집도 기준으로 나눈다** — 서로 다른 화면(또는 서로 다른 진입점·사용자 동작)이 한 unit 에 들어 있고 각각 따로 targeted test 가 가능하면 그것은 unit 둘 이상이다(71파일·8화면이 한 unit 이었던 사례가 워커 턴 하나로 소화되지 않았다).
      파일 수의 고정 임계치나 추가 검증 Agent 는 두지 않으며, 반대로 한 동작을 여러 unit 으로 잘게 쪼개 CLI 호출 수만 늘리지도 않는다. 모든 unit 의 합집합은 implementation 절의 IMP 를 빠짐없이 덮고 unit 간 중복 소유가 없어야 한다(수용 검사기가 미소유·중복 소유 IMP 를 거부한다). 순서는 선행 동작이 먼저 오도록 정한다(배열 순서 = 실행 순서).

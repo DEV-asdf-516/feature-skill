@@ -68,6 +68,8 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 위험도 판정 + 그 위험도의
 
 명령 계약은 프로젝트 빠른 검사와 같다(worktree 루트 실행, exit 0 정상 / 1 위반 + 진단 출력 / 그 외·타임아웃 실행 오류, 읽기 전용, 성공 캐시 없음). 검사 도구와 규칙은 프로젝트가 소유한다. 스킬에는 언어·프레임워크 규칙이 없다.
 
+**환경 실패의 구분**: 테스트가 일반 실패 코드로 끝나도 로그에 `TEST_ENV_FAILURE_PATTERN`(확장 정규식, 기본값은 외부에서 멈춘 Gradle 데몬과 Docker 없음)이 있으면 코드 실패로 세지 않는다. 수정 턴과 한도 차감 없이 `UNIT_TEST_INCONCLUSIVE`·`VERIFY_INCONCLUSIVE` 로 멈춘다. 빈 값이면 이 판정을 하지 않는다.
+
 **테스트 실행 한도**: unit targeted test 는 `TARGETED_TEST_TIMEOUT_SEC`(초, 기본 1800), 최종 verify 는 `VERIFY_TIMEOUT_SEC`(초, 기본 3600, TEST_CMD+LINT_CMD 합산) 안에서 자기 프로세스 그룹으로 돈다(환경 변수 우선, 양의 정수가 아니면 `ENV_ERROR`, 계약 지문 비포함). 한도를 넘기면 러너가 그룹을 끝내고 `TIMEOUT` 으로 본다.
 
 테스트 명령의 종료 코드 계약: 124 = 하위 실행기의 시간 초과 → `UNIT_TEST_TIMEOUT`/`VERIFY_TIMEOUT`, 125 = 실행기가 결과를 확정하지 못함·129 이상 = 신호 종료 → `UNIT_TEST_INCONCLUSIVE`/`VERIFY_INCONCLUSIVE`. 모두 수정 턴 없이 `NEED_USER` 로 멈추고, 0 은 통과, 그 밖의 코드는 기존 수정 루프다. 기준선·최종 verify 의 `TEST_CMD`·`LINT_CMD` 는 `bash -o pipefail -c` 로 돈다. `false | tail -1` 은 실패(exit 1)이고, 필터가 먼저 끝나 앞 단계가 SIGPIPE 로 끝난 `yes | head -1` 은 신호 종료(141)라 검사 불가다.

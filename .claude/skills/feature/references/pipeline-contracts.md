@@ -305,10 +305,10 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 
 `CONTRACT_PREFLIGHT_CMD` 는 구현 **계약**을 검사하는 프로젝트 명령이다. 하네스가 알 수 없는 것(생성 파일이 활성 검사마다 어떻게 처리되는지, 가정한 API·타입이 실제와 맞는지 등)을 프로젝트가 필요한 만큼만 검사한다. 하네스는 아래 봉투만 해석하고 언어·라이브러리·린터 규칙을 갖지 않으며, 어떤 파일도 스스로 검사에서 제외하지 않는다.
 
-- **언제.** stage IMPL 후보(오케스트레이터 초안·디자이너 candidate)가 구조·소유권 검사를 모두 통과한 뒤, 수용 직전에 한 번. 워커 진입 게이트·unit 검사·리뷰·최종 검증에서는 돌지 않는다. `--contract-impact` 는 실행하지 않고 `NOT RUN`(미설정이면 `SKIPPED`)으로 보인다.
+- **언제.** stage IMPL 후보(오케스트레이터 초안·디자이너 candidate)가 구조·소유권 검사를 모두 통과한 뒤, 수용 직전에 한 번. 워커 진입 게이트·unit 검사·리뷰·최종 검증에서는 돌지 않는다. 예외는 수용 때 `record_id` 가 unit id 인 항목이 `UNKNOWN` 이던 unit 하나다. 앞 unit 이 끝난 뒤 그 unit 의 첫 워커 호출 전에 한 번 더 돌고, 그 unit 의 `FAIL` 이면 `UNIT_TEST_COMMAND_INVALID` 로 멈춘다(그 unit 이 스스로 만들 것이라 여전히 `UNKNOWN` 이면 진행한다). `--contract-impact` 는 실행하지 않고 `NOT RUN`(미설정이면 `SKIPPED`)으로 보인다.
 - **검사할 수 있는 것(예).** 필수 경로(만들거나 바꾸는 요소의 등록·연결·테스트 파일이 같은 unit 이나 앞 unit 의 changes 에 있는지)와 대상 환경 전제(계약이 기대는 쿼리 계획·제약·fixture 가 실제 대상 환경과 입력에서 성립하는지). 하네스는 이런 규칙을 갖지 않는다 — 프로젝트가 필요한 만큼만 넣는다.
 - **재사용 없음.** 수용할 때마다 다시 실행한다. 명령이 읽는 gitignore 된 의존성과 외부 도구 버전은 지문에 담을 수 없어서, 추적되는 입력이 같아도 직전 통과를 다시 쓰지 않는다.
-- **입력.** worktree 루트에서 실행하고 환경 변수를 준다: `CONTRACT_PREFLIGHT_CONTRACT`(후보 계약 canonical JSON) · `CONTRACT_PREFLIGHT_BASE_TREE`(`operation` 판정의 기준 git tree) · `CONTRACT_PREFLIGHT_PLAN`(계약 작성 계획) · `CONTRACT_PREFLIGHT_ROOT` · `CONTRACT_PREFLIGHT_RESULT`(결과를 쓸 경로).
+- **입력.** worktree 루트에서 실행하고 환경 변수를 준다: `CONTRACT_PREFLIGHT_CONTRACT`(후보 계약 canonical JSON) · `CONTRACT_PREFLIGHT_BASE_TREE`(`operation` 판정의 기준 git tree) · `CONTRACT_PREFLIGHT_PLAN`(계약 작성 계획) · `CONTRACT_PREFLIGHT_ROOT` · `CONTRACT_PREFLIGHT_RESULT`(결과를 쓸 경로) · `CONTRACT_PREFLIGHT_UNIT`(unit 진입 재확인에서만 — 그 unit id).
 - **결과.** `{"version":1,"items":[{"status":"PASS|FAIL|UNKNOWN","code":"…","message":"…","record_id":"DEC-003","path":"src/x","check":"FAST_CHECK_CMD"}]}`. `record_id`·`path`·`check` 는 선택이고, FAIL·UNKNOWN 항목은 `record_id` 나 `path` 가 있어야 한다. `items` 는 비어도 된다.
 - **읽기 전용.** 제한 시간은 `CONTRACT_PREFLIGHT_TIMEOUT_SEC`. 실행 전후의 작업 트리와 index 를 비교하며, 바뀌어도 원복하지 않고 이전 내용으로 돌아오기 전에는 다시 실행하지 않는다. 임시 산출물은 작업 트리 밖에 둔다.
 
@@ -320,7 +320,7 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 | `VIOLATION` | exit 1, 유효한 결과, FAIL 1개 이상 | 후보 거부. FAIL 마다 `CONTRACT_PREFLIGHT_VIOLATION` 진단(초안이면 `CONTRACT_DRAFT_INVALID`, candidate 면 `DESIGNER_CANDIDATE_REJECTED`) |
 | `ERROR` | 그 밖의 전부: 결과 없음·형식 오류, 종료 코드와 모순, 다른 종료 코드, 실행 불가, 타임아웃, 작업 트리·index 변경 | `CONTRACT_PREFLIGHT_ERROR` 로 멈춘다. 수용하지 않는다(`references/exit-states-resume.md` 의 그 절) |
 
-기록은 `.agent-work/contract-preflight/`(`check-NNNN.log`·`last.json`)에 있다.
+기록은 `.agent-work/contract-preflight/`(`check-NNNN.log`·`last.json`)에 있고, 수용할 수 있다고 판정한 후보의 기록은 `accepted/<계약 sha>.json` 에도 남는다. unit 진입 재확인은 그 아래 `units/<id>/` 에 따로 남는다.
 
 ## 사용자 답 기록 입력 (`--record-decision`)
 

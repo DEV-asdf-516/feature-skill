@@ -14,25 +14,16 @@ contract_preflight_configured() { _check_cmd_set "${CONTRACT_PREFLIGHT_CMD:-}"; 
 # FAIL 항목은 차단 진단으로 diagnostics-file 에 더한다. UNKNOWN 은 통과가 아니지만 수용한다 — 항목을 로그와 기록에 남긴다.
 contract_preflight_gate() { # DESIGN|IMPL candidate.json diagnostics-file → 0 수용 가능 / 1 계약 위반 / 2 환경 오류 / 3 실행 오류(CONTRACT_GATE_DETAIL)
   [ "${CONTRACT_PREFLIGHT_PREVIEW:-0}" != 1 ] || return 0
-  local candidate="$2" dir root base plan_fp sha rc=0
+  local rc=0
   if [ "$1" != IMPL ] || ! contract_preflight_configured; then
     echo "[$(date '+%F %T')] [contract-preflight] 생략(SKIPPED): $(if contract_preflight_configured; then echo "stage $1 계약"; else echo "CONTRACT_PREFLIGHT_CMD 미설정"; fi) — 실행하지 않았다(통과로 집계하지 않음)"
     return 0
   fi
-  if ! contract_plan_prepare; then
-    CONTRACT_GATE_DETAIL="PLAN_UNAVAILABLE: 계약 작성 계획을 만들 수 없어 명령을 실행하지 않았다 — $CHECK_PLAN_ERROR"
-    return 3
-  fi
-  plan_fp="$(jq -r '.fingerprint' "$CONTRACT_PLAN_FILE")" && base="$(contract_operations_tree)" && root="$(pwd -P)" \
-    && mkdir -p "$CONTRACT_PREFLIGHT_DIR" && dir="$root/$CONTRACT_PREFLIGHT_DIR" && sha="$(contract_file_sha "$candidate")" \
-    && cp "$candidate" "$dir/candidate.json.tmp" && mv "$dir/candidate.json.tmp" "$dir/candidate.json" || return 2
-  PC_NAME=contract-preflight; PC_VAR=CONTRACT_PREFLIGHT; PC_CMD="$CONTRACT_PREFLIGHT_CMD"; PC_TIMEOUT="${CONTRACT_PREFLIGHT_TIMEOUT_SEC:-120}"; PC_DIR="$CONTRACT_PREFLIGHT_DIR"
-  PC_BASE=""; PC_SCOPE=""; PC_RESULT_ENV=1; PC_POST=_contract_preflight_post; PC_RESTORE_GUARD=all
-  PC_ENV=("CONTRACT_PREFLIGHT_CONTRACT=$dir/candidate.json" "CONTRACT_PREFLIGHT_BASE_TREE=$base" "CONTRACT_PREFLIGHT_PLAN=$root/$CONTRACT_PLAN_FILE")
-  PC_EXTRA="$(jq -nc --arg c "$sha" --arg b "$base" --arg p "$plan_fp" '{candidate_sha256:$c, base_tree:$b, plan_fingerprint:$p}')" || return 2
+  _contract_preflight_profile "$2" "$CONTRACT_PREFLIGHT_DIR" || return
   project_check_run "contract-accept" || rc=$?
   case "$rc" in
-    0|50) jq -r '.items[] | select(.status == "UNKNOWN") | "  | UNKNOWN \(.code) [\([.record_id, .path, .check] | map(select(. != null)) | join(" · "))]: \(.message)"' "$CONTRACT_PREFLIGHT_DIR/last.json" || return 2;;
+    0|50) mkdir -p "$CONTRACT_PREFLIGHT_DIR/accepted" && cp "$CONTRACT_PREFLIGHT_DIR/last.json" "$CONTRACT_PREFLIGHT_DIR/accepted/$(jq -r .candidate_sha256 "$CONTRACT_PREFLIGHT_DIR/last.json").json" || return 2
+          jq -r '.items[] | select(.status == "UNKNOWN") | "  | UNKNOWN \(.code) [\([.record_id, .path, .check] | map(select(. != null)) | join(" · "))]: \(.message)"' "$CONTRACT_PREFLIGHT_DIR/last.json" || return 2;;
     20) jq -c '.items[] | select(.status == "FAIL")
           | {rule:"CONTRACT_PREFLIGHT_VIOLATION", pointer:""} + (if .record_id then {id:.record_id} else {} end) + {message:"\(.code): \(.message)"}
             + (if .path then {path:.path} else {} end) + (if .check then {check:.check} else {} end)' "$CHECK_RECORD" >> "$3" || return 2
@@ -40,6 +31,47 @@ contract_preflight_gate() { # DESIGN|IMPL candidate.json diagnostics-file → 0 
     30) CONTRACT_GATE_DETAIL="$CHECK_KIND: $CHECK_DETAIL (로그 $CHECK_LOG, 기록 $CHECK_RECORD)"; return 3;;
     *) return 2;;
   esac
+}
+
+_contract_preflight_profile() { # candidate.json 기록-디렉터리 [추가 환경 변수…] → 엔진 프로필(PC_*). 0 / 2 환경 오류 / 3 계약 작성 계획 없음(CONTRACT_GATE_DETAIL)
+  local candidate="$1" rel="$2" dir root base plan_fp sha; shift 2
+  if ! contract_plan_prepare; then
+    CONTRACT_GATE_DETAIL="PLAN_UNAVAILABLE: 계약 작성 계획을 만들 수 없어 명령을 실행하지 않았다 — $CHECK_PLAN_ERROR"
+    return 3
+  fi
+  plan_fp="$(jq -r '.fingerprint' "$CONTRACT_PLAN_FILE")" && base="$(contract_operations_tree)" && root="$(pwd -P)" \
+    && mkdir -p "$rel" && dir="$root/$rel" && sha="$(contract_file_sha "$candidate")" \
+    && cp "$candidate" "$dir/candidate.json.tmp" && mv "$dir/candidate.json.tmp" "$dir/candidate.json" || return 2
+  PC_NAME=contract-preflight; PC_VAR=CONTRACT_PREFLIGHT; PC_CMD="$CONTRACT_PREFLIGHT_CMD"; PC_TIMEOUT="${CONTRACT_PREFLIGHT_TIMEOUT_SEC:-120}"; PC_DIR="$rel"
+  PC_BASE=""; PC_SCOPE=""; PC_RESULT_ENV=1; PC_POST=_contract_preflight_post; PC_RESTORE_GUARD=all
+  PC_ENV=("CONTRACT_PREFLIGHT_CONTRACT=$dir/candidate.json" "CONTRACT_PREFLIGHT_BASE_TREE=$base" "CONTRACT_PREFLIGHT_PLAN=$root/$CONTRACT_PLAN_FILE" "$@")
+  PC_EXTRA="$(jq -nc --arg c "$sha" --arg b "$base" --arg p "$plan_fp" '{candidate_sha256:$c, base_tree:$b, plan_fingerprint:$p}')" || return 2
+}
+
+# unit 진입 재확인: 수용 때 이 unit 을 판정하지 못했으면(UNKNOWN — 앞 unit 이 만들 파일에 달린 선택), 앞 unit 이 끝난 지금의 작업 트리에서 첫 워커 호출 전에 다시 본다.
+# 정본의 수용 기록에 이 unit 의 UNKNOWN 이 없으면 실행하지 않는다. 판정은 record_id 가 이 unit 인 항목만 쓰고, 수용 기록은 바꾸지 않는다(기록은 units/<id> 아래 따로).
+contract_preflight_unit_recheck() { # unit-id → 0 진행 / 1 계약 위반 / 2 환경 오류 / 3 실행 오류(CONTRACT_GATE_DETAIL)
+  local id="$1" accepted sha fails rc=0
+  contract_preflight_configured || return 0
+  sha="$(contract_file_sha "$CONTRACT_FILE")" || return 2
+  accepted="$CONTRACT_PREFLIGHT_DIR/accepted/$sha.json"   # last.json 은 그 뒤에 거부된 후보가 덮을 수 있다
+  if [ ! -f "$accepted" ]; then
+    echo "[$(date '+%F %T')] [contract-preflight] unit $id 진입 재확인 생략: 지금 정본을 수용할 때의 기록이 없다(CONTRACT_PREFLIGHT_CMD 를 설정하기 전에 수용한 계약)"
+    return 0
+  fi
+  jq -e --arg u "$id" 'any(.items[]?; .status == "UNKNOWN" and .record_id == $u)' "$accepted" > /dev/null || return 0
+  _contract_preflight_profile "$CONTRACT_FILE" "$CONTRACT_PREFLIGHT_DIR/units/$id" "CONTRACT_PREFLIGHT_UNIT=$id" || return
+  project_check_run "unit $id entry" || rc=$?
+  case "$rc" in
+    0|20|50) ;;
+    30) CONTRACT_GATE_DETAIL="$CHECK_KIND: $CHECK_DETAIL (로그 $CHECK_LOG, 기록 $CHECK_RECORD)"; return 3;;
+    *) return 2;;
+  esac
+  jq -r --arg u "$id" '.items[] | select(.status == "UNKNOWN" and .record_id == $u) | "  | UNKNOWN \(.code): \(.message)"' "$CHECK_RECORD" || return 2
+  fails="$(jq -r --arg u "$id" '[.items[] | select(.status == "FAIL" and .record_id == $u) | "\(.code): \(.message)"] | join(" / ")' "$CHECK_RECORD")" || return 2
+  [ -n "$fails" ] || return 0
+  CONTRACT_GATE_DETAIL="$fails (기록 $CHECK_RECORD)"
+  return 1
 }
 
 # 결과 봉투 해석(엔진의 기본 판정 뒤, 기록 전). 엔진이 실행 오류로 본 것(읽기 전용 위반·타임아웃·그 밖의 종료 코드)은 봉투가 무엇이라 하든 그대로다.

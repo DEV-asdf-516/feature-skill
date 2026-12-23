@@ -46,6 +46,7 @@ cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/
 CFG="$TMP/repo/.claude/skills/feature/config.sh"
 RUNTIME_LIB="$TMP/repo/.claude/skills/feature/scripts/lib/runtime.sh"
 sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s|^TEST_CMD=.*|TEST_CMD=\"$TMP/bin/full-test\"|; s|^LINT_CMD=.*|LINT_CMD=\"$TMP/bin/full-lint\"|" "$CFG" && rm -f "$CFG.bak"
+config_fixture_set "$CFG" TEST_ENV_FAILURE_PATTERN "$(sed -n 's/^TEST_ENV_FAILURE_PATTERN="\([^"]*\)".*/\1/p' "$SKILL_SRC/config.sh")"
 grep -q '^TARGETED_TEST_TIMEOUT_SEC="${TARGETED_TEST_TIMEOUT_SEC:-1800}"' "$CFG" || fail "픽스처: 소스 config.sh 에 TARGETED_TEST_TIMEOUT_SEC 템플릿 줄이 없음"
 cd "$TMP/repo" || exit 1
 git init -q
@@ -87,6 +88,7 @@ case "\$mode" in
   exit124) exit 124;;
   exit125) exit 125;;
   notfound) exec feature-smoke-missing-tool --run;;
+  daemon-stop) echo "Gradle build daemon has been stopped: stop command received"; exit 1;;
   selfkill) kill -KILL \$\$;;
   term-exit0) trap 'exit 0' TERM; sleep 600 & wait \$!;;
   nested124) SMOKE_TIMEOUT_SEC=1 exec bash "$TMP/nested-hang/tests/run-smokes.sh";;
@@ -252,6 +254,13 @@ stopped_at_test T3b UNIT_TEST_INCONCLUSIVE exit_127
 [ "$(hist_last .exit_code)" = 127 ] && [ "$(hist_last .status)" = INCONCLUSIVE ] || fail "T3b: 실행 기록 불일치: $(tail -1 .agent-work/units/01-a/targeted-test.history.jsonl)"
 pass "T3b: 도구 미설치(exit 127) → UNIT_TEST_INCONCLUSIVE(exit_127), 수정 턴·한도 차감 없음"
 
+# ===== T3c: 도구 실행 환경이 끊긴 흔적이 로그에 있는 exit 1 → 코드 실패가 아니다 =====
+reset_tree; tmode daemon-stop
+rc="$(run_runner)"
+stopped_at_test T3c UNIT_TEST_INCONCLUSIVE "environment(Gradle build daemon has been stopped: stop command received)"
+jq -r .detail .agent-work/run-state.json | grep -q 'Gradle build daemon has been stopped' || fail "T3c: 중단 사유에 로그의 마지막 줄이 없음"
+pass "T3c: Gradle 데몬이 밖에서 멈춘 exit 1 → UNIT_TEST_INCONCLUSIVE(environment), 수정 턴·한도 차감 없음"
+
 # ===== T4: 신호 종료 → UNIT_TEST_INCONCLUSIVE·signal =====
 reset_tree; tmode selfkill
 rc="$(run_runner)"
@@ -365,6 +374,7 @@ rc="$(CLAUDE_PID=4242 run_runner)"
 grep -q '^injected' .agent-work/units/01-a/targeted-test.log && fail "A1: argv 가 셸로 재해석됨"
 grep -qE '^(FEATURE_PROJECT_ROOT|CLAUDE_PID|FEATURE_LIVE_TEE|CONTRACT_FEATURE_ID)=' "$MOCK_STATE/test-env" && fail "A1: 하네스 내부 변수가 테스트 환경에 남음: $(grep -E '^(FEATURE_PROJECT_ROOT|CLAUDE_PID|FEATURE_LIVE_TEE|CONTRACT_FEATURE_ID)=' "$MOCK_STATE/test-env")"
 grep -q '^PATH=' "$MOCK_STATE/test-env" || fail "A1: 테스트 환경에 PATH 가 없음"
+grep -qx 'FEATURE_TEST_RUN=runner:.agent-work/units/01-a/targeted-test-01.log' "$MOCK_STATE/test-env" || fail "A1: 테스트를 부른 쪽(러너·로그 경로)이 전달되지 않음: $(grep '^FEATURE_TEST_RUN=' "$MOCK_STATE/test-env")"
 jq -e --arg p "$TMP/bin/test-01" '.argv == ["bash", $p, "--marker", "a b; echo injected"]' <<< "$(tail -1 .agent-work/units/01-a/targeted-test.history.jsonl)" >/dev/null \
   || fail "A1: 실행 기록의 argv 표기가 argv JSON 이 아님: $(tail -1 .agent-work/units/01-a/targeted-test.history.jsonl)"
 pass "A1: 공백·; 인자 그대로 전달(스크립트의 \$2), FEATURE_PROJECT_ROOT·CLAUDE_PID 등 제거·PATH 유지, history argv JSON"
@@ -377,6 +387,20 @@ rc="$(run_runner)"
 [ -z "$(seq_all)" ] || fail "A2: 워커·테스트가 호출됨: $(seq_all)"
 [ "$(jq -r '.test_retries' .agent-work/run-state.json)" = 0 ] || fail "A2: test_retries 가 바뀜"
 pass "A2: PATH 에 없는 argv[0] → UNIT_TEST_COMMAND_INVALID(워커 0회, test_retries 불변)"
+
+# ===== A2b: PATH 에 없는 이름이 worktree 루트의 실행 파일이면 그 파일을 실행한다(gradlew). 실행 권한이 없으면 고칠 argv 를 알려 준다 =====
+printf '#!/bin/sh\nexec bash "%s"\n' "$TMP/bin/test-01" > feature-smoke-gradlew && chmod +x feature-smoke-gradlew
+git add feature-smoke-gradlew && git -c user.email=smoke@test -c user.name=smoke commit -qm wrapper || fail "A2b: 픽스처 커밋 실패"
+reset_tree
+contract_set '.units[0].targeted_test.argv = ["feature-smoke-gradlew"]'; fake_pass impl
+rc="$(run_runner)"
+[ "$rc" -eq 0 ] && [ "$(status)" = DONE ] && [ "$(seq_all)" = "worker|test-01|reviewer|full-test|full-lint" ] || fail "A2b: worktree 루트의 실행 파일로 돌지 않음(exit $rc, $(status)/$(reason), $(seq_all))"
+grep -q "worktree 루트의 실행 파일 ./feature-smoke-gradlew 를 실행한다" "$TMP/run.log" || fail "A2b: 바꿔 실행한 사실이 로그에 없음"
+chmod -x feature-smoke-gradlew; git -c user.email=smoke@test -c user.name=smoke commit -qam "drop exec bit" || fail "A2b: 권한 픽스처 커밋 실패"
+reset_tree
+rc="$(run_runner)"
+[ "$rc" -eq 2 ] && [ "$(reason)" = UNIT_TEST_COMMAND_INVALID ] && [ -z "$(seq_all)" ] && grep -qF '["sh","feature-smoke-gradlew"' "$TMP/run.log" || fail "A2b: 실행 권한 없는 파일의 안내가 다름(exit $rc, $(reason), $(seq_all))"
+pass "A2b: worktree 루트의 실행 파일은 ./이름 으로 실행, 실행 권한이 없으면 워커 0회로 멈추고 고칠 argv 를 알려 준다"
 
 # ===== A3: 앞 unit 이 만들기로 한 '/' 포함 argv[0] 을 앞 unit 의 워커가 만들지 않았다 → 뒤 unit 진입에서 UNIT_TEST_COMMAND_INVALID =====
 reset_tree

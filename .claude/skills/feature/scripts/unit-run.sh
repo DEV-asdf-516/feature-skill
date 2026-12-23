@@ -127,13 +127,20 @@ unit_verify_last_n() { # unit-dir
 # worker-contract.json 은 쓰지 않는다 — 워커가 마지막으로 받은 계약 기록이다. 실패·위반이면 표식만 소비하고 워커 재실행 의무(worker-rerun-owed.json)를 남긴다:
 # 다음 호출은 기존 사슬·안전 정지를 지난 뒤 변경 계약 diff 를 받은 워커 턴이고, 의무가 남아 있는 동안 test-only 재개를 고르지 않는다(마지막 워커 지문이 다시 맞아도).
 # 시간 초과·판정 불가는 기존 정지 그대로다(표식 유지 — 재실행이 재검증부터 다시 한다). 반환: 0 통과(완료 유지) / 1 종전 경로로
+# 계약은 './gradlew' 를 canonical 경로가 아니라고 거부하고 'gradlew' 만 받는다. 그 이름은 PATH 명령이 먼저이고, 없으면 worktree 루트의 실행 파일이다. 실행할 값은 UNIT_TEST_ARGV0 에 남긴다.
 unit_test_command_require() { # unit-id argv[0]
   local id="$1" argv0="$2"
+  UNIT_TEST_ARGV0="$argv0"
   case "$argv0" in
     */*) { reference_path_inside "$argv0" >/dev/null && [ -f "$argv0" ] && [ -x "$argv0" ]; } \
            || stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('$argv0')가 worktree 안의 실행 가능한 일반 파일이 아니다(없음·실행 권한 없음·worktree 밖) — 앞 unit 이 만들기로 한 파일이면 그 unit 이 만들지 않았다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=${TEST_RETRIES:-0}). 계약의 targeted_test 나 앞 unit 의 구현을 사용자가 확인한 뒤 재실행";;
-    *) command -v "$argv0" >/dev/null 2>&1 \
-         || stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('$argv0')을 PATH 에서 찾을 수 없다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=${TEST_RETRIES:-0}). 명령을 설치하거나 계약의 targeted_test 를 고친 뒤 재실행";;
+    *) if command -v "$argv0" >/dev/null 2>&1; then return 0; fi
+       if reference_path_inside "$argv0" >/dev/null && [ -f "$argv0" ] && [ -x "$argv0" ]; then
+         UNIT_TEST_ARGV0="./$argv0"
+         log "unit $id: targeted test argv[0]('$argv0')이 PATH 에 없다 — worktree 루트의 실행 파일 ./$argv0 를 실행한다"
+         return 0
+       fi
+       stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: targeted test argv[0]('$argv0')을 PATH 에서 찾을 수 없다. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=${TEST_RETRIES:-0}). $(if [ -f "$argv0" ]; then printf 'worktree 루트에 같은 이름의 파일이 있지만 실행 권한이 없다 — 권한을 주거나 계약의 argv 를 [\"sh\",\"%s\",…] 로 고친 뒤 재실행' "$argv0"; else printf '명령을 설치하거나 계약의 targeted_test 를 고친 뒤 재실행'; fi)";;
   esac
 }
 unit_reverify_confirmed() { # unit-id unit-dir
@@ -163,7 +170,7 @@ unit_reverify_confirmed() { # unit-id unit-dir
   fi
   while IFS= read -r -d '' test_arg; do test_argv+=("$test_arg"); done < <(unit_json "$id" | jq -j '.targeted_test.argv[] | ., "\u0000"')
   [ "${#test_argv[@]}" -gt 0 ] || env_error "unit $id: targeted_test.argv 를 읽지 못함"
-  unit_test_command_require "$id" "${test_argv[0]}"
+  unit_test_command_require "$id" "${test_argv[0]}"; test_argv[0]="$UNIT_TEST_ARGV0"
   test_cmd="$(unit_json "$id" | jq -c '.targeted_test.argv')"; test_timeout="$(unit_json "$id" | jq -r '.targeted_test.timeout_sec // empty')"
   log "unit $id: 문구 필드만 바뀐 계약을 사용자가 영향 없음으로 확정했다 — 워커·수정 턴 없이 Unit 정적 검사·targeted test 로 재검증한다"
   unit_check_run "$id" "$ud" "unit $id reverify" || check_rc=$?
@@ -184,8 +191,8 @@ unit_reverify_confirmed() { # unit-id unit-dir
   log "unit $id: 재검증 targeted test: $test_cmd (제한 ${test_limit}s)"
   for v in $TARGETED_TEST_UNSET_ENV; do unset_env+=(-u "$v"); done
   test_t0=$SECONDS
-  set +e; bounded_group_run "unit $id targeted test" "$test_limit" 10 "$test_log.timeout" "$test_log" "$PWD" env ${unset_env[@]+"${unset_env[@]}"} "${test_argv[@]}"; set -e
-  test_outcome_classify; test_rc="$BOUNDED_EXIT_CODE"
+  set +e; bounded_group_run "unit $id targeted test" "$test_limit" 10 "$test_log.timeout" "$test_log" "$PWD" env ${unset_env[@]+"${unset_env[@]}"} "FEATURE_TEST_RUN=runner:$test_log" "${test_argv[@]}"; set -e
+  test_outcome_classify "$test_log"; test_rc="$BOUNDED_EXIT_CODE"
   cp "$test_log" "$ud/targeted-test.log"
   case "$TEST_OUTCOME" in
     TIMEOUT|INCONCLUSIVE) ;;
@@ -390,7 +397,7 @@ run_unit() { # unit-id
   test_cmd="$(jq -c '.targeted_test.argv' "$unit_dir/unit.json")"; test_timeout="$(jq -r '.targeted_test.timeout_sec // empty' "$unit_dir/unit.json")"
   # 실행 전 검사: unit 진입 때 한 번, 이 unit 의 어떤 워커 호출(native 재실행 pass·새 워커 턴·수정 턴)보다 먼저 한다. argv[0] 경로는 기준선이나 앞 unit 이 만든 것이라(TEST_* 규칙) 지금 판정할 수 있다.
   # 진입 뒤 이 unit 의 워커가 스크립트를 망가뜨려 실행이 실패하는 것은 구현 결과다 — 실행 직전에 다시 보지 않고 기존 FAIL → 수정 턴으로 간다.
-  unit_test_command_require "$id" "${test_argv[0]}"
+  unit_test_command_require "$id" "${test_argv[0]}"; test_argv[0]="$UNIT_TEST_ARGV0"
   if [ -f "$unit_dir/before.tree" ] && git cat-file -e "$(cat "$unit_dir/before.tree")^{tree}" 2>/dev/null; then
     log "unit $id: 이전 시도의 시작 tree 재사용 ($(cat "$unit_dir/before.tree"))"
   else
@@ -402,6 +409,16 @@ run_unit() { # unit-id
   # 지금 작업 트리는 Agent 의 결과를 담고 있으므로 다시 재지 않는다(handoff 의 source tree 대조·'호출 중 중단' 판정이 Agent 의 변경을 오판한다).
   local np_tag=""
   ! native_worker_pending "$id" || np_tag="$(native_worker_pending_tag)"
+  if [ -z "$np_tag" ]; then
+    local recheck_rc=0
+    contract_preflight_unit_recheck "$id" || recheck_rc=$?
+    case "$recheck_rc" in
+      0) ;;
+      1) stop_need_user UNIT_TEST_COMMAND_INVALID "unit $id: 계약 수용 때 판정하지 못한 targeted test 선택을 앞 unit 이 끝난 지금 다시 확인하니 틀렸다 — $CONTRACT_GATE_DETAIL. 워커를 부르지 않았고 수정 한도도 차감하지 않았다(test_retries=${TEST_RETRIES:-0}). 앞 unit 이 만들기로 한 파일·사례를 만들지 않았으면 그 unit 을, 계약의 선택자가 틀렸으면 targeted_test 를 고친다";;
+      3) stop_need_user CONTRACT_PREFLIGHT_ERROR "unit $id: 진입 재확인에서 프로젝트 계약 preflight(CONTRACT_PREFLIGHT_CMD)를 끝까지 실행하지 못했다 — $CONTRACT_GATE_DETAIL. 계약은 그대로이고 워커를 부르지 않았다";;
+      *) env_error "unit $id: 계약 preflight 진입 재확인 실패(rc $recheck_rc)";;
+    esac
+  fi
   # 세션 전제는 워커 호출 여부와 무관하게 unit 진입 시 확정한다(이전 체계 산출물의 묵시적 마이그레이션도 여기서 막힌다)
   # 그 뒤에 native 워커의 경계 재평가: 직전 unit 완료 뒤 경계 판단 전에 중단됐으면 그 판단을 여기서 다시 한다(교체할 때만 로그).
   # 순서: 기존 세션 전제(계약 지문·저널↔원장·부모 세션 결속)를 먼저 검증 → 재평가(원장 은퇴·세대 갱신) → 같은 게이트를 다시 거친다(교체했으면 새 세대의 handoff 검증,
@@ -663,8 +680,8 @@ run_unit() { # unit-id
     for v in $TARGETED_TEST_UNSET_ENV; do unset_env+=(-u "$v"); done
     test_t0=$SECONDS
     # 자기 프로세스 그룹에서 한도 안에 실행한다(scripts/fast-check.sh bounded_group_run — 유예 10초: 안쪽 실행기가 자기 그룹을 정리할 시간보다 길다)
-    set +e; bounded_group_run "unit $id targeted test" "$test_limit" 10 "$test_log.timeout" "$test_log" "$PWD" env "${unset_env[@]}" "${test_argv[@]}"; set -e
-    test_outcome_classify; test_rc="$BOUNDED_EXIT_CODE"
+    set +e; bounded_group_run "unit $id targeted test" "$test_limit" 10 "$test_log.timeout" "$test_log" "$PWD" env "${unset_env[@]}" "FEATURE_TEST_RUN=runner:$test_log" "${test_argv[@]}"; set -e
+    test_outcome_classify "$test_log"; test_rc="$BOUNDED_EXIT_CODE"
     cp "$test_log" "$unit_dir/targeted-test.log"
     # 실행 기록(append-only 증거 — 재개 판정에 쓰지 않는다): DONE 뒤 분석(post-run-report)이 실패·재시도 횟수를 로그 추측 없이 센다
     jq -nc --arg id "$id" --argjson n "$test_n" --argjson rc "$test_rc" --arg log "$test_log" --argjson d "$((SECONDS - test_t0))" --arg now "$(date '+%FT%T%z')" \
@@ -674,6 +691,7 @@ run_unit() { # unit-id
     # 시간 초과·불명 종료는 코드 위반이 아니다 — 같은 회차의 정적 검사 위반이 있어도 수정 턴으로 보내지 않고 사용자에게 돌려준다(수정 한도 차감 없음)
     test_stop_detail="unit $id: targeted test #$test_n — 로그 $test_log, 한도 ${test_limit}s, 원인 $TEST_OUTCOME_CAUSE, exit $test_rc, 그룹 정리 $BOUNDED_GROUP_CLEANUP. 워커·수정자 호출 없음, 수정 한도 차감 없음(test_retries=$test_retries). 멈춘 원인을 확인한 뒤 같은 명령으로 재실행하면 유효한 워커 결과가 현재 tree 와 일치할 때 워커 재호출 없이 targeted test 부터 다시 돈다(한도는 TARGETED_TEST_TIMEOUT_SEC)"
     [ "$BOUNDED_GROUP_CLEANUP" != left ] || test_stop_detail="$test_stop_detail. 테스트 프로세스 그룹이 정리 뒤에도 남아 있다 — 직접 확인하라"
+    test_stop_detail="$test_stop_detail. 마지막 출력: $(test_log_tail "$test_log")"
     case "$TEST_OUTCOME" in
       TIMEOUT) stop_need_user UNIT_TEST_TIMEOUT "$test_stop_detail";;
       INCONCLUSIVE) stop_need_user UNIT_TEST_INCONCLUSIVE "$test_stop_detail";;

@@ -81,6 +81,11 @@ feature_paths_establish() { # → FEATURE_LAYOUT FEATURE_SKILL_DIR PROJECT_ROOT 
   if [ "$FEATURE_LAYOUT" = embedded ]; then
     PROJECT_ROOT="${FEATURE_PROJECT_ROOT:-$(cd "$FEATURE_SKILL_DIR/../../.." && pwd)}"
     FEATURE_CONFIG_FILE="$FEATURE_SKILL_DIR/config.sh"
+    # 스킬의 소스 저장소에서는 그 config.sh 가 배포 템플릿이다 — 저장소 자신의 검사 명령을 거기 적으면 배포본과 스모크 픽스처로 샌다
+    origin="$(cd "$FEATURE_SKILL_DIR/../../.." && pwd)" || feature_paths_fail "런타임의 저장소 루트를 열 수 없다: $FEATURE_SKILL_DIR"
+    if [ -f "$origin/rust/crates/feature-contract/Cargo.toml" ] && [ -f "$origin/.claude/feature/config.sh" ]; then
+      FEATURE_CONFIG_FILE="$origin/.claude/feature/config.sh"
+    fi
     return 0
   fi
 

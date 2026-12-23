@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================
 # 무과금 스모크 병렬 실행기 (모델 호출 0회 — 유료 회귀 *-regression.sh 는 어떤 프로파일에서도 실행하지 않는다)
-# 사용: bash tests/run-smokes.sh [-j N] [--quick | --affected [--base <ref>] | --compatibility | --full | --release] [--plan] [이름 패턴[:사례]...]
+# 사용: bash tests/run-smokes.sh [-j N] [--quick | --affected [--base <ref>] | --compatibility | --full | --release] [--plan [--json]] [이름 패턴[:사례]...]
+#       bash tests/run-smokes.sh --strict-selectors [-j N] [--plan [--json]] tests/smoke-<이름>.sh[:<사례>]...
 #   bash tests/run-smokes.sh                       전체(= --full): tests/smoke-*.sh + install-smoke.sh + validator-fixture-smoke.py, Rust 검사·빌드 전부
 #   bash tests/run-smokes.sh -j 4 native           경로에 'native' 가 들어간 파일만(합집합), 동시에 4개. 분할된 파일은 묶음 전부를 돈다
 #   bash tests/run-smokes.sh smoke-native-continuation:C13   그 사례가 든 묶음만(앞 사례와 묶인 준비·시나리오 포함)
 #   --quick 핵심 빠른 사례 / --affected 기준점 대비 바뀐 파일이 닿는 사례(확정할 수 없으면 — git·grep 조회 실패 포함 — 이유를 적고 전체로) / --compatibility 기준 JS·legacy·업그레이드 호환
 #   --release 전체 + 배포 산출물 검사 / --plan 실행하지 않고 계획(프로파일·작업·빌드 단계·제외 사유)만 출력. 자세한 규칙은 docs/testing.md.
+#   --strict-selectors 구현 계약의 targeted_test 용: 선택자마다 파일 하나로 정해져야 한다. 무매칭·모호한 축약·없는 사례·빈 사례·나뉘지 않은 파일의 사례가 하나라도 있으면
+#     모든 오류를 적고 125 로 끝난다(빌드·스모크 0회 — 코드 실패가 아니라 실행 사양 오류다). --json 은 --plan 과 함께 같은 계획을 JSON 으로 낸다.
 # 분할: 스모크 머리 주석의 "# smoke-shards: C1 | C2 C3 | …" 한 줄이 있으면 '|' 로 나뉜 묶음마다 작업 하나를 만들어 같은 동시 실행 예산(-j)으로 돌린다.
 #   묶음은 SMOKE_CASES(사례 ID)·SMOKE_CASE_LOG(끝낸 사례 기록)를 받는다(tests/case-select.sh). 기록이 묶음의 사례와 정확히 같지 않으면(누락·중복) 통과로 세지 않는다.
 #   파일의 결과 줄은 묶음이 모두 끝난 뒤에만 쓴다. 파일 한도(SMOKE_TIMEOUT_SEC)는 묶음마다 새로 주지 않는다 — 한도는 그 파일의 묶음이 하나라도 도는 시간(구간 합집합)에 건다 — 대기열 시간은 넣지 않고, 동시에 도는 묶음이 겹쳐 쓰지도 않는다.
@@ -40,29 +43,37 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 JOBS="$( (sysctl -n hw.ncpu || nproc) 2>/dev/null | head -1)"; JOBS="${JOBS:-4}"; [ "$JOBS" -le 8 ] || JOBS=8
-PROFILE=""; BASE_REF=""; PLAN_ONLY=0; patterns=()
+PROFILE=""; BASE_REF=""; PLAN_ONLY=0; PLAN_JSON=0; STRICT=0; patterns=()
 config_error() { echo "$* — 스모크를 실행하지 않는다" >&2; exit 125; }
+usage_error() { # code message — 인자 오류. --json 이면 같은 내용을 계획 JSON 의 errors 로도 낸다(파일을 읽지 못한 실행 오류와 구분된다)
+  [ "$PLAN_JSON" = 0 ] || jq -nc --arg c "$1" --arg m "$2" '{version:1, jobs:[], errors:[{selector:null, code:$c, message:$m, candidates:[]}]}'
+  config_error "$2"
+}
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -j) [ "$#" -ge 2 ] || config_error "-j 뒤에 동시 실행 수가 필요하다"; JOBS="$2"; shift 2;;
+    -j) [ "$#" -ge 2 ] || usage_error OPTION_INVALID "-j 뒤에 동시 실행 수가 필요하다"; JOBS="$2"; shift 2;;
     --quick|--affected|--compatibility|--full|--release)
-      [ -z "$PROFILE" ] || config_error "프로파일은 하나만 고른다: --$PROFILE, $1"; PROFILE="${1#--}"; shift;;
-    --base) [ "$#" -ge 2 ] || config_error "--base 뒤에 기준 ref 가 필요하다"; BASE_REF="$2"; shift 2;;
+      [ -z "$PROFILE" ] || usage_error OPTION_INVALID "프로파일은 하나만 고른다: --$PROFILE, $1"; PROFILE="${1#--}"; shift;;
+    --base) [ "$#" -ge 2 ] || usage_error OPTION_INVALID "--base 뒤에 기준 ref 가 필요하다"; BASE_REF="$2"; shift 2;;
     --plan) PLAN_ONLY=1; shift;;
+    --json) PLAN_JSON=1; shift;;
+    --strict-selectors) STRICT=1; shift;;
     --) shift; patterns+=("$@"); break;;
-    -*) config_error "알 수 없는 옵션: $1";;
+    -*) usage_error OPTION_INVALID "알 수 없는 옵션: $1";;
     *) patterns+=("$1"); shift;;
   esac
 done
 # 0 으로만 된 값(00 등)도 막는다 — xargs -P 0 은 동시 실행 무제한이다. 앞자리 0 은 떼어 십진수로 쓴다
-case "$JOBS" in ''|*[!0-9]*) config_error "-j 는 양의 정수여야 한다: '$JOBS'";; esac
-[ "${#JOBS}" -le 6 ] && [ "$((10#$JOBS))" -ge 1 ] || config_error "-j 는 양의 정수여야 한다: '$JOBS'"
+case "$JOBS" in ''|*[!0-9]*) usage_error OPTION_INVALID "-j 는 양의 정수여야 한다: '$JOBS'";; esac
+[ "${#JOBS}" -le 6 ] && [ "$((10#$JOBS))" -ge 1 ] || usage_error OPTION_INVALID "-j 는 양의 정수여야 한다: '$JOBS'"
 JOBS="$((10#$JOBS))"
-[ -z "$BASE_REF" ] || [ "$PROFILE" = affected ] || config_error "--base 는 --affected 와만 쓴다"
+[ -z "$BASE_REF" ] || [ "$PROFILE" = affected ] || usage_error OPTION_INVALID "--base 는 --affected 와만 쓴다"
 if [ "${#patterns[@]}" -gt 0 ]; then
-  [ -z "$PROFILE" ] || config_error "이름 패턴과 프로파일(--$PROFILE)을 함께 쓸 수 없다"
+  [ -z "$PROFILE" ] || usage_error OPTION_INVALID "이름 패턴과 프로파일(--$PROFILE)을 함께 쓸 수 없다"
   PROFILE=pattern
 fi
+[ "$PLAN_JSON" = 0 ] || [ "$PLAN_ONLY" = 1 ] || usage_error OPTION_INVALID "--json 은 --plan 과만 쓴다"
+[ "$STRICT" = 0 ] || [ "$PROFILE" = pattern ] || usage_error NO_SELECTORS "--strict-selectors 에는 선택자(tests/smoke-<이름>.sh[:<사례>])가 하나 이상 필요하다"
 REQUESTED_PROFILE="${PROFILE:-full}"; PROFILE="$REQUESTED_PROFILE"
 SMOKE_TIMEOUT_SEC="${SMOKE_TIMEOUT_SEC:-1200}"
 case "$SMOKE_TIMEOUT_SEC" in
@@ -131,6 +142,57 @@ jobs_of() { # file [case] → stdout: 작업 줄. case 가 있으면 그 사례�
   done <<< "$shards"
   [ "$hit" = 1 ] || { echo "사례 선택 실패: $1 에 사례 '$2' 가 없다(# smoke-shards: $(printf '%s\n' "$shards" | tr '\n' '|'))" >&2; return 1; }
 }
+# 엄격 선택(--strict-selectors): 선택자 → 파일 하나. 결과는 전역 STRICT_FILE·STRICT_CASE, 오류는 STRICT_ERRORS 에 "<선택자>\t<코드>\t<설명>\t<후보(공백 구분)>" 한 줄
+STRICT_ERRORS=""
+strict_error() { STRICT_ERRORS+="$1"$'\t'"$2"$'\t'"$3"$'\t'"${4:-}"$'\n'; }
+strict_with_case() { # case file... → stdout: 그 사례를 선언한 파일의 정확한 선택자(공백 구분)
+  local c="$1" f shards out=""
+  shift
+  for f in "$@"; do
+    shards="$(shards_of "$f")" || return 1
+    [[ " ${shards//$'\n'/ } " != *" $c "* ]] || out+="${out:+ }$f:$c"
+  done
+  printf '%s' "$out"
+}
+strict_resolve() { # selector → 0 정해짐 / 1 오류 기록 / 2 선언을 읽지 못함
+  local sel="$1" fp cs="" has_case=0 t near="" exact="" shards hint dup
+  case "$sel" in *$'\t'*|*$'\n'*|*'|'*) strict_error "$(printf '%q' "$sel")" INVALID "선택자에 탭·줄바꿈·'|' 를 쓸 수 없다"; return 1;; esac
+  case "$sel" in *[[:space:]]*) strict_error "$sel" INVALID "선택자에 공백을 쓸 수 없다 — 파일·사례마다 인자를 하나씩 쓴다"; return 1;; esac
+  fp="$sel"
+  case "$sel" in *:*) fp="${sel%:*}"; cs="${sel##*:}"; has_case=1;; esac
+  if [ -z "$fp" ]; then strict_error "$sel" INVALID "파일 이름이 비었다"; return 1; fi
+  while IFS= read -r t; do
+    [ "$t" != "$fp" ] && [ "${t##*/}" != "$fp" ] || exact="$t"
+    case "$t" in *"$fp"*) near+="${near:+ }$t";; esac
+  done <<< "$ALL_TESTS"
+  if [ -n "$exact" ]; then
+    dup="$(shard_errors "$exact")" || return 2
+    if [ -n "$dup" ]; then strict_error "$sel" DUPLICATE_CASE "$exact 의 # smoke-shards 에 같은 사례가 두 번 있다: ${dup//$'\n'/ }"; return 1; fi
+  fi
+  if [ -z "$exact" ]; then
+    hint="$near"
+    # shellcheck disable=SC2086 # 저장소의 스모크 경로에는 공백이 없다
+    if [ -n "$cs" ] && [ -n "$near" ]; then hint="$(strict_with_case "$cs" $near)" || return 2; fi
+    if [ -z "$near" ]; then strict_error "$sel" NO_MATCH "맞는 스모크 파일이 없다"
+    else strict_error "$sel" NOT_EXACT "파일이 하나로 정해지지 않는다 — 확장자까지 쓴 저장소 상대 경로로 적는다(이름이 겹치는 파일: $near)" "$hint"; fi
+    return 1
+  fi
+  if [ "$has_case" = 1 ]; then
+    if [ -z "$cs" ]; then strict_error "$sel" EMPTY_CASE "사례 ID 가 비었다" "$exact"; return 1; fi
+    shards="$(shards_of "$exact")" || return 2
+    if [ -z "$shards" ]; then strict_error "$sel" CASE_NOT_SPLIT "$exact 은 사례로 나뉘어 있지 않다(# smoke-shards 없음)" "$exact"; return 1; fi
+    if [[ " ${shards//$'\n'/ } " != *" $cs "* ]]; then
+      # shellcheck disable=SC2086
+      hint="$(strict_with_case "$cs" $near)" || return 2
+      strict_error "$sel" CASE_NOT_FOUND "$exact 에 사례 '$cs' 가 없다(# smoke-shards: ${shards//$'\n'/ | })" "$hint"; return 1
+    fi
+  fi
+  STRICT_FILE="$exact"; STRICT_CASE="$cs"
+}
+plan_jobs_json() { # 작업 줄(stdin) → [{id,file,cases}] — plan.json 과 --plan --json 이 함께 쓴다
+  while IFS= read -r j; do [ -z "$j" ] || printf '%s\t%s\t%s\n' "$(job_id "$j")" "${j%%|*}" "${j#*|}"; done \
+    | jq -Rnc '[inputs | split("\t") | {id:.[0], file:.[1], cases:(.[2] | split("+") | map(select(. != "")))}]'
+}
 job_id() { case "$1" in *"|") printf '%s\n' "${1%|}";; *) printf '%s@%s\n' "${1%%|*}" "${1#*|}";; esac; }
 
 # 프로파일 목록 — 근거는 docs/testing.md '프로파일'. 파일이 사라지면 계획 단계에서 실패한다(등록 누락을 조용히 건너뛰지 않는다).
@@ -151,6 +213,17 @@ grep_tests() { # grep 인자... → stdout: 맞는 스모크 파일. grep 이 �
   [ "$rc" -le 1 ]
 }
 refs_to() { grep_tests -F -- "$1"; } # 경로·이름 → stdout: 그 문자열을 담은 스모크 파일(직접 참조)
+helper_refs() { # grep 인자... → 그 문자열을 담은 tests/ 도우미를 affected_select 의 helpers 에 더한다(그것을 source 하는 스모크는 전이 단계가 고른다). HELPER_HITS = 이번에 찾은 것. grep 오류면 1
+  local h rc
+  HELPER_HITS=""
+  for h in tests/*.sh; do
+    case "$h" in tests/smoke-*.sh|tests/install-smoke.sh|tests/run-smokes.sh|tests/case-select.sh|tests/*-regression.sh|tests/regression-pool.sh|tests/regression.config.sh) continue;; esac
+    rc=0; grep -l "$@" "$h" > /dev/null 2>&1 || rc=$?
+    [ "$rc" -le 1 ] || return 1
+    [ "$rc" = 1 ] || HELPER_HITS="$HELPER_HITS $h"
+  done
+  helpers="$helpers$HELPER_HITS"
+}
 affected_select() { # → stdout: 선택한 스모크 파일. 전역 AFFECTED_*
   local ref lookup base status path old helpers closure changed diffs untracked f h new st hits hrc=0
   # 명시한 ref 는 사용자가 지정한 대로 해석한다. 기본 기준점은 표시 이름(ref)과 조회 경로(lookup)를 구분한다.
@@ -198,19 +271,20 @@ affected_select() { # → stdout: 선택한 스모크 파일. 전역 AFFECTED_*
         [ -z "$hits" ] || { printf '%s\n' "$hits"; affected_note "$path: 참조하는 스모크 $(echo $hits)"; };;
       tests/*) helpers="$helpers $path";;
       rust/crates/feature-codex-app-server/*) AFFECTED_CARGO=1
-        hits="$(grep_tests -E 'codex-app-server|app_server|CODEX_BACKEND')" || { affected_full "참조 검색 실패(grep 오류): $path"; return 0; }
+        hits="$(grep_tests -E 'codex-app-server|app_server|CODEX_BACKEND')" && helper_refs -E 'codex-app-server|app_server|CODEX_BACKEND' || { affected_full "참조 검색 실패(grep 오류): $path"; return 0; }
         printf '%s\n' "$hits"; affected_note "$path: App Server Rust — cargo 검사 + 스모크 $(echo $hits)";;
       rust/*) AFFECTED_CARGO=1; affected_full "Rust 계약 엔진·공용 코드 변경(모든 러너 호출이 쓴다): $path";;
       .claude/skills/feature/*|.claude/skills/feature-patch/*) affected_full "스킬 런타임 변경(대부분의 스모크가 스킬 전체를 복사해 러너를 돈다): $path";;
       .claude/hooks/*|.claude/settings.json)
-        hits="$(set -o pipefail; { refs_to "${path##*/}" && refs_to ".claude/hooks"; } | sort -u)" || { affected_full "참조 검색 실패(grep 오류): $path"; return 0; }
-        if [ -n "$hits" ]; then printf '%s\n' "$hits"; affected_note "$path: 참조하는 스모크 $(echo $hits)"; else affected_full "훅 변경을 참조하는 스모크가 없다: $path"; fi;;
+        hits="$(set -o pipefail; { refs_to "${path##*/}" && refs_to ".claude/hooks"; } | sort -u)" && helper_refs -F -e "${path##*/}" -e ".claude/hooks" || { affected_full "참조 검색 실패(grep 오류): $path"; return 0; }
+        if [ -n "$hits" ]; then printf '%s\n' "$hits"; affected_note "$path: 참조하는 스모크 $(echo $hits)"; elif [ -z "$HELPER_HITS" ]; then affected_full "훅 변경을 참조하는 스모크가 없다: $path"; fi
+        [ -z "$HELPER_HITS" ] || affected_note "$path: 참조하는 도우미$HELPER_HITS";;
       README.md|CHANGELOG.md|LICENSE|docs/*|install.sh|feature-live|*.sh)
         # docs/ 는 이름 대신 glob(docs/*.md)으로 검사하는 스모크가 있다(install-smoke 의 문서 크기·절·명령 검사) — 디렉터리 참조도 본다
-        hits="$(set -o pipefail; { refs_to "${path##*/}" && { [ "${path#docs/}" = "$path" ] || refs_to "docs/"; }; } | sort -u)" \
+        hits="$(set -o pipefail; { refs_to "${path##*/}" && { [ "${path#docs/}" = "$path" ] || refs_to "docs/"; }; } | sort -u)" && helper_refs -F -e "${path##*/}" \
           || { affected_full "참조 검색 실패(grep 오류): $path"; return 0; }
         if [ -n "$hits" ]; then printf '%s\n' "$hits"; affected_note "$path: 참조하는 스모크 $(echo $hits)"
-        else case "$path" in *.sh|install.sh|feature-live) affected_full "실행 파일을 참조하는 스모크가 없다: $path";; *) affected_note "$path: 검사하는 스모크 없음";; esac; fi;;
+        else case "$path" in *.sh|install.sh|feature-live) [ -n "$HELPER_HITS" ] || affected_full "실행 파일을 참조하는 스모크가 없다: $path";; *) affected_note "$path: 검사하는 스모크 없음";; esac; fi;;
       *) affected_full "미분류 경로: $path";;
     esac
   done <<< "$changed"
@@ -242,6 +316,27 @@ ALL_TESTS="$(all_tests)" || config_error "스모크 목록을 읽지 못했다"
 selection=""; picked=""
 case "$PROFILE" in
   pattern)
+    if [ "$STRICT" = 1 ]; then
+      for p in "${patterns[@]}"; do
+        src=0; strict_resolve "$p" || src=$?
+        case "$src" in
+          0) selection+="$STRICT_FILE|$STRICT_CASE"$'\n';;
+          1) ;;
+          *) config_error "# smoke-shards 선언을 읽지 못했다(선택자 '$p')";;
+        esac
+      done
+      if [ -n "$STRICT_ERRORS" ]; then
+        if [ "$PLAN_JSON" = 1 ]; then
+          printf '%s' "$STRICT_ERRORS" | jq -Rnc '{version:1, strict:true, jobs:[], errors:[inputs | split("\t")
+            | {selector:.[0], code:.[1], message:.[2], candidates:(.[3] | split(" ") | map(select(. != "")))}]}' || config_error "선택자 오류를 JSON 으로 쓰지 못했다(jq)"
+        else
+          printf '%s' "$STRICT_ERRORS" | while IFS=$'\t' read -r sel code why hint; do
+            echo "[run-smokes] SELECTOR_INVALID $code '$sel': $why${hint:+ — 쓸 수 있는 선택자: $hint}"
+          done >&2
+        fi
+        config_error "선택자 오류 $(printf '%s' "$STRICT_ERRORS" | grep -c .)건 — 테스트 결과가 아니라 실행 사양 오류다"
+      fi
+    else
     for p in "${patterns[@]}"; do
       fp="${p%:*}"; cs=""; [ "$fp" = "$p" ] || cs="${p##*:}"
       # 종전처럼 합집합이다 — 맞는 파일이 없는 패턴은 알리고 넘어가며, 모든 패턴이 아무것도 고르지 못할 때만 실패한다(아래)
@@ -249,7 +344,8 @@ case "$PROFILE" in
       [ "$mrc" -le 1 ] || config_error "패턴 '$p' 검색 실패(grep exit $mrc)"
       [ -n "$matched" ] || { echo "[run-smokes] 패턴 '$p' 에 맞는 스모크가 없다 — 다른 패턴의 합집합만 돈다" >&2; continue; }
       while IFS= read -r t; do selection+="$t|$cs"$'\n'; done <<< "$matched"
-    done;;
+    done
+    fi;;
   quick|compatibility)
     set_list="$QUICK_SET"; [ "$PROFILE" = quick ] || set_list="$COMPAT_SET"
     for t in $set_list; do [ -f "$t" ] || config_error "--$PROFILE 목록의 파일이 없다: $t (tests/run-smokes.sh 의 목록을 고친다)"; picked+="$t"$'\n'; done;;
@@ -312,7 +408,13 @@ print_plan() {
   printf '%s\n' "$ordered" | while IFS= read -r j; do echo "  작업 $(job_id "$j")"; done
   [ "$PROFILE" = full ] || [ "$PROFILE" = release ] || echo "  선택 실행: 위 작업만 돈다(전체 검증 아님 — 전체는 인자 없이 또는 --full)"
 }
-if [ "$PLAN_ONLY" = 1 ]; then print_plan; exit 0; fi
+if [ "$PLAN_ONLY" = 1 ]; then
+  if [ "$PLAN_JSON" = 0 ]; then print_plan; exit 0; fi
+  ( set -o pipefail; printf '%s\n' "$job_lines" | plan_jobs_json \
+      | jq -c --arg req "$REQUESTED_PROFILE" --arg prof "$PROFILE" --argjson strict "$([ "$STRICT" = 1 ] && echo true || echo false)" \
+          '{version:1, requested_profile:$req, profile:$prof, strict:$strict, jobs:., errors:[]}' ) || config_error "계획을 JSON 으로 쓰지 못했다(jq)"
+  exit 0
+fi
 
 LOGS="$(mktemp -d "${TMPDIR:-/tmp}/feature-smokes-XXXXXX")" || config_error "로그 디렉터리를 만들지 못했다"
 LOGS="$(cd "$LOGS" && pwd -P)" || config_error "로그 경로를 찾지 못했다"
@@ -481,11 +583,11 @@ run_one() { # job-line logs-dir timeout-sec grace-ticks
       CLAUDE_BIN CODEX_BIN DESIGNER_CLI VALIDATOR_CLI WORKER_CLI REVIEWER_CLI FIXER_CLI CLAUDE_BACKEND CODEX_BACKEND CODEX_APP_GUARD_REVIEWED_SHA256 \
       DESIGNER_SERVICE_TIER VALIDATOR_SERVICE_TIER WORKER_SERVICE_TIER REVIEWER_SERVICE_TIER FIXER_SERVICE_TIER \
       MAX_SPEC_ROUNDS MAX_IMPL_ROUNDS MAX_TEST_RETRIES WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_SESSION_ROTATE_CONTEXT_RATIO WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS \
-      WORKER_SESSION_ROTATE_POLICY WORKER_SESSION_ROTATE_COST_MARGIN WORKER_SESSION_ROTATE_MIN_CALLS WORK_DIR TEST_CMD LINT_CMD TARGETED_TEST_TIMEOUT_SEC VERIFY_TIMEOUT_SEC \
+      WORKER_SESSION_ROTATE_POLICY WORKER_SESSION_ROTATE_COST_MARGIN WORKER_SESSION_ROTATE_MIN_CALLS WORK_DIR TEST_CMD LINT_CMD TARGETED_TEST_TIMEOUT_SEC VERIFY_TIMEOUT_SEC TEST_ENV_FAILURE_PATTERN \
       BASELINE_CHECK FAST_CHECK_CMD FAST_CHECK_TIMEOUT_SEC UNIT_CHECK_CMD UNIT_CHECK_TIMEOUT_SEC UNIT_CHECK_POLICY_PATHS CHECK_GUIDE_FILE RISK_VERIFY_CMD RISK_VERIFY_TIMEOUT_SEC \
       CONTRACT_PREFLIGHT_CMD CONTRACT_PREFLIGHT_TIMEOUT_SEC TEST_POLICY_PATHS LINT_POLICY_PATHS FAST_CHECK_POLICY_PATHS RISK_VERIFY_POLICY_PATHS REQUIRED_CHECKS \
       ORCHESTRATOR_AUTO_COMPACT_WINDOW FEATURE_MAX_COST_USD FEATURE_WARN_COST_USD ROLE_MAX_COST_USD ROLE_WARN_COST_USD COST_BUDGET_UNOBSERVED_POLICY \
-      CORE_RULES_FILE CONVENTIONS_FILE WORKER_SKILLS"
+      CORE_RULES_FILE CONVENTIONS_FILE WORKER_SKILLS FEATURE_TEST_RUN"
   for v in $harness_settings $(compgen -v CODEX_APP_SERVER_); do unset_args+=(-u "$v"); done
   [ "$shard" = 0 ] || { : > "$2/cases/$name"; case_env=(SMOKE_CASES="$(printf '%s' "$cases" | tr '+' ' ')" SMOKE_CASE_LOG="$2/cases/$name"); }
   if [ -n "$iv_fail" ]; then
@@ -511,7 +613,8 @@ run_one() { # job-line logs-dir timeout-sec grace-ticks
   # 마감 도달·감시 실패 뒤 유예 중에 거둬도 2·3 이 남는다. 표식 파일은 run_one 이 죽었을 때 최상위 집계용이고, 판정은 이 종료 코드로 한다(표식 쓰기가 실패해도 TIMEOUT).
   # 게시에 실패하면(exit 1) 감시 없이 스모크가 남지 않게 게시 실패 표식을 남기고 그룹에 TERM, 3초 뒤(sleep 이 실패해도) KILL 한 다음 끝난다 — 표식을 못 써도 run_one 이 이 코드로 MISSING 처리한다.
   ( set +e; wrc=0
-    trap 'kill $(jobs -p) 2>/dev/null; exit $wrc' TERM
+    # 자기 sleep 은 KILL 로 끝낸다 — 갓 갈라져 아직 exec 하지 않은 자식은 부모의 trap 을 물려받은 상태라 TERM 을 잃고 고아 sleep 으로 남는다
+    trap 'kill -KILL $(jobs -p) 2>/dev/null; exit $wrc' TERM
     if ! publish_self "$rec.dog"; then
       wrc=1
       : > "$unowned"
@@ -648,7 +751,7 @@ owned_cleanup() {
 # 진행 출력: 결과 줄과 섞이지 않게 stderr 로, 관측한 것만 적는다(작업의 마지막 통과 기록과 경과 — 기다리는 이유는 추측하지 않는다)
 progress_loop() { # every total
   local every="$1" total="$2" now done_n fail_n run_n f s id lg last
-  trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
+  trap 'kill -KILL $(jobs -p) 2>/dev/null; exit 0' TERM
   while :; do
     sleep "$every" & wait "$!" || return 0
     now="$(date +%s)"; done_n="$(grep -c . "$LOGS/jobs.txt")"; fail_n="$(grep -c '^FAIL ' "$LOGS/jobs.txt")"
@@ -661,10 +764,15 @@ progress_loop() { # every total
   done
 }
 progress_pid=""
+progress_stop() { # 갓 갈라진 진행 출력은 자기 trap 을 걸기 전까지 이 셸의 처리기를 물려받아 TERM 을 잃는다 — 사라질 때까지 다시 보낸다
+  [ -n "$progress_pid" ] || return 0
+  while kill -TERM "$progress_pid" 2>/dev/null; do sleep 0.02; done
+  wait "$progress_pid" 2>/dev/null; progress_pid=""
+}
 # 신호를 받으면 새 스모크를 더 띄우지 않도록 xargs 를 멈추고, 소유한 스모크 그룹을 정리한 뒤 128+신호번호로 끝난다.
 on_signal() { # exit-code
   [ -z "${xargs_pid:-}" ] || kill -TERM "$xargs_pid" 2>/dev/null
-  [ -z "$progress_pid" ] || kill -TERM "$progress_pid" 2>/dev/null
+  progress_stop
   owned_cleanup
   exit "$1"
 }
@@ -683,12 +791,12 @@ home_writes() {
 }
 
 # 계획을 실행별 JSON 으로 남긴다
-printf '%s\n' "$ordered" | while IFS= read -r j; do printf '%s\t%s\t%s\n' "$(job_id "$j")" "${j%%|*}" "${j#*|}"; done \
-  | jq -R -s --arg req "$REQUESTED_PROFILE" --arg prof "$PROFILE" --arg base "$AFFECTED_BASE" --arg reasons "$AFFECTED_REASONS" --argjson jobs "$JOBS" \
+( set -o pipefail; printf '%s\n' "$ordered" | plan_jobs_json \
+  | jq --arg req "$REQUESTED_PROFILE" --arg prof "$PROFILE" --arg base "$AFFECTED_BASE" --arg reasons "$AFFECTED_REASONS" --argjson jobs "$JOBS" \
       --argjson limit "$SMOKE_TIMEOUT_SEC" --arg logs "$LOGS" --arg cargo "$(printf '%s\n' ${CARGO_STEPS[@]+"${CARGO_STEPS[@]}"})" \
-      '{requested_profile:$req, profile:$prof, affected_base:$base, affected_reasons:($reasons | split("\n") | map(select(. != ""))),
+      '{caller:($ENV.FEATURE_TEST_RUN // null), requested_profile:$req, profile:$prof, affected_base:$base, affected_reasons:($reasons | split("\n") | map(select(. != ""))),
         parallel:$jobs, timeout_sec:$limit, logs:$logs, cargo_steps:($cargo | split("\n") | map(select(. != ""))),
-        jobs:(split("\n") | map(select(. != "") | split("\t") | {id:.[0], file:.[1], cases:(.[2] | split("+") | map(select(. != "")))}))}' \
+        jobs:.}' ) \
   > "$LOGS/plan.json" 2>/dev/null || echo "[run-smokes] plan.json 을 쓰지 못했다(jq) — 실행은 계속한다" >&2
 
 # Rust 런타임: 실행마다 한 번 rust/ 를 검사·빌드하고, install.sh 와 같은 스테이징·검증 코드로 소스 스킬의 bin/ 에 둔 뒤
@@ -729,7 +837,7 @@ if [ "$SMOKE_PROGRESS_SEC" -gt 0 ]; then progress_loop "$SMOKE_PROGRESS_SEC" "$n
 printf '%s\n' "$ordered" | xargs -P "$JOBS" -I{} bash -c 'run_one "$1" "$2" "$3" "$4"' _ {} "$LOGS" "$SMOKE_TIMEOUT_SEC" "$CLEANUP_GRACE_TICKS" &
 xargs_pid=$!
 wait "$xargs_pid"
-[ -z "$progress_pid" ] || { kill -TERM "$progress_pid" 2>/dev/null; wait "$progress_pid" 2>/dev/null; progress_pid=""; }
+progress_stop
 # run_one 이 정리하지 못하고 끝난 스모크(셸이 죽었거나 그룹 소멸을 확인하지 못함)의 그룹·감시자를 정리한다
 owned_cleanup
 
@@ -784,11 +892,14 @@ if [ "$fails" != 0 ] || [ "$job_fails" != 0 ]; then
     first="$(grep -m 2 -E '^\[SMOKE FAIL\]|^FAIL: |^\[FAIL\]' "$lg" 2>/dev/null | cut -c1-300)"
     [ -z "$first" ] || printf '%s\n' "$first" | sed 's/^/  첫 실패 표시: /'
     case "$id" in
-      *@*) echo "  재현: bash tests/run-smokes.sh $(basename "${id%@*}" | sed 's/\.[a-z]*$//'):${id##*@}" | sed 's/+.*//';;
-      *) echo "  재현: bash tests/run-smokes.sh $(basename "$id" | sed 's/\.[a-z]*$//')";;
+      *@*) first_case="${id##*@}"; echo "  재현: bash tests/run-smokes.sh --strict-selectors ${id%@*}:${first_case%%+*}";;
+      *) echo "  재현: bash tests/run-smokes.sh --strict-selectors $id";;
     esac
   done
 fi
+# 시간 초과가 하나라도 있으면 종료 코드는 124 다 — 같은 실행의 일반 실패가 그 뒤에 묻히지 않게 종류별로 한 줄에 모은다
+awk '/^FAIL / { k = "일반 실패"; if ($0 ~ / TIMEOUT\(/) k = "시간 초과"; else if ($0 ~ / INCONCLUSIVE\(/) k = "결과 불명"; v[k] = v[k] " " $2; any = 1 }
+  END { if (any) { printf "실패 종류:"; for (i = split("일반 실패|시간 초과|결과 불명", o, "|"); i > 0; i--) if (o[i] in v) printf " [%s]%s", o[i], v[o[i]]; print "" } }' "$LOGS/jobs.txt"
 home_changed="$(home_writes)"
 [ -z "$home_changed" ] || { echo "[FAIL] 스모크가 격리 홈의 보호된 공용 런타임 위치에 썼다:"; printf '%s\n' "$home_changed" | sed 's/^/  /'; } >&2
 exit_code=0
@@ -801,7 +912,7 @@ jq -R -s --arg plan "$LOGS/plan.json" --arg wall "$wall" --argjson rc "$exit_cod
      start:((.[3] | tonumber) - ($mono0 | tonumber)), end:((.[4] | tonumber) - ($mono0 | tonumber)), exit:(.[5] | tonumber), result:.[6],
      user_cpu_sec:(.[7] | tonumber), sys_cpu_sec:(.[8] | tonumber), log:.[9], limit_sec:(.[10] // "" | if . == "" then null else tonumber end)}
      | .sec = (.end - .start))) as $jobs
-  | {wall_sec:($wall | tonumber), exit_code:$rc, plan:$plan,
+  | {caller:($ENV.FEATURE_TEST_RUN // null), wall_sec:($wall | tonumber), exit_code:$rc, plan:$plan,
      cargo:($cargo | split("\n") | map(select(. != "") | split("\t") | {step:.[0], sec:(.[1] | tonumber)})),
      missing:($missing | split("\n") | map(select(. != ""))),
      max_concurrent:([$jobs[] | [.start, 1], [.end, -1]] | sort | reduce .[] as $e ({n:0, m:0}; .n += $e[1] | .m = ([.m, .n] | max)) | .m),

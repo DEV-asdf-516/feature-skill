@@ -226,6 +226,12 @@ decision_record_run() { # input-file
   open="$(_decision_record_open "$kind" "$target" | paste -sd, -)"
   if [ -n "$open" ]; then why="남은 key 의 답도 같은 명령으로 기록한다"
   elif [ "$kind" = DOC_GAP ]; then why="그 결정을 담은 approach DEC 를 resolved_gap_refs 에 gap key 를 넣어 초안(--contract-draft)으로 반영한 뒤 일반 실행"
-  else why="결정을 $target 단계 절에 초안(--contract-draft)으로 반영한 뒤 일반 실행(DEADLOCK·MAX_ROUNDS 에서 검증자 요구를 기각했으면 반영 없이 일반 실행)"; fi
+  else
+    why="결정을 $target 단계 절에 초안(--contract-draft)으로 반영한 뒤 일반 실행(DEADLOCK·MAX_ROUNDS 에서 검증자 요구를 기각했으면 반영 없이 일반 실행)"
+    # 어느 레코드도 가리키지 않는 결정은 모든 unit 의 전역 입력이다 — 끝난 unit 이 있으면 다음 실행이 전부에 대해 영향 확정을 요구한다
+    if ls "$WORK_DIR"/units/*/done.json > /dev/null 2>&1; then
+      why="$why. 완료된 unit 이 있으니 기각한 결정도 그대로 두지 않는다: 이 결정이 정한 레코드(남은 unit 의 DEC·IMP)의 user_decision_refs 에 새 UD id 를 넣은 초안을 먼저 수용시킨다. 묶지 않으면 완료 unit 전부가 UNIT_CONTRACT_IMPACT_REQUIRED 로 멈춘다"
+    fi
+  fi
   DECISION_RECORD_DETAIL="${written:+기록: ${written#, }. }${kept:+이미 기록됨(추가 없음): ${kept#, }. }답 없는 key: ${open:-없음}. 다음: $why. 합의·gap 해결·범위 확장은 일반 실행이 판정한다"
 }

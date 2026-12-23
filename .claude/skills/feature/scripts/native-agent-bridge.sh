@@ -304,15 +304,40 @@ native_order_verdict() { # name written(created|updated|빈 값) file-time('<sec
   if [ "$fb" -ge "$se" ]; then label='시작 후 수정'; else label='정밀도 부족: 선후 불명'; fi
   NATIVE_REG_DETAIL="$name(수정 $ftext, 시작 $(native_start_fmt "$4") — $label)"; return 1
 }
-native_definition_registered() { # def-path written start → native_order_verdict(파일 시각은 지금 읽는다)
+native_definition_registered() { # def-path written start → native_order_verdict(파일 시각은 지금 읽는다), 그다음 세션 폴더
   local ft
   ft="$(native_file_time "$1")" || ft=""
-  native_order_verdict "$(basename "$1")" "$2" "$ft" "$3"
+  native_order_verdict "$(basename "$1")" "$2" "$ft" "$3" && native_definition_in_session "$1"
+}
+# Claude Code 는 세션 폴더와 그 상위의 .claude/agents 만 읽는다. 상위 폴더에서 연 세션은 하위 저장소의 정의를 아무리 오래됐어도 모른다 —
+# 시각만 보면 통과하고, 유료 검증자 뒤 첫 dispatch 에서야 'Agent type … not found' 로 돌아온다. 폴더를 읽지 못하면 판정하지 않는다.
+native_session_dir() { # → stdout: CLAUDE_PID 프로세스의 작업 폴더(물리 경로)
+  local dir
+  dir="$(readlink "/proc/$CLAUDE_PID/cwd" 2>/dev/null)" || dir="$(lsof -a -p "$CLAUDE_PID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+  [ -n "$dir" ] && (cd "$dir" 2>/dev/null && pwd -P)
+}
+native_definition_in_session() { # def-path → 0 세션이 읽는 위치에 같은 정의가 있음(또는 알 수 없음) / 1 없음(NATIVE_REG_DETAIL)
+  local name start dir
+  name="$(basename "$1")"
+  start="$(native_session_dir)" || return 0
+  dir="$start"
+  while :; do
+    ! cmp -s "$dir/.claude/agents/$name" "$1" || return 0
+    [ "$dir" != / ] && [ -n "$dir" ] || break
+    dir="$(dirname "$dir")"
+  done
+  ! cmp -s "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agents/$name" "$1" || return 0
+  NATIVE_REG_DETAIL="$name(세션 폴더 $start 에서는 $(cd "$(dirname "$1")" && pwd -P) 를 읽지 않는다)"
+  return 1
 }
 # 증거가 없을 때의 중단. 요청 state 는 건드리지 않는다(요청이 없거나 PREPARED 그대로다). 하위 루프에서도 같은 43 경로로 최상위 러너까지 올라가
 # 러너가 NEED_USER NATIVE_AGENT_RESTART_REQUIRED 로 바꿔 돌려준다(feature-run.sh 의 native_on_rejected).
 native_restart_required() { # entries start [request-note]
-  local note="${3:-native 요청은 발행하지 않았다(모델 호출 0회 — dispatch 할 것이 없다)}" detail
+  local note="${3:-native 요청은 발행하지 않았다(모델 호출 0회 — dispatch 할 것이 없다)}" detail project
+  case "$1" in *"(세션 폴더 "*)
+    project="$(cd "$(native_agents_dir)/../.." && pwd -P)" || project="정의가 있는 저장소"
+    native_restart_stop "이 Claude Code 세션이 다른 폴더에서 열려 다음 native Agent 정의를 모른다: $1. $note. 같은 폴더에서 다시 시작하거나 셸에서 cd 해도 풀리지 않는다 — 세션 폴더를 $project 로 바꾸거나 그 폴더에서 새 세션을 연 뒤 같은 feature-run 명령을 실행한다(피처 기록은 그대로 이어진다)";;
+  esac
   detail="이 Claude Code 세션(CLAUDE_PID ${CLAUDE_PID:-?}, 시작 $(native_start_fmt "$2"))이 다음 native Agent 정의를 등록했다는 근거가 부족하다: $1 — 이 세션이 그 정의를 등록했다는 증거가 없다(세션 도중 생긴 정의로 dispatch 하면 'Agent type … not found' 로 돌아올 수 있고, 그 호출은 실행 여부 불명으로 남아 discard 로만 정리된다). $note. Claude Code 세션을 다시 시작(같은 대화 재개 — CLI 는 claude --continue 또는 --resume)한 뒤 같은 feature-run 명령을 재실행한다. 정의는 이미 디스크에 있다 — 설정을 바꾸지 않았다면 다시 쓰지 않고 통과한다"
   native_restart_stop "$detail"
 }

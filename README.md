@@ -180,7 +180,7 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 | `--new` | 이전 산출물을 보관하고 처음부터 시작 |
 | `--worktree <dir> --branch <name>` | `--feature` 대신 worktree 와 브랜치를 직접 지정 |
 | `--contract-show` | 계약 정본을 TOON 으로 출력 (읽기 전용) |
-| `--contract-draft` | 정본을 수정용 초안 `contract-draft.toon` 으로 내보냄. 다음 실행이 수용 |
+| `--contract-draft` | 정본을 수정용 초안 `contract-draft.toon` 으로 내보냄. 다음 실행이 수용. `--replace-draft` 를 붙이면 남아 있던 초안을 보관하고 새로 쓰고, `--from-candidate <파일>` 을 붙이면 범위 변경으로 거부된 디자이너 candidate 를 초안으로 쓴다 |
 | `--contract-impact` | 지금 재실행하면 다시 도는 합의와 unit, 초안의 구조 오류, 결정이 미치는 unit 을 미리 보기 (모델 호출과 프로젝트 검사 없음) |
 | `--contract-impact --json` | 위 미리 보기와 같은 계산의 변경 계획(판정·계획 ID·영향·조치)만 JSON 으로 출력 |
 | `--contract-change-apply <계획 ID>` | 워커 진입 뒤 계약 변경을 사용자가 승인한 계획대로 적용 (모델 호출 없음, `.claude/ALLOW_CONTRACT_CHANGE` 에 그 ID 필요) |

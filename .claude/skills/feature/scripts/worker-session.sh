@@ -156,6 +156,27 @@ worker_session_rebind_rotate() { # contract_fingerprint
   log "Feature Worker 세션 교체: 런타임 재결속으로 워커 프롬프트가 바뀌었다 — generation $((gen + 1)), $next 부터 fresh $cli 세션(계약 문서·context 색인 재주입). 옛 세션 기록은 .gen$gen 으로 보관"
 }
 
+# ---------- 이관 시점 뒤 바뀐 작업 트리의 승인 ----------
+# 교체된 세대의 첫 호출은 이관 시점 tree 와 지금 작업 트리가 같아야 한다. 그 뒤에 리뷰가 승인한 수정이나 사용자 편집이 쌓이면 원복과 --new 말고는 이어 갈 길이 없다.
+# 새 세션에는 아직 대화가 없으므로 이 검사가 막는 것은 '아무도 확인하지 않은 변경'뿐이다. 러너가 바뀐 경로를 보이고, 사용자가 승인한 그 tree 로만 이관 기준을 옮긴다.
+# 완료 unit·계약·세션 기록은 바꾸지 않는다. 다른 WORKER_SESSION_MISMATCH(모델·규칙 지문·세션 소실)에는 쓰지 않는다.
+worker_handoff_accept_id() { # handoff-tree current-tree → stdout: 이 저널·이관 기록과 두 tree 에만 맞는 값
+  { printf 'worker-handoff-accept-v1\0%s\0%s\0' "$1" "$2"; cat "$WORK_DIR/worker-session.json" "$WORK_DIR/worker-handoff.json"; } | sha256_stdin
+}
+worker_handoff_accept() { # handoff-tree current-tree generation → 0 승인된 tree 로 이관 기준을 옮김 / 1 승인 없음
+  local marker="$WORK_DIR/worker-handoff.accept" handoff="$WORK_DIR/worker-handoff.json" journal="$WORK_DIR/worker-session.json" id ts
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+  id="$(worker_handoff_accept_id "$1" "$2")" || env_error "이관 tree 승인 값 계산 실패"
+  [ "$(cat "$marker")" = "$id" ] || return 1
+  ts="$(date '+%Y%m%d-%H%M%S')"
+  cp -p "$handoff" "$handoff.before-accept.$ts" || env_error "worker-handoff.json 보존 실패"
+  jq --arg id "$id" --arg from "$1" --arg to "$2" --argjson gen "$3" --arg now "$(date '+%FT%T%z')" \
+    '.handoff_accepts = ((.handoff_accepts // []) + [{generation:$gen, approval:$id, from_tree:$from, to_tree:$to, recorded_at:$now}])' "$journal" > "$journal.tmp" \
+    && jq --arg t "$2" '.source_tree=$t' "$handoff" > "$handoff.tmp" && mv "$journal.tmp" "$journal" && mv "$handoff.tmp" "$handoff" \
+    && mv "$marker" "$marker.used.$ts" || env_error "이관 tree 승인 적용 실패"
+  log "세션 이관 기준 tree 를 사용자 승인으로 옮겼다(generation $3): $1 → $2 — 이전 기록 $handoff.before-accept.$ts"
+}
+
 # unit 완료 직후(run_unit)와 경계 재평가(worker_rotation_boundary_recheck — 세 번째 인자 recheck)에서만 호출된다.
 # claude CLI·codex 워커: 판단값은 이 unit 에서 이 실행이 부른 마지막 워커 호출의 usage 행에서
 # context_last_turn(마지막 model 호출의 실제 입력 = 컨텍스트 창 점유량; claude stream-json / codex rollout / native Agent 전사의 마지막 본 모델 호출 — 비용 관측이 partial 이어도 따로 검증된 값) 을 먼저 쓴다 — 창 크기(context_window)를
@@ -586,8 +607,15 @@ worker_handoff_gate_for_fresh() { # journal contract_fingerprint
     local handoff_tree cur_tree
     handoff_tree="$(jq -r '.source_tree' "$WORK_DIR/worker-handoff.json")"
     cur_tree="$(snapshot_worktree_tree)" || env_error "작업 트리 스냅샷 실패"
-    [ "$handoff_tree" = "$cur_tree" ] \
-      || stop_need_user WORKER_SESSION_MISMATCH "세션 이관 시점 tree($handoff_tree)와 현재 작업 트리($cur_tree)가 다르다 — 이관 전제 위에서만 fresh 세션을 만든다. 변경을 확인한 뒤 그 tree 로 명시적으로 되돌리고 재실행하거나, 의도한 변경이면 사용자가 재시작 방식을 명시하라. 자동 원복 없음"
+    # 저장소에 없는 tree 는 무엇이 바뀌었는지 보여 줄 수 없다 — 승인 값도 내지 않는다
+    [ "$handoff_tree" = "$cur_tree" ] || git cat-file -e "$handoff_tree^{tree}" 2>/dev/null \
+      || stop_need_user WORKER_SESSION_MISMATCH "세션 이관 시점 tree($handoff_tree)와 현재 작업 트리($cur_tree)가 다르고, 이관 시점 tree 가 이 저장소에 없어 무엇이 바뀌었는지 확인할 수 없다 — fresh 세션을 만들지 않는다. 체크포인트를 손으로 고치지 말고 --new 또는 사용자 정리 후 재실행"
+    if [ "$handoff_tree" != "$cur_tree" ] && ! worker_handoff_accept "$handoff_tree" "$cur_tree" "$gen"; then
+      local accept_id changed
+      accept_id="$(worker_handoff_accept_id "$handoff_tree" "$cur_tree")" || env_error "이관 tree 승인 값 계산 실패"
+      changed="$(git -c core.quotePath=false diff --no-renames --name-status "$handoff_tree" "$cur_tree" | tr '\t' ' ' | paste -sd, -)" || env_error "이관 시점 뒤 변경 목록 계산 실패"
+      stop_need_user WORKER_SESSION_MISMATCH "세션 이관 시점 tree($handoff_tree)와 현재 작업 트리($cur_tree)가 다르다 — 이관 전제 위에서만 fresh 세션을 만든다. 자동 원복 없음. 이관 뒤 바뀐 경로: $changed. 의도하지 않은 변경이면 그 tree 로 명시적으로 되돌리고 재실행한다. 의도한 변경이면 이 경로와 diff(git diff $handoff_tree $cur_tree)를 사용자에게 보이고 승인받은 뒤 $WORK_DIR/worker-handoff.accept 에 다음 값 한 줄을 쓰고 같은 명령으로 재실행한다(완료 unit·계약 유지, 그 뒤 작업 트리가 또 바뀌면 다시 묻는다): $accept_id"
+    fi
     if [ "${_HANDOFF_VERIFIED_GEN:-}" != "$gen" ]; then   # run_unit·run_worker 가 각각 검증하므로 같은 세대는 한 번만 기록
       _HANDOFF_VERIFIED_GEN="$gen"
       log "세션 이관 검증 통과 (generation $gen, $(jq -r 'if .version == 2 then "next site \(.next_site)" else "next unit \(.next_unit)" end' "$WORK_DIR/worker-handoff.json")) — fresh 세션으로 계약 문서·context 색인을 다시 받는다"

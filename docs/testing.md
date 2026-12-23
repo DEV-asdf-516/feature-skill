@@ -13,11 +13,31 @@
 | `--compatibility` | 기준 JS 와 Rust 의 차등 시험, legacy 전송, JS 시절 기록의 재개, node 없는 실행 | release 빌드만 |
 | `<이름 패턴>...` | 경로에 패턴이 들어간 파일의 합집합. 사례로 나뉜 파일은 묶음 전부 | release 빌드만 |
 | `<패턴>:<사례>` | 그 사례가 든 묶음만(앞 사례와 묶인 준비·시나리오 포함) | release 빌드만 |
+| `--strict-selectors <파일>[:<사례>]...` | 정확한 이름이 가리키는 파일·묶음만. 계약의 targeted test 와 재현 명령에 쓴다 | release 빌드만 |
 
 - `--plan` 을 붙이면 실행하지 않고 요청 프로파일과 실제 프로파일, 영향 분석의 기준점과 사유, Rust 단계, 작업 목록만 출력한다.
+- `--plan --json` 은 같은 계획을 stdout 에 JSON 하나로 낸다: `{version, requested_profile, profile, strict, jobs:[{id, file, cases}], errors:[{code, selector, message, candidates}]}`. 종료 코드는 실제 실행과 같다. 옵션 오류와 엄격한 선택자의 오류는 `jobs` 를 비우고 `errors` 에 담는다. 그 밖의 실패(엄격하지 않은 사례 선택 실패, 고른 작업 0건, 선언을 읽지 못함)는 JSON 없이 stderr 와 종료 코드로만 알린다.
 - 프로파일과 패턴은 함께 쓰지 않는다. 잘못된 옵션·`-j`·한도는 아무것도 실행하지 않고 125 로 끝난다. 고른 작업이 0건이면 통과로 치지 않고 1 로 끝난다.
 - 선택 실행(패턴·quick·affected·compatibility)은 시작 줄에 "선택 실행" 을 적는다. 최종 확인은 인자 없이 돌린다.
 - 중첩 실행(스모크 안에서 부른 실행기)은 바깥 실행이 스테이징한 런타임을 물려받아 빌드하지 않는다.
+
+### 정확한 선택(`--strict-selectors`)
+
+패턴은 이름의 일부만 맞아도 고른다. `smoke-contract-change` 는 `smoke-contract-change-txn.sh` 도 고르므로 `smoke-contract-change:safety` 는 txn 파일에 없는 사례를 찾다가 멈춘다. 사람이 손으로 돌릴 때는 편하지만 계약에 적는 명령에는 맞지 않는다.
+
+- 선택자는 저장소 경로(`tests/smoke-contract-change.sh`)나 파일 이름 전체(`smoke-contract-change.sh`)다. 사례는 `tests/smoke-contract-change.sh:safety` 처럼 `.sh` 까지 쓴 뒤에 붙인다.
+- 하나라도 틀리면 125 로 끝나고 빌드와 스모크를 시작하지 않는다. 틀린 선택자를 모두 모아 원인과 쓸 수 있는 정확한 표기를 보인다. 원인은 `INVALID`(형식 오류) · `NO_MATCH`(없는 이름) · `NOT_EXACT`(부분 이름) · `CASE_NOT_FOUND` · `CASE_NOT_SPLIT`(사례로 나뉘지 않은 파일) · `EMPTY_CASE` · `DUPLICATE_CASE`(묶음 선언 중복) · `NO_SELECTORS` · `OPTION_INVALID` 다.
+- 같은 묶음을 여러 번 고르면 한 번만 돈다. 옵션을 붙이지 않은 실행의 선택과 종료 코드는 그대로다.
+
+### 이 저장소를 /feature 로 고칠 때
+
+`.claude/feature/config.sh` 가 이 저장소의 프로젝트 설정이다. 배포되는 템플릿(`.claude/skills/feature/config.sh`)을 읽은 뒤 이 저장소의 `TEST_CMD`·`LINT_CMD`·`CONTRACT_PREFLIGHT_CMD` 를 덮는다. 로더는 스킬이 이 저장소 안에서 돌 때만 이 파일을 쓴다.
+
+`CONTRACT_PREFLIGHT_CMD` 는 `tests/contract-preflight.sh` 다. unit 의 `targeted_test` 가 `tests/run-smokes.sh` 를 직접 부르면 `--plan --json` 으로 선택을 확인하고, 틀렸거나 `--strict-selectors` 가 없으면 계약을 수용하지 않는다. 빌드·스모크·모델은 부르지 않는다. unit 이 만들 파일에 달린 선택은 `UNKNOWN` 으로 두었다가 그 unit 이 시작될 때 다시 확인한다.
+
+```bash
+bash tests/run-smokes.sh --strict-selectors --plan tests/smoke-contract-change.sh:safety   # 계약에 적기 전에 확인
+```
 
 `--quick` 목록: runtime-loader, runtime-artifact, node-free, bash-guard, tool-output, parent-usage, feature-contract, feature-patch, validator-fixture-smoke, native-background-capture, worker-guard, delivery-record, delivery-report, delivery-compare, runner-watch. 기준은 부하가 큰 전체 실행(2026-12-15 기준선)에서도 30초 안쪽이었던 파일이면서 로더·런타임 검증·계약 codec·훅·전사 해석·전달 기록·가드를 하나씩 덮는 것이다. 목록은 `tests/run-smokes.sh` 의 `QUICK_SET` 에 있고, 없는 파일을 적으면 계획 단계에서 125 로 멈춘다. 러너 전 구간을 도는 종단 사례는 한 묶음이 30초를 넘어 넣지 않았다 — 종단 확인은 `--affected` 나 패턴으로 한다.
 
@@ -58,8 +78,8 @@ install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 
 ### 진행 출력과 기록
 
 - 시작할 때 프로파일·파일 수·작업 수·동시 실행 수·로그 경로를 출력한다. 실행 중에는 `SMOKE_PROGRESS_SEC`(기본 30, 0 이면 끔)마다 stderr 에 완료/전체·실행·대기·실패 수와 오래 도는 작업 셋(경과, 마지막 `[SMOKE PASS]`·`ok:` 줄)을 적는다. 진행 줄은 결과 줄과 `summary.txt` 에 섞이지 않는다.
-- 로그 디렉터리: `summary.txt`(파일 단위 결과), `jobs.txt`(작업 단위 결과), 작업별 로그, `plan.json`(계획), `run.json`(작업별 시작·끝·종료 코드·결과·받은 한도(초, 소수)·사용자/시스템 CPU 초·로그, 최대 동시 작업 수, 작업 시간 합, CPU 합, 가장 긴 작업 다섯, cargo 단계별 시간).
-- 실패한 작업은 로그 끝 20줄, 첫 실패 표시(`[SMOKE FAIL]`·`FAIL:`), 재현 명령(`bash tests/run-smokes.sh <파일>:<사례>`)을 보여 준다.
+- 로그 디렉터리: `summary.txt`(파일 단위 결과), `jobs.txt`(작업 단위 결과), 작업별 로그, `plan.json`(계획), `run.json`(작업별 시작·끝·종료 코드·결과·받은 한도(초, 소수)·사용자/시스템 CPU 초·로그, 최대 동시 작업 수, 작업 시간 합, CPU 합, 가장 긴 작업 다섯, cargo 단계별 시간). 두 JSON 의 `caller` 는 이 실행을 부른 쪽이다. /feature 러너가 부르면 `runner:<러너가 남긴 테스트 로그 경로>` 이고(`units/<id>/targeted-test-NN.log`, `reviews/verify-….log`), 그 밖(워커가 직접 돌린 확인, 사람)은 `null` 이다. 같은 작업이 `null` 실행과 바로 뒤의 `runner:` 실행에 모두 있으면 겹쳐 돌린 후보다. 이름이 같다는 것만으로 불필요한 실행이라고 단정하지 않는다.
+- 실패한 작업은 로그 끝 20줄, 첫 실패 표시(`[SMOKE FAIL]`·`FAIL:`), 재현 명령(`bash tests/run-smokes.sh --strict-selectors <파일>:<사례>`)을 보여 준다.
 - 작업별 시간은 `.agent-work/smoke-timings.tsv`(`<작업 ID>\t<초>\t<상태>`)에 쌓고 긴 작업부터 넘기는 데 쓴다. 통과 시간이 있으면 실패·중단 시간으로 덮지 않는다. 같은 저장소의 실행끼리는 잠금 뒤 합친다. 순서는 성능만 바꾼다 — 정렬이 실패하거나 작업 집합과 다른 목록을 내면 알리고 계획 순서로 돈다. 작업 집합은 정렬 전에 확정하고 누락(MISSING)·결과 단위 대조의 기준으로 쓴다.
 - 계획·판정·집계의 목록 계산(묶음 선언·작업 목록·사례 기록·결과 줄 대조·중복·시간 초과 수)은 중간 명령의 실패까지 본다. 실행 전 계산이 실패하면 125 로 아무것도 실행하지 않고, 실행 뒤 집계가 실패하면 결과를 확정하지 않고 125(시간 초과가 확인됐으면 124)로 끝난다.
 

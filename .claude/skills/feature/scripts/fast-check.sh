@@ -308,7 +308,7 @@ _risk_verify_post() { # result-json-path
 # 이 셸이 TERM/INT/HUP 을 받으면 띄운 그룹과 감시자를 정리한 뒤 128+신호번호로 끝난다(러너의 EXIT trap 이 그대로 돈다). trap 은 그룹·감시자를 띄우기 전에 건다.
 # 처리기가 직접 판정한다 — 두 PID 를 등록해 무장(_BOUNDED_ARMED)한 뒤의 신호는 처리기가 그 자리에서 정리·종료하고(wait 중이어도 미뤄지지 않는다),
 # 무장 전의 신호는 신호번호만 기록했다가 두 PID 를 등록한 직후의 확인이 같은 절차로 정리한다. 무장은 trap 을 푸는 순간까지 유지하고,
-# 정리 대상은 따로 줄인다 — 감시자 PID 는 TERM 을 보낸 직후(회수 전) 비우고, 명령 그룹 PID 는 trap 을 풀 때까지 둔다.
+# 정리 대상은 따로 줄인다 — 감시자 PID 는 회수한 뒤 비우고(회수 중의 신호는 정리 절차가 이어받는다), 명령 그룹 PID 는 trap 을 풀 때까지 둔다.
 # 정리를 시작하면 이 셸이 끝날 때까지 추가 TERM/INT/HUP 은 빈 처리기로 삼킨다 — trap 을 풀면 bash 4 이상에서 두 번째 신호에 정리 도중 죽어 그룹·감시자가 남고,
 # 무시('')로 두면 EXIT trap 이 띄우는 자식까지 그 신호를 무시하게 된다.
 # 정상 종료(한도 안에서 리더가 끝남)에서는 그룹을 정리하지 않는다 — 명령이 배경에 남긴 자식은 BOUNDED_GROUP_CLEANUP=not_applicable 인 채로 남는다.
@@ -322,6 +322,12 @@ _bounded_group_gone_wait() { # pgid [틱] — 사라질 때까지 최대 틱×0.
   while kill -0 -- "-$1" 2>/dev/null && [ "$tries" -lt "$max" ]; do sleep 0.1; tries=$((tries + 1)); done
   ! kill -0 -- "-$1" 2>/dev/null
 }
+_bounded_dog_stop() { # 감시자 pid — 갓 갈라진 감시자는 자기 trap 을 걸기 전까지 이 셸의 처리기를 물려받아 TERM 을 잃는다. 한 번만 보내고 기다리면 한도가 다 가도록 멈춘 뒤
+  # 이미 끝난 명령을 시간 초과로 적는다. 사라질 때까지 다시 보낸다(끝난 자식은 셸이 SIGCHLD 에서 거두므로 kill 이 실패한다)
+  local n=0
+  while kill -TERM "$1" 2>/dev/null; do n=$((n + 1)); [ "$n" -lt 200 ] || sleep 0.02; done   # 대개 1ms 안에 끝난다 — 처음에는 쉬지 않고 다시 본다
+  wait "$1" 2>/dev/null
+}
 _bounded_signal_exit() { # 기록된 신호(_BOUNDED_SIG)에 맞춰 등록된 그룹·감시자를 정리하고 끝낸다
   local sig="$_BOUNDED_SIG" pid="$_BOUNDED_PID" tries=0 ticks="$_BOUNDED_TICKS"
   trap ':' TERM INT HUP
@@ -333,7 +339,7 @@ _bounded_signal_exit() { # 기록된 신호(_BOUNDED_SIG)에 맞춰 등록된 �
     wait "$pid" 2>/dev/null
     _bounded_group_gone_wait "$pid" || echo "[WARN] 신호로 끝나는 중 프로세스 그룹($pid)이 남아 있다 — 직접 확인하라" >&2
   fi
-  [ -z "$_BOUNDED_DOG" ] || { kill -TERM "$_BOUNDED_DOG" 2>/dev/null; wait "$_BOUNDED_DOG" 2>/dev/null; }
+  [ -z "$_BOUNDED_DOG" ] || _bounded_dog_stop "$_BOUNDED_DOG"
   exit $((128 + sig))
 }
 _bounded_on_signal() { # 신호번호 — 무장했으면 바로 정리·종료, 아니면 번호만 기록한다
@@ -341,7 +347,7 @@ _bounded_on_signal() { # 신호번호 — 무장했으면 바로 정리·종료,
   [ -z "$_BOUNDED_ARMED" ] || _bounded_signal_exit
 }
 bounded_group_run() {
-  local label="$1" timeout="$2" grace="$3" marker="$4" log="$5" cwd="$6" cmd_pid dog_pid nap monitor_was_on=0 ticks child_ticks
+  local label="$1" timeout="$2" grace="$3" marker="$4" log="$5" cwd="$6" cmd_pid dog_pid monitor_was_on=0 ticks child_ticks
   shift 6
   ticks=$((grace * 10))
   case "${CLEANUP_GRACE_TICKS:-}" in
@@ -359,18 +365,19 @@ bounded_group_run() {
   [ "$monitor_was_on" = 1 ] || set +m
   # 감시자: 한도가 지나면 표식 파일을 남기고 그룹 전체에 TERM, 유예 뒤 KILL. 표준 입출력을 끊어 러너의 tee 파이프를 붙잡지 않는다.
   ( set +e
-    trap 'kill "$nap" 2>/dev/null; exit 0' TERM
-    sleep "$timeout" & nap=$!; wait "$nap" || exit 0
+    # 자기 sleep 은 KILL 로 끝낸다 — 명령이 바로 끝나면 갓 갈라져 아직 exec 하지 않은 자식이 TERM 을 잃고 한도만큼 고아 sleep 으로 남는다
+    trap 'kill -KILL $(jobs -p) 2>/dev/null; exit 0' TERM
+    sleep "$timeout" & wait "$!" || exit 0
     : > "$marker"
     kill -TERM -- "-$cmd_pid" 2>/dev/null; kill -TERM "$cmd_pid" 2>/dev/null
-    sleep "$((ticks / 10)).$((ticks % 10))" & nap=$!; wait "$nap" || exit 0
+    sleep "$((ticks / 10)).$((ticks % 10))" & wait "$!" || exit 0
     kill -KILL -- "-$cmd_pid" 2>/dev/null; kill -KILL "$cmd_pid" 2>/dev/null
   ) > /dev/null 2>&1 < /dev/null &
   dog_pid=$!
   _BOUNDED_PID="$cmd_pid"; _BOUNDED_DOG="$dog_pid"; _BOUNDED_ARMED=1
   [ -z "$_BOUNDED_SIG" ] || _bounded_signal_exit
   wait "$cmd_pid" 2>/dev/null; BOUNDED_EXIT_CODE=$?
-  kill -TERM "$dog_pid" 2>/dev/null; _BOUNDED_DOG=""; wait "$dog_pid" 2>/dev/null
+  _bounded_dog_stop "$dog_pid" || :; _BOUNDED_DOG=""
   if [ -f "$marker" ]; then
     BOUNDED_TIMED_OUT=1
     # 명령 본체가 TERM 으로 끝나면 위에서 감시자를 멈췄으므로 감시자의 KILL 단계는 실행되지 않는다. 리더가 먼저 끝나도(셸 래퍼) 같은 그룹의 안쪽 실행기가
@@ -391,7 +398,12 @@ bounded_group_run() {
 
 # test_outcome_classify — 직전 bounded_group_run 결과(BOUNDED_*)를 한 회차의 결과 하나로 정한다(targeted test·최종 verify 공용, 로그 문자열은 보지 않는다).
 # TEST_OUTCOME: PASS|FAIL|TIMEOUT|INCONCLUSIVE · TEST_OUTCOME_CAUSE: watchdog|exit_124|exit_125|exit_126|exit_127|signal|빈 값
-test_outcome_classify() {
+# TEST_ENV_FAILURE_PATTERN: 테스트가 코드가 아니라 환경 때문에 끝났음을 알리는 출력(확장 정규식). 실패한 실행의 로그에 있으면 INCONCLUSIVE 다 —
+# 통과로 바꾸지 않고, 코드 수정 턴과 수정 한도를 쓰지 않고 사용자에게 돌려준다. 빈 값이면 끈다.
+test_log_tail() { # log → 마지막 출력 세 줄(정지 안내용)
+  awk 'NF { l[n++ % 3] = $0 } END { for (i = (n > 3 ? n - 3 : 0); i < n; i++) printf "%s%s", substr(l[i % 3], 1, 200), (i < n - 1 ? " ⏎ " : "") }' "$1" 2>/dev/null || true
+}
+test_outcome_classify() { # [log]
   TEST_OUTCOME_CAUSE=""
   if [ "$BOUNDED_TIMED_OUT" = 1 ] || [ "$BOUNDED_GROUP_CLEANUP" = left ]; then TEST_OUTCOME=TIMEOUT; TEST_OUTCOME_CAUSE=watchdog
   elif [ "$BOUNDED_EXIT_CODE" -eq 124 ]; then TEST_OUTCOME=TIMEOUT; TEST_OUTCOME_CAUSE=exit_124
@@ -400,6 +412,8 @@ test_outcome_classify() {
   elif [ "$BOUNDED_EXIT_CODE" -eq 126 ] || [ "$BOUNDED_EXIT_CODE" -eq 127 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE="exit_$BOUNDED_EXIT_CODE"
   elif [ "$BOUNDED_EXIT_CODE" -ge 129 ]; then TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE=signal
   elif [ "$BOUNDED_EXIT_CODE" -eq 0 ]; then TEST_OUTCOME=PASS
+  elif [ -n "${1:-}" ] && [ -n "${TEST_ENV_FAILURE_PATTERN:-}" ] && grep -qE -- "$TEST_ENV_FAILURE_PATTERN" "$1"; then
+    TEST_OUTCOME=INCONCLUSIVE; TEST_OUTCOME_CAUSE="environment($(grep -m1 -oE -- "$TEST_ENV_FAILURE_PATTERN" "$1" | cut -c1-120))"
   else TEST_OUTCOME=FAIL
   fi
 }

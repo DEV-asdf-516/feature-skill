@@ -32,6 +32,7 @@
 bash <skill_dir>/scripts/feature-run.sh --feature <id>          # 처음이든 재실행이든 항상 이 형태
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --new    # 같은 worktree 에서 피처를 처음부터 다시
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft   # 정본을 TOON 초안으로 받기(읽기 전용, 모델 0회)
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft --replace-draft   # 쓰지 않을 초안이 남아 있을 때: contract-drafts/ 로 보관하고 새로 받기(손으로 옮기지 않는다)
 bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # REVIEW_OUTPUT_INVALID 로 멈춘 리뷰만 새 attempt 로 다시(사용자 승인 뒤, 유료 리뷰 1회 이상) — 그 외 상태에서는 효과 없음
 ```
 
