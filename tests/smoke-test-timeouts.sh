@@ -173,7 +173,7 @@ if printf '%s' "$prompt" | grep -q 'reviews/verify-[0-9-]*\(\.diag\)\{0,1\}\.log
   emit "$done_json"; exit 0
 fi
 if printf '%s' "$prompt" | grep -q 'units/[^ ]*/targeted-test-[0-9]*\(\.diag\)\{0,1\}\.log'; then
-  echo "unit-fix" >> "$MOCK_LOG"; echo "fixed by unit fix" >> src/a.txt
+  echo "unit-fix" >> "$MOCK_LOG"; echo "fixed by unit fix" >> src/a.txt; printf '%s' "$prompt" > "$MOCK_STATE/unit-fix.prompt"
   emit "$done_json"; exit 0
 fi
 echo "worker" >> "$MOCK_LOG"
@@ -342,7 +342,8 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || fail "T8: DONE 기대(exit $rc, $(status)/$(reason))"
 [ "$(seq_all)" = "worker|test-01|unit-fix|test-01|reviewer|full-test|full-lint" ] || fail "T8: 일반 실패의 수정 턴 흐름이 아님: $(seq_all)"
 [ "$(jq -sr '[.[].status] | join(",")' .agent-work/units/01-a/targeted-test.history.jsonl)" = "FAIL,PASS" ] || fail "T8: 실행 기록이 FAIL,PASS 가 아님"
-pass "T8: 일반 FAIL → 기존 수정 턴 1회 → 재테스트 통과 → DONE"
+grep -q 'Default: fix it and return without rerunning the targeted command' "$MOCK_STATE/unit-fix.prompt" && ! grep -q 'Rerun the failing tests' "$MOCK_STATE/unit-fix.prompt" || fail "T8: 수정 턴 규칙이 러너의 재검사를 알리지 않음"
+pass "T8: 일반 FAIL → 기존 수정 턴 1회 → 재테스트 통과 → DONE, 수정 턴의 기본은 전체 재실행 없이 돌려주는 것이다"
 
 # ===== T9: config 에 줄이 없어도 기본값으로 동작 =====
 reset_tree

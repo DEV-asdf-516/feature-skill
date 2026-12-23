@@ -325,7 +325,7 @@ case "$schema" in
   *'"context_updates"'*)
     unit="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"; n="${unit%%-*}"
     file="$(printf '%s\n' "$prompt" | sed -n 's/^\[UNIT SCOPE\] \({.*}\).*$/\1/p' | head -1 | jq -r '.files[0]')"
-    echo "worker $unit" >> "$MOCK_LOG"; echo "worker $unit" >> "$file"
+    echo "worker $unit" >> "$MOCK_LOG"; echo "worker $unit" >> "$file"; printf '%s' "$prompt" > "$MOCK_STATE/worker-$n.prompt"
     if [ -f "$MOCK_STATE/undecided-$n" ]; then
       mv "$MOCK_STATE/undecided-$n" "$MOCK_STATE/undecided-$n.used"
       printf '{"status":"UNDECIDED","undecided":[{"kind":"DOC_GAP","location":"%s","paths":["%s"],"decision_needed":"Which state?","options":["A","B"]}],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' "$file" "$file" > "$out"
@@ -739,6 +739,10 @@ TARGETED_TEST_TIMEOUT_SEC=77 expect2 "F3 PASS" 0 null
 grep -q "\[CONFIG\] 환경 변수가 config.sh 의 값 대신 쓰인다: .*TARGETED_TEST_TIMEOUT_SEC='77'(config.sh '1800')" "$TMP/run.log" || fail "F3: 셸 export 가 설정을 덮은 사실이 로그에 없음"
 [ "$(ran)" = 1 ] && [ "$(calls)" = 'validator|worker 01-core|worker 02-more|reviewer' ] && jq -e '.status == "PASS" and .items == []' "$AW/contract-preflight/last.json" >/dev/null && [ "$(cd "$WT" && cat config/*)" = "$cfg_before" ] \
   || fail "F3 PASS: 실행 1회·종전 호출·PASS 기록이 아니거나 검사 설정이 바뀜: $(ran) / $(calls)"
+# 선택 검사가 없는 프로젝트의 워커도 검사 소유권을 받는다: 이 unit 의 argv, 러너가 바로 돌린다는 것, 먼저 돌리지 않고 돌려주는 것이 기본이라는 것
+f3_prompt="$MOCK_STATE/worker-01.prompt"
+grep -q 'The runner decides whether this unit passes' "$f3_prompt" && grep -q 'Default: when the code is written, return DONE without running the targeted set' "$f3_prompt" && ! grep -q 'Run only the tests you wrote or changed in this unit' "$f3_prompt" && grep -q 'Never describe a check you did not run as passed' "$f3_prompt" \
+  && ! grep -q '^\[CHECK PLAN — ' "$f3_prompt" && sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' "$f3_prompt" | grep -q 'targeted_test' || fail "F3: 워커 프롬프트에 검사 소유권이나 이 unit 의 targeted_test 가 없음"
 pf_ready pfu; mode unknown
 expect2 "F3 UNKNOWN" 0 null
 [ "$(ran)" = 1 ] && [ "$(calls)" = 'validator|worker 01-core|worker 02-more|reviewer' ] && jq -e '.status == "UNKNOWN" and ([.items[].status] == ["UNKNOWN"])' "$AW/contract-preflight/last.json" >/dev/null \
