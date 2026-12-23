@@ -120,7 +120,7 @@ completed() { # 이름 이전-authority
 project() { # dir [NAME VALUE…]
   local dir="$1"; shift
   shared_layout_project "$dir" "$A" || fail "프로젝트 준비 실패"
-  config_fixture_set "$dir/.claude/feature/config.sh" CLAUDE_BIN "$TMP/bin/claude" CODEX_BIN "$TMP/bin/codex" TEST_CMD "echo full-test >> $TMP/calls.log; [ ! -e $TMP/mock/fail-test ]" \
+  config_fixture_set "$dir/.claude/feature/config.sh" CLAUDE_BIN "$TMP/bin/claude" CODEX_BIN "$TMP/bin/codex" TEST_CMD "echo full-test >> $TMP/calls.log; if [ -e $TMP/mock/mutate-test ]; then echo test-mutated >> src/a.txt; fi; [ ! -e $TMP/mock/fail-test ]" \
     WORKER_CLI codex REVIEWER_CLI claude VALIDATOR_CLI claude FIXER_CLI claude DESIGNER_CLI claude "$@" || fail "설정 준비 실패"
   mkdir -p "$dir/src" "$dir/tests"; echo "base a" > "$dir/src/a.txt"
   printf '#!/usr/bin/env bash\necho "test $1" >> "$MOCK_LOG"\n' > "$dir/tests/unit.sh"
@@ -416,7 +416,15 @@ mismatched() { # 이름 — 워커 없이 WORKER_SESSION_MISMATCH, 세션 기록
   run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && ! models | grep -q worker || fail "$1: 워커 없는 WORKER_SESSION_MISMATCH 가 아님($RC·$(reason)): $(models)"
   cmp -s "$LEDGER" "$TMP/old-ledger" && [ ! -e "$LEDGER.gen1" ] && [ ! -e "$AW/worker-handoff.json" ] && [ "$(session .generation)" = 1 ] || fail "$1: 세션 기록이 바뀜"
 }
-rebound "TST-012 최종 수정"
+rebound "TST-012 최종 수정"; keep final-rebound
+: > "$MOCK_STATE/fail-test"; : > "$MOCK_STATE/mutate-test"
+run
+[ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ "$(models)" = 'reviewer|full-test' ] \
+  && [ "$(jq -r .test_retries "$AW/run-state.json")" = 0 ] && [ "$(session .generation)" = 1 ] \
+  && cmp -s "$LEDGER" "$TMP/old-ledger" && [ ! -e "$LEDGER.gen1" ] && [ ! -e "$AW/worker-handoff.json" ] \
+  || fail "TST-012 수정하는 TEST_CMD: 미승인 tree 를 이관하거나 호출 전 수정 한도를 소모함($RC·$(reason)): $(models)"
+rm "$MOCK_STATE/mutate-test"; restore final-rebound
+pass "TST-012: TEST_CMD 가 바꾼 미승인 tree 는 재결속 후 첫 verify-fix 근거가 아니며 원장·세대·수정 한도를 지킨다"
 : > "$MOCK_STATE/fail-test"; echo 'mv "$MOCK_STATE/fail-test" "$MOCK_STATE/passed-test"; echo fixed >> src/a.txt' > "$MOCK_STATE/work-.sh"
 run; [ "$RC" = 0 ] && [ "$(jq -r .status "$AW/run-state.json")" = DONE ] && [ "$(models)" = 'reviewer|full-test|worker |reviewer|full-test' ] || fail "TST-012 최종 수정: DONE 에 이르지 않음($RC·$(reason)): $(models)"
 renewed "TST-012 최종 수정" '.version == 2 and .next_site == "verify-fix" and .source_evidence.kind == "approval"'

@@ -1439,9 +1439,13 @@ contract_rc=0; contract_change_rebase_check || contract_rc=$?
 [ "$contract_rc" = 0 ] || stop_need_user CONTRACT_CHANGE_INTERRUPTED "$CONTRACT_CHANGE_DETAIL"
 # If an active recovery lost its pointer, old completed units cannot regain
 # authority just because the ordinary execution path sees no active.json.
-if [ -d "$WORK_DIR/recovery/approved" ] && [ ! -e "$WORK_DIR/recovery/active.json" ] &&
+if unit_recovery_records_present && [ ! -e "$WORK_DIR/recovery/active.json" ] &&
     [ ! -L "$WORK_DIR/recovery/active.json" ]; then
   source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+  chain_recovery_open_obligations >/dev/null || {
+    recovery_guard_publish BLOCKED_UNSAFE OBLIGATIONS_UNREADABLE "$WORK_DIR/recovery/approved" "$WORK_DIR/recovery/obligations"
+    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "해제된 복구의 재검증 의무를 읽을 수 없습니다. 이전 완료를 재사용하지 않았고 작업과 기록을 보존했습니다."
+  }
   for started in "$WORK_DIR"/recovery/approved/*/started; do
     [ -e "$started" ] || [ -L "$started" ] || continue
     ! chain_recovery_generation_closed "${started%/started}" || continue
@@ -2673,8 +2677,6 @@ while :; do
           rv_level="$(jq -r '.risk_level // "UNKNOWN"' "$CHECK_RECORD")"
           log "위험도별 추가 검증 실패(규칙·검증 위반, risk_level $rv_level) — $CHECK_LOG"
           [ "$TEST_RETRIES" -ge "$MAX_TEST_RETRIES" ] && stop_need_user RISK_VERIFY_RETRIES_EXHAUSTED "위험도별 추가 검증(${RISK_VERIFY_CMD:-})의 위반이 자동 수정 한도(MAX_TEST_RETRIES=$MAX_TEST_RETRIES, 최종 테스트 수정과 공유 — 이미 ${TEST_RETRIES}회 사용) 뒤에도 남아 있다(risk_level $rv_level) — TEST_CMD 를 실행하지 않았고 DONE 이 아니다. 진단 원본: $CHECK_LOG (기록: $CHECK_RECORD, 이전 실행: $WORK_DIR/risk-verify/history.jsonl). 복구: 진단이 가리키는 문제를 feature-scope 범위 안에서 직접 고치거나(고친 코드는 재리뷰·재검증을 지난다) 검증 명령 쪽이 틀렸으면 프로젝트 설정을 고친 뒤 같은 명령으로 재실행. 체크포인트·run-state·지문을 지우거나 고쳐서 넘기지 않는다"
-          TEST_RETRIES=$((TEST_RETRIES + 1))
-          write_state verify RUNNING "" "worker-fix $TEST_RETRIES/$MAX_TEST_RETRIES (risk-verify)"
           # 기존 worker-fix 프롬프트(세션 계약 지문에 포함 — 바꾸지 않는다)의 ${TEST_LOG} 로 진단 묶음을 넘긴다. 수정 뒤 기존 승인은 무효 → 재리뷰 → verify 재진입 시 재검증.
           rv_diag="${CHECK_LOG%.log}.diag.log"
           {
@@ -2688,6 +2690,8 @@ while :; do
           } > "$rv_diag.tmp" && mv "$rv_diag.tmp" "$rv_diag" || env_error "위험도별 검증 진단 묶음 기록 실패: $rv_diag"
           ensure_feature_worker_session
           worker_rotation_followup_boundary verify-fix
+          TEST_RETRIES=$((TEST_RETRIES + 1))
+          write_state verify RUNNING "" "worker-fix $TEST_RETRIES/$MAX_TEST_RETRIES (risk-verify)"
           TEST_LOG="$rv_diag" WORKER_CALL_REASON=verify_fix_risk NATIVE_WORKER_SITE=verify-fix run_worker worker-fix.md
           STAGE=review; continue;;   # 워커 수정 후 기존 승인은 무효 → 재리뷰 필수 → 승인되면 verify 가 검증부터 다시 한다
         30) stop_need_user RISK_VERIFY_ERROR "위험도별 추가 검증(${RISK_VERIFY_CMD:-})을 끝까지 실행하지 못했다 — $CHECK_KIND: $CHECK_DETAIL. 통과·생략·위반 어느 것으로도 처리하지 않았고 워커·리뷰어를 부르지 않았으며 TEST_CMD 도 실행하지 않았다(DONE 아님, 자동 코드 수정 없음). 로그: $CHECK_LOG, 기록: $CHECK_RECORD. 복구(kind 별): RESULT_INVALID = 명령이 exit 0 일 때 \$RISK_VERIFY_RESULT 에 {\"risk_level\":\"LOW|MEDIUM|HIGH|CRITICAL|UNKNOWN\", \"checks\":[{\"name\":…,\"status\":\"PASS|FAIL|SKIPPED\"}]} 를 쓰도록 프로젝트 어댑터를 고친다(결과가 없으면 위험도를 LOW 로 가정하지 않는다) / RESULT_INCONSISTENT = exit 0 인데 checks 에 FAIL 이 있다: 실패한 검증이 있으면 명령이 exit 1 + 진단을 내도록 어댑터를 고친다(코드 위반으로 처리하지 않았다 — 워커 수정 없음) / COMMAND_NOT_RUNNABLE = 도구 설치·경로·실행 권한 / TIMEOUT = RISK_VERIFY_TIMEOUT_SEC 조정 또는 검증 범위 축소 / UNEXPECTED_EXIT·NO_DIAGNOSTICS = 0(정상)·1(위반 + 진단 출력)·그 외(오류) 계약 / INVALID_CONFIG = RISK_VERIFY_TIMEOUT_SEC 를 양의 정수로 / WORKTREE_MODIFIED = 검증이 소스를 바꿨다: 기록의 modified_paths 를 확인해 되돌릴지 사용자가 정하고(자동 원복 없음 — 범위 안 변경이 남으면 승인 지문이 달라져 재리뷰를 지난다) 명령이 작업 트리 밖(임시 디렉터리)에서 산출물을 만들게 고친다 / INDEX_MODIFIED = 검증이 git index 를 바꿨다: index 를 검증 전 상태로 직접 되돌린다(자동 복구 없음) — 되돌리기 전의 재실행은 검증 명령·모델 호출 0회로 다시 멈춘다. 고친 뒤 같은 명령으로 재실행하면 검증부터 다시 돈다. RISK_VERIFY_CMD 를 비워 검증을 끄는 것은 사용자가 명시적으로 정할 때만";;
@@ -2745,11 +2749,11 @@ while :; do
         verify_attr_lines="$(jq -r '.[].line' <<< "$verify_attr")"
         while IFS= read -r verify_attr_line; do [ -z "$verify_attr_line" ] || log "$verify_attr_line"; done <<< "$verify_attr_lines"
         [ "$TEST_RETRIES" -ge "$MAX_TEST_RETRIES" ] && stop_need_user TEST_RETRIES_EXHAUSTED "테스트 실패 $((TEST_RETRIES + 1))회 — $test_log. 명령별 귀속(진단 — 결과를 바꾸지 않는다): $(paste -sd' ' - <<< "$verify_attr_lines")"
-        TEST_RETRIES=$((TEST_RETRIES + 1))
-        write_state verify RUNNING "" "worker-fix $TEST_RETRIES/$MAX_TEST_RETRIES"
         # 후속 경계 세션 교체 판단: TEST/LINT 가 작업 트리를 바꿀 수 있으므로 승인 지문을 이 자리에서 다시 확인한다(worker_rotation_followup_boundary)
         ensure_feature_worker_session
         worker_rotation_followup_boundary verify-fix
+        TEST_RETRIES=$((TEST_RETRIES + 1))
+        write_state verify RUNNING "" "worker-fix $TEST_RETRIES/$MAX_TEST_RETRIES"
         # 진단 묶음은 실행 기록이 있으면 늘 만든다(귀속 줄을 싣는다). 출력 요약(판정 아님)은 실패 위치 줄이 있을 때만 요약 절로, 아니면 원본 출력 절로 싣는다. verify.history.jsonl 의 log 는 원본 그대로
         verify_fix_log="${test_log%.log}.diag.log"; CHECK_DIGEST=""
         jq -nc --argjson rc "$rc" '{status:"FAIL", kind:"final-test", exit_code:$rc, timed_out:false}' > "$test_log.record.json" \

@@ -143,10 +143,6 @@ save_consensus_checkpoint() { # round next_step review snapshot [candidate-base]
 # 사용자 판단으로 넘어가는 종료(ASK_USER/DEADLOCK/MAX_ROUNDS)는 라운드 중간에서 이어가지 않는다 — 체크포인트를 초기 상태로 되돌린다(파일 삭제 대신 덮어쓰기).
 # 이 초기 상태는 "합의를 다시 돌린다면 Round 1 부터" 라는 뜻일 뿐 재검증 예약이 아니다: 재개는 아래 사용자 에스컬레이션 체크포인트가 먼저 판정한다.
 reset_consensus_checkpoint() { save_consensus_checkpoint 1 "VALIDATOR_PENDING" "" ""; }
-designer_disposed_since_checkpoint() { # 저장된 디자이너 차례의 candidate 가 수용됐는가 — 수용은 disposition 을 원장에 함께 남긴다(contract_candidate_accept)
-  jq -se --arg s "$TARGET" --argjson r "$round" --arg at "$(jq -r '.updated_at // ""' "$RESUME_STATE")" \
-    'any(.[]; .type == "DISPOSITION" and .role == "DESIGNER" and .stage == $s and .round == $r and .recorded_at >= $at)' "$DECISIONS_JOURNAL" > /dev/null 2>&1
-}
 restart_from_round_1() { round=1; next_step="VALIDATOR_PENDING"; prev_review=""; prev_snapshot=""; }
 # 사용자 에스컬레이션 종료: 마지막 실제 리뷰·blocker·발생 시점 지문을 user-escalation-resume-<target>.json(WAITING_USER)에 **먼저** 남기고, 그 뒤에 합의 체크포인트를 초기화한다.
 # (DEADLOCK/MAX_ROUNDS 는 리뷰 경로가 체크포인트에만 있었으므로 순서가 바뀌면 근거가 사라진다.) 기록 뒤 초기화 전에 죽어도 재실행은 WAITING_USER 를 먼저 본다.
@@ -250,16 +246,15 @@ if [ -f "$RESUME_STATE" ]; then
           # native Agent 디자이너의 인계 요청이 진행 중이다(재실행 pass) — 문서가 바뀐 것은 그 Agent 의 결과일 수 있다. '호출 중 죽음'으로 보고 건너뛰지 않고
           # 호출 지점으로 가서 캡처된 결과를 검증·수용한다(호출 전 문서 지문·source tree 는 요청에 저장된 값으로 scope 가드를 그대로 적용).
           echo "[$(date '+%F %T')] 디자이너 native 요청 진행 중 — 호출 지점에서 결과를 확인한다"
-        elif [ "$next_step" = DESIGNER_PENDING ] && [ "$saved_editable" != "$cur_editable" ] && ! designer_disposed_since_checkpoint; then
-          # 디자이너가 고친 것이 아니다(이 차례의 disposition 이 원장에 없다) — 오케스트레이터가 수용시킨 새 계약이다. 종결 라운드로 넘기면 새 계약의
-          # 문제를 고칠 디자이너 차례 없이 MAX_ROUNDS 로 멈춘다. 저장된 리뷰는 옛 계약에 대한 것이므로 상위 입력이 바뀐 때와 같이 처음부터 본다.
-          echo "[$(date '+%F %T')] 디자이너 차례에 계약이 초안 수용으로 바뀌었다 — 저장된 리뷰는 옛 계약에 대한 것이라 무효, Round 1 부터 다시 검증"
-          restart_from_round_1
-        elif [ "$next_step" = DESIGNER_PENDING ] && [ "$saved_editable" != "$cur_editable" ]; then
-          # 디자이너 candidate 가 수용된 뒤 체크포인트를 옮기기 전에 죽었다. 같은 수정을 다시 시키면 disposition 중복·이중 수정 위험.
-          echo "[WARN] 디자이너 호출 중 문서 변경 흔적 감지 — 같은 수정을 재실행하지 않고 다음 검증 라운드로 진행"
+        elif [ "$next_step" = DESIGNER_PENDING ] && contract_designer_acceptance_matches "$RESUME_STATE"; then
+          # candidate 수용 뒤 체크포인트를 옮기기 전에 중단했다. disposition·문서 변경 유무와 무관하게 같은 수용을 다시 시키지 않는다.
+          echo "[WARN] 체크포인트에 결속된 디자이너 수용 확인 — 같은 수정을 재실행하지 않고 다음 검증 라운드로 진행"
           round=$((round + 1)); next_step="VALIDATOR_PENDING"
           save_consensus_checkpoint "$round" "$next_step" "$prev_review" "$prev_snapshot"
+        elif [ "$next_step" = DESIGNER_PENDING ] && [ "$saved_editable" != "$cur_editable" ]; then
+          # 현재 계약이 이 차례의 candidate 수용과 일치하지 않는다. 별도 초안을 종결 라운드로 넘기지 않는다.
+          echo "[$(date '+%F %T')] 디자이너 차례에 계약이 초안 수용으로 바뀌었다 — 저장된 리뷰는 옛 계약에 대한 것이라 무효, Round 1 부터 다시 검증"
+          restart_from_round_1
         fi;;
       *) echo "[WARN] 알 수 없는 next_step '$next_step' — Round 1 부터 다시 검증"; restart_from_round_1;;
     esac

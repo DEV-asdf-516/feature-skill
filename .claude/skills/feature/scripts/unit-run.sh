@@ -326,7 +326,7 @@ run_unit() { # unit-id
   fi
   # 해제된 복구 세대의 재검증 의무가 남은 unit 은 후속 복구 계획에서만 완료로 돌아간다
   local obligated=0
-  if [ -z "${CHAIN_RECOVERY_PLAN:-}" ] && [ -f "$unit_dir/done.json" ] && [ -e "$WORK_DIR/recovery/obligations" ]; then
+  if [ -z "${CHAIN_RECOVERY_PLAN:-}" ] && [ -f "$unit_dir/done.json" ] && unit_recovery_records_present; then
     source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
     if chain_recovery_unit_obligated "$id"; then obligated=1; fi
   fi

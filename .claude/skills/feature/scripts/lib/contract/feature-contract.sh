@@ -13,7 +13,7 @@ feature_contract() { # <command> [args…] → bin/feature-contract 의 stdout·
 # ---------- 피처 산출물(정본·원장·state·초안) ----------
 # 정본 파일 바이트가 곧 canonical 바이트다 — 정본 sha 는 파일의 sha256 이다.
 # contract-state.json(러너 checkpoint, 수동 수정 금지): {version, canonical_sha256, request_txt_sha256, request_frozen(null|request 절 객체),
-#   journal{lines, prefix_sha256}, pending(null|수용 marker {role, base_sha, new_sha, input_path, dispositions_path?, journal_lines_before, request_txt_sha?}), updated_at}
+#   journal{lines, prefix_sha256}, pending(null|수용 marker {role, base_sha, new_sha, input_path, dispositions_path?, journal_lines_before, request_txt_sha?}), last_accept, updated_at}
 CONTRACT_FILE="$WORK_DIR/feature-contract.json"
 CONTRACT_STATE="$WORK_DIR/contract-state.json"
 CONTRACT_REQUEST_TXT="$WORK_DIR/request.txt"
@@ -93,8 +93,20 @@ contract_pending_finish() { # 수용 marker 의 남은 단계를 멱등으로 �
     mkdir -p "$CONTRACT_DRAFTS_DIR" && mv "$input" "$dest.toon" || return 2
     [ ! -f "$CONTRACT_DRAFT_BASE" ] || mv "$CONTRACT_DRAFT_BASE" "$dest.base" || return 2
   fi
-  contract_state_update '.canonical_sha256 = $n | .request_txt_sha256 = (.request_txt_sha256 // .pending.request_txt_sha // null) | .pending = null' \
+  contract_state_update '.canonical_sha256 = $n | .request_txt_sha256 = (.request_txt_sha256 // .pending.request_txt_sha // null)
+      | .last_accept = (.pending | {role, stage, round, base_sha, new_sha, checkpoint_sha256}) | .pending = null' \
     --arg n "$new_sha" || return 2
+}
+
+# disposition 은 선택적이다. 완료한 수용 marker 를 체크포인트·정본에 묶어 중단된 동일 디자이너 차례만 재사용한다.
+contract_designer_acceptance_matches() { # consensus checkpoint → 0 같은 candidate 수용 / 1 근거 없음·불일치
+  [ -f "$1" ] && [ -f "$CONTRACT_STATE" ] || return 1
+  jq -e --slurpfile cp "$1" --arg cs "$(contract_file_sha "$1")" --arg cur "$(contract_file_sha "$CONTRACT_FILE")" '
+    . as $state | .last_accept as $a | $cp[0] as $c
+    | $state.pending == null and $state.canonical_sha256 == $cur
+      and $c.next_step == "DESIGNER_PENDING" and ($c.candidate_base | type == "string")
+      and $a.role == "DESIGNER" and $a.stage == $c.target and $a.round == $c.round
+      and $a.base_sha == $c.candidate_base and $a.new_sha == $cur and $a.checkpoint_sha256 == $cs' "$CONTRACT_STATE" >/dev/null 2>&1
 }
 
 contract_pending_recover() { # 0 marker 없음·복구됨 / 1 정본이 base·new 어느 쪽도 아니다(CONTRACT_TAMPERED) / 2 환경 오류 / 3 원장 앞부분이 바뀜(DECISION_JOURNAL_TAMPERED)
@@ -374,8 +386,9 @@ contract_candidate_accept_in() { # contract_candidate_accept 의 인자 + 임시
     cp "$tmp/records.jsonl" "$records.tmp.$$" && mv "$records.tmp.$$" "$records" || return 2
   fi
   new="$(sha256_stdin < "$tmp/candidate.json")"
-  contract_state_update '.pending = {role:"DESIGNER", base_sha:$b, new_sha:$n, input_path:null, dispositions_path:(if $d == "" then null else $d end), journal_lines_before:$l}' \
+  contract_state_update '.pending = {role:"DESIGNER", stage:$s, round:$r, base_sha:$b, new_sha:$n, checkpoint_sha256:$cp, input_path:null, dispositions_path:(if $d == "" then null else $d end), journal_lines_before:$l}' \
     --arg b "$cur" --arg n "$new" --arg d "$records" --argjson l "$(contract_journal_lines)" \
+    --arg s "$target" --argjson r "$round" --arg cp "$(contract_file_sha "$WORK_DIR/consensus-$target.json")" \
     && cp "$tmp/candidate.json" "$CONTRACT_FILE.tmp.$$" && mv "$CONTRACT_FILE.tmp.$$" "$CONTRACT_FILE" \
     && contract_pending_finish || return 2
   CONTRACT_GATE_DETAIL=""

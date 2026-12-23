@@ -105,6 +105,10 @@ pass "R3. 활성 복구 중 버린 요청: 증명되면 보관하고 새 요청�
 
 smoke_case_done R1; fi
 
+reissue() { # label unit
+  ( source "$LOADER" && delivery_record_issue "$DELIVERED" "$1" feature-worker '{"base":null,"omit":[],"changed":[],"withdrawn":[],"extras":null}' '[]' "$2" ) || fail "발행 기록 실패: $1"
+}
+
 if smoke_case R4; then
 # ---- R4 ----
 blocked() { # 이름 사유 unit 시도 [preview] — 지금 상태(restore base 뒤 변경)의 판정
@@ -124,9 +128,6 @@ blocked() { # 이름 사유 unit 시도 [preview] — 지금 상태(restore base
   quiet "R4 $1"
 }
 case_of() { restore base; eval "$3"; blocked "$1" "$2" 05-five worker; }   # 이름 사유 변경-명령
-reissue() { # label unit
-  ( source "$LOADER" && delivery_record_issue "$DELIVERED" "$1" feature-worker '{"base":null,"omit":[],"changed":[],"withdrawn":[],"extras":null}' '[]' "$2" ) || fail "발행 기록 실패: $1"
-}
 slot_to() { edit "$REQ5" ".slot = \"$1\""; edit "$PTR5" ".slot = \"$1\""; }
 case_of "before 단독" DISCARD_RECORD_MISSING 'mv "$PTR5" "$TMP/ptr"; mv "$REQ5" "$TMP/req"'
 case_of "보관 포인터 없음" DISCARD_RECORD_MISSING 'mv "$PTR5" "$TMP/ptr"'
@@ -173,7 +174,16 @@ planned() { # 이름
   quiet "$1"
 }
 restore base; edit "$REQ5" '.abandoned_from_state = "DISPATCHING" | .abandoned_dispatch_evidence = {verdict:"DENIED", detail:"d"}'; planned "R5 거부 확인"
-restore base; edit "$REQ5" '.abandoned_from_state = "RESULT_READY"'; echo '{}' > "$AW/native-agent/results/$ID5.capture.json"; planned "R5 결과 캡처"
+# 캡처의 존재만으로 종료를 증명하지 않는다. 요청에 결속된 실제 훅의 필드를 갖춘 모의 기록을 사용한다.
+restore base; edit "$REQ5" '.abandoned_from_state = "RESULT_READY"'
+CAP5="$AW/native-agent/results/$ID5.capture.json"
+echo '{}' > "$CAP5"
+out="$(preview)"
+jq -e '.verdict == "NO_CANDIDATE" and .chain_recovery.blocked.reason == "STATE_UNREADABLE" and .chain_recovery.blocked.unit == "05-five"' <<< "$out" >/dev/null || fail "R5: 빈 캡처를 종료 근거로 수용: $out"
+quiet "R5 빈 캡처"
+jq '{version:1, request_id:.request_id, agent_id:(.post_tool.agent_id // .resume_agent_id), session_id:.owner_session_id, dispatch_sha256_observed:.dispatch_sha256}' "$REQ5" > "$CAP5"
+jq -e '.agent_id | type == "string" and length > 0' "$CAP5" >/dev/null || fail "R5: 캡처 fixture 에 agent 식별자 없음"
+planned "R5 결속된 결과 캡처"
 restore base; edit "$DELIVERED" 'del(.calls[].unit, .calls[].issued)'; planned "R5 이전 형식"
 restore base; reissue worker-20991231-235959 02-two; planned "R5 다른 unit 의 뒤 호출"
 pass "R5. 끝났음이 확인된 요청과 이전 형식의 기록은 계획에 들어간다"

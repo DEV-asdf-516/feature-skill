@@ -33,7 +33,7 @@
 
 `.claude/feature/config.sh` 가 이 저장소의 프로젝트 설정이다. 배포되는 템플릿(`.claude/skills/feature/config.sh`)을 읽은 뒤 이 저장소의 `TEST_CMD`·`LINT_CMD`·`CONTRACT_PREFLIGHT_CMD` 를 덮는다. 로더는 스킬이 이 저장소 안에서 돌 때만 이 파일을 쓴다.
 
-`CONTRACT_PREFLIGHT_CMD` 는 `tests/contract-preflight.sh` 다. unit 의 `targeted_test` 가 `tests/run-smokes.sh` 를 직접 부르면 `--plan --json` 으로 선택을 확인하고, 틀렸거나 `--strict-selectors` 가 없으면 계약을 수용하지 않는다. 빌드·스모크·모델은 부르지 않는다. unit 이 만들 파일에 달린 선택은 `UNKNOWN` 으로 두었다가 그 unit 이 시작될 때 다시 확인한다.
+`CONTRACT_PREFLIGHT_CMD` 는 `tests/contract-preflight.sh` 다. unit 의 `targeted_test` 가 `tests/run-smokes.sh` 를 직접 부르면 `--plan --json` 으로 선택을 확인하고, 틀렸거나 `--strict-selectors` 가 없으면 계약을 수용하지 않는다. 빌드·스모크·모델은 부르지 않는다. unit 이 만들 파일에 달린 선택은 `UNKNOWN` 으로 두었다가 그 unit 이 시작될 때 다시 확인한다. 현재 계획이 유효해도 앞 unit 이 선택된 파일이나 실행기를 변경하면 `SMOKE_PLAN_MAY_CHANGE`로 같은 재확인을 예약한다. 그 밖의 PASS는 반복 확인하지 않으며, 명시적 선택자의 strict 필수 여부는 미래 파일 판정과 독립적으로 검사한다.
 
 ```bash
 bash tests/run-smokes.sh --strict-selectors --plan tests/smoke-contract-change.sh:safety   # 계약에 적기 전에 확인
@@ -85,10 +85,11 @@ install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 
 
 ### 워커와 러너의 중복 실행 관측
 
-`python3 tests/worker-overlap.py <.agent-work 디렉터리>...` 는 이미 있는 기록(native 요청·unit 계약·러너의 테스트 기록·비용·워커 전사)만 읽어, 워커가 러너 몫의 `targeted_test` 를 먼저 돌린 횟수와 시간, 워커 시간·비용, 수정 턴과 러너 실패, 경과 시간을 센다. 모델과 테스트를 부르지 않는다.
+`python3 tests/worker-overlap.py <.agent-work 디렉터리>...` 는 이미 있는 기록(native 요청·unit 계약·러너의 테스트 기록·비용·워커 전사)만 읽어, 명시적인 smoke 파일·사례 선택자가 겹친 후보와 그 명령의 대기시간, 워커 시간·비용, 수정 턴과 러너 실패, 경과 시간을 센다. 파일·사례는 정확히 비교하며 축약·패턴·변수·복합 명령, 손상되거나 종료가 확인되지 않은 전사는 미관측이다. 선택자 일치만으로 입력(tree·데이터·환경)이 같은 중복 실행이라고 확정하지 않는다. 모델과 테스트를 부르지 않는다.
 
 - 규칙(전사에 실린 문구로 가른다)·모델·턴 종류·targeted 목록 크기가 같은 칸끼리만 비교한다. 어느 한쪽이 20턴보다 적으면 "미확인" 으로 둔다. 과제가 서로 다른 관찰 자료라 차이가 나와도 규칙의 효과를 증명하지는 않는다.
-- 종전 규칙의 기준(2026-12-16~23, 관측 196턴): 94턴(48%)이 목록 전체를 한 명령으로 먼저 돌렸고 겹친 시간은 297분이다. 작은 과제로 종전 규칙과 새 규칙을 비교한 실모델 실험 두 번(규칙마다 5회씩)은 양쪽 모두 0회라 차이를 확인하지 못했다. 실험한 문구는 지금 문구의 앞 판이다.
+- 러너 이력은 정상적으로 읽은 빈 파일만 0건으로 센다. 누락·읽기 실패·손상된 행이 있으면 JSON의 `runner_tests`·`runner_failures`는 `null`, 텍스트는 `미관측`이며 사유를 남긴다. `runner_observed_tests`·`runner_observed_failures`는 읽힌 유효 행만 센 하한이고, `runner_history_complete`·`runner_history_issues`가 파일/행별 완전성과 사유를 구분한다. 이는 남아 있는 이력의 읽기 완전성이지 과거 실행의 무결성을 증명하지 않는다.
+- 종전 도구의 196턴·94턴(48%)·297분 집계는 파일명 부분 일치에 의한 오탐이 있어 중복 실행 기준값으로 사용하지 않는다. 수정한 정확 비교로 다시 관측하기 전에는 유효한 기준값이 없다. 작은 과제로 종전 규칙과 새 규칙을 비교한 실모델 실험 두 번(규칙마다 5회씩)은 양쪽 모두 0회라 차이를 확인하지 못했다. 실험한 문구는 지금 문구의 앞 판이다.
 - 겹친 시간이 줄지 않거나 수정 턴·러너 실패가 늘면 워커 규칙 커밋만 되돌린다. 다른 수정은 그 커밋에 기대지 않는다.
 
 ### 측정 절차
@@ -144,6 +145,7 @@ bash tests/run-smokes.sh smoke-native          # native Agent 전 구간: 브리
 bash tests/run-smokes.sh smoke-native-discard-recovery # 버린 워커 요청이 있는 사슬 복구: 계획·승인·중단·재개, 증명되지 않는 시도의 사유별 거부, 이전 형식의 기록. LLM 호출 없음
 bash tests/run-smokes.sh smoke-chain-recovery-lineage # 사슬 복구의 재사용 판정(이 이름으로 시작하는 세 파일): 뒤 unit 이 고친 파일, 끊긴 계보, 없어진 결과, 유실·변조, 최종 검사와 마지막 수리. 기준 커밋의 실패와 대조. LLM 호출 없음
 bash tests/run-smokes.sh smoke-chain-recovery-replan # 복구 세대의 후속 계획·해제(이 이름으로 시작하는 두 파일): 승인 무효, 단계마다 강제 종료와 재개, 이어받는 예산, 재검증 의무, 조회와 실행의 같은 판정. LLM 호출 없음
+bash tests/smoke-chain-recovery-evidence.sh # 작은 기록 픽스처: PASS 계보·구버전 호환, 해제 의무, 폐기 호출 예산, context 순서, 환경 실패 분류. 빌드·LLM 없음
 bash tests/run-smokes.sh smoke-runtime-rebind   # 멈춘 피처의 재결속: 조회·승인·적용·finalize, 거부와 보류, 단계마다 강제 종료와 재개, 남은 옛 러너, 새 세대의 워커 세션. 옛 러너 식별은 macOS 에서만 통과로 센다. LLM 호출 없음
 bash tests/run-smokes.sh smoke-runtime         # 런타임 로더, 실행 파일 검증, 업그레이드. LLM 호출 없음
 bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. INCONCLUSIVE 는 아래 "차등 시험의 판정 불가". LLM 호출 없음

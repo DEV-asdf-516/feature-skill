@@ -117,6 +117,8 @@
             │   ├── scope.sh     # feature-scope manifest·기준선 가드·CLI 종료 코드≠의미적 완료·결과/경로/범위 가드
             │   ├── unit.sh      # 구현 단위 manifest·unit 유효 계약 스냅샷·rolling implementation context
             │   ├── consensus.sh # 문서 합의 체크포인트 공용 정의
+            │   ├── chain-recovery.sh # 비파괴 사슬 복구의 호환 진입점 — chain-recovery/ 아래 책임별 모듈을 로드
+            │   ├── chain-recovery/   # 근거·계획·세대·질문·시도·계보·검사·조회·취소: 읽을 파일은 이 디렉터리의 README.md 참고
             │   ├── feature-contract.sh # 계약 명령(bin/feature-contract)의 bash 래퍼
             │   └── review.sh    # 범위·승인·수정자 재개 지문·리뷰 계약 문서 지문·fix_ref·impl_approval_current·verify_approved_fingerprint
             ├── state/

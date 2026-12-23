@@ -66,8 +66,13 @@ _rebind_work_holds() { # → stdout: 끝나지 않은 작업마다 한 줄(까�
   file="$REBIND_WORK/native-agent/pending.json"
   if [ -e "$file" ] || [ -L "$file" ]; then
     state="$(jq -r .request_id "$file" 2>/dev/null)"
-    echo "수용하지 않은 native 요청이 있다(${state:-읽을 수 없음}) — 결과를 받은 뒤 $run 으로 수용하거나, 사용자 결정 뒤 $(printf 'cd %q && feature-skill exec native-agent-bridge.sh discard %q' "$REBIND_TREE" "$state")"
+    echo "수용하지 않은 native 요청이 있다(${state:-읽을 수 없음}) — 결과를 받은 뒤 $run 으로 수용한다. 미전송 또는 종료가 확인된 요청만 사용자 결정 뒤 $(printf 'cd %q && feature-skill exec native-agent-bridge.sh discard %q' "$REBIND_TREE" "$state")"
   fi
+  # discard removes pending, not the possibility of an in-flight Agent. Use
+  # the same terminal evidence as recovery, scoped to this feature/worktree.
+  state="$(cd "$REBIND_TREE" && source "$FEATURE_SKILL_DIR/scripts/lib/contract/chain-recovery.sh" &&
+    chain_recovery_native_unfinished "$REBIND_WORK" "$REBIND_FEATURE")" || state="native 요청 종료 여부를 읽을 수 없다: $REBIND_WORK/native-agent"
+  [ -z "$state" ] || printf '%s\n' "$state"
   for file in "$REBIND_WORK"/.session-*.codex-turn.json; do
     [ -e "$file" ] || [ -L "$file" ] || continue
     state="$(jq -r '.state // ""' "$file" 2>/dev/null)"
@@ -233,8 +238,18 @@ _rebind_switch() { # BINDING_SWITCHED
   _rebind_record BINDING_SWITCHED
 }
 
-_rebind_verify() { # VERIFIED
+_rebind_verify_state() { # Read again under the runner lock, including on resumed completed steps.
+  local current holds
+  current="$(jq -cS . "$REBIND_TREE/.agent-work/runtime.json" 2>/dev/null)" &&
+    [ "$current" = "$(jq -cS .target "$REBIND_JOURNAL")" ] ||
+    { _rebind_hold "현재 결속이 재결속 대상과 다르다: $REBIND_TREE/.agent-work/runtime.json"; return; }
   _rebind_files_same || { _rebind_hold "$REBIND_DETAIL"; return; }
+  holds="$(_rebind_work_holds)"
+  [ -z "$holds" ] || { _rebind_hold "끝나지 않은 작업이 있다"$'\n'"$holds"; return; }
+}
+
+_rebind_verify() { # VERIFIED
+  _rebind_verify_state || return
   _store_step rebind-did-VERIFIED
   _rebind_record VERIFIED
 }
@@ -243,6 +258,7 @@ _rebind_old_runners() { # OLD_RUNNERS_GONE — 결속을 옛 버전에서 이미
   local alive
   alive="$(_rebind_runners)"
   [ -z "$alive" ] || { _rebind_hold "이 worktree 의 러너일 수 있는 프로세스가 남아 있다 — 끝난 뒤 잇는다. 러너 잠금은 그대로 쥐고 있다"$'\n'"$(sed 's/^/         /' <<< "$alive")"; return; }
+  _rebind_done OLD_RUNNERS_GONE && return 0
   _store_step rebind-did-OLD_RUNNERS_GONE
   _rebind_record OLD_RUNNERS_GONE
 }
@@ -257,8 +273,9 @@ _rebind_consume() { # TOKEN_CONSUMED
   _rebind_record TOKEN_CONSUMED
 }
 
-_rebind_release() { # LOCK_RELEASED — 기록 전에 죽었으면 잠금이 이미 없다. 그때는 기록만 한다
+_rebind_release() { # LOCK_RELEASED — 재개 때 다시 쥔 잠금 아래 현재 상태를 확인한 뒤 놓는다
   local lock="$REBIND_WORK/.runner.lock"
+  _rebind_verify_state || return
   [ ! -d "$lock" ] || rmdir "$lock" || { _rebind_hold "러너 잠금을 놓지 못했다: $lock"; return; }
   _store_step rebind-did-LOCK_RELEASED
   _rebind_record LOCK_RELEASED
@@ -266,11 +283,14 @@ _rebind_release() { # LOCK_RELEASED — 기록 전에 죽었으면 잠금이 이
 
 _rebind_steps() { # 처음 끝나지 않은 단계부터 끝까지
   _rebind_done LOCKED || _rebind_lock || return
-  _rebind_done TOKEN_CONSUMED || _rebind_take_lock || { _rebind_hold "$REBIND_DETAIL"; return; }
+  # TOKEN_CONSUMED may have been recorded before a crash. Reacquire even if
+  # release happened just before that crash, then verify before finalizing.
+  _rebind_take_lock || { _rebind_hold "$REBIND_DETAIL"; return; }
   _rebind_done OLD_BINDING_KEPT || _rebind_keep_binding || return
   _rebind_done BINDING_SWITCHED || _rebind_switch || return
-  _rebind_done VERIFIED || _rebind_verify || return
-  _rebind_done OLD_RUNNERS_GONE || _rebind_old_runners || return
+  if _rebind_done VERIFIED; then _rebind_verify_state || return
+  else _rebind_verify || return; fi
+  _rebind_old_runners || return
   _rebind_done TOKEN_CONSUMED || _rebind_consume || return
   _rebind_done LOCK_RELEASED || _rebind_release || return
   echo "[rebind] 피처 $REBIND_FEATURE 의 런타임 결속을 옮겼다: $(jq -r '"\(.bound.runtime_id) → \(.target.runtime_id)"' "$REBIND_JOURNAL") (기록: $REBIND_JOURNAL)"

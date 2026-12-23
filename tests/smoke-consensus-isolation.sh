@@ -28,7 +28,7 @@ set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_SRC/tests/config-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
-TMP="${TMPDIR:-/tmp}/feature-smoke-isolation-$$"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/feature-smoke-isolation-XXXXXX")"
 mkdir -p "$TMP/bin" "$TMP/state" "$TMP/repo/.claude/hooks"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
@@ -88,8 +88,9 @@ if [ "$kind" = validator ]; then
 else
   cand="$(ls -t .agent-work/reviews/designer-candidate-*.toon | head -1)"
   disp="$(dirname "$cand")/$(basename "$cand" .toon | sed 's/designer-candidate-/designer-dispositions-/').jsonl"
-  sed -i.bak "s/\(statement: Unit 01-core.*\)\$/\1 revised by designer call $n/" "$cand" && rm -f "$cand.bak"
-  printf '{"issue_id":"B-01","disposition":"ACCEPT","reason":"DESIGNER-PRIVATE-REASON-%s"}\n' "$n" > "$disp"
+  if [ "${MOCK_NO_CHANGE_ROUND:-}" != "$n" ]; then sed -i.bak "s/\(statement: Unit 01-core.*\)\$/\1 revised by designer call $n/" "$cand" && rm -f "$cand.bak"; fi
+  if [ "${MOCK_EMPTY_DISPOSITION_ROUND:-}" = "$n" ]; then : > "$disp"
+  else printf '{"issue_id":"B-01","disposition":"ACCEPT","reason":"DESIGNER-PRIVATE-REASON-%s"}\n' "$n" > "$disp"; fi
   printf '{%s}\n' "$usage"
 fi
 EOF
@@ -338,6 +339,48 @@ rc="$(run_loop)"
   || { tail -20 "$TMP/loop.log"; fail "G: preflight 위반이 DESIGNER_CANDIDATE_REJECTED 가 아님($rc/$(status)): $(cat .agent-work/state.json)"; }
 set_preflight ""
 pass "G: candidate 변경·새 리뷰 뒤에는 저장한 candidate 를 쓰지 않고 디자이너부터, 위반은 레코드 id 진단과 함께 DESIGNER_CANDIDATE_REJECTED"
+
+# ===== 사례 I: disposition 없는 Round 2 candidate 수용 직후 중단 → Round 3 재개 =====
+for candidate_change in changed unchanged; do
+reset_case 2
+verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1")"
+verdict 2 BLOCK "$(issue UNRESOLVED_PREVIOUS B-01 "불변식 v2")"
+verdict 3 PASS
+export MOCK_EMPTY_DISPOSITION_ROUND=2
+if [ "$candidate_change" = unchanged ]; then export MOCK_NO_CHANGE_ROUND=2; else unset MOCK_NO_CHANGE_ROUND; fi
+CLIB=.claude/skills/feature/scripts/lib/contract/feature-contract.sh
+cp "$CLIB" "$TMP/contract-lib.before"
+cat >> "$CLIB" <<'HOOK'
+# Test-only crash injection: after the authoritative candidate transaction, before consensus checkpoint advance.
+eval "$(declare -f contract_pending_finish | sed '1s/contract_pending_finish/real_contract_pending_finish/')"
+contract_pending_finish() {
+  real_contract_pending_finish; local rc=$?
+  if [ "$rc" = 0 ] && [ "$(contract_state_get '.last_accept.role')" = DESIGNER ] && [ "$(contract_state_get '.last_accept.round')" = 2 ]; then exit 73; fi
+  return "$rc"
+}
+HOOK
+rc="$(run_loop)"
+cp "$TMP/contract-lib.before" "$CLIB"
+unset MOCK_EMPTY_DISPOSITION_ROUND MOCK_NO_CHANGE_ROUND
+[ "$rc" = 73 ] && [ "$(jq -r '.next_step' .agent-work/consensus-design.json)" = DESIGNER_PENDING ]   && [ "$(jq -r '.round' .agent-work/consensus-design.json)" = 2 ] || { tail -25 "$TMP/loop.log"; fail "I: 수용 뒤 crash 재현 실패($rc)"; }
+[ "$(dispositions)" = 1 ] || fail "I: 빈 disposition 을 원장 기록으로 착각"
+cp .agent-work/contract-state.json "$TMP/i-state"
+cp .agent-work/consensus-design.json "$TMP/i-cp"
+# 수용 주체·단계·라운드·base/new·체크포인트가 하나라도 다르면 동일 디자이너 수용으로 재사용하지 않는다.
+acceptance_matches() { ( source .claude/skills/feature/scripts/lib/bootstrap.sh; contract_designer_acceptance_matches .agent-work/consensus-design.json ); }
+acceptance_matches || fail "I: 빈 disposition 의 정상 수용 marker 가 거부됨"
+for expr in '.last_accept.role="ORCHESTRATOR"' '.last_accept.stage="impl"' '.last_accept.round=1' '.last_accept.base_sha="wrong"' '.last_accept.new_sha="wrong"' '.last_accept.checkpoint_sha256="wrong"'; do
+  jq "$expr" "$TMP/i-state" > .agent-work/contract-state.json
+  acceptance_matches && fail "I: 다른 수용 marker 를 허용: $expr"
+done
+cp "$TMP/i-state" .agent-work/contract-state.json
+jq '.updated_at="other"' "$TMP/i-cp" > .agent-work/consensus-design.json
+acceptance_matches && fail "I: 다른 체크포인트에 오래된 수용을 재사용"
+cp "$TMP/i-cp" .agent-work/consensus-design.json
+rc="$(run_loop)"
+[ "$rc" = 0 ] && [ "$(status)" = PASS ] && [ "$(jq -r '.round' .agent-work/consensus-design.json)" = 3 ]   && [ "$(roles)" = "validator designer validator designer validator" ] && [ "$(dispositions)" = 1 ]   || { tail -25 "$TMP/loop.log"; fail "I: 동일 수용을 Round 3 검증으로 재개하지 못함($rc / $(roles))"; }
+pass "I($candidate_change): 빈 disposition 의 수용 직후 중단도 원장 추측 없이 동일 marker로 Round 3 재개; 다른 수용·체크포인트는 재사용하지 않음"
+done
 
 rm -rf "$TMP"
 echo "[SMOKE OK] 합의 루프 판정 격리 스모크 전체 통과"

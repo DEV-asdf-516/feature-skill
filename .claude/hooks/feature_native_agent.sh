@@ -21,14 +21,20 @@
 #   DISPATCHING|DISPATCHED ──SubagentStop(전사 결속 통과)──▶ RESULT_READY      SubagentStop 이 PostToolUse 보다 먼저 올 수 있다(foreground Agent).
 #                                                   백그라운드 대기 중의 중간 종료(위)는 전이하지 않는다 — 흔적(STOP_BACKGROUND_PENDING /
 #                                                   STOP_BACKGROUND_REPORT_PENDING, detail 에 task id)만 남긴다.
+#   ABANDONED ──SubagentStop(원래 요청·세션·Agent·payload 결속)──▶ 상태 유지, 종료 전용 캡처만 기록(보고 수용·재전송 없음).
 #   늦은·중복 PostToolUse 는 상태를 바꾸지 않는다(보조 기록만). 다른 호출의 이벤트(tool_use_id·세션·agent id 불일치)는 흔적만 남기고 무시한다.
 #   DISPATCHING 에서 PostToolUse 가 끝내 오지 않으면 '실행 여부 불명'이다 — 이 훅은 같은 요청의 두 번째 dispatch 를 거부한다.
 #   거부 확인과 재시도(redispatch)·정리(discard)는 러너(native-agent-bridge.sh)가 메인 전사의 증거로 판정한다.
 # =============================================================
 set -uo pipefail
+# 관리 진입점의 교차 버전 판독은 폐기된 실행의 실제 종료 증거만 남긴다.
+# 인자 방식이라 일반 훅에 물려받은 환경 변수가 이 제한을 켜거나 끌 수 없다.
+TERMINAL_ONLY=0
+case "${1:-}" in --abandoned-terminal-only) TERMINAL_ONLY=1;; '') ;; *) exit 1;; esac
 command -v jq >/dev/null 2>&1 || exit 0
 payload="$(cat)"
 event="$(printf '%s' "$payload" | jq -r '.hook_event_name // ""' 2>/dev/null)" || exit 0
+[ "$TERMINAL_ONLY" != 1 ] || [ "$event" = SubagentStop ] || exit 0
 # 공용 런타임의 정의 이름에는 내용 해시 12자리가 붙는다. 이 요청의 정의인지는 아래의 agent_definition 대조가 정한다.
 FEATURE_AGENT_RE='^feature-(designer|validator|worker|reviewer|fixer)(-[0-9a-f]{12})?$'
 REQUEST_PATH_RE='^/.*/native-agent/requests/native-[A-Za-z0-9-]+\.json$'
@@ -58,13 +64,32 @@ deny() { # reason [request-file]
   jq -n --arg r "feature-skill native bridge: $1" '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
   exit 0
 }
-# 요청 파일이 이 브리지가 쓴 형태이고 pending 포인터가 가리키는 바로 그 요청인지
-request_valid() { # request-file
-  local f="$1" pend
+# 요청 파일이 이 브리지가 쓴 형태이고 현재 또는 종료 전용 보존 포인터의 바로 그 요청인지
+request_valid() { # request-file [terminal-only]
+  local f="$1" pend id root top
   [[ "$f" =~ $REQUEST_PATH_RE ]] && [ -f "$f" ] || return 1
   jq -e --arg f "$f" '.version==1 and .backend=="claude_native" and .request_path==$f and (.request_id|type=="string")' "$f" >/dev/null 2>&1 || return 1
   pend="$(dirname "$(dirname "$f")")/pending.json"
-  [ -f "$pend" ] && [ "$(jq -r '.request_path // ""' "$pend" 2>/dev/null)" = "$f" ]
+  if [ -f "$pend" ] && [ "$(jq -r '.request_path // ""' "$pend" 2>/dev/null)" = "$f" ]; then
+    [ "${2:-}" = terminal-only ] && [ "$(jq -r '.state' "$f")" = ABANDONED ] || return 0
+  else
+    pend=""
+  fi
+  # 폐기된 실행의 늦은 종료는 수용이 아니라 종료 증거만 남긴다.
+  # Pre/PostToolUse는 이 경로를 쓰지 않으므로 폐기 요청을 재전송할 수 없다.
+  [ "${2:-}" = terminal-only ] || return 1
+  id="${f##*/}"; id="${id%.json}"
+  # discard 상태 쓰기와 포인터 이동 사이의 종료도 같은 원래 포인터로 결속한다.
+  [ -n "$pend" ] || pend="$(dirname "$(dirname "$f")")/abandoned/$id.pending.json"
+  [ -f "$pend" ] && [ ! -L "$pend" ] && [ ! -L "$f" ] || return 1
+  jq -es --arg f "$f" --arg id "$id" --slurpfile r "$f" '
+    length==1 and (.[0] | .version==1 and .request_path==$f and .request_id==$id and .slot==$r[0].slot and .role==$r[0].role) and ($r | length==1) and
+    ($r[0] | .request_id==$id and .state=="ABANDONED" and
+      (.abandoned_from_state=="DISPATCHING" or .abandoned_from_state=="DISPATCHED"))' "$pend" >/dev/null 2>&1 || return 1
+  root="$(jq -er '.worktree_root' "$f")" && root="$(cd "$root" 2>/dev/null && pwd -P)" || return 1
+  # WORK_DIR은 저장소 바깥 절대 경로일 수도 있다. 요청의 원래 worktree 자체를 확인한다.
+  top="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  [ "$(cd "$top" && pwd -P)" = "$root" ]
 }
 
 # feature 전용 Agent 의 이벤트인데 요청에 결속하지 못한 경우의 흔적(JSONL). 일반 Agent·subagent 이벤트는 여기 오지 않는다.
@@ -444,13 +469,15 @@ case "$event" in
     line="$(printf '%s' "$summary" | jq -r '.prompt // ""' | grep -m1 '^FEATURE-NATIVE-REQUEST /' || true)"
     [ -n "$line" ] || { trace NO_REQUEST_PROMPT; exit 0; }
     req="${line#FEATURE-NATIVE-REQUEST }"
-    request_valid "$req" || { trace REQUEST_NOT_PENDING "$req"; exit 0; }
+    request_valid "$req" terminal-only || { trace REQUEST_NOT_PENDING "$req"; exit 0; }
     req_lock "$req" || { trace STOP_LOCK_TIMEOUT "$req"; exit 0; }
     # 중복 이벤트: 이미 캡처된(또는 끝난) 요청은 다시 쓰지 않는다 — RESULT_READY 로의 전이는 한 번뿐이다.
     # DISPATCHING 도 받는다: SubagentStop 은 PostToolUse 보다 먼저 올 수 있다(foreground Agent 는 도구가 끝나야 PostToolUse 가 온다).
     # PREPARED 는 받지 않는다 — 이 훅이 dispatch 를 검증한 적 없는 요청의 결과다.
+    request_valid "$req" terminal-only || { trace REQUEST_NOT_PENDING "$req"; exit 0; }
     from_state="$(jq -r '.state' "$req")"
-    case "$from_state" in DISPATCHING|DISPATCHED) ;; *) trace "STATE_$from_state" "$req"; exit 0;; esac
+    [ "$TERMINAL_ONLY" != 1 ] || [ "$from_state" = ABANDONED ] || { trace TERMINAL_ONLY_STATE_MISMATCH "$req"; exit 0; }
+    case "$from_state" in DISPATCHING|DISPATCHED|ABANDONED) ;; *) trace "STATE_$from_state" "$req"; exit 0;; esac
     # 전사 결속(정체성): 이 종료 이벤트가 이 요청을 dispatch 한 메인 세션의, 이 요청이 지정한 Agent 의 것인가. 어긋나면 다른 호출의 이벤트다 —
     # 캡처하지 않고 요청 상태도 바꾸지 않는다. (프롬프트 해시·모델·effort 같은 '내용' 불일치는 캡처에 그대로 기록해 러너가 불수용한다.)
     [ "$stop_session" = "$(jq -r '.owner_session_id // ""' "$req")" ] || { trace STOP_SESSION_MISMATCH "$req"; exit 0; }
@@ -479,13 +506,16 @@ case "$event" in
     id="$(jq -r '.request_id' "$req")"; results="$(dirname "$(dirname "$req")")/results"
     mkdir -p "$results" || { trace CAPTURE_WRITE_FAILED "$req"; exit 0; }
     msg="$results/$id.message.txt"; cap="$results/$id.capture.json"
+    [ "$from_state" != ABANDONED ] || [ ! -e "$cap" ] || { trace ABANDONED_ALREADY_CAPTURED "$req"; exit 0; }
     report_status=OK
     printf '%s' "$summary" | jq -e '.report != null and ((.report.text // "")|length) > 0' >/dev/null 2>&1 || report_status=NO_REPORT
+    if [ "$from_state" = ABANDONED ]; then report_status=ABANDONED; msg=""; fi
     if [ "$report_status" = OK ]; then printf '%s' "$summary" | jq -j '.report.text' > "$msg.$$.tmp" && mv "$msg.$$.tmp" "$msg" || { trace CAPTURE_WRITE_FAILED "$req"; exit 0; }; else msg=""; fi
     # 전사의 프롬프트는 payload 파일에서 마지막 개행이 빠진 형태일 수 있다 — 두 형태 모두 계산해 요청의 해시와 같은 쪽을 기록한다(다르면 원문 해시 그대로 → 러너가 불수용).
     want="$(jq -r '.dispatch_sha256' "$req")"
     observed="$(printf '%s' "$prompt" | sha256_of)"
     [ "$observed" = "$want" ] || { alt="$(printf '%s\n' "$prompt" | sha256_of)"; [ "$alt" != "$want" ] || observed="$alt"; }
+    if [ "$from_state" = ABANDONED ] && [ "$observed" != "$want" ]; then trace STOP_PAYLOAD_MISMATCH "$req"; exit 0; fi
     printf '%s' "$summary" | jq --arg id "$id" --arg aid "$stop_agent" --arg at "$agent_type" \
       --arg sid "$(printf '%s' "$payload" | jq -r '.session_id // ""')" --arg tp "$transcript" --arg obs "$observed" --arg wrap "$wrapper" --arg msg "$msg" --arg st "$report_status" \
       --arg closing "$(printf '%s' "$payload" | jq -r '.last_assistant_message // ""')" --arg now "$(now)" --argjson tries "$tries" --arg from "$from_state" \
@@ -496,6 +526,8 @@ case "$event" in
         last_stop_reason:.last_stop_reason, closing_text_ignored:($closing|length), usage:.usage, context_last_turn:(.context.tokens // null), context_last_turn_source:(.context.source // null), context_first_turn:.context_first_turn,
         context_peak:.context_peak, compaction_observed:.compacted, compaction_count:.compaction_count, compaction_pre_tokens:.compaction_pre_tokens, report_wait_tries:$tries, captured_from_state:$from, captured_at:$now}' > "$cap.$$.tmp" && mv "$cap.$$.tmp" "$cap" \
       || { rm -f "$cap.$$.tmp" 2>/dev/null; req_unlock; trace CAPTURE_WRITE_FAILED "$req"; exit 0; }
+    # 늦은 종료는 결과 수용·재개 대상이 아니다. 기존 폐기 상태와 pending 부재를 유지한다.
+    if [ "$from_state" = ABANDONED ]; then req_unlock; trace ABANDONED_TERMINAL_CAPTURED "$req"; exit 0; fi
     # 상태 전이 실패를 캡처 성공으로 기록하지 않는다 — 캡처 파일만 있고 state 가 오르지 않은 요청은 자동 재개 감시자가 CAPTURE_STATE_INCONSISTENT 로 멈춘다(자동 수용 없음).
     if ! req_update "$req" '.state="RESULT_READY" | .result_ready_at=$now | .captured_from_state=$from' --arg now "$(now)" --arg from "$from_state"; then
       rm -f "$req.hook.$$.tmp" 2>/dev/null; req_unlock; trace CAPTURE_STATE_WRITE_FAILED "$req"; exit 0

@@ -8,6 +8,7 @@
 #   PASS    실행기가 작업 집합을 정했다(항목에 작업 ID 를 남긴다)
 #   FAIL    지금 있는 파일로 이미 틀린 선택
 #   UNKNOWN 이 unit 이나 앞 unit 이 그 파일을 만들거나 고치기로 계약에 적혀 있어 아직 정할 수 없음, 또는 확인할 수 없는 래퍼
+# 앞 unit 이 선택 파일이나 실행기를 고칠 때는 지금 계획이 유효해도 UNKNOWN 으로 남겨 기존 진입 재확인을 예약한다.
 # CONTRACT_PREFLIGHT_UNIT 이 있으면 그 unit 만 본다 — 앞 unit 은 끝났으므로 그 unit 자신이 만드는 것만 UNKNOWN 으로 남는다.
 # =============================================================
 set -u -o pipefail
@@ -22,11 +23,23 @@ trap 'rm -rf "$work"' EXIT
 item() { # status code unit-id message
   jq -nc --arg s "$1" --arg c "$2" --arg u "$3" --arg m "$4" '{status:$s, code:$c, record_id:$u, check:"targeted_test", message:$m}' >> "$work/items" || die "결과 항목을 쓰지 못했다"
 }
-planned() { # path operations(JSON 배열) → 이 unit 이나 앞 unit 의 IMP 가 그 연산으로 그 경로를 바꾸면 0
+planned() { # path operations(JSON 배열) → 이 unit 이나 앞 unit 의 IMP 가 그 연산으로 그 경로를 바꾸면 0, 단순 불일치는 1
+  local rc=0
   jq -e --arg p "$1" --argjson ops "$2" --argjson from "$first" --argjson to "$index" '
     [.units[$from:($to + 1)][].implementation_refs[]] as $refs
     | any(.implementation.points[] | select(.id | IN($refs[])) | .changes[] | select(.operation | IN($ops[]));
-        .path == $p or (.kind == "NEW_FILE_ROOT" and ($p | startswith(.path // ""))) )' "$contract" > /dev/null
+        . as $change | .path == $p or (.kind == "NEW_FILE_ROOT" and ($p | startswith($change.path))) )' "$contract" > /dev/null 2> "$work/planned.err" || rc=$?
+  case "$rc" in 0|1) return "$rc";; *) die "변경 예정 경로를 읽지 못했다: $(cat "$work/planned.err")";; esac
+}
+selection_changes_before() { # 성공한 계획의 파일·실행기가 앞 unit 의 변경 범위에 있으면 진입 재확인이 필요하다
+  [ -z "$only" ] && [ "$index" -gt 0 ] || return 1
+  local rc=0
+  jq -e --argjson to "$index" --arg runner "$RUNNER" --slurpfile plan "$work/plan.json" '
+    [.units[:$to][].implementation_refs[]] as $refs
+    | ([$plan[0].jobs[].file] + [$runner] | unique) as $paths
+    | any(.implementation.points[] | select(.id | IN($refs[])) | .changes[];
+        . as $change | any($paths[]; . == $change.path or ($change.kind == "NEW_FILE_ROOT" and startswith($change.path))))' "$contract" > /dev/null 2> "$work/planned.err" || rc=$?
+  case "$rc" in 0|1) return "$rc";; *) die "선택 파일의 선행 변경을 읽지 못했다: $(cat "$work/planned.err")";; esac
 }
 
 if [ -n "$only" ]; then
@@ -50,9 +63,22 @@ while IFS= read -r unit; do
             continue;;
        esac;;
   esac
-  strict=0; plan_only=0
-  for a in ${args[@]+"${args[@]}"}; do case "$a" in --) break;; --strict-selectors) strict=1;; --plan|--json) plan_only=1;; esac; done
+  strict=0; plan_only=0; selectors=0; option_value=0; after_options=0
+  # 옵션 값(-j/--base)은 선택자가 아니다. 실제 파일·사례 해석은 아래 실행기의 계획만 사용한다.
+  for a in ${args[@]+"${args[@]}"}; do
+    if [ "$after_options" = 1 ]; then selectors=1; continue; fi
+    if [ "$option_value" = 1 ]; then option_value=0; continue; fi
+    case "$a" in
+      --) after_options=1;; -j|--base) option_value=1;;
+      --strict-selectors) strict=1;; --plan|--json) plan_only=1;;
+      -*) ;; *) selectors=1;;
+    esac
+  done
   if [ "$plan_only" = 1 ]; then item FAIL SMOKE_PLAN_ONLY "$id" "$at $shown: --plan 은 계획만 내고 테스트를 실행하지 않는다"; continue; fi
+  if [ "$selectors:$strict" = 1:0 ]; then
+    item FAIL SMOKE_STRICT_REQUIRED "$id" "$at $shown: 계약의 스모크 선택에는 --strict-selectors 가 필요하다 — 미래 파일 여부와 무관하다. $RUNNER 바로 뒤에 넣는다"
+    continue
+  fi
 
   plan() { rc=0; bash "$RUNNER" "$@" ${args[@]+"${args[@]}"} > "$work/plan.json" 2> "$work/plan.err" || rc=$?; }
   plan --plan --json $([ "$strict" = 1 ] || echo --strict-selectors)
@@ -60,7 +86,9 @@ while IFS= read -r unit; do
   jq -e '.version == 1 and (.jobs | type) == "array" and (.errors | type) == "array"' "$work/plan.json" > /dev/null 2>&1 \
     || die "unit $id: $RUNNER 가 계획을 내지 못했다(exit $rc): $(tail -3 "$work/plan.err" | paste -sd' ' -)"
   if [ "$rc" = 0 ]; then
-    if [ "$strict" = 1 ]; then item PASS SMOKE_PLAN "$id" "작업 $(jq -r '(.jobs | length | tostring) + "개: " + ([.jobs[].id] | join(" "))' "$work/plan.json")"
+    if [ "$strict" = 1 ]; then
+      if selection_changes_before; then item UNKNOWN SMOKE_PLAN_MAY_CHANGE "$id" "$at 지금 계획은 유효하지만 앞 unit 이 선택 파일이나 실행기를 변경하므로 이 unit 의 첫 워커 호출 전에 다시 확인한다"
+      else item PASS SMOKE_PLAN "$id" "작업 $(jq -r '(.jobs | length | tostring) + "개: " + ([.jobs[].id] | join(" "))' "$work/plan.json")"; fi
     else item FAIL SMOKE_STRICT_REQUIRED "$id" "$at $shown: 계약의 스모크 선택에는 --strict-selectors 가 필요하다 — 없으면 뒤늦은 선택 오류가 코드 실패로 처리된다. $RUNNER 바로 뒤에 넣는다"; fi
     continue
   fi

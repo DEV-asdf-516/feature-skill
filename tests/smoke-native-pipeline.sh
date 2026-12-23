@@ -141,6 +141,7 @@ sim_agent() { # report-text   환경: SIM_SIDE(Agent 부작용 명령) SIM_DENY 
     jq -nc --arg a "$aid" --arg m "$model" --arg e "$effort" --arg r "$report" --arg n "$RANDOM" \
       '{type:"assistant", agentId:$a, sessionId:"sess-main", requestedModel:$m, effort:$e, message:{id:("m-" + $a + "-" + $n), model:$m, stop_reason:"tool_use", usage:{input_tokens:5, cache_read_input_tokens:2000, cache_creation_input_tokens:0, output_tokens:70}, content:[{type:"tool_use", name:"SubagentHandback", input:{message:$r}}]}}'
   } >> "$tr"
+  [ "${SIM_DEFER_STOP:-0}" != 1 ] || return 0
   jq -n --arg a "$aid" --arg t "$(jq -r '.agent_definition' "$req")" --arg tp "$tr" \
     '{hook_event_name:"SubagentStop", session_id:"sess-main", agent_id:$a, agent_type:$t, agent_transcript_path:$tp, stop_hook_active:false}' | "$HOOK"
   [ "$(jq -r '.state' "$req")" = RESULT_READY ] || { echo "sim: 캡처되지 않음(state $(jq -r '.state' "$req"))" >&2; return 1; }
@@ -155,6 +156,8 @@ idle_rerun() { # name — 결과 없는 재실행: 같은 요청, 요청 수 불
   run
   [ "$RC" = 42 ] && [ "$(req_get '.request_id')" = "$id" ] && [ "$(req_count)" = "$n" ] || fail "$1: 결과 없는 재실행이 같은 요청을 재제시하지 않음 (rc $RC, 요청 $n→$(req_count)개, $(status) / $(reason))"
 }
+
+[ "${NATIVE_PIPELINE_FIXTURE_ONLY:-0}" != 1 ] || return 0
 
 # ================= P1. 전 역할 native 종단 =================
 run; expect_req VALIDATOR "|design-validator-round-01" NEW "P1/design 검증자"

@@ -302,13 +302,28 @@ budget_of() { # 상속 예산(빈 값 = 없음) grace-sec → bounded_group_run 
 got="$(budget_of '' 10) $(budget_of 25 10) $(budget_of 100 2) $(budget_of 1 10) $(budget_of abc 10) $(budget_of 08 10)"
 [ "$got" = "50 12 10 1 50 4" ] && ok "13a: bounded_group_run 은 grace 와 상속 예산 중 짧은 쪽의 절반(최소 1)을 물려준다(잘못된 예산은 무시)" \
   || fail "13a: 물려준 예산 '$got' ('50 12 10 1 50 4' 기대)"
-# 13c: 바로 끝나는 명령 — 감시자가 신호를 잃어 멈추거나(한도 뒤 시간 초과로 적힘) 감시자의 sleep 이 고아로 남지 않는다. 한도 6203초는 이 사례만 쓴다
+# 13c: 바로 끝나는 명령 — 이 사례가 직접 만든 감시자 sleep PID만 기록·검사한다.
+# 다른 동시 실행의 같은 명령/한도를 소유 근거로 삼지 않는다.
+quick_bin="$WORK/quick-bin"; mkdir -p "$quick_bin"
+quick_pids="$WORK/quick-sleep.pids"; : > "$quick_pids"
+real_sleep="$(command -v sleep)"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$$" >> "$QUICK_SLEEP_PIDS"\nexec %q "$@"\n' "$real_sleep" > "$quick_bin/sleep"
+chmod +x "$quick_bin/sleep"
+# 같은 이름·인자를 가진 별도 프로세스는 검사의 소유 대상이 아니다.
+"$real_sleep" 6203 & quick_control=$!
 ( d="$(mktemp -d "$WORK/quick-XXXXXX")"; WORK_DIR="$d"; FEATURE_SKILL_DIR="$SKILL_DIR"; source "$FAST_CHECK"
+  export QUICK_SLEEP_PIDS="$quick_pids"; PATH="$quick_bin:$PATH"
   for ((q = 0; q < 200; q++)); do bounded_group_run quick 6203 1 "$d/t.timeout" "$d/t.log" "$d" true; [ "$BOUNDED_TIMED_OUT:$BOUNDED_EXIT_CODE" = 0:0 ] || exit 1; done; echo done > "$CASE/pids/quick" ) > /dev/null 2>&1 &
 quick=$!; n=0; while [ ! -e "$CASE/pids/quick" ] && kill -0 "$quick" 2>/dev/null && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
 [ -e "$CASE/pids/quick" ] && ok "13c: 바로 끝나는 명령 200회 — 멈춤·잘못된 시간 초과 없음" || { kill -KILL "$quick" 2>/dev/null; fail "13c: 바로 끝나는 명령에서 감시자가 끝나지 않음(${n}틱)"; }
-left="$(ps -axo pid=,command= | awk '$2 == "sleep" && $3 == "6203" { print $1 }')"
-[ -z "$left" ] && ok "13c: 감시자의 sleep 잔존 없음" || { fail "13c: 고아 sleep $(wc -w <<< "$left")개"; kill -KILL $left 2>/dev/null; }
+wait "$quick" 2>/dev/null || :
+left=""
+while IFS= read -r p; do
+  case "$p" in ''|*[!0-9]*) fail "13c: 잘못된 소유 PID 기록";; *) if alive "$p"; then left="$left $p"; kill -KILL "$p" 2>/dev/null; fi;; esac
+done < "$quick_pids"
+[ -z "$left" ] && ok "13c: 감시자의 sleep 잔존 없음" || fail "13c: 소유한 감시자 sleep 잔존:$left"
+alive "$quick_control" && ok "13c: 같은 명령의 별도 프로세스를 건드리지 않음" || fail "13c: 별도 프로세스가 종료됨"
+kill "$quick_control" 2>/dev/null; wait "$quick_control" 2>/dev/null || :
 # 13b: 바깥 run-smokes 의 한도 초과가, 스모크 안에서 bounded_group_run(유예 10초)이 돌리는 TERM 무시 테스트 그룹을 남기지 않는다
 new_case cross-runner
 GROUP_BODY='trap "" TERM; ( trap "" TERM; exec sleep 600 ) & echo $! > ignore-child.pid; echo $$ > ignore.pid; sleep 600'

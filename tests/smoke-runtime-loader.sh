@@ -24,6 +24,8 @@
 #   L9. set -u 진입점(set -euo pipefail)에서 설정 줄이 빠진 설정 전용 config: unbound variable 이 아니라 가드의 [FAIL]·rc 1
 #       (모델 줄 누락 → 비워둘 수 없습니다 / CORE_RULES_FILE 누락 → core_rules.md 없음 / WORK_DIR 누락 → 필수 설정이 없습니다),
 #       정상 로드 뒤 호출 셸의 set -u 상태가 그대로다(켜진 셸·꺼진 셸 모두)
+#   L11. 사슬 복구의 호환 진입점: 절대/파일명 경로와 공백 경로, plain/strict source 및 재source는 함수·JQ 상수만 정의하고 호출자 상태를 보존한다.
+#        환경의 다른 런타임을 따라가지 않고, 빠진 형제 모듈은 성공으로 넘기지 않는다.
 # =============================================================
 set -u
 unset FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_CONFIG_QUERY_ONLY_PID
@@ -297,5 +299,56 @@ printf 'false\ntouch "%s"\n' "$MARK" >> "$CFG"
 reset_case
 rc="$(load)"; [ "$rc" -eq 0 ] || { cat "$TMP/err"; fail "L10: 되돌린 뒤 정상 로드 실패(rc $rc)"; }
 pass "L10: config.sh 문법 오류·return 7·실패한 마지막 명령, 모듈·브리지·App Server 문법 오류 → set -e 없으면 로더 [FAIL]·rc 1 / set -e 호출자는 셸이 원래 코드로 즉시 종료(return 7 → rc 7, config 중간 실패 뒤 미실행)"
+
+# ===== L11: 사슬 복구는 기존 진입점에서 같은 버전의 책임 모듈을 모두 읽는다 =====
+CR="$TMP/recovery path/contract"
+mkdir -p "${CR%/*}" "$TMP/empty"
+cp -R "$SKILL_SRC/scripts/lib/contract" "$CR" || fail "L11: 사슬 복구 사본 준비 실패"
+for mode in plain strict; do
+  for form in absolute basename; do
+    cwd="$TMP/empty"; entry="$CR/chain-recovery.sh"
+    [ "$form" != basename ] || { cwd="$CR"; entry=chain-recovery.sh; }
+    ( cd "$cwd" && bash --noprofile --norc -c '
+      [ "$2" != strict ] || set -euo pipefail
+      # 결속 버전 바깥을 가리켜도 entry 의 형제 모듈만 읽어야 한다.
+      FEATURE_SKILL_DIR=/nonexistent-other-runtime; SKILL_DIR="$FEATURE_SKILL_DIR"
+      WORK_DIR=/nonexistent-recovery-work
+      trap ":" USR1
+      before_pwd=$PWD; before_flags=$-; before_args=$(printf "%s\n" "$@")
+      before_traps=$(trap -p); before_umask=$(umask)
+      before_vars=""; after_vars=""; defs=""; receipt=""; scope=""
+      before_vars=$(compgen -A variable | LC_ALL=C sort)
+      source "$1"
+      after_vars=$(compgen -A variable | grep -v -E "^CHAIN_RECOVERY_(RECEIPT|IN_SCOPE)_JQ$" | LC_ALL=C sort)
+      [ "$before_vars" = "$after_vars" ] || exit 1
+      for f in contract_binding plan seal activate gap_publish_finish decide accept_worker start_late \
+          lineage_proven revalidate discarded_request status cancel_if_requested receipt_integrity write_receipt; do
+        declare -F "chain_recovery_$f" >/dev/null || exit 1
+      done
+      defs=$(declare -f); receipt=$CHAIN_RECOVERY_RECEIPT_JQ; scope=$CHAIN_RECOVERY_IN_SCOPE_JQ
+      # 읽었다는 전역 플래그로 건너뛰지 않고 종전 정의를 매번 복원한다.
+      chain_recovery_status() { return 77; }
+      CHAIN_RECOVERY_RECEIPT_JQ=changed; CHAIN_RECOVERY_IN_SCOPE_JQ=changed
+      source "$1"
+      [ "$defs" = "$(declare -f)" ] && [ "$receipt" = "$CHAIN_RECOVERY_RECEIPT_JQ" ] \
+        && [ "$scope" = "$CHAIN_RECOVERY_IN_SCOPE_JQ" ] || exit 1
+      [ "$before_pwd" = "$PWD" ] && [ "$before_flags" = "$-" ] \
+        && [ "$before_args" = "$(printf "%s\n" "$@")" ] && [ "$before_traps" = "$(trap -p)" ] \
+        && [ "$before_umask" = "$(umask)" ] || exit 1
+    ' _ "$entry" "$mode" 'argument with spaces' ) > "$TMP/out" 2> "$TMP/err"; rc=$?
+    [ "$rc" -eq 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] \
+      || { cat "$TMP/out" "$TMP/err"; fail "L11: 사슬 복구 $mode/$form source·재source의 정의·호출자 상태가 달라짐(rc $rc)"; }
+  done
+done
+[ -z "$(ls -A "$TMP/empty")" ] || fail "L11: source 가 현재 디렉터리에 파일을 만듦"
+# 완전하지 않은 배치는 마지막 모듈이 성공했다고 로드 성공으로 바꾸지 않는다.
+for missing in evidence receipt; do
+  mv "$CR/chain-recovery/$missing.sh" "$TMP/$missing.keep"
+  bash -c 'source "$1"' _ "$CR/chain-recovery.sh" > "$TMP/out" 2> "$TMP/err"; rc=$?
+  mv "$TMP/$missing.keep" "$CR/chain-recovery/$missing.sh"
+  [ "$rc" -ne 0 ] && grep -qF "/chain-recovery/$missing.sh" "$TMP/err" \
+    || fail "L11: 빠진 모듈을 성공으로 처리함(rc $rc)"
+done
+pass "L11: 사슬 복구 진입점의 경로 결속·무출력·호출자 상태·반복 source·불완전 배치 실패"
 
 echo "[SMOKE OK] runtime loader"

@@ -169,7 +169,7 @@ _manage_hook_report() { # hook-name payload-file — 버전을 정하지 못한 
 }
 
 manage_hook() { # hook-name — 고른 버전이 하나면 그 훅으로 이 프로세스를 바꾼다(출력·종료 코드가 그대로 나간다). 여럿이면 차례로 실행해 출력을 잇는다
-  local name="${1:-}" dir dirs=()
+  local name="${1:-}" dir dirs=() hook_args=()
   case "$name" in
     feature_native_agent.sh|feature_native_wake.sh|feature_continuation_notice.sh|compact_recovery.sh|precompact.sh|tool-output.sh) ;;
     *) store_fail "hook: 모르는 훅이다: '$name'" ;;
@@ -182,12 +182,13 @@ manage_hook() { # hook-name — 고른 버전이 하나면 그 훅으로 이 프
   hook_route "$name" "$MANAGE_HOOK_INPUT" > "$MANAGE_HOOK_INPUT.dirs"   # 명령 치환으로 받으면 HOOK_UNRESOLVED 를 잃는다
   while IFS= read -r dir; do dirs+=("$dir"); done < "$MANAGE_HOOK_INPUT.dirs"
   [ -z "$HOOK_UNRESOLVED" ] || _manage_hook_report "$name" "$MANAGE_HOOK_INPUT"
+  [ "$HOOK_ROUTE_NATIVE_TERMINAL_ONLY" != 1 ] || hook_args=(--abandoned-terminal-only)
   if [ "${#dirs[@]}" = 1 ]; then
     exec < "$MANAGE_HOOK_INPUT"
     rm -f "$MANAGE_HOOK_INPUT" "$MANAGE_HOOK_INPUT.dirs"   # exec 뒤에는 EXIT trap 이 돌지 않는다
-    exec bash "$(hook_file "${dirs[0]}" "$name")"
+    exec bash "$(hook_file "${dirs[0]}" "$name")" ${hook_args[@]+"${hook_args[@]}"}
   fi
-  for dir in ${dirs[@]+"${dirs[@]}"}; do bash "$(hook_file "$dir" "$name")" < "$MANAGE_HOOK_INPUT"; done
+  for dir in ${dirs[@]+"${dirs[@]}"}; do bash "$(hook_file "$dir" "$name")" ${hook_args[@]+"${hook_args[@]}"} < "$MANAGE_HOOK_INPUT"; done
   exit 0
 }
 

@@ -65,9 +65,9 @@ run_at "$W" init first
 [ "$RC" = 0 ] || fail "I1: init 실패(rc $RC)"
 files "$P" | grep -vx -e .gitignore -e x.txt | cmp -s - "$TMP/planned" || fail "I1: 만든 파일이 --plan 의 목록과 다름: $(files "$P" | diff - "$TMP/planned")"
 for path in $SHARED_LAYOUT_DELEGATED; do cmp -s "$P/$path" "$TEMPLATE/delegator.sh" && [ -x "$P/$path" ] && [ -w "$P/$path" ] || fail "I1: 위임 파일이 다름: $path"; done
-role_lines='^(DESIGN_REVISION_MODEL|DESIGNER_EFFORT|VALIDATOR_MODEL|VALIDATOR_EFFORT|VALIDATOR_PROFILE|WORKER_MODEL|WORKER_EFFORT|REVIEWER_MODEL|REVIEWER_EFFORT|FIXER_MODEL|FIXER_EFFORT)='
-sed -E "s/$role_lines/# \1=/" "$TEMPLATE/config.sh" | cmp -s - "$P/.claude/feature/config.sh" && [ -w "$P/.claude/feature/config.sh" ] && [ "$(grep -cE "$role_lines" "$TEMPLATE/config.sh")" = 11 ] \
-  && ! grep -qE "$role_lines" "$P/.claude/feature/config.sh" || fail "I1: 프로젝트 설정이 역할 설정 줄만 주석으로 둔 템플릿과 다르거나 쓸 수 없음"
+default_lines='^(DESIGN_REVISION_MODEL|DESIGNER_EFFORT|VALIDATOR_MODEL|VALIDATOR_EFFORT|VALIDATOR_PROFILE|WORKER_MODEL|WORKER_EFFORT|REVIEWER_MODEL|REVIEWER_EFFORT|FIXER_MODEL|FIXER_EFFORT|TEST_ENV_FAILURE_PATTERN)='
+sed -E "s/$default_lines/# \1=/" "$TEMPLATE/config.sh" | cmp -s - "$P/.claude/feature/config.sh" && [ -w "$P/.claude/feature/config.sh" ] && [ "$(grep -cE "$default_lines" "$TEMPLATE/config.sh")" = 12 ] \
+  && ! grep -qE "$default_lines" "$P/.claude/feature/config.sh" || fail "I1: 프로젝트 설정이 역할 설정과 환경 실패 패턴 줄만 주석으로 둔 템플릿과 다르거나 쓸 수 없음"
 for pair in settings.json:.claude/settings.json core_rules.md:.claude/hooks/core_rules.md inject_conventions.sh:.claude/hooks/inject_conventions.sh \
     pre_bash_guard.sh:.claude/hooks/pre_bash_guard.sh worker_guard.sh:.codex/hooks/worker_guard.sh hooks.json:.codex/hooks.json; do
   cmp -s "$P/${pair#*:}" "$TEMPLATE/${pair%%:*}" && [ -w "$P/${pair#*:}" ] || fail "I1: ${pair#*:} 가 템플릿과 다르거나 쓸 수 없음"

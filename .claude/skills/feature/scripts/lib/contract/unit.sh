@@ -286,11 +286,17 @@ unit_worker_rerun_owe() { # unit-dir reason unit-contract-fingerprint
   jq -n --arg why "$2" --arg fp "$3" --arg now "$(date '+%FT%T%z')" '{version:1, reason:$why, unit_contract_fingerprint:$fp, recorded_at:$now}' \
     > "$dest.tmp" && mv "$dest.tmp" "$dest"
 }
+# Either side of a released recovery may survive a partial metadata loss.
+# Dangling links also count as records; the existing reader decides validity.
+unit_recovery_records_present() {
+  [ -e "$WORK_DIR/recovery/approved" ] || [ -L "$WORK_DIR/recovery/approved" ] ||
+    [ -e "$WORK_DIR/recovery/obligations" ] || [ -L "$WORK_DIR/recovery/obligations" ]
+}
 unit_done_valid() { # unit-id [record] — record: 복구 코드가 완료 기록 자체의 유효성만 물을 때(해제된 세대의 재검증 의무는 보지 않는다)
   local done="$WORK_DIR/units/$1/done.json" st
   if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
     chain_recovery_unit_admissible "$1" || return 1
-  elif [ "${2:-}" != record ] && { [ -e "$WORK_DIR/recovery/obligations" ] || [ -L "$WORK_DIR/recovery/obligations" ]; }; then
+  elif [ "${2:-}" != record ] && unit_recovery_records_present; then
     declare -F chain_recovery_unit_admissible >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery.sh"
     chain_recovery_unit_admissible "$1" || return 1
   fi

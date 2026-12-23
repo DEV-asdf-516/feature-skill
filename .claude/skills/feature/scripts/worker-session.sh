@@ -134,22 +134,20 @@ worker_session_rebind_only() { # 저널의 계약 지문 → 0 이면 끝난 재
   done
   return 1
 }
-# 워커를 부르기 직전(run_worker)에만 부른다: 그 앞에서 넘기면 워커 없이 끝나는 재개 뒤에 수정자가 바꾼 tree 가 이관 tree 와 달라 새 세션을 열지 못한다.
+# unit은 run_worker 직전, 후속 호출은 시작 기록을 쓰기 직전의 경계에서 교체한다.
+# 후속 호출의 STARTED/active 기록이 이전 source 증거를 덮기 전에 기존 handoff로 보존한다.
 worker_session_rebind_rotate() { # contract_fingerprint
   local journal="$WORK_DIR/worker-session.json" cli last tree gen kind="" ref="" next="${unit_id:-${NATIVE_WORKER_SITE:-}}"
   cli="$(role_cli WORKER)" || env_error "WORKER CLI 라우팅 실패"
   [ "$(role_backend WORKER)" != claude_native ] || cli=claude_native
-  if [ -z "${unit_id:-}" ]; then
-    case "$next" in
-      verify-fix) kind=approval; ref="$WORK_DIR/approved.fingerprint";;
-      check-fix) kind=check_fix; ref="$CHECK_FIX_PENDING";;
-      review-gap) kind=doc_gap; ref="$DOC_GAP_RESUME";;
-      *) env_error "재결속 뒤 세션 교체: 알 수 없는 워커 호출 지점: '$next'";;
-    esac
-  fi
+
   gen="$(jq -r '.generation // 1' "$journal")"
   last="$(jq -r '.last_completed_unit_id // "none"' "$journal")"   # 워커가 끝낸 unit 이 아직 없으면 none
   tree="$(snapshot_worktree_tree)" || env_error "작업 트리 스냅샷 실패(재결속 뒤 세션 교체)"
+  if [ -z "${unit_id:-}" ]; then
+    worker_rebind_followup_source "$next" "$(unit_ids | tail -1)" "$tree"
+    kind="$WORKER_FOLLOWUP_KIND"; ref="$WORKER_FOLLOWUP_REF"
+  fi
   cp -p "$journal" "$journal.gen$gen" || env_error "worker-session.json 보존 실패"
   worker_session_advance "$cli" "$last" "$next" "$tree" "$1" null "$kind" "$ref"
   _WORKER_REBIND_PENDING=""
@@ -511,13 +509,61 @@ worker_rotation_recovery_boundary() { # next unit
   maybe_rotate_feature_worker_session "$last" "$src" recheck
 }
 
+# The same source proof is used by telemetry rotations and forced runtime
+# rebind rotations. A current snapshot alone is never an approval receipt.
+# Output variables: WORKER_FOLLOWUP_KIND, WORKER_FOLLOWUP_REF, WORKER_FOLLOWUP_DETAIL.
+worker_followup_source() { # site last-unit current-tree → 0 proven / 1 unavailable
+  local site="$1" last="$2" cur="$3" d f
+  WORKER_FOLLOWUP_KIND=""; WORKER_FOLLOWUP_REF=""; WORKER_FOLLOWUP_DETAIL=""
+  case "$site" in
+    verify-fix)
+      if verify_approved_fingerprint >/dev/null 2>&1; then WORKER_FOLLOWUP_KIND=approval; WORKER_FOLLOWUP_REF="$WORK_DIR/approved.fingerprint"
+      else WORKER_FOLLOWUP_DETAIL="승인 지문 불일치"; fi;;
+    review-gap)
+      if jq -e 'has("worker_run")' "$DOC_GAP_RESUME" >/dev/null 2>&1; then WORKER_FOLLOWUP_DETAIL="이 gap 의 이전 워커 실행 기록 있음"
+      elif [ "$cur" = "$(doc_gap_field '.source_tree')" ]; then WORKER_FOLLOWUP_KIND=doc_gap; WORKER_FOLLOWUP_REF="$DOC_GAP_RESUME"
+      else WORKER_FOLLOWUP_DETAIL="doc-gap source tree 불일치"; fi;;
+    check-fix)
+      if [ "$(worker_unit_done_tree "$last" 2>/dev/null)" = "$cur" ]; then
+        WORKER_FOLLOWUP_KIND=unit_done; WORKER_FOLLOWUP_REF="$WORK_DIR/units/$last/done-tree.json"
+      fi
+      if [ -z "$WORKER_FOLLOWUP_KIND" ]; then
+        d="$(ls -d "$WORK_DIR"/reviews/impl-attempt-*/ 2>/dev/null | sort | tail -1)" || d=""   # 후보가 없으면 ls 실패(pipefail) — 빈 값
+        f="$([ -z "$d" ] || ls "$d"fixer-after-round-*.tree 2>/dev/null | sort | tail -1)" || f=""
+        if [ -n "$f" ] && [ "$(cat "$f")" = "$cur" ]; then WORKER_FOLLOWUP_KIND=fixer_round; WORKER_FOLLOWUP_REF="$f"; fi
+      fi
+      if [ -z "$WORKER_FOLLOWUP_KIND" ] && [ -f "$CHECK_FIX_PENDING" ] && jq -e '.active == false and .outcome == "DONE"' "$CHECK_FIX_PENDING" >/dev/null 2>&1; then
+        f="$WORK_DIR/$(jq -r '.tag' "$CHECK_FIX_PENDING")-after.tree"
+        if [ -f "$f" ] && [ "$(cat "$f")" = "$cur" ]; then WORKER_FOLLOWUP_KIND=check_fix; WORKER_FOLLOWUP_REF="$f"; fi
+      fi
+      if [ -z "$WORKER_FOLLOWUP_KIND" ] && [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_field '.worker_run.state // ""')" = DONE ] \
+        && [ "$(doc_gap_field '.worker_run.after_tree // ""')" = "$cur" ]; then
+        WORKER_FOLLOWUP_KIND=review_gap; WORKER_FOLLOWUP_REF="$DOC_GAP_RESUME"
+      fi
+      [ -n "$WORKER_FOLLOWUP_KIND" ] || WORKER_FOLLOWUP_DETAIL="결속된 tree 없음";;
+  esac
+  [ -n "$WORKER_FOLLOWUP_KIND" ]
+}
+
+worker_rebind_followup_source() { # site last-unit current-tree — stop before retiring the old ledger
+  worker_followup_source "$1" "$2" "$3" ||
+    stop_need_user WORKER_SESSION_MISMATCH "재결속 뒤 후속 세션 교체를 보류한다($1): ${WORKER_FOLLOWUP_DETAIL:-결속된 tree 없음}. 현재 tree를 승인 근거로 쓰지 않고 기존 세션을 보존한다. 근거와 작업 트리를 확인한 뒤 같은 명령으로 재개한다"
+}
+
 # 후속 경계 판단(모델 0회): 모든 unit 완료 뒤 후속 워커 호출(verify-fix·check-fix·review-gap) 직전에 교체 임계치를 다시 본다.
 # 호출자 계약(feature-run.sh): ensure_feature_worker_session 통과 뒤 일반 문장으로 부른다(조건식 안이면 set -e 가 꺼진다). native 재실행 pass 분기에서는 부르지 않는다.
 # source tree 는 그 지점의 기존 게이트가 결속한 tree 만 쓴다 — 지금 잰 tree 는 결속 근거와 같을 때만 인정한다. 조건이 하나라도 아니면 사유를 남기고 세션을 유지한다.
 # 판단·은퇴·기록은 maybe_rotate_feature_worker_session(followup 모드)이 한다. 항상 0 이다(중단은 env_error·stop_need_user).
 worker_rotation_followup_boundary() { # site
   local site="$1" journal="$WORK_DIR/worker-session.json" threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}"
-  local u last="" why="" backend record cur="" src="" kind="" ref="" d f
+  local u last="" why="" backend record cur="" src="" kind="" ref=""
+  if [ -n "${_WORKER_REBIND_PENDING:-}" ]; then
+    local unit_id="" fp
+    fp="$(worker_contract_fingerprint)" || env_error "워커 계약 지문 계산 실패(재결속 후속 경계)"
+    NATIVE_WORKER_SITE="$site" worker_session_rebind_rotate "$fp"
+    worker_handoff_gate_for_fresh "$journal" "$fp"
+    return 0
+  fi
   case "$threshold" in ''|*[!0-9]*) env_error "WORKER_SESSION_ROTATE_INPUT_TOKENS 가 정수가 아님: '$threshold'";; esac
   [ "$threshold" -gt 0 ] || return 0
   for u in $(unit_ids); do
@@ -542,33 +588,9 @@ worker_rotation_followup_boundary() { # site
   fi
   if [ -z "$why" ]; then
     cur="$(snapshot_worktree_tree)" || env_error "작업 트리 스냅샷 실패(후속 경계 교체 판단)"
-    case "$site" in
-      verify-fix)
-        if verify_approved_fingerprint >/dev/null 2>&1; then src="$cur"; kind=approval; ref="$WORK_DIR/approved.fingerprint"
-        else why="승인 지문 불일치"; fi;;
-      review-gap)
-        if jq -e 'has("worker_run")' "$DOC_GAP_RESUME" >/dev/null 2>&1; then why="이 gap 의 이전 워커 실행 기록 있음"
-        elif [ "$cur" = "$(doc_gap_field '.source_tree')" ]; then src="$cur"; kind=doc_gap; ref="$DOC_GAP_RESUME"
-        else why="doc-gap source tree 불일치"; fi;;
-      check-fix)
-        if [ "$(worker_unit_done_tree "$last" 2>/dev/null)" = "$cur" ]; then
-          src="$cur"; kind=unit_done; ref="$WORK_DIR/units/$last/done-tree.json"
-        fi
-        if [ -z "$src" ]; then
-          d="$(ls -d "$WORK_DIR"/reviews/impl-attempt-*/ 2>/dev/null | sort | tail -1)" || d=""   # 후보가 없으면 ls 실패(pipefail) — 빈 값
-          f="$([ -z "$d" ] || ls "$d"fixer-after-round-*.tree 2>/dev/null | sort | tail -1)" || f=""
-          if [ -n "$f" ] && [ "$(cat "$f")" = "$cur" ]; then src="$cur"; kind=fixer_round; ref="$f"; fi
-        fi
-        if [ -z "$src" ] && [ -f "$CHECK_FIX_PENDING" ] && jq -e '.active == false and .outcome == "DONE"' "$CHECK_FIX_PENDING" >/dev/null 2>&1; then
-          f="$WORK_DIR/$(jq -r '.tag' "$CHECK_FIX_PENDING")-after.tree"
-          if [ -f "$f" ] && [ "$(cat "$f")" = "$cur" ]; then src="$cur"; kind=check_fix; ref="$f"; fi
-        fi
-        if [ -z "$src" ] && [ -f "$DOC_GAP_RESUME" ] && [ "$(doc_gap_field '.worker_run.state // ""')" = DONE ] \
-          && [ "$(doc_gap_field '.worker_run.after_tree // ""')" = "$cur" ]; then
-          src="$cur"; kind=review_gap; ref="$DOC_GAP_RESUME"
-        fi
-        [ -n "$src" ] || why="결속된 tree 없음";;
-    esac
+    if worker_followup_source "$site" "$last" "$cur"; then
+      src="$cur"; kind="$WORKER_FOLLOWUP_KIND"; ref="$WORKER_FOLLOWUP_REF"
+    else why="${WORKER_FOLLOWUP_DETAIL:-결속된 tree 없음}"; fi
   fi
   if [ -n "$why" ]; then
     log "후속 경계($site) 세션 교체 판단 보류 — $why"
@@ -593,7 +615,7 @@ worker_rotation_followup_boundary() { # site
 #   저널 없음 + 이전 체계(unit 별 fresh 세션)의 흔적 또는 완료 unit 체크포인트 → 묵시적 마이그레이션 금지, 사용자에게.
 #     이어 돌리기로 결정했으면 $WORK_DIR/worker-session.migrate 파일을 만들고 재실행(마커는 1회 소비되고 새 세션 저널이 생긴다).
 #   저널 있음 + cli·모델·effort·계약 지문·세션 ID 불일치 → 자동 resume 금지, 자동 fresh 재생성 금지, 사용자에게.
-#     예외는 끝난 런타임 재결속만으로 달라진 계약 지문 하나다(worker_session_rebind_only) — run_worker 가 부를 때 옛 기록을 보관하고 새 세대로 넘긴다.
+#     예외는 끝난 런타임 재결속만으로 달라진 계약 지문 하나다(worker_session_rebind_only) — unit 호출 또는 후속 시작 기록 직전 경계에서 옛 기록을 보관하고 새 세대로 넘긴다.
 # 세션 증거가 없는 상태에서 fresh 세션을 만들어도 되는지 — generation 1 이면 '아직 미생성'이라 통과, 교체된 세대면 그 세대의
 # worker-handoff.json 이 스키마·계약 지문·현재 tree 와 일치해야만 통과한다(claude·codex 공용). 불일치는 모델 호출 0회로 멈춘다.
 worker_handoff_gate_for_fresh() { # journal contract_fingerprint
