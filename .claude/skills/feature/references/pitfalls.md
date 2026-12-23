@@ -146,6 +146,8 @@
 - REQUIRED 결정에 "모두 예산 안에 끝내고 join 한다" 같은 절대 문구를 쓸 때는 사용자 공간에서 보장할 수 없는 경우(커널 안에서 막힌 write 등)를 예외로 함께 적는다. 빠지면 FIX 로 닫을 수 없는 리뷰 이슈가 교착까지 간다.
 - 두 런타임 출력을 비교하는 스모크에 사례를 더할 때는 응답과 이벤트의 읽기 경계를 고정하는 스위치(`FAKE_PARITY_SYNC_MS`)를 함께 쓴다. 실패나 `INCONCLUSIVE` 를 단독 재실행 통과로 덮지 않는다(판정 불가의 뜻은 저장소의 `docs/testing.md`).
 - 검사 대상 제외와 `targeted_test` 작성은 `impl-docs.md` 를 본다.
+- `targeted_test` argv 에 결과 폴더 경로를 넣지 않는다. 사슬 복구는 argv 에 적힌 gitignore 대상 경로를 고정 입력으로 보고 디렉터리면 계획을 `STATE_UNREADABLE` 로 막는다. 스크립트가 라벨을 받아 폴더를 정하게 한다.
+- 이름 규칙처럼 모든 unit 에 걸리는 DEC 의 `implementation_refs` 에 IMP 를 전부 적으면, IMP 하나의 문구만 바뀌어도 모든 완료 unit 이 stale 이 된다. 전역 규칙은 conventions 에 두거나 unit 마다 DEC 를 나눈다.
 
 ## 10. finalize 와 동시 피처
 
@@ -153,3 +155,4 @@
 - 같은 저장소에 다른 피처 worktree 가 진행 중이면 finalize 질문에 반영 순서와 feature-scope.json 범위 겹침을 함께 묻는다.
 - 원본 스킬(embedded)로 도는 피처가 둘 이상이면 하나를 finalize 하는 순간 다른 피처의 러너 스크립트·프롬프트·`config.sh` 가 바뀐다. 워커 프롬프트 변경은 `WORKER_SESSION_MISMATCH`, config 덮어쓰기는 `CHANGE_ME` 거부로 나타났다(feature_008 finalize → feature_009). 진행 중인 피처가 끝난 뒤 finalize 하거나 피처마다 러너 사본을 쓴다. 이미 겹쳤으면 지문 입력 파일만 피처 시작 시점으로 잠시 되돌리고(백업 보관) 그 피처의 finalize 전에 복원한다 — 복원하지 않으면 병합 검사가 그 임시 값 때문에 실패한다.
 - DONE 이후 변경의 재승인은 `done-finalize.md`, Advisor 가 섞인 요청의 사용량은 저장소의 `docs/telemetry.md` 를 본다.
+- `NEED_USER` 등으로 멈춘 피처를 파이프라인 밖에서 끝냈으면 worktree 를 지우지 않고도 Feature Watch 목록에서 닫을 수 있다. 사용자가 종료를 확인한 뒤 worktree 의 `.agent-work/watch-superseded.json` 에 `{"version":2,"user_confirmed":true,"closed_at":"<RFC 3339>","run_state_sha256":"<run-state.json 의 sha256>"}` 를 쓰면 `최근 종료` 에 "사용자 확인으로 종료"로 나온다. worktree 를 먼저 지우면 이 기록을 남길 곳이 없어 목록에서 사라지기만 한다.
