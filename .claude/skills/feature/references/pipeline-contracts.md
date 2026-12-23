@@ -11,7 +11,12 @@
 - **설정 우선순위(공용 배치).** 환경 변수를 받는 줄(`NAME="${NAME:-값}"`)은 환경 > 프로젝트 `config.sh` > 그 버전의 기본값(`scripts/lib/config-defaults.sh`) 순이다. 빈 값은 사용자가 정한 값이다. 필수 설정이 없거나 비었거나 `CHANGE_ME` 면 이름·설정 파일·템플릿 경로를 알리고 멈춘다.
 - **결속.** 피처를 처음 시작한 러너가 worktree 를 만든 직후, 락·계약·세션·요청·run-state 보다 먼저 `.agent-work/runtime.json`(버전 id·커밋·manifest 해시·원본 루트·시각)을 쓴다. `WORK_DIR` 과 무관한 고정 위치다.
   그 뒤 이 피처의 모든 동작 — 문서, 러너와 하위 스크립트, 브리지·훅·감시자, Codex App Server, 계약 명령, 비용 조회, 복구, `feature-live`, `/feature-patch`, finalize — 은 그 버전의 파일만 쓴다. 실행 중인 코드는 기본 버전 링크(`current`)를 다시 읽지 않는다.
-- **결속은 바뀌지 않는다.** `feature-skill update`·`rollback`·`init`, 재개·재시도, `--new`, `--new-review-attempt`, `--reapprove`, `--review-resolution`, 설정 변경 어느 것도 바꾸지 않는다. 새 버전은 새 피처 id 로, 또는 같은 id 를 finalize 해 worktree 가 정리된 뒤 다시 시작할 때 쓴다.
+- **결속은 재결속으로만 바뀐다.** `feature-skill update`·`rollback`·`init`, 재개·재시도, `--new`, `--new-review-attempt`, `--reapprove`, `--review-resolution`, 설정 변경 어느 것도 바꾸지 않는다. 새 버전은 새 피처 id 로, 또는 같은 id 를 finalize 해 worktree 가 정리된 뒤 다시 시작할 때 쓴다.
+- **재결속.** `feature-skill rebind --feature <id> [--apply]` 만 있는 결속을 바꾼다. 대상은 그 명령을 실행한 버전이고, 대상 버전의 읽기 전용 검사가 피처의 모든 기록을 변환 없이 읽을 수 있을 때만 된다.
+  - 승인 대상 `rebind_id` 는 피처·worktree·이전 결속·대상 버전 id 와 manifest 해시·상태 지문의 해시다. 상태 지문은 결속과 `WORK_DIR` 아래 권위 파일의 경로·sha256 목록에서 나오므로 기록이 하나라도 바뀌면 승인이 효력을 잃는다. 빠지는 것은 `live.log`·`last-result.json`·`usage-summary.json`·러너 잠금·`.unit-contract/`·`runtime-rebind/` 뿐이다.
+  - 저널은 `.agent-work/runtime-rebind/<rebind_id>/journal.json`(`WORK_DIR` 과 무관)이다. 소유 프로세스, 이전·대상 결속, 파일 해시 목록과 끝낸 단계 `LOCKED → OLD_BINDING_KEPT → BINDING_SWITCHED → VERIFIED → OLD_RUNNERS_GONE → TOKEN_CONSUMED → LOCK_RELEASED` 를 적는다. 마지막 단계의 기록이 완료다. 이전 결속은 같은 디렉터리에 남는다.
+  - 전환 전부터 완료까지 pid 없는 러너 잠금을 쥔다. 어느 버전의 러너도 이 잠금을 회수하지 않으므로, 결속을 이미 확인한 옛 러너가 끼어들지 못한다.
+  - 옛 러너는 명령줄의 `feature-run.sh` 와 프로세스의 현재 디렉터리로 식별한다. macOS 에서만 관찰했고 다른 운영체제는 미확인이다. 조회가 실패하면 러너가 남은 것으로 보고 잠금을 놓지 않는다. 회귀: `tests/smoke-runtime-rebind.sh`.
 - **업데이트와 진행 중인 피처.** 업데이트는 새 버전 디렉터리를 더하고 기본 버전을 바꿀 뿐이다. 결속된 버전의 파일은 읽기 전용이라 그대로이므로, 업데이트 때문에 대기 중인 native 요청·App Server 기록·체크포인트·승인이 낡지 않고 유료 호출이 다시 일어나지 않는다.
 - **버전 고르기.** `feature-skill entry`·`run`·`exec` 와 위임 훅만 고른다: 있는 worktree 는 그 결속, worktree 없이 끝난 피처를 읽는 동작은 마지막 archive 의 결속, 그 밖은 기본 버전이다. 실패하면 다른 버전으로 대신하지 않는다(`RUNTIME_BINDING_*`·`RUNTIME_VERSION_*` — `references/exit-states-resume.md`).
 - **검증.** 러너와 단독 명령은 시작할 때 버전 디렉터리 전체를 `release-manifest.json` 과 대조하고(`RUNTIME_VERSION_INVALID`), Rust 실행 파일을 부르기 직전마다 다시 본다(`RUNTIME_ARTIFACT_INVALID`). 공용 배치는 `.runtime-gen-*` 사본을 만들지 않고 저장소에 아무것도 쓰지 않는다.
@@ -70,6 +75,7 @@ unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세�
   — DONE/UNDECIDED 모두) 뒤에만 true 가 되며, "아직 세션 미생성"(false + 원장 없음)과 "수용된 세션 소실"(true + 원장 없음)을 구별해 소실·그리고 원장 존재+미결속 불일치는 전부 fail-closed 로 멈춘다(자동 fresh 금지). 예전 fresh-워커 실행이 남은 피처는 묵시적으로 마이그레이션하지 않는다(`WORKER_SESSION_MISSING`
   — `--new` 또는 사용자가 `worker-session.migrate` 마커로 명시). `run_worker` 의 장치(워커 규칙·[REFERENCE CODE]·스키마·index 지문·기준선 가드·before/after tree·manifest 불변·write-set 검사·DONE/UNDECIDED 모순 검사)는 unit 호출에 그대로 쓰이고, 전체 범위 검사 뒤에 **같은 함수로 unit scope 검사**를 한 번 더 한다(`UNIT_SCOPE_VIOLATION`, 원복 없음).
   unit 사이에 리뷰어·수정자·검증자를 부르지 않는다.
+- **재결속 뒤의 세션.** 저널의 지문이 재결속의 이전 버전 템플릿·결과 스키마로 계산한 값과 같으면 불일치로 멈추지 않는다. 다음 워커 호출 직전에 세션 기록과 저널 사본을 `.gen<N>` 으로 보관하고, `worker-handoff.json` 을 써서 새 세대를 연다. 그 밖의 지문 차이와 없는 이전 버전 디렉터리는 종전대로 멈춘다.
 - **워커 템플릿의 고정 역할 지시 분리.** 워커 템플릿(`worker-unit.md`·`worker-unit-fix.md`·`worker-fix.md`·`worker-review-gap.md`·`worker-check-fix.md`)은 첫 작업 문단·호출마다 다른 블록(unit 계약·범위·문맥·[UNIT TURN]·[CHANGED CONTRACT]·gap·검사 계획·실패 로그·[FEATURE CONTRACT]·리뷰 파일)·출력 계약 문단만 남기고
   `${REFERENCE_CODE}` 바로 뒤의 `${ROLE_RULES}` 자리에 `prompts/role-rules/<같은 이름>` 을 렌더링해 싣는다. 역할 지시 파일은 나머지 문단을 원문·원래 순서 그대로 담고, 끝에 읽기 지침 문단(먼저 `grep -n`·Glob 으로 위치를 찾고 필요한 범위만 읽기, 작거나 전체 의미가 필요할 때만 통째로,
   같은 세션에 읽은 바뀌지 않은 파일은 압축·불확실이 아니면 다시 읽지 않기, 실패 위치는 저장된 테스트·검사 로그에서 읽기)을 하나 더한다. `worker_contract_fingerprint` 는 각 역할 지시 파일을 그 템플릿 바로 뒤에 해시한다(`worker-check-fix.md` 는 같은 `FAST_CHECK_CMD` 조건) — 역할 지시가 바뀌면 종전처럼 `WORKER_SESSION_MISMATCH` 다.
@@ -141,6 +147,21 @@ unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세�
 호출 0회 / targeted test 실패 → fix → 재테스트 · 재시도 소진 / 모든 unit 뒤 final review 1회 → verify → DONE / manifest 변경 시 impl PASS 무효 / 스키마·부분집합 검사 / **Feature 당 Worker 세션 1개**(01 `--session-id`, 02/03 과 test-fix 는 같은 ID `--resume`, 저널 일치) / 워커 응답 직후 중단 시 유효 결과 + after-tree 일치면 CLI 재호출 없이
 테스트부터 재개 / 세션 전제(모델·세션 파일) 불일치 → `WORKER_SESSION_MISMATCH`(모델 0회), 복구 후에만 같은 세션 재개 / 예전 fresh-워커 잔존 → `WORKER_SESSION_MISSING`(묵시적 마이그레이션 금지, `worker-session.migrate` 후에만 새 세션) / 임계치 도달 시 unit 경계에서만 세션 교체(handoff 스키마·tree 검증, 변조 시 fresh 거부) / codex 워커도 세션 1 thread(thread_id 는
 원장에만, 저널은 `session_bound` — 원장 소실·결속 불일치 fail-closed) / rolling context(01 fact → 02 프롬프트, 실패 unit 미확정, fix 정정 반영, 같은 키 replace, remove 미전달, 재개 시 전달, 무효 체크포인트 미재사용, 추가 모델 호출 0회) / 앞 unit 무효화 + 뒤 unit 완료 → `UNIT_CHECKPOINT_CHAIN_STALE`(워커 0회, 원복 없음).
+
+## 사슬 복구 기록 (`.agent-work/recovery/`)
+
+상태 전이와 명령은 `references/exit-states-resume.md` 의 `UNIT_CHECKPOINT_CHAIN_STALE` 절이 원문이다. 여기는 기록의 형식과 권한이다. 모두 러너만 쓴다.
+
+- **세대.** `approved/<id>/` 가 승인한 계획 하나다. `plan.json`(id 는 이 정규 JSON 의 sha256), `seal.json`, 봉인한 git pack, `unit-evidence.tar`, 승인 영수증, `progress.json`, `results/` 를 담는다. `active.json` 은 활성 세대 하나를 가리킨다. 봉인한 것은 고치지 않는다.
+- **재사용 근거.** 완료를 재사용하려면 unit 의 DONE tree 에서 현재 tree 까지의 모든 변경이 봉인된 수용 기록으로 끊김 없이 이어져야 한다. 비교는 기록된 tree id 의 일치로만 한다. 패치의 역적용 성공 여부는 근거가 아니다. 이어져도 현재 tree 에서 unit 검사와 targeted test 를 실제로 통과해야 완료다.
+- **판정 기록.** `results/<unit>/verdict.json`(최초 재검증·문구 확인) 또는 `results/<unit>/<검사 단계>/verdict.json`. 필드는 `version`·`generation`·`unit`·`phase`·`attempt`·`verdict`·`reason`·`evidence`·`test_executed`·`test_result`·`next_action`·`model_call_allowed`·`recorded_at` 이다. 판정은 설명이지 권한이 아니다 — 영수증을 대신하지 않는다.
+  세대를 검증하기 전이거나 한 unit 의 일이 아닌 정지, 링크로 바뀐 경로의 정지는 파일을 쓰지 않고 정지 결과의 `recovery` 에만 싣는다. 조회는 같은 가드로 같은 판정을 계산한다.
+- **영수증.** `revalidate.json` 은 통과한 검사의 근거다. 세대·unit·계약 결속·unit 계약 지문·완료 근거·계보 지문·unit 검사 기록·검사 실행 ID·tree·ignored 입력·로그 경로와 해시를 묶는다. 이전 형식의 영수증도 읽는다. 실패는 `revalidate-failed.json`, 시작한 검사의 예약은 `revalidate-running` 이다.
+- **최종 검사.** 모든 unit 뒤에 tree 나 입력이 달라진 PASS 를 다시 검사한다. 재실행 권한이 있는 unit 의 실패는 한 번뿐인 마지막 수리로, `preserve` 실패와 수리 실패는 `REPLAN_REQUIRED` 로 간다. 같은 실패로 승인한 한도보다 많은 워커를 부르지 않는다.
+- **후속·해제 세대.** 계획에 `kind`(`successor`|`release`)·`predecessor`·`carried`(쓴 시도)·`grants`(unit 별 `worker_calls`·`final_repair`)·`obligations` 가 더 있다. 교체 저널 `supersede/<후속 id>/journal.json` 의 단계는 `VERIFIED → SEALED → PREDECESSOR_MARKED → POINTER_SWITCHED → TOKEN_CONSUMED` 이고, 끊기면 다음 일반 실행이 이어서 한다. 이전 세대에는 `superseded.json` 만 더해진다.
+- **재검증 의무.** 해제는 `obligations/<해제한 세대>.json` 을 남긴다. 그 unit 의 완료는 다음 세대가 다시 검사해 `<해제한 세대>.closed-<닫은 세대>.json` 을 쓸 때까지 재사용하지 않는다.
+
+회귀: `tests/smoke-chain-recovery-lineage.sh`·`-lineage-outcomes.sh`·`-lineage-final.sh`, `tests/smoke-chain-recovery-replan.sh`·`-replan-journal.sh`, `tests/smoke-native-discard-recovery.sh`(모두 LLM 호출 없음).
 
 ## 프로젝트 빠른 검사 (선택 — 리뷰 전 결정론적 검사)
 

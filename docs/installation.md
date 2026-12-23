@@ -137,9 +137,34 @@ feature-skill rollback <version>  # status 에 나온 버전의 앞자리로
 
 ## 피처의 버전 결속
 
-첫 실행이 피처 worktree 의 `.agent-work/runtime.json` 에 버전을 적는다. 이 기록은 바뀌지 않는다. 업데이트, 되돌리기, 재개, `--new`, 설정 변경 모두 마찬가지다. finalize 하면 같은 기록이 archive 의 `manifest.json` 과 `finalize.json` 에 남는다.
+첫 실행이 피처 worktree 의 `.agent-work/runtime.json` 에 버전을 적는다. 업데이트, 되돌리기, 재개, `--new`, 설정 변경은 이 기록을 바꾸지 않는다. 바꾸는 방법은 아래의 재결속뿐이다. finalize 하면 같은 기록이 archive 의 `manifest.json` 과 `finalize.json` 에 남는다.
 
 새 버전을 쓰려면 새 피처 id 로 시작하거나, finalize 로 worktree 가 정리된 뒤 같은 id 로 다시 시작한다. 결속된 버전이 없거나 손상됐으면 다른 버전으로 대신하지 않고 멈춘다.
+
+### 멈춘 피처의 재결속
+
+런타임 결함으로 멈춘 피처는 고친 버전으로 옮겨 이어 갈 수 있다. 계약, 완료한 unit, 복구 기록, 사용량은 그대로 남는다. 공용 설치로 시작한 피처에만 쓸 수 있다.
+
+1. 고친 버전을 설치한다. `feature-skill update` 를 실행하면 그 버전이 기본이 된다.
+2. 원본 저장소에서 조회한다. 아무것도 바뀌지 않는다.
+
+   ```bash
+   feature-skill rebind --feature <id>
+   ```
+
+3. 출력에서 `compatibility=compatible` 이고 `hold=` 줄이 없는지 본다. `hold=` 가 있으면 그 줄의 안내대로 남은 작업을 먼저 끝낸다. `unsupported` 면 옮길 수 없으므로 원래 버전으로 계속한다.
+4. 옮기기로 했으면 출력의 `rebind_id` 값(64자리) 한 줄을 원본의 `.claude/ALLOW_RUNTIME_REBIND` 파일에 적는다. 이 파일이 승인이고 한 번만 쓰인다. 그사이 피처의 기록이 바뀌면 효력이 없으니 다시 조회한다.
+5. 적용한다. `[rebind] … 옮겼다` 가 나오면 끝난 것이다.
+
+   ```bash
+   feature-skill rebind --feature <id> --apply
+   ```
+
+6. `feature-skill run --feature <id>` 로 이어 간다.
+
+도중에 끊기면 5의 명령을 다시 실행한다. 끝날 때까지 러너는 `RUNTIME_REBIND_INCOMPLETE` 로 시작하지 않는다. 자동으로 되돌리지 않는다. 옛 버전의 러너가 남아 있으면 pid 를 알리고 기다리므로, 그 러너가 끝난 뒤 다시 실행한다. 다른 피처, 기본 버전, archive 의 결속은 바뀌지 않는다.
+
+옛 버전 디렉터리는 지우지 않는다. 남은 unit 의 워커 세션을 새로 시작할 때 옛 버전의 파일로 차이를 확인한다.
 
 ## 상태 확인
 
@@ -193,6 +218,8 @@ feature-skill init
 | `RUNTIME_REF_UNSUPPORTED` | 공용 설치를 지원하는 이후의 커밋을 지정한다 |
 | `RUNTIME_BINDING_INVALID`, `RUNTIME_BINDING_MISSING` | 지워지거나 바뀐 결속 기록을 원래 내용으로 되돌린다 |
 | `RUNTIME_BINDING_MISMATCH` | 메시지에 나온 결속 버전의 명령이나 `feature-skill run` 으로 실행한다 |
+| `RUNTIME_REBIND_INCOMPLETE` | 메시지에 나온 `rebind … --apply` 를 다시 실행한다 |
+| `RUNTIME_REBIND_HELD`, `RUNTIME_REBIND_REFUSED` | 출력된 까닭을 해결하고 [재결속](#멈춘-피처의-재결속)을 다시 조회한다 |
 | `MIGRATION_HELD` | 나열된 피처를 마치거나 worktree 를 지운다 |
 | `MIGRATION_INTERRUPTED` | `feature-skill init` 을 다시 실행한다 |
 
@@ -211,4 +238,5 @@ feature-skill rollback        # 그 버전이 원래 기본이 아니었으면 �
 - 무과금 스모크로 확인했다: 설치와 실패 처리, 업데이트와 되돌리기, 두 버전의 동시 실행과 재개, 훅 위임, 이관과 중단 복구. 가짜 모델과 임시 홈을 쓴다.
 - 미확인이다: 실제 Claude Code 세션에서의 Agent 등록, 세션 재시작 뒤의 재개, 유휴 세션의 자동 깨우기, 위임 훅을 거친 실제 모델 호출. 실제 Codex 의 훅 신뢰와 실모델 호출도 공용 배치에서는 실행하지 않았다.
 - 같은 커밋을 cargo 로 다시 빌드했을 때 실행 파일의 바이트가 같은지는 확인하지 않았다. 다르면 다시 설치한 버전이 기존 결속과 맞지 않아 `RUNTIME_VERSION_INVALID` 로 멈춘다.
+- 재결속이 남은 옛 러너를 식별하는 것은 macOS 에서만 확인했다. 다른 운영체제에서는 미확인이다. 식별에 필요한 조회가 실패하면 러너가 남은 것으로 보고 진행하지 않는다.
 - 빌드와 스모크는 macOS arm64(aarch64-apple-darwin)에서만 실행했다. macOS x86_64, Linux x86_64/aarch64(WSL 포함), Windows Git Bash 는 미검증이다. 다른 OS 나 아키텍처용 실행 파일은 검증에서 거부된다.

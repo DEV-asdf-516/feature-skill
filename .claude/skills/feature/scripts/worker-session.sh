@@ -91,6 +91,71 @@ worker_handoff_valid_file() { # handoff-path
     "$1" >/dev/null 2>&1
 }
 
+# 세대 하나를 넘긴다: 이관 정보를 쓰고, 은퇴한 세션 기록을 세대 접미사로 보존하고, 저널을 미결속 새 세대로 바꾼다.
+worker_session_advance() { # cli last-completed next(unit | site) source-tree contract-fingerprint rotations-entry(null 가능) [evidence-kind evidence-ref — 후속 경계]
+  local journal="$WORK_DIR/worker-session.json" handoff="$WORK_DIR/worker-handoff.json" record old_gen new_gen
+  old_gen="$(jq -r '.generation // 1' "$journal")"; new_gen=$((old_gen + 1))
+  git cat-file -e "$4^{tree}" 2>/dev/null || env_error "세션 교체: 완료 tree 가 유효하지 않음: $4"
+  if [ -n "${7:-}" ]; then
+    jq -n --argjson gen "$new_gen" --arg last "$2" --arg site "$3" --arg tree "$4" --arg kind "$7" --arg ref "$8" --arg fp "$5" --arg ctx "$IMPL_CONTEXT_FILE" \
+      '{version:2, generation:$gen, last_completed_unit:$last, next_site:$site, source_tree:$tree, source_evidence:{kind:$kind, ref:$ref}, contract_fingerprint:$fp, context_file:$ctx}' \
+      > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
+  else
+    jq -n --argjson gen "$new_gen" --arg last "$2" --arg next "$3" --arg tree "$4" --arg fp "$5" --arg ctx "$IMPL_CONTEXT_FILE" \
+      '{version:1, generation:$gen, last_completed_unit:$last, next_unit:$next, source_tree:$tree, contract_fingerprint:$fp, context_file:$ctx}' \
+      > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
+  fi
+  worker_handoff_valid_file "$handoff" || env_error "worker-handoff.json 이 스키마(schemas/worker-handoff.schema.json)와 다름"
+  # 은퇴한 세션(claude 세션 파일 / codex 원장 / native Agent 원장)은 지우지 않고 세대 접미사로 보존한다. 비워 두면 다음 호출이 fresh 로 시작한다(native 는 handoff 검증 뒤 NEW Agent 요청).
+  case "$1" in
+    claude) record="$WORK_DIR/.session-$FEATURE_WORKER_SESSION";;
+    codex) record="$(codex_session_ledger "$FEATURE_WORKER_SESSION")";;
+    claude_native) record="$(native_session_ledger "$FEATURE_WORKER_SESSION")";;
+    *) env_error "세션 교체: 알 수 없는 워커 종류: $1";;
+  esac
+  [ ! -f "$record" ] || mv "$record" "$record.gen$old_gen" || env_error "워커 세션 기록 보존 실패: $record"
+  jq --argjson gen "$new_gen" --arg fp "$5" --argjson entry "$6" \
+    '.generation=$gen | .contract_fingerprint=$fp | .session_id=null | .session_bound=false | if $entry == null then . else .rotations = ((.rotations // []) + [$entry]) end' \
+    "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal" \
+    || env_error "worker-session.json 세대 갱신 실패"
+}
+
+# ---------- 런타임 재결속 뒤의 세션 교체 ----------
+# 재결속은 워커 프롬프트 템플릿을 바꾸므로 옛 버전에서 시작한 세션의 계약 지문이 달라진다. 그 차이만 있을 때는 멈추지 않고 새 세대로 잇는다.
+worker_session_rebind_only() { # 저널의 계약 지문 → 0 이면 끝난 재결속의 이전 버전으로 같은 규칙 입력을 다시 계산한 값과 같다. 그 버전이 설치돼 있지 않으면 1
+  local rebind old dir
+  [ "${FEATURE_LAYOUT:-embedded}" = shared ] || return 1
+  for rebind in "$BINDING_REBIND_ROOT"/*/journal.json; do
+    [ -f "$rebind" ] || continue
+    old="$(jq -r 'select(.steps | index("LOCK_RELEASED") != null) | .bound.runtime_id // empty' "$rebind" 2>/dev/null)" || continue
+    dir="$(dirname "$FEATURE_SKILL_DIR")/$old"
+    [ -n "$old" ] && [ -d "$dir" ] || continue
+    [ "$(SKILL_DIR="$dir" WORKER_SCHEMA="$dir/schemas/worker-result.schema.json" worker_contract_fingerprint 2>/dev/null)" != "$1" ] || return 0
+  done
+  return 1
+}
+# 워커를 부르기 직전(run_worker)에만 부른다: 그 앞에서 넘기면 워커 없이 끝나는 재개 뒤에 수정자가 바꾼 tree 가 이관 tree 와 달라 새 세션을 열지 못한다.
+worker_session_rebind_rotate() { # contract_fingerprint
+  local journal="$WORK_DIR/worker-session.json" cli last tree gen kind="" ref="" next="${unit_id:-${NATIVE_WORKER_SITE:-}}"
+  cli="$(role_cli WORKER)" || env_error "WORKER CLI 라우팅 실패"
+  [ "$(role_backend WORKER)" != claude_native ] || cli=claude_native
+  if [ -z "${unit_id:-}" ]; then
+    case "$next" in
+      verify-fix) kind=approval; ref="$WORK_DIR/approved.fingerprint";;
+      check-fix) kind=check_fix; ref="$CHECK_FIX_PENDING";;
+      review-gap) kind=doc_gap; ref="$DOC_GAP_RESUME";;
+      *) env_error "재결속 뒤 세션 교체: 알 수 없는 워커 호출 지점: '$next'";;
+    esac
+  fi
+  gen="$(jq -r '.generation // 1' "$journal")"
+  last="$(jq -r '.last_completed_unit_id // "none"' "$journal")"   # 워커가 끝낸 unit 이 아직 없으면 none
+  tree="$(snapshot_worktree_tree)" || env_error "작업 트리 스냅샷 실패(재결속 뒤 세션 교체)"
+  cp -p "$journal" "$journal.gen$gen" || env_error "worker-session.json 보존 실패"
+  worker_session_advance "$cli" "$last" "$next" "$tree" "$1" null "$kind" "$ref"
+  _WORKER_REBIND_PENDING=""
+  log "Feature Worker 세션 교체: 런타임 재결속으로 워커 프롬프트가 바뀌었다 — generation $((gen + 1)), $next 부터 fresh $cli 세션(계약 문서·context 색인 재주입). 옛 세션 기록은 .gen$gen 으로 보관"
+}
+
 # unit 완료 직후(run_unit)와 경계 재평가(worker_rotation_boundary_recheck — 세 번째 인자 recheck)에서만 호출된다.
 # claude CLI·codex 워커: 판단값은 이 unit 에서 이 실행이 부른 마지막 워커 호출의 usage 행에서
 # context_last_turn(마지막 model 호출의 실제 입력 = 컨텍스트 창 점유량; claude stream-json / codex rollout / native Agent 전사의 마지막 본 모델 호출 — 비용 관측이 partial 이어도 따로 검증된 값) 을 먼저 쓴다 — 창 크기(context_window)를
@@ -104,11 +169,11 @@ worker_handoff_valid_file() { # handoff-path
 maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [recheck|followup] [site] [evidence-kind] [evidence-ref]
   local mode="${3:-}" site="${4:-}" ev_kind="${5:-}" ev_ref="${6:-}" entry=null ev="" gen="" agent="" cap=""
   local journal="$WORK_DIR/worker-session.json" sid_file="$WORK_DIR/.session-$FEATURE_WORKER_SESSION"
-  local handoff="$WORK_DIR/worker-handoff.json"
   local threshold="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-0}" observed next="" u old_gen new_gen fp settings_json=""
   local WORKER_ROTATION_COST_DECISION=""   # worker_rotation_cost_gate 가 채운다(동적 범위) — 비용 교체일 때만 값이 있다
   case "$threshold" in ''|*[!0-9]*) env_error "WORKER_SESSION_ROTATE_INPUT_TOKENS 가 정수가 아님: '$threshold'";; esac
   [ "$threshold" -gt 0 ] || return 0
+  [ -z "${_WORKER_REBIND_PENDING:-}" ] || return 0   # 재결속으로 더 쓰지 않을 세션이다 — 다음 워커 호출 직전에 worker_session_rebind_rotate 가 교체한다
   local cli ledger nledger; cli="$(role_cli WORKER)" || return 0
   ledger="$(codex_session_ledger "$FEATURE_WORKER_SESSION")"
   # native Agent 워커: 세션 기록은 typed 원장(.session-<key>.native.json)이고 usage 행의 cli 값도 claude_native 다 — 아래 판정·은퇴가 세 번째 종류로 다룬다.
@@ -226,27 +291,9 @@ maybe_rotate_feature_worker_session() { # completed-unit-id completed-tree [rech
        recorded_at:$now}')" || env_error "세션 교체 기록(rotations) 구성 실패"
   fi
   fp="$(jq -r '.contract_fingerprint' "$journal")"
-  git cat-file -e "$2^{tree}" 2>/dev/null || env_error "세션 교체: 완료 tree 가 유효하지 않음: $2"
-  if [ "$mode" = followup ]; then
-    jq -n --argjson gen "$new_gen" --arg last "$1" --arg site "$site" --arg tree "$2" --arg kind "$ev_kind" --arg ref "$ev_ref" --arg fp "$fp" --arg ctx "$IMPL_CONTEXT_FILE" \
-      '{version:2, generation:$gen, last_completed_unit:$last, next_site:$site, source_tree:$tree, source_evidence:{kind:$kind, ref:$ref}, contract_fingerprint:$fp, context_file:$ctx}' \
-      > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
-  else
-    jq -n --argjson gen "$new_gen" --arg last "$1" --arg next "$next" --arg tree "$2" --arg fp "$fp" --arg ctx "$IMPL_CONTEXT_FILE" \
-      '{version:1, generation:$gen, last_completed_unit:$last, next_unit:$next, source_tree:$tree, contract_fingerprint:$fp, context_file:$ctx}' \
-      > "$handoff.tmp" && mv "$handoff.tmp" "$handoff" || env_error "worker-handoff.json 기록 실패"
+  if [ "$mode" = followup ]; then worker_session_advance "$cli" "$1" "$site" "$2" "$fp" "$entry" "$ev_kind" "$ev_ref"
+  else worker_session_advance "$cli" "$1" "$next" "$2" "$fp" "$entry"
   fi
-  worker_handoff_valid_file "$handoff" || env_error "worker-handoff.json 이 스키마(schemas/worker-handoff.schema.json)와 다름"
-  # 은퇴한 세션(claude 세션 파일 / codex 원장)은 지우지 않고 세대 접미사로 보존한다. 비워 두면 다음 호출이 fresh(--session-id / 새 exec)로 시작한다.
-  case "$cli" in
-    claude) mv "$sid_file" "$sid_file.gen$old_gen" || env_error "세션 파일 보존 실패";;
-    codex)  mv "$ledger" "$ledger.gen$old_gen" || env_error "codex 세션 원장 보존 실패";;
-    claude_native) mv "$nledger" "$nledger.gen$old_gen" || env_error "native Agent 세션 원장 보존 실패";;   # 다음 호출은 원장이 없어 NEW Agent 요청을 낸다(handoff 검증 뒤)
-  esac
-  jq --argjson gen "$new_gen" --argjson entry "$entry" \
-    '.generation=$gen | .session_id=null | .session_bound=false | if $entry == null then . else .rotations = ((.rotations // []) + [$entry]) end' \
-    "$journal" > "$journal.tmp" && mv "$journal.tmp" "$journal" \
-    || env_error "worker-session.json 세대 갱신 실패"
   [ -z "$WORKER_ROTATION_COST_DECISION" ] || worker_rotation_cost_log "$WORKER_ROTATION_COST_DECISION" rotate
   local from_where="unit $next 부터" settings_note=""
   [ "$mode" != followup ] || from_where="$next 부터"
@@ -525,6 +572,7 @@ worker_rotation_followup_boundary() { # site
 #   저널 없음 + 이전 체계(unit 별 fresh 세션)의 흔적 또는 완료 unit 체크포인트 → 묵시적 마이그레이션 금지, 사용자에게.
 #     이어 돌리기로 결정했으면 $WORK_DIR/worker-session.migrate 파일을 만들고 재실행(마커는 1회 소비되고 새 세션 저널이 생긴다).
 #   저널 있음 + cli·모델·effort·계약 지문·세션 ID 불일치 → 자동 resume 금지, 자동 fresh 재생성 금지, 사용자에게.
+#     예외는 끝난 런타임 재결속만으로 달라진 계약 지문 하나다(worker_session_rebind_only) — run_worker 가 부를 때 옛 기록을 보관하고 새 세대로 넘긴다.
 # 세션 증거가 없는 상태에서 fresh 세션을 만들어도 되는지 — generation 1 이면 '아직 미생성'이라 통과, 교체된 세대면 그 세대의
 # worker-handoff.json 이 스키마·계약 지문·현재 tree 와 일치해야만 통과한다(claude·codex 공용). 불일치는 모델 호출 0회로 멈춘다.
 worker_handoff_gate_for_fresh() { # journal contract_fingerprint
@@ -587,7 +635,10 @@ ensure_feature_worker_session() {
   fi
   jq -e --argjson v "$WORKER_SESSION_VERSION" '.version==$v' "$journal" >/dev/null 2>&1 \
     || stop_need_user WORKER_SESSION_MISMATCH "worker-session.json 버전이 다르다(기대 $WORKER_SESSION_VERSION) — 다른 형식의 세션 저널을 해석하지 않는다. --new 또는 사용자 정리 후 재실행"
-  local mism
+  local mism stored rebind_fp=""
+  # 재결속으로만 달라진 지문이면 나머지 전제·저널↔원장 불변식은 옛 지문으로 그대로 확인하고, 워커를 부르기 직전에 새 세대로 넘긴다
+  stored="$(jq -r '.contract_fingerprint // ""' "$journal")"
+  if [ "$stored" != "$fp" ] && worker_session_rebind_only "$stored"; then rebind_fp="$fp"; fp="$stored"; fi
   # backend 필드는 저널 포맷의 호환 확장이다(버전 불변): 없는 저널은 cli 에서 유도한다(claude → claude_cli, codex → codex_cli). 그래서 `claude -p` 로
   # 진행 중이던 피처를 native 로 바꿔 실행하면 여기서 멈춘다 — 묵시적 마이그레이션 없음.
   mism="$(jq -r --arg cli "$cli" --arg backend "$backend" --arg model "$model" --arg effort "$effort" --arg tier "$tier" --arg fp "$fp" \
@@ -647,4 +698,9 @@ ensure_feature_worker_session() {
       worker_handoff_gate_for_fresh "$journal" "$fp"
     fi
   fi
+  [ -n "$rebind_fp" ] || return 0
+  _WORKER_REBIND_PENDING=1
+  [ "${FUNCNAME[1]:-}" = run_worker ] || return 0
+  worker_session_rebind_rotate "$rebind_fp"
+  worker_handoff_gate_for_fresh "$journal" "$rebind_fp"
 }

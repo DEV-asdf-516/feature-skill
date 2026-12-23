@@ -13,7 +13,7 @@
 - **`RUNTIME_BINDING_MISMATCH`**: 다른 버전의 스크립트를 직접 실행했다. `feature-skill run --feature <id>` 로 실행한다.
 - **`MIGRATION_HELD`**: 종전 설치로 시작한 피처가 남아 있어 이관을 미뤘다. 출력된 명령으로 그 피처를 마치거나 필요 없는 worktree 를 지운 뒤 `feature-skill init` 을 다시 실행한다. 그동안 종전 설치는 그대로 동작한다.
 - **`MIGRATION_INTERRUPTED`**: 이관이 도중에 끊겼다. 그 프로젝트에서 `feature-skill init` 을 다시 실행한다.
-- **업데이트했는데 진행 중인 피처가 옛 동작 그대로임**: 정상이다. 피처는 시작한 버전에 결속된다. 새 버전은 새 피처부터 쓴다.
+- **업데이트했는데 진행 중인 피처가 옛 동작 그대로임**: 정상이다. 피처는 시작한 버전에 결속된다. 새 버전은 새 피처부터 쓴다. 고친 런타임이 필요한 멈춘 피처는 [재결속](installation.md#멈춘-피처의-재결속)한다.
 - **`NATIVE_AGENT_RESTART_REQUIRED`**: 이 세션이 시작되기 전에 Agent 정의가 있었다고 확인하지 못했다. 출력의 정의마다 붙은 사유를 본다: 이번 실행이 새로 만듦·고쳐 씀(모델을 바꿨거나 새 버전의 역할 템플릿이 달라졌을 때), `시작 후 수정`(세션 시작 뒤에 정의가 바뀜), `수정 시각을 읽지 못함`, `정밀도 부족: 선후 불명`(두 시각이 너무 가깝거나 초 단위 추정만 있음). 어느 경우든 Claude Code 세션을 다시 시작하고(같은 대화 재개) 같은 명령을 재실행한다. 기다리기만 해서는 풀리지 않는다.
 - **`[FAIL] codex 실행 실패 (모델 '...' 확인)`**: codex 계정에서 해당 모델 ID가 유효한지 확인 (`codex -m` 후보 목록).
 - **`[FAIL] 모델 '...' 의 CLI 를 이름으로 정하지 못함`**: 모델 ID 가 `claude*`/`gpt-*`/`o*`/`codex*` 어디에도 맞지 않는다. `config.sh` 에 `<ROLE>_CLI=claude|codex` 를 지정한다.
@@ -41,7 +41,13 @@
 - **`[FINALIZE_MERGE_FAILED]` / `[FINALIZE_MERGE_UNVERIFIED]`**: 원본의 다른 변경과 합친 병합 결과 M 이 검사에 실패했거나 검사를 못 돌렸다. 아무것도 반영되지 않았다. 실패는 로그(`.agent-work/merge-verify/`)와 원본 쪽 변경을 보고 상호작용을 정리한 뒤 재시도한다. 검사 불가는 환경을 고치거나, 사용자가 그 M 을 검사 없이 반영하기로 정하면 안내된 `--accept-merge <M>` 을 붙인다.
 - **`[APPLY_INCOMPLETE]`**: 원본 반영이 도중에 끊긴 뒤 원본이 반영 전(O)도 결과(M)도 아닌 경로를 가진다. 자동 원복하지 않는다. `finalize.json.recovery` 의 경로를 O 나 M 내용으로 정리한 뒤 같은 명령을 다시 내면 남은 경로만 반영한다.
 - **`APPLIED_CLEANUP_INCOMPLETE`**: 원본 반영은 끝났고 되돌리지 않는다. `finalize.json.cleanup.error` 의 원인(브랜치가 다른 worktree 에 체크아웃, ref lock 등)을 해소하고 같은 명령을 다시 내면 정리만 재시도한다.
-- **`NEED_USER(UNIT_CHECKPOINT_CHAIN_STALE)`**: 다시 실행해야 하는 unit 뒤에 완료된 unit 이 있다. 뒤 unit 의 코드는 앞 unit 의 옛 결과 위에 작성됐으므로 러너가 재사용하거나 되돌리지 않는다. 의도하지 않은 계약 수정이 원인이면 그 레코드를 원래 내용으로 되돌리고 재실행한다. 변경을 유지하려면 worktree 를 detail 에 적힌 `before.tree` 로 되돌리고 뒤 unit 의 `units/<id>/` 를 치운 뒤 재실행한다.
+- **`NEED_USER(UNIT_CHECKPOINT_CHAIN_STALE)`**: 다시 실행해야 하는 unit 뒤에 완료된 unit 이 있거나, 진행 중인 사슬 복구가 멈췄다. 코드를 되돌리거나 완료 기록을 지우지 않는다. `feature-skill run --feature <id> --contract-impact --json` 으로 `chain_recovery` 를 보고 `condition` 과 `next_command` 를 따른다. 상세는 [exit-states-resume.md](../.claude/skills/feature/references/exit-states-resume.md)의 같은 이름 절에 있다.
+  - 의도하지 않은 계약 수정이 원인이고 아직 복구를 승인하지 않았으면, 초안으로 그 레코드를 원래 내용으로 되돌리고 재실행한다.
+  - **같은 정지가 되풀이됨**: `verdict` 가 `RETRY_CHECK` 면 검사 중단 원인을 없애고 같은 명령을 실행한다. `REPLAN_REQUIRED` 면 `replan` 이나 `release` 의 ID 를 `.claude/ALLOW_CHAIN_RECOVERY_REPLAN` 에 적어 승인한다. 재실행이나 취소로는 풀리지 않는다.
+  - **`BLOCKED_UNSAFE`**: `evidence` 의 파일이나 소스가 승인 때와 다르다. 백업이나 다른 clone 의 원본으로 복원한다. 원본이 없으면 그 복구는 이어 갈 수 없고, 건너뛰는 명령도 없다. worktree 와 남은 기록을 그대로 보존하고 처리 방침을 정한다. 기록을 새로 만들어 채우지 않는다.
+  - **`verdict` 가 아예 없음**: 이전 버전에 결속된 피처다. [재결속](installation.md#멈춘-피처의-재결속)한 뒤 다시 조회한다.
+- **`RUNTIME_REBIND_INCOMPLETE`**: 재결속이 도중에 끊겼다. 메시지의 `rebind … --apply` 명령을 다시 실행하면 이어서 끝난다. `.runner.lock` 이나 `runtime.json` 을 손으로 치우거나 고치지 않는다.
+- **`RUNTIME_REBIND_HELD` / `RUNTIME_REBIND_REFUSED`**: 보류는 출력된 작업을 끝낸 뒤 같은 명령을 실행한다. 거부는 승인 파일의 ID 가 지금 상태와 다른 경우가 많다. 다시 조회해 승인한다.
 - **`NEED_USER(REVIEW_ESCALATION_CORRUPT)`**: `review-escalation-resume.json` 을 읽을 수 없다(JSON 손상, 버전 불일치, 알 수 없는 `next_step`). 결정 없이 새 유료 리뷰로 넘어가지 않도록 `--new-review-attempt` 도 받지 않는다. `reviews/review-escalations/` 의 사본과 `review-resolutions.jsonl` 을 대조해 복구한 뒤 재실행한다.
 - **`NEED_USER(DOC_GAP_SCOPE_EXTENSION_INVALID)`**: 범위 확장 요청의 형식이나 경로가 허용 범위를 벗어났다. 모델은 호출되지 않았고 manifest 도 그대로다. 허용 경로와 요청 형식은 [exit-states-resume.md](../.claude/skills/feature/references/exit-states-resume.md)의 `UNDECIDED` 절에 있다.
 - **`CODEX_APP_SERVER_OUTPUT_DEGENERATE`**: Codex 의 최종 메시지가 공백만 `CODEX_APP_SERVER_WHITESPACE_RUN_LIMIT` 자 이상 이어져 러너가 turn 을 중단했다. 자동 재전송은 없다. 호출 기록의 `output_degenerate` 를 확인하고 재실행 여부를 정한다.

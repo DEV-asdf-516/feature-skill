@@ -513,14 +513,66 @@ unit 워커가 전체 범위 안이지만 현재 unit 의 scope 밖 경로를 �
 
 ### `UNIT_CHECKPOINT_CHAIN_STALE` — exit 2 `NEED_USER`
 
-복구 승인은 마지막 검증에서 실패한 기존 재실행 범위에 대해서만 unit당 한 번의 추가 수정 시도를 허용한다. 이전 시도의 코드와 기록은 보존한다. 처음 보존만 승인했던 선행 unit이나 두 번째 검사 실패는 자동으로 워커를 부르지 않는다. 조회에서 대상 unit과 재계획 필요 여부를 확인한다.
+앞 unit 을 다시 실행해야 하는데 옛 결과 위에 완성한 뒤 unit 이 남았거나, 활성 복구가 스스로 진행할 수 없는 상태다. 자동 원복·replay 없음. 완료 기록을 옮기거나 삭제하지 않는다. 오래된 계약 변경 승인만으로는 복구를 시작하지 않는다.
 
-앞 unit 을 다시 실행해야 하는데 옛 결과 위에 완성한 뒤 unit 이 남은 상태다. 자동 원복·replay 없음. 완료 기록을 옮기거나 삭제하지 않는다. 오래된 계약 변경 승인만으로는 복구를 시작하지 않는다.
+먼저 읽기 전용 조회로 상태를 본다. 권위 기록·승인을 바꾸지 않고 모델을 부르지 않는다. 아래에서 "일반 실행"은 같은 명령에서 `--contract-impact --json` 을 뺀 것이다.
 
-1. 의도한 계약이 이미 적용된 상태에서 `--contract-impact --json` 의 `chain_recovery` 또는 일반 실행이 출력한 사슬 복구 계획을 그대로 제시한다. `rerun` 은 앞 unit 재실행, `revalidate` 는 후속 작업 유지와 기존 테스트 실행(근거 부족·확정 실패 시 재실행), `resume` 은 미완료 작업이 남은 상태에서 다시 검증하며 계속함을 뜻한다.
-2. 사용자에게 코드·index·증거 보존, 위 조건부 호출, 다른 요청과 충돌 시 정지를 설명한 뒤 **그 복구 계획 ID**에 동의받는다. 원본 체크아웃의 `.claude/ALLOW_CHAIN_RECOVERY` 에 64자리 ID 한 줄만 적고 같은 피처를 재실행한다. 상태가 달라졌거나, 다른 ID거나, native 요청·DOC_GAP 이 아직 확인되지 않았으면 효과가 없다.
-3. 승인 기록과 이전 작업은 `.agent-work/recovery/approved/<id>/` 에 남는다. 현재 소스 위에서 새 시도를 분리한다. 후속 완료 기록은 새 근거로 재검증되기 전에는 완료로 소비하지 않는다. 복구 완료 후 기존 리뷰와 최종 TEST/LINT 를 그대로 거친다.
-4. 실행이 끊기면 같은 피처를 일반 재실행한다. 현재 상태와 승인·검증 증거가 다르거나 결과가 불확실하면 원복·재호출하지 않는다. `detail` 과 보존본으로 차이를 확인한다. 계획이 없으면 유실 위험이 있는 명령 대신 왜 계획할 수 없는지 확인한다. 사용자가 취소를 승인한 경우 원본의 `.claude/ALLOW_CHAIN_RECOVERY_CANCEL`에 활성 복구 ID 한 줄을 적고 실행한다. 대기 중인 native 요청이 없을 때 취소로 기록하며, 이미 바뀐 코드는 되감지 않고 복구 증거도 남긴다. 검사 결과를 처음부터 기록하지 못한 경우, 취소 뒤 새 재개 ID를 승인하면 불확실한 시도를 보관하고 검사만 다시 실행한다. 이미 기록된 판정은 새로 추정하지 않는다.
+```bash
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact --json
+```
+
+`chain_recovery` 의 `state`(상태)·`verdict`(판정 기록 또는 null)·`next_action`·`next_command`(실행할 명령 또는 null)·`condition`(먼저 채울 조건)을 그대로 따른다. 정지 결과(`last-result.json` 의 `recovery`, 로그의 `사슬 복구 판정`)도 같은 형식의 판정을 싣는다.
+
+**처음 복구할 때.**
+
+1. 의도한 계약이 이미 적용된 상태에서 `chain_recovery` 의 `plan_id`·`plan` 또는 일반 실행이 출력한 사슬 복구 계획을 그대로 제시한다. `preserve` 는 완료 유지, `rerun` 은 재실행, `revalidate` 는 완료를 유지할 수 있는지 기존 검사로 확인(근거 부족·확정 실패 시 재실행), `resume` 은 진행 중이던 시도를 보관하고 다시 시작, `continue` 는 아직 시작하지 않은 unit 의 첫 시도다.
+2. 사용자에게 코드·index·증거 보존, 위 조건부 호출, 다른 요청과 충돌 시 정지를 설명한 뒤 **그 복구 계획 ID**에 동의받는다. 원본 체크아웃의 `.claude/ALLOW_CHAIN_RECOVERY` 에 64자리 ID 한 줄만 적고 일반 실행한다. 상태가 달라졌거나, 다른 ID거나, native 요청·DOC_GAP 이 아직 확인되지 않았으면 효과가 없다.
+3. 승인 기록과 이전 작업은 `.agent-work/recovery/approved/<id>/` 에 남는다. 현재 소스 위에서 새 시도를 분리한다. 후속 완료 기록은 새 근거로 재검증되기 전에는 완료로 소비하지 않는다. 복구가 끝나도 기존 리뷰와 최종 TEST/LINT 를 그대로 거친다.
+
+**판정(`verdict`)과 다음 행동.** `test_executed` 가 false 면 테스트가 실패한 것이 아니라 검사를 시작하지 않은 것이다. `evidence` 는 확인할 기록의 경로다.
+
+- `REUSE_ELIGIBLE` — 재사용 후보. 완료 근거가 아니다. 다음 행동: 러너가 검사를 이어 간다. 모델 호출: 없음
+- `REVALIDATED_PASS` — 현재 tree 와 입력에서 검사를 통과해 완료를 유지한다. 다음 행동: 러너가 이어 간다. 모델 호출: 없음
+- `RERUN_REQUIRED` — 재사용할 수 없음이 확정됐다. 다음 행동: 권한이 있는 unit 은 새 승인 없이 재실행한다. 모델 호출: 승인한 한도 안
+- `RETRY_CHECK` — 검사나 조회가 답을 내지 못했다. 다음 행동: 원인을 없애고 일반 실행. 새 승인·취소가 필요 없다. 모델 호출: 없음
+- `REPLAN_REQUIRED` — 이 계획의 권한으로는 계속할 수 없다. 다음 행동: 아래 "후속 계획과 해제". 모델 호출: 승인 전 없음
+- `BLOCKED_UNSAFE` — 기록·소스·입력이 승인하거나 검증한 것과 다르다. 다음 행동: `evidence` 의 것을 그 상태로 복원한 뒤 일반 실행. 모델 호출: 없음
+
+- `RERUN_REQUIRED` 의 `reason`: `LINEAGE_UNPROVEN`(승인 전 변경의 수용 기록이 없거나 이어지지 않음), `RESULT_REMOVED`(뒤 unit 이 결과를 없앰), `DEPENDENCY_CHANGED`·`CONTEXT_CHANGED`, `DONE_INVALID`, `NOOP_TEST`, `UNIT_CHECK_FAILED`, `TARGETED_TEST_FAILED`. 재실행 워커는 같은 파일을 고친 뒤 unit 목록을 `[RECOVERY LATER CHANGES]` 로 받고, 뒤 unit 의 코드는 그대로 남는다.
+- `RETRY_CHECK` 의 `reason`: 시간 초과·판정 불가(`test_result` 가 `TIMEOUT`·`INCONCLUSIVE`), `TEST_EXEC_ERROR`, `UNIT_CHECK_ERROR`, `GIT_EXEC_ERROR`, `RECORD_FAILED`, `UNRECORDED_OUTCOME`. 마지막 것은 검사 도중 끊겨 결과가 없는 경우다. 한 번의 일반 실행이 그 예약을 보관하고 멈추며, 한 번 더 실행하면 검사부터 다시 한다.
+- `BLOCKED_UNSAFE` 는 유실된 git 객체(`EVIDENCE_OBJECT_MISSING`), 봉인·영수증·승인·잠금의 불일치, 링크로 바뀐 기록(`RECORD_SYMLINKED`), 승인 뒤 설명되지 않는 소스·index 변경, 처리되지 않은 요청, 불확실한 워커 결과다. `RERUN_REQUIRED` 로 낮추거나 새 호출로 대신하지 않는다.
+
+**상태 전이.** 모든 명령은 조회나 일반 실행이다. 아래 승인 파일은 원본 체크아웃의 `.claude/` 아래에 두고, 사용자 승인 뒤 ID 한 줄만 적는다.
+
+- 계획 미리 보기(활성 세대 없음) — 할 일: `ALLOW_CHAIN_RECOVERY` 에 `plan_id` → 일반 실행. 기록: `approved/<id>/` 봉인, `active.json`. 다음 상태: `ACTIVE`
+- `ACTIVE` — 할 일: 일반 실행(끊겼을 때도 같다). 기록: unit 마다 판정·영수증, `progress.json`. 다음 상태: `ACTIVE`, 끝나면 `finished` → 리뷰
+- `WAITING_USER` — 할 일: `--record-decision` 과 계약 반영 → 일반 실행. 기록: 답과 승인된 계약 결속. 다음 상태: `ACTIVE`
+- `STALE` — 할 일: `condition` 대로 복원·원인 해소 → 일반 실행. 기록: 판정. 다음 상태: `ACTIVE`
+- `CANCELLED` — 할 일: `ALLOW_CHAIN_RECOVERY` 에 `resume_approval_id` → 일반 실행. 소스·index 가 취소 때와 같아야 한다. 기록: `resumed-<id>` 기록. 다음 상태: `ACTIVE`(같은 계획)
+- `REPLAN_REQUIRED` — 할 일: `ALLOW_CHAIN_RECOVERY_REPLAN` 에 `replan.id` 나 `release.id` → 일반 실행. 기록: 교체 저널, `superseded.json`. 다음 상태: `ACTIVE`(후속) 또는 `RELEASED`
+- `SUPERSEDING` — 할 일: 일반 실행. 새 승인이 필요 없다. 기록: 같은 저널의 남은 단계. 다음 상태: 위와 같음
+- `RELEASED` — 할 일: 계약 변경 절차 → 새 `plan_id` 승인. 기록: `obligations/` 의 재검증 의무. 다음 상태: `ACTIVE`
+
+활성 기록 자체를 검증하지 못하면 `status` 가 `INDETERMINATE` 다. `verdict` 가 가리키는 기록을 활성화 때의 상태로 복원하기 전에는 명령을 제시하지 않는다.
+
+**후속 계획과 해제.** `REPLAN_REQUIRED` 는 `preserve` unit 이 마지막 검사에서 실패했거나, 한 번뿐인 마지막 수리까지 실패했거나, 승인한 워커 턴을 다 쓴 경우다. 승인 없이 일반 실행하면 모델을 부르지 않고 같은 판정으로 멈춘다.
+
+1. 조회가 두 계획을 함께 보인다. `replan` 은 복구를 잇는 후속 세대, `release` 는 계약을 바꾸려고 세대를 닫는 것이다. 계약이 문제가 아니면 `release` 를 권하지 않는다.
+2. 고른 계획의 unit 별 `effect`(`keep-completion`·`recheck`·`call-worker`)·`reason`·`used`(이미 쓴 시도)와 `max_worker_turns`(비용 상한)를 사용자에게 보이고 승인받는다.
+3. 원본의 `.claude/ALLOW_CHAIN_RECOVERY_REPLAN` 에 그 `id` 한 줄을 쓰고 일반 실행한다. 조회는 승인을 소비하지 않는다. 그 사이 소스·index·계약·기록이 바뀌었으면 ID 가 달라져 효과가 없다. 다시 조회해 승인받는다.
+4. 교체 도중 끊기면 일반 실행이 같은 저널로 마저 한다. 이을 수 없으면 `SUPERSESSION_INCOMPLETE` 로 멈춘다. 저널을 고치거나 치우지 않는다.
+
+후속 세대는 쓴 예산을 되돌리지 않는다. 마지막 수리는 세대를 넘어 unit 당 한 번이다. 해제한 세대에서 완료였던 unit 은 다음 복구에서 반드시 재검증하며, 그 전에는 완료로 쓰지 않는다. 조회에 `replan.blocked` 가 있으면 그 `reason` 부터 해결한다. 해제 뒤의 계약 변경은 `CONTRACT_CHANGE_*` 절을 따른다.
+
+**취소.** 사용자가 취소를 승인한 경우 원본의 `.claude/ALLOW_CHAIN_RECOVERY_CANCEL` 에 활성 복구 ID 한 줄을 적고 일반 실행한다. 대기 중인 native 요청이 없을 때 취소로 기록하며, 이미 바뀐 코드는 되감지 않고 증거도 남긴다. 취소는 격리일 뿐 예산이나 권한을 늘리지 않는다. 재시도나 재계획 때문에 취소할 필요는 없다.
+
+**근거를 되살릴 수 없을 때.**
+
+- 승인 전 계보 기록이 없는 것은 정지 사유가 아니다. `LINEAGE_UNPROVEN` 으로 그 unit 을 재실행한다.
+- 봉인한 pack 과 저장소 어느 쪽에도 없는 git 객체, 바뀌거나 없어진 봉인·영수증·완료 기록은 백업이나 다른 clone 의 원본으로만 복원한다. 경로와 `reason` 을 사용자에게 보고하고 복원 여부를 묻는다.
+- 원본이 없으면 러너는 계속 멈춘다. 이 경우를 건너뛰는 명령은 없다. 기록을 새로 만들거나, 활성 기록을 지우거나, 테스트를 생략하거나, 손으로 finalize 하지 않는다. worktree·index·브랜치와 남은 기록을 그대로 두고 처리 방침은 사용자가 정한다.
+
+**이전 런타임에서 멈춘 피처.** 위 판정은 이 버전부터 쓴다. 이전 버전에 결속된 피처는 `RUNTIME_BINDING_MISMATCH` 절의 재결속을 먼저 한다. 재결속 뒤 조회가 판정 없이 마지막 검사 실패만 알리면(`verdict` null) 일반 실행을 한 번 한다. 모델 없이 판정이 기록되고, 그다음 조회에 후속 계획이 나온다.
 
 **버린 워커 요청.** 호출 전 기록만 있고 호출 뒤 기록이 없는 unit 은, 바로 그 시도의 native 요청이 버려졌고(`discard` 또는 승인된 계약 변경) 끝났으며 남긴 변경이 없음이 기록으로 증명될 때만 `resume` 으로 계획에 들어간다.
 
@@ -548,6 +600,13 @@ unit 워커가 전체 범위 안이지만 현재 unit 의 scope 밖 경로를 �
 - `QUESTION_PENDING`: 열린 DOC_GAP 이 있다. 그 질문부터 처리한다
 - `COMPLETION_EVIDENCE_INVALID`: 완료 기록을 읽을 수 없거나 링크다
 - `STATE_UNREADABLE`: 판정에 필요한 다른 상태를 읽을 수 없거나 판정 도중 바뀌었다
+
+후속 계획(`replan.blocked`)에만 나오는 `reason`:
+
+- `CONTRACT_CHANGE_INTERRUPTED`: 끝나지 않은 계약 변경 기록이 있다. 일반 실행이 기록대로 마저 한다
+- `RETIREMENT_UNFINISHED`: 이전 시도의 보관이 끝나지 않았다. 일반 실행이 이어서 한다
+- `UNRECORDED_TEST_OUTCOME`: 결과가 기록되지 않은 검사가 있다. 일반 실행으로 정리한다
+- `ACTIVE_RECORD_MISSING`: 활성 복구 기록이 없다. 원래 기록을 복원한다
 
 ### `UNIT_TEST_RETRIES_EXHAUSTED` — exit 2 `NEED_USER`
 
@@ -619,6 +678,7 @@ approach DEC 를 더 고쳐야 하면 사용자 승인 뒤 `--supersede-doc-gap 
 Feature Worker 세션의 전제가 기록과 다르다(모델 호출 0회). 러너는 다른 전제의 세션을 자동 resume 하지도, 자동으로 fresh 세션을 만들지도 않는다. detail 이 다음 중 어느 경우인지 알려 준다.
 - 세션 전제 불일치: cli·모델·effort·Codex 서비스 등급(`WORKER_SERVICE_TIER` 의 유효값 — 저널에 없으면 미설정)·워커 규칙 지문이 `worker-session.json` 저널과 다르거나, 저널의 버전이 다르다.
 - 수용된 세션 소실·불일치: 저널의 세션 ID 와 CLI 세션 파일이 다르거나, `session_bound=true` 인데 세션 파일(codex 는 세션 원장)이 없거나, 원장은 확정됐는데 저널이 미결속이다.
+- 런타임 재결속 뒤: 지문 차이가 끝난 재결속의 버전 차이로만 설명되면 멈추지 않는다. 다음 워커 호출 직전에 옛 세션 기록을 `.gen<N>` 으로 보관하고 새 세대의 세션을 시작한다. 규칙도 함께 바뀌었거나 옛 버전 디렉터리가 설치돼 있지 않으면 이 reason 으로 멈춘다. 옛 버전은 `RUNTIME_VERSION_MISSING` 절대로 다시 설치한다.
 - 세션 교체(handoff) 검증 실패: `worker-handoff.json` 이 스키마와 다르거나 없거나, 계약 지문이 현재 규칙·프롬프트와 다르거나, 이관 시점 tree 와 현재 작업 트리가 다르다.
 
 detail 을 그대로 보고하고 멈춘다. 복구 방식은 사용자가 정한다: 설정·규칙·세션 파일·작업 트리를 기록 시점으로 되돌린 뒤 재실행(같은 세션으로 재개)하거나, 의도한 변경이면 `--new` 등 재시작 방식을 명시한다.
@@ -647,7 +707,7 @@ detail 을 보고하고 사용자가 고른다: 원인(가격표에 없는 모�
 
 원인 확인 후 재실행. 진행 금지
 
-- `PROJECT_PATH_INVALID` · `RUNTIME_VERSION_*` · `RUNTIME_BINDING_*` · `MIGRATION_INTERRUPTED` 는 러너가 무언가를 쓰기 전에 멈춘 것이다. 그래서 `run-state.json`·결과 블록·`[SKILL REFERENCE]` 줄이 없고 stdout/stderr 의 `[FAIL]` 줄이 전부다. 이전 실행의 `run-state.json` 을 이번 결과로 읽지 않는다.
+- `PROJECT_PATH_INVALID` · `RUNTIME_VERSION_*` · `RUNTIME_BINDING_*` · `RUNTIME_REBIND_INCOMPLETE` · `MIGRATION_INTERRUPTED` 는 러너가 무언가를 쓰기 전에 멈춘 것이다. 그래서 `run-state.json`·결과 블록·`[SKILL REFERENCE]` 줄이 없고 stdout/stderr 의 `[FAIL]` 줄이 전부다. 이전 실행의 `run-state.json` 을 이번 결과로 읽지 않는다.
 - 로그에 `CODEX_TURN_UNCERTAIN` · `CODEX_TURN_RESULT_UNCONSUMED` · `SESSION_RESUME_UNCERTAIN` · `SESSION_BACKEND_MISMATCH` · `CODEX_APP_SERVER_*` 가 있으면 Codex 역할 호출(App Server backend)이 멈춘 것이다.
   `references/codex-app-server.md` 를 읽고 그 절차를 따른다. 그대로 재실행해도 모델 호출 0회로 같은 사유가 나온다 — 호출 기록(`.session-<key>.codex-turn.json`)·세션 원장을 손으로 고치거나 지우지 않고,
   `codex-app-server.sh discard` 를 스스로 실행하지 않으며, `CODEX_BACKEND` 를 바꿔 우회하지 않는다. `status`/`reconcile`(조회 전용) 결과를 사용자에게 보고하고 결정을 받는다.
@@ -702,9 +762,26 @@ detail 을 보고하고 사용자가 고른다: 원인(가격표에 없는 모�
 
 ### `RUNTIME_BINDING_MISMATCH` — exit 1
 
-피처가 결속된 버전이 아닌 런타임을 직접 실행했다(버전 디렉터리나 프로젝트 사본의 스크립트를 경로로 부른 경우, 또는 같은 피처를 두 버전이 동시에 처음 시작한 경우의 진 쪽). 아무것도 바꾸지 않았고 모델 호출은 0회다. 결속은 바뀌지 않는다.
+피처가 결속된 버전이 아닌 런타임을 직접 실행했다(버전 디렉터리나 프로젝트 사본의 스크립트를 경로로 부른 경우, 또는 같은 피처를 두 버전이 동시에 처음 시작한 경우의 진 쪽). 아무것도 바꾸지 않았고 모델 호출은 0회다. 이 실행은 결속을 바꾸지 않는다.
 
 메시지가 적은 결속 버전의 스크립트를 같은 인자로 실행하거나, 버전을 골라 주는 `feature-skill run --feature <id> …` 를 쓴다. 이 세션이 다른 버전의 문서를 읽고 있었다는 뜻이기도 하므로 `feature-skill entry --feature <id>` 를 다시 실행해 나온 `SKILL.md` 를 읽고 이어 간다.
+
+**멈춘 피처를 새 버전으로 옮기기(재결속).** `feature-skill update` 나 `runtime.json` 수정은 진행 중인 피처의 버전을 바꾸지 않는다. 고친 런타임이 꼭 필요한 피처만 사용자 승인 뒤 옮긴다. 공용 배치에만 있고, 프로젝트 사본에는 결속이 없어 대상이 아니다.
+
+1. 새 버전을 설치한다(`feature-skill update`). 대상은 rebind 명령을 실행한 버전이며, `feature-skill` 은 기본 버전으로 실행된다.
+2. 원본 체크아웃에서 `feature-skill rebind --feature <id>` 로 조회한다. 결속·대상 버전, 상태 지문, `rebind_id`, `compatibility`, `hold`, `next` 가 나오고 권위 파일은 바뀌지 않는다.
+3. `compatibility=compatible` 이고 `hold` 가 없을 때만 조회 결과를 사용자에게 보이고 승인받는다. 원본의 `.claude/ALLOW_RUNTIME_REBIND` 에 `rebind_id` 한 줄을 쓴다.
+4. `feature-skill rebind --feature <id> --apply` 를 실행한다. 끝나면 일반 실행으로 같은 피처를 잇는다. 계약·완료 unit·복구 기록·사용량은 그대로다.
+
+- `compatibility=unsupported`: 새 버전이 `unsupported=` 의 기록을 읽지 못한다. 기록을 고치지 않고 결속된 버전으로 계속한다. `unchecked` 는 러너가 실행 중이라 판정하지 않은 것이다.
+- `RUNTIME_REBIND_HELD`(exit 2): 실행 중인 러너, 남은 native 요청, 확정되지 않은 Codex 호출, 끝나지 않은 계약 변경·세대 교체, 바뀐 권위 파일이 있다. 줄마다 적힌 해결 절차 뒤 다시 실행한다. 적용 도중의 보류는 러너 잠금을 쥔 채 머무른다.
+- `RUNTIME_REBIND_REFUSED`(exit 1): 승인 파일이 없거나 지금 상태의 ID 와 다르거나, 대상이 될 수 없는 배치·버전이다. 메시지의 원인을 해소하고 다시 조회한다.
+
+### `RUNTIME_REBIND_INCOMPLETE` — exit 1
+
+재결속이 도중에 끊겼다. 저널이 끝날 때까지 새 버전의 러너는 어느 모드로도 시작하지 않고, 결속이 이미 바뀌었으면 옛 러너는 `RUNTIME_BINDING_MISMATCH` 로 멈춘다. 모델 호출은 0회다.
+
+메시지의 명령(`rebind --feature <id> --apply`)을 원본에서 다시 실행하면 끝나지 않은 단계부터 잇는다. 자동으로 되돌리지 않는다. 옛 러너가 남아 있다고 하면 그 pid 가 끝난 뒤 다시 실행한다. 저널(`.agent-work/runtime-rebind/<rebind_id>/`)·`runtime.json`·pid 없는 `.runner.lock` 을 손으로 고치거나 치우지 않는다.
 
 ### `MIGRATION_HELD` — `feature-skill init` exit 2
 

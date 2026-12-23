@@ -51,13 +51,14 @@ description: 복잡한 피처를 다중 에이전트 합의 파이프라인으�
 사전 조건: 프로젝트 설정 `config.sh`(공용: `.claude/feature/`, 사본: `<skill_dir>/`)의 역할별 모델·effort·`TEST_CMD`·`LINT_CMD`, `claude`·`codex`·`jq`·`uuidgen`·`envsubst` 설치·로그인, 훅 등록, 저장소 루트에서 실행(상세: `references/phase0-design.md`).
 
 ```bash
-bash <skill_dir>/scripts/feature-run.sh --feature <id>                        # 처음이든 재실행이든 항상 이 형태
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --new                  # 같은 worktree 에서 처음부터(이전 산출물은 archive 로 mv)
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft       # 정본을 TOON 초안(+ .base)으로 받기(모델 0회)
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --record-decision <f>  # 대기 중인 질문의 사용자 답 기록(모델 0회)
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # REVIEW_OUTPUT_INVALID·REVIEW_ESCALATION 뒤 승인 시
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize             # DONE 뒤, 사용자 승인 시에만(원본에서)
-bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 읽기 전용(모델·검사 0회): 초안 오류와 다시 도는 합의·unit, 변경 계획
+bash <skill_dir>/scripts/feature-run.sh --feature <id> # 처음·재실행 공통
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --new # 같은 worktree 에서 처음부터(이전 산출물은 archive)
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-draft # 정본을 TOON 초안(+ .base)으로 받기
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --record-decision <f> # 대기 중인 질문의 답 기록
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt # REVIEW_OUTPUT_INVALID·REVIEW_ESCALATION 뒤 승인 시
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize # DONE 뒤, 승인 시에만(원본에서)
+bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact # 읽기 전용(모델·검사 0회): 초안 오류, 다시 도는 합의·unit, 변경·복구 계획
+feature-skill rebind --feature <id> [--apply] # 멈춘 피처의 버전 이동(원본, 승인 시에만)
 ```
 
 - **worktree 기준.** 러너가 `--feature <id>` 로 전용 worktree(`<저장소 옆>/<repo>-feature-<id>`, branch `feature/<id>`)를 정한다. request.txt·초안·원장과 `.agent-work/` 는 전부 **그 worktree 안에서만** 다룬다.
@@ -79,7 +80,8 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --contract-impact      # 
 | 2 | `NEED_USER` `REVIEW_ESCALATION` | 이슈마다 FIX/DISPUTE/CONTRACT_CHANGE/STOP/ACCEPT_CURRENT 질문 → 템플릿 → `--review-resolution <파일>` |
 | 2 | `NEED_USER` `UNDECIDED`/`REVIEW_DOC_GAP` | 미결정을 그대로 전달 → `--record-decision` + approach DEC 최소 동기화 → 재실행 |
 | 2 | `NEED_USER` `CONTRACT_TAMPERED`/`DECISION_JOURNAL_TAMPERED`/`REQUEST_SOURCE_CHANGED`/`LEGACY_FEATURE_CONTRACT`/`DESIGNER_CANDIDATE_REJECTED`/`CONTRACT_PREFLIGHT_ERROR`/`UNIT_TEST_COMMAND_INVALID` | 보고 후 사용자 결정. 자동 복구·원복 없음 |
-| 2 | `NEED_USER` 그 밖(`DOC_GAP_*`·`SCOPE_*`·`UNIT*`·`WORKER_*`·`REVIEW_OUTPUT_INVALID`·`*_CHECK_*`·`RISK_VERIFY_*` 등) | detail 을 보고하고 멈춘다. 되돌릴지·보존할지·재시작할지는 사용자가 정한다 |
+| 2 | `NEED_USER` `UNIT_CHECKPOINT_CHAIN_STALE` | `--contract-impact --json` 의 복구·`replan`·`release` ID 승인 → 안내된 `.claude/ALLOW_*` 에 기록 → 재실행 |
+| 2 | `NEED_USER` 그 밖(`DOC_GAP_*`·`SCOPE_*`·`UNIT*`·`WORKER_*`·`REVIEW_OUTPUT_INVALID`·`*_CHECK_*`·`RISK_VERIFY_*` 등) | detail 을 보고하고 멈춘다. 처리는 사용자가 정한다 |
 | 42 | `NATIVE_AGENT_REQUIRED` | 출력된 PREPARED dispatch 나 `NEXT_NATIVE` envelope 한 줄을 `Agent`/`SendMessage` 에 **한 번** 넘긴다. 다른 state 는 `references/native-agent.md` |
 | 1 | `ENV_ERROR`(`RUNTIME_ARTIFACT_INVALID` 포함) · `PROJECT_PATH_INVALID` · `RUNTIME_*` · `MIGRATION_*` | 진행 금지. 그 절대로 해소한 뒤 재실행. 다른 버전으로 대신하지 않는다 |
 | 0 | `USER_ACCEPTED_UNAPPROVED` | DONE 아님(리뷰 미승인 수용). `references/done-finalize.md` |

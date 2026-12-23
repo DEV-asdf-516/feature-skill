@@ -7,6 +7,7 @@
 #   feature-skill rollback [version]                                                               설치된 버전으로 기본 전환(기본값은 직전 기본 버전)
 #   feature-skill status [--json]                                                                  읽기 전용 조회(저장소 안에서 실행하면 그 프로젝트의 상태도)
 #   feature-skill watch [--json | --work-dir <dir> --project <path>]                               Feature Watch 앱 열기 · 관찰 스냅숏 JSON · 사용자 WORK_DIR 기록(lib/manage/watch.sh)
+#   feature-skill rebind --feature <id> [--apply]                                                  멈춘 피처의 결속을 이 명령을 실행한 버전으로 옮긴다(lib/manage/rebind.sh). --apply 가 없으면 조회만 한다
 #   진입점이 쓰는 명령(버전을 고르기만 하고 — lib/manage/select.sh — 고른 버전의 프로그램으로 이 프로세스를 바꾼다):
 #   feature-skill entry [--skill feature|feature-patch] [--feature <id>]   skill_dir= · layout= · runtime= (feature-patch 면 document= 도) 줄을 낸다
 #   feature-skill run <feature-run.sh 인자>                                러너 실행
@@ -18,11 +19,11 @@
 # 버전 저장소의 상태는 lib/manage/store.sh 가, 프로젝트에 쓰는 것과 프로젝트의 상태는 lib/manage/project.sh 가(종전 설치의 이관은 lib/manage/migrate.sh), 버전 디렉터리의 형식은 lib/release.sh 가 안다.
 # 이 프로세스는 프로젝트 설정을 읽지 않는다(bootstrap.sh 를 source 하지 않는다) — 설정 값이 필요하면 자식 프로세스에서 평가한다.
 # 시작할 때 자기 버전을 전수 검증하지 않는다 — 기본 버전이 손상된 상태를 status 로 알리고 rollback·update 로 벗어나는 명령이다.
-# 종료 코드: 0 성공(status 는 불일치 없음), 1 실패, 2 status 가 불일치를 알림 · init 이 진행 중인 피처 때문에 이관을 미룸(MIGRATION_HELD)
+# 종료 코드: 0 성공(status 는 불일치 없음), 1 실패, 2 status 가 불일치를 알림 · init 이 진행 중인 피처 때문에 이관을 미룸(MIGRATION_HELD) · rebind --apply 가 보류됨
 # =============================================================
 set -uo pipefail
 _manage_scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-for _manage_lib in paths runtime-artifact release binding watch-register manage/store manage/select manage/project manage/migrate manage/hook-route manage/watch; do
+for _manage_lib in paths runtime-artifact release binding watch-register manage/store manage/select manage/project manage/migrate manage/hook-route manage/watch manage/rebind; do
   # status 는 손상된 기본 버전을 알리는 길인데 시작점이 그 버전의 이 파일을 실행한다 — manifest 와 다른 모듈은 읽지 않고 그 사실을 알린다
   if [ "${1:-}" = status ] && { [ -e "${_manage_scripts%/*}/release-manifest.json" ] || [ -L "${_manage_scripts%/*}/release-manifest.json" ]; }; then
     jq -e --arg p "scripts/lib/$_manage_lib.sh" --arg sha "$({ sha256sum "$_manage_scripts/lib/$_manage_lib.sh" || shasum -a 256 "$_manage_scripts/lib/$_manage_lib.sh"; } 2>/dev/null | cut -c1-64)" \
@@ -43,6 +44,7 @@ manage_usage() {
   init [--plan] [--replace-modified] [project]
   rollback [version]
   status [--json]
+  rebind --feature <id> [--apply]
   entry [--skill feature|feature-patch] [--feature <id>]
   run <feature-run.sh 인자>
   exec <스크립트> [인자]
@@ -203,6 +205,20 @@ manage_wait() { # record generation — 훅 이벤트와 같은 고르기·검�
   exec bash "$(hook_file "$dir" feature_native_wake.sh)" --wait "$rec" "$gen"
 }
 
+manage_rebind() { # --feature <id> [--apply]
+  local id="" mode=preview
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --feature) [ "$#" -ge 2 ] || store_fail "rebind: --feature 뒤에 값이 필요하다"; id="$2"; shift ;;
+      --apply) mode=apply ;;
+      *) store_fail "rebind: 알 수 없는 인자: $1" ;;
+    esac
+    shift
+  done
+  [ -n "$id" ] || store_fail "rebind: --feature <id> 가 필요하다"
+  rebind_run "$id" "$mode"
+}
+
 [ "$#" -gt 0 ] || { manage_usage >&2; exit 1; }
 command="$1"; shift
 case "$command" in
@@ -210,6 +226,7 @@ case "$command" in
   init) project_init "$@" ;;
   rollback) store_rollback "$@" ;;
   status) store_status "$@" ;;
+  rebind) manage_rebind "$@" ;;
   entry) manage_entry "$@" ;;
   run) manage_select_for feature-run.sh "$@"; manage_verify_selected; exec bash "$SELECT_DIR/scripts/feature-run.sh" "$@" ;;
   exec) manage_exec "$@" ;;

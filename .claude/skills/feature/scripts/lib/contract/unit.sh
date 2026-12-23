@@ -286,9 +286,14 @@ unit_worker_rerun_owe() { # unit-dir reason unit-contract-fingerprint
   jq -n --arg why "$2" --arg fp "$3" --arg now "$(date '+%FT%T%z')" '{version:1, reason:$why, unit_contract_fingerprint:$fp, recorded_at:$now}' \
     > "$dest.tmp" && mv "$dest.tmp" "$dest"
 }
-unit_done_valid() { # unit-id
+unit_done_valid() { # unit-id [record] — record: 복구 코드가 완료 기록 자체의 유효성만 물을 때(해제된 세대의 재검증 의무는 보지 않는다)
   local done="$WORK_DIR/units/$1/done.json" st
-  [ -z "${CHAIN_RECOVERY_PLAN:-}" ] || chain_recovery_unit_admissible "$1" || return 1
+  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    chain_recovery_unit_admissible "$1" || return 1
+  elif [ "${2:-}" != record ] && { [ -e "$WORK_DIR/recovery/obligations" ] || [ -L "$WORK_DIR/recovery/obligations" ]; }; then
+    declare -F chain_recovery_unit_admissible >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery.sh"
+    chain_recovery_unit_admissible "$1" || return 1
+  fi
   [ -f "$done" ] && [ ! -f "${done%/*}/worker-rerun-owed.json" ] || return 1
   jq -e --arg id "$1" --arg h "$(unit_spec_hash "$1")" --argjson v "$UNIT_DONE_VERSION" \
     '.version==$v and .unit_id==$id and .spec_hash==$h and .worker_status=="DONE" and .targeted_test_status=="PASS"

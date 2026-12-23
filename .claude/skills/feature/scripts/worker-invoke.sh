@@ -189,8 +189,10 @@ run_worker() { # prompt-file [unit-dir]
   if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -n "$unit_id" ] &&
       chain_recovery_open_worker_gap "$unit_id"; then
     if [ "$tag" = worker ]; then
-      chain_recovery_worker_gap_current "$unit_id" ||
+      chain_recovery_worker_gap_current "$unit_id" || {
+        chain_recovery_stop_verdict "$unit_id" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME"
         stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 승인된 복구 질문의 워커 대화 또는 발행 근거가 일치하지 않습니다. 워커를 부르지 않았습니다."
+      }
       late_gap=1
     else
       # WORKER_PENDING names the question, not necessarily a pending send:
@@ -241,7 +243,7 @@ run_worker() { # prompt-file [unit-dir]
   done
   rule_blocks="$(jq -c --argjson s "$rule_shas" '[to_entries[] | .value + {sha:$s[.key]}]' <<< "$rule_texts")" || env_error "워커 규칙 블록 구성 실패"
   # 고정 역할 지시(prompts/role-rules/<템플릿 이름>) — 템플릿과 같은 변수 목록으로 렌더링한 블록(kind ROLE_RULES, key = 템플릿 이름)
-  local prompt_vars='${WORKER_RULES} ${REFERENCE_CODE} ${ROLE_RULES} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN}'
+  local prompt_vars='${WORKER_RULES} ${REFERENCE_CODE} ${ROLE_RULES} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN} ${RECOVERY_LATER_CHANGES}'
   local role_text role_block role_rules role_mode
   role_text="$(WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" render_prompt "$SKILL_DIR/prompts/role-rules/$prompt_file" "$prompt_vars")" \
     || env_error "워커 고정 역할 지시 렌더링 실패: $SKILL_DIR/prompts/role-rules/$prompt_file"
@@ -442,9 +444,17 @@ $unit_contract
 $feature_contract
 [/FEATURE CONTRACT]"
   fi
+  local later_changes=none later_rc=0
+  if [ "$tag" = worker ] && [ -n "$unit_id" ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
+    later_changes="$(chain_recovery_later_changes_block "$unit_id")" || later_rc=$?
+    if [ "$later_rc" != 0 ]; then
+      chain_recovery_stop_verdict "$unit_id" "$later_rc" EVIDENCE_OBJECT_MISSING "$(chain_recovery_result_dir)/unit-evidence.tar"
+      stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 재실행 워커에게 알릴 뒤 unit 의 변경을 봉인된 기록에서 읽을 수 없습니다. 워커를 부르지 않았습니다."
+    fi
+  fi
   prompt="$(WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" ROLE_RULES="$role_rules" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
     UNIT_CONTRACT="$unit_contract" UNIT_SCOPE="$unit_scope_block" FEATURE_CONTRACT="$feature_contract" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
-    UNIT_TURN="$unit_turn" CHANGED_CONTRACT="$changed_contract" CHECK_PLAN="$check_plan" \
+    UNIT_TURN="$unit_turn" CHANGED_CONTRACT="$changed_contract" CHECK_PLAN="$check_plan" RECOVERY_LATER_CHANGES="$later_changes" \
     render_prompt "$SKILL_DIR/prompts/$prompt_file" "$prompt_vars")" \
     || env_error "워커 프롬프트 렌더링 실패"
   # 전달 기록(delivery): 이 호출의 식별·재호출 사유와 블록별 전달 모드·bytes(계약 TOON 블록은 contract — 블록이 없으면 생략) — usage 행에만 남고 프롬프트 원문은 복사하지 않는다(bytes 는 토큰이 아니다).
@@ -563,8 +573,12 @@ $feature_contract
     NATIVE_USAGE_WORKER_GENERATION="$(worker_journal_generation)"
   fi
   if [ "$native_resume" = 0 ] && [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
-    chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" ||
+    local recovery_inputs_rc=0
+    chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" || recovery_inputs_rc=$?
+    if [ "$recovery_inputs_rc" != 0 ]; then
+      chain_recovery_stop_verdict "$unit_id" "$recovery_inputs_rc" APPROVED_INPUTS_CHANGED "$(chain_recovery_result_dir)/plan.json" "$CONTRACT_FILE"
       stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 호출 준비 중 승인된 복구 입력이 달라졌습니다. 워커를 부르지 않았습니다."
+    fi
     if [ -n "${CHAIN_DISPATCH_TREE:-}" ] &&
         { [ "$before_tree" != "$CHAIN_DISPATCH_TREE" ] ||
           [ "$(snapshot_worktree_tree)" != "$CHAIN_DISPATCH_TREE" ] ||
@@ -589,8 +603,10 @@ $feature_contract
   elif [ "$late_gap" = 1 ]; then
     [ "$(snapshot_worktree_tree)" = "$before_tree" ] && chain_recovery_worker_gap_current "$unit_id" &&
       [ "$(doc_gap_field '.result')" = "$gap_result" ] &&
-      [ "$(doc_gap_field '.event_id'):$(chain_recovery_contract_binding):$gap_tag" = "$answered_gap_binding" ] ||
+      [ "$(doc_gap_field '.event_id'):$(chain_recovery_contract_binding):$gap_tag" = "$answered_gap_binding" ] || {
+      chain_recovery_stop_verdict "$unit_id" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME"
       stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 승인한 복구 DOC_GAP 답이나 소스가 달라졌습니다. 워커를 부르지 않았습니다."
+    }
     chain_recovery_preserve_initial_worker "$unit_id" "$unit_dir" &&
     chain_recovery_answer_previous "$unit_id" >/dev/null ||
       chain_recovery_order_uncertain "$unit_id"
@@ -714,6 +730,7 @@ $feature_contract
     record_worker_outcome_guard "$before_tree" "$after_tree" WORKER "$tag-$stamp${unit_id:+ (unit $unit_id)} [$why]" "$cli_rc" "$result" \
       "${RUN_EDIT_ROLE_INVOCATION_ID:-}" "$raw" "$why" || env_error "worker-outcome 가드 기록 실패"
     role_raw_diag_tail "$raw" >&2
+    [ -z "${CHAIN_RECOVERY_PLAN:-}" ] || chain_recovery_stop_verdict "$unit_id" 1 WORKER_OUTCOME_UNCERTAIN "$WORKER_OUTCOME_GUARD" "$raw"
     stop_need_user WORKER_OUTCOME_UNCERTAIN "워커${unit_id:+ (unit $unit_id)} $worker_cli 가 exit $cli_rc 로 끝났고 유효한 결과 JSON($result)이 없는데(결과 판정: $why, 원본 로그 $raw, invocation ${RUN_EDIT_ROLE_INVOCATION_ID:-?}) 작업 트리는 바뀜(전: $before_tree / 후: $after_tree). 완료 여부를 알 수 없으므로 같은 워커를 자동 재호출하지 않고 변경도 원복하지 않음 — 사용자가 변경을 확인한 뒤 호출 전 tree 로 명시적으로 되돌리면 재실행 시 워커가 다시 돈다(worker-outcome.guard.json)"
   fi
   if [ "$worker_rc" -ne 0 ]; then

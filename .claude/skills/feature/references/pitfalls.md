@@ -34,7 +34,7 @@
 - 러너는 피처가 결속된 버전의 것으로 돌린다: `feature-skill entry` 가 준 `<skill_dir>` 의 스크립트나 `feature-skill run`. `current` 링크 경로로 부르지 않는다(거부된다). 이관이 보류된 프로젝트는 종전대로 그 프로젝트 사본의 러너를 쓴다.
 - 설치된 버전 디렉터리(`~/.local/share/feature-skill/versions/…`)의 파일을 고치지 않는다. 한 글자만 달라도 그 버전에 결속된 모든 프로젝트의 피처가 `RUNTIME_VERSION_INVALID` 로 멈춘다. 런타임을 고치려면 소스 저장소의 `main` 에 커밋하고 `feature-skill update` 를 실행한다(커밋하지 않은 변경은 설치되지 않는다).
 - 버전에 새 파일을 더할 때 직접 실행하는 파일이면 `scripts/lib/release.sh` 의 권한 규칙에, 단독 명령이면 `scripts/feature-skill.sh` 의 exec 목록에, 프로젝트에 두는 템플릿이면 `lib/manage/project.sh` 의 목록에도 넣는다. 빠지면 읽기 전용으로 설치되거나 명령이 거부된다.
-- 피처 진행 중에 런타임을 업데이트해도 그 피처는 바뀌지 않는다. 고친 런타임을 진행 중인 피처에 적용하는 방법은 없다 — 새 피처 id 로 시작하거나, finalize 한 뒤 다시 시작한다. `--new` 도 결속을 유지한다.
+- 피처 진행 중에 런타임을 업데이트해도 그 피처는 바뀌지 않는다. 고친 런타임이 꼭 필요한 멈춘 피처만 사용자 승인 뒤 `feature-skill rebind --feature <id>` 로 옮긴다(`exit-states-resume.md` 의 `RUNTIME_BINDING_MISMATCH` 절). `runtime.json` 을 고치지 않는다. `--new` 도 결속을 유지한다.
 - `FEATURE_SKILL_HOME` 을 쓰면 터미널뿐 아니라 Claude Code 를 띄우는 환경에도 있어야 한다. 훅이 다른 저장소를 보면 dispatch 가 거부된다.
 - 모델·effort·라운드 값은 `config.sh` 가 단일 출처라 메모리·문서에 적지 않는다. 모델 id 철자(점과 하이픈)가 틀리면 API 404 로 `ENV_ERROR` 가 난다.
 - DONE 알림 변수 `NTFY_*` 는 비대화형 zsh 가 읽는 `~/.zshenv` 에 둔다. 알림이 안 오면 러너 로그의 "완료 알림 미설정" 줄과 `zsh -c` 로 변수 유무만 보고 값은 쓰지 않는다.
@@ -65,11 +65,17 @@
 - 테스트 결정에 "기존 기대값은 이 목록일 때만 바꾼다"를 둘 때는 REQUIRED 결정(문구·동작·적용 backend)이 깨는 기존 단언까지 목록에 미리 넣는다. 빠지면 워커가 맞게 구현하고도 `UNDECIDED` 로 멈춘다.
 - 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
 - 그렇게 더한 DEC 가 완료 unit closure 에 들어가면 그 unit 의 완료는 gap 해결 지문(`resolved_impl_fingerprint`)이 현재 impl 합의 지문과 같을 때만 유효하다(`unit_contract_drift_covered`). 그 뒤 impl 계약을 조금이라도 바꾸면(그 DEC 문구 손질 포함) 그 unit 이 stale, 뒤 unit 은 `UNIT_CHECKPOINT_CHAIN_STALE` 이다. 리뷰 gap DEC 는 다시 고칠 일 없는 문구로 쓰고, 그 뒤 리뷰 교착의 CONTRACT_CHANGE 는 그 unit 부터 재실행하는 비용으로 알린다.
+- 뒤 unit 이 같은 파일을 고쳤다는 이유만으로 사슬 복구가 멈추지 않는다. 계보가 이어지면 검사만, 이어지지 않으면 그 unit 만 다시 돈다. 이 경우에 "보존할 수 없음"으로 멈추면 이전 런타임에 결속된 피처다 — 취소·재개를 반복하지 말고 재결속한다.
+- 복구 세대가 같은 정지만 되풀이하면 `--contract-impact --json` 의 `verdict` 부터 본다. `REPLAN_REQUIRED` 는 재실행이나 취소로 풀리지 않는다. 후속 계획이나 해제 계획의 ID 를 승인받아야 한다. `RETRY_CHECK` 는 반대로 새 승인이 필요 없다.
 - 처리되지 않은 native 워커 요청이 남은 채 재합의가 필요한 계약 변경을 수용시키면 러너는 `NATIVE_PENDING_CONTRACT_STALE` 로 멈춘다(요청 dispatch·재합의 0회). 계약 변경 전에 남은 요청이 있는지 보고, 멈췄으면 `exit-states-resume.md` 의 같은 절대로 사용자 결정 뒤 그 요청을 `discard` 하고 재실행한다.
 - 이 피처가 고칠 문서는 `SPEC_DOCUMENT` 출처로 쓰지 않는다. 초안 수용이 `CHANGE_REQUEST_SOURCE` 로 알리면 `impl-docs.md` 대로 출처를 분리하거나 그 문서 수정을 finalize 뒤로 미룬다.
 - 초안의 수용 여부와 영향은 `feature-run.sh --feature <id> --contract-impact` 의 마지막 "미수용 초안 기준" 절에서 확인한다. `feature-contract check`·`ownership` 을 따로 부르면 러너가 사용하는 기준선·gap 입력이 빠져 판정이 달라질 수 있다.
 - 계약 버전 규칙은 `pipeline-contracts.md`, 결정의 참조 확산은 `impl-docs.md` 4번, 답을 기다리는 동안 바뀐 소스는 `exit-states-resume.md` 의 `DOC_GAP_SOURCE_CHANGED` 절을 본다.
 - DOC_GAP 재시작: gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 다시 시작하려면 사용자 승인 뒤 `--supersede-doc-gap` 으로 닫는다. 확장이 적용된 체크포인트 파일을 옮겼다면 먼저 `CHECKPOINT_MISSING` 으로 멈추니 그 파일을 되돌린다. `SCOPE_MANIFEST_CHANGED` 의 `[원인 후보]` 가 빠진 확장 경로를 보이면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
+- 합의 에스컬레이션(`DEADLOCK`·`MAX_ROUNDS`)의 답이 일부 unit 에만 걸리면, 일반 실행 전에 그 unit 을 사용자에게 확인받아 그 unit 레코드의 `user_decision_refs` 로 묶는다. 검증자 요구를 기각한 답도 같다.
+  `--record-decision` 이 출력하는 다음 단계에는 이 절차가 없다. 묶지 않고 돌리면 그 결정이 전역 입력이 되어 완료 unit 전부가 `UNIT_CONTRACT_IMPACT_REQUIRED` 로 멈춘다. 이미 멈췄으면 계약을 다시 고치지 말고(Round 1 부터 재합의한다) 영향 확정을 받는다.
+- 모든 unit 이 끝나고 리뷰 수정이나 손 수정이 들어간 뒤에 계약 변경으로 새 unit 을 붙이기 전에, 마지막 unit 의 워커 컨텍스트(`usage.jsonl` 의 `context_peak`)가 세션 교체 기준을 넘었는지 본다.
+  넘었으면 새 unit 을 시작할 때 세션을 교체하는데, 이관 기준 tree 가 마지막 unit 의 완료 시점이라 지금 작업 트리와 맞을 수 없어 `WORKER_SESSION_MISMATCH` 로 멈춘다. 재실행이나 교체 기준값 변경으로는 풀리지 않는다.
 
 ## 5. 러너 사본과 셀프 호스팅
 
@@ -99,6 +105,8 @@
 - 워커 회귀 사례는 unit 1개·작은 diff·문서에 기대 힌트 없음이어야 하고, 계약 DEC `evidence` 줄 범위가 base 의 실제 줄과 맞아야 한다.
 - 메인 세션이 검사 명령을 직접 돌릴 때는 `set -o pipefail` 이나 `PIPESTATUS` 로 명령 자체의 종료 코드를 지킨다. `| tail`·`| head` 같은 필터로 끝나는 파이프라인의 성공을 검사 통과로 보고하지 않는다.
 - 공용 저장소(`<home>/…`)에 새로 쓰는 런타임 동작은 bash `store_home` 과 같은 위치를 쓰는지 계약 전에 확인한다. `FEATURE_SKILL_HOME` 이 없을 때 `store_home` 은 실행 중인 버전이 든 저장소이고 `release_home` 은 XDG 기본값이다. 후자만 따르면 `FEATURE_SKILL_HOME` 을 비우고 임시 저장소로 도는 스모크(`smoke-shared-layout.sh`)가 실제 홈에 쓴다. 저장소 전체를 훑는 기존 단언(`smoke-project-init.sh` I3 등)도 계약 전에 grep 으로 모아 범위에 넣는다(feature_009).
+- 피처가 새로 만든 스모크는 리뷰 전에 파일마다 묶음 시간의 합을 잰다. 최종 검사에서 한 파일이라도 파일 한도를 넘으면 러너는 `VERIFY_TIMEOUT` 으로 멈추고, 같은 실행에서 난 일반 실패도 verify-fix 로 가지 않는다.
+  묶음이 하나씩 이어 돌아도 한도 안에 들도록 파일을 나누고, 나눈 뒤에는 사례 ID 와 본문을 나누기 전 파일과 대조한다.
 
 ## 7. 백그라운드 작업과 알림
 

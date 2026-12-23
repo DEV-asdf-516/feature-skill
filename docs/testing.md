@@ -51,7 +51,7 @@ if smoke_case C2; then
 - 사례 선택 없이 직접 실행(`bash tests/smoke-….sh`)하면 종전처럼 모든 사례를 한 프로세스에서 순서대로 돈다.
 - 새 묶음을 만들면 `bash tests/run-smokes.sh --plan <파일>` 로 작업 목록을, `bash tests/run-smokes.sh <파일>` 로 각 묶음이 혼자 통과하는지를 확인한다.
 
-나뉜 파일: `smoke-native-continuation`(C1~C22, 8묶음), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R5~R6 의 3묶음). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
+나뉜 파일: `smoke-native-continuation`(C1~C22, 8묶음), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R5~R6 의 3묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(final 1묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal · guards · release 의 3묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
 
 install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 S 로 지점 S + 4 개를 정하고, 지점마다 일반 실패와 강제 종료를 넣어 2 × (S + 4) 건을 지점·유형별로 기록한다. 각 몫은 자기 기대 집합과 기록이 정확히 같아야 통과하고, 기록에서 한 건을 빼거나 겹친 사본을 대조가 거부하는지도 매번 확인한다.
 
@@ -114,6 +114,9 @@ bash tests/smoke-doc-gap-scope-extension.sh # unit 워커 gap 의 범위 확장(
 bash tests/smoke-resolved-gap-context.sh  # unit 미결정 해결 후 재개 프롬프트(ID·질문·답), 동일 ID·질문·위치 재질문 → RESOLVED_GAP_REPEATED(세션 미수용, 턴 이전 tree 복구 후 재개), 다른 위치·새 질문 오탐 없음. LLM 호출 없음
 bash tests/run-smokes.sh smoke-native          # native Agent 전 구간: 브리지·훅, 자동 재개(깨우기 대기 예산 포함), 백그라운드 대기 중 중간 종료, 워커(unit·가드·세대 교체), 파이프라인 종단. LLM 호출 없음
 bash tests/run-smokes.sh smoke-native-discard-recovery # 버린 워커 요청이 있는 사슬 복구: 계획·승인·중단·재개, 증명되지 않는 시도의 사유별 거부, 이전 형식의 기록. LLM 호출 없음
+bash tests/run-smokes.sh smoke-chain-recovery-lineage # 사슬 복구의 재사용 판정(이 이름으로 시작하는 세 파일): 뒤 unit 이 고친 파일, 끊긴 계보, 없어진 결과, 유실·변조, 최종 검사와 마지막 수리. 기준 커밋의 실패와 대조. LLM 호출 없음
+bash tests/run-smokes.sh smoke-chain-recovery-replan # 복구 세대의 후속 계획·해제(이 이름으로 시작하는 두 파일): 승인 무효, 단계마다 강제 종료와 재개, 이어받는 예산, 재검증 의무, 조회와 실행의 같은 판정. LLM 호출 없음
+bash tests/run-smokes.sh smoke-runtime-rebind   # 멈춘 피처의 재결속: 조회·승인·적용·finalize, 거부와 보류, 단계마다 강제 종료와 재개, 남은 옛 러너, 새 세대의 워커 세션. 옛 러너 식별은 macOS 에서만 통과로 센다. LLM 호출 없음
 bash tests/run-smokes.sh smoke-runtime         # 런타임 로더, 실행 파일 검증, 업그레이드. LLM 호출 없음
 bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. INCONCLUSIVE 는 아래 "차등 시험의 판정 불가". LLM 호출 없음
 bash tests/smoke-contract-authoring.sh         # 계약 초안 작성·수용과 단계 진입. LLM 호출 없음

@@ -281,10 +281,27 @@ contract_plan_hint() { # "[CONTRACT PLAN] <절대 경로> — <요약>" 또는 u
 # [FEATURE-RESULT v1] 블록(scripts/native-envelope.sh result)과 같은 필드의 <WORK_DIR>/last-result.json. 한 실행에 한 번만 낸다.
 # dispatch 블록은 exit 42 이고 요청이 PREPARED 일 때만 싣는다. 읽기 전용 모드·인자 오류는 부르지 않는다(--apply-unapproved --plan 은 블록만 내고 last-result.json 을 쓰지 않는다). 실패해도 종료 코드·상태는 바꾸지 않는다.
 FEATURE_RESULT_PRINTED=""
+# 사슬 복구 판정(DES-003). 복구 정지 직전에 호출자가 채우고, 결과 블록이 recovery 로 싣는다 — 비었으면 last-result.json 의 키는 종전 그대로다.
+FEATURE_RESULT_RECOVERY=""
+recovery_verdict_json() { # generation|'' unit|'' phase attempt verdict reason test_executed test_result|'' [evidence…]
+  local head=("$@"); shift 8
+  jq -nc --arg g "${head[0]}" --arg u "${head[1]}" --arg p "${head[2]}" --arg a "${head[3]}" --arg v "${head[4]}" --arg r "${head[5]}" --argjson e "${head[6]}" --arg t "${head[7]}" --arg now "$(date '+%FT%T%z')" '
+    def nn: if . == "" then null else . end;
+    {version:1, generation:($g|nn), unit:($u|nn), phase:$p, attempt:$a, verdict:$v, reason:$r, evidence:$ARGS.positional, test_executed:$e, test_result:($t|nn),
+     next_action:({REUSE_ELIGIBLE:"continue", REVALIDATED_PASS:"continue", RERUN_REQUIRED:"rerun", RETRY_CHECK:"retry-check", REPLAN_REQUIRED:"replan", BLOCKED_UNSAFE:"resolve-unsafe"}[$v]),
+     model_call_allowed:($v == "RERUN_REQUIRED"), recorded_at:$now}' --args "$@"
+}
+recovery_guard_publish() { # verdict reason [evidence…] — 세대를 검증하기 전이거나 한 unit 의 일이 아닌 정지: 결과에만 싣고 recovery/ 아래에는 아무것도 쓰지 않는다
+  local active="$WORK_DIR/recovery/active.json" generation=""
+  if [ -f "$active" ] && [ ! -L "$active" ]; then
+    generation="$(jq -rs 'select(length == 1) | .[0] | objects | .approval_id | strings | select(test("^[0-9a-f]{64}$"))' "$active" 2>/dev/null)" || generation=""
+  fi
+  FEATURE_RESULT_RECOVERY="$(recovery_verdict_json "$generation" "" initial none "$1" "$2" false "" "${@:3}")" || FEATURE_RESULT_RECOVERY=""
+}
 feature_result_block() { # exit_code status reason detail
   [ -z "$FEATURE_RESULT_PRINTED" ] || return 0
   FEATURE_RESULT_PRINTED=1
-  local req="" dispatch="" warn=false wt live json
+  local req="" dispatch="" warn=false wt live json recovery
   if [ "$1" = 42 ] && declare -F native_request_file >/dev/null; then
     req="$(native_request_file 2>/dev/null)" || req=""
     if [ -n "$req" ] && [ "$(jq -r '.state' "$req" 2>/dev/null)" = PREPARED ]; then
@@ -295,11 +312,12 @@ feature_result_block() { # exit_code status reason detail
   # 선언하는 worktree 와 last-result.json 저장 위치는 같다. 피처 worktree 가 아직 있으면 그 worktree, finalize 정리로 사라졌으면 finalize 를 실행한 원본(archive 가 있는 곳).
   wt="${FEATURE_ROOT:-}"; [ -n "$wt" ] && [ -d "$wt/$WORK_DIR" ] || wt="$(pwd -P)"
   live="$wt/$WORK_DIR/live.log"; [ -f "$live" ] || live=""
-  json="$(jq -n --argjson rc "$1" --arg s "${2:-}" --arg r "${3:-}" --arg d "${4:-}" --arg wt "$wt" --arg live "$live" --arg ref "$FEATURE_LAST_REFERENCE" \
+  recovery="$(jq -cse 'select(length == 1) | .[0] | objects' <<< "${FEATURE_RESULT_RECOVERY:-}" 2>/dev/null)" || recovery=null
+  json="$(jq -n --argjson recovery "$recovery" --argjson rc "$1" --arg s "${2:-}" --arg r "${3:-}" --arg d "${4:-}" --arg wt "$wt" --arg live "$live" --arg ref "$FEATURE_LAST_REFERENCE" \
       --arg disp "$dispatch" --argjson warn "$warn" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" \
     '{version:1, finished_at:now, session_id:(if $sid=="" then null else $sid end), exit_code:$rc, status:$s, reason:(if $r=="" then null else $r end), detail:(if $d=="" then null else $d end), worktree:$wt,
       live_log:(if $live=="" then null else $live end), skill_reference:(if $ref=="" then [] else [$ref] end),
-      dispatch:(if $disp=="" then null else $disp end), dispatch_warning:$warn}')" || return 0
+      dispatch:(if $disp=="" then null else $disp end), dispatch_warning:$warn} + (if $recovery == null then {} else {recovery:$recovery} end)')" || return 0
   # 읽기 전용 계획(--apply-unapproved --plan)은 블록을 출력만 한다 — 영속 상태(last-result.json)를 바꾸지 않는다
   if [ -d "$wt/$WORK_DIR" ] && [ "${FEATURE_RESULT_NO_PERSIST:-0}" != 1 ]; then
     { printf '%s\n' "$json" > "$wt/$WORK_DIR/last-result.json.tmp" && mv "$wt/$WORK_DIR/last-result.json.tmp" "$wt/$WORK_DIR/last-result.json"; } 2>/dev/null || true
@@ -383,6 +401,8 @@ if [ -z "$resume_worktree" ] && [ -n "$FEATURE_ID" ]; then
   binding_target="$(feature_worktree_path "$FEATURE_ID" "$(feature_main_root)")"
 fi
 if [ -d "$binding_target" ]; then
+  # 재결속이 끝나기 전에는 어느 모드도 시작하지 않는다 — 결속이 이미 이 버전으로 바뀌었어도 나머지 단계는 재결속 명령만 끝낸다
+  ! binding_rebind_pending "$binding_target" || { binding_rebind_incomplete_message; exit 1; }
   binding_require "$binding_target" || exit 1
 elif [ -n "$FEATURE_ID" ] && [ "$FINALIZE$APPLY_UNAPPROVED$FINALIZE_DIAGNOSE$COST_REPORT" != 0000 ]; then   # worktree 를 정리한 피처 — 그 모드가 읽는 archive 의 결속
   binding_target="$DIAGNOSE_ARCHIVE"
@@ -784,6 +804,15 @@ report_usage_on_exit() { # [terminal-observation]
 }
 stop_need_user() { # reason detail
   log "NEED_USER ($1): $2"
+  # 복구 정지는 모두 판정을 싣는다 — 분류를 넘기지 않은 정지 지점도 모델을 부를 수 없는 판정으로 끝난다.
+  if [ -z "${FEATURE_RESULT_RECOVERY:-}" ]; then
+    case "$1" in
+      UNIT_CHECKPOINT_CHAIN_STALE) recovery_guard_publish BLOCKED_UNSAFE GUARD_UNCLASSIFIED;;
+      WORKER_OUTCOME_UNCERTAIN)
+        if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.json" ]; then recovery_guard_publish BLOCKED_UNSAFE GUARD_UNCLASSIFIED; fi;;
+    esac
+  fi
+  [ -z "${FEATURE_RESULT_RECOVERY:-}" ] || log "사슬 복구 판정: $FEATURE_RESULT_RECOVERY"
   write_state "$STAGE" NEED_USER "$1" "$2"
   report_usage_on_exit
   skill_reference_hint NEED_USER "$1"
@@ -1121,8 +1150,125 @@ done
 # live.log 의 출력 사본, 실행 동안의 러너 락뿐이다. worktree 부트스트랩·안전 게이트 복사·run-state 기록은 하지 않는다.
 # run-state 가 DONE 이면 일반 재실행은 재개 지점 결정에서 곧장 끝난다(합의·unit 을 다시 보지 않는다). 그 동작은 그대로 두고, 여기서는 아래 판정이
 # '재실행하면 일어날 일'이 아니라 '문서 변경의 잠재적 영향'임을 구분해 알린다.
+rebind_check_report() { # → stdout: 재결속 대상 버전이 이 피처의 기록 형식을 그대로 읽는가. 기록을 고치거나 변환하지 않고, 낡아서 다시 돌 완료는 형식의 문제가 아니다
+  local rejected="" file key why pending rc record dir records
+  rebind_reject() { rejected="$rejected$1"$'\t'"$2"$'\n'; }
+  rebind_format() { # file 까닭 jq-조건 [jq 인자...] — 없는 기록은 통과다
+    local record="$1" reason="$2" filter="$3"; shift 3
+    [ -e "$record" ] || [ -L "$record" ] || return 0
+    jq -es "$@" "length == 1 and (.[0] | type == \"object\" and ($filter))" "$record" >/dev/null 2>&1 || rebind_reject "$record" "$reason"
+  }
+  rebind_attempt_record() { # 살아 있는·보관한 시도 기록 — 이름이 정하는 형식으로 읽는다. 없는 기록은 통과, 판정이 없는 이름은 지원하지 않는다
+    local record="$1" tree
+    [ -e "$record" ] || [ -L "$record" ] || return 0
+    if [ -L "$record" ] || [ ! -f "$record" ]; then rebind_reject "$record" "시도 기록이 일반 파일이 아니다"; return 0; fi
+    case "${record##*/}" in
+      done.json) rebind_format "$record" "완료 기록 형식 $UNIT_DONE_VERSION 이 아니다" '.version == $v and (.unit_id | type) == "string"' --argjson v "$UNIT_DONE_VERSION" ;;
+      done-tree.json) rebind_format "$record" "완료 tree 기록 형식 1 이 아니다" '.version == 1 and (.unit_id | type) == "string" and (.completed_at | type) == "string" and (.tree | type == "string" and test("^[0-9a-f]{40,64}$"))' ;;
+      worker-result.json|test-fix-[0-9][0-9]-result.json) worker_result_valid "$record" || rebind_reject "$record" "워커 시도의 결과 형식이 아니다" ;;
+      before.tree|new.tree|worker-before.tree|worker-after.tree|test-fix-[0-9][0-9]-before.tree|test-fix-[0-9][0-9]-after.tree)
+        tree="$(cat "$record" 2>/dev/null)" && [[ "$tree" =~ ^[0-9a-f]{40,64}$ ]] || rebind_reject "$record" "워커 시도의 tree 기록이 tree id 가 아니다" ;;
+      accepted-worker|accepted-test-fix-[0-9][0-9])
+        awk -F: 'NR==1 {valid=($0 ~ /^[0-9a-f]+$/ && length($0)==64)}
+          NR==2 {valid=(valid && $1=="answered-gap" && $2 ~ /^[a-zA-Z0-9_-]+$/ && $3 ~ /^[0-9a-f]+$/ && length($3)==64 &&
+            (NF==3 || (NF==4 && $4 ~ /^(worker|test-fix-[0-9][0-9])$/)))}
+          END {exit !(valid && NR<=2)}' "$record" 2>/dev/null || rebind_reject "$record" "워커 시도의 수용 표식 형식이 아니다" ;;
+      *) rebind_reject "$record" "이 버전에 판정이 없는 시도 기록이다" ;;
+    esac
+  }
+  source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+  source "$SKILL_DIR/scripts/worker-invoke.sh"
+
+  binding_read "$ROOT" || rebind_reject "$BINDING_SOURCE" "결속 형식 $BINDING_VERSION 이 아니다"
+  rebind_format "$STATE" "run-state 형식 1 이 아니다" '.version == 1 and (.stage | type) == "string" and (.status | type) == "string"'
+
+  rebind_format "$CONTRACT_STATE" "계약 상태 형식 1 이 아니다" '.version == 1 and (.journal.lines | type) == "number" and (.journal.prefix_sha256 | type) == "string"'
+  if contract_legacy_detected; then rebind_reject "$WORK_DIR" "이 버전이 읽지 않는 구 Markdown 계약이다"; fi
+  if [ -f "$CONTRACT_FILE" ]; then
+    pending="$(contract_state_get '.pending != null')" || pending=""
+    [ "$pending" = true ] || [ "$(contract_file_sha "$CONTRACT_FILE")" = "$(contract_state_get '.canonical_sha256 // ""')" ] || rebind_reject "$CONTRACT_FILE" "마지막으로 수용한 sha 와 다르다"
+    rc=0; contract_stage_gate "$(contract_stage)" "$CONTRACT_FEATURE_ID" || rc=$?
+    [ "$rc" = 0 ] || rebind_reject "$CONTRACT_FILE" "이 버전의 계약 검사를 통과하지 못했다: ${CONTRACT_GATE_DETAIL:-검사를 실행하지 못했다}"
+  fi
+  if [ -f "$DECISIONS_JOURNAL" ] || [ "$(contract_state_get '.journal.lines')" != 0 ]; then
+    feature_contract journal --view all --ledger-lines "$(contract_state_get '.journal.lines')" --ledger-sha "$(contract_state_get '.journal.prefix_sha256')" "$DECISIONS_JOURNAL" >/dev/null \
+      || rebind_reject "$DECISIONS_JOURNAL" "기록된 원장 앞부분과 다르거나 읽을 수 없는 줄이 있다"
+  fi
+
+  [ ! -e "$(units_manifest_file)" ] || units_manifest_valid_file "$(units_manifest_file)" || rebind_reject "$(units_manifest_file)" "unit 목록 형식 $UNITS_MANIFEST_VERSION 이 아니다"
+  [ ! -e "$(feature_scope_file)" ] || feature_scope_valid || rebind_reject "$(feature_scope_file)" "범위 형식 $FEATURE_SCOPE_VERSION 이 아니다"
+  for file in "$WORK_DIR"/units/*/; do
+    [ -d "$file" ] || continue
+    file="${file%/}"
+    [ ! -L "$file" ] || rebind_reject "$file" "시도 기록 위치가 심볼릭 링크다"
+    rebind_format "$file/contract/contract.json" "계약 기준 형식 $UNIT_CONTRACT_VERSION 이 아니다" '.version == $v' --argjson v "$UNIT_CONTRACT_VERSION"
+    rebind_format "$file/context-updates.json" "문맥 갱신 형식 $IMPL_CONTEXT_VERSION 이 아니다" '.version == $v' --argjson v "$IMPL_CONTEXT_VERSION"
+    rebind_format "$file/worker-contract.json" "워커 턴의 계약 기록을 읽을 수 없다" '(.fingerprint | type) == "string"'
+    rebind_format "$file/worker-rerun-owed.json" "재실행 의무 기록 형식 1 이 아니다" '.version == 1'
+    for record in "$file"/{done,done-tree}.json "$file"/{worker,test-fix-[0-9][0-9]}-result.json "$file"/before.tree "$file"/{worker,test-fix-[0-9][0-9]}-{before,after}.tree; do
+      rebind_attempt_record "$record"
+    done
+  done
+  # 복구가 옮기거나 베껴 둔 시도 기록 — 교체·해제된 세대의 것까지 본다. 게시 전에 끊긴 staging·임시 파일은 기록이 아니다
+  for dir in "$WORK_DIR/recovery" "$WORK_DIR/recovery/approved" "$WORK_DIR"/recovery/approved/* "$WORK_DIR"/recovery/approved/*/results; do
+    [ ! -L "$dir" ] || rebind_reject "$dir" "시도 기록 보관 위치가 심볼릭 링크다"
+  done
+  for dir in "$WORK_DIR"/recovery/approved/*/results; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    records="$(find "$dir" -mindepth 1)" || { rebind_reject "$dir" "시도 기록 보관 위치를 읽을 수 없다"; continue; }
+    while IFS= read -r record; do
+      [ -n "$record" ] || continue
+      if [ -L "$record" ]; then rebind_reject "$record" "시도 기록 보관 위치가 심볼릭 링크다"; continue; fi
+      case "${record#"$dir"/}" in
+        */answer-staging.*|*/initial-staging.*|*/accepted-*.??????) ;;
+        */retired/*|*/late-retired/*|*/unused-before.*/*|*/late-unused.*/*|*/discarded/*/*) rebind_attempt_record "$record" ;;
+        */done.json|*/done-tree.json|*/before.tree|*/worker-before.tree|*/worker-after.tree|*/worker-result.json|*/test-fix-[0-9][0-9]-*|*/accepted-*)
+          rebind_attempt_record "$record" ;;
+      esac
+    done <<< "$records"
+  done
+
+  rc=0; why="$(chain_recovery_supersede_open)" || rc=$?
+  [ "$rc" != 2 ] || rebind_reject "$WORK_DIR/recovery/supersede" "복구 세대 교체 저널을 읽을 수 없다"
+  if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.json" ]; then
+    if ! chain_recovery_read_active >/dev/null || ! why="$(chain_recovery_status)" || [ "$(jq -r .status <<< "$why")" = INDETERMINATE ]; then
+      rebind_reject "$WORK_DIR/recovery/active.json" "활성 복구 세대를 이 버전이 판정하지 못한다"
+    fi
+  elif [ "$rc" = 1 ]; then
+    for file in "$WORK_DIR"/recovery/approved/*/started; do
+      [ -e "$file" ] || [ -L "$file" ] || continue
+      chain_recovery_generation_closed "${file%/started}" || rebind_reject "$file" "끝나지 않은 복구 세대인데 활성 기록이 없다"
+    done
+  fi
+
+  for file in "$(native_pending_file)" "$(native_dir)"/requests/*.json; do
+    rebind_format "${file#"$ROOT"/}" "native 요청 형식 $NATIVE_REQUEST_VERSION 이 아니다" '.version == $v and (.request_id | type) == "string"' --argjson v "$NATIVE_REQUEST_VERSION"
+  done
+  for file in "$WORK_DIR"/.session-*.native.json; do
+    key="${file##*/.session-}"; key="${key%.native.json}"
+    rebind_format "$file" "native 세션 원장 형식 $NATIVE_SESSION_LEDGER_VERSION 이 아니다" '.version == $v and .key == $key and (.role | type) == "string" and .backend == "claude_native" and (.agent_id | type == "string" and length > 0) and (.parent_session_id | type == "string" and length > 0)' \
+      --argjson v "$NATIVE_SESSION_LEDGER_VERSION" --arg key "$key"
+  done
+  # 저널의 전제(모델·규칙 지문)는 다음 워커 호출의 게이트가 본다 — 여기서는 형식뿐이다
+  rebind_format "$WORK_DIR/worker-session.json" "워커 세션 저널 형식 $WORKER_SESSION_VERSION 이 아니다" '.version == $v' --argjson v "$WORKER_SESSION_VERSION"
+  [ ! -e "$WORK_DIR/worker-handoff.json" ] || worker_handoff_valid_file "$WORK_DIR/worker-handoff.json" || rebind_reject "$WORK_DIR/worker-handoff.json" "세션 이관 기록의 형식이 다르다"
+  for file in "$WORK_DIR"/.session-*.codex.json; do
+    key="${file##*/.session-}"; key="${key%.codex.json}"
+    rebind_format "$file" "codex 세션 원장 형식이 아니다" '.version == (if .backend == "app_server" then $app else $exec end) and .key == $key and (.role | type) == "string" and .cli == "codex" and (.thread_id | type == "string" and length > 0)' \
+      --argjson app "$CODEX_APP_LEDGER_VERSION" --argjson exec "$CODEX_SESSION_LEDGER_VERSION" --arg key "$key"
+  done
+  for file in "$WORK_DIR"/.session-*.codex-turn.json; do
+    rebind_format "$file" "Codex 호출 기록 형식 $CODEX_APP_RECORD_VERSION 이 아니다" '.version == $v and (.state | type) == "string"' --argjson v "$CODEX_APP_RECORD_VERSION"
+  done
+  printf '%s' "$rejected" | jq -Rn --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" '[inputs | split("\t") | {record: .[0], reason: .[1]}] as $u
+    | {version: $v, verdict: "REBIND_CHECK", rebind_check: {compatible: ($u == []), unsupported: $u}}'
+}
 if [ "$CONTRACT_IMPACT" = 1 ]; then
   CONTRACT_FEATURE_ID="${FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)}"
+  if [ -n "$BINDING_REBIND_CHECK" ]; then
+    if [ "$COST_REPORT_JSON" = 1 ]; then rebind_check_report >&3; else rebind_check_report; fi
+    exit 0
+  fi
   # 미리 보기는 G0 보다 앞이다 — 끝나지 않은 적용·보관·복원의 중간 상태를 계획으로 보이지 않고, 복구도 하지 않는다(복구는 일반 실행의 G0)
   for impact_txn in "$CONTRACT_CHANGE_TXN" "$CONTRACT_CHANGE_HOLD_TXN" "$CONTRACT_CHANGE_RESTORE_TXN"; do
     [ -f "$impact_txn" ] || continue
@@ -1130,16 +1276,24 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
     [ "$COST_REPORT_JSON" != 1 ] || jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" --arg d "$impact_detail" '{version:$v, verdict:"INTERRUPTED", reason:"CONTRACT_CHANGE_INTERRUPTED", detail:$d}' >&3
     stop_need_user CONTRACT_CHANGE_INTERRUPTED "$impact_detail"
   done
-  if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.json" ]; then
-    source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+  source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+  impact_supersede_rc=0; impact_supersede_id="$(chain_recovery_supersede_open)" || impact_supersede_rc=$?   # 해제 도중 중단되면 활성 기록이 이미 없을 수 있다
+  if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.json" ] || [ "$impact_supersede_rc" != 1 ]; then
     source "$SKILL_DIR/scripts/worker-session.sh"
     if ! chain_status="$(chain_recovery_status)"; then
-      chain_status='{"status":"INDETERMINATE","next_role":"none","cost":"UNKNOWN"}'
+      # 세대를 검증하지 못하면 읽을 판정 기록이 없다 — 다음 실행의 같은 가드가 낼 판정을 그대로 보인다
+      if [ "$impact_supersede_rc" = 2 ]; then recovery_guard_publish BLOCKED_UNSAFE SUPERSESSION_INCOMPLETE "$WORK_DIR/recovery/supersede"
+      elif [ "$impact_supersede_rc" = 0 ]; then recovery_guard_publish BLOCKED_UNSAFE SUPERSESSION_INCOMPLETE "$WORK_DIR/recovery/supersede/$impact_supersede_id/journal.json"
+      elif ! chain_recovery_read_active >/dev/null; then recovery_guard_publish BLOCKED_UNSAFE ACTIVE_RECORD_INVALID "$WORK_DIR/recovery/active.json" "$WORK_DIR/recovery/approved"; fi
+      chain_status="$(jq -c --argjson verdict "${FEATURE_RESULT_RECOVERY:-null}" '. + {verdict:$verdict, next_action:($verdict.next_action // null)}' <<< '{"status":"INDETERMINATE","next_role":"none","cost":"UNKNOWN","state":"STALE","verdict":null,"next_command":null,"condition":"활성 복구 기록을 검증할 수 없습니다. 기록을 활성화 때의 상태로 복원해야 합니다."}')"
     fi
     if [ "$COST_REPORT_JSON" = 1 ]; then
       jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" --argjson rec "$chain_status"         '{version:$v, verdict:"RECOVERY_ACTIVE", chain_recovery:$rec}' >&3
     else
       printf '%s\n' "■■ 활성 사슬 복구(조회 전용)" "$chain_status"
+      jq -r '"  상태: \(.state)", "  판정: \(.verdict | if . == null then "없음" else "\(.verdict) (\(.reason), unit \(.unit), \(.phase))" end)",
+        "  다음 명령: \(.next_command // "없음")", "  조건: \(.condition // "없음")",
+        ((.replan, .release) | select(.id != null) | "  \(.plan.kind) 계획 \(.id): 워커 턴 최대 \(.max_worker_turns)회 — \(.units | map("\(.id) \(.effect)(\(.reason))") | join(", "))")' <<< "$chain_status"
     fi
     exit 0
   fi
@@ -1148,7 +1302,6 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
   # without any new draft or agreement call. No approval is consumed by this preview.
   impact_chain=""; impact_chain_rc=2   # 0 복구 계획 / 1 계획이 막힌 까닭 / 2 복구할 것이 없음
   if [ "$impact_rc" = 10 ] && [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$FEATURE_SCOPE_LOCK" ]; then
-    source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
     impact_chain_rc=0; impact_chain="$(chain_recovery_plan)" || impact_chain_rc=$?
   fi
   if [ "$COST_REPORT_JSON" = 1 ]; then
@@ -1159,7 +1312,8 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
         if [ "$impact_chain_rc" = 0 ]; then
           jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" \
              --argjson plan "$impact_chain" --arg id "$(printf '%s\n' "$impact_chain" | sha256_stdin)" \
-             '{version:$v, verdict:"NO_CANDIDATE", chain_recovery:{plan_id:$id, plan:$plan}}' >&3
+             '{version:$v, verdict:"NO_CANDIDATE", chain_recovery:({plan_id:$id, plan:$plan} + (if $plan.version == 2 then
+                {state:"RELEASED", condition:"해제된 복구 세대의 재검증 의무가 남아 있습니다. 계약을 바꿀 것이 있으면 먼저 바꾸고, 이어 가려면 사용자가 승인한 plan_id 한 줄을 .claude/ALLOW_CHAIN_RECOVERY 에 쓴 뒤 일반 실행합니다."} else {} end))}' >&3
         elif [ "$impact_chain_rc" = 1 ]; then
           jq -n --argjson v "$CONTRACT_CHANGE_PLAN_VERSION" --argjson blocked "$impact_chain" \
              '{version:$v, verdict:"NO_CANDIDATE", chain_recovery:{blocked:$blocked}}' >&3
@@ -1191,6 +1345,20 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
   fi
   contract_impact_draft_report
   exit 0
+fi
+
+# ---------- 중단된 세대 교체: 조회가 아닌 모든 실행이 락을 잡자마자, 완료 재사용·계약 변경 권한을 쓰기 전에 같은 기록으로 마저 끝낸다 ----------
+if [ -e "$WORK_DIR/recovery/supersede" ] || [ -L "$WORK_DIR/recovery/supersede" ]; then
+  CONTRACT_FEATURE_ID="${FEATURE_ID:-$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)}"
+  source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
+  source "$SKILL_DIR/scripts/worker-session.sh"
+  supersede_rc=0; supersede_id="$(chain_recovery_supersede_open)" || supersede_rc=$?
+  if [ "$supersede_rc" = 0 ]; then chain_recovery_supersede_resume "$supersede_id" || supersede_rc=2; fi
+  if [ "$supersede_rc" = 2 ]; then
+    recovery_guard_publish BLOCKED_UNSAFE SUPERSESSION_INCOMPLETE "$WORK_DIR/recovery/supersede${supersede_id:+/$supersede_id/journal.json}"
+    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "중단된 복구 세대 교체를 마저 끝낼 수 없습니다. 완료 재사용·계약 변경·워커 호출을 하지 않았고 기록은 그대로입니다. 승인 소비만 남은 교체는 .claude/ALLOW_CHAIN_RECOVERY_REPLAN 에 그 후속 ID 한 줄이 있어야 끝납니다. $(chain_recovery_verdict_text)"
+  fi
+  CHAIN_RECOVERY_PLAN=""; CHAIN_RECOVERY_ID=""
 fi
 
 if [ "$NEW" = 1 ]; then
@@ -1245,22 +1413,31 @@ contract_rc=0; contract_change_rebase_check || contract_rc=$?
 # authority just because the ordinary execution path sees no active.json.
 if [ -d "$WORK_DIR/recovery/approved" ] && [ ! -e "$WORK_DIR/recovery/active.json" ] &&
     [ ! -L "$WORK_DIR/recovery/active.json" ]; then
+  source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
   for started in "$WORK_DIR"/recovery/approved/*/started; do
     [ -e "$started" ] || [ -L "$started" ] || continue
-    [ -f "${started%/started}/finished" ] && [ ! -L "${started%/started}/finished" ] ||
-      stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "미종결 사슬 복구의 활성 기록이 없습니다. 이전 완료를 재사용하지 않았고 작업과 복구 기록을 보존했습니다."
+    ! chain_recovery_generation_closed "${started%/started}" || continue
+    recovery_guard_publish BLOCKED_UNSAFE ACTIVE_RECORD_MISSING "$started" "$WORK_DIR/recovery/active.json"
+    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "미종결 사슬 복구의 활성 기록이 없습니다. 이전 완료를 재사용하지 않았고 작업과 복구 기록을 보존했습니다."
   done
 fi
 if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.json" ]; then
   source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
   source "$SKILL_DIR/scripts/worker-session.sh"
-  CHAIN_RECOVERY_PLAN="$(chain_recovery_read_active)" \
-    || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "활성 사슬 복구 기록을 검증할 수 없습니다. 아무 단계도 재호출하지 않았습니다."
+  CHAIN_RECOVERY_PLAN="$(chain_recovery_read_active)" || {
+    CHAIN_RECOVERY_PLAN=""
+    recovery_guard_publish BLOCKED_UNSAFE ACTIVE_RECORD_INVALID "$WORK_DIR/recovery/active.json" "$WORK_DIR/recovery/approved"
+    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "활성 사슬 복구 기록을 검증할 수 없습니다. 아무 단계도 재호출하지 않았습니다."
+  }
   CHAIN_RECOVERY_ID="$(printf '%s\n' "$CHAIN_RECOVERY_PLAN" | sha256_stdin)"
-  chain_recovery_finish_activation ||
+  chain_recovery_finish_activation || {
+    chain_recovery_stop_verdict "" 1 APPROVAL_MISMATCH "$(chain_recovery_result_dir)/started" "$(chain_recovery_result_dir)/approval.receipt"
     stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "활성 복구의 승인 기록을 마저 확정할 수 없습니다. 작업은 그대로입니다."
-  chain_recovery_gap_publish_finish ||
+  }
+  chain_recovery_gap_publish_finish || {
+    chain_recovery_stop_verdict "" 1 GAP_EVIDENCE_MISMATCH "$DOC_GAP_RESUME" "$(chain_recovery_result_dir)"
     stop_need_user WORKER_OUTCOME_UNCERTAIN "중단된 복구 질문의 발행 근거를 확인하거나 저장할 수 없습니다. 작업과 기록은 그대로이며 워커를 다시 부르지 않았습니다."
+  }
   if [ "$(doc_gap_next_step)" = WAITING_USER ] && chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" &&
       ! chain_recovery_gap_permitted; then
     chain_recovery_restore_gap_witness || true
@@ -1268,22 +1445,49 @@ if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.js
   if chain_recovery_gap_permitted; then
     CHAIN_RECOVERY_GAP_VALIDATED=1
     if [ "$(doc_gap_next_step)" = WORKER_PENDING ]; then
-      chain_recovery_gap_accept_binding || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "승인된 DOC_GAP 수리 근거가 현재 복구와 다릅니다."
+      chain_recovery_gap_accept_binding || {
+        chain_recovery_stop_verdict "" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME" "$CONTRACT_FILE"
+        stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "승인된 DOC_GAP 수리 근거가 현재 복구와 다릅니다."
+      }
     fi
   else
-    # A saved approval can make the contract match the plan again.
-    # An undispatched answer never becomes eligible for a fresh worker.
-    if [ "$(doc_gap_next_step)" = WORKER_PENDING ] &&
-        pending_gap_unit="$(doc_gap_field '.unit_id')" &&
-        chain_recovery_open_worker_gap "$pending_gap_unit" &&
-        ! chain_recovery_gap_dispatch_seen "$(doc_gap_field '.event_id')"; then
+    if pending_gap_unit="$(chain_recovery_gap_undeliverable)"; then
+      chain_recovery_stop_verdict "$pending_gap_unit" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME"
       stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "승인된 복구 질문을 원래 워커 대화에 보낼 근거가 일치하지 않습니다. 워커를 부르지 않았습니다."
     fi
-    if ! chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN"; then
+    recovery_rc=0; chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" || recovery_rc=$?
+    if [ "$recovery_rc" != 0 ]; then
+      chain_recovery_stop_verdict "" "$recovery_rc" APPROVED_INPUTS_CHANGED "$(chain_recovery_result_dir)/plan.json" "$CONTRACT_FILE" "$UNITS_MANIFEST_LOCK" "$FEATURE_SCOPE_LOCK"
       stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "승인한 계약·범위·index가 달라졌고 현재 DOC_GAP의 범위 안에서 승인된 변경으로 확인되지 않습니다. 아무 단계도 재호출하지 않았습니다."
     fi
   fi
-  cancel_rc=0; chain_recovery_cancel_if_requested || cancel_rc=$?
+  # 승인된 후속·해제 세대로의 교체는 일반 실행에서만 시작한다
+  if [ -z "$RECORD_DECISION_INPUT$CONTRACT_CHANGE_APPLY$CONTRACT_CHANGE_RESTORE" ] && [ "$SUPERSEDE_DOC_GAP$CONTRACT_CHANGE_HOLD$FINALIZE" = 000 ]; then
+    supersede_rc=0; chain_recovery_apply_replan || supersede_rc=$?
+    case "$supersede_rc" in
+      0) ;;
+      3)
+        CHAIN_RECOVERY_PLAN=""; CHAIN_RECOVERY_ID=""
+        if [ -e "$WORK_DIR/recovery/active.json" ] || [ -L "$WORK_DIR/recovery/active.json" ]; then
+          CHAIN_RECOVERY_PLAN="$(chain_recovery_read_active)" || {
+            CHAIN_RECOVERY_PLAN=""
+            recovery_guard_publish BLOCKED_UNSAFE ACTIVE_RECORD_INVALID "$WORK_DIR/recovery/active.json" "$WORK_DIR/recovery/approved"
+            stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "교체한 복구 세대의 기록을 검증할 수 없습니다. 아무 단계도 재호출하지 않았습니다."
+          }
+          CHAIN_RECOVERY_ID="$(printf '%s\n' "$CHAIN_RECOVERY_PLAN" | sha256_stdin)"
+        fi;;
+      *)
+        recovery_guard_publish BLOCKED_UNSAFE SUPERSESSION_INCOMPLETE "$WORK_DIR/recovery/supersede"
+        stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "복구 세대 교체를 끝내지 못했습니다. 다음 실행이 같은 기록으로 이어 갑니다. $(chain_recovery_verdict_text)";;
+    esac
+  fi
+  cancel_rc=0; [ -z "$CHAIN_RECOVERY_PLAN" ] || chain_recovery_cancel_if_requested || cancel_rc=$?
+  case "$cancel_rc" in
+    0) ;;
+    2) chain_recovery_stop_verdict "" 1 RECOVERY_CANCELLED "$(chain_recovery_result_dir)/cancelled.json";;
+    3) chain_recovery_stop_verdict "" 1 NATIVE_REQUEST_PENDING "$(native_pending_file)";;
+    *) chain_recovery_stop_verdict "" 1 CANCEL_APPROVAL_MISMATCH "$(chain_recovery_result_dir)/cancelled.json";;
+  esac
   case "$cancel_rc" in
     0) ;;
     2) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "사슬 복구 $CHAIN_RECOVERY_ID 취소: 기존 코드·부분 결과·증거는 그대로입니다. 취소 뒤 같은 입력으로 복구를 이어가려면 --contract-impact 에 표시된 새 재개 승인 ID를 .claude/ALLOW_CHAIN_RECOVERY에 기록한 뒤 일반 실행합니다. 자동 재실행하지 않습니다.";;
@@ -1365,6 +1569,7 @@ esac
 if [ -n "$RECORD_DECISION_INPUT" ]; then
   if [ -n "$CHAIN_RECOVERY_PLAN" ] &&
       ! { [ -n "$CHAIN_RECOVERY_GAP_VALIDATED" ] && jq -e '.event.kind == "DOC_GAP"' "$RECORD_DECISION_INPUT" >/dev/null; }; then
+    chain_recovery_stop_verdict "" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME"
     stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "사슬 복구 중에는 현재 확인된 DOC_GAP에 대한 답만 기록할 수 있습니다."
   fi
   contract_rc=0; decision_record_run "$RECORD_DECISION_INPUT" || contract_rc=$?
@@ -1593,7 +1798,9 @@ require_baseline_guard_resolved \
   || stop_need_user SCOPE_BASELINE_CHANGED "worker-baseline.tree 가 직전 중단 시점의 기대값($(jq -r .expected "$BASELINE_GUARD"))으로 복구되지 않음 — 되돌린 뒤 재실행. 자동 복구 없음 (stage $STAGE 재개 전 전역 검사)"
 # 직전 워커 호출의 완료 여부가 불확실(결과 JSON 없음/깨짐 + 작업 트리 변경 + rc≠0)한 채 멈췄으면, 사용자가 작업 트리를 호출 전 tree 로
 # 되돌리기 전에는 stage 와 무관하게 모델·테스트 호출 0회로 다시 멈춘다 — 같은 편집을 정상 반영된 작업 위에 반복하지 않는다.
-require_worker_outcome_guard_resolved \
+worker_outcome_rc=0; require_worker_outcome_guard_resolved || worker_outcome_rc=$?
+[ "$worker_outcome_rc" = 0 ] || [ -z "$CHAIN_RECOVERY_PLAN" ] || chain_recovery_stop_verdict "" 1 WORKER_OUTCOME_UNCERTAIN "$WORKER_OUTCOME_GUARD"
+[ "$worker_outcome_rc" = 0 ] \
   || stop_need_user WORKER_OUTCOME_UNCERTAIN "직전 워커 호출($(jq -r '.label' "$WORKER_OUTCOME_GUARD"))이 작업 트리를 바꿨지만 유효한 결과 JSON 없이 exit $(jq -r '.raw_exit_code' "$WORKER_OUTCOME_GUARD") 로 끝났고, 작업 트리가 호출 전 tree($(jq -r '.expected' "$WORKER_OUTCOME_GUARD"))로 복구되지 않음 — 변경 내용을 확인한 뒤 ① 호출 전 tree 로 명시적으로 되돌리고 재실행(워커 재호출) 하거나 ② 변경을 유지하려면 사용자가 직접 정리. 자동 원복·자동 재호출 없음 (stage $STAGE 재개 전 전역 검사)"
 # ---------- 사용자 수용(ACCEPT_CURRENT) 뒤 최종 검사 — 모델 호출 0회, 수정 턴 없음 ----------
 # 정상 verify 와 같은 명령·한도(RISK_VERIFY_CMD → TEST_CMD+LINT_CMD, VERIFY_TIMEOUT_SEC)로 에스컬레이션 당시 코드를 검사한다. 위반·실패·시간 초과·불명 종료는
@@ -2108,16 +2315,27 @@ while :; do
           chain_unit_work_started=""; chain_restart_units=""
           if [ -n "$CHAIN_RECOVERY_PLAN" ]; then
             if unit_done_valid "$unit_id"; then
-              chain_recovery_catch_up "$unit_id" || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 직전 복구 완료의 증거를 확인할 수 없습니다."
+              recovery_rc=0; chain_recovery_catch_up "$unit_id" || recovery_rc=$?
+              [ "$recovery_rc" = 0 ] || chain_recovery_stop_verdict "$unit_id" "$recovery_rc" PROGRESS_MISMATCH "$(chain_recovery_result_dir)/progress.json" "$WORK_DIR/units/$unit_id/done-tree.json"
+              [ "$recovery_rc" = 0 ] || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 직전 복구 완료의 증거를 확인할 수 없습니다."
             else
-              chain_recovery_source_permitted "$unit_id" || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 소스가 승인하거나 마지막으로 검증한 복구 상태와 다릅니다. 작업은 보존했고 워커·검사 호출은 시작하지 않았습니다."
+              recovery_rc=0; chain_recovery_source_permitted "$unit_id" || recovery_rc=$?
+              if [ "$recovery_rc" = 1 ] && { [ -e "$(native_pending_file)" ] || [ -L "$(native_pending_file)" ]; }; then chain_recovery_stop_verdict "$unit_id" 1 NATIVE_REQUEST_PENDING "$(native_pending_file)"
+              elif [ "$recovery_rc" != 0 ]; then chain_recovery_stop_verdict "$unit_id" "$recovery_rc" SOURCE_CHANGED "$(chain_recovery_result_dir)/plan.json" "$(chain_recovery_result_dir)/progress.json"; fi
+              if [ "$recovery_rc" = 0 ] && read -r recovery_mode recovery_link < <(chain_recovery_loop_link "$unit_id"); then
+                chain_recovery_stop_at "$unit_id" "$recovery_mode" 1 RECORD_SYMLINKED "$recovery_link"
+                stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 복구 기록 경로가 링크로 바뀌었습니다. 링크를 따라 쓰지 않았고 워커·검사 호출은 시작하지 않았습니다. $(chain_recovery_verdict_text)"
+              fi
+              [ "$recovery_rc" = 0 ] || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 소스가 승인하거나 마지막으로 검증한 복구 상태와 다릅니다. 작업은 보존했고 워커·검사 호출은 시작하지 않았습니다."
               chain_unit_work_started=1
             fi
           fi
           run_unit "$unit_id"
           [ -z "$chain_restart_units" ] || continue 2
           if [ -n "$CHAIN_RECOVERY_PLAN" ] && [ -n "$chain_unit_work_started" ]; then
-            chain_recovery_progress_record "$unit_id" || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 현재 복구 진도와 증거를 확정하지 못했습니다."
+            recovery_rc=0; chain_recovery_progress_record "$unit_id" || recovery_rc=$?
+            [ "$recovery_rc" = 0 ] || chain_recovery_stop_verdict "$unit_id" "$recovery_rc" PROGRESS_MISMATCH "$(chain_recovery_result_dir)/progress.json" "$WORK_DIR/units/$unit_id/done.json"
+            [ "$recovery_rc" = 0 ] || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 현재 복구 진도와 증거를 확정하지 못했습니다."
           fi
         done
         # 같은 실행 안에서 앞 unit 의 계약이 바뀌었을 수 있다 — 전체 review 로 넘기기 전에 모든 완료 체크포인트를 현재 계약으로 다시 본다
@@ -2128,7 +2346,8 @@ while :; do
           case "$recovery_finish_rc" in
             0) ;;
             3) continue;; # one formerly provisional unit became invalid; retire and rerun it
-            *) stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "사슬 복구 완료 기록을 확정하지 못했습니다. 리뷰와 최종 검증으로 넘기지 않았습니다.";;
+            *) chain_recovery_stop_verdict "" 1 FINAL_CHECK_UNSETTLED "$(chain_recovery_result_dir)"
+               stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "사슬 복구 완료 기록을 확정하지 못했습니다. 리뷰와 최종 검증으로 넘기지 않았습니다. $(chain_recovery_verdict_text)";;
           esac
         fi
         break
@@ -2219,7 +2438,10 @@ while :; do
             esac
           fi
           if [ -n "$CHAIN_RECOVERY_PLAN" ]; then
-            chain_recovery_gap_accept_binding || stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "승인된 DOC_GAP 수리 근거가 현재 복구와 다릅니다."
+            chain_recovery_gap_accept_binding || {
+              chain_recovery_stop_verdict "" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME" "$CONTRACT_FILE"
+              stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "승인된 DOC_GAP 수리 근거가 현재 복구와 다릅니다."
+            }
           fi
           log "DOC_GAP 사용자 결정 확인 ($(doc_gap_field '[.gaps[].key] | join(",")')) — DEC 동기화·source tree 불변 — 검증자·디자이너 없이 워커로"
           continue;;

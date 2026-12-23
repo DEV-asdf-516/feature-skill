@@ -23,6 +23,12 @@ ${UNIT_TURN}
 [CHANGED CONTRACT]
 ${CHANGED_CONTRACT}
 [/CHANGED CONTRACT]
+
+[RECOVERY LATER CHANGES]
+${RECOVERY_LATER_CHANGES}
+[/RECOVERY LATER CHANGES]
+[RECOVERY LATER CHANGES] is `none` unless this turn reruns a completed unit during a chain recovery. Otherwise it lists, one line each, the later completed units whose accepted changes touched files in this unit's scope (`implementation_refs` = their implementation records in ${WORK_DIR}/feature-contract.json, `paths` = the touched files). That code is already in the worktree. Keep the listed implementation records working, do not widen this unit's scope, and if this unit's requirements cannot be met without removing their behavior, report undecided instead of removing it.
+
 [UNIT TURN] holds values the runner determined from actual state (this unit's previous worker call records · contract snapshots) — do NOT infer first turn vs resume from your session memory or from whether [RESOLVED GAPS] below is empty. `kind=FIRST` means this unit's first worker turn, `kind=RESUME` means this unit had a previous worker turn (that turn's code may remain in the worktree, and a rerun after this unit once completed and the contract then changed is also RESUME). [CHANGED CONTRACT] is the **actual diff of the currently valid contract** against this unit's reference contract (the closure records · this unit's user decisions · unit record · global inputs that the previous turn received or that held at completion) (compact JSON — `local` lists changed record IDs · fields with op ADD|REMOVE|MODIFY, `global` lists changed global input keys; `none` if nothing changed). If it is not `none`: ① before implementing or fixing, reread the records the diff points at (current values are in [UNIT CONTRACT] above) and the related user decisions ② first check whether the **entire existing implementation** in this unit scope satisfies the changed contract — the fact that tests that passed before still pass is NOT evidence of satisfaction ③ fix the diverging implementation and tests to match the current contract (including behavior-contract tests the changed contract requires). Do not stop after fixing only failing tests. If your session memory from the previous turn is based on the records before the change (the old contract), discard that memory. If the diff is given only as a file path, read that whole file before proceeding. If the check shows the current contract is already satisfied, you may report DONE without changing code.
 
 [RESOLVED GAPS]

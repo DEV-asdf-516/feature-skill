@@ -77,7 +77,7 @@ flowchart TD
 
 중단된 피처는 같은 명령으로 다시 실행한다. 러너가 산출물과 지문을 대조해 재개 지점을 정한다. 다음 상황에서는 자동으로 진행하거나 되돌리지 않는다.
 
-- **완료된 unit 앞의 계약이 바뀜**: 다시 실행해야 하는 unit 뒤에 완료된 unit 이 있으면 `UNIT_CHECKPOINT_CHAIN_STALE` 로 멈춘다. 뒤 unit 은 앞 unit 의 옛 결과 위에 작성됐으므로 재사용하지 않는다. 계약을 고치기 전에 `--contract-impact` 로 영향을 확인한다.
+- **완료된 unit 앞의 계약이 바뀜**: 다시 실행해야 하는 unit 뒤에 완료된 unit 이 있으면 `UNIT_CHECKPOINT_CHAIN_STALE` 로 멈춘다. 뒤 unit 은 앞 unit 의 옛 결과 위에 작성됐으므로 재사용하지 않는다. 계약을 고치기 전에 `--contract-impact` 로 영향을 확인한다. 이미 멈췄으면 `--contract-impact --json` 이 복구 계획과 다음 명령을 보여 준다. 승인하면 현재 코드에서 검사를 통과한 unit 은 유지하고 나머지만 다시 실행한다. 승인한 권한으로 끝나지 않으면 후속 계획을 제시한다.
 - **구현 중 범위 밖 파일이 필요함**: unit 워커의 `DOC_GAP` 해결에 필요한 파일은 사용자가 정확한 목록을 승인한 경우에만 범위에 더한다. 이 확장에는 검증자 재합의가 필요 없다. 설정, 훅, 검사 정책처럼 허용되지 않는 경로는 거부한다.
 - **리뷰 결정 기록이 손상됨**: 대기 중인 결정을 읽을 수 없으면 `REVIEW_ESCALATION_CORRUPT` 로 멈추고 새 유료 리뷰를 시작하지 않는다. 코드 변경으로 새 리뷰 attempt 가 열리면 이전 사용자 결정은 참고 이력으로 넘어가고, 리뷰어는 현재 코드로 다시 판정한다.
 - **승인 뒤 코드가 바뀜**: 재리뷰 없이 끝내지 않는다.
@@ -151,9 +151,10 @@ flowchart TD
 | `feature-skill init [project]` | 프로젝트를 준비한다. 없는 파일만 만든다. `--plan` 은 할 일만 출력 |
 | `feature-skill update [ref]` | 소스 저장소의 커밋(기본 `main`)을 설치하고 기본 버전으로 바꾼다. fetch 는 하지 않는다 |
 | `feature-skill rollback [version]` | 설치된 이전 버전을 다시 기본으로 쓴다 |
+| `feature-skill rebind --feature <id> [--apply]` | 멈춘 피처를 새 버전으로 옮긴다. `--apply` 가 없으면 조회만 하고, 적용에는 승인 파일이 필요하다 |
 | `feature-skill status` | 설치된 버전과 현재 프로젝트의 상태를 보여 준다 (읽기 전용) |
 
-피처는 시작할 때의 버전에 결속된다. 진행 중인 피처가 있어도 업데이트할 수 있고, 그 피처는 끝까지 시작한 버전으로 돈다. 상세와 복구 절차는 [installation.md](docs/installation.md)에 있다.
+피처는 시작할 때의 버전에 결속된다. 진행 중인 피처가 있어도 업데이트할 수 있고, 그 피처는 시작한 버전으로 계속 돈다. 고친 런타임이 필요한 멈춘 피처는 [승인을 받아 옮길 수 있다](docs/installation.md#멈춘-피처의-재결속). 상세와 복구 절차는 [installation.md](docs/installation.md)에 있다.
 
 ### 종전 설치 이관
 

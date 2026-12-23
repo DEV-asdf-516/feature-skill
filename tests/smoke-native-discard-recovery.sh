@@ -6,7 +6,7 @@
 # 기준 상태: unit 01~04 완료, 05 의 요청을 실제 discard 명령으로 버림, 그 뒤 02 의 계약이 바뀜
 #   R1. 미리 보기 두 번이 같은 계획 ID(모델 0회·원장 불변), 승인 → 활성화 직후 중단 → 재실행: 02 재실행, 03·04 재검증, 05 는 새 요청으로 완료. 옛 시도는 복구 보관본에, 01 의 완료 기록·코드·index 는 그대로
 #   R2. 활성화한 뒤 05 차례 전에 버린 요청의 증거가 바뀌면 새 요청 없이 멈춤
-#   R3. 활성 복구 중에 버린 요청: 증거가 온전하면 옛 시도를 보관하고 새 요청으로 완료. 발행 기록이 없거나 수용한 결과·답한 질문·추가 시도면 WORKER_OUTCOME_UNCERTAIN
+#   R3. 활성 복구 중에 버린 요청: 증거가 온전하면 옛 시도를 보관하고 새 요청으로 완료. 발행 기록이 없거나 수용한 결과·답한 질문·추가 시도면 WORKER_OUTCOME_UNCERTAIN(판정 기록 verdict.json 은 BLOCKED_UNSAFE, 나머지 파일은 그대로)
 #   R4. 증명되지 않는 시도마다 blocked(unit·시도·사유·근거)를 --json·일반 미리 보기·정지 사유가 같이 내고, 앞서 승인한 계획 ID 는 효과가 없다(새 요청·결과 재사용 0회)
 #   R5. 거부가 확인된 요청·결과가 캡처된 요청·발행 횟수와 unit 이 없는 이전 형식의 기록은 계획에 들어간다
 #   R6. 끝난 시도 쌍의 증거 지문은 종전 그대로이고, 복구할 것이 없으면 chain_recovery 가 없다
@@ -88,11 +88,13 @@ run; expect_req 05-five worker RESUME "R3/증명된 discard"
 quiet "R3 새 요청"
 SIM_SIDE="echo 'worker 05' >> src/u05.txt" sim_agent "$DONE_JSON" || fail "R3: unit05 dispatch 실패"
 run; [ "$RC" = 0 ] && [ "$(status)" = DONE ] && [ -f "$AW/recovery/approved/$KID/finished" ] && [ "$(req_count)" = "$((n + 1))" ] || fail "R3: 복구가 DONE 으로 끝나지 않음(rc $RC, $(status)/$(reason), 요청 $(req_count))"
+listing5() { find "$DIR5" ! -path "$DIR5/verdict.json" | LC_ALL=C sort; }   # 정지가 남기는 판정 기록 한 파일만 빼고 본다
 uncertain() { # 이름 변경-명령 [detail 사유]
-  local before; restore five-discarded; eval "$2"; before="$(journals; sha "$U5/before.tree" "$U5/worker-before.tree" src/*.txt; ls -R "$DIR5")"
+  local before; restore five-discarded; eval "$2"; before="$(journals; sha "$U5/before.tree" "$U5/worker-before.tree" src/*.txt; listing5)"
   run; [ "$RC" = 2 ] && [ "$(reason)" = WORKER_OUTCOME_UNCERTAIN ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] || fail "R3 $1: 멈추지 않음(rc $RC, $(reason))"
   [ -z "${3:-}" ] || grep -q "$3" "$AW/run-state.json" || fail "R3 $1: 사유 $3 가 없음: $(jq -r .detail "$AW/run-state.json")"
-  [ "$(journals; sha "$U5/before.tree" "$U5/worker-before.tree" src/*.txt; ls -R "$DIR5")" = "$before" ] || fail "R3 $1: 정지가 파일을 바꿈"
+  [ "$(journals; sha "$U5/before.tree" "$U5/worker-before.tree" src/*.txt; listing5)" = "$before" ] || fail "R3 $1: 정지가 파일을 바꿈"
+  jq -e '.verdict == "BLOCKED_UNSAFE" and .unit == "05-five" and .model_call_allowed == false' "$DIR5/verdict.json" >/dev/null || fail "R3 $1: 판정 기록이 BLOCKED_UNSAFE 가 아님: $(cat "$DIR5/verdict.json" 2>&1)"
   quiet "R3 $1"
 }
 uncertain "발행 기록 없음" 'edit "$DELIVERED" "del(.calls[\"$(jq -r .label "$REQ5B")\"])"' CALL_RECORD_MISSING

@@ -126,6 +126,7 @@ cmd_result() {
   jq -r '"[FEATURE-RESULT v1] exit=\(.exit_code) status=\(.status // "-") reason=\(if (.reason // "") == "" then "-" else .reason end)",
          "  worktree: \(.worktree // "-")",
          (if (.detail // "") != "" then "  detail: \(.detail)" else empty end),
+         (.recovery // empty | "  recovery: verdict=\(.verdict) reason=\(.reason) unit=\(.unit) phase=\(.phase) test_executed=\(.test_executed) next=\(.next_action) model_call=\(.model_call_allowed)"),
          (.skill_reference // [] | .[] | "  " + .),
          (if .dispatch != null then "  dispatch:", .dispatch else empty end),
          (if .dispatch_warning == true then "  [주의] 이 요청은 agent 정의 경고가 있다 — 보내기 전에 위 [NATIVE_AGENT_REQUIRED] 안내의 [주의] 를 따른다." else empty end),
