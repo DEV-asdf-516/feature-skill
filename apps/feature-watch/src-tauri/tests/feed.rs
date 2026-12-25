@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 use feature_watch_app::mobile::Limits;
 use feature_watch_app::mobile::hub::{Hub, Message, Stats, Subscription};
 use feature_watch_app::mobile::view::{List, detail_text, run_tag};
-use feature_watch_app::{RefreshCycle, Watch, refresh_interval};
+use feature_watch_app::watch::Watch;
+use feature_watch_app::{RefreshCycle, refresh_interval};
 use feature_watch_core::observe::{Diagnostic, FeatureView, ProjectView, Snapshot};
 use feature_watch_core::registry::Status;
 use feature_watch_core::state::{

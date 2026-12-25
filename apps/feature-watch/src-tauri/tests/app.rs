@@ -6,9 +6,9 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use feature_watch_app::watch::{Notice, Watch};
 use feature_watch_app::{
-    AddGate, Notice, PopoverState, Watch, answered, icon_settled, icon_spot, pick_folder,
-    popover_position,
+    AddGate, PopoverState, answered, icon_settled, icon_spot, pick_folder, popover_position,
 };
 use feature_watch_core::registry::{self, AddedVia};
 use feature_watch_core::time::parse_rfc3339;

@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use feature_watch_app::Watch;
 use feature_watch_app::mobile::hub::Hub;
 use feature_watch_app::mobile::settings::{DEFAULT_PORT, Settings, StartError, identity, load};
 use feature_watch_app::mobile::{Limits, Switch};
+use feature_watch_app::watch::Watch;
 use serde_json::{Value, json};
 use support::{HOST, LOGIN, fixture, free_port, owner_get, owner_stream, tailscale_status};
 use tauri::async_runtime::{block_on, spawn};

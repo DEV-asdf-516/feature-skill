@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use super::Limits;
 use super::view::{List, detail_text, run_tag};
-use crate::{Observed, Watch};
+use crate::watch::{Observed, Watch};
 
 /// What every subscription reads. Only the latest value exists, so a slow phone skips older lists.
 #[derive(Default)]

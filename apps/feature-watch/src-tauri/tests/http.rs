@@ -8,10 +8,10 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use feature_watch_app::Watch;
 use feature_watch_app::mobile::Limits;
 use feature_watch_app::mobile::http::{Access, Server, StallGuard, serve};
 use feature_watch_app::mobile::hub::{Hub, Stats};
+use feature_watch_app::watch::Watch;
 use feature_watch_core::registry::{self, AddedVia};
 use feature_watch_core::time::{format_local, parse_local};
 use serde_json::{Value, json};
