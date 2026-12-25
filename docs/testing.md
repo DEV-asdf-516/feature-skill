@@ -144,6 +144,8 @@ bash tests/smoke-compaction-recovery.sh   # 조기 압축 설정 조회·후보 
 bash tests/smoke-parent-usage.sh          # 부모 오케스트레이터 사용량: 합성 전사의 귀속(피처·shared·창 안 미귀속·미관측 세션), 스트리밍·재개·잘린 줄 멱등 수집, 가격 estimated/unknown·보조 호출 분리, 목적·지표, --cost-report·analyze 쓰기 없음·compare 라벨, 본문 미저장. LLM 호출 없음
 bash tests/smoke-check-plan.sh            # 검사 계획 사전 전달·검사 진단 요약: 미설정 무변화, 워커 첫 턴 전 안내, 안내 문서 경로 검증, 10,000줄 로그 요약, 판정은 종료 코드. LLM 호출 없음
 bash tests/smoke-native-agent-definitions.sh # native agent 정의 사전 준비(prepare-agents·설치)·등록 증거 게이트(NATIVE_AGENT_RESTART_REQUIRED — 요청 발행 전·유료 호출 전, PREPARED 만 확인(합의 루프 단독 실행 포함)·DISPATCHING 이후 불간섭). LLM 호출 없음
+bash tests/smoke-native-bridge-recovery.sh  # native bridge 단독 복구 명령(redispatch·discard): 절대 경로 재진입·worktree 루트 격리·Agent 정의 미발견. LLM 호출 없음
+bash tests/smoke-native-cost-budget.sh      # 비용 예산 admission: 역할 호출 직전의 예산 판정·미관측 정책·검사 지점. LLM 호출 없음
 bash tests/smoke-cli-exit-mismatch.sh     # 편집 역할이 변경을 만든 뒤 non-zero 로 끝나도 같은 편집을 반복하지 않음(WORKER_OUTCOME_UNCERTAIN·검증자/리뷰어 게이트). LLM 호출 없음
 bash tests/smoke-ntfy-notify.sh           # DONE 완료 ntfy 푸시 알림: 발송 1회·본문·타임아웃·미설정/HTTP 실패 무해·중복 방지·토큰 미노출·OS 분기 없음. LLM/실제 HTTP 호출 없음
 bash tests/smoke-codex-app-server.sh      # Codex App Server backend: 가짜 App Server 프로세스로 핸드셰이크·신규/재개·스키마·역할 정책(agents.enabled 누출 없음)·크래시 재개(추가 turn 0회)·완료 분기·backend 변경·격리·설치·사용량(누적값 차이·unknown). LLM 호출 없음
