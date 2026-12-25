@@ -368,4 +368,22 @@ mv "$TMP/scope-extension.keep" "$ST/doc-gap/scope-extension.sh"
 [ "$rc" -ne 0 ] && grep -qF "/doc-gap/scope-extension.sh" "$TMP/err" || fail "L12: 빠진 범위 확장 모듈을 성공으로 처리함(rc $rc)"
 pass "L12: DOC_GAP 진입점의 경로 결속·무출력·불완전 배치 실패"
 
+# ===== L13: 브리지는 자기 위치의 agent 정의 모듈을 읽는다 =====
+reset_case
+( cd "$ROOT" && bash -c 'source "$1"; declare -F native_definition_ensure native_definitions_preflight native_env_precheck > /dev/null' _ "$LOADER" ) > "$TMP/out" 2> "$TMP/err"; rc=$?
+[ "$rc" -eq 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] || { cat "$TMP/out" "$TMP/err"; fail "L13: 로더가 agent 정의 함수를 읽지 못함(rc $rc)"; }
+mv "$SK/scripts/native-agent-definitions.sh" "$TMP/definitions.aside" || fail "L13: agent 정의 모듈을 치우지 못함"
+rc="$(load)"
+mv "$TMP/definitions.aside" "$SK/scripts/native-agent-definitions.sh" || fail "L13: agent 정의 모듈 복원 실패"
+[ "$rc" -eq 1 ] && grep -q 'native Agent 브리지를 읽는 중 실패' "$TMP/err" && grep -qF 'native-agent-definitions.sh' "$TMP/err" \
+  || { cat "$TMP/err"; fail "L13: 빠진 agent 정의 모듈을 성공으로 처리함(rc $rc)"; }
+# 정의 모듈이 바뀌면 스킬 지문도 바뀐다(브리지 한 파일이던 때와 같은 범위)
+skill_fp() { ( cd "$ROOT" && bash -c 'source "$1"; native_skill_fingerprint' _ "$LOADER" ); }
+fp_before="$(skill_fp)"; cp "$SK/scripts/native-agent-definitions.sh" "$TMP/definitions.keep"
+printf '# changed\n' >> "$SK/scripts/native-agent-definitions.sh"; fp_changed="$(skill_fp)"
+cp "$TMP/definitions.keep" "$SK/scripts/native-agent-definitions.sh"
+[ "${#fp_before}" -eq 64 ] && [ "${#fp_changed}" -eq 64 ] && [ "$fp_before" != "$fp_changed" ] && [ "$(skill_fp)" = "$fp_before" ] \
+  || fail "L13: agent 정의 모듈의 변경이 스킬 지문에 반영되지 않음($fp_before / $fp_changed)"
+pass "L13: 브리지의 agent 정의 모듈 로드·불완전 배치 실패·스킬 지문 포함"
+
 echo "[SMOKE OK] runtime loader"

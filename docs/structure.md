@@ -80,6 +80,7 @@
         ├── contract-preflight.sh # 프로젝트 계약 preflight(선택, CONTRACT_PREFLIGHT_CMD) — 결과 해석·수용 직전 게이트. fast-check.sh 가 source
         ├── codex-app-server.sh  # Codex App Server backend 연결부(로더가 source) — 모델 0회 사전 검사·재전송 차단 게이트·호출 기록·세션 원장·사용량 행, 직접 실행하면 status/reconcile/discard/preflight
         ├── native-agent-bridge.sh # native Agent 요청 발행·결과 검증·수용, prepare-agents/redispatch/discard
+        ├── native-agent-definitions.sh # native Agent 정의 파일의 렌더링·보장·등록 증거 판정 — native-agent-bridge.sh 가 source
         ├── native-continuation.sh # native 결과가 준비되면 같은 피처의 러너를 재개하는 감시자
         ├── native-wake-budget.sh # 깨우기 대기 예산 계산·감시 기록 판독·훅 등록(외부 timeout) 검사 — 감시자·깨우기 훅·init(필요 timeout) 이 source
         ├── native-envelope.sh   # dispatch 안내·자동 재개 envelope·러너 종료 결과 블록 렌더러
