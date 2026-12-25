@@ -5,7 +5,6 @@ lines	.claude/skills/feature/scripts/native-agent-bridge.sh	1190
 lines	rust/crates/feature-codex-app-server/src/run.rs	2175
 lines	rust/crates/feature-codex-app-server/src/server.rs	1336
 lines	rust/crates/feature-contract/src/checks.rs	2827
-lines	rust/crates/feature-contract/src/checks/derive.rs	1179
 lines	rust/crates/feature-watch-core/src/state.rs	1691
 lines	rust/crates/feature-watch-core/tests/state.rs	1925
 lines	tests/install-smoke.sh	1548
