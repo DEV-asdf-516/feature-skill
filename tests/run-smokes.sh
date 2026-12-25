@@ -5,7 +5,7 @@
 #       bash tests/run-smokes.sh --strict-selectors [-j N] [--plan [--json]] tests/smoke-<이름>.sh[:<사례>]...
 #   bash tests/run-smokes.sh                       전체(= --full): tests/smoke-*.sh + install-smoke.sh + validator-fixture-smoke.py, Rust 검사·빌드 전부
 #   bash tests/run-smokes.sh -j 4 native           경로에 'native' 가 들어간 파일만(합집합), 동시에 4개. 분할된 파일은 묶음 전부를 돈다
-#   bash tests/run-smokes.sh smoke-native-continuation:C13   그 사례가 든 묶음만(앞 사례와 묶인 준비·시나리오 포함)
+#   bash tests/run-smokes.sh smoke-native-continuation.sh:C13   그 사례가 든 묶음만(앞 사례와 묶인 준비·시나리오 포함)
 #   --quick 핵심 빠른 사례 / --affected 기준점 대비 바뀐 파일이 닿는 사례(확정할 수 없으면 — git·grep 조회 실패 포함 — 이유를 적고 전체로) / --compatibility 기준 JS·legacy·업그레이드 호환
 #   --release 전체 + 배포 산출물 검사 / --plan 실행하지 않고 계획(프로파일·작업·빌드 단계·제외 사유)만 출력. 자세한 규칙은 docs/testing.md.
 #   --strict-selectors 구현 계약의 targeted_test 용: 선택자마다 파일 하나로 정해져야 한다. 무매칭·모호한 축약·없는 사례·빈 사례·나뉘지 않은 파일의 사례가 하나라도 있으면

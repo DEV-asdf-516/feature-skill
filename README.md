@@ -294,7 +294,7 @@ bash tests/run-smokes.sh        # 무과금 스모크 전체. cargo 와 node 필
 bash tests/run-smokes.sh install-smoke     # 설치와 훅 연결, 문서 검사만
 bash tests/run-smokes.sh --quick           # 빠른 핵심 사례
 bash tests/run-smokes.sh --affected        # 기준점 이후 바뀐 파일이 닿는 사례(정할 수 없으면 전체)
-bash tests/run-smokes.sh smoke-native-continuation:C13   # 사례 하나가 든 묶음만
+bash tests/run-smokes.sh smoke-native-continuation.sh:C13   # 사례 하나가 든 묶음만
 ```
 
 실행 중에는 30초마다 진행 상황을, 끝나면 로그 디렉터리에 작업별 시간·CPU 를 담은 `run.json` 을 남긴다. 프로파일·사례 분할·측정 절차는 [testing.md](docs/testing.md)에 있다.
