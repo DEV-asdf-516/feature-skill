@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================
 # native Agent 워커 스모크 — A·B·C·D·G2·G3·E·G7·K(unit 진행·범위·결과 불명·test-fix·전달 사슬·세대 교체·후속 경계 교체·문맥 compact 검증) (모델 호출 0회). 사례 설명·공용 fixture 는 tests/native-worker-common.sh.
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: flow | delivery | rotation
 # =============================================================
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/case-select.sh"   # 공용 준비가 작업 디렉터리를 옮기기 전에 읽는다
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh" || exit 1
 
+if smoke_case flow; then
 # ================= A. R16 unit 1→2→3 + verify worker-fix =================
 reset_tree; touch "$MOCK_STATE/fail-full"
 run; expect_req 01-intake worker NEW "A/unit01"
@@ -128,7 +132,9 @@ run; expect_req 02-drop worker RESUME "D/unit02"
 [ "$(grep -c '^test-01$' "$MOCK_LOG")" = 2 ] && [ -f .agent-work/units/01-intake/done.json ] && [ -f .agent-work/units/01-intake/test-fix-01-result.json ] \
   || fail "D: 수정 턴 수용 뒤 재검증(총 2회)·unit 완료가 아님"
 pass "D. test-fix — targeted test 실패 → test-fix-01 요청(같은 Agent 재개), 결과 없는 재실행은 테스트를 다시 돌리지 않음, 수용 뒤 재검증"
+smoke_case_done flow; fi
 
+if smoke_case delivery; then
 # ================= G2. native 정상 수용 뒤 전달 사슬 — 같은 unit 은 규칙 short·문맥 same, 새 unit 은 문맥 delta(후보가 전문보다 작을 때만), 압축 관측(불명 포함)은 full =================
 hangul_free() { [ -z "$(printf '%s' "$1" | perl -CSD -ne 'print if /\p{Hangul}/')" ]; }   # 모델 입력 블록에 한글이 없다(사용자 원문·결정 인용 값은 예외라 블록 머리·지시문만 본다)
 ctx_apply_delta() { # base-facts-json payload → payload 의 변화분 블록 updates 를 base 에 적용한 facts(remove → upsert, 같은 키 제자리 교체)
@@ -321,7 +327,9 @@ pass "G3. 참조 사슬 — unit 01 은 그 절 블록만, 같은 unit test-fix 
 discard; reset_tree
 contract_accept_file "$TMP/contract.before-g3"
 consensus_pass
+smoke_case_done delivery; fi
 
+if smoke_case rotation; then
 # ================= E. R18 세대 교체 =================
 reset_tree
 export WORKER_SESSION_ROTATE_INPUT_TOKENS=100   # sim 의 마지막 턴 컨텍스트(2005) ≥ 100 → unit 경계마다 교체
@@ -428,5 +436,6 @@ SIM_SIDE='echo "fix 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "L: test-
 run; [ "$RC" != 0 ] && grep -qF 'NATIVE_RESULT_REJECTED(NATIVE_STALE_REQUEST)' "$TMP/run.log" && grep -qF '생략한 블록의 사본이 없거나 바뀜' "$TMP/run.log" \
   && [ ! -f .agent-work/units/01-intake/test-fix-01-result.json ] || fail "L: 생략한 규칙 사본이 사라졌는데 test-fix-01 결과를 수용함 (rc $RC): $(tail -3 "$TMP/run.log")"
 pass "L. 생략한 규칙 블록의 사본이 재실행 pass 전에 사라짐 → NATIVE_STALE_REQUEST 불수용"
+smoke_case_done rotation; fi
 
 echo "[SMOKE OK] native worker (A·B·C·D·G2·G3·E·G7·K·L) — check-fix·review-gap 호출 지점은 tests/smoke-native-pipeline.sh"

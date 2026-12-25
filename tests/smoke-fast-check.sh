@@ -29,6 +29,8 @@
 #      호출 후 tree 가 달라져 있으면 다시 기록하지 않고 WORKER_OUTCOME_UNCERTAIN
 #   Q. 끝난 수정 턴의 확정 도중(한도 저장 뒤·진행 기록 닫기 전) 중단: 재실행이 같은 DONE 을 다시 확정해도 한도·리뷰 입력 병합은 한 번만 반영된다
 #   L. 다른 수정 경로: verify(TEST_CMD) 실패의 워커 수정 뒤 리뷰로 돌아올 때도 검사를 먼저 지난다(우회 없음, 리뷰어 호출 1회당 검사 1회)
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: gate | fix
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN   # 사용자 셸의 알림 설정이 DONE 사례에서 실제 발송으로 이어지지 않게 한다
@@ -104,6 +106,7 @@ git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baselin
 mkdir -p .agent-work/reviews
 # 계약 정본: 공용 fixture 의 1-unit IMPL 계약(files src/a.txt·src/규칙.txt, targeted test argv = ["bash", "$TMP/bin/unit-test"]). projection 은 러너가 만든다
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 printf '{"feature":"smoke-fast-check"}\n' > .agent-work/feature.json
 export CONTRACT_FEATURE_ID=smoke-fast-check
 printf '%s\n' '#!/usr/bin/env bash' 'echo unit-test >> "$MOCK_LOG"' > "$TMP/bin/unit-test"
@@ -256,6 +259,17 @@ resume_at_verify() { # 러너가 review 승인 직후 죽은 상태를 흉내 �
   jq '.stage="verify" | .status="RUNNING" | .reason=null' .agent-work/run-state.json > .agent-work/run-state.json.tmp && mv .agent-work/run-state.json.tmp .agent-work/run-state.json
 }
 
+# 두 묶음이 쓰는 도우미 — 묶음 밖에 둔다
+expect_error() { # 사례 kind
+  [ "$rc" -eq 2 ] && [ "$(reason)" = FAST_CHECK_ERROR ] || fail "$1: NEED_USER/FAST_CHECK_ERROR 기대(exit $rc, $(reason))"
+  [ "$(last_record .status)" = ERROR ] && [ "$(last_record .kind)" = "$2" ] || fail "$1: 기록이 ERROR/$2 가 아님: $(cat .agent-work/fast-check/last.json)"
+  jq -r '.detail' .agent-work/run-state.json | grep -q "$2" || fail "$1: 중단 사유에 kind($2)가 없음"
+  [ "$(calls reviewer)" -eq 0 ] && [ "$(calls fixer)" -eq 0 ] && [ "$(calls check-fix)" -eq 0 ] || fail "$1: 실행 오류인데 모델(리뷰어·수정자·워커 수정)이 호출됨: $(seq_all)"
+  [ "${3:-}" = had-approval ] || [ ! -f .agent-work/approved.fingerprint ] || fail "$1: 실행 오류인데 승인 지문이 생김"
+  jq -e '.fast_check_retries==0' .agent-work/run-state.json >/dev/null || fail "$1: 실행 오류가 수정 한도를 소모함"
+}
+
+if smoke_case gate; then
 # ===== 사례 A: 미설정 — 종전 흐름, 생략 명시, 실행·통과로 집계하지 않음 =====
 reset_tree; set_check ""
 rc="$(run_runner)"
@@ -353,14 +367,6 @@ set_check "tools/check.sh"
 pass "E: 수정자 뒤 검사 — 실패면 다음 리뷰어 0회, 워커 수정 → 재검사 통과 → 새 attempt Round 1 리뷰(수정 전 리뷰 재사용 없음) → DONE / 수정자 프롬프트의 검사 계획은 검사 설정 시에만"
 
 # ===== 사례 F: 실행 오류 — 통과·생략·위반으로 숨기지 않고, 자동 수정 루프로 보내지 않는다 =====
-expect_error() { # 사례 kind
-  [ "$rc" -eq 2 ] && [ "$(reason)" = FAST_CHECK_ERROR ] || fail "$1: NEED_USER/FAST_CHECK_ERROR 기대(exit $rc, $(reason))"
-  [ "$(last_record .status)" = ERROR ] && [ "$(last_record .kind)" = "$2" ] || fail "$1: 기록이 ERROR/$2 가 아님: $(cat .agent-work/fast-check/last.json)"
-  jq -r '.detail' .agent-work/run-state.json | grep -q "$2" || fail "$1: 중단 사유에 kind($2)가 없음"
-  [ "$(calls reviewer)" -eq 0 ] && [ "$(calls fixer)" -eq 0 ] && [ "$(calls check-fix)" -eq 0 ] || fail "$1: 실행 오류인데 모델(리뷰어·수정자·워커 수정)이 호출됨: $(seq_all)"
-  [ "${3:-}" = had-approval ] || [ ! -f .agent-work/approved.fingerprint ] || fail "$1: 실행 오류인데 승인 지문이 생김"
-  jq -e '.fast_check_retries==0' .agent-work/run-state.json >/dev/null || fail "$1: 실행 오류가 수정 한도를 소모함"
-}
 reset_tree; mode error
 rc="$(run_runner)"; expect_error F1 UNEXPECTED_EXIT
 [ "$(seq_all)" = "worker|unit-test|check" ] || fail "F1: 호출 순서 불일치: $(seq_all)"
@@ -418,7 +424,6 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "check|reviewer|full-test|full-lint" ] || fail "G4: 바뀐 코드가 재리뷰 없이 통과함(exit $rc): $(seq_all)"
 jq -e '.attempt==2' .agent-work/review-impl.json >/dev/null || fail "G4: 기존 승인이 무효화되지 않음(새 attempt 아님)"
 pass "G: 읽기 전용 위반(범위 안·범위 밖·index) — FAST_CHECK_ERROR, 변경 보존, 바뀐 코드는 재검사·재리뷰, 기존 승인 무효"
-
 # ===== 사례 H: 기존 성공 기록 오용 방지 =====
 # H1: 검사 통과 → 승인 → (verify 재개) 규칙 입력이 바뀌어 지금은 위반 — 과거 PASS 기록·승인으로 verify 에 들어가지 않는다
 reset_tree
@@ -444,7 +449,9 @@ rc="$(run_runner)"
 [ "$(calls check)" -ge 1 ] && [ "$(calls full-test)" -eq 0 ] && [ "$(calls reviewer)" -eq 0 ] || fail "H2: 새로 설정한 검사의 위반을 건너뛰고 verify 로 감: $(seq_all)"
 [ "$(reason)" = WORKER_SESSION_MISMATCH ] || fail "H2: 피처 도중 검사를 새로 켠 뒤의 워커 수정은 세션 전제 불일치로 멈춰야 함(실제 $(reason))"
 pass "H: 승인·과거 PASS 기록이 있어도 설정된 검사를 먼저 지남 — 위반이면 TEST 0회, 통과면 리뷰어 0회로 승인 재사용, 피처 도중 새로 켠 검사의 자동 수정은 세션 불일치로 중단"
+smoke_case_done gate; fi
 
+if smoke_case fix; then
 # ===== 사례 I: 워커 수정의 기존 게이트 — 범위 밖 수정·미결정 =====
 reset_tree; set_check "tools/check.sh"; flag worker-violation; flag checkfix-outside
 rc="$(run_runner)"
@@ -685,5 +692,6 @@ rc="$(run_feature)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "check|reviewer|full-test|full-lint" ] && [ "$(cat "$MOCK_STATE/check-cwd")" = "$WT" ] || fail "J: 직접 수정 뒤 worktree 에서 검사 → 리뷰 → 테스트가 아님(exit $rc): $(seq_all)"
 pass "J: --feature worktree — 검사·산출물 모두 피처 worktree 기준, 원본 불변, 검사 실패 상태의 finalize 거부, 수정 뒤 재개 → DONE"
 for d in "$TMP/repo/.agent-work" "$WT/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
+smoke_case_done fix; fi
 
 echo "[SMOKE DONE] tests/smoke-fast-check.sh — 임시 디렉터리: $TMP"

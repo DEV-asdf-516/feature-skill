@@ -27,6 +27,8 @@
 #   R10.    미결속 USER_DECISION 추가 → UNIT_CONTRACT_IMPACT_REQUIRED(모델 0회), 부분 확정 거부, R10e 지문 불일치·version 1 거부, 명시 확정 뒤 affected unit 만 재실행(그 [UNIT CONTRACT] 에 미결속 결정)
 #   R16.    done.json v1·위조 → 재사용 안 함, 명시 baseline 확정 뒤에만 진행. 검증·리뷰 계약 버전 변경 → 이전 PASS·APPROVE 무효
 # 리뷰 DOC_GAP·review-gap 워커와 unit drift 덮음(gap key 를 resolved_gap_refs 에 가진 DEC)의 종단 사례는 DOC_GAP 경로의 journal 전환(U05)과 함께 되살린다.
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: flow | stale | impact
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -61,6 +63,7 @@ mkdir -p "$MOCK_STATE"
 
 # --- 계약 픽스처: unit NN 은 IMP-00N·TST-00N·DEC-00N·DES-00N·AC-00N 을 갖고, 01·02 는 공용 DES-005 를 함께 쓴다 ---
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 FID=smoke-unit-contract
 export CONTRACT_FEATURE_ID="$FID"
 FC_BIN="$TMP/repo/.claude/skills/feature/bin/feature-contract"
@@ -156,6 +159,7 @@ decision() { # UD-id question answer [link-kind link-key] — 사용자 결정 �
   CONTRACT_FIXTURE_QUESTION="$2" CONTRACT_FIXTURE_ANSWER="$3" contract_fixture_decision "$TMP/repo" "$1" impl ${4:+"$4"} ${5:+"$5"}
 }
 
+if smoke_case flow; then
 # ===== B: 4 unit 정상 완료 — closure 스냅샷·FIRST 턴 =====
 fresh
 rc="$(run_runner)"
@@ -226,7 +230,10 @@ block 04 'UNIT TURN' | grep -qx 'kind=RESUME' && block 04 'CHANGED CONTRACT' | s
   || fail "R7b: 재개 턴에 RESUME·변경 diff 가 전달되지 않음: $(block 04 'CHANGED CONTRACT')"
 grep -q 'entire existing implementation' "$MOCK_STATE/prompt-04.txt" || fail "R7b: 프롬프트가 기존 구현의 계약 대조를 요구하지 않음"
 pass "R7b: 계약이 같으면 테스트부터, 바뀌었으면 과거 DONE 결과로 테스트만 돌리지 않고 워커 턴(RESUME + diff)"
+smoke_case_done flow; fi
 
+# RV 는 뒤 묶음들이 되돌려 쓰는 상태(모든 unit 완료 뒤 review 에서 멈춤)를 만든다 — stale·impact 묶음에서 함께 돈다
+if smoke_case stale || smoke_case impact; then
 # ===== RV: 러너 — 리뷰어 출력 계약 위반은 REVIEW_OUTPUT_INVALID (모든 unit 완료 뒤 review 에서 멈춘 상태를 이후 사례가 이어 쓴다) =====
 fresh; touch "$MOCK_STATE/review-invalid"
 rc="$(run_runner)"
@@ -235,7 +242,9 @@ rm -f "$MOCK_STATE/review-invalid"
 cp -R .agent-work "$TMP/side/agent-work.rv"; for u in 01 02 03 04; do cp "src/u$u.txt" "$TMP/side/u$u.rv"; done
 pass "RV: 리뷰어 출력 계약 위반 → NEED_USER/REVIEW_OUTPUT_INVALID"
 restore_rv() { rm -rf .agent-work; cp -R "$TMP/side/agent-work.rv" .agent-work; for u in 01 02 03 04; do cp "$TMP/side/u$u.rv" "src/u$u.txt"; done; cp "$TMP/side/config.good.sh" "$CFG"; cp "$TMP/side/runtime.good.sh" "$RUNTIME_LIB"; }
+fi
 
+if smoke_case stale; then
 # ===== C1/R12: unit 02 의 DEC 문장 변경 → 02 만 STALE → 완료된 뒤 unit 때문에 UNIT_CHECKPOINT_CHAIN_STALE, 원복하면 CURRENT =====
 restore_rv
 contract_edit '.approach.decisions[1].contract = "Local naming inside unit 02, reworded."'
@@ -345,7 +354,9 @@ rc="$(run_runner --new-review-attempt)"
   || { tail -20 "$TMP/run.log"; fail "V09e: B→A 뒤 실패한 재검증 다음이 워커 재실행 턴이 아님 (rc $rc): $(paste -sd'|' "$MOCK_LOG")"; }
 grep -q '확정 재검증이 실패해 워커 재실행이 남아 있다' "$TMP/run.log" || fail "V09e: test-only 재개 차단 사유(워커 재실행 의무)가 로그에 없음"
 pass "V09e: A→B(재검증 통과)→A 에서 재검증이 실패하면 워커 지문이 다시 맞아도 test-only 재개·수정 턴이 아니라 워커 재실행 턴"
+smoke_case_done stale; fi
 
+if smoke_case impact; then
 # ===== C3: TOON 표현·key 순서만 다른 초안 → 정본 바이트 불변, 모든 unit CURRENT =====
 restore_rv
 cp .agent-work/feature-contract.json "$TMP/contract.before"
@@ -547,6 +558,7 @@ sed -i.bak "s/^REVIEWER_CONTRACT_VERSION=.*/REVIEWER_CONTRACT_VERSION=$((RC + 1)
 ( source "$LOADER"; impl_approval_current ) && fail "R16: 리뷰어 계약 버전이 바뀌었는데 이전 APPROVE 가 유효로 판정됨"
 cp "$TMP/side/config.good.sh" "$CFG"; cp "$TMP/side/runtime.good.sh" "$RUNTIME_LIB"
 pass "R16: done.json v1·포맷만 맞춘 위조·계약 버전이 다른 PASS/APPROVE 는 재사용되지 않고, 과거 unit 은 명시적 baseline 확정 뒤에만 이어진다"
+smoke_case_done impact; fi
 
 grep -q 'CODEX-CALLED' "$MOCK_LOG" && fail "역할 CLI 고정 위반: codex 가 호출됨"
 echo "[SMOKE OK] unit 계약 스모크 전체 통과"

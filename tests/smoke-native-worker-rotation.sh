@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================
 # native Agent 워커 스모크 — E2·N(세션 교체 판단) (모델 호출 0회). 사례 설명·공용 fixture 는 tests/native-worker-common.sh.
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: e2 | n | c14
 # =============================================================
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/case-select.sh"   # 공용 준비가 작업 디렉터리를 옮기기 전에 읽는다
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh" || exit 1
 
 # 사례마다 같은 입력으로 다시 만드는 러너 상태는 처음 한 번만 만들고 사본으로 복원한다 — 그 실행이 쓴 판정 입력 전부:
@@ -23,6 +26,25 @@ unit01_requested() { # 사례 — reset_tree 뒤 첫 실행(unit 01 NEW 요청)�
   expect_req 01-intake worker NEW "$1"
 }
 
+# N·C14 묶음이 함께 쓰는 값과 도우미 — 묶음 밖에 둔다
+N_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'   # 본 모델 호출 하나의 컨텍스트 850000(T 기본 1000000 미만, C 기본 400000 이상)
+N_COMPACT='{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"auto","preTokens":850000}}'
+n_rotated() { # 사례 — 교체 뒤 상태: handoff 세대 2·은퇴한 원장 .gen1·저널 세대 2
+  jq -e '.generation==2' .agent-work/worker-handoff.json >/dev/null 2>&1 && [ -f .agent-work/.session-feature-worker.native.json.gen1 ] \
+    && [ "$(jq -r '.generation' .agent-work/worker-session.json)" = 2 ] || fail "$1: handoff 세대 2·은퇴한 원장(.gen1)·저널 세대 2 가 아님"
+}
+n_kept() { # 사례 — 세션 유지: unit 02 가 같은 Agent RESUME, handoff·보류 로그 없음
+  expect_req 02-drop worker RESUME "$1"
+  [ ! -e .agent-work/worker-handoff.json ] && ! grep -q '세션 교체 판단 보류' "$TMP/run.log" || fail "$1: 교체됐거나 판단 보류 로그가 남음"
+}
+n_unit01() { # unit 01 을 한 번 수용시킨다(환경의 SIM_USAGE_1/2·SIM_MID 그대로) — 뒤의 run 은 호출자가 한다
+  unit01_requested "N"
+  SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N: unit01 dispatch 실패"
+}
+n_row() { jq -cs --arg u "$1" '[ .[] | select(.role=="WORKER" and .unit_id==$u) ] | last' .agent-work/usage.jsonl; }
+
+
+if smoke_case e2; then
 # ================= E2. 세션 교체 판단의 컨텍스트 측정은 비용 관측 판정과 분리된다 =================
 # 비용을 추정할 수 없는 호출(usage 관측 partial)이어도, 마지막 본 모델 호출의 입력이 검증되면 그 값으로 교체를 판단한다.
 # 보조 모델 호출이 낀 요청의 usage 합계는 본 모델 호출 여러 번의 합이다(아래 fixture: 합계 186255, 마지막 본 모델 호출 97612) — 합계로 판단하면 안 된다.
@@ -97,24 +119,10 @@ expect_req 02-drop worker NEW "E2-5(iterations 가 본 모델 호출뿐 — 교�
 [ "$(e2_row 01-intake | jq -r '[.cost_kind, .usage_observation_status, .context_last_turn, .context_source] | @csv')" = '"estimated","transcript",2005,"last_message_iteration"' ] || fail "E2-5: 본 모델 호출뿐인 iterations 가 정상 관측·추정이 아님: $(e2_row 01-intake)"
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS
 pass "E2. 컨텍스트 측정 분리 — 보조 모델 호출 포함(97612: 미만 유지·이상 교체, 합계 186255 미사용), 앞선 요청 불완전(판단 가능), 마지막 호출 불완전(앞선 유효 관측으로 판단), 유효 관측 없음(판단 보류·세션 유지), 정상 호출(기존 동작)"
+smoke_case_done e2; fi
 
+if smoke_case n; then
 # ================= N. native 워커의 교체 판단 — unit·세대·Agent 의 모든 호출 행, 비율·고정 임계치·절대 상한, 경계 재평가 =================
-N_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'   # 본 모델 호출 하나의 컨텍스트 850000(T 기본 1000000 미만, C 기본 400000 이상)
-N_COMPACT='{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"auto","preTokens":850000}}'
-n_rotated() { # 사례 — 교체 뒤 상태: handoff 세대 2·은퇴한 원장 .gen1·저널 세대 2
-  jq -e '.generation==2' .agent-work/worker-handoff.json >/dev/null 2>&1 && [ -f .agent-work/.session-feature-worker.native.json.gen1 ] \
-    && [ "$(jq -r '.generation' .agent-work/worker-session.json)" = 2 ] || fail "$1: handoff 세대 2·은퇴한 원장(.gen1)·저널 세대 2 가 아님"
-}
-n_kept() { # 사례 — 세션 유지: unit 02 가 같은 Agent RESUME, handoff·보류 로그 없음
-  expect_req 02-drop worker RESUME "$1"
-  [ ! -e .agent-work/worker-handoff.json ] && ! grep -q '세션 교체 판단 보류' "$TMP/run.log" || fail "$1: 교체됐거나 판단 보류 로그가 남음"
-}
-n_unit01() { # unit 01 을 한 번 수용시킨다(환경의 SIM_USAGE_1/2·SIM_MID 그대로) — 뒤의 run 은 호출자가 한다
-  unit01_requested "N"
-  SIM_SIDE='echo "worker 01" >> src/u01.txt' sim_agent "$DONE_JSON" || fail "N: unit01 dispatch 실패"
-}
-n_row() { jq -cs --arg u "$1" '[ .[] | select(.role=="WORKER" and .unit_id==$u) ] | last' .agent-work/usage.jsonl; }
-
 # (비율) 창 크기가 있는 행(실제 native 행은 창 크기를 내지 않으므로 픽스처 행)이 비율 0.8 이상 → 교체. T 는 아주 크게, 상한은 끔
 export WORKER_SESSION_ROTATE_INPUT_TOKENS=999999999 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=0
 n_unit01
@@ -409,7 +417,9 @@ jq -e '.version == 4 and ([.worker_sessions.generations[] | [.generation, .invoc
   and (.worker_sessions.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"])' .agent-work/post-run-report.json >/dev/null \
   || fail "N-보고서: worker_sessions 의 세대별 지표·교체 기록이 맞지 않음: $(jq -c '.worker_sessions' .agent-work/post-run-report.json)"
 pass "N-보고서. 교체가 있는 DONE → post-run-report worker_sessions 에 세대 1·2(호출 1·2건), 세대 1 peak 850000, rotations 1건"
+smoke_case_done n; fi
 
+if smoke_case c14; then
 # ================= C14. 비용 기반 교체(WORKER_SESSION_ROTATE_POLICY=cost) =================
 # 임계치·상한은 걸리지 않게 두고(T 아주 큼·상한 끔) unit 01·02 를 같은 Agent 로 마친 뒤 unit 02 경계에서 비용 비교를 본다. 단가는 claude-opus-5-5(cache_read 0.2, 5분 쓰기 5).
 # 첫 요청 상태(저널·계약 지문)는 정책 설정 없이 만든 스냅숏을 쓴다 — 정책을 cost·threshold 로 바꿔 이어 돌려도 세션 전제 불일치가 나지 않아야 한다.
@@ -515,5 +525,6 @@ jq -se 'length == 1 and (.[0] | .policy == "cost" and .outcome == "keep" and .re
 ! grep -n 'outcome: (if .rotate then "rotate"' "$TMP/repo/.claude/skills/feature/scripts/worker-session.sh" >/dev/null \
   || fail "C14-막힘: 비용 게이트가 아직 판단 시점에 rotate 행을 쓴다"
 pass "C14-막힘. 비용 교체 판단이 뒤 검사로 막히면 keep(rotation_prevented 사유·판단 사유 보존), rotate 행은 세대 갱신 뒤에만"
+smoke_case_done c14; fi
 
 echo "[SMOKE OK] native worker rotation (E2·N·C14)"

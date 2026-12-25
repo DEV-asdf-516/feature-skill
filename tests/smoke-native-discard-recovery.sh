@@ -11,7 +11,7 @@
 #   R5. 거부가 확인된 요청·결과가 캡처된 요청·발행 횟수와 unit 이 없는 이전 형식의 기록은 계획에 들어간다
 #   R6. 끝난 시도 쌍의 증거 지문은 종전 그대로이고, 복구할 것이 없으면 chain_recovery 가 없다
 # =============================================================
-# smoke-shards: R1 | R4 | R5
+# smoke-shards: R1 | R4 | R4b | R5
 NATIVE_WORKER_UNITS="01-one 02-two 03-three 04-four 05-five"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh"
 source "$PROJECT_SRC/tests/case-select.sh"
@@ -109,8 +109,8 @@ reissue() { # label unit
   ( source "$LOADER" && delivery_record_issue "$DELIVERED" "$1" feature-worker '{"base":null,"omit":[],"changed":[],"withdrawn":[],"extras":null}' '[]' "$2" ) || fail "발행 기록 실패: $1"
 }
 
-if smoke_case R4; then
 # ---- R4 ----
+# R4 는 두 묶음으로 돈다(한 묶음의 CPU 시간을 한도 안에 두려는 것) — 사례마다 기준 상태로 되돌리므로 서로 독립이다
 blocked() { # 이름 사유 unit 시도 [preview] — 지금 상태(restore base 뒤 변경)의 판정
   local out before n; before="$(journals)"; n="$(req_count)"
   out="$(preview)"
@@ -129,6 +129,7 @@ blocked() { # 이름 사유 unit 시도 [preview] — 지금 상태(restore base
 }
 case_of() { restore base; eval "$3"; blocked "$1" "$2" 05-five worker; }   # 이름 사유 변경-명령
 slot_to() { edit "$REQ5" ".slot = \"$1\""; edit "$PTR5" ".slot = \"$1\""; }
+if smoke_case R4; then
 case_of "before 단독" DISCARD_RECORD_MISSING 'mv "$PTR5" "$TMP/ptr"; mv "$REQ5" "$TMP/req"'
 case_of "보관 포인터 없음" DISCARD_RECORD_MISSING 'mv "$PTR5" "$TMP/ptr"'
 case_of "요청 없음" DISCARD_RECORD_MISSING 'mv "$REQ5" "$TMP/req"'
@@ -144,6 +145,10 @@ case_of "읽을 수 없는 포인터" STATE_UNREADABLE 'echo "{" > "$PTR5"'
 case_of "링크된 요청" STATE_UNREADABLE 'mv "$REQ5" "$TMP/req"; ln -s "$TMP/req" "$REQ5"'
 case_of "다른 호출 전 tree" TREE_MISMATCH 'cat "$AW/units/01-one/before.tree" > "$U5/worker-before.tree"'
 case_of "저장된 호출 전 상태" TREE_MISMATCH 'edit "$REQ5" ".pre_state.before_tree = \"$(cat "$AW/units/01-one/before.tree")\""'
+pass "R4. 기록·요청·호출 전 상태가 어긋난 시도는 같은 사유로 막히고 승인·새 요청·결과 재사용 없음"
+smoke_case_done R4; fi
+
+if smoke_case R4b; then
 case_of "unit 범위 밖 차이" TREE_MISMATCH 'cat "$AW/units/04-four/before.tree" > "$U5/before.tree"'
 case_of "잔여 변경" WORKTREE_CHANGED 'echo leftover >> src/u05.txt'
 case_of "아직 돌 수 있는 요청" REQUEST_MAY_BE_RUNNING 'edit "$REQ5" ".abandoned_from_state = \"DISPATCHED\" | .abandoned_dispatch_evidence = {verdict:\"UNKNOWN\", detail:\"d\"}"'
@@ -162,9 +167,8 @@ restore base; mv "$U5/worker-before.tree" "$TMP/wb"; blocked "호출 기록 없�
 restore base; mv "$AW/units/03-three/done-tree.json" "$TMP/dt"; ln -s "$TMP/dt" "$AW/units/03-three/done-tree.json"; blocked "링크된 완료 증거" COMPLETION_EVIDENCE_INVALID 03-three ""
 restore base; edit "$REQ5" '.state = "PREPARED"'; mv "$PTR5" "$ND/pending.json"; blocked "살아 있는 요청" REQUEST_PENDING 05-five worker preview
 restore base; jq -n '{version:2, next_step:"WAITING_USER", unit_id:"05-five", origin:"worker", gaps:[]}' > "$AW/doc-gap-resume.json"; blocked "열린 질문" QUESTION_PENDING 05-five "" preview
-pass "R4. 증명되지 않는 시도는 같은 사유로 막히고 승인·새 요청·결과 재사용 없음"
-
-smoke_case_done R4; fi
+pass "R4b. 잔여 변경·살아 있을 수 있는 요청·발행 기록·뒤 시도·열린 질문도 같은 사유로 막히고 승인·새 요청·결과 재사용 없음"
+smoke_case_done R4b; fi
 
 if smoke_case R5; then   # R6 까지
 # ---- R5 ----
