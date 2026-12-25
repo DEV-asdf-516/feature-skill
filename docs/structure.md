@@ -72,6 +72,7 @@
         ├── feature-patch.sh     # /feature-patch 페이지 빌드(finalize 전 worktree B→F 또는 finalize archive 의 feature.patch → .agent-work/feature-patch/<id>/) — 게시는 스킬이 한다
         ├── consensus-loop.sh    # 문서 합의 루프 — `design` | `impl` 인자 겸용, blocker 근거·Round 2 연계 검사
         ├── impl-review-loop.sh  # 구현 리뷰 수렴 루프 — 리뷰어 게이트, issue 근거·Round 2 연계 검사, 교착 감지 (리뷰어 호출 직전 프로젝트 빠른 검사 게이트)
+        ├── fixer-acceptance.sh  # 수정자 결과의 수용 판정(disposition 검증·원장 반영, 불수용 표식) — impl-review-loop.sh 가 source
         ├── review-output.sh     # 리뷰어 출력 계약 검사·무효 출력(REVIEW_OUTPUT_INVALID) 기록 — impl-review-loop.sh 가 source
         ├── fast-check.sh        # 프로젝트 빠른 검사 연결(선택, FAST_CHECK_CMD) — worktree 루트 실행·타임아웃·결과 구분(통과/위반/실행 오류)·읽기 전용 확인·실행 기록. 같은 엔진으로 Unit 정적 검사(UNIT_CHECK_CMD)·위험도별 추가 검증(RISK_VERIFY_CMD)도 실행한다
         ├── check-plan.sh        # 검사 계획(check-plan.json) 사전 전달·오케스트레이터용 계약 작성 계획(contract-plan.json) — fast-check.sh 가 source

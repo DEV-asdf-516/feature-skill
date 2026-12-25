@@ -643,7 +643,7 @@ for mod in contract-impact.sh contract-change.sh check-fix-resume.sh unit-run.sh
   mv "$TMP/$mod.keep" ".claude/skills/feature/scripts/$mod"
   [ "$rc" -eq 1 ] && grep -q "스크립트 없음: .*$mod" "$TMP/run.log" && [ ! -s "$MOCK_LOG" ] || fail "K: 러너가 $mod 누락을 모델 호출 전에 막지 않음(exit $rc): $(seq_all)"
 done
-for mod in review-output.sh check-plan.sh contract-evidence.sh contract-preflight.sh; do
+for mod in fixer-acceptance.sh review-output.sh check-plan.sh contract-evidence.sh contract-preflight.sh; do
   reset_tree
   mv ".claude/skills/feature/scripts/$mod" "$TMP/$mod.keep"
   bash .claude/skills/feature/scripts/impl-review-loop.sh > "$TMP/run.log" 2>&1; rc=$?
