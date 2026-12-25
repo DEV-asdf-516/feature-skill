@@ -4,10 +4,9 @@
 #   final    TST-007. 뒤 unit 이 깨뜨린 기능·바뀐 ignored 입력·보존 unit 의 마지막 검사, 소진된 마지막 수리, 영수증 version 1·2
 # TST-016 은 final 의 정지마다 --contract-impact --json 을 함께 본다.
 # =============================================================
-# smoke-shards: final
+# smoke-shards: baseline | final
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-lineage-fixture.sh"
 
-if smoke_case final; then
 # ===== TST-007 마지막 검사 =====
 final_feature() { # [런타임] — 01 보존, 02 재실행, 03·04 재검증, 05 미완료. 03 의 테스트는 ignored 입력을 읽고, 05 가 그 테스트에 입력 하나를 더한다
   use_runtime "${1:-current}"
@@ -45,10 +44,14 @@ replan_stop() { # 이름 unit phase — 판정·결과·출력·조회가 같고
   done
   ! grep -qv '^test' "$MOCK_LOG" && [ "$(calls "test $2")" = 0 ] || fail "$1: 같은 실패가 모델이나 그 검사를 다시 부름: $(paste -sd'|' "$MOCK_LOG")"
 }
+if smoke_case baseline; then
 final_feature baseline; keep active; exhaust; run; exhausted "TST-007 기준 소진"; baseline_replan "TST-007 기준 소진"
 jq -e '.version == 1' "$DIR/results/03-func/revalidate.json" >/dev/null || fail "TST-007 기준: 영수증이 version 1 이 아님"
 restore active; echo "$BROKEN" | testing 01-keep; run; stopped "TST-007 기준 보존" UNIT_CHECKPOINT_CHAIN_STALE; baseline_replan "TST-007 기준 보존"
 pass "TST-007 기준 런타임: 보존 unit 의 마지막 실패와 소진된 마지막 수리가 replan 만 보이고 적용할 명령 없이 같은 정지를 되풀이"
+smoke_case_done baseline; fi
+
+if smoke_case final; then
 restore blank; final_feature; keep active; exhaust; run; exhausted "TST-007 소진"; replan_stop "TST-007 소진" 03-func final-late
 pass "TST-007: 03·04 의 마지막 수리는 한 번씩, 다시 깨진 03 은 REPLAN_REQUIRED 로 DONE 을 막고 추가 호출 없음"
 restore active; echo "$BROKEN" | testing 01-keep; run; replan_stop "TST-007 보존" 01-keep final-preserve

@@ -5,21 +5,34 @@
 #   guards    TST-011. 기록 없이 멈추는 가드(활성 기록·승인 입력·소스·링크로 바뀐 판정 경로)를 조회가 실행과 같은 판정으로 먼저 보인다
 #   release   TST-010. 해제 → 계약 변경 → 의무 unit 재검증, 해제 두 번의 의무, 해제 도중 종료
 # =============================================================
-# smoke-shards: journal | guards | release
+# smoke-shards: journal-a | journal-b | journal-stops | guards | release
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-replan-fixture.sh"
 
-if smoke_case journal; then
+# journal 은 세 묶음으로 돈다(한 묶음의 CPU 시간을 한도 안에 두려는 것) — 준비는 셋이 같고, 강제 종료 지점 아홉은 앞 다섯·뒤 넷으로 나눈다
+if smoke_case journal-a || smoke_case journal-b || smoke_case journal-stops; then
 feature; preserve_failure; preview "TST-009"; keep ready; before="$(records "$KID")"
-for step in VERIFIED before-SEALED SEALED before-PREDECESSOR_MARKED PREDECESSOR_MARKED before-POINTER_SWITCHED POINTER_SWITCHED before-TOKEN_CONSUMED TOKEN_CONSUMED; do
-  restore ready; printf '%s\n' "$NEXT" > "$RTOKEN"; FEATURE_CHAIN_RECOVERY_FAULT="supersede-$step" run
-  [ "$RC" = 97 ] && [ -z "$(models)" ] || fail "TST-009 $step: 그 단계에서 끝나지 않음($RC·$(reason)) $(models)"
-  case "$step" in VERIFIED|*SEALED|*PREDECESSOR_MARKED) want="$KID";; *) want="$NEXT";; esac
-  [ "$(active)" = "$want" ] && [ "$(records "$KID")" = "$before" ] || fail "TST-009 $step: 활성 세대가 하나가 아니거나 이전 기록이 바뀜: $(active)"
-  if [ "$step" != TOKEN_CONSUMED ]; then query | jq -e --arg n "$NEXT" '.verdict == "RECOVERY_ACTIVE" and (.chain_recovery | .state == "SUPERSEDING" and .plan_id == $n and .next_command != null and .condition != null)' >/dev/null || fail "TST-009 $step 조회: $(query)"; fi
-  run; [ "$RC" = 0 ] && [ "$(models)" = 'worker 01-keep|reviewer|full-test' ] && [ "$(records "$KID")" = "$before" ] && [ ! -e "$RTOKEN" ] && [ "$(cat "$AW/recovery/approved/$NEXT/consumed.token")" = "$NEXT" ] \
-    && [ "$(jq -r '.steps | join(" ")' "$AW/recovery/supersede/$NEXT/journal.json")" = "VERIFIED SEALED PREDECESSOR_MARKED POINTER_SWITCHED TOKEN_CONSUMED" ] || fail "TST-009 $step 재개: $RC·$(reason) $(models)"
-done
-pass "TST-009: 교체 단계 아홉 지점의 강제 종료 — 활성 세대는 언제나 하나, 다음 실행이 같은 기록으로 끝내고 워커는 한 번"
+fi
+journal_steps() { # 단계… — 그 단계에서 강제 종료한 뒤 같은 기록으로 재개한다
+  local step want
+  for step in "$@"; do
+    restore ready; printf '%s\n' "$NEXT" > "$RTOKEN"; FEATURE_CHAIN_RECOVERY_FAULT="supersede-$step" run
+    [ "$RC" = 97 ] && [ -z "$(models)" ] || fail "TST-009 $step: 그 단계에서 끝나지 않음($RC·$(reason)) $(models)"
+    case "$step" in VERIFIED|*SEALED|*PREDECESSOR_MARKED) want="$KID";; *) want="$NEXT";; esac
+    [ "$(active)" = "$want" ] && [ "$(records "$KID")" = "$before" ] || fail "TST-009 $step: 활성 세대가 하나가 아니거나 이전 기록이 바뀜: $(active)"
+    if [ "$step" != TOKEN_CONSUMED ]; then query | jq -e --arg n "$NEXT" '.verdict == "RECOVERY_ACTIVE" and (.chain_recovery | .state == "SUPERSEDING" and .plan_id == $n and .next_command != null and .condition != null)' >/dev/null || fail "TST-009 $step 조회: $(query)"; fi
+    run; [ "$RC" = 0 ] && [ "$(models)" = 'worker 01-keep|reviewer|full-test' ] && [ "$(records "$KID")" = "$before" ] && [ ! -e "$RTOKEN" ] && [ "$(cat "$AW/recovery/approved/$NEXT/consumed.token")" = "$NEXT" ] \
+      && [ "$(jq -r '.steps | join(" ")' "$AW/recovery/supersede/$NEXT/journal.json")" = "VERIFIED SEALED PREDECESSOR_MARKED POINTER_SWITCHED TOKEN_CONSUMED" ] || fail "TST-009 $step 재개: $RC·$(reason) $(models)"
+  done
+}
+if smoke_case journal-a; then
+journal_steps VERIFIED before-SEALED SEALED before-PREDECESSOR_MARKED PREDECESSOR_MARKED
+pass "TST-009: 교체 단계 앞 다섯 지점의 강제 종료 — 활성 세대는 언제나 하나, 다음 실행이 같은 기록으로 끝내고 워커는 한 번"
+smoke_case_done journal-a; fi
+if smoke_case journal-b; then
+journal_steps before-POINTER_SWITCHED POINTER_SWITCHED before-TOKEN_CONSUMED TOKEN_CONSUMED
+pass "TST-009: 교체 단계 뒤 네 지점의 강제 종료 — 활성 세대는 언제나 하나, 다음 실행이 같은 기록으로 끝내고 워커는 한 번"
+smoke_case_done journal-b; fi
+if smoke_case journal-stops; then
 # 소비할 승인이 없으면 교체는 끝나지 않는다 — 포인터를 옮기기 전에 죽었든 옮긴 뒤에 죽었든 같다
 for step in before-POINTER_SWITCHED POINTER_SWITCHED; do
   restore ready; printf '%s\n' "$NEXT" > "$RTOKEN"; FEATURE_CHAIN_RECOVERY_FAULT="supersede-$step" run; [ "$RC" = 97 ] || fail "TST-009 $step 준비: $RC"
@@ -49,7 +62,7 @@ for marker in started finished superseded.json; do
   [ "$(active)" = "$KID" ] && [ "$(cat "$AW/recovery/approved/$NEXT/$marker")" = '{}' ] && [ -f "$RTOKEN" ] || fail "TST-009: $marker 가 있는 후속을 채택하거나 고침"
 done
 pass "TST-009: SEALED 기록 전에는 소스가 승인한 계획과 같고 표식 없는 봉인만 채택하며, 아니면 아무것도 바꾸지 않고 멈춘다"
-smoke_case_done journal; fi
+smoke_case_done journal-stops; fi
 
 if smoke_case guards; then
 feature; keep activated; mkdir -p "$TMP/elsewhere"

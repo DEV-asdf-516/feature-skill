@@ -8,7 +8,8 @@
 #   바꾼 것을 되돌린 뒤 다시 복구하면 끝나야 한다. 보관은 끝난 직후 복원이 보관 전 바이트를 그대로 돌려줘야 한다.
 #   판정은 구현의 대조 방식을 따라 하지 않는다: 기록 파일은 줄·객체 단위로 온전한지 보고(grep 으로 ID 만 찾지 않는다), 기록의 MISSING 은 그 경로에 파일이 없다는 뜻으로 본다.
 #   러너가 각 트랜잭션을 별도 묶음으로 돌린다. 직접 호출의 ONLY 필터도 유지한다.
-# smoke-shards: hold | restore | apply | rollback | ledger-lf
+#   행렬은 픽스처 목록(적용 완료는 중단 지점까지)을 나눠 묶음 둘이나 셋으로 돈다(-a·-b·-c) — 한 묶음의 CPU 시간을 한도 안에 두려는 것이고 칸의 합집합은 그대로다.
+# smoke-shards: hold-a | hold-b | restore-a | restore-b | restore-c | apply-a | apply-b | apply-c | rollback-a | rollback-b | ledger-lf
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -58,6 +59,13 @@ cc() { # 함수 [인자…] — $P 에서 모듈만 불러 한 함수를 돈다.
 }
 cc true || fail "모듈을 불러오지 못함: $(cat "$TMP/cc.out")"
 want() { smoke_case "$1" && { [ -n "${SMOKE_CASES:-}" ] || [ -z "${ONLY:-}" ] || [ "$ONLY" = "$1" ]; }; }
+parts() { # 묶음-이름 "a 의 목록…" "b 의 목록…" ["c 의 목록…"] → 이 실행이 맡은 목록
+  local name="$1" out="" s; shift
+  for s in a b c; do [ "$#" -gt 0 ] || break; ! want "$name-$s" || out="$out $1"; shift; done
+  printf '%s' "$out"
+}
+parts_wanted() { want "$1-a" || want "$1-b" || { [ "${2:-2}" = 3 ] && want "$1-c"; }; } # 묶음-이름 [몫 수]
+parts_done() { local s; for s in a b c; do ! smoke_case "$1-$s" || ! want "$1-$s" || smoke_case_done "$1-$s"; done; }
 
 # ---------- 픽스처 ----------
 JL() { local i; for i in $(seq "$1" "$2"); do printf '{"type":"USER_DECISION","id":"UD-%03d","scope":"impl","question":"Q%d?","answer":"yes"}\n' "$i" "$i"; done; }
@@ -270,10 +278,10 @@ done_hold() {
 HOLD_MUTS="none journal:del journal:tamper journal:append draft:del draft:tamper draft:new base:del base:tamper base:new state:ledger held-tail:del held-tail:tamper
   held-draft:del held-draft:tamper held-base:del held-base:tamper base+held-base:del journal+held-tail:del refault:after-hold-draft refault:after-hold-base
   rec:trail io:awk:decisions.jsonl io:tail:decisions.jsonl io:mv:contract-draft io:final"
-if want hold; then
+if parts_wanted hold; then
   for s in draft decisions both nojournal nobase; do mk_hold "$s"; done
   START=contract_change_hold; RECOVER=contract_change_hold_recover; TARGET=target_hold
-  matrix hold "hold-draft hold-decisions hold-both hold-nojournal hold-nobase" "after-hold-record after-hold-truncate after-hold-draft after-hold-base" "$HOLD_MUTS"
+  matrix hold "$(parts hold "hold-draft hold-decisions hold-both" "hold-nojournal hold-nobase")" "after-hold-record after-hold-truncate after-hold-draft after-hold-base" "$HOLD_MUTS"
   pass "보관: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 바로 복원이 보관 전 바이트 그대로, 남겼으면 멈춤이고 되돌리면 마친다"
   # 초안 없이 남은 기준 sha 는 옮길 단위가 아니다 — 보관을 시작하면 끝낼 수 없으니 아무것도 바꾸지 않고 거부한다
   use hold-decisions; printf '%s\n' "$C0SHA" > "$AW/contract-draft.base"; PRE="$(pre_bytes)"
@@ -281,7 +289,7 @@ if want hold; then
   [ "$rc" = 1 ] && grep -q '기준 sha' "$CC_DETAIL" && [ ! -e "$AW/contract-change/hold.json" ] && [ ! -d "$AW/contract-change/held" ] && [ "$(pre_bytes)" = "$PRE" ] \
     || fail "보관: 초안 없는 기준 sha 를 거부하지 않았거나 무언가 바꿨다(반환 $rc) $(cat "$CC_DETAIL")"
   pass "보관: 초안 없는 기준 sha 는 아무것도 바꾸지 않고 거부"
-  smoke_case_done hold
+  parts_done hold
 fi
 
 # ---------- 복원(RESTORE) ----------
@@ -308,13 +316,13 @@ done_restore() {
 RESTORE_MUTS="none journal:del journal:tamper journal:append draft:del draft:tamper draft:new base:del base:tamper base:new state:ledger held-tail:del held-tail:tamper
   held-draft:del held-draft:tamper held-base:del held-base:tamper refault:after-restore-base refault:after-restore-marked
   rec:trail held-rec:trail marked:trail io:cat:decisions.jsonl io:cp:decisions.jsonl io:cat:decisions.tail.jsonl io:mv:contract-draft io:final"
-if want restore; then
+if parts_wanted restore 3; then
   CELLS=0; STOPS=0
   for s in draft decisions both nojournal nobase; do [ -d "$FIX/hold-$s" ] || mk_hold "$s"; done
   START="contract_change_restore @HELD"; RECOVER=contract_change_restore_recover; TARGET=target_restore
-  matrix restore "hold-draft hold-decisions hold-both hold-nojournal hold-nobase" "after-restore-record after-restore-journal after-restore-draft after-restore-base after-restore-marked" "$RESTORE_MUTS"
+  matrix restore "$(parts restore "hold-draft hold-decisions" "hold-both hold-nojournal" "hold-nobase")" "after-restore-record after-restore-journal after-restore-draft after-restore-base after-restore-marked" "$RESTORE_MUTS"
   pass "복원: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 원장·초안·기준 sha 가 보관 전 그대로, 남겼으면 멈춤이고 되돌리면 마친다"
-  smoke_case_done restore
+  parts_done restore
 fi
 
 # ---------- 적용 완료(APPLY, 커밋 뒤 남은 단계) ----------
@@ -412,11 +420,13 @@ pointer_case() { # 픽스처 트랜잭션 copy|trail — pending 이 같은 ID �
   [ "$rc" = 0 ] && [ ! -e "$t" ] || fail "$fx: 포인터($how)를 되돌린 뒤 마치지 못함(반환 $rc) $(cat "$CC_DETAIL")"
   BAD=""; done_"$txn" "$fx"; [ -z "$BAD" ] || fail "$fx: 포인터($how)를 되돌린 뒤 완료 증거가 다르다 —$BAD"
 }
-if want apply; then
+if parts_wanted apply 3; then
   CELLS=0; STOPS=0
   for s in full min; do mk_txn apply "$s"; done
   START=contract_change_finish; RECOVER=contract_change_recover; TARGET=target_apply
-  matrix apply "apply-full apply-min" "start after-relock after-abandon-state after-gap-supersede after-applied-record after-done" "$APPLY_MUTS"
+  ! want apply-a || matrix apply "apply-full" "start after-relock after-abandon-state" "$APPLY_MUTS"
+  ! want apply-b || matrix apply "apply-full" "after-gap-supersede after-applied-record after-done" "$APPLY_MUTS"
+  ! want apply-c || matrix apply "apply-min" "start after-relock after-abandon-state after-gap-supersede after-applied-record after-done" "$APPLY_MUTS"
   pass "적용 완료: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 승인 계획·정본·ledger·요청 종결·재확정·lock·입력 사본·DOC_GAP 이 전부 맞고, 남겼으면 멈춤이고 되돌리면 마친다"
   # ledger 커밋이 쓰는 공용 state 쓰기: 있는 state 를 읽다 실패하면 기본값(ledger 0줄)으로 덮지 않고 실패한다
   use apply-full; s0="$(fsha "$AW/contract-state.json")"
@@ -453,7 +463,7 @@ if want apply; then
   use apply-min; ab_of "$(fx apply-min .plan_id)" "$C1SHA"; rc=$?
   [ "$rc" = 0 ] && [ "$(jq -cS . "$TMP/cc.out")" = '{"lines":0,"sha256":"MISSING"}' ] || fail "적용 전 이력: 이력 없음을 0줄로 확정하지 못함(반환 $rc)"
   pass "적용 전 이력: 정상은 사본의 줄 수·지문, 읽기 실패는 오류, 끊긴 줄·이 계획의 줄·파일 아님은 거부(이력 불변)"
-  smoke_case_done apply
+  parts_done apply
 fi
 
 # ---------- 되돌림(ROLLBACK, 커밋 전 중단의 복구) ----------
@@ -498,11 +508,11 @@ done_rollback() {
 }
 RB_MUTS="none txn:trail snapdraft:new request:bogus request:orphan request:trail pointer:trail io:mv:contract-draft io:mv:txn-input pointer:del request:held request:del snapdraft:del snapbase:del draft:del draft:tamper draft:new inpbase:del canonical:tamper state:ledger journal:del journal:tamper
   refault:after-rollback-request refault:after-rollback-draft refault:after-rollback-input io:final"
-if want rollback; then
+if parts_wanted rollback; then
   CELLS=0; STOPS=0
   for s in full nobase decisions noreq swapped; do mk_txn rb "$s"; done
   START=contract_change_recover; RECOVER=contract_change_recover; TARGET=target_rollback
-  matrix rollback "rb-full rb-nobase rb-decisions rb-noreq rb-swapped" "start after-rollback-request after-rollback-draft after-rollback-input" "$RB_MUTS"
+  matrix rollback "$(parts rollback "rb-full rb-nobase rb-decisions" "rb-noreq rb-swapped")" "start after-rollback-request after-rollback-draft after-rollback-input" "$RB_MUTS"
   pass "되돌림: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 적용 전 정본·ledger·요청·초안과 기준 sha 가 일관되고, 남겼으면 멈춤이고 되돌리면 마친다(이중 중단 포함)"
   for chg in 'del(.request_id, .request_path)' '.request_id = null | .request_path = null' '.request_path += ".copy"' 'del(.input_dir)' '.relock = true'; do
     marker_case rb-full rollback "$chg"
@@ -510,7 +520,7 @@ if want rollback; then
   pass "되돌림: 기록의 조치가 승인 계획과 다르면 아무것도 바꾸지 않고 멈추고(보류한 요청을 놓치지 않는다), 되돌리면 마친다"
   for how in copy trail; do pointer_case rb-full rollback "$how"; done
   pass "되돌림: pending 이 같은 ID 의 다른 파일을 가리키거나 뒤에 쓰레기가 붙으면 요청·사본·pending 을 바꾸지 않고 멈추고, 포인터를 되돌리면 마친다"
-  smoke_case_done rollback
+  parts_done rollback
 fi
 # 마지막 LF까지 원본 바이트로 대조한다. 재시도는 원본 한 바이트를 복구한 뒤에만 성공해야 한다.
 if want ledger-lf; then
