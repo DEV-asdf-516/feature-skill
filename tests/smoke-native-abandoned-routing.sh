@@ -8,6 +8,7 @@ source "$ROOT/tests/runtime-fixture.sh"
 source "$ROOT/tests/shared-layout-fixture.sh"
 source "$ROOT/tests/contract-fixture.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/smoke-abandoned-route-XXXXXX")" || exit 1
+T="$(cd "$T" && pwd -P)" || exit 1   # 훅이 남기는 경로는 해석된 형태다 — TMPDIR 의 심볼릭 링크·끝 슬래시와 비교가 어긋나지 않게 한다
 trap 'shared_layout_remove "$T"' EXIT
 fail() { echo "[SMOKE FAIL] $*" >&2; for f in "$T/out" "$T/run.log"; do [ ! -f "$f" ] || tail -10 "$f" >&2; done; [ ! -f "${ROUTE_MARKS:-}" ] || cat "$ROUTE_MARKS" >&2; [ ! -f "${ND:-}/hook-trace.jsonl" ] || tail -2 "$ND/hook-trace.jsonl" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
