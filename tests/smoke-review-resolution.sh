@@ -23,6 +23,8 @@
 #   15. 미승인 반영 충돌(goal 71 R43): 계획에 충돌 경로, 지정 없는 반영·잘못된 지정 거부, --resolve-conflict <경로>=feature|source 로 만든 결과 tree 를 --accept-merge 로 결정한 뒤에만 반영
 #   16. 확정 전 수용(검사 실패)에서 --new-review-attempt → 수용을 닫고 새 리뷰 / 원본이 그대로면 --accept-merge 없이 반영(SAME_AS_VERIFIED_TREE)
 # 계약 fixture: unit 01-intake(IMP-001, src/u01.txt) · 02-store(IMP-002, src/u02.txt) — tests/contract-fixture.sh
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: fix | decide | gates | accept
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -166,6 +168,7 @@ EOF
 chmod +x "$TMP/bin/mock-cli"; cp "$TMP/bin/mock-cli" "$TMP/bin/claude"; cp "$TMP/bin/mock-cli" "$TMP/bin/codex"
 
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 FID=smoke-review-resolution
 export CONTRACT_FEATURE_ID="$FID"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "test-$1" >> "$MOCK_LOG"' > "$TMP/bin/test-unit"; chmod +x "$TMP/bin/test-unit"
@@ -220,6 +223,20 @@ to_deadlock() {
   [ "$(calls)" = "$DEADLOCK_RUN" ] || fail "$1: 교착까지의 호출 불일치: $(calls)"
 }
 
+# 여러 묶음이 쓰는 도우미 — 묶음 밖에 둔다
+snap() { cat .agent-work/review-escalation-resume.json .agent-work/review-impl.json .agent-work/consensus-*.json; [ ! -f .agent-work/review-resolutions.jsonl ] || cat .agent-work/review-resolutions.jsonl; }
+invalid() { # label file expected-substring
+  rc="$(run_runner --review-resolution "$2")"
+  [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_RESOLUTION_INVALID ] || { tail -5 "$TMP/run.log"; fail "3($1): REVIEW_RESOLUTION_INVALID 기대, 실제 $rc/$(reason)"; }
+  jq -r '.detail' .agent-work/run-state.json | grep -qF -- "$3" || fail "3($1): 진단에 '$3' 없음: $(jq -r .detail .agent-work/run-state.json)"
+  no_models "3($1)"
+  [ "$(snap | shasum -a 256)" = "$S0" ] || fail "3($1): 대기 기록·체크포인트·원장이 바뀜"
+}
+cfg_set() { sed -i.bak "s|^$1=.*|$1=\"$2\"|" "$CFG" && rm -f "$CFG.bak"; }
+
+cp "$CFG" "$TMP/cfg.orig"   # 사례가 바꾸기 전의 설정 — 여러 묶음이 이것으로 되돌린다
+
+if smoke_case fix; then
 # ===== 사례 1: 결함 재현 + 새 FIX 경로 =====
 to_deadlock 1
 jq -e '.version==2 and .next_step=="WAITING_USER" and .reason=="DEADLOCK" and .attempt==1 and .round==2 and ([.issues[].id]==["R-01","R-02"])
@@ -282,16 +299,8 @@ pass "1: 결함 재현(옛 경로 = impl 지문·영향 확정) / 새 FIX 경로
 
 # ===== 사례 3: 응답 검증 (모델 0회, 대기·체크포인트·원장 불변) =====
 to_deadlock 3
-snap() { cat .agent-work/review-escalation-resume.json .agent-work/review-impl.json .agent-work/consensus-*.json; [ ! -f .agent-work/review-resolutions.jsonl ] || cat .agent-work/review-resolutions.jsonl; }
 S0="$(snap | shasum -a 256)"
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_ESCALATION ] || fail "3: 답 없는 재실행 ($rc/$(reason))"; no_models "3(무응답)"
-invalid() { # label file expected-substring
-  rc="$(run_runner --review-resolution "$2")"
-  [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_RESOLUTION_INVALID ] || { tail -5 "$TMP/run.log"; fail "3($1): REVIEW_RESOLUTION_INVALID 기대, 실제 $rc/$(reason)"; }
-  jq -r '.detail' .agent-work/run-state.json | grep -qF -- "$3" || fail "3($1): 진단에 '$3' 없음: $(jq -r .detail .agent-work/run-state.json)"
-  no_models "3($1)"
-  [ "$(snap | shasum -a 256)" = "$S0" ] || fail "3($1): 대기 기록·체크포인트·원장이 바뀜"
-}
 cp .agent-work/review-resolution.template.json "$TMP/t.json"
 invalid placeholder "$TMP/t.json" 'action 은 FIX|DISPUTE|CONTRACT_CHANGE|STOP|ACCEPT_CURRENT 중 하나'
 answer_file "$TMP/b.json" R-01=FIX R-02=FIX
@@ -397,7 +406,9 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "5: 원장 복구 뒤 DONE 기대 ($rc/$(status)/$(reason))"; }
 [ "$(calls)" = "reviewer r2 ctx=1|full-test|full-lint" ] || fail "5: 복구 뒤 호출 불일치(수정 결과는 리뷰어가 본다): $(calls)"
 pass "5: source·리뷰 변조 거부, 수용 직후 중단 뒤 STALE, 같은 답 멱등, 수정자 실패 뒤 같은 attempt(재소비 없음), 수정자의 원장 변조 → TAMPERED"
+smoke_case_done fix; fi
 
+if smoke_case decide; then
 # ===== 사례 2: 복수 결정 =====
 # DISPUTE 만 → 수정자 0회, 리뷰어가 근거를 받는다 → 독립 재판정이 이의를 기각(같은 이슈) → 새 에스컬레이션 ID → 이전 답 재전송 거부 → FIX+DISPUTE → 수정자는 FIX 만
 to_deadlock 2
@@ -463,8 +474,6 @@ rc="$(run_runner --new-review-attempt)"
 [ "$rc" -eq 0 ] && [ "$(calls)" = "reviewer r1 ctx=0|full-test|full-lint" ] && [ "$(esc .next_step)" = SUPERSEDED ] || { tail -20 "$TMP/run.log"; fail "4b: --new-review-attempt 가 새 Round 1 리뷰로 가지 않음 ($rc, $(calls))"; }
 pass "4: 대기 중 계약 결정 추가 → FIX 사전 차단·안내, CONTRACT_CHANGE → 기존 영향 확정 경로, 계약 그대로면 0회 대기, --new-review-attempt 로 명시적 새 리뷰"
 
-cp "$CFG" "$TMP/cfg.orig"
-cfg_set() { sed -i.bak "s|^$1=.*|$1=\"$2\"|" "$CFG" && rm -f "$CFG.bak"; }
 A2=.agent-work/reviews/impl-attempt-02
 
 # ===== 사례 7: 수정자 중단 복구·리뷰 입력 지문 =====
@@ -519,7 +528,9 @@ grep -q 'USER REVIEW DECISION — source of this attempt' "$P" && ! grep -q 'FIX
 [ "$(wc -l < .agent-work/review-resolutions.jsonl | tr -d ' ')" = 1 ] || fail "9: 결정이 다시 소비됨"
 cp "$TMP/cfg.orig" "$CFG"
 pass "9: 연결 attempt 복수 라운드 — 라운드별 수정자 기록 분리, 결정 직후 문구는 round 2 에만, 결정 1회 소비"
+smoke_case_done decide; fi
 
+if smoke_case gates; then
 # ===== 사례 10: FAST_CHECK·UNIT_CHECK 게이트 연계 =====
 printf '%s\n' '#!/usr/bin/env bash' 'echo "fast-check" >> "$MOCK_LOG"' \
   'if [ -f "$MOCK_STATE/fast-fail" ]; then mv "$MOCK_STATE/fast-fail" "$MOCK_STATE/fast-fail.used"; echo "RULE-1 src/u01.txt:L1 위반"; exit 1; fi' 'exit 0' > "$TMP/bin/fast-check"
@@ -612,7 +623,9 @@ rc="$(run_runner --review-resolution "$TMP/r12.json")"
 jq -s -e '[.[] | select(.type=="DISPOSITION" and .attempt=="2")] | length == 0' .agent-work/decisions.jsonl >/dev/null || fail "12: 정본을 변조한 수정자 호출의 판정이 원장에 붙음"
 for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "12: .agent-work/$f.md 가 생김"; done
 pass "12: 수정자가 계약 정본을 고치면 G3 CONTRACT_TAMPERED(원복 없음, 판정 미반영)"
+smoke_case_done gates; fi
 
+if smoke_case accept; then
 # ===== 사례 13(goal 71 R38·R39·R40): ACCEPT_CURRENT — 리뷰 승인 없이 지금 코드를 수용(DONE 아님), 모델 없는 최종 검사, 종료 뒤 재호출 0 =====
 to_deadlock 13
 S13="$(snap | shasum -a 256)"
@@ -831,5 +844,6 @@ rc="$(run_runner --feature "$F16" --apply-unapproved)"
   && [ "$(src14)" = "$(jq -r .feature_tree "$rec16")" ] && [ "$(raw14)" = "$IDX16" ] || { cat "$TMP/run.log"; fail "16(b): 원본이 그대로인 기본 반영이 SAME_AS_VERIFIED_TREE 로 끝나지 않음 ($rc)"; }
 no_models "16(b)"
 pass "16: 확정 전 수용에서 --new-review-attempt 는 수용을 닫고 새 리뷰로(SUPERSEDED←ACCEPTED, 승인 뒤 DONE) / 원본이 그대로면 --accept-merge 없이 반영(SAME_AS_VERIFIED_TREE, index 불변, 모델 0회)"
+smoke_case_done accept; fi
 
 echo "[SMOKE PASS] smoke-review-resolution 전부 통과"

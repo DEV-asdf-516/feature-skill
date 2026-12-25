@@ -37,6 +37,8 @@
 #      어느 경우에도 세션은 그대로 resume(재전달 때문에 fresh 세션을 만들지 않음), 규칙 변경은 기존 게이트대로 멈춘다
 #   D2. 앞 unit(02) 이 무효화됐는데 뒤 unit(03) 완료 체크포인트가 있으면 UNIT_CHECKPOINT_CHAIN_STALE (워커 0회, 원복 없음);
 #       사용자가 02 의 before.tree 로 되돌리고 03 체크포인트를 치우면 02→03 순서로 다시 돈다
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: units | fix | session
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -62,6 +64,7 @@ git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baselin
 mkdir -p .agent-work/reviews
 # 계약 정본: 공용 fixture 의 3-unit IMPL 계약(01·02 가 src/shared.txt 를 공유, 02 는 src/gen/ 아래 새 파일). projection(feature-scope.json·implementation-units.json)은 러너가 만든다
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 FID=smoke-units
 printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
 export CONTRACT_FEATURE_ID="$FID"
@@ -247,6 +250,21 @@ snap_restore() {
     || fail "스냅숏 복원 실패: $1"
 }
 
+# 여러 묶음이 쓰는 도우미 — 묶음 밖에 둔다
+ctx_body() { sed '1d;$d' "$1"; }   # [IMPLEMENTATION CONTEXT] 블록 안쪽
+ctx_after_delta() { # base-facts-json ctx-file → 전문 블록이면 그 facts, 변화분 블록이면 base 에 updates(remove → upsert, 같은 키 제자리 교체)를 적용한 facts. 둘 다 아니면 빈 출력
+  if ! ctx_body "$2" | head -1 | grep -q '^\[CONTEXT DELTA\] '; then
+    ctx_body "$2" | jq -Sc 'select(has("completed_units")) | .facts' 2>/dev/null
+    return 0
+  fi
+  ctx_body "$2" | tail -1 | jq -Sc --argjson base "$1" '
+    reduce .[] as $unit ($base; reduce $unit.updates[] as $u (.;
+      reduce ($u.remove // [])[] as $r (.; map(select((.kind == $r.kind and .subject == $r.subject) | not)))
+      | reduce ($u.upsert // [])[] as $f (.; {kind:$f.kind, subject:$f.subject, note:$f.note, source_unit:$unit.unit_id} as $n
+          | if any(.[]; .kind == $f.kind and .subject == $f.subject) then map(if .kind == $f.kind and .subject == $f.subject then $n else . end) else . + [$n] end)))'
+}
+
+if smoke_case units; then
 # ===== 사례 A/B/G/J: 정상 경로 — 01→02→03 직렬, 겹침 없음, unit 마다 worker → targeted test 만, 이후 final review → verify → DONE =====
 reset_tree; touch "$MOCK_STATE/concurrency-probe"
 rc="$(run_runner)"
@@ -277,18 +295,6 @@ CTX=.agent-work/implementation-context.json
 sed '1d;$d' "$MOCK_STATE/ctx-worker-01.txt" | jq -e '.facts == [] and .completed_units == []' >/dev/null 2>&1 || fail "X-A: Unit 01 워커는 빈 context 를 받아야 함: $(cat "$MOCK_STATE/ctx-worker-01.txt")"
 # 같은 러너 실행의 unit 02·03 은 문맥 변화분(delta)이 전문보다 작을 때만 delta 를, 아니면 전문을 받는다(이 fixture 의 작은 문맥은 전문) —
 # 워커가 가진 문맥 = 전문이면 그 facts, delta 면 직전 unit 프롬프트의 문맥(base)에 변화분 updates 를 순서대로 적용한 결과로 검사한다
-ctx_body() { sed '1d;$d' "$1"; }   # [IMPLEMENTATION CONTEXT] 블록 안쪽
-ctx_after_delta() { # base-facts-json ctx-file → 전문 블록이면 그 facts, 변화분 블록이면 base 에 updates(remove → upsert, 같은 키 제자리 교체)를 적용한 facts. 둘 다 아니면 빈 출력
-  if ! ctx_body "$2" | head -1 | grep -q '^\[CONTEXT DELTA\] '; then
-    ctx_body "$2" | jq -Sc 'select(has("completed_units")) | .facts' 2>/dev/null
-    return 0
-  fi
-  ctx_body "$2" | tail -1 | jq -Sc --argjson base "$1" '
-    reduce .[] as $unit ($base; reduce $unit.updates[] as $u (.;
-      reduce ($u.remove // [])[] as $r (.; map(select((.kind == $r.kind and .subject == $r.subject) | not)))
-      | reduce ($u.upsert // [])[] as $f (.; {kind:$f.kind, subject:$f.subject, note:$f.note, source_unit:$unit.unit_id} as $n
-          | if any(.[]; .kind == $f.kind and .subject == $f.subject) then map(if .kind == $f.kind and .subject == $f.subject then $n else . end) else . + [$n] end)))'
-}
 x02="$(ctx_after_delta "$(ctx_body "$MOCK_STATE/ctx-worker-01.txt" | jq -c '.facts')" "$MOCK_STATE/ctx-worker-02.txt")"
 [ -n "$x02" ] && jq -e 'any(.[]; .note == "01-note") and any(.[]; .subject == "TicketService.assignInitialAgent")' <<<"$x02" >/dev/null || fail "X-A: Unit 02 의 문맥(base + 변화분)에 Unit 01 확정 fact 가 없음: $(cat "$MOCK_STATE/ctx-worker-02.txt")"
 jq -e 'all(.[]; .source_unit == "01-intake")' <<<"$x02" >/dev/null || fail "X-A: 변화분 적용 결과의 fact 에 source_unit 이 없음: $x02"
@@ -424,7 +430,9 @@ rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = SCOPE_VIOLATION ] || fail "F: 전체 범위 밖 변경이 SCOPE_VIOLATION 으로 잡히지 않음 ($rc/$(reason))"
 rm -f "$MOCK_STATE/outside-01"
 pass "F: unit scope 밖 → UNIT_SCOPE_VIOLATION(원복 없음, 다음 unit 미호출) / 전체 범위 밖 → SCOPE_VIOLATION"
+smoke_case_done units; fi
 
+if smoke_case fix; then
 # ===== 사례 I: targeted test 실패 → unit-scoped fix → 재테스트 (리뷰어·수정자 미호출) =====
 reset_tree; touch "$MOCK_STATE/fail-test-01"
 rc="$(run_runner)"
@@ -532,7 +540,9 @@ jq -e '.additionalProperties==false and .properties.version.const==2 and .proper
   and (.properties.units.items.properties|has("references")|not) and (.properties.units.items.properties|has("depends_on")|not) and (.properties.units.items.properties|has("priority")|not)' "$SCHEMA" >/dev/null \
   || fail "S: implementation-units.schema.json 계약 불일치"
 pass "S: projection v2 바이트 일치 / manifest 스키마·중복·순번·금지 필드 검증 / 프롬프트 [UNIT CONTRACT] 1번·[UNIT SCOPE]·references·.md# 없음"
+smoke_case_done fix; fi
 
+if smoke_case session; then
 # ===== 사례 T: 워커는 Feature 당 단일 세션 — Unit 3개에 세션 ID 1개, 01 은 --session-id, 02/03 은 같은 ID 로 --resume =====
 # (라우팅은 WORKER_CLI 로 명시 고정 — 모델 이름 추론에 의존하지 않는다)
 reset_tree
@@ -828,5 +838,6 @@ grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '
   || fail "P-6: unit 03 프롬프트가 문맥 전문이 아님: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
 grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — ' "$TMP/run.log" || fail "P-6: 규칙 전달 로그가 전문(claude CLI 압축 unknown)이 아님"
 pass "P-6: 완료 unit 의 context-updates 가 바뀐 뒤 다음 unit 은 재구성된 문맥 전문(claude CLI — 수용 기록 없음), 규칙 전문"
+smoke_case_done session; fi
 
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"
