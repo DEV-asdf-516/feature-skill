@@ -1629,7 +1629,7 @@ rm -f "$rec_c13" .agent-work/cost-budget-stop.json; reset_native
 SCR=".claude/skills/feature/scripts"
 [ "$(grep -c '^ *cost_budget_admit ' "$SCR/lib/backend/router.sh")" = 2 ] && [ "$(grep -c '^ *cost_budget_admit ' "$SCR/native-agent-bridge.sh")" = 1 ] && [ "$(grep -c '^ *cost_budget_admit ' "$SCR/codex-app-server.sh")" = 1 ] \
   && [ -z "$(grep -rlE '^ *cost_budget_admit ' "$SCR" --include=*.sh | grep -vE 'lib/backend/router.sh|native-agent-bridge.sh|codex-app-server.sh')" ] \
-  && grep -q '44) stop=' "$SCR/feature-run.sh" || fail "C13: 비용 예산 검사 지점이 네 곳이 아니거나 feature-run 이 하위 루프 44 를 올리지 않음"
+  && grep -q '44) stop=' "$SCR/run-control.sh" || fail "C13: 비용 예산 검사 지점이 네 곳이 아니거나 feature-run 이 하위 루프 44 를 올리지 않음"
 pass "C13e. App Server 새 turn 은 직전 기록 보관·invocation 전에 멈춤, 검사 지점은 네 곳뿐(소비·검사·체크포인트·finalize 경로 없음)"
 
 # ================= H1 SubagentHandback 형식 검사(PreToolUse) =================
@@ -1652,7 +1652,7 @@ pass "H1. 판정 역할의 SubagentHandback 은 JSON 객체 하나만 통과, �
 
 # ================= 러너 연결(정적) =================
 RUN=".claude/skills/feature/scripts/feature-run.sh"
-[ "$(grep -c 'native_propagate_rc "\$rc"' "$RUN")" = 3 ] && grep -q "0|2|3|42) ;;" "$RUN" || fail "R24: feature-run 이 하위 루프의 42/43 을 세 stage 모두에서 올리지 않음"
+[ "$(grep -c 'native_propagate_rc "\$rc"' "${RUN%/*}/run-stages.sh")" = 3 ] && grep -q "0|2|3|42) ;;" "${RUN%/*}/run-control.sh" || fail "R24: feature-run 이 하위 루프의 42/43 을 세 stage 모두에서 올리지 않음"
 advisor_usage_cases
 advisor_identity_and_speed_case
 advisor_bound_report_cases

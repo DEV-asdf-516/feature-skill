@@ -423,9 +423,8 @@ jq -e '.sessions[0].session_id == "sess-cont" and .totals.requests == 1' "$TMP/a
 pass "P9: explicit foreign session skipped; transcript aliases, legacy rows, resume, and separate continuation preserved"
 # P10: the real terminal helper collects a late request before publishing the
 # summary file used by Watch, even with no child invocation.
-runner="$SKILL_SRC/scripts/feature-run.sh"
 for fn in report_usage_on_exit post_run_report_ensure report_terminal_usage; do
-  sed -n "/^${fn}() {/,/^}/p" "$runner" >> "$TMP/end-functions.sh"
+  sed -n "/^${fn}() {/,/^}/p" "$SKILL_SRC/scripts/feature-run.sh" "$SKILL_SRC/scripts/run-control.sh" >> "$TMP/end-functions.sh"
 done
 before="$(lib "parent_usage_summary '$WDA' fa" | jq -er '.main_orchestrator.attributed.total_estimated_cost_usd')"
 late="$(asst terminal-late 00:12:00 "$FIXTURE_CALL" "$MIXED")"
@@ -470,7 +469,7 @@ pass "P11: frozen terminal re-open updates reporting without rewriting run-state
 
 # ===== P12~P18. 일반 중단: 러너의 실제 종료 함수가 수집부터 요약 발행까지 한다 — 중단 전에 collect 를 부르지 않는다 =====
 for fn in write_state report_usage_on_exit stop_need_user stop_need_docs stop_native_required env_error on_unexpected_exit; do
-  sed -n "/^${fn}() {/,/^}/p" "$runner"
+  sed -n "/^${fn}() {/,/^}/p" "$SKILL_SRC/scripts/run-control.sh"
 done > "$TMP/stop-functions.sh"
 stop_run() { # worktree 문장 → RC, $TMP/stop.log, $TMP/collects(수집 호출 수) — 러너와 같은 셸 옵션
   RC=0; : > "$TMP/collects"

@@ -636,7 +636,7 @@ bash .claude/skills/feature/scripts/impl-review-loop.sh > "$TMP/run.log" 2>&1; r
 mv "$TMP/fast-check.sh.keep" .claude/skills/feature/scripts/fast-check.sh
 pass "K: scripts/fast-check.sh 누락(혼합 설치) — 러너·리뷰 루프 모두 모델 0회로 중단"
 # 러너·리뷰 루프가 source 하는 하위 모듈(scripts/ 의 source 전용 파일)도 같다 — 하나라도 없으면 모델 호출 전에 멈춘다
-for mod in contract-impact.sh contract-change.sh contract-change-txn.sh check-fix-resume.sh unit-run.sh worker-session.sh check-plan.sh contract-evidence.sh contract-preflight.sh; do
+for mod in run-entry.sh run-control.sh baseline-check.sh run-gates.sh reapprove.sh run-resume.sh run-stages.sh contract-impact.sh contract-change.sh contract-change-txn.sh check-fix-resume.sh unit-run.sh worker-session.sh check-plan.sh contract-evidence.sh contract-preflight.sh; do
   reset_tree
   mv ".claude/skills/feature/scripts/$mod" "$TMP/$mod.keep"
   rc="$(run_runner)"

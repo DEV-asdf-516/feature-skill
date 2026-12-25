@@ -222,8 +222,8 @@ pass "H: 시작 전 실패 → usage 행 없음, 비용 보고는 빈 상태(0�
 # ===== 사례 I (리뷰 3): 명시적 종료 함수를 거치지 않은 예기치 않은 종료에도 비용 보고 1회(EXIT trap), 상태 ENV_ERROR =====
 reset_tree
 cp "$RUN" "$TMP/feature-run.orig"
-sed -i.bak 's|^      notify_feature_done \|\| true |      [ ! -f "$MOCK_STATE/crash" ] \|\| exit 7; notify_feature_done \|\| true |' "$RUN" && rm -f "$RUN.bak"
-grep -q 'MOCK_STATE/crash' "$RUN" || fail "I: 크래시 주입 실패"
+sed -i.bak 's|^      notify_feature_done \|\| true |      [ ! -f "$MOCK_STATE/crash" ] \|\| exit 7; notify_feature_done \|\| true |' "${RUN%/*}/run-stages.sh" && rm -f "${RUN%/*}/run-stages.sh.bak"
+grep -q 'MOCK_STATE/crash' "${RUN%/*}/run-stages.sh" || fail "I: 크래시 주입 실패"
 touch "$MOCK_STATE/crash"
 rc="$(FAKE_STREAM_MODE=one run_runner)"
 [ "$rc" -eq 7 ] && [ "$(status)" = ENV_ERROR ] && grep -q '예기치 않은 종료 (exit 7)' .agent-work/run-state.json || { tail -5 "$TMP/run.log"; fail "I: 예기치 않은 종료가 ENV_ERROR 로 기록되지 않음 ($rc/$(status))"; }

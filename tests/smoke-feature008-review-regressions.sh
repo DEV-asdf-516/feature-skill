@@ -8,10 +8,10 @@ trap 'test -z "$T" || rm -rf "$T"' EXIT
 extract() { awk -v name="$2" 'index($0,name "() {")==1 {p=1} p {print} p && /^}$/ {exit}' "$1"; }
 eval "$(extract "$S/lib/runtime.sh" compute_index_fingerprint)"
 eval "$(extract "$S/lib/runtime.sh" reference_path_inside)"
-eval "$(sed -n '/^BASELINE_ENV_UNSET_ARGS=/p' "$S/feature-run.sh")"
-eval "$(extract "$S/feature-run.sh" baseline_env_fingerprint)"
-eval "$(extract "$S/feature-run.sh" baseline_check_run)"
-eval "$(extract "$S/feature-run.sh" baseline_attribution)"
+eval "$(sed -n '/^BASELINE_ENV_UNSET_ARGS=/p' "$S/baseline-check.sh")"
+eval "$(extract "$S/baseline-check.sh" baseline_env_fingerprint)"
+eval "$(extract "$S/baseline-check.sh" baseline_check_run)"
+eval "$(extract "$S/baseline-check.sh" baseline_attribution)"
 eval "$(extract "$S/unit-run.sh" unit_test_command_require)"
 eval "$(extract "$S/unit-run.sh" unit_reverify_confirmed)"
 eval "$(extract "$S/lib/contract/unit.sh" unit_worker_rerun_owe)"
@@ -37,7 +37,7 @@ check_index() (
   cd "$T"; git init -q; mkdir state1; WORK_DIR="$PWD/state1"
   printf 'old\n' > f; git add f; git -c user.name=t -c user.email=t@example.invalid commit -qm base
   printf 'changed\n' > f
-  BASELINE_RECORD_VERSION="$(sed -n 's/^BASELINE_RECORD_VERSION=//p' "$S/feature-run.sh")"
+  BASELINE_RECORD_VERSION="$(sed -n 's/^BASELINE_RECORD_VERSION=//p' "$S/baseline-check.sh")"
   TEST_CMD='git diff --cached --quiet'; LINT_CMD=true
   baseline_check_run EARLY same-worktree
   git add f
@@ -119,7 +119,7 @@ check_affected_supersedes() (
 )
 check_continuation_env() (
   mkdir "$T/clean-repo"; cd "$T/clean-repo"; git init -q; mkdir state7; WORK_DIR="$PWD/state7"
-  BASELINE_RECORD_VERSION="$(sed -n 's/^BASELINE_RECORD_VERSION=//p' "$S/feature-run.sh")"
+  BASELINE_RECORD_VERSION="$(sed -n 's/^BASELINE_RECORD_VERSION=//p' "$S/baseline-check.sh")"
   export FEATURE_CONTINUATION_PARENT=A FEATURE_CONTINUATION_GENERATION=1
   TEST_CMD='test -z "${FEATURE_CONTINUATION_PARENT+x}" && test -z "${FEATURE_CONTINUATION_GENERATION+x}"'
   LINT_CMD=true
@@ -170,7 +170,7 @@ check_ignored_exec_bit() (
   mkdir "$T/state11" && cd "$T/state11" && git init -q
   printf 'helper\n' > .gitignore; printf '#!/bin/sh\nexit 0\n' > helper; chmod a+x helper
   WORK_DIR=.agent-work; mkdir -p "$WORK_DIR/baseline-check"
-  eval "$(extract "$S/feature-run.sh" baseline_ignored_digest)"
+  eval "$(extract "$S/baseline-check.sh" baseline_ignored_digest)"
   local executable plain
   executable="$(baseline_ignored_digest)" || return 1
   chmod a-x helper
@@ -179,8 +179,8 @@ check_ignored_exec_bit() (
 )
 check_baseline_notice_shape() (
   WORK_DIR="$T/state12"; mkdir "$WORK_DIR"; BASELINE_NOTICE="$WORK_DIR/baseline-notice.json"
-  eval "$(sed -n '/^BASELINE_RECORD_VERSION=/p' "$S/feature-run.sh")"
-  eval "$(extract "$S/feature-run.sh" baseline_notice_write)"
+  eval "$(sed -n '/^BASELINE_RECORD_VERSION=/p' "$S/baseline-check.sh")"
+  eval "$(extract "$S/baseline-check.sh" baseline_notice_write)"
   TEST_CMD=test-cmd; LINT_CMD=lint-cmd
   local configured commands
   for configured in 0 1; do
@@ -209,7 +209,7 @@ check_baseline_notice_shape() (
 check_usage_observed_counts() (
   WORK_DIR="$T/state13"; mkdir "$WORK_DIR"
   source "$S/lib/telemetry.sh"
-  eval "$(extract "$S/feature-run.sh" report_usage_on_exit)"
+  eval "$(extract "$S/run-control.sh" report_usage_on_exit)"
   usage_cost_report_line() { :; }
   summary() { report_usage_on_exit && jq -c "$1" "$WORK_DIR/usage-summary.json"; }
   # A reported 0 dollars is an observed amount
@@ -229,7 +229,7 @@ check_usage_observed_counts() (
 )
 check_write_state_large_history() (
   STATE="$T/state-large/run-state.json"; mkdir -p "$(dirname "$STATE")"
-  eval "$(extract "$S/feature-run.sh" write_state)"
+  eval "$(extract "$S/run-control.sh" write_state)"
   RUN_STATE_LOADED=1; STATE_WRITES_FROZEN=0
   local plan; plan="$(printf 'a%.0s' $(seq 64))"
   # 계획이 실린 멈춤 항목 420개 — 명령행 인자 한도(128KiB)를 넘는 history 에서도 상태 전이가 저장된다
