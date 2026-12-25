@@ -420,6 +420,13 @@ smoke smoke-pass.sh "$PASS_BODY"
   && ! grep -q '진행' "$CASE/out.txt" && ! grep -q '진행' "$(sed -n 's/.*로그: //p' "$CASE/out.txt" | head -1)/summary.txt" \
   && ok "21: 진행은 stderr 에만, 실행 중 작업과 마지막 통과 기록" || fail "21: 진행 출력 — exit $RC — $(cat "$CASE/err.txt") // $(cat "$CASE/out.txt")"
 
+# ---- 44. 바로 끝나는 스모크 200개 — TERM 을 sleep 을 띄운 직후·wait 전에 받은 감시자는 trap 을 마감까지 미룬다. run_one 이 그 감시자를 기다리다 시간 초과로 적지 않는다(경합이라 확률적으로 잡는다)
+new_case quick-dogs
+for ((q = 0; q < 200; q++)); do smoke "smoke-q$q.sh" "$(printf '%q 0.0%d%d' "$REAL_SLEEP" $((q % 6)) $((q % 10)))"; done
+run_case SMOKE_TIMEOUT_SEC=20
+[ "$RC" = 0 ] && grep -q '^통과 200 / 실패 0 / [0-9]*s / TIMEOUT 0 / ' <<< "$OUT" && ok "44: 바로 끝나는 스모크 200개 — 감시자를 기다리다 멈추거나 시간 초과로 적히지 않음" \
+  || fail "44: 바로 끝나는 스모크 — exit $RC — $(grep -E 'TIMEOUT|^통과 ' <<< "$OUT" | head -5)"
+
 echo "----"
 [ "$fails" = 0 ] || { echo "실패 $fails (작업 디렉터리: $WORK)"; exit 1; }
 echo "smoke-run-smokes: 모두 통과"

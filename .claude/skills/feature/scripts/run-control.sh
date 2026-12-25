@@ -116,15 +116,16 @@ write_state() { # stage status reason detail
 }
 log() { echo "[$(date '+%F %T')] [feature-run] $*"; }
 # [Added: GOAL-6] 종료 공통 비용 보고 — DONE 뿐 아니라 NEED_USER/NEED_DOCS/ENV_ERROR 로 멈출 때도 usage_summary 의 같은 숫자로 보고하고 usage-summary.json 을 갱신한다.
-# 일반 중단은 요약 직전에 부모 전사를 한 번 수집한다(완료·재조회는 사후 보고서가 이미 수집했다). 수집이 실패하거나 온전하지 않으면 확인한 부모 금액을 부분 집계(partial)로 낸다.
+# 일반 중단은 요약 직전에 usage_collect 를 한 번 부른다(완료·재조회는 사후 보고서가 이미 불렀다). 수집이 실패하거나 온전하지 않으면 usage_summary 가 확인한 부모 금액을 부분 집계(partial)로 낸다.
 # 자식은 usage.jsonl 을 다시 집계할 뿐이라 이중 카운트가 없다. usage.jsonl 도 귀속된 부모 요청도 없으면(실제 invocation 전 실패) 빈 상태로 표시한다. 모델 호출 없음, 종료 코드·상태 불변.
 report_usage_on_exit() { # [terminal-observation]
   # 완료 상태 보호는 그대로 유지한다. 확정 종료/재조회에서만 파생 비용 요약을 갱신한다.
   [ "${STATE_WRITES_FROZEN:-0}" = 0 ] || [ "${1:-}" = terminal-observation ] || return 0
-  local summary cost_line marked collected='{"sessions":[]}'
-  if [ "${1:-}" != terminal-observation ] && ! collected="$(parent_usage_collect "$ROOT" 2>/dev/null)"; then
-    collected='{"sessions":[{"incomplete":["수집 실패"]}]}'
-    log "[WARN] 부모 오케스트레이터 사용량 수집 실패 — 부모 비용은 이전에 확인한 금액까지만 반영한다(0 달러 아님)"
+  local summary cost_line collected
+  if [ "${1:-}" != terminal-observation ]; then
+    collected="$(usage_collect "$ROOT" "$WORK_DIR" 2>/dev/null)" || collected='{"parent":{"failed":true},"native":{"failed":true}}'
+    ! jq -e '.parent.failed' <<< "$collected" >/dev/null 2>&1 || log "[WARN] 부모 오케스트레이터 사용량 수집 실패 — 부모 비용은 이전에 확인한 금액까지만 반영한다(0 달러 아님)"
+    ! jq -e '.native.failed' <<< "$collected" >/dev/null 2>&1 || log "[WARN] native 호출 사용량 재관측 실패 — 자식 비용은 이전에 확인한 금액까지만 반영한다(0 달러 아님)"
   fi
   if ! summary="$(usage_summary "$WORK_DIR/usage.jsonl" 2>/dev/null)"; then
     log "[WARN] 비용(usage_summary): $WORK_DIR/usage.jsonl 을 집계하지 못했다(읽을 수 없는 줄이 있을 수 있다) — 비용 미관측(0 달러 아님), usage-summary.json 은 갱신되지 않았다"
@@ -133,10 +134,6 @@ report_usage_on_exit() { # [terminal-observation]
   if [ "$summary" = '{}' ]; then
     log "비용(usage_summary): child invocation 없음 — usage.jsonl 없음(시작 전 중단)"
     return 0
-  fi
-  if jq -e 'any(.sessions[]; .incomplete | length > 0)' <<< "$collected" >/dev/null 2>&1 \
-    && marked="$(jq 'if .main_orchestrator.status == "observed" then .main_orchestrator.status = "partial" else . end' <<< "$summary")"; then
-    summary="$marked"
   fi
   printf '%s\n' "$summary" > "$WORK_DIR/usage-summary.json.tmp" && mv "$WORK_DIR/usage-summary.json.tmp" "$WORK_DIR/usage-summary.json" \
     || log "[WARN] 비용 요약 파일을 갱신하지 못했다: $WORK_DIR/usage-summary.json"

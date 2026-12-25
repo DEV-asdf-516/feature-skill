@@ -52,19 +52,25 @@ CODEX_PRICING_BASIS="openai-api-standard-2026-10-30"
 # Claude 모델 가격표 — native Agent(claude_native) 호출의 비용 추정에만 쓴다. claude -p 는 CLI 가 보고한 total_cost_usd(reported)를 그대로 쓴다.
 #   native subagent 는 비용을 보고하지 않고 전사에 토큰만 남긴다 → 토큰 × API 표준 요금으로 환산한다(estimated). 구독 사용량·실제 청구액이 아니다.
 #   per 1M tokens USD: {input, cache_read, cache_write_5m, cache_write_1h, output}. 기준: platform.claude.com/docs/en/about-claude/pricing (2026-11-24 조회).
-#   등록한 모델은 전 구간 단일 요금이다(1M context 를 표준 요금에 포함). 프롬프트 길이로 요금이 갈리는 모델(claude-haiku-5-5: 100,000 토큰 초과 구간)은
-#   요청별 프롬프트 길이가 있어야 계산할 수 있어 등록하지 않는다 — 여기 없는 모델은 estimated_cost_usd=null, cost_kind=unknown 이다(추측 가격 금지).
+#   kind=flat 은 전 구간 단일 요금이다(1M context 를 표준 요금에 포함). kind=tiered(claude-haiku-5-5, 2026-12-24 조회)는 요청 하나의 프롬프트 길이
+#   (입력 + 캐시 읽기 + 캐시 쓰기)가 threshold_prompt_tokens 이하면 low, 넘으면 high 요금이다 — 세션·호출 합계로 구간을 고르지 않는다.
+#   요금 적용은 claude-usage.jq 의 claude_rate_cost 가 한다. basis = 그 요금의 근거. 여기 없는 모델은 estimated_cost_usd=null, cost_kind=unknown 이다(추측 가격 금지).
 #   정확한 모델 ID 만 매칭한다. fast mode(usage.speed != standard)·US 전용 추론(inference_geo == us)은 요금이 달라 추정하지 않는다(unknown).
 CLAUDE_PRICING_BASIS="anthropic-api-standard-2026-11-24"
-claude_model_pricing() { # model → 가격 JSON / 가격표에 없으면 1
+claude_model_pricing() { # model → 가격 JSON(flat | tiered) / 가격표에 없으면 1
+  local flat
   case "$1" in
-    claude-fable-5-2|claude-mythos-5-2) printf '%s' '{"input":8,"cache_read":0.2,"cache_write_5m":10,"cache_write_1h":16,"output":40}' ;;
-    claude-opus-5-5|claude-opus-5-6) printf '%s' '{"input":4,"cache_read":0.2,"cache_write_5m":5,"cache_write_1h":8,"output":20}' ;;
-    claude-opus-5)     printf '%s' '{"input":5,"cache_read":0.5,"cache_write_5m":6.25,"cache_write_1h":10,"output":25}' ;;
-    claude-sonnet-5-5|claude-sonnet-5-6) printf '%s' '{"input":2,"cache_read":0.1,"cache_write_5m":2.5,"cache_write_1h":4,"output":10}' ;;
-    claude-sonnet-5)   printf '%s' '{"input":2,"cache_read":0.2,"cache_write_5m":2.5,"cache_write_1h":4,"output":10}' ;;
+    claude-haiku-5-5)
+      printf '%s' '{"kind":"tiered","basis":"anthropic-api-standard-2026-12-24","threshold_prompt_tokens":100000,"low":{"input":0.1,"cache_read":0.01,"cache_write_5m":0.125,"cache_write_1h":0.2,"output":0.5},"high":{"input":0.5,"cache_read":0.05,"cache_write_5m":0.625,"cache_write_1h":1,"output":2.5}}'
+      return 0 ;;
+    claude-fable-5-2|claude-mythos-5-2) flat='"input":8,"cache_read":0.2,"cache_write_5m":10,"cache_write_1h":16,"output":40' ;;
+    claude-opus-5-5|claude-opus-5-6) flat='"input":4,"cache_read":0.2,"cache_write_5m":5,"cache_write_1h":8,"output":20' ;;
+    claude-opus-5)     flat='"input":5,"cache_read":0.5,"cache_write_5m":6.25,"cache_write_1h":10,"output":25' ;;
+    claude-sonnet-5-5|claude-sonnet-5-6) flat='"input":2,"cache_read":0.1,"cache_write_5m":2.5,"cache_write_1h":4,"output":10' ;;
+    claude-sonnet-5)   flat='"input":2,"cache_read":0.2,"cache_write_5m":2.5,"cache_write_1h":4,"output":10' ;;
     *) return 1 ;;
   esac
+  printf '{"kind":"flat","basis":"%s",%s}' "$CLAUDE_PRICING_BASIS" "$flat"
 }
 # native Agent 전사에서 읽은 usage(capture.usage)의 관측 판정 — 추정과 usage 행이 같은 판정을 쓴다(jq 정의 한 벌).
 #   transcript  : 모든 API 요청의 usage 를 읽었고 네 토큰 필드(input·output·cache_read·cache_creation)가 전부 0 이상의 숫자다.
@@ -109,6 +115,7 @@ claude_native_estimate_cost() {
   jq -nc --argjson u "$1" --argjson r "$2" "$CLAUDE_NATIVE_USAGE_JQ"'
     ($u | native_usage_check) as $chk
     | if $chk.status != "transcript" then {estimated_cost_usd:null, assumptions:$chk.detail}
+      elif $r.kind == "tiered" then {estimated_cost_usd:null, assumptions:"요청별 프롬프트 길이가 없는 집계 캡처라 구간 요금을 정할 수 없다"}
       else
         $u.cache_creation_input_tokens as $cw | ($u.cache_write_5m_input_tokens // 0) as $w5 | ($u.cache_write_1h_input_tokens // 0) as $w1
         | ($u.speeds // ["unreported"]) as $sp | ($u.inference_geos // ["unreported"]) as $geo
@@ -150,9 +157,8 @@ claude_native_detailed_cost() { # capture-file
            elif .inference_geo=="us" then "PRICING_GEO_UNSUPPORTED"
            elif (.service_tier!="standard" and .service_tier!="default" and .service_tier!="unreported") then "PRICING_SERVICE_TIER_UNSUPPORTED"
            else null end)) as $err
-      | . + {error:$err, cost:(if $err!=null then null else
-          (($p.input_tokens*$r.input + $p.output_tokens*$r.output
-            + $p.cache_read_input_tokens*$r.cache_read + $p.w5*$r.cache_write_5m + $p.w1*$r.cache_write_1h)/1000000) end)}] as $priced
+      | . + (if $err!=null then {cost:null, error:$err} else claude_rate_cost($r) end)
+      | . + {basis:(if .cost==null then null else $r.basis end)}] as $priced
     | [$priced[] | select(.kind=="main")] as $main
     | (any($priced[]; . as $p | any(cfields[]; $p[.] | ctok))) as $seen_token
     | ($priced | cost_errors) as $reasons
@@ -168,6 +174,7 @@ claude_native_detailed_cost() { # capture-file
                  elif ($main|length)<($u.api_requests // 0) or ($u.usage_unidentified_records // 0)>0 or any($priced[]; .kind=="unknown" or (ccomplete|not))
                  then {status:"partial",error:($reasons|keys|first)}
                  else {status:"transcript",error:null} end),
+        pricing_basis: ([$main[] | .basis | strings] | unique | if length==0 then null else join("+") end),
         breakdown: {
           api_requests:$u.api_requests, advisor_requests:($priced|map(select(.kind=="advisor"))|length),
           unknown_components:$unknown,
@@ -188,6 +195,37 @@ claude_native_detailed_cost() { # capture-file
           }))
         }
       }' "$cap"
+}
+# claude_native_usage_row <capture-file> <est JSON> <check JSON> <identity JSON> → usage.jsonl 행 하나. native_log_usage 의 첫 기록과 재관측(usage-collect.sh)이 같이 쓴다.
+#   est = claude_native_detailed_cost 출력(집계 캡처는 {estimated_cost_usd, assumptions, pricing_basis}), check = {status, error}.
+#   identity = {schema_version, invocation_id, label, role, model, request_id, exit_code, status(거부·보고 상태 코드, 없으면 ""), prompt_bytes, recorded_at, extra(행 앞에 합칠 필드)}
+#     + 있을 때만 unit_id·worker_generation(WORKER 행), observation_revision(재관측 행).
+claude_native_usage_row() {
+  jq -nc --slurpfile c "$1" --argjson est "$2" --argjson chk "$3" --argjson id "$4" '
+    $c[0] as $c | ($est.usage // (if $chk.status == "transcript" then ($c.usage // {}) else {} end)) as $u
+    | (if ($c.context_last_turn | type) != "number" then {tokens:null, source:null}
+       elif ($c.context_last_turn_source | type) == "string" then {tokens:$c.context_last_turn, source:$c.context_last_turn_source}
+       elif $chk.status == "transcript" then {tokens:$c.context_last_turn, source:"last_request_usage"}
+       else {tokens:null, source:null} end) as $ctx
+    | $id.extra + { schema_version: $id.schema_version, invocation_id: $id.invocation_id, label: $id.label, role: $id.role, cli: "claude_native", backend: "claude_native", model: $id.model,
+        effort: ($c.efforts_observed[0] // null), session: $c.agent_id, request_id: $id.request_id, agent_id: $c.agent_id, parent_session_id: $c.session_id,
+        cost_usd: null, cost_kind: (if $est.estimated_cost_usd == null then "unknown" else "estimated" end), estimated_cost_usd: $est.estimated_cost_usd,
+        pricing_basis: (if $est.estimated_cost_usd == null then null else $est.pricing_basis end), pricing_assumptions: $est.assumptions, long_context_turns: null,
+        input_uncached: ($u.input_tokens // null), cache_read: ($u.cache_read_input_tokens // null), cache_write: ($u.cache_creation_input_tokens // null),
+        output: ($u.output_tokens // null), reasoning_output: null,
+        input_effective: (if $u.input_tokens == null then null else ($u.input_tokens + $u.cache_read_input_tokens + $u.cache_creation_input_tokens) end),
+        input_per_turn: null, context_last_turn: $ctx.tokens, context_source: $ctx.source, context_window: null, context_window_source: null, tokens_total: null,
+        context_peak: (if ($c.context_peak | type) == "number" then $c.context_peak else null end),
+        context_first_turn: (if ($c.context_first_turn | type) == "number" then $c.context_first_turn else null end),
+        context_compacted: (if ($c.compaction_observed | type) == "boolean" then $c.compaction_observed else null end),
+        context_compactions: (if ($c.compaction_count | type) == "number" then $c.compaction_count else null end),
+        compaction_pre_tokens: (if ($c.compaction_pre_tokens | type) == "number" then $c.compaction_pre_tokens else null end),
+        num_turns: ($u.api_requests // null), duration_ms: null, duration_api_ms: null,
+        exit_code: $id.exit_code, success: ($id.exit_code == 0), usage_observation_status: $chk.status,
+        usage_error: ([(if $id.status == "" then empty else $id.status end), ($chk.error // empty)] | if length == 0 then null else join("+") end),
+        raw_log: $c.agent_transcript_path, source: "claude-native-transcript", prompt_bytes: $id.prompt_bytes, recorded_at: $id.recorded_at }
+      + (if $est.breakdown != null then {usage_breakdown:$est.breakdown} else {} end)
+      + ($id | with_entries(select(.key == "unit_id" or .key == "worker_generation" or .key == "observation_revision")))'
 }
 codex_model_pricing() { # model → 가격 JSON / 가격표에 없으면 1
   case "$1" in
@@ -467,10 +505,14 @@ usage_row_extra_json() { # ROLE effort prompt conventions
 }
 # usage 행 jq 정의 한 벌 — 쓰기 측 중복 검사(native)·usage_summary·사후 보고서가 같이 쓴다(따로 다시 정의하지 않는다). 끝은 ';' 라 뒤에 프로그램을 바로 붙인다.
 #   usage_obs_rank    : usage_observation_status 가 없거나 complete·transcript 2, partial 1, 그 밖 0
-#   usage_dedup       : 행 배열 → invocation_id 가 같은 행을 묶어 관측 등급이 가장 높은 행(같으면 나중 행) 하나만, 원래 순서. invocation_id 없는 행은 각각 따로
+#   usage_dedup       : 행 배열 → invocation_id 가 같은 행을 묶어 observation_revision(없으면 0)이 가장 큰 행, 그중 관측 등급이 가장 높은 행(같으면 나중 행) 하나만.
+#                       순서는 재관측 전 행의 자리다(뒤늦은 보정이 그 호출을 마지막 호출로 만들지 않는다). invocation_id 없는 행은 각각 따로
 #   usage_backend_key : .backend(codex_cli 는 codex_exec), backend 가 없으면 cli 로(codex → codex_exec, claude → claude_cli), 그 밖 unknown
 USAGE_JQ_DEFS='def usage_obs_rank: (.usage_observation_status // "complete") as $s | if $s == "complete" or $s == "transcript" then 2 elif $s == "partial" then 1 else 0 end;
-def usage_dedup: to_entries | group_by(.value.invocation_id // "__row_\(.key)") | map(max_by([(.value | usage_obs_rank), .key])) | sort_by(.key) | map(.value);
+def usage_dedup: def rev: .value.observation_revision // 0;
+  to_entries | group_by(.value.invocation_id // "__row_\(.key)")
+  | map(max_by([rev, (.value | usage_obs_rank), .key]) as $best | {at: ((map(select(rev == 0)) | max_by([(.value | usage_obs_rank), .key]) // $best).key), value: $best.value})
+  | sort_by(.at) | map(.value);
 def usage_cost_unknown: (.cost_usd == null and .estimated_cost_usd == null) or ((.usage_breakdown.unknown_components // 0) > 0);
 def usage_observation_incomplete: (.usage_observation_status // "complete") | . != "complete" and . != "transcript";
 def usage_backend_key: if .backend == "claude_native" or .backend == "codex_app_server" or .backend == "claude_cli" then .backend
@@ -489,7 +531,8 @@ log_role_usage() { # cli role model label raw_or_log_path [exit_code] [invocatio
   esac
 }
 
-# 파생 집계(별도 명령). legacy 행(in/out, v2 codex tokens_total 만 있는 행)도 읽는다. 사용: usage_summary [usage.jsonl]
+# 파생 집계(별도 명령). legacy 행(in/out, v2 codex tokens_total 만 있는 행)도 읽는다. 사용: usage_summary [usage.jsonl] [work_dir]
+#   work_dir(기본: usage 파일의 디렉터리)에서 부모 원장과 마지막 수집 기록(usage-collection.json — scripts/lib/usage-collect.sh)을 읽는다. 그 수집이 부모를 온전히 읽지 못했으면 부모는 partial 이다.
 # 비용은 provenance 별로 따로 낸다 — 섞은 값은 이름에 estimate 를 붙인다:
 #   reported_cost_usd        = provider 가 보고한 cost_usd 의 합(claude)            / cost_usd = 같은 값(외부 호환용 옛 이름, 의미 불변)
 #   estimated_cost_usd       = 가격표 추정치 estimated_cost_usd 의 합(codex + native Agent 로 실행한 claude)
@@ -504,20 +547,84 @@ log_role_usage() { # cli role model label raw_or_log_path [exit_code] [invocatio
 # scope 는 러너가 띄운 자식 호출뿐이다. main_orchestrator 는 같은 디렉터리의 parent-usage.jsonl(부모 오케스트레이터 원장 — scripts/lib/parent-usage.sh)에
 # 이 피처(feature.json 의 feature)에 귀속되는 행이 있을 때만 parent_usage_summary 의 값으로 바뀌고, 없으면 지금의 unobserved 객체 그대로다. 전사는 파싱하지 않는다.
 # 부모 값은 자식 합계(invocations·비용·토큰)에 더하지 않는다.
+# explore = 같은 디렉터리의 explore-usage.jsonl(부모가 직접 띄운 Explore — scripts/lib/explore-usage.sh)에서 자식·부모와 겹치는 요청을 뺀 별도 묶음이다. 자식 합계에 더하지 않는다.
+#   자식 행·귀속 가능한 부모 행·Explore 원장이 모두 없을 때만 {} 다. explore-usage.sh 를 source 하지 않은 도구의 요약에는 explore 키가 없다(미집계 — 0건 관측이 아니다).
+# feature_total = 피처 확인액(자식 + 부모 귀속 + Explore 귀속 — 재관측으로 확인한 자식 요청은 부모·Explore 에서 빼 한 번만 센다). 이 함수만 계산하고 모든 보고·예산은 옮겨 쓴다.
+#   complete 는 모르는 금액(제외 항목 포함)·부분 관측·미관측 결속 세션·열린 재관측 사유가 하나도 없을 때만 true 다. incomplete_reasons 는 사유 코드(공백 없는 한 낱말)다.
+#   부모·Explore 요약 함수를 source 하지 않은 도구의 요약에는 이 키가 없다.
 usage_summary() {
-  local f="${1:-$WORK_DIR/usage.jsonl}" s dir fid p
-  dir="$(dirname "$f")"
+  local f="${1:-$WORK_DIR/usage.jsonl}" s dir fid keys='[]' parent='null' explore='null' record=/dev/null unreadable=0
+  dir="${2:-$(dirname "$f")}"
+  [ ! -f "$dir/usage-collection.json" ] || record="$dir/usage-collection.json"
+  fid="$(jq -r '.feature // empty' "$dir/feature.json" 2>/dev/null || true)"; [ -n "$fid" ] || fid="${FEATURE_ID:-}"
+  if declare -F native_usage_verified_keys >/dev/null; then keys="$(native_usage_verified_keys "$dir")" || return 1; fi
   # 귀속 가능한 부모 행이 있으면 자식 행(usage.jsonl)이 없어도 부모 관측을 낸다 — 자식 행이 없을 때의 집계는 빈 입력(/dev/null)의 자식 집계다.
-  if [ -s "$dir/parent-usage.jsonl" ] && declare -F parent_usage_summary >/dev/null; then
-    fid="$(jq -r '.feature // empty' "$dir/feature.json" 2>/dev/null || true)"
-    if [ -n "$fid" ] && p="$(parent_usage_summary "$dir" "$fid" 2>/dev/null)" && [ "$(jq -r '.main_orchestrator != null' <<< "$p" 2>/dev/null)" = true ]; then
-      s="$(_usage_summary_child "$( [ -s "$f" ] && echo "$f" || echo /dev/null)")" || return 1
-      jq --argjson p "$p" '.main_orchestrator = $p.main_orchestrator' <<< "$s" && return 0
-    fi
+  if declare -F parent_usage_summary >/dev/null; then
+    parent="$(parent_usage_summary "$dir" "$fid" "" "$keys" 2>/dev/null | jq -c '{main_orchestrator, observed_at, unobserved_sessions: (.unobserved_sessions // [] | length)}')" && [ -n "$parent" ] || parent='{"failed":true}'
   fi
-  [ -s "$f" ] || { echo '{}'; return 0; }
-  _usage_summary_child "$f"
+  [ -s "$f" ] || [ -s "$dir/explore-usage.jsonl" ] || jq -e '.main_orchestrator != null' <<< "$parent" >/dev/null || { echo '{}'; return 0; }
+  if declare -F explore_usage_summary >/dev/null; then
+    explore="$(explore_usage_summary "$dir" "$fid" "$keys")" || return 1
+  fi
+  s="$(_usage_summary_child "$( [ -s "$f" ] && echo "$f" || echo /dev/null)")" || return 1
+  # 호출자가 읽힌 줄만 넘겼어도 원장에 읽을 수 없는 줄이 있으면 완전 집계가 아니다
+  [ ! -f "$dir/usage.jsonl" ] || unreadable="$(jq -nR '[inputs | select(test("\\S")) | (fromjson? // null) | select(type != "object")] | length' "$dir/usage.jsonl")" || return 1
+  jq --argjson parent "$parent" --argjson explore "$explore" --argjson unreadable "$unreadable" --slurpfile record "$record" '
+    def degrade($incomplete): if .status == "observed" and $incomplete then .status = "partial" else . end;
+    def excluded($requests; $cost; $unknown): {requests: ($requests // 0), estimated_cost_usd: ($cost // 0), cost_unknown_requests: ($unknown // 0)};
+    def parent_excluded: excluded(.requests; .total_estimated_cost_usd // .estimated_cost_usd; .cost_unknown_requests_including_auxiliary // .cost_unknown_requests);
+    def explore_excluded: excluded(.requests; .confirmed_cost_usd; .cost_unknown_requests);
+    ($record[0] // {}) as $record
+    | ($record.parent | . != null and (.failed or any(.sessions[]; .incomplete | length > 0))) as $parent_partial
+    | ($record.explore | . != null and (.failed or (.issues | length) > 0 or any(.sessions[]; .status != "observed"))) as $explore_partial
+    | (if $parent.main_orchestrator == null then . else .main_orchestrator = ($parent.main_orchestrator | degrade($parent_partial)) end)
+    | (if $explore == null then . else .explore = ($explore | degrade($explore_partial)) end)
+    | if $parent == null or $explore == null then .
+      else
+        .explore as $x
+        | ($parent.main_orchestrator // {}) as $m
+        | ($m.attributed | parent_excluded) as $pa
+        | {parent_shared: ($m.shared | parent_excluded), parent_unattributed_in_window: ($m.unattributed_in_window | parent_excluded),
+           explore_shared: ($x.shared | explore_excluded), explore_unattributed: ($x.unattributed | explore_excluded)} as $out
+        | [if .cost_unknown_invocations > 0 then "child_cost_unknown" else empty end,
+           if .incomplete_invocations > .cost_unknown_invocations then "child_observation_partial" else empty end,
+           if $unreadable > 0 then "child_records_unreadable" else empty end,
+           if $record.native.failed == true then "child_collection_failed" else empty end,
+           if ($record.native.issues // [] | length) > 0 then "child_reobservation_open" else empty end,
+           if $parent.failed == true then "parent_summary_failed" elif $parent.main_orchestrator == null and $parent.observed_at == null then "parent_unobserved" else empty end,
+           if $record.parent.failed == true then "parent_collection_failed" elif $parent_partial then "parent_observation_partial" else empty end,
+           if ($parent.unobserved_sessions // 0) > 0 then "parent_session_unobserved" else empty end,
+           if $pa.cost_unknown_requests > 0 then "parent_cost_unknown" else empty end,
+           if $out.parent_shared.cost_unknown_requests > 0 then "parent_shared_cost_unknown" else empty end,
+           if $out.parent_unattributed_in_window.cost_unknown_requests > 0 then "parent_unattributed_cost_unknown" else empty end,
+           if $record.explore == null then "explore_not_collected" elif $record.explore.failed then "explore_collection_failed" elif $explore_partial then "explore_observation_partial" else empty end,
+           if $x.agents.agent_id_missing + $x.agents.transcript_missing + $x.agents.id_conflict > 0 then "explore_agent_unresolved" else empty end,
+           if $x.attributed.cost_unknown_requests > 0 then "explore_cost_unknown" else empty end,
+           if $out.explore_shared.cost_unknown_requests > 0 then "explore_shared_cost_unknown" else empty end,
+           if $out.explore_unattributed.cost_unknown_requests > 0 then "explore_unattributed_cost_unknown" else empty end] as $reasons
+        | (.combined_cost_usd_estimate // 0) as $child
+        | .feature_total = {
+            confirmed_cost_usd: ($child + $pa.estimated_cost_usd + $x.attributed.confirmed_cost_usd),
+            child_confirmed_cost_usd: $child, parent_confirmed_cost_usd: $pa.estimated_cost_usd, explore_confirmed_cost_usd: $x.attributed.confirmed_cost_usd,
+            complete: ($reasons == []), incomplete_reasons: $reasons,
+            excluded: ($out + {
+              cost_unknown: {child_invocations: .cost_unknown_invocations,
+                parent_requests: ($pa.cost_unknown_requests + $out.parent_shared.cost_unknown_requests + $out.parent_unattributed_in_window.cost_unknown_requests),
+                explore_requests: ($x.attributed.cost_unknown_requests + $out.explore_shared.cost_unknown_requests + $out.explore_unattributed.cost_unknown_requests)},
+              unobserved_parent_sessions: ($parent.unobserved_sessions // 0)})}
+      end' <<< "$s"
 }
+# usage_summary 의 결과 → 피처 확인액 한 조각. feature_total 이 없으면 null. 종료 로그와 --cost-report 가 같이 쓴다.
+USAGE_FEATURE_TOTAL_JQ='
+  def feature_total_text:
+    def money: "$" + (. * 10000 | round / 10000 | tostring);
+    .feature_total | if . == null then null else
+      .excluded as $x
+      | "피처 확인액 \(.confirmed_cost_usd | money)(자식 \(.child_confirmed_cost_usd | money) + 부모 \(.parent_confirmed_cost_usd | money) + Explore \(.explore_confirmed_cost_usd | money), "
+        + (if .complete then "완전 집계" else "부분 집계: " + (.incomplete_reasons | join(", ")) end)
+        + ") / 제외 공유 \($x.parent_shared.estimated_cost_usd + $x.explore_shared.estimated_cost_usd | money)"
+        + "·미귀속 \($x.parent_unattributed_in_window.estimated_cost_usd + $x.explore_unattributed.estimated_cost_usd | money)"
+        + "·단가 미확인 \($x.cost_unknown | .child_invocations + .parent_requests + .explore_requests)건" end;'
 _usage_summary_child() { # usage.jsonl → 자식 호출 집계(main_orchestrator 는 unobserved 객체)
   local f="$1"
   jq -s "$USAGE_JQ_DEFS"'
@@ -610,7 +717,7 @@ usage_cost_report_line() { # [usage.jsonl] [already computed summary]
   local s
   if [ "$#" -ge 2 ]; then s="$2"; else s="$(usage_summary "${1:-$WORK_DIR/usage.jsonl}")" || return 1; fi
   [ "$s" != '{}' ] || return 0
-  printf '%s' "$s" | jq -r '
+  printf '%s' "$s" | jq -r "$USAGE_FEATURE_TOTAL_JQ"'
     def money: if . == null then "n/a" else ("$" + (. * 10000 | round / 10000 | tostring)) end;
     def observed($count; $amount): if ($count // 0)>0 then ($amount|money) else "미확인" end;
     (if .main_orchestrator.status == "unobserved" then "메인 오케스트레이터 미관측"
@@ -624,5 +731,6 @@ usage_cost_report_line() { # [usage.jsonl] [already computed summary]
          " — 자식 합계에 더하지 않음, 공유·미귀속 별도)" end) as $parent
     | "비용(usage_summary, 자식 호출 \(.invocations)건 — \($parent)): Claude 보고 비용 \(observed(.reported_observed_invocations; .reported_cost_usd)) (reported) / 추정 비용(codex·claude native) \(observed(.estimated_observed_invocations; .estimated_cost_usd)) (API 표준 요금 기준 환산, estimated) / 합계 추정 \(observed(.reported_observed_invocations + .estimated_observed_invocations; .combined_cost_usd_estimate)) (실제 청구액 아님) / 부분·미집계 \(.incomplete_invocations)건(일부 금액 확인 \(.partial_cost_invocations)건, 0 달러 아님)"
     + " — by_cli: " + ([ .by_cli | to_entries[] | "\(.key)=\(.value.invocations)건(reported \(.value.reported_cost_usd|money), estimated \(.value.estimated_cost_usd|money), unknown \(.value.cost_unknown_invocations))" ] | join(", "))
-    + " — 중복 묶음 \(.duplicate_usage_rows)행 / 실패 \(.failed_invocations)건"'
+    + " — 중복 묶음 \(.duplicate_usage_rows)행 / 실패 \(.failed_invocations)건"
+    + (feature_total_text | if . == null then "" else " / " + . end)'
 }

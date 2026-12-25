@@ -257,6 +257,64 @@ fn cost_separates_reported_estimated_and_unobserved_and_never_shows_zero_for_mis
 }
 
 #[test]
+fn cost_passes_the_feature_total_of_the_summary_and_opens_no_transcript() {
+    let root = scratch("feature-total");
+    let tree = root.join("t1");
+    let snap = snapshot(&[&tree]);
+    let dir = tree.join(".agent-work");
+    let summary = dir.join("usage-summary.json");
+    let mut content = json!({
+        "scope": "child_invocations", "estimated_cost_usd": 10, "estimated_observed_invocations": 2,
+        "main_orchestrator": { "status": "partial", "child_recorded": 1, "attributed": {
+            "requests": 2, "cost_unknown_requests": 0, "total_estimated_cost_usd": 2 } },
+    });
+    fs::write(&summary, content.to_string()).unwrap();
+    let old = feature_cost(&snap, "t1").unwrap();
+    assert_eq!(old.get("feature_total"), None);
+    assert_eq!(old.get("explore"), None);
+
+    let block = |requests: u64, cost: u64, unknown: u64| json!({ "requests": requests, "estimated_cost_usd": cost, "cost_unknown_requests": unknown });
+    let total = json!({
+        "confirmed_cost_usd": 15, "child_confirmed_cost_usd": 10,
+        "parent_confirmed_cost_usd": 2, "explore_confirmed_cost_usd": 3,
+        "complete": false, "incomplete_reasons": ["parent_shared_cost_unknown"],
+        "excluded": {
+            "parent_shared": block(2, 1, 1), "parent_unattributed_in_window": block(1, 2, 0),
+            "explore_shared": block(1, 3, 0), "explore_unattributed": block(1, 3, 0),
+            "cost_unknown": { "child_invocations": 0, "parent_requests": 1, "explore_requests": 0 },
+            "unobserved_parent_sessions": 0,
+        },
+    });
+    let explore = json!({ "status": "observed", "agents": { "linked": 3 } });
+    content["feature_total"] = total.clone();
+    content["explore"] = explore.clone();
+    fs::write(&summary, content.to_string()).unwrap();
+
+    // Opening this transcript for reading would wait forever.
+    let transcript = root.join("agent.jsonl");
+    let made = Command::new("mkfifo").arg(&transcript).status().unwrap();
+    assert!(made.success());
+    let row = json!({ "row": "agent", "transcript_path": transcript }).to_string();
+    for ledger in ["usage.jsonl", "parent-usage.jsonl", "explore-usage.jsonl"] {
+        fs::write(dir.join(ledger), format!("{row}\n")).unwrap();
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            sender.send(feature_cost(&snap, "t1").unwrap()).unwrap();
+        }
+    });
+    for _ in 0..20 {
+        let cost = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(cost["feature_total"], total);
+        assert_eq!(cost["explore"], explore);
+        assert_eq!(cost["estimated_cost_usd"], json!(10));
+        assert_eq!(cost["main_orchestrator"], old["main_orchestrator"]);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_row_that_leaves_the_snapshot_and_returns_starts_from_the_recent_tail() {
     let root = scratch("log-return");
     let tree = root.join("t1");

@@ -96,6 +96,11 @@ pub fn feature_cost(snapshot: &Snapshot, key: &str) -> Option<Value> {
     if let Some(unknown) = field(attributed, "cost_unknown_requests_including_auxiliary").as_u64() {
         cost["main_orchestrator"]["cost_unknown_requests"] = json!(unknown);
     }
+    for name in ["feature_total", "explore"] {
+        if let Some(part) = summary.get(name) {
+            cost[name] = part.clone();
+        }
+    }
     Some(cost)
 }
 

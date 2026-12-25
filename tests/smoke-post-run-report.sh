@@ -186,6 +186,8 @@ jq -e --slurpfile s .agent-work/usage-summary.json '.cost_summary as $c | $s[0] 
   | $u.main_orchestrator == {status: "unobserved", reason: "대화형 메인 세션 전사는 다른 작업과 섞여 러너가 귀속할 수 없다 — 이 합계는 러너가 띄운 자식 호출만이다"}
   and $c.main_orchestrator == $u.main_orchestrator and $c.scope == "child_invocations"
   and $c.parent.status == "unobserved" and $c.combined_known_cost_usd_estimate == $c.observed.combined_cost_usd_estimate
+  and $c.feature_total == $u.feature_total and $c.explore == $u.explore and $c.feature_total.confirmed_cost_usd == $c.combined_known_cost_usd_estimate
+  and $c.feature_total.complete == false and ($c.feature_total.incomplete_reasons | index("parent_unobserved")) != null
   and (.optimization_settings | type) == "object" and (.optimization_settings | has("FEATURE_DELIVERY_MODE") and has("budget") and has("compaction"))
   and $c.role_prompt_delivery.WORKER.invocations == $c.by_role.WORKER.invocations and ($c.role_prompt_delivery.WORKER.prompt_bytes_total > 0)
   and ($c.role_prompt_delivery.REVIEWER | has("prompt_bytes_mean"))
@@ -221,6 +223,8 @@ jq -e --slurpfile n "$TMP/report.no-parent" --slurpfile s .agent-work/usage-summ
   and $c.observed == $o.observed and $c.by_role == $o.by_role and $c.model_invocations_total == $o.model_invocations_total
   and $s[0].invocations == $o.observed.invocations
   and (($c.combined_known_cost_usd_estimate - $c.observed.combined_cost_usd_estimate) * 1000000 | round) == 690
+  and $c.feature_total == $s[0].feature_total and $c.combined_known_cost_usd_estimate == $c.feature_total.confirmed_cost_usd
+  and (.source_usage | test("^[0-9a-f]{64}$"))
   and $c.not_included.parent_shared.requests == 1 and $c.not_included.parent_auxiliary_cost_unknown_iterations == 1
   and (.optimization_settings.compaction.policy_status | type) == "object" and (.optimization_settings.compaction.policy_status | has("claude_version") and has("status_lines") and (.claude_version == "unobserved") and (.status_lines | length) > 0)
   and (.source_parent_usage | test("^[0-9a-f]{64}$"))' "$REPORT" >/dev/null \
@@ -266,6 +270,6 @@ unset CLAUDE_CONFIG_DIR
   && [ "$(jq -r '.source_parent_usage' "$REPORT")" != "$(jq -r '.source_parent_usage' "$TMP/report.parent-3")" ] \
   || fail "D16: 원장이 그대로인 채 결속 전사를 읽지 못하게 된 변화가 이미 만든 보고서에 반영되지 않음(exit $rc): $(jq -c '.cost_summary.parent.collection' "$REPORT")"
 rm -f .agent-work/parent-usage.jsonl .agent-work/parent-sessions.jsonl
-pass "D16: 부모 원장 없음 → main_orchestrator 는 기존 unobserved 객체·기존 cost_summary 값 그대로 + parent·optimization_settings·role_prompt_delivery / 원장 있음 → 귀속·공유 분리, 자식 합계 불변, combined_known = 자식 + 부모 귀속"
+pass "D16: 부모 원장 없음 → main_orchestrator 는 기존 unobserved 객체·기존 cost_summary 값 그대로 + parent·optimization_settings·role_prompt_delivery / 원장 있음 → 귀속·공유 분리, 자식 합계 불변, combined_known = feature_total 의 확인액"
 
 echo "[SMOKE DONE] tests/smoke-post-run-report.sh — 임시 디렉터리: $TMP"

@@ -63,8 +63,8 @@ cp "$WDA/usage.jsonl" "$WDB/usage.jsonl"
 
 U_DEF='{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":20,"service_tier":"standard","speed":"standard","inference_geo":"global"}'
 asst() { # id ts content [usage] [model] [extra]
-  jq -nc --arg id "$1" --arg ts "2026-01-01T$2Z" --argjson c "$3" --argjson u "${4:-$U_DEF}" --arg m "${5:-claude-opus-5-5}" --argjson x "${6:-null}" \
-    '{type: "assistant", isSidechain: false, timestamp: $ts, requestId: ("req_" + $id), version: "9.9.9",
+  jq -nc --arg id "$1" --arg ts "2026-01-01T$2Z" --argjson c "$3" --argjson u "${4:-$U_DEF}" --arg m "${5:-claude-opus-5-5}" --argjson x "${6:-null}" --arg cwd "$REPO" \
+    '{type: "assistant", isSidechain: false, cwd: $cwd, timestamp: $ts, requestId: ("req_" + $id), version: "9.9.9",
       message: {id: $id, model: $m, role: "assistant", content: $c, usage: $u}} + ($x // {})'
 }
 tu() { jq -nc --arg id "$1" --arg n "$2" --argjson i "$3" '[{type: "tool_use", id: $id, name: $n, input: $i}]'; }
@@ -74,8 +74,8 @@ read_in() { jq -nc --arg p "$1" '{file_path: $p}'; }
 bash_in() { jq -nc --arg c "$1" '{command: $c}'; }
 u() { jq -nc --argjson i "$1" --argjson r "$2" --argjson w "$3" --argjson o "$4" '{input_tokens: $i, cache_read_input_tokens: $r, cache_creation_input_tokens: $w, output_tokens: $o, service_tier: "standard", speed: "standard", inference_geo: "global"}'; }
 it() { jq -nc --arg t "$1" --argjson i "$2" --argjson r "$3" --argjson w "$4" --argjson o "$5" --arg m "${6:-}" '{type: $t, input_tokens: $i, cache_read_input_tokens: $r, cache_creation_input_tokens: $w, output_tokens: $o} + (if $m == "" then {} else {model: $m} end)'; }
-ENV_REC="$(jq -nc --arg w "$WTA" '{type: "attachment", attachment: {type: "hook_additional_context", hookEvent: "UserPromptSubmit", content: ("[FEATURE-ENVELOPE v1] id=req-x:g1:NEXT_NATIVE feature=fa worktree=" + $w + "\nSECRET-HOOK-TEXT")}}')"
-ENV_REC2="$(jq -nc '{type: "user", isMeta: true, message: {role: "user", content: "[FEATURE-ENVELOPE v1] id=req-x:g1:NEXT_NATIVE feature=fa\nSECRET-NOTICE-TEXT"}}')"
+ENV_REC="$(jq -nc --arg w "$WTA" '{type: "attachment", attachment: {type: "hook_additional_context", hookEvent: "UserPromptSubmit", content: ("[FEATURE-ENVELOPE v1] id=req-a:g1:NEXT_NATIVE feature=fa worktree=" + $w + "\nSECRET-HOOK-TEXT")}}')"
+ENV_REC2="$(jq -nc --arg w "$WTA" '{type: "user", isMeta: true, message: {role: "user", content: ("[FEATURE-ENVELOPE v1] id=req-a:g1:NEXT_NATIVE feature=fa worktree=" + $w + "\nSECRET-NOTICE-TEXT")}}')"
 
 write_t1() { # m22 의 output, 재개 턴 포함 여부(0/1)
   local m22out="$1" resumed="$2"
@@ -149,7 +149,7 @@ write_t1 50 0
 asst o1 00:00:05 "$(tu ot1 Read "$(read_in "$WTA/src/x.txt")")" > "$TO"                                   # 결속되지 않은 세션 — 읽히면 안 된다
 asst sub1 00:00:05 "$(txt x)" '{"input_tokens":999999,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}' > "$CLAUDE_DIR/projects/proj/sess-1/subagents/agent-x.jsonl"
 
-LIBS="source '$SKILL_SRC/scripts/lib/telemetry.sh'; source '$SKILL_SRC/scripts/lib/parent-usage.sh'"
+LIBS="source '$SKILL_SRC/scripts/lib/telemetry.sh'; source '$SKILL_SRC/scripts/lib/parent-usage.sh'; source '$SKILL_SRC/scripts/lib/usage-collect.sh'; source '$SKILL_SRC/scripts/lib/explore-usage.sh'"
 lib() { WORK_DIR=.agent-work bash -c "$LIBS; $1"; }
 LEDGER="$WDA/parent-usage.jsonl"
 last_rows() { jq -sc 'reduce .[] as $r ({}; .[$r.request_key] = $r)' "$LEDGER"; }
@@ -179,7 +179,7 @@ out3="$(lib "parent_usage_collect '$WTA'")" || fail "P2: 재개 뒤 collect 실�
 last_rows | jq -e '.["sess-1:m22"].output == 60 and (.["sess-1:m23"] | .attribution.kind == "feature")' >/dev/null || fail "P2: 읽는 쪽이 바뀐 요청의 새 행을 쓰지 않음"
 [ "$(jq -s '[.[] | select(.request_key == "sess-1:m22")] | length' "$LEDGER")" -eq 2 ] || fail "P2: 바뀐 요청의 옛 행이 지워지거나 새 행이 없음"
 [ "$(shasum -a 256 < "$WDA/usage.jsonl")" = "$usage_sha_before" ] && [ "$(lib "_usage_summary_child '$WDA/usage.jsonl'")" = "$child_before" ] || fail "P2: usage.jsonl·자식 집계가 바뀜"
-[ "$(lib "usage_summary '$WDA/usage.jsonl'" | jq -c 'del(.main_orchestrator)')" = "$(printf '%s' "$child_before" | jq -c 'del(.main_orchestrator)')" ] || fail "P2: 부모 원장이 자식 합계를 바꿈"
+[ "$(lib "usage_summary '$WDA/usage.jsonl'" | jq -c 'del(.main_orchestrator, .explore, .feature_total)')" = "$(printf '%s' "$child_before" | jq -c 'del(.main_orchestrator, .explore, .feature_total)')" ] || fail "P2: 부모 원장이 자식 합계를 바꿈"
 pass "P2(C02): 요청당 한 행(스트리밍 묶음·id 없음·잘린 줄·sidechain·subagent·synthetic 제외), 두 번째 collect 0행, 재개·usage 변경은 두 행만, 자식 기록·집계 불변"
 
 # ===== P1(C01) 귀속 =====
@@ -192,14 +192,14 @@ keys_of() { printf '%s' "$rows" | jq -c --arg k "$1" --arg f fa '[.[] | select(
   || fail "P1: A 귀속 요청 불일치: $(keys_of attributed)"
 [ "$(keys_of shared)" = '["sess-1:m07"]' ] && printf '%s' "$rows" | jq -e '.["sess-1:m07"].attribution.feature_ids == ["fa","fb"]' >/dev/null || fail "P1: A+B 요청이 shared 가 아님"
 printf '%s' "$rows" | jq -e '.["sess-1:m05"].attribution == {kind: "feature", feature_ids: ["fb"]} and .["sess-2:s2m3"].attribution.feature_ids == ["fb"]
-  and .["sess-1:m06"].attribution.kind == "unattributed" and .["sess-2:s2m2"].attribution.kind == "unattributed"' >/dev/null || fail "P1: B·일반 요청 귀속 불일치"
+  and .["sess-1:m06"].attribution == {kind: "feature", feature_ids: ["fb"]} and .["sess-2:s2m2"].attribution.kind == "unattributed"' >/dev/null || fail "P1: B·일반 요청 귀속 불일치"
 printf '%s' "$sum" | jq -e '.main_orchestrator as $m | .status == "partial" and $m.status == "partial"
-  and $m.attributed.requests == 11 and $m.shared.requests == 1 and $m.unattributed_in_window.requests == 11
+  and $m.attributed.requests == 11 and $m.shared.requests == 1 and $m.unattributed_in_window.requests == 10
   and $m.unobserved_sessions.sessions == 1 and $m.unobserved_sessions.session_ids == ["sess-gone"]
   and .attribution.windows == [{session_id: "sess-1", first_index: 0, last_index: 22}, {session_id: "sess-2", first_index: 0, last_index: 0}]
-  and (.metrics.requests == 23)' >/dev/null \
+  and (.metrics.requests == 22)' >/dev/null \
   || fail "P1: A 요약 불일치: $(printf '%s' "$sum" | jq -c '{status, m: (.main_orchestrator | {status, a: .attributed.requests, s: .shared.requests, u: .unattributed_in_window.requests, unobs: .unobserved_sessions}), w: .attribution.windows, n: .metrics.requests}')"
-# 창 안 미귀속 = m06 m11 m12 m13 m16 m17 m18 m19 m20 m21 m22 중 m23(마지막 A 증거) 이전 — sess-2 의 s2m2(창 밖)·B 전용 요청은 없다
+# m06 은 fb 러너의 결과(tu05)를 소비해 fb 다. 창 안 미귀속 = m11 m12 m13 m16 m17 m18 m19 m20 m21 m22 중 m23(마지막 A 증거) 이전 — sess-2 의 s2m2(창 밖)·B 전용 요청은 없다
 printf '%s' "$sum" | jq -e '(.by_session | keys) == ["sess-1","sess-2"] and .by_session["sess-2"].requests == 1' >/dev/null || fail "P1: 세션별 창 불일치: $(printf '%s' "$sum" | jq -c '.by_session | map_values(.requests)')"
 pass "P1(C01): A 귀속은 A 증거 요청뿐(두 세션), A+B 는 shared(나누지 않음), 일반 요청은 A 창 안에서만, B 전용·결속 안 된 세션 없음, 전사 없는 결속 세션은 미관측"
 
@@ -216,7 +216,7 @@ printf '%s' "$rows" | jq -e '
   and (.["sess-1:m01"].pricing_assumptions | any(test("구독")))' >/dev/null \
   || fail "P3: 가격 판정 불일치: $(printf '%s' "$rows" | jq -c '[.["sess-1:m17","sess-1:m18","sess-1:m19","sess-1:m20","sess-1:m21","sess-1:m22"] | {message_id, cost_kind, usage_error, estimated_cost_usd, side: .side_iterations}]')"
 nb="$(lib "usage_summary '$WDB/usage.jsonl'")"; cb="$(lib "_usage_summary_child '$WDB/usage.jsonl'")"
-[ "$nb" = "$cb" ] && printf '%s' "$nb" | jq -e '.main_orchestrator == {status: "unobserved", reason: "대화형 메인 세션 전사는 다른 작업과 섞여 러너가 귀속할 수 없다 — 이 합계는 러너가 띄운 자식 호출만이다"} and .invocations == 2' >/dev/null \
+[ "$(jq 'del(.explore, .feature_total)' <<< "$nb")" = "$(jq 'del(.explore, .feature_total)' <<< "$cb")" ] && printf '%s' "$nb" | jq -e '.main_orchestrator == {status: "unobserved", reason: "대화형 메인 세션 전사는 다른 작업과 섞여 러너가 귀속할 수 없다 — 이 합계는 러너가 띄운 자식 호출만이다"} and .invocations == 2' >/dev/null \
   || fail "P3: 부모 원장 없는 usage_summary 가 기존 출력과 다름: $nb"
 lib "usage_summary '$WDA/usage.jsonl'" | jq -e '.main_orchestrator.status == "partial" and .main_orchestrator.attributed.requests == 11 and .scope == "child_invocations" and .invocations == 2' >/dev/null \
   || fail "P3: 원장 있는 usage_summary 의 main_orchestrator 불일치"
@@ -246,7 +246,7 @@ printf '%s' "$rows" | jq -e '(.["sess-1:m15"] | .context_calls == [150005, 15000
   and (.["sess-1:m14"] | .context == 250010 and .large_context_short_output == true and .stage == "review")
   and (.["sess-1:m01"].stage == "worker")
   and (.["sess-1:m16"] | .context == null and .context_calls == [])
-  and (.["sess-1:m08"].envelope_ids == ["req-x:g1:NEXT_NATIVE"]) and (.["sess-1:m09"].envelope_ids == ["req-x:g1:NEXT_NATIVE"])
+  and (.["sess-1:m08"].envelope_ids == ["req-a:g1:NEXT_NATIVE"]) and (.["sess-1:m09"].envelope_ids == ["req-a:g1:NEXT_NATIVE"])
   and (.["sess-1:m12"].compactions == [{trigger: "auto", pre_tokens: 300000, post_tokens: 20000}])' >/dev/null \
   || fail "P4: 요청 행의 context·단계·봉투·압축 불일치: $(printf '%s' "$rows" | jq -c '[.["sess-1:m14","sess-1:m15","sess-1:m16"] | {message_id, context_calls, context, large_context_short_output, stage}]')"
 printf '%s' "$sum" | jq -e '.metrics as $x
@@ -268,15 +268,16 @@ mkdir "$WDA/.runner.lock" && echo $$ > "$WDA/.runner.lock/pid"   # 살아 있는
 before_a="$(tree_sum "$WTA")"; before_b="$(tree_sum "$WTB")"; before_c="$(tree_sum "$CLAUDE_DIR")"; before_r="$(tree_sum "$REPO/.claude")"
 cr_json="$(cd "$REPO" && bash .claude/skills/feature/scripts/feature-run.sh --feature fa --cost-report --json 2>"$TMP/cr.err")" || fail "P5: --cost-report --json 실패: $(cat "$TMP/cr.err")"
 cr_txt="$(cd "$REPO" && bash .claude/skills/feature/scripts/feature-run.sh --feature fa --cost-report 2>>"$TMP/cr.err")" || fail "P5: --cost-report 실패: $(cat "$TMP/cr.err")"
-printf '%s' "$cr_json" | jq -e '.feature_id == "fa" and .child.invocations == 2 and .parent.main_orchestrator.attributed.requests == 11 and .parent.unobserved_sessions[0].session_id == "sess-gone"' >/dev/null \
+printf '%s' "$cr_json" | jq -e '.feature_id == "fa" and .child.invocations == 2 and .parent.main_orchestrator.attributed.requests == 11 and .parent.unobserved_sessions[0].session_id == "sess-gone"
+  and .summary.main_orchestrator.attributed.requests == 11 and (.child | has("feature_total") | not) and (.summary.feature_total | .complete == false and (.incomplete_reasons | index("parent_session_unobserved")) != null)' >/dev/null \
   || fail "P5: --cost-report JSON 불일치: $(printf '%s' "$cr_json" | jq -c '{feature_id, c: .child.invocations, p: .parent.main_orchestrator.attributed}')"
-case "$cr_txt" in *"[COST REPORT] feature fa"*"자식 호출 2건"*"부모 오케스트레이터(partial): 귀속 11건"*) ;; *) fail "P5: --cost-report 텍스트 불일치: $cr_txt";; esac
+case "$cr_txt" in *"[COST REPORT] feature fa"*"자식 호출 2건"*"부모 오케스트레이터(partial): 귀속 11건"*"피처 확인액 "*"부분 집계: "*) ;; *) fail "P5: --cost-report 텍스트 불일치: $cr_txt";; esac
 an="$(bash "$SKILL_SRC/scripts/parent-usage.sh" analyze --worktree "$WTA" --worktree "$WTB" "$T1" "$T2")" || fail "P5: analyze 실패"
 [ "$(tree_sum "$WTA")" = "$before_a" ] && [ "$(tree_sum "$WTB")" = "$before_b" ] && [ "$(tree_sum "$CLAUDE_DIR")" = "$before_c" ] && [ "$(tree_sum "$REPO/.claude")" = "$before_r" ] \
   || fail "P5: --cost-report·analyze 가 worktree·.agent-work·전사·스킬 파일을 바꿈"
 [ ! -e "$TMP/model-calls.log" ] || fail "P5: 모델 CLI 가 호출됨"
 printf '%s' "$an" | jq -e '.kind == "parent_usage_analysis" and .label == "expected" and (.sessions | length) == 2
-  and .features.fa.attribution.attributed == 11 and .features.fa.attribution.shared == 1 and .features.fb.attribution.attributed == 2
+  and .features.fa.attribution.attributed == 11 and .features.fa.attribution.shared == 1 and .features.fb.attribution.attributed == 3
   and .sessions[0].parse_stats.unidentified_records == 1 and .totals.requests == 26' >/dev/null \
   || fail "P5: analyze 출력 불일치: $(printf '%s' "$an" | jq -c '{kind, n: (.sessions | length), fa: .features.fa.attribution, fb: .features.fb.attribution, t: .totals.requests}')"
 printf '%s' "$an" > "$TMP/analysis.json"
@@ -309,7 +310,7 @@ T6="$TMP/transcripts/sess-6.jsonl"
 lib "_parent_usage_feature_map '$WTA' '$WTB' > '$TMP/fm6.json'; parent_usage_rows '$T6' sess-6 '$TMP/fm6.json'" > "$TMP/rows6.jsonl" || fail "P6: 행 생성 실패"
 jq -sce '(map({key: .message_id, value: {p: .purpose, k: .attribution.kind, f: .attribution.feature_ids}}) | from_entries) as $r
   | $r.e1 == {p: "exploration", k: "unattributed", f: []} and $r.e2 == {p: "exploration", k: "unattributed", f: []}
-  and $r.e3 == {p: "runner_invocation", k: "feature", f: ["fa"]} and $r.e4 == {p: "runner_invocation", k: "feature", f: ["fb"]}
+  and $r.e3 == {p: "runner_invocation", k: "feature", f: ["fa"]} and $r.e4 == {p: "runner_invocation", k: "unattributed", f: []}
   and $r.e5 == {p: "state_check", k: "feature", f: ["fa"]}
   and $r.e6 == {p: "exploration", k: "unattributed", f: []} and $r.e7 == {p: "exploration", k: "unattributed", f: []} and $r.e8 == {p: "exploration", k: "unattributed", f: []}
   and $r.e9 == {p: "runner_invocation", k: "feature", f: ["fb"]} and $r.e10 == {p: "exploration", k: "unattributed", f: []}' "$TMP/rows6.jsonl" >/dev/null \
@@ -474,7 +475,7 @@ done > "$TMP/stop-functions.sh"
 stop_run() { # worktree 문장 → RC, $TMP/stop.log, $TMP/collects(수집 호출 수) — 러너와 같은 셸 옵션
   RC=0; : > "$TMP/collects"
   WORK_DIR=.agent-work COLLECTS="$TMP/collects" bash -c 'set -euo pipefail; cd "$1"; ROOT="$1"
-    source "$2/scripts/lib/telemetry.sh"; source "$2/scripts/lib/parent-usage.sh"; source "$3"
+    source "$2/scripts/lib/telemetry.sh"; source "$2/scripts/lib/parent-usage.sh"; source "$2/scripts/lib/usage-collect.sh"; source "$2/scripts/lib/explore-usage.sh"; source "$3"
     eval "$(declare -f parent_usage_collect | sed "1s/parent_usage_collect/real_collect/")"
     parent_usage_collect() { echo x >> "$COLLECTS"; real_collect "$@"; }
     STATE="$WORK_DIR/run-state.json"; STAGE=worker; RUN_STATE_LOADED=1; NATIVE_CONTINUATION_STATUS=armed; NATIVE_CONTINUATION_WAIT_CMD=""

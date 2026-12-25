@@ -98,11 +98,30 @@ pub fn marked(dir: &Path) {
         "version": 1, "stage": "worker", "status": "RUNNING", "reason": private,
         "updated_at": "2026-12-17 10:00:11", "history": history,
     });
+    let block = |requests: u64, cost: u64, unknown: u64| {
+        json!({
+            "requests": requests, "estimated_cost_usd": cost, "cost_unknown_requests": unknown,
+            "session_id": MARK,
+        })
+    };
     let cost = json!({
         "reported_cost_usd": 1.5, "estimated_cost_usd": 0.5, "session_id": MARK, "path": private,
         "main_orchestrator": {
             "status": "observed", "session_id": MARK,
             "attributed": { "estimated_cost_usd": 2.5, "transcript": private },
+        },
+        "feature_total": {
+            "confirmed_cost_usd": 15, "child_confirmed_cost_usd": 10,
+            "parent_confirmed_cost_usd": 2, "explore_confirmed_cost_usd": 3,
+            "complete": false, "incomplete_reasons": ["parent_shared_cost_unknown"], "path": private,
+            "excluded": {
+                "parent_shared": block(2, 1, 1), "parent_unattributed_in_window": block(1, 2, 0),
+                "explore_shared": block(1, 3, 0), "explore_unattributed": block(1, 3, 0),
+                "unobserved_parent_sessions": 0,
+            },
+        },
+        "explore": {
+            "status": "observed", "agents": { "linked": 3, "feature": 1 }, "transcript": private,
         },
     });
     let question = json!({

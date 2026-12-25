@@ -2,11 +2,11 @@
 # =============================================================
 # .claude/skills/feature/scripts/lib/cost-budget.sh
 # 비용 예산 admission — 러너가 통제하는 다음 '새' 유료 호출 직전에만 예산을 본다(모델·훅·네트워크 호출 없음).
-# scripts/lib/bootstrap.sh 가 parent-usage.sh 뒤에 source 한다. 단독 도구(scripts/cost-budget.sh — PreToolUse 재검사)는 lib/telemetry.sh·lib/parent-usage.sh 와 함께 직접 source 한다 —
+# scripts/lib/bootstrap.sh 가 parent-usage.sh 뒤에 source 한다. 단독 도구(scripts/cost-budget.sh — PreToolUse 재검사)는 lib/telemetry.sh·lib/parent-usage.sh·lib/usage-collect.sh·lib/explore-usage.sh 와 함께 직접 source 한다 —
 # 함수·변수 정의뿐이다. 설정은 config.sh 의 FEATURE_MAX_COST_USD · FEATURE_WARN_COST_USD · ROLE_MAX_COST_USD · ROLE_WARN_COST_USD · COST_BUDGET_UNOBSERVED_POLICY(없으면 빈 값·warn).
 # 호출 지점은 네 곳뿐이다: router 의 legacy CLI 분기(invocation id 발행 직전) 두 곳, native_role_call 의 요청 없음 분기(native_prepare 직전), codex_app_begin 의 새 turn 직전.
 #   결과 소비·검사·체크포인트·진단·finalize 경로에서는 부르지 않는다. 예산 초과로 모델·effort 를 바꾸거나 세션을 새로 열거나 재전송·원복하지 않는다.
-# 지출 = usage.jsonl(usage_dedup) 의 reported cost_usd + estimated_cost_usd + 부모 귀속 추정(parent_usage_collect 뒤 parent_usage_summary). 누적이라 재개·새 리뷰 attempt·워커 세대 교체로 줄지 않는다.
+# 지출 = usage_collect 뒤 usage_summary 의 feature_total.confirmed_cost_usd(자식 + 부모 귀속 + Explore 귀속, 요청마다 한 번). 누적이라 재개·새 리뷰 attempt·워커 세대 교체로 줄지 않는다.
 #   공유·창 안 미귀속·추정 불가 행·미관측 세션은 옆에 따로 보고하고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 행뿐이다.
 # 멈춤: 최상위 러너(stop_need_user 정의됨)는 NEED_USER COST_BUDGET_EXCEEDED|COST_BUDGET_UNOBSERVED(exit 2), 하위 루프는 <WORK_DIR>/cost-budget-stop.json 을 쓰고 exit 44
 #   (feature-run.sh native_propagate_rc 가 같은 stop_need_user 로 올린다). 형식이 틀린 설정은 같은 경로의 ENV_ERROR 다.
@@ -42,14 +42,16 @@ _cost_budget_limits() {
     '{feature_max: (if $fm == "" then null else ($fm | tonumber) end), feature_warn: (if $fw == "" then null else ($fw | tonumber) end), role_max: $rm, role_warn: $rw}'
 }
 
-# cost_budget_spend <work_dir> [role] → JSON {scope, child, parent_attributed, shared, unattributed, unknown_rows, unobserved_sessions, parent_incomplete_sessions, parent_incomplete[], parent_unavailable, parent_unobserved, total_known}
-#   role 이 없으면 피처 지출(자식 + 부모 귀속 — 부모 원장을 먼저 collect 한다), 있으면 그 역할의 자식 행만(부모 항목은 null).
+# cost_budget_spend <work_dir> [role] → JSON {scope, child, parent_attributed, explore_attributed, shared, explore_shared, unattributed, unknown_rows, unobserved_sessions, parent_incomplete_sessions, parent_incomplete[], parent_unavailable, parent_unobserved, total_known}
+#   role 이 없으면 피처 지출(usage_collect 를 먼저 한 번 부른 뒤 usage_summary 의 feature_total), 있으면 그 역할의 자식 행만(부모·Explore 항목은 null).
 #   usage.jsonl 의 읽을 수 없는 줄은 추정 불가 행으로 센다. 부모 수집·요약 실패는 parent_unavailable, 귀속 가능한 부모 요청이 없는 부모 요약은 parent_unobserved(둘 다 미관측)이다 — 0 달러로 세지 않는다.
 #   과거 관측(원장 행)과 이번 관측의 완전성은 따로 본다: unobserved_sessions 는 원장에 행이 한 번도 없는 결속 세션, parent_incomplete 는 원장에 행이 있어도
 #   이번 수집이 그 세션을 온전히 읽지 못한 세션(parent_usage_collect 의 sessions[].incomplete)이다 — 그 뒤의 지출은 원장에 없을 수 있다.
-#   부모의 추정 불가 요청·보조 호출은 귀속·공유·창 안 미귀속 모두 unknown_rows 에 센다. 부모 귀속 지출에는 보조 호출(side iteration)의 추정 비용을 포함한다(본 요청 행에 접지 않은 별도 값).
+#   unknown_rows = 자식의 추정 불가·읽을 수 없는 행 + 부모의 추정 불가 요청·보조 호출(귀속·공유·창 안 미귀속) + Explore 의 추정 불가 요청(귀속·공유). 미귀속 Explore 는 이 피처의 증거가 없어 세지 않는다.
 cost_budget_spend() {
-  local wd="$1" role="${2:-}" child fid p="" coll=""
+  local wd="$1" role="${2:-}" child fid p s="" tmp coll=""
+  # 피처 지출은 원장을 읽기 전에 수집한다 — 재관측이 자식 행(usage.jsonl)도 보정한다
+  if [ -z "$role" ]; then coll="$(usage_collect "${PROJECT_ROOT:-$PWD}" "$wd" 2>/dev/null | jq -c '.parent | select(.failed | not)')" || coll=""; fi
   child="$( { [ ! -f "$wd/usage.jsonl" ] || cat "$wd/usage.jsonl"; } | jq -nRc --arg role "$role" "$USAGE_JQ_DEFS"'
     [inputs | select(test("\\S")) | (fromjson? // "__bad__")] as $all
     | ($all | map(select(type != "object")) | length) as $bad
@@ -58,29 +60,34 @@ cost_budget_spend() {
        unknown: (($rows | map(select(usage_cost_unknown)) | length) + $bad)}')" || return 1
   if [ -n "$role" ]; then
     jq -nc --arg role "$role" --argjson c "$child" \
-      '{scope: ("role:" + $role), child: $c.known, parent_attributed: null, shared: null, unattributed: null,
+      '{scope: ("role:" + $role), child: $c.known, parent_attributed: null, explore_attributed: null, shared: null, explore_shared: null, unattributed: null,
         unknown_rows: $c.unknown, unobserved_sessions: null, parent_incomplete_sessions: null, parent_incomplete: [], parent_unavailable: false, parent_unobserved: false, total_known: $c.known}'
     return
   fi
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cost-budget.XXXXXX")" || return 1
+  { [ ! -f "$wd/usage.jsonl" ] || cat "$wd/usage.jsonl"; } | jq -cR 'fromjson? | objects' > "$tmp" && s="$(usage_summary "$tmp" "$wd")" || s=""
+  rm -f "$tmp"
+  [ -n "$s" ] || return 1
+  # 결속 세션의 미관측은 셀 행이 하나도 없어 요약이 {} 일 때도 알려야 하므로 부모 요약에서 읽는다
   fid="$(jq -r '.feature // empty' "$wd/feature.json" 2>/dev/null || true)"; [ -n "$fid" ] || fid="${FEATURE_ID:-}"
-  if coll="$(parent_usage_collect "${PROJECT_ROOT:-$PWD}" 2>/dev/null)"; then p="$(parent_usage_summary "$wd" "$fid" 2>/dev/null)" || p=""; fi
+  p="$(parent_usage_summary "$wd" "$fid" 2>/dev/null | jq -c '{unobserved: [(.unobserved_sessions // [])[].session_id], observed: (.main_orchestrator != null)}')" || p=""
   # 요약·수집 결과는 세션·지표가 많으면 커진다 — 인자(--argjson)가 아니라 stdin 으로 넘긴다
-  { printf '%s\n' "${p:-null}"; printf '%s\n' "${coll:-null}"; } | jq -nc --argjson c "$child" '
+  printf '%s\n' "$s" "${p:-null}" "${coll:-null}" | jq -nc --argjson c "$child" '
     def est($b): ($b.total_estimated_cost_usd // $b.estimated_cost_usd // 0);
     def unk($b): ($b.cost_unknown_requests_including_auxiliary // (($b.cost_unknown_requests // 0) + ($b.auxiliary.cost_unknown_iterations // 0)));
-    input as $p | input as $coll
-    | ($p.main_orchestrator // null) as $m
-    | (if $m == null then 0 else est($m.attributed) end) as $pa
-    | [($p.unobserved_sessions // [])[].session_id] as $never
-    | [($coll.sessions // [])[] | select(.session_id as $s | $never | index($s) | not)
+    input as $s | input as $p | input as $coll
+    | (if $p.observed then $s.main_orchestrator else null end) as $m
+    | ($p == null or $coll == null) as $unavailable
+    | [($coll.sessions // [])[] | select(.session_id as $id | $p.unobserved // [] | index($id) | not)
        | {session_id, reasons: .incomplete}
        | select((.reasons | length) > 0)] as $inc
-    | {scope: "feature", child: $c.known, parent_attributed: $pa,
-       shared: (if $m == null then null else est($m.shared) end), unattributed: (if $m == null then null else est($m.unattributed_in_window) end),
-       unknown_rows: ($c.unknown + (if $m == null then 0 else unk($m.attributed) + unk($m.shared) + unk($m.unattributed_in_window) end)),
-       unobserved_sessions: (if $p == null then null else ($p.unobserved_sessions | length) end),
-       parent_incomplete_sessions: (if $p == null then null else ($inc | length) end), parent_incomplete: $inc,
-       parent_unavailable: ($p == null), parent_unobserved: ($p != null and $m == null), total_known: ($c.known + $pa)}'
+    | {scope: "feature", child: $c.known, parent_attributed: ($s.feature_total.parent_confirmed_cost_usd // 0), explore_attributed: ($s.feature_total.explore_confirmed_cost_usd // 0),
+       shared: (if $m == null then null else est($m.shared) end), explore_shared: ($s.explore.shared.confirmed_cost_usd // 0), unattributed: (if $m == null then null else est($m.unattributed_in_window) end),
+       unknown_rows: ($c.unknown + (if $m == null then 0 else unk($m.attributed) + unk($m.shared) + unk($m.unattributed_in_window) end)
+         + ($s.explore.attributed.cost_unknown_requests // 0) + ($s.explore.shared.cost_unknown_requests // 0)),
+       unobserved_sessions: (if $unavailable then null else ($p.unobserved | length) end),
+       parent_incomplete_sessions: (if $unavailable then null else ($inc | length) end), parent_incomplete: $inc,
+       parent_unavailable: $unavailable, parent_unobserved: ($unavailable == false and $m == null), total_known: ($s.feature_total.confirmed_cost_usd // $c.known)}'
 }
 
 # limits policy role model effort label work_dir → {code: ADMIT|COST_BUDGET_EXCEEDED|COST_BUDGET_UNOBSERVED, warnings[], detail}
@@ -103,7 +110,7 @@ _cost_budget_evaluate() {
         if $ra and $rs != null and $l.role_warn[$role] != null and $rs.total_known >= $l.role_warn[$role] then "\($role) 지출 \($rs.total_known | usd) ≥ ROLE_WARN_COST_USD \($role)=\($l.role_warn[$role])" else empty end]) as $warn_lv
     | (if ($over | length) > 0 then "COST_BUDGET_EXCEEDED" elif $unk > 0 and $policy == "stop" then "COST_BUDGET_UNOBSERVED" else "ADMIT" end) as $code
     | ([if $fa then (if $fs == null then "피처: 지출 계산 실패(미관측)"
-                     else "피처 확정 추정 \($fs.total_known | usd) = 자식 \($fs.child | usd) + 부모 귀속 \($fs.parent_attributed | usd) / 옆에 따로: 부모 공유 \($fs.shared | usd) · 창 안 미귀속 \($fs.unattributed | usd) · 추정 불가 행 \($fs.unknown_rows)건 · 미관측 세션 \($fs.unobserved_sessions // "?")개\(if ($fs.parent_incomplete_sessions // 0) > 0 then " · 이번 관측이 불완전한 부모 세션 \($fs.parent_incomplete_sessions)개(\([$fs.parent_incomplete[] | .session_id + ": " + (.reasons | join(", "))] | join("; ")))" else "" end)\(if $fs.parent_unavailable then " · 부모 원장 수집·요약 실패(미관측)" elif $fs.parent_unobserved then " · 이 피처에 귀속되는 부모 요청 없음(미관측 — 0 달러 아님)" else "" end)" end) else empty end,
+                     else "피처 확정 추정 \($fs.total_known | usd) = 자식 \($fs.child | usd) + 부모 귀속 \($fs.parent_attributed | usd) + Explore 귀속 \($fs.explore_attributed | usd) / 옆에 따로: 부모 공유 \($fs.shared | usd) · Explore 공유 \($fs.explore_shared | usd) · 창 안 미귀속 \($fs.unattributed | usd) · 추정 불가 행 \($fs.unknown_rows)건 · 미관측 세션 \($fs.unobserved_sessions // "?")개\(if ($fs.parent_incomplete_sessions // 0) > 0 then " · 이번 관측이 불완전한 부모 세션 \($fs.parent_incomplete_sessions)개(\([$fs.parent_incomplete[] | .session_id + ": " + (.reasons | join(", "))] | join("; ")))" else "" end)\(if $fs.parent_unavailable then " · 부모 원장 수집·요약 실패(미관측)" elif $fs.parent_unobserved then " · 이 피처에 귀속되는 부모 요청 없음(미관측 — 0 달러 아님)" else "" end)" end) else empty end,
         if $ra then (if $rs == null then "\($role): 지출 계산 실패(미관측)" else "\($role) 자식 호출 \($rs.total_known | usd)(추정 불가 행 \($rs.unknown_rows)건)" end) else empty end] | join(" / ")) as $spend
     | ([if $l.feature_max != null then "FEATURE_MAX_COST_USD=\($l.feature_max)" else empty end, if $l.feature_warn != null then "FEATURE_WARN_COST_USD=\($l.feature_warn)" else empty end,
         if $l.role_max[$role] != null then "ROLE_MAX_COST_USD \($role)=\($l.role_max[$role])" else empty end, if $l.role_warn[$role] != null then "ROLE_WARN_COST_USD \($role)=\($l.role_warn[$role])" else empty end,

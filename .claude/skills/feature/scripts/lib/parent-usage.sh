@@ -14,7 +14,8 @@
 #   parse_stats.trailing_unparsable_lines = 끝에 이어진 읽을 수 없는 줄(쓰는 중인 마지막 줄) — unparsable_lines 에서 이것을 뺀 나머지가 중간 손상이다.
 #   subagent 전사·sidechain 레코드는 읽지 않는다 — native 자식 사용량은 usage.jsonl 에만 있다.
 # 귀속: 요청이 내보낸 tool_use 와 그 요청 직전 구간(앞 요청 뒤의 레코드)이 소비한 tool_result·훅 텍스트의 증거만 쓴다
-#   (native dispatch tool_use_id · feature-run.sh --feature <id> · 피처 worktree 안 경로 · [FEATURE-ENVELOPE v1] 헤더). 하나면 feature, 여럿이면 shared(나누지 않는다), 없으면 unattributed.
+#   (native dispatch tool_use_id · 러너 실행과 그 결과 · 피처 worktree 안 경로 · 전달 레코드의 봉투 헤더 — 판정은 lib/usage-evidence.jq). 하나면 feature, 여럿이거나 다른 저장소의 피처 증거가 섞이면
+#   shared(나누지 않는다), 없으면 unattributed. 다른 저장소의 피처 증거는 attribution.other_feature_evidence: true 로만 남긴다(없으면 키도 없다).
 # 비용: telemetry.sh claude_model_pricing 과 native 추정의 TTL 규칙을 그대로 쓴다 — API 표준 요금 환산 추정치이지 구독 청구액이 아니다. 근거가 없으면 unknown(0 달러 아님).
 # =============================================================
 PARENT_USAGE_SCHEMA_VERSION=1
@@ -28,15 +29,22 @@ _parent_usage_sha_tool() { # stdin 없이 파일 인자들 → "<sha>  <file>" �
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
-# 피처 지도: worktree 목록 → {features:[{id, paths[], rx, history[{stage, epoch}]}], dispatch:{tool_use_id: feature_id}}
+# 피처 지도: worktree 목록 → {features:[{id, paths[], history[{stage, epoch}], requests[]}], repo_paths[], dispatch:{tool_use_id: feature_id}}
+#   repo_paths = 첫 worktree 가 속한 저장소의 모든 worktree(main 포함) 루트의 논리·물리 경로. requests = 그 worktree 의 native 요청 id(봉투 헤더 검증용).
 #   피처 id = <worktree>/<WORK_DIR>/feature.json 의 feature, 없으면 브랜치 feature/<id>. 둘 다 없는 worktree 는 뺀다.
 #   history 의 at(러너의 지역 시각 '%F %T')은 지금 시간대 오프셋으로 epoch 로 바꾼다(단계 결속용 — 관측 근사).
 _parent_usage_feature_map() { # worktree...
-  local wt wd id br phys hist tus off tzs f
+  local wt wd id br phys hist reqs off tzs f roots
   local files=()
   off="$(date +%z)"
   tzs=$(( (10#${off:1:2} * 3600 + 10#${off:3:2} * 60) ))
   [ "${off:0:1}" = "-" ] && tzs=$(( -tzs ))
+  roots="$({ [ $# -eq 0 ] || git -C "$1" worktree list --porcelain 2>/dev/null || true; } | sed -n 's/^worktree //p' \
+    | while IFS= read -r wt; do printf '%s\n' "$wt"; (cd "$wt" 2>/dev/null && pwd -P) || true; done)"
+  for wt in "$@"; do
+    phys="$(cd "$wt" 2>/dev/null && pwd -P)" || continue
+    ! grep -qxF -- "$phys" <<< "$roots" || roots+=$'\n'"${wt%/}"
+  done
   for wt in "$@"; do
     wt="${wt%/}"
     [ -d "$wt" ] || continue
@@ -51,102 +59,56 @@ _parent_usage_feature_map() { # worktree...
     [ -n "$hist" ] || hist='[]'
     files=()
     for f in "$wd"/native-agent/requests/*.json; do [ -f "$f" ] && files+=("$f"); done
-    tus='[]'
+    reqs='{"tool_use_ids":[],"requests":[]}'
     if [ "${#files[@]}" -gt 0 ]; then
-      tus="$(jq -cn '[inputs | objects | .dispatch_attempt | objects | .tool_use_id | strings | select(length > 0)]' "${files[@]}" 2>/dev/null)" || tus='[]'
+      reqs="$(jq -cn '[inputs | objects] | {tool_use_ids: [.[].dispatch_attempt | objects | .tool_use_id | strings | select(length > 0)], requests: [.[].request_id | strings]}' "${files[@]}" 2>/dev/null)" \
+        || reqs='{"tool_use_ids":[],"requests":[]}'
     fi
-    jq -nc --arg id "$id" --arg wt "$wt" --arg phys "$phys" --argjson hist "$hist" --argjson tus "$tus" \
-      '{id: $id, paths: ([$wt, $phys] | unique), history: $hist, tool_use_ids: $tus}'
-  done | jq -sc --argjson tz "$tzs" '
-    def rxq: gsub("(?<c>[\\\\.^$|?*+()\\[\\]{}])"; "\\\(.c)");
+    jq -nc --arg id "$id" --arg wt "$wt" --arg phys "$phys" --argjson hist "$hist" --argjson reqs "$reqs" \
+      '{id: $id, paths: ([$wt, $phys] | unique), history: $hist} + $reqs'
+  done | jq -sc --argjson tz "$tzs" --arg roots "$roots" '
     group_by(.id)
-    | map({id: .[0].id, paths: (map(.paths[]) | unique), history: .[0].history, tool_use_ids: (map(.tool_use_ids[]) | unique)})
-    | {features: map({id, paths,
-                      rx: ("(?:" + (.paths | map(rxq) | join("|")) + ")(?:$|[/\\s\"\\x27;&|)])"),
+    | map({id: .[0].id, paths: (map(.paths[]) | unique), history: .[0].history, requests: (map(.requests[]) | unique), tool_use_ids: (map(.tool_use_ids[]) | unique)})
+    | {features: map({id, paths, requests,
                       history: [.history[] | {stage, epoch: (try ((.at | strptime("%Y-%m-%d %H:%M:%S") | mktime) - $tz) catch null)} | select(.epoch != null)]}),
+       repo_paths: ($roots | split("\n") | map(select(length > 0)) | unique),
        dispatch: (map(.id as $i | .tool_use_ids[] | {key: ., value: $i}) | from_entries)}'
 }
 
 # 전사 파서(단일 패스) — 행(가격·sha 전)과 마지막 줄 {parse_stats} 를 낸다. 본문은 메모리 안에서 패턴 대조만 하고 내보내지 않는다.
 PARENT_USAGE_PARSE_JQ='
   def nnum: type == "number" and . >= 0;
-  def empty_span: {consumed: [], feats: [], env: [], compact: false, compactions: []};
-  def path_feats($p): if $p == "" then [] else [$fm.features[] | select(any(.paths[]; . as $w | $p == $w or ($p | startswith($w + "/")))) | .id] end;
-  # Bash 명령에서 feature-run.sh 를 실제로 실행하는 단순 명령만 골라 그 인자 문자열을 낸다(echo·grep 의 인자나 따옴표 안의 문구는 실행이 아니다).
-  # 따옴표 안의 공백·구분자는 \u0001 로 가려 한 낱말로 두고, 단순 명령(; & | ( ) 줄바꿈 경계)마다 앞의 VAR=값·env·exec·command·time 등을 건너뛴 첫 낱말이
-  # feature-run.sh 이거나 bash|sh|zsh 의 스크립트(-c 본문은 같은 규칙으로 다시 본다)일 때만 실행으로 본다.
-  # 어휘 분석은 실행 여부를 증명하지 못하므로 결과가 정해진 경우만 이어서 실행된 것으로 본다: && 뒤는 앞 명령이 보통 성공하는 것(cd·export·source·true·echo 등)일 때만,
-  # || 뒤는 앞 명령이 false 일 때만 센다. 결과를 알 수 없는 명령(grep·test 등)·true 뒤의 || 와 제어문 키워드(if·then·do·else…)로 시작한 단순 명령은 증거가 아니다.
-  def mask: gsub("(?<q>\\x27[^\\x27]*\\x27|\"(?:[^\"\\\\]|\\\\.)*\")"; .q | gsub("[ \\t\\n;&|()]"; "\u0001"));
-  def unmask: gsub("\u0001"; " ") | gsub("[\"\\x27]"; "");
-  def is_runner: unmask | test("(^|/)feature-run\\.sh$");
-  def lead_skip: until((.[0] // "") | test("^(?:[A-Za-z_][A-Za-z0-9_]*=.*|(?:env|time|command|exec|nohup)$)") | not; .[1:]);
-  def runner_calls:
-    def seg_calls:
-      lead_skip as $w
-      | ($w[0] // "") as $c0
-      | if ($c0 | is_runner) then [$w[1:] | map(unmask) | join(" ")]
-        elif ($c0 | unmask | test("(^|/)(?:ba|z|da)?sh$")) then
-          ($w[1:]) as $a
-          | (first(range(0; $a | length) | select($a[.] | test("^-[A-Za-z]*c[A-Za-z]*$"))) // null) as $ci
-          | if $ci != null then ($a[$ci + 1] // "" | unmask | runner_calls)
-            else (($a | map(select(startswith("-") | not)) | .[0] // "") as $sc
-                  | if ($sc | is_runner) then [($a | index($sc)) as $k | $a[$k + 1:] | map(unmask) | join(" ")] else [] end) end
-        else [] end;
-    mask
-    | reduce match("(?<sep>&&|\\|\\||[;&|\\n()])|(?<seg>[^;&|\\n()]+)"; "g") as $t
-        ({run: true, st: "unknown", out: []};
-         if $t.captures[0].string != null then
-           $t.captures[0].string as $s
-           | if $s == "&&" then .run = (.st == "ok")
-             elif $s == "||" then .run = (.st == "fail")
-             elif $s == "|" or $s == "(" or $s == ")" then .
-             else .run = true | .st = "unknown" end
-         else
-           [$t.captures[1].string | splits("[ \\t]+") | select(length > 0)] as $tk
-           | if ($tk | length) == 0 then .
-             else (if .run then .out += ($tk | seg_calls) | .st = ($tk | lead_skip | .[0] // "" | unmask
-                                                                    | if test("^(?:cd|pushd|popd|export|source|\\.|true|:|unset|echo|printf)$") then "ok"
-                                                                      elif . == "false" then "fail" else "unknown" end)
-                   else . end) end
-         end)
-    | .out;
-  def tooluse:
+  def empty_span: {consumed: [], feats: [], other: false, env: [], compact: false, compactions: []};
+  def tooluse($cwd):
     (.name // "" | tostring) as $nm
     | (.id // "" | tostring) as $tid
     | (.input | if type == "object" then . else {} end) as $in
     | ($in.command | if type == "string" then . else "" end) as $cmd
     | ([$in.file_path, $in.path, $in.notebook_path] | map(strings) | .[0] // "") as $path
     | ($fm.dispatch[$tid] // null) as $disp
-    | path_feats($path) as $pf
-    | (if $nm == "Bash" then ($cmd | runner_calls) else [] end) as $runs
-    | (if $nm == "Bash" and $cmd != "" then
-         ([$runs[] | match("--feature[= ]+(?<id>[A-Za-z0-9._-]+)"; "g") | .captures[0].string]
-          + [$fm.features[] | . as $f | select($cmd | test($f.rx)) | .id])
-       else [] end) as $cf
+    | ev_tool($fm; $cwd) as $ev
     | {id: $tid,
        cls: (if $nm == "Agent" or $nm == "SendMessage" then (if $disp != null then "dispatch" else "exploration" end)
              elif $nm == "AskUserQuestion" then "user_decision"
-             elif ($nm == "Edit" or $nm == "Write") and ($pf | length) > 0 and ($path | test("(^|/)(request\\.txt|contract-draft\\.toon|decisions\\.jsonl)$")) then "contract_authoring"
-             elif $nm == "Bash" and ($runs | length) > 0 then (if ($runs | any(test("--(contract-impact|cost-report)"))) then "state_check" else "runner_invocation" end)
+             elif ($nm == "Edit" or $nm == "Write") and ($ev.local | length) > 0 and ($path | test("(^|/)(request\\.txt|contract-draft\\.toon|decisions\\.jsonl)$")) then "contract_authoring"
+             elif $ev.runner then (if any($ev.runner_calls[]; .args | test("--(contract-impact|cost-report)")) then "state_check" else "runner_invocation" end)
              elif $nm == "Bash" and ($cmd | test("native-continuation\\.sh[\"\\x27]?\\s+status|run-state\\.json|live\\.log|native-agent/continuation/")) then "state_check"
              elif $nm == "Read" and ($path | test("(^|/)(run-state\\.json|live\\.log)$|/native-agent/continuation/")) then "state_check"
              else "exploration" end),
-       feats: (([$disp // empty] + $cf + $pf) | unique),
+       feats: (([$disp // empty] + $ev.local) | unique), other: $ev.other, runner_calls: $ev.runner_calls,
        ref: (if $nm != "Read" then null
              elif ($path | test("/(\\.claude/skills/feature|versions/[0-9a-f]{40,64}-[^/]+)/SKILL\\.md$")) then "SKILL.md"
              elif ($path | test("/(\\.claude/skills/feature|versions/[0-9a-f]{40,64}-[^/]+)/references/[^/]+$")) then ("references/" + ($path | sub("^.*/"; "")))
-             elif ($path | test("(^|/)conventions\\.md$")) then ("conventions.md" + (if ($pf | length) > 0 then "@" + $pf[0] else "" end))
+             elif ($path | test("(^|/)conventions\\.md$")) then ("conventions.md" + (if ($ev.local | length) > 0 then "@" + $ev.local[0] else "" end))
              else null end)};
-  def absorb($r):
+  def absorb($r; $runners):
     ([$r.message | objects | .content | arrays | .[] | objects | select(.type == "tool_result") | .tool_use_id | strings]) as $tr
-    | ($r | tostring) as $s
-    | (if ($s | contains("[FEATURE-ENVELOPE v1]")) then
-         [$s | match("\\[FEATURE-ENVELOPE v1\\] id=(?<id>[^\\s\\\\\"]+) feature=(?<f>[^\\s\\\\\"]+)"; "g") | {id: .captures[0].string, f: .captures[1].string}]
-       else [] end) as $env
+    | ($r | ev_delivery($fm)) as $env
+    | [$tr[] | $runners[.] // empty] as $ran
     | .consumed += $tr
-    | .feats += ([$tr[] | $fm.dispatch[.] // empty] + [$env[].f])
-    | .env += [$env[].id]
+    | .feats += ([$tr[] | $fm.dispatch[.] // empty] + [$ran[].local[]] + $env.local)
+    | .other = (.other or $env.other or any($ran[]; .other))
+    | .env += $env.envelope_ids
     | .compact = (.compact or $r.isCompactSummary == true
                   or ($r.type == "attachment" and ((($r.attachment | objects | .hookName) // "") == "SessionStart:compact")))
     | .compactions += (if $r.type == "system" and $r.subtype == "compact_boundary" then
@@ -156,7 +118,7 @@ PARENT_USAGE_PARSE_JQ='
             then [.input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens] else [] end;
   def epoch_of: try (sub("\\.[0-9]+"; "") | fromdateiso8601) catch null;
   reduce inputs as $line (
-    {order: [], req: {}, pend: empty_span, st: {lines: 0, unparsable_lines: 0, trailing_unparsable_lines: 0, sidechain_records: 0, foreign_session_records: 0, synthetic_records: 0, unidentified_records: 0}};
+    {order: [], req: {}, runners: {}, pend: empty_span, st: {lines: 0, unparsable_lines: 0, trailing_unparsable_lines: 0, sidechain_records: 0, foreign_session_records: 0, synthetic_records: 0, unidentified_records: 0}};
     .st.lines += 1
     | ($line | try fromjson catch null) as $r
     | if ($line | test("\\S") | not) then .
@@ -172,7 +134,7 @@ PARENT_USAGE_PARSE_JQ='
           elif ($m.id | type) != "string" or $m.id == "" then .st.unidentified_records += 1
           else
             $m.id as $id
-            | [$m.content | arrays | .[] | objects | select(.type == "tool_use") | tooluse] as $tools
+            | [$m.content | arrays | .[] | objects | select(.type == "tool_use") | tooluse($r.cwd | strings // null)] as $tools
             | (if .req[$id] == null then
                  .order += [$id]
                  | .req[$id] = {idx: ((.order | length) - 1), span: .pend}
@@ -181,13 +143,15 @@ PARENT_USAGE_PARSE_JQ='
             | .req[$id].at = ($r.timestamp // null)
             | .req[$id].tools = (reduce $tools[] as $t ((.req[$id].tools // []);
                                    if $t.id != "" and any(.[]; .id == $t.id) then map(if .id == $t.id then $t else . end) else . + [$t] end))
+            | .runners = (reduce ($tools[] | select(.id != "")) as $t (.runners;
+                                   if ($t.runner_calls | length) > 0 then .[$t.id] = {local: ($t.runner_calls | map(.local[]) | unique), other: any($t.runner_calls[]; .other)} else del(.[$t.id]) end))
             | .req[$id].usage = $m.usage
             | .req[$id].model = ($m.model // null)
             | .req[$id].rid = ($r.requestId // null)
             | .req[$id].ver = ($r.version // null)
             | .req[$id].effort = ($r.effort | strings // null)
           end
-      else .pend = (.pend | absorb($r)) end)
+      else .runners as $runners | .pend |= absorb($r; $runners) end)
   | . as $S
   | ($S.order[] as $id | $S.req[$id] as $q
      | ($q.usage | type == "object") as $uo
@@ -207,7 +171,8 @@ PARENT_USAGE_PARSE_JQ='
      | $q.tools as $tools
      | ([$tools[].cls] | unique) as $cls
      | (([$tools[].feats[]] + $q.span.feats) | unique) as $feats
-     | (if ($feats | length) == 1 then "feature" elif ($feats | length) > 1 then "shared" else "unattributed" end) as $kind
+     | ({local: $feats, other: ($q.span.other or any($tools[]; .other))} | ev_attribution) as $attribution
+     | $attribution.kind as $kind
      | ($calls | max) as $ctx
      | ($u.output_tokens | if nnum then . else null end) as $out
      | ($q.at | if type == "string" then epoch_of else null end) as $ep
@@ -225,7 +190,7 @@ PARENT_USAGE_PARSE_JQ='
         context_calls: $calls, context: $ctx,
         cost_usd: null,
         usage_observation_status: $obs.s, usage_error: $obs.e,
-        attribution: {kind: $kind, feature_ids: $feats},
+        attribution: $attribution,
         purpose: (if $q.span.compact then "compaction_recovery"
                   elif ($cls | length) == 1 then $cls[0]
                   elif ($cls | length) > 1 then "mixed"
@@ -247,6 +212,7 @@ PARENT_USAGE_PARSE_JQ='
 
 # 가격 패스 — 행마다 본 요청과 보조 호출(side iteration)을 따로 환산한다. $prices = {model: 가격 JSON}(claude_model_pricing 출력).
 #   estimated: 가격표 모델 · 5m+1h = 캐시 쓰기 · service_tier standard/미보고 · speed fast 아님 · inference_geo us 아님. 아니면 unknown + 사유(0 달러 아님).
+#   단가 적용과 구간 선택은 claude-usage.jq 의 claude_rate_cost 가 한다. pricing_tier = 본 요청에 쓴 구간(low | high, 단일 요금·unknown 은 null).
 PARENT_USAGE_PRICE_JQ='
   def nnum: type == "number" and . >= 0;
   def price($p):
@@ -258,9 +224,7 @@ PARENT_USAGE_PRICE_JQ='
     elif (.service_tier // "standard") != "standard" and .service_tier != "unreported" then {kind: "unknown", err: "SERVICE_TIER_UNPRICED", cost: null}
     elif (.speed // "standard") != "standard" and .speed != "unreported" then {kind: "unknown", err: "SPEED_FAST", cost: null}
     elif .inference_geo == "us" then {kind: "unknown", err: "INFERENCE_GEO_US", cost: null}
-    else {kind: "estimated", err: null,
-          cost: ((.input_tokens * $p.input + .cache_read_input_tokens * $p.cache_read + (.w5 // 0) * $p.cache_write_5m
-                  + (.w1 // 0) * $p.cache_write_1h + .output_tokens * $p.output) / 1000000)} end;
+    else claude_rate_cost($p) | {kind: (if .error == null then "estimated" else "unknown" end), err: .error, cost, tier} end;
   if .request_key == null then .
   else
     . as $m
@@ -273,7 +237,8 @@ PARENT_USAGE_PRICE_JQ='
     | .estimated_cost_usd = $c.cost
     | .cost_kind = $c.kind
     | .usage_error = (.usage_error // $c.err)
-    | .pricing_basis = (if $c.kind == "estimated" then $basis else null end)
+    | .pricing_basis = (if $c.kind == "estimated" then $prices[$m.model].basis else null end)
+    | .pricing_tier = $c.tier
     | .pricing_assumptions = (["API 표준 요금 환산 추정치(구독 사용량·실제 청구액 아님)"]
         + (if $c.kind == "estimated" and ($mu.speed == null or $mu.speed == "unreported") then ["speed 미보고 요청은 standard 로 가정"] else [] end)
         + (if $c.kind == "estimated" and ($mu.inference_geo == null or $mu.inference_geo == "unreported") then ["inference_geo 미보고 요청은 표준 요금(US 전용 아님)으로 가정"] else [] end))
@@ -300,14 +265,14 @@ _parent_usage_build() { # transcript session_id feature_map_file out_dir
   now="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   jq -L "$(dirname "${BASH_SOURCE[0]}")" -nRc --slurpfile fmv "$fm" --arg sid "$sid" --arg tp "$tp" --arg now "$now" --argjson ver "$PARENT_USAGE_SCHEMA_VERSION" \
     --argjson large "${PARENT_LARGE_CONTEXT_TOKENS:-200000}" --argjson short "${PARENT_SHORT_OUTPUT_TOKENS:-500}" \
-    'include "claude-usage"; $fmv[0] as $fm | '"$PARENT_USAGE_PARSE_JQ" < "$tp" > "$out/parsed.jsonl" || return 1
+    'include "claude-usage"; include "usage-evidence"; $fmv[0] as $fm | '"$PARENT_USAGE_PARSE_JQ" < "$tp" > "$out/parsed.jsonl" || return 1
   jq -c 'select(.parse_stats != null) | .parse_stats' "$out/parsed.jsonl" > "$out/stats.json" || return 1
   while IFS= read -r m; do
     [ -n "$m" ] || continue
     p="$(claude_model_pricing "$m")" || continue
     prices="$(jq -c --arg m "$m" --argjson p "$p" '. + {($m): $p}' <<< "$prices")" || return 1
   done < <(jq -r 'select(.request_key != null) | .model, (._sides[]?.model) | strings' "$out/parsed.jsonl" | sort -u)
-  jq -c --argjson prices "$prices" --arg basis "$CLAUDE_PRICING_BASIS" 'select(.request_key != null) | '"$PARENT_USAGE_PRICE_JQ" "$out/parsed.jsonl" > "$out/priced.jsonl" || return 1
+  jq -c -L "$(dirname "${BASH_SOURCE[0]}")" --argjson prices "$prices" 'include "claude-usage"; select(.request_key != null) | '"$PARENT_USAGE_PRICE_JQ" "$out/parsed.jsonl" > "$out/priced.jsonl" || return 1
   # usage_sha: 행마다 전사에서 온 사실(토큰·호출 크기·도구 id·봉투 id·압축)과 그 증거로 정해지는 귀속·목적·단계의 정규 문자열 해시 — 관측 시각은 넣지 않는다.
   #   같은 전사·같은 원장이면 값이 그대로라 멱등이고, 증거가 늦게 생겨 귀속·목적이 바뀌면 해시가 달라져 새 행이 유효 행이 된다.
   : > "$out/sha"
@@ -404,12 +369,12 @@ _parent_usage_observe() { # worktree out_dir
   done < <(parent_usage_bound_sessions "$wd")
 }
 
-# parent_usage_collect <worktree> → <WORK_DIR>/parent-usage.jsonl 에 새 요청·바뀐 요청의 행만 덧붙인다. stdout = 수집 요약 JSON
+# parent_usage_collect <worktree> [work_dir] → <work_dir>(기본: 그 worktree 의 WORK_DIR)/parent-usage.jsonl 에 새 요청·바뀐 요청의 행만 덧붙인다. stdout = 수집 요약 JSON
 #   sessions[].incomplete = 이번 수집이 그 세션을 온전히 읽지 못한 이유(전사를 읽지 못함·원장 요청이 지금 전사에 없음·중간 손상 줄·id 없는 assistant 레코드) — 비면 온전하다.
 #   원장에 행이 있어도 그 뒤의 지출은 원장에 없을 수 있다. 끝에 이어진 읽을 수 없는 줄은 쓰는 중인 줄이라 이유가 아니다.
 parent_usage_collect() {
   local wt="${1%/}" wd ledger tmp rc=0
-  wd="$(_parent_usage_wd "$wt")"; ledger="$wd/parent-usage.jsonl"
+  wd="$(_parent_usage_wd "$wt")"; ledger="${2:-$wd}/parent-usage.jsonl"
   [ -d "$wd" ] || { echo "[parent-usage] $wd 없음" >&2; return 1; }
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/parent-usage.XXXXXX")" || return 1
   if _parent_usage_observe "$wt" "$tmp" > "$tmp/rows.jsonl"; then
@@ -524,18 +489,22 @@ PARENT_USAGE_AGG_JQ='
        windows: [$w[] | {session_id: .sid, first_index: .first, last_index: .last}]};'
 
 # 결속 세션 목록·훅 기록 수와 행으로 피처 요약을 만든다(공용).
-_parent_usage_aggregate() { # feature_id rows_file bound_file hooks_json source_label
-  jq -nc --arg fid "$1" --slurpfile raw "$2" --slurpfile bound "$3" --argjson hooks "$4" --arg source "$5" \
+#   child_keys_file(선택) = 재관측으로 확인한 자식 요청 키 배열. 그 키의 행은 자식 합계에 이미 있어 모든 묶음에서 빼고 child_recorded 로 센다 — 창·세션 관측·귀속 가능 여부는 빼기 전 행으로 정한다.
+_parent_usage_aggregate() { # feature_id rows_file bound_file hooks_json source_label [child_keys_file]
+  jq -nc --slurpfile child "${6:-/dev/null}" --arg fid "$1" --slurpfile raw "$2" --slurpfile bound "$3" --argjson hooks "$4" --arg source "$5" \
     --argjson thrash "${PARENT_COMPACT_THRASH_REQUESTS:-10}" --arg reason "$PARENT_USAGE_UNOBSERVED_DEFAULT_REASON" "$PARENT_USAGE_AGG_JQ"'
     ($raw | map(select((.request_key | type) == "string")) | reduce .[] as $r ({}; .[$r.request_key] = $r) | [.[]]) as $rows
-    | ($rows | feature_view($fid)) as $fv
+    | ($child[0] // [] | map({key: ., value: true}) | from_entries) as $child
+    | ($rows | feature_view($fid)) as $evidence
+    | ($evidence | (.attributed, .shared, .unattributed_in_window) |= map(select($child[.request_key] | not))) as $fv
     | ($rows | map(.session_id) | unique) as $seen
     | [$bound[] | select(.session_id as $s | $seen | index($s) | not)
        | {session_id, sources, reason: (.unobserved_reason // $reason)}] as $unobs
     | [$bound[] | select(.transcript_exists == false and (.session_id as $s | $seen | index($s)))] as $gone
     | ($fv.attributed + $fv.shared + $fv.unattributed_in_window) as $win
-    | (($fv.attributed | length) + ($fv.shared | length)) as $attributable
+    | (($evidence.attributed | length) + ($evidence.shared | length)) as $attributable
     | ([$rows[].observed_at | strings] | max) as $obs_at
+    | ($rows | map(select($child[.request_key])) | length) as $child_recorded
     | {feature_id: $fid, source: $source, observed_at: $obs_at,
        status: (if $attributable == 0 then "unobserved"
                 elif ($unobs | length) > 0 or ($win | any(cost_gap or .usage_observation_status != "transcript")) then "partial"
@@ -544,6 +513,7 @@ _parent_usage_aggregate() { # feature_id rows_file bound_file hooks_json source_
          {status: (if ($unobs | length) > 0 or ($win | any(cost_gap or .usage_observation_status != "transcript")) then "partial" else "observed" end),
           source: $source, observed_at: $obs_at,
           attributed: ($fv.attributed | blk), shared: ($fv.shared | blk), unattributed_in_window: ($fv.unattributed_in_window | blk),
+          child_recorded: $child_recorded,
           unobserved_sessions: {sessions: ($unobs | length), session_ids: [$unobs[].session_id], reasons: [$unobs[].reason] | unique},
           not_reobserved_sessions: [$gone[].session_id],
           cost_basis: "API 표준 요금 환산 추정치(구독 사용량·실제 청구액 아님) — 귀속 합계에는 attributed 만, shared·창 안 미귀속·미관측은 따로 둔다(0 달러 아님)"} end),
@@ -555,7 +525,8 @@ _parent_usage_aggregate() { # feature_id rows_file bound_file hooks_json source_
        note: "요청 수 = 전사의 고유 message.id(본 모델 API 요청) · tool_calls·runner_invocations·dispatches 는 따로 센다 · context 는 개별 본 모델 호출 크기(요청 합계 아님) · 압축 호출 자체의 비용은 전사에 없어 미관측 · 짧은 출력·재읽기만으로 낭비라고 판정하지 않는다"}'
 }
 
-# parent_usage_summary <work_dir> <feature_id> [rows.jsonl] → JSON(DES-007·DES-008 블록). 전사를 파싱하지 않고 원장(또는 주어진 행)만 읽는다.
+# parent_usage_summary <work_dir> <feature_id> [rows.jsonl] [child_keys JSON] → JSON(DES-007·DES-008 블록). 전사를 파싱하지 않고 원장(또는 주어진 행)만 읽는다.
+#   child_keys = native_usage_verified_keys 의 "<session_id>:<message_id>" 배열(기본 없음)
 parent_usage_summary() {
   local wd="$1" fid="$2" rows="${3:-$1/parent-usage.jsonl}" tmp rc=0 wake=0 notice=0 f
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/parent-usage.XXXXXX")" || return 1
@@ -564,33 +535,50 @@ parent_usage_summary() {
   else
     : > "$tmp/rows.jsonl"
   fi
+  printf '%s\n' "${4:-[]}" > "$tmp/child.json"
   parent_usage_bound_sessions "$wd" > "$tmp/bound.jsonl" || rc=1
   for f in "$wd"/native-agent/continuation/*.wake.json; do [ -f "$f" ] && wake=$((wake + 1)); done
   for f in "$wd"/native-agent/continuation/*.notice.json; do [ -f "$f" ] && notice=$((notice + 1)); done
   [ "$rc" != 0 ] || _parent_usage_aggregate "$fid" "$tmp/rows.jsonl" "$tmp/bound.jsonl" \
-    "{\"wake_records\":$wake,\"notice_records\":$notice,\"label\":\"훅 자체 기록(wake·notice) 수 — 전사에는 관측되지 않는 전달\"}" "$wd/parent-usage.jsonl" || rc=1
+    "{\"wake_records\":$wake,\"notice_records\":$notice,\"label\":\"훅 자체 기록(wake·notice) 수 — 전사에는 관측되지 않는 전달\"}" "$wd/parent-usage.jsonl" "$tmp/child.json" || rc=1
   rm -rf "$tmp"
   return "$rc"
 }
 
-# feature-run.sh --cost-report — 자식(usage_summary)과 부모(전사를 메모리에서 다시 읽은 값)를 출력한다. 락·파일 쓰기·모델·훅 없음(임시 파일은 시스템 임시 디렉터리).
-parent_usage_cost_report() { # worktree feature_id [json] [archive] — 4번째 값이 있으면 첫 인자는 finalize archive 다(worktree 를 정리한 피처): 보존된 agent-work/ 의 기록만 읽고 전사는 다시 읽지 않는다
-  local wt="${1%/}" fid="$2" json="${3:-0}" archived="${4:-}" wd tmp child parent rc=0
+# 비용 집계가 읽는 기록만 복사한다(work_dir → dest)
+_parent_usage_copy_records() {
+  local f
+  mkdir -p "$2/native-agent" || return 1
+  for f in feature.json run-state.json parent-sessions.jsonl usage.jsonl parent-usage.jsonl explore-usage.jsonl usage-collection.json \
+      native-agent/requests native-agent/results native-agent/continuation native-agent/usage-reobservations.jsonl; do
+    [ ! -e "$1/$f" ] || cp -R "$1/$f" "$2/$f" || return 1
+  done
+}
+
+# feature-run.sh --cost-report — 쓰기 가능한 집계와 같은 수집(usage_collect)·요약(usage_summary)을 시스템 임시 디렉터리의 사본 위에서 돌려 출력한다. WORK_DIR·락·모델·훅은 건드리지 않는다.
+parent_usage_cost_report() { # worktree feature_id [json] [archive] — 4번째 값이 있으면 첫 인자는 finalize archive 다(worktree 를 정리한 피처): 보존된 agent-work/ 의 기록만 요약하고 전사는 다시 읽지 않는다
+  local wt="${1%/}" fid="$2" json="${3:-0}" archived="${4:-}" wd tmp summary='{}' parent rc=0
   if [ -n "$archived" ]; then wd="$wt/agent-work"; else wd="$(_parent_usage_wd "$wt")"; fi
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/parent-usage.XXXXXX")" || return 1
-  child="$(usage_summary "$wd/usage.jsonl")" || child='{}'
-  [ -n "$child" ] || child='{}'
-  { [ ! -f "$wd/parent-usage.jsonl" ] || cat "$wd/parent-usage.jsonl"; [ -n "$archived" ] || _parent_usage_observe "$wt" "$tmp" || true; } > "$tmp/all.jsonl"
-  parent="$(parent_usage_summary "$wd" "$fid" "$tmp/all.jsonl")" || rc=1
+  if _parent_usage_copy_records "$wd" "$tmp" && { [ -n "$archived" ] || usage_collect "$wt" "$tmp" >/dev/null; }; then
+    summary="$(usage_summary "$tmp/usage.jsonl" "$tmp")" || summary='{}'
+    parent="$(parent_usage_summary "$tmp" "$fid" "" "$(native_usage_verified_keys "$tmp")")" || rc=1
+  else
+    rc=1
+  fi
   rm -rf "$tmp"
   [ "$rc" = 0 ] || return 1
+  # 부모의 상태는 수집 기록까지 본 요약의 값을 쓰고, 출처는 임시 사본이 아니라 원래 원장 경로로 적는다
+  parent="$(jq -c --argjson m "$(jq -c '.main_orchestrator' <<< "$summary")" --arg source "$wd/parent-usage.jsonl" '.source = $source
+    | if .main_orchestrator == null or $m == null then . else .status = $m.status | .main_orchestrator.status = $m.status | .main_orchestrator.source = $source end' <<< "$parent")" || return 1
+  summary="$(jq -c --arg source "$wd/parent-usage.jsonl" 'if .main_orchestrator.source == null then . else .main_orchestrator.source = $source end' <<< "$summary")" || return 1
   if [ "$json" = 1 ]; then
-    jq -n --arg fid "$fid" --arg wt "$wt" --argjson c "$child" --argjson p "$parent" \
-      '{feature_id: $fid, worktree: $wt, child: $c, parent: $p,
-        note: "읽기 전용 조회(모델·훅·러너 락·파일 쓰기 없음). 부모 값은 이번 조회에서 전사를 다시 읽은 값이고 원장(parent-usage.jsonl)은 갱신하지 않는다. 모든 비용은 API 표준 요금 환산 추정치다"}'
+    jq -n --arg fid "$fid" --arg wt "$wt" --argjson s "$summary" --argjson p "$parent" \
+      '{feature_id: $fid, worktree: $wt, summary: $s, child: ($s | del(.explore, .feature_total)), parent: $p,
+        note: "읽기 전용 조회(모델·훅·러너 락·WORK_DIR 쓰기 없음). summary 는 기록의 임시 사본에서 쓰기 가능한 집계와 같은 수집·요약을 돌린 값이고 원장과 usage-summary.json 은 갱신하지 않는다. 모든 비용은 API 표준 요금 환산 추정치다"}'
     return 0
   fi
-  jq -rn --arg fid "$fid" --argjson c "$child" --argjson p "$parent" '
+  jq -rn --arg fid "$fid" --argjson c "$summary" --argjson p "$parent" "$USAGE_FEATURE_TOTAL_JQ"'
     def money: if . == null then "n/a" else ("$" + (. * 10000 | round / 10000 | tostring)) end;
     def observed($count; $amount): if ($count // 0)>0 then ($amount|money) else "미확인" end;
     def b:
@@ -607,6 +595,7 @@ parent_usage_cost_report() { # worktree feature_id [json] [archive] — 4번째 
     (if $p.main_orchestrator == null then "부모 오케스트레이터: 미관측(귀속 가능한 요청 없음 — 0 달러 아님) / 결속 세션 중 미관측 \($p.unobserved_sessions | length)개"
      else ($p.main_orchestrator as $m
        | "부모 오케스트레이터(\($m.status)): 귀속 \($m.attributed | b) / 공유 \($m.shared | b) / 창 안 미귀속 \($m.unattributed_in_window | b) / 미관측 세션 \($m.unobserved_sessions.sessions)개") end),
+    ($c | feature_total_text // empty),
     (if $p.metrics == null then empty
      else ($p.metrics as $x
        | "부모 지표: API 요청 \($x.requests)건 · 도구 호출 \($x.tool_calls) · 러너 실행 \($x.runner_invocations) · dispatch \($x.dispatches) · cache read \($x.cache_read) · cache write \($x.cache_write) · context p50/p95/peak \($x.context.p50)/\($x.context.p95)/\($x.context.peak) · 압축 \($x.compactions.count)회 · 큰 문맥 짧은 출력 \($x.large_context_short_output.requests)건 \($x.large_context_short_output.estimated_cost_usd | money) · dispatch 전용 \($x.dispatch_only.requests)건 \($x.dispatch_only.estimated_cost_usd | money)") end)'

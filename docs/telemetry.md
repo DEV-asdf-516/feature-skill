@@ -26,6 +26,8 @@
 | `reviews/` | 라운드별 판정 JSON (`validator-design-*`, `validator-impl-*`, `impl-attempt-*/reviewer-*`) |
 | `state.json` / `usage.jsonl` / `live.log` | 단계 상태 / invocation 별 usage telemetry / 실시간 로그 |
 | `cli-anomalies.jsonl` / `worker-outcome.guard.json` / `designer-scope.guard.json` | CLI 종료코드 불일치 복구 기록(append-only: role, cli, label, raw_exit_code, recovery=STRUCTURED_RESULT\|FORWARD_TO_VALIDATOR\|FORWARD_TO_REVIEWER·evidence; `usage.jsonl` 의 raw exit_code/success 는 그대로) / 결과 없는 불확실 워커 변경의 fail-closed 가드(호출 전 tree) / 디자이너의 문서 밖 source 변경 가드(호출 전 tree). codex read-only 결과는 invocation 전용 임시 `-o`(`<out>.invocation-<id>.tmp`)에만 쓰이고 usable 할 때만 `<out>` 으로 옮겨진다 |
+| `parent-usage.jsonl` / `explore-usage.jsonl` / `native-agent/usage-reobservations.jsonl` | 부모 세션 요청 원장 / 부모가 직접 띄운 Explore 원장 / native 호출 전사의 재관측 기록. 모두 append-only 이고 식별자, 수치, 해시, 사유만 담는다 |
+| `usage-collection.json` / `usage-summary.json` | 마지막 수집의 부분별(부모, native, Explore) 결과와 불완전 사유 / 비용 요약(`feature_total` 포함). 다시 만들 수 있는 파생 기록이다 |
 | `notify-done.sent` | ntfy 완료 알림 발송 마커(피처당 1회). 있으면 `done` 재진입에도 재발송하지 않는다. `--new` 가 archive 로 옮겨 새 피처는 다시 발송된다 |
 | `archive/` | 이전 피처 산출물 보관 (새 피처 시작 시 자동 이동) |
 | `feature.json` | (피처 worktree) 부트스트랩 기록: version 2: branch, worktree, source_root, head, `snapshot_tree`, `bootstrap_tree`(finalize 기준선 B), mode, created_at |
@@ -65,17 +67,17 @@ Codex App Server 행(`source: codex-app-server`, `backend: codex_app_server`)은
 - CLI 가 실패해도 파싱 가능한 usage 가 있으면 `exit_code`/`success` 와 함께 기록한다. 같은 `label` 이 재시도되면 행이 여러 개이며 `invocation_id` 로 구분한다.
 - 옛 행(`in`/`out`)은 rewrite 하지 않는다. `usage_summary` 는 두 형식을 함께 읽는다.
 - `usage_summary [usage.jsonl]` 은 전체와 `by_role`/`by_label`/`by_session` 그룹마다 `invocations`, `cost_usd`, `cache_read`, `num_turns`, `output`, `cache_read_per_turn`(cache_read 합 ÷ num_turns 합, num_turns 를 보고한 행만; 없으면 `null`)을 낸다. 어느 역할, 호출, 세션이 cache read 를 만드는지 보는 관측값이며 임계치·자동 세션 교체 같은 판단은 하지 않는다.
-- 같은 `invocation_id` 의 행(소비 기록 전 중단 뒤 재실행 등)은 하나로 묶어 관측이 가장 완전한 행(같으면 나중 행)만 세고, 묶여 빠진 행 수를 `duplicate_usage_rows` 로 낸다(`invocation_id` 없는 옛 행은 각각 따로). 사후 보고서도 같은 묶음을 쓴다.
+- 같은 `invocation_id` 의 행(소비 기록 전 중단 뒤 재실행 등)은 하나로 묶어 관측이 가장 완전한 행(같으면 나중 행)만 세고, 묶여 빠진 행 수를 `duplicate_usage_rows` 로 낸다(`invocation_id` 없는 옛 행은 각각 따로). 재관측으로 보정한 행(`observation_revision`)이 있으면 그 번호가 가장 큰 행을 먼저 고른다. 사후 보고서도 같은 묶음을 쓴다.
 - `num_turns` 의 뜻은 backend 마다 다르다(claude -p 보고 turn / codex exec `turn.completed` 수 / App Server 호출당 1 / native API 요청 수). 묶음의 행이 한 backend 일 때만 `num_turns`, `cache_read_per_turn` 이 값이고 섞이면 `null` 이며, backend 별 뜻·합·호출 수는 `num_turns_by_backend` 에, 묶음의 backend 목록은 `backends` 에 있다.
-- 요약의 `scope` 는 `child_invocations` 다. 합계는 러너가 띄운 자식 호출뿐이고 피처 전체 비용이 아니다. `main_orchestrator` 는 부모 원장에 이 피처의 행이 없으면 `unobserved` 그대로다.
-- **부모 오케스트레이터(대화형 메인 세션) 사용량**: `.agent-work/parent-usage.jsonl`(usage.jsonl 과 분리된 append-only 원장, 행 = 부모 API 요청 하나). 러너가 락을 잡을 때 `CLAUDE_CODE_SESSION_ID` 를 `parent-sessions.jsonl` 에 적고, native dispatch·이어가기 기록의 세션과 함께 그 세션 전사를 읽기 전용으로 읽는다(프록시·추가 모델 호출 없음). 요청마다 자기 증거(dispatch tool_use_id, `--feature <id>`, worktree 경로, 봉투 헤더)로만 피처에 귀속하고 여러 피처면 `shared`, 없으면 `unattributed`(피처 창 안에서만 보고)로 둔다. 비용은 Claude 가격표 기준 API 표준 요금 환산 추정치(구독 청구액 아님)이고 근거가 없으면 `unknown`(0 달러 아님)이다. 메시지 본문·도구 입출력은 저장하지 않는다.
-  - 조회(모델, 락, 쓰기 없음): `feature-skill run --feature <id> --cost-report [--json]`(피처 worktree 가 있는 동안)
+- 요약의 `scope` 는 `child_invocations` 다. 최상위 합계는 러너가 띄운 자식 호출뿐이고, 피처 전체 확인액은 `feature_total` 에 따로 있다(아래 "피처 확인액"). `main_orchestrator` 는 부모 원장에 이 피처의 행이 없으면 `unobserved` 그대로다.
+- **부모 오케스트레이터(대화형 메인 세션) 사용량**: `.agent-work/parent-usage.jsonl`(usage.jsonl 과 분리된 append-only 원장, 행 = 부모 API 요청 하나). 러너가 락을 잡을 때 `CLAUDE_CODE_SESSION_ID` 를 `parent-sessions.jsonl` 에 적고, native dispatch·이어가기 기록의 세션과 함께 그 세션 전사를 읽기 전용으로 읽는다(프록시·추가 모델 호출 없음). 요청마다 자기 증거로만 피처에 귀속하고(아래 "귀속 증거") 여러 피처면 `shared`, 없으면 `unattributed`(피처 창 안에서만 보고)로 둔다. 비용은 Claude 가격표 기준 API 표준 요금 환산 추정치(구독 청구액 아님)이고 근거가 없으면 `unknown`(0 달러 아님)이다. 메시지 본문·도구 입출력은 저장하지 않는다.
+  - 조회(모델, 락, 쓰기 없음): `feature-skill run --feature <id> --cost-report [--json]`. 임시 디렉터리의 사본 위에서 중단 때와 같은 수집과 요약을 돌려 보여 준다. finalize 로 worktree 를 정리한 피처는 archive 의 기록만 요약하고 전사는 다시 읽지 않는다. `--json` 의 `summary` 가 요약 전체다.
   - 수집, 분석, 비교: `feature-skill exec parent-usage.sh collect <worktree>`(그 worktree 안에서 실행하면 피처가 결속된 버전이 쓰인다) / `analyze [--worktree <dir>]... <transcript.jsonl>...`(offline, 예상 효과, 쓰기 없음) / `compare <a.json> <b.json>`(post-run-report = measured, analyze = expected, 값 없음 = unobserved).
-  - 자동 수집 시점: 일반 중단(NEED_USER, NEED_DOCS, NATIVE_AGENT_REQUIRED, ENV_ERROR, 예기치 않은 종료)은 비용 요약을 쓰기 직전에, 완료와 완료 재조회는 사후 보고서를 만들기 전에 한 번씩 수집한다. 비용 예산 설정과 무관하다. `--cost-report`, 미리보기, 결정 기록, 계약 변경, 동결된 피처의 거부는 원장과 요약을 바꾸지 않는다.
+  - 자동 수집 시점: 일반 중단(NEED_USER, NEED_DOCS, NATIVE_AGENT_REQUIRED, ENV_ERROR, 예기치 않은 종료)은 비용 요약을 쓰기 직전에, 완료와 완료 재조회는 사후 보고서를 만들기 전에 한 번씩 수집한다. 비용 예산 설정과 무관하다. 피처 예산을 설정했으면 새 유료 호출 직전의 예산 검사 때도 수집한다. 한 번의 수집은 부모 요청, native 호출의 재관측, Explore 순서로 하고 결과를 `usage-collection.json` 에 쓴다. 고정 대기나 상시 감시는 없다. `--cost-report`, 미리보기, 결정 기록, 계약 변경, 동결된 피처의 거부는 원장과 요약을 바꾸지 않는다.
   - 요약에 들어가는 범위: 그 시점까지 전사에 기록된 요청 중 이 피처에만 귀속된 것이다. `shared` 와 `unattributed_in_window` 는 금액에 넣지 않고 따로 적는다. 집계 뒤의 부모 요청(중단을 보고받은 뒤의 대화 등)은 이 피처의 귀속 근거가 있으면 다음 중단이나 완료 때 반영된다. 그 전에 보려면 `--cost-report` 로 조회한다.
-  - 수집이 실패하거나 결속 세션의 전사를 온전히 읽지 못한 일반 중단은 이전에 확인한 금액을 유지하고 `main_orchestrator.status` 를 `partial` 로 적는다. 확인한 금액이 없으면 `unobserved` 다. 수집 실패는 `live.log` 에 경고 한 줄을 남기고 상태, 사유, 종료 코드는 바꾸지 않는다.
+  - 수집이 실패하거나 결속 세션의 전사를 온전히 읽지 못하면 이전에 확인한 금액을 유지하고 `main_orchestrator.status` 를 `partial` 로 적는다. 확인한 금액이 없으면 `unobserved` 다. 수집 실패는 `live.log` 에 경고 한 줄을 남기고 상태, 사유, 종료 코드는 바꾸지 않는다.
   - 실모델 비교는 같은 모델, effort, 정책, 계약, 작업 snapshot, 검사 환경에서 사용자 승인 뒤에만 한다. 이 도구는 절감률을 계산하지 않는다. 한계: 압축 호출 자체의 비용·Claude Code 가 전사에 남기지 않는 전달(UserPromptSubmit 출력 등)은 미관측이다.
-- **비용 예산(선택)**: 프로젝트 설정 `config.sh` 의 `FEATURE_MAX_COST_USD`, `FEATURE_WARN_COST_USD`, `ROLE_MAX_COST_USD`, `ROLE_WARN_COST_USD`(역할은 `WORKER=10 REVIEWER=3` 같은 쌍), `COST_BUDGET_UNOBSERVED_POLICY`(`warn` 기본 / `stop`). 모두 비어 있으면 검사하지 않는다(종전 동작). 단위는 USD API 표준 요금 환산 추정치다: 피처 지출 = `usage.jsonl`(중복 묶음 뒤) reported + estimated + 부모 오케스트레이터 귀속 추정(검사 때 `parent-usage.jsonl` 을 collect). 공유, 창 안 미귀속, 추정 불가 행, 미관측 세션, 이번 관측이 불완전한 부모 세션(원장에 행이 있어도 이번 수집이 전사를 읽지 못했거나·원장 요청이 지금 전사에 없거나·중간 줄이 손상됨)은 옆에 따로 보이고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
+- **비용 예산(선택)**: 프로젝트 설정 `config.sh` 의 `FEATURE_MAX_COST_USD`, `FEATURE_WARN_COST_USD`, `ROLE_MAX_COST_USD`, `ROLE_WARN_COST_USD`(역할은 `WORKER=10 REVIEWER=3` 같은 쌍), `COST_BUDGET_UNOBSERVED_POLICY`(`warn` 기본 / `stop`). 모두 비어 있으면 검사하지 않는다(종전 동작). 단위는 USD API 표준 요금 환산 추정치다: 피처 지출 = `usage.jsonl`(중복 묶음 뒤) reported + estimated + 부모 오케스트레이터 귀속 추정 + Explore 귀속 추정(검사 때 한 번 수집한 뒤의 `feature_total.confirmed_cost_usd`). 추정 불가 행에는 자식, 부모(귀속, 공유, 창 안 미귀속), Explore(귀속, 공유)의 금액 미확인 요청이 들어간다. 공유, 창 안 미귀속, 추정 불가 행, 미관측 세션, 이번 관측이 불완전한 부모 세션(원장에 행이 있어도 이번 수집이 전사를 읽지 못했거나·원장 요청이 지금 전사에 없거나·중간 줄이 손상됨)은 옆에 따로 보이고 0 달러로 세지 않는다. 역할 지출은 그 역할의 자식 호출뿐이다.
   - 검사 지점은 러너가 통제하는 새 유료 호출 직전 네 곳(legacy CLI 호출, native 요청 발행, App Server 새 turn)과 native dispatch 직전의 PreToolUse 재검사(요청에 실린 예산으로)뿐이다. 넘으면 요청·turn 을 만들기 전에 `NEED_USER COST_BUDGET_EXCEEDED`(정책 `stop` 이고 모르는 비용이 있으면 `COST_BUDGET_UNOBSERVED`)로 멈추고, PreToolUse 는 거부만 하고 요청을 PREPARED 로 둔다(예산을 올리거나 지우고 재실행하면 러너가 그 요청의 예산 기록만 새 값으로 바꿔 다시 안내한다). 경고 수준은 `[WARN] COST_BUDGET` 줄만 남긴다. 형식이 틀린 값은 유료 호출 전 ENV_ERROR 다.
   - 막지 않는 것: 이미 도는 역할·준비된 결과의 소비, 체크포인트, 진단, 검사(테스트, 린트, `--contract-impact`, `--cost-report`)·finalize. 예산 때문에 모델·effort 를 바꾸거나 새 세션, 재전송, 원복을 하지 않고, 재개, `--new-review-attempt`, 워커 세대 교체로 누적 지출이 초기화되지 않는다.
   - 한계: 통제 가능한 경계의 admission control 이며 hard cap 은 아니다. 진행 중인 자식 요청과 부모 세션 요청(러너 밖에서 과금)은 예산을 넘을 수 있다.
@@ -128,6 +130,65 @@ interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설
   줄어든 byte 는 표현 크기일 뿐 토큰·비용 절감이 아니다(원문 파일을 다시 읽으면 오히려 늘 수 있다. 부모 사용량 보고로 비교한다).
 - 끄기: `FEATURE_TOOL_OUTPUT_COMPACT=0`(Claude Code 를 띄우는 환경에 둔다. 원출력 그대로, 기록 없음). 실제 설치 버전의 `updatedToolOutput` 지원·Bash 응답 모양은 스모크(fixture)로 증명되지 않으므로 설치 버전에서 러너 호출 하나의 표시 결과로 확인한다.
 
+
+### 귀속 증거
+
+부모 요청과 Explore 는 같은 규칙(`scripts/lib/usage-evidence.jq`)으로 피처에 귀속한다. 명령 문자열은 낱말로만 나눠 보고 평가하거나 실행하지 않는다.
+
+- **러너 실행**: Bash 에서 실제로 실행되는 `feature-run.sh --feature <id>` 와 `feature-skill run --feature <id>`(절대 경로, 인용된 인자, `bash <스크립트>`, `bash -c` 본문 포함). 실행 디렉터리가 이 저장소의 worktree 안이어야 한다. 실행 디렉터리는 전사 레코드의 `cwd` 에서 시작해 앞선 `cd` 를 따라간다. 변수나 `~` 가 든 `cd` 뒤에는 알 수 없는 것으로 본다. `echo`, `grep` 인자나 heredoc 에 적힌 예시는 실행이 아니다.
+- **러너 결과**: 그 실행의 `tool_use_id` 와 같은 결과를 바로 받은 요청 하나까지만 근거를 넘긴다. 시간이 가깝거나 세션, `cwd` 가 같다는 이유로는 넘기지 않는다.
+- **경로**: Read, Edit, Write, NotebookEdit, Grep, Glob 의 경로와 Bash 파일 명령(`cat`, `ls`, `jq`, `cp` 등)의 피연산자, `bash`·`python`·`node` 의 스크립트 인자. 상대 경로는 실행 디렉터리 기준으로 풀어 절대 경로와 같게 본다. 검색어, `jq`·`sed` 프로그램, git 하위 명령의 인자(`git grep`, `git -C <경로>`)는 증거가 아니다.
+- **전달된 봉투**: 훅 첨부, 작업 완료 알림, 이어가기 전달처럼 실제 전달 레코드에 있고 피처, worktree, 요청 id 가 모두 이 저장소의 기록과 맞는 `[FEATURE-ENVELOPE v1]` 헤더만 센다. 문서 예시, 사용자 인용, 도구 결과에 복사된 헤더는 세지 않는다.
+- **native dispatch**: 피처의 요청 기록에 있는 dispatch `tool_use_id` 와 그 결과.
+- **다른 저장소**: 이 저장소 밖의 절대 경로에 `<이름>-feature-<id>` 디렉터리가 있거나, 다른 저장소의 worktree 를 가리키는 전달 봉투거나, 이 저장소 밖에서 돌렸거나 이 저장소에 없는 피처 id 를 준 러너면 "다른 피처 증거"로 표시한다. 이 피처의 증거와 함께 있으면 `shared` 다. 다른 저장소의 파일은 읽지 않는다.
+
+이미 원장에 있는 요청을 다시 관측해 판정이 달라지면 새 행을 덧붙이고, 읽을 때는 요청마다 마지막 행만 쓴다. 옛 행은 지우지 않으며 더하지도 않는다.
+
+### Explore 사용량 (`explore-usage.jsonl`)
+
+결속된 부모 세션이 `Agent` 도구로 직접 띄운 Explore 의 요청을 따로 적는다. 부모의 호출, 그 결과의 agent id, `subagents/agent-<id>.meta.json` 의 종류와 `toolUseId` 가 모두 맞는 전사만 연결한다.
+
+- 행은 두 가지다. `row: agent` 는 호출 하나의 연결 결과(`linked`, `agent_id_missing`, `transcript_missing`, `id_conflict`, `child_excluded`, `unlinked`)와 귀속이고, `row: request` 는 API 요청 하나의 모델, 토큰, 금액이다. 금액은 `linked` 만 센다.
+- 귀속은 Explore 자신의 증거로 정한다. 자신의 증거가 없으면 띄운 부모 요청이 어느 피처 것이든 `unattributed` 다. 증거가 있으면 부모 요청의 증거를 합쳐 여러 피처일 때 `shared` 로 둔다.
+- 러너가 띄운 자식은 agent id 로 뺀다(`child_excluded`). 재관측으로 확인한 자식 요청(`child_recorded_requests`), 부모나 앞선 Explore 와 겹치는 요청(`duplicate_requests`)도 금액에서 빼고 수만 적는다. 세션이 다르면 id 가 같아도 다른 요청이다.
+- 크기와 수정 시각이 그대로인 전사는 다시 열지 않는다. 전사가 잘리거나 사라져도 확인한 요청은 남고 `explore.status` 가 `partial` 이 된다.
+
+### Claude 구간 요금
+
+`claude_model_pricing` 의 요금은 단일(`flat`)과 구간(`tiered`)으로 나뉜다. `claude-haiku-5-5` 는 구간 요금이다. 근거는 platform.claude.com 의 가격 문서(2026-12-24 조회)이고 `pricing_basis` 는 `anthropic-api-standard-2026-12-24` 다.
+
+| 프롬프트 길이 | 입력 | 캐시 읽기 | 캐시 쓰기 5분 | 캐시 쓰기 1시간 | 출력 |
+|---|---|---|---|---|---|
+| 100,000 토큰 이하 | 0.10 | 0.01 | 0.125 | 0.20 | 0.50 |
+| 100,000 토큰 초과 | 0.50 | 0.05 | 0.625 | 1.00 | 2.50 |
+
+단위는 USD / 1M 토큰이다. 프롬프트 길이는 요청 하나의 입력 + 캐시 읽기 + 캐시 쓰기이고, 요청마다 구간을 골라 환산한 뒤 더한다. 세션이나 호출의 합계로 구간을 고르지 않는다.
+
+구간을 확정할 수 없으면 금액은 `unknown` 이고 토큰과 사유는 남는다. 본 모델 호출이 둘 이상 합쳐진 요청은 `PRICING_TIER_ITERATIONS_UNVERIFIED`, 구간 요금 모델로 돈 Advisor 는 `PRICING_TIER_ADVISOR_UNVERIFIED` 다. 요청별 내역이 없는 옛 캡처도 구간 요금 모델이면 `unknown` 이다. 가격표에 없는 모델과 날짜가 붙은 모델 id 는 추정하지 않는다.
+
+### native 호출의 재관측
+
+훅이 결과를 캡처한 뒤에 같은 Agent 의 요청이 전사에 더 적힐 수 있다. 다음 수집 때 그 요청의 인계 범위만 다시 읽어, 앞서 확인한 요청이 모두 있고 늘어났으면 `usage.jsonl` 에 같은 `invocation_id` 로 `observation_revision` 을 1 올린 행을 덧붙인다. 집계는 마지막 보정 행 하나만 쓴다.
+
+- 같은 Agent 를 다시 쓴 다음 인계의 요청은 앞 호출에 합치지 않는다. 다음 인계가 시작돼 확정된 범위와, 크기와 수정 시각이 그대로인 전사는 다시 읽지 않는다.
+- 전사가 없거나, 신원이 다르거나, 마지막 줄이 덜 적혔거나, 확인한 요청이 빠져 있으면 보정하지 않는다. 확인액은 그대로 두고 사유를 `native-agent/usage-reobservations.jsonl` 과 요약에 남긴다.
+- 캡처, 보고, 인계, 승인 기록은 바꾸지 않고 워커를 다시 부르거나 결과를 다시 수용하지 않는다.
+
+### 피처 확인액 (`feature_total`)
+
+`usage_summary` 만 계산한다. 종료 로그, `--cost-report`, `post-run-report.json`, 비용 예산, Feature Watch 는 이 값을 옮겨 쓴다.
+
+- `confirmed_cost_usd` = `child_confirmed_cost_usd`(자식 `combined_cost_usd_estimate`) + `parent_confirmed_cost_usd`(부모 귀속) + `explore_confirmed_cost_usd`(Explore 귀속). 각 항목에는 확인된 Advisor 금액이 들어 있다.
+- 같은 세션의 같은 message id 는 자식, 부모, Explore 순으로 한 번만 센다. 자식의 message id 는 재관측 때 처음 기록되므로, 그 전의 요약에는 겹친 요청이 부모 쪽에 남아 있을 수 있다. 뺀 부모 요청 수는 `main_orchestrator.child_recorded` 다.
+- `excluded` 에는 더하지 않은 부모 공유, 부모 창 안 미귀속, Explore 공유, Explore 미귀속의 요청 수와 금액, 부분별 금액 미확인 수, 미관측 부모 세션 수가 있다.
+- `complete` 는 제외한 항목까지 포함해 금액 미확인 요청이 없고, 부분 관측, 미관측 결속 세션, 열린 재관측 사유가 없을 때만 `true` 다. 아니면 `incomplete_reasons` 에 `parent_shared_cost_unknown` 같은 사유 코드가 있다.
+- `feature_total` 이나 `explore` 가 없는 요약은 이 기능 전의 요약이다. 0건으로 읽지 않고 미집계로 본다.
+
+### 지원 범위
+
+- 보정과 재귀속은 러너가 기록을 쓸 수 있는 피처에서 전사가 남아 있을 때만 된다. 옛 버전으로 돌린 피처도 worktree 와 전사가 남아 있고 새 버전으로 실행하면 다음 수집 때 다시 판정한다. 피처는 처음 시작한 버전에 결속되므로 버전 전환은 따로 해야 한다.
+- 전사가 사라진 요청은 마지막 판정과 금액을 유지한다. 전사가 사라진 뒤에는 Explore 나 늦은 요청을 새로 찾을 수 없다.
+- finalize archive 는 다시 수집하지 않고 보존된 기록의 값만 보여 준다. 동결된 피처의 일반 거부, 미리보기, Feature Watch 도 원장과 요약을 바꾸지 않는다.
 
 ### Claude Advisor가 섞인 요청
 

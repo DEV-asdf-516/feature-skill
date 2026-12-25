@@ -4,6 +4,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 lib="$root/.claude/skills/feature/scripts/lib"
 source "$lib/telemetry.sh"
+source "$lib/usage-collect.sh"
+source "$lib/explore-usage.sh"
 source "$lib/cost-budget.sh"
 d="$(mktemp -d)"
 trap 'rm -rf "$d"' EXIT

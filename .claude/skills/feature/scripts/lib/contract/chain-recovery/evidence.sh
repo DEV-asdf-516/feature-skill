@@ -51,9 +51,11 @@ chain_recovery_done_evidence() { # unit ID
 # Discover directly declared paths and literal file tokens in named test
 # scripts. This is a bounded read, not execution or dependency inference.
 chain_recovery_ignored_paths() {
-  local manifest="$UNITS_MANIFEST_LOCK" candidates p size rc
+  local manifest="$UNITS_MANIFEST_LOCK" candidates p size rc root work
   candidates="$(jq -r --arg unit "${1:-}" '
     .units[] | select($unit=="" or .id==$unit) | (.targeted_test.argv // [])[], (.scope.files // [])[]' "$manifest")" || return 1
+  root="$(pwd -P)" && work="$(cd "$WORK_DIR" && pwd -P)" || return 1
+  case "$work" in "$root"/*) work="${work#"$root"/}";; *) work='';; esac
   (set -o pipefail
     {
       printf '%s\n' "$candidates"
@@ -87,6 +89,7 @@ chain_recovery_ignored_paths() {
     } | LC_ALL=C sort -u | while IFS= read -r p; do
       p="${p#./}"
       case "$p" in ''|/*|-*|..|../*|*/../*|*/..) continue;; esac
+      [ -z "$work" ] || case "$p" in "$work"|"$work"/*) continue;; esac
       [[ "$p" != *[[:cntrl:]]* ]] || exit 1
       rc=0; git check-ignore -q -- "$p" 2>/dev/null || rc=$?
       [ "$rc" -ne 1 ] || continue

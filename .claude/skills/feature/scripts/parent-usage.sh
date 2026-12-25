@@ -16,6 +16,8 @@ PARENT_USAGE_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${WORK_DIR:-.agent-work}"
 source "$PARENT_USAGE_SCRIPTS/lib/telemetry.sh"
 source "$PARENT_USAGE_SCRIPTS/lib/parent-usage.sh"
+source "$PARENT_USAGE_SCRIPTS/lib/usage-collect.sh"
+source "$PARENT_USAGE_SCRIPTS/lib/explore-usage.sh"
 
 usage() { sed -n '4,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 

@@ -536,7 +536,7 @@ fn a_detail_is_given_only_for_the_run_the_latest_observation_shows() {
     // The popover also gets fields the phone does not show.
     let full = app.watch.detail(&key).unwrap();
     for (name, value) in detail["cost"].as_object().unwrap() {
-        if name != "main_orchestrator" {
+        if !["main_orchestrator", "feature_total", "explore"].contains(&name.as_str()) {
             assert_eq!(value, &full["cost"][name], "{name}");
         }
     }
@@ -544,6 +544,36 @@ fn a_detail_is_given_only_for_the_run_the_latest_observation_shows() {
         detail["cost"]["main_orchestrator"]["estimated_cost_usd"],
         2.5
     );
+    let (total, full_total) = (
+        &detail["cost"]["feature_total"],
+        &full["cost"]["feature_total"],
+    );
+    assert_eq!(
+        (&total["confirmed_cost_usd"], &total["complete"]),
+        (&json!(15), &json!(false))
+    );
+    for (name, value) in total.as_object().unwrap() {
+        if name != "excluded" {
+            assert_eq!(value, &full_total[name], "{name}");
+        }
+    }
+    let excluded = total["excluded"].as_object().unwrap();
+    assert_eq!(excluded.len(), 4);
+    for (name, block) in excluded {
+        let block = block.as_object().unwrap();
+        assert_eq!(block.len(), 3, "{name}");
+        for (field, value) in block {
+            assert_eq!(
+                value, &full_total["excluded"][name][field],
+                "{name} {field}"
+            );
+        }
+    }
+    assert_eq!(
+        detail["cost"]["explore"],
+        json!({ "status": "observed", "agents": { "linked": 3 } })
+    );
+    assert_eq!(full["cost"]["explore"]["agents"]["linked"], 3);
     assert!(detail["cost"].get("cost_unknown_reasons").is_none());
     assert_eq!(detail["cost"]["reported_cost_usd"], 1.5);
     let history = detail["history"].as_array().unwrap();

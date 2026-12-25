@@ -147,6 +147,47 @@ fn shown_cost(cost: &Value) -> Value {
     // Both come from file times, not from the text of a record.
     shown.insert("aggregated_at".into(), cost["aggregated_at"].clone());
     shown.insert("stale".into(), cost["stale"].clone());
+    if let Some(total) = cost.get("feature_total") {
+        let mut shown_total = numbers(
+            total,
+            &[
+                "confirmed_cost_usd",
+                "child_confirmed_cost_usd",
+                "parent_confirmed_cost_usd",
+                "explore_confirmed_cost_usd",
+            ],
+        );
+        if let Some(complete) = total["complete"].as_bool() {
+            shown_total.insert("complete".into(), complete.into());
+        }
+        let reasons = total["incomplete_reasons"].as_array().into_iter().flatten();
+        let reasons: Vec<&str> = reasons.filter_map(|r| code_word(r.as_str())).collect();
+        shown_total.insert("incomplete_reasons".into(), json!(reasons));
+        let excluded: Map<String, Value> = [
+            "parent_shared",
+            "parent_unattributed_in_window",
+            "explore_shared",
+            "explore_unattributed",
+        ]
+        .into_iter()
+        .map(|name| {
+            let block = numbers(
+                &total["excluded"][name],
+                &["requests", "estimated_cost_usd", "cost_unknown_requests"],
+            );
+            (name.to_string(), block.into())
+        })
+        .collect();
+        shown_total.insert("excluded".into(), excluded.into());
+        shown.insert("feature_total".into(), shown_total.into());
+    }
+    if let Some(explore) = cost.get("explore") {
+        let agents = numbers(&explore["agents"], &["linked"]);
+        shown.insert(
+            "explore".into(),
+            json!({ "status": word(&explore["status"]), "agents": agents }),
+        );
+    }
     shown.into()
 }
 

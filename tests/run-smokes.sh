@@ -496,7 +496,7 @@ emit_result() { # logs-dir job-id file is-shard status-line(PASS|FAIL) secs extr
   rmdir "$logs/shards/$fname.lock"
 }
 run_one() { # job-line logs-dir timeout-sec grace-ticks
-  local job="$1" t id name interp=bash log rec marker unowned s rc cmd_pid dog_pid dog_rc=0 tries=0 monitor_was_on=0 child_grace
+  local job="$1" t id name interp=bash log rec marker unowned s rc cmd_pid dog_pid dog_rc=0 dog_stops=0 tries=0 monitor_was_on=0 child_grace
   local cases="" shard=0 limit ivdir ivs ivls ive ivrec ivf iv_fail="" ivp="" m0 m1 tm user sys status extra want got ivsorted ivnames
   local m0_ms m1_ms now_ms used_ms=0 limit_ms deadline_ms a b timed_out=0
   local ivre='^(-|[0-9]+\.[0-9]+( [0-9]+\.[0-9]+)?)$'
@@ -636,7 +636,8 @@ run_one() { # job-line logs-dir timeout-sec grace-ticks
   ) > /dev/null 2>&1 < /dev/null &
   dog_pid=$!
   wait "$cmd_pid" 2>/dev/null; rc=$?
-  kill -TERM "$dog_pid" 2>/dev/null; wait "$dog_pid" 2>/dev/null; dog_rc=$?
+  while kill -TERM "$dog_pid" 2>/dev/null; do dog_stops=$((dog_stops + 1)); [ "$dog_stops" -lt 200 ] || sleep 0.02; done
+  wait "$dog_pid" 2>/dev/null; dog_rc=$?
   [ "$dog_rc" != 2 ] || timed_out=1
   # 종료 코드는 이미 받았다 — 정상 완료여도 스모크가 남긴 자식이 있을 수 있으니 그룹 전체를 끝내고, 사라진 것을 확인했을 때만 소유 기록을 지운다.
   # 한도 초과·감시 실패·정지(실행기가 신호로 끝나는 중)면 리더가 먼저 끝났어도(셸 래퍼) 같은 그룹의 중첩 실행기가 자기 스모크 그룹을 정리하도록 그룹이 빠지기를 유예만큼 기다린 뒤 끝낸다.

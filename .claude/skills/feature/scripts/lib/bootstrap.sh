@@ -4,7 +4,7 @@
 # 사용: source "<스킬>/scripts/lib/bootstrap.sh" (인자 없음, 실행 파일이 아니다).
 # 순서(고정): 배치·경로 확정(paths.sh) → 필수 모듈 검사 → config.sh 존재·소유권 판정(source 전) → config.sh(사용자 설정) → 공용 배치면 버전 기본값(config-defaults.sh) →
 #   런타임 모듈(runtime → runtime-artifact → release → binding → backend/session → backend/router → backend/legacy/claude-cli → backend/legacy/codex-cli → contract/scope → contract/unit →
-#   contract/consensus → contract/review → contract/feature-contract → state/escalation → state/doc-gap → state/review-resolution → state/decision-record → state/delivery-record → telemetry → parent-usage → cost-budget) → 브리지·App Server 연결 → 설정 가드.
+#   contract/consensus → contract/review → contract/feature-contract → state/escalation → state/doc-gap → state/review-resolution → state/decision-record → state/delivery-record → telemetry → parent-usage → usage-collect → explore-usage → cost-budget) → 브리지·App Server 연결 → 설정 가드.
 # 부작용은 함수·변수 정의와 브리지·App Server source 뿐이다(파일·디렉터리 생성, cwd 변경, export, trap 없음).
 # 실패는 stderr 의 [FAIL] … + exit 1 이다 — source 한 셸이 끝난다(종전 config.sh 가드와 같은 실패 의미).
 # 필수 source(paths·config-layout·config-defaults·config.sh·모듈·브리지·App Server)가 0 이 아닌 값을 돌려주면(문법 오류, return N, 마지막 명령의 실패) 로드는 계속되지 않는다.
@@ -19,7 +19,7 @@ source "$_feature_rt_lib/paths.sh"; _feature_rt_rc=$?
 [ "$_feature_rt_rc" -eq 0 ] || { echo "[FAIL] 런타임 모듈을 읽는 중 실패(종료 코드 $_feature_rt_rc): $_feature_rt_lib/paths.sh — scripts/ 가 손상됐다. 공용 버전이면 feature-skill update <그 버전의 커밋>, 프로젝트 사본이면 사본이 나온 커밋의 install.sh 로 복원하라" >&2; exit 1; }
 unset _feature_rt_lib
 feature_paths_establish
-_feature_rt_mods="runtime.sh runtime-artifact.sh release.sh binding.sh backend/session.sh backend/router.sh backend/legacy/claude-cli.sh backend/legacy/codex-cli.sh contract/scope.sh contract/unit.sh contract/consensus.sh contract/review.sh contract/feature-contract.sh state/escalation.sh state/doc-gap.sh state/review-resolution.sh state/decision-record.sh state/delivery-record.sh telemetry.sh parent-usage.sh cost-budget.sh"
+_feature_rt_mods="runtime.sh runtime-artifact.sh release.sh binding.sh backend/session.sh backend/router.sh backend/legacy/claude-cli.sh backend/legacy/codex-cli.sh contract/scope.sh contract/unit.sh contract/consensus.sh contract/review.sh contract/feature-contract.sh state/escalation.sh state/doc-gap.sh state/review-resolution.sh state/decision-record.sh state/delivery-record.sh telemetry.sh parent-usage.sh usage-collect.sh explore-usage.sh cost-budget.sh"
 for _feature_rt_mod in config-layout.sh config-defaults.sh $_feature_rt_mods; do
   [ -f "$FEATURE_SKILL_DIR/scripts/lib/$_feature_rt_mod" ] || { echo "[FAIL] 필수 런타임 모듈 없음: $FEATURE_SKILL_DIR/scripts/lib/$_feature_rt_mod — scripts/ 가 불완전하다(부분·혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 done

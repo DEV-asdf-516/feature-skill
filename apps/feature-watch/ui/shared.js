@@ -129,8 +129,18 @@ function costText(cost) {
   const at = new Date(millis(cost.aggregated_at));
   const note = [parent];
   if (Number.isFinite(at.getTime())) note.push(`${pad(at.getHours())}:${pad(at.getMinutes())} 집계`);
+  const shown = [parts.length ? parts.join(' / ') : '금액 미관측'];
+  const total = cost.feature_total;
+  if (total) {
+    shown.push(`피처 확인 ${money(total.confirmed_cost_usd)} (자식 ${money(total.child_confirmed_cost_usd)}, 부모 ${money(total.parent_confirmed_cost_usd)}, Explore ${money(total.explore_confirmed_cost_usd)})`);
+    note.push(total.complete ? '완전 집계' : `부분 집계: ${total.incomplete_reasons.join(', ')}`);
+    const out = total.excluded;
+    const sharedCost = out.parent_shared.estimated_cost_usd + out.explore_shared.estimated_cost_usd;
+    const unattributedCost = out.parent_unattributed_in_window.estimated_cost_usd + out.explore_unattributed.estimated_cost_usd;
+    note.push(`제외: 공유 ${money(sharedCost)}, 미귀속 ${money(unattributedCost)}`);
+  } else note.push('Explore와 피처 합계 미집계');
   if (cost.stale) note.push('이후 호출 미포함');
-  return { main: parts.length ? parts.join(' / ') : '금액 미관측', note: note.join(' / ') };
+  return { main: shown.join(' / '), note: note.join(' / ') };
 }
 
 // Stage order is a guide. The snapshot does not attest that earlier stages passed.

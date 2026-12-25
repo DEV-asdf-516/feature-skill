@@ -123,7 +123,8 @@ ro_call nf4u "$WORK/nf4u.json" > "$WORK/nf4u2.log" 2>&1; rc=$?
 
 # ---- NF5. 운영 스크립트 정적 검색
 hits="$(cd "$ROOT" && grep -rnE '\bnode\b|\.mjs\b|vendor/toon|CODEX_APP_SERVER_NODE_BIN' .claude/skills/feature/scripts .claude/skills/feature/config.sh .claude/hooks install.sh 2>/dev/null \
-  | grep -v -e '^\.claude/skills/feature/scripts/[^/]*\.mjs:' -e '^\.claude/skills/feature/scripts/vendor/' -e '^install\.sh:[0-9]*:.*CODEX_APP_SERVER_NODE_BIN')"
+  | grep -v -e '^\.claude/skills/feature/scripts/[^/]*\.mjs:' -e '^\.claude/skills/feature/scripts/vendor/' -e '^install\.sh:[0-9]*:.*CODEX_APP_SERVER_NODE_BIN' \
+    -e '^\.claude/skills/feature/scripts/lib/usage-evidence\.jq:[0-9]*:.*node: {s: "r"' -e '^\.claude/skills/feature/scripts/lib/usage-evidence\.jq:[0-9]*:.*\$family == "node"')"
 [ -z "$hits" ] && ok "NF5: 운영 스크립트에 node·.mjs·vendor·CODEX_APP_SERVER_NODE_BIN 참조 없음" || fail "NF5: 운영 스크립트의 Node 참조: $hits"
 for f in "$ROOT"/.claude/skills/feature/scripts/*.mjs "$ROOT"/.claude/skills/feature/scripts/vendor/toon/*; do
   [ -e "$f" ] || continue

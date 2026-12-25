@@ -15,7 +15,7 @@
 #     native-agent/requests/*.json(native 행의 수용 분류 — state·acceptance·rejection),
 #     reapprovals.jsonl(DONE 이후 --reapprove 재승인 기록 — 행을 가공하지 않고 reapprovals 에 그대로 싣는다).
 #     그 파일들을 다시 쓰거나 지우지 않고, 프로덕션 코드·git index·계약 문서·승인 지문을 건드리지 않는다. 쓰는 파일은 보고서 하나뿐이다.
-#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)·source_baseline_notice(baseline-notice.json 의 지문)·source_parent_usage(collect 한 뒤의 부모 요약 + 이번 수집의 세션별 결과·실패 여부 지문 — 관측·결속·수집 결과가 없으면 ABSENT)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
+#   - 멱등: 유효한 보고서가 이미 있고 source_fingerprint(승인 지문)와 source_reapprovals(reapprovals.jsonl 의 SHA256, 없으면 ABSENT)·source_baseline_notice(baseline-notice.json 의 지문)·source_parent_usage(collect 한 뒤의 부모 요약 + 이번 수집의 세션별 결과·실패 여부 지문 — 관측·결속·수집 결과가 없으면 ABSENT)·source_usage(보고서가 옮기는 usage_summary 결과의 지문)가 같으면 다시 만들지 않는다. generated_at 은 벽시계가 아니라 DONE 기록 시각이라
 #     보고서를 치우고 다시 만들어도 같은 입력이면 같은 내용이 나온다(비용·이슈가 두 번 세어지지 않는다 — 매번 원본 기록에서 처음부터 집계한다).
 #   - 실패해도 DONE 을 바꾸지 않는다: 호출자(post_run_report_ensure)가 경고와 진단 파일만 남긴다.
 #   - 손상된 기록을 조용히 빼고 완전한 기록처럼 집계하지 않는다: JSON 객체로 읽을 수 없는 줄은 파일별로 세어 record_integrity 에 남기고(complete:false),
@@ -130,36 +130,24 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   # (관측/미관측·요청 수·재관측 못 한 행 수·파싱 통계, 수집 실패 여부) — 늦게 관측된 요청·결속 세션 변화뿐 아니라 원장 행이 그대로인 채 전사를 지금 읽지 못하는 경우도 반영한다.
   # 관측도 결속도 수집 결과도 없으면 ABSENT(옛 보고서·부모 없는 피처와 같다). 수집 실패는 경고만 하고 보고서의 parent.collection 에 failed 로 남는다(0 이나 정상 관측이 아님).
   local parent_fid parent_sum='null' pu=ABSENT pcol='null' collect_out
-  if declare -F parent_usage_collect >/dev/null; then
-    pcol='{"failed":true,"sessions":[]}'
-    if collect_out="$(parent_usage_collect "${ROOT:-$PWD}" 2>/dev/null)"; then
-      pcol="$(jq -c '{failed: false, sessions: [.sessions[]? | {session_id, status, requests, not_reobserved, unobserved_reason, parse_stats}]}' <<< "$collect_out" 2>/dev/null)" || pcol='{"failed":true,"sessions":[]}'
-    else
+  if declare -F usage_collect >/dev/null; then
+    collect_out="$(usage_collect "${ROOT:-$PWD}" "$WORK_DIR" 2>/dev/null)" || collect_out='{"parent":{"failed":true,"sessions":[]},"native":{"failed":true,"issues":[]}}'
+    pcol="$(jq -c '.parent | {failed, sessions: [.sessions[] | {session_id, status, requests, not_reobserved, unobserved_reason, parse_stats, incomplete}]}' <<< "$collect_out")" || return 1
+    if [ "$(jq '.failed' <<< "$pcol")" = true ]; then
       echo "[WARN] 부모 오케스트레이터 사용량 수집 실패(parent-usage.jsonl 미갱신) — 부모 비용은 미관측으로 남는다(0 달러 아님)" >&2
     fi
     parent_fid="$(jq -r '.feature // empty' "$WORK_DIR/feature.json" 2>/dev/null || true)"
-    [ -z "$parent_fid" ] || parent_sum="$(parent_usage_summary "$WORK_DIR" "$parent_fid" 2>/dev/null)" || parent_sum='null'
+    [ -z "$parent_fid" ] || parent_sum="$(parent_usage_summary "$WORK_DIR" "$parent_fid" "" "$(native_usage_verified_keys "$WORK_DIR")" 2>/dev/null)" || parent_sum='null'
     [ -n "$parent_sum" ] || parent_sum='null'
   fi
   if jq -ne --argjson s "$parent_sum" --argjson c "$pcol" '($s != null and ($s.main_orchestrator != null or (($s.unobserved_sessions // []) | length) > 0)) or ($c != null and ($c.failed or ($c.sessions | length) > 0))' >/dev/null 2>&1; then
     pu="$(jq -cnS --argjson s "$parent_sum" --argjson c "$pcol" '{summary: ($s | if . == null then null else del(.hook_deliveries) end), collection: $c}' | sha256_stdin)" || return 1
   fi
-  # 기준선 고지(baseline-notice.json)의 지문도 재사용 조건이다 — DONE 뒤 재실행에서 PATH 등이 바뀌어 고지가 달라지면 캐시된 보고서가 옛 '검사함'을 말하지 않게 다시 만든다
-  local baseline_notice bn
-  baseline_notice="$(_prr_baseline_notice)" || return 1
-  bn="$(jq -cS '.' <<< "$baseline_notice" | sha256_stdin)" || return 1
-  # 수용 기록(user-acceptance.json — 반영 뒤 apply_status 가 바뀐다)의 지문도 재사용 조건이다
-  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" --arg bn "$bn" \
-       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu and (.source_baseline_notice // "ABSENT")==$bn' "$POST_RUN_REPORT" >/dev/null 2>&1; then
-    return 0
-  fi
-  done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
-  local usage_rows usage_sum unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 usage_clean origin_changes native_requests reapprovals
-  local unit_hist=() test_hist=() native_request_files=() d
-  for d in "$WORK_DIR"/units/*/; do
-    [ -d "$d" ] || continue
-    unit_hist+=("${d}unit-check/history.jsonl"); test_hist+=("${d}targeted-test.history.jsonl")
-  done
+  # 재관측(usage-collect.sh)으로 보정된 호출과 열린 재관측 사유도 재사용 조건이다 — 종료 뒤 늦게 확인된 요청이 옛 보고서에 가려지지 않는다. 둘 다 없으면 ABSENT.
+  local nu=ABSENT native_obs
+  native_obs="$(_prr_jsonl "$WORK_DIR/usage.jsonl" | jq -cS --argjson c "${collect_out:-null}" '{revisions: [.[] | objects | select((.observation_revision // 0) > 0) | [.invocation_id, .observation_revision]], issues: ($c.native.issues // [])}')" || return 1
+  [ "$native_obs" = '{"issues":[],"revisions":[]}' ] || nu="$(sha256_stdin <<< "$native_obs")" || return 1
+  local usage_rows usage_sum usage_clean su
   usage_rows="$(_prr_jsonl "$WORK_DIR/usage.jsonl")" || return 1
   # scripts/lib/telemetry.sh usage_summary — 종료 보고·usage-summary.json 과 같은 함수(숫자를 따로 계산하지 않는다). 그 함수는 파일 전체를 한 번에 파싱하므로 읽을 수 없는 줄이
   # 하나라도 있으면 실패한다 — 그때는 읽힌 줄만 담은 임시 사본으로 같은 함수를 부르고, 빠진 줄은 아래 record_integrity·cost_summary 가 드러낸다(0 달러로 세지 않는다).
@@ -171,6 +159,24 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   else
     usage_sum="$(usage_summary)" || return 1
   fi
+  # 보고서가 옮겨 적는 요약(자식 합계·main_orchestrator·explore·feature_total)의 지문도 재사용 조건이다 — 수집 시각·실행마다 달라지는 카운터는 요약에 없다
+  su="$(jq -cS '.' <<< "$usage_sum" | sha256_stdin)" || return 1
+  # 기준선 고지(baseline-notice.json)의 지문도 재사용 조건이다 — DONE 뒤 재실행에서 PATH 등이 바뀌어 고지가 달라지면 캐시된 보고서가 옛 '검사함'을 말하지 않게 다시 만든다
+  local baseline_notice bn
+  baseline_notice="$(_prr_baseline_notice)" || return 1
+  bn="$(jq -cS '.' <<< "$baseline_notice" | sha256_stdin)" || return 1
+  # 수용 기록(user-acceptance.json — 반영 뒤 apply_status 가 바뀐다)의 지문도 재사용 조건이다
+  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" --arg nu "$nu" --arg su "$su" --arg bn "$bn" \
+       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu and (.source_native_usage // "ABSENT")==$nu and (.source_usage // "ABSENT")==$su and (.source_baseline_notice // "ABSENT")==$bn' "$POST_RUN_REPORT" >/dev/null 2>&1; then
+    return 0
+  fi
+  done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
+  local unit_checks tests fast risk verify reviews units verify_labels signatures corrupt anomalies=0 origin_changes native_requests reapprovals
+  local unit_hist=() test_hist=() native_request_files=() d
+  for d in "$WORK_DIR"/units/*/; do
+    [ -d "$d" ] || continue
+    unit_hist+=("${d}unit-check/history.jsonl"); test_hist+=("${d}targeted-test.history.jsonl")
+  done
   # 보고서의 모든 행 기반 계산(cost(rows)·워커 수정 턴·리뷰어·model_invocations_total)은 usage_summary 와 같은 멱등 묶음(USAGE_JQ_DEFS usage_dedup)의 행을 쓴다.
   # 위 임시 사본은 묶기 전 행이다 — usage_summary 가 duplicate_usage_rows 를 세려면 원 행이 필요하다.
   usage_rows="$(jq -c "$USAGE_JQ_DEFS"' usage_dedup' <<< "$usage_rows")" || return 1
@@ -223,7 +229,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
 
   local tool_output
   tool_output="$(_prr_tool_output "$usage_rows")" && [ -n "$tool_output" ] || tool_output='null'
-  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg pu "$pu" --arg bn "$bn" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
+  jq -n --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg pu "$pu" --arg nu "$nu" --arg su "$su" --arg bn "$bn" --arg done_at "$done_at" --argjson native_requests "$native_requests" \
     --argjson usage "$usage_rows" --argjson sum "$usage_sum" --argjson unit_checks "$unit_checks" --argjson tests "$tests" --argjson fast "$fast" \
     --argjson risk "$risk" --argjson verify "$verify" --argjson reviews "$reviews" --argjson units "$units" --argjson verify_labels "$verify_labels" \
     --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --arg run_status "$status" --arg ua "$ua" --argjson ua_json "$ua_json" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
@@ -291,6 +297,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
         source_reapprovals: $rs,
         source_acceptance: $ua,
         source_parent_usage: $pu,
+        source_native_usage: $nu,
+        source_usage: $su,
         source_baseline_notice: $bn,
         generated_at: (if $done_at == "" then null else $done_at end),
         generated_at_note: "종료(DONE·USER_ACCEPTED_UNAPPROVED) 기록 시각(run-state.json) — 같은 입력으로 다시 만들어도 같은 값이다",
@@ -355,15 +363,11 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
                    then {status: "unobserved", unobserved_sessions: ($parent.unobserved_sessions // []),
                          note: "이 피처에 귀속되는 부모 요청 행이 없다 — 0 달러가 아니라 미관측이다"}
                    else $parent end) + {collection: $pcol}),
-          combined_known_cost_usd_estimate: ((($sum.combined_cost_usd_estimate // 0) + (if $parent == null or $parent.main_orchestrator == null then 0 else ($parent.main_orchestrator.attributed.total_estimated_cost_usd // $parent.main_orchestrator.attributed.estimated_cost_usd) end)) as $t
-            | ($parent.main_orchestrator.attributed // {}) as $pa
-            | (if $pa.known_cost_requests != null then $pa.known_cost_requests
-               else (($pa.requests // 0) - ($pa.cost_unknown_requests // 0))
-                  + (($pa.auxiliary.iterations // 0) - ($pa.auxiliary.cost_unknown_iterations // 0)) end) as $pn
-            | if (($sum.reported_observed_invocations // 0) + ($sum.estimated_observed_invocations // 0) + $pn) == 0
-              then null else $t end),
-          combined_known_cost_note: "자식 combined 추정 + 부모 귀속(attributed) 추정(본 요청 + 보조 호출 추정 — 보조 호출 추정 불가 횟수는 not_included). 아래 값은 더하지 않았다(0 달러 아님) — API 표준 요금 환산 추정치이고 실제 청구액이 아니다",
+          feature_total: ($sum.feature_total // null), explore: ($sum.explore // null),
+          combined_known_cost_usd_estimate: $sum.feature_total.confirmed_cost_usd,
+          combined_known_cost_note: "feature_total.confirmed_cost_usd 와 같은 값(자식 combined 추정 + 부모 귀속 추정 + Explore 귀속 추정, 각각 보조 호출의 확인액 포함). 아래 값은 더하지 않았다(0 달러 아님) — API 표준 요금 환산 추정치이고 실제 청구액이 아니다",
           not_included: {parent_shared: ($parent.main_orchestrator.shared // null), parent_unattributed_in_window: ($parent.main_orchestrator.unattributed_in_window // null),
+                         explore_shared: ($sum.explore.shared // null), explore_unattributed: ($sum.explore.unattributed // null),
                          parent_unobserved_sessions: ($parent.unobserved_sessions // []), child_cost_unknown_invocations: ($sum.cost_unknown_invocations // 0),
                          parent_cost_unknown_requests: ($parent.main_orchestrator.attributed.cost_unknown_requests // null),
                          parent_auxiliary_cost_unknown_iterations: ($parent.main_orchestrator.attributed.auxiliary.cost_unknown_iterations // null),

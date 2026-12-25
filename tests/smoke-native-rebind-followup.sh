@@ -21,19 +21,22 @@ if [ -n "${REBIND_BASELINE_DIR:-}" ]; then
     cp "$REBIND_BASELINE_DIR/$p" "$TMP/repo/$p" || fail 'baseline implementation copy'
   done
 fi
-cp "$RUN" "$TMP/runner.original"
-sed -i 's/^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*/WORKER_SESSION_ROTATE_INPUT_TOKENS=0/; s/^MAX_TEST_RETRIES=.*/MAX_TEST_RETRIES=2/' "$CFG"
+STAGES="${RUN%/*}/run-stages.sh"
+cp "$RUN" "$TMP/runner.original"; cp "$STAGES" "$TMP/stages.original"
+sed -i.bak 's/^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*/WORKER_SESSION_ROTATE_INPUT_TOKENS=0/; s/^MAX_TEST_RETRIES=.*/MAX_TEST_RETRIES=2/' "$CFG" && rm -f "$CFG.bak"
 # Instrument only the disposable runner at real call boundaries, never skip a gate.
 inject() { # literal line / line to append
-  python3 - "$RUN" "$1" "$2" <<'PY'
+  python3 - "$1" "$2" "$RUN" "$STAGES" <<'PY'
 import sys
 from pathlib import Path
-p=Path(sys.argv[1]); s=p.read_text(); old=sys.argv[2]
+old=sys.argv[1]; hits=[p for p in map(Path,sys.argv[3:]) if old in p.read_text()]
+assert len(hits)==1,(old,hits)
+p=hits[0]; s=p.read_text()
 assert s.count(old)==1,(old,s.count(old))
-p.write_text(s.replace(old,old+'\n'+sys.argv[3]))
+p.write_text(s.replace(old,old+'\n'+sys.argv[2]))
 PY
 }
-restore_runner() { cp "$TMP/runner.original" "$RUN"; }
+restore_runner() { cp "$TMP/runner.original" "$RUN"; cp "$TMP/stages.original" "$STAGES"; }
 rebind_fixture() {
   local old; old="$(jq -r '.contract_fingerprint' .agent-work/worker-session.json)"
   # Only the authorization lookup is fixed. The old accepted journal and native
@@ -138,7 +141,7 @@ if [ "$CASE" = review-gap ]; then
   rm .agent-work/review-gap-result.json
 fi
 run; assert_fresh "$CASE" "$slot"
-SIM_SIDE="sed -i 's/BAD/good/g' src/a.txt; echo 'followup implemented' >> src/a.txt" sim_agent "$DONE_JSON" || fail followup
+SIM_SIDE="sed -i.bak 's/BAD/good/g' src/a.txt && rm -f src/a.txt.bak; echo 'followup implemented' >> src/a.txt" sim_agent "$DONE_JSON" || fail followup
 run; attempt=01; [ "$CASE" != review-gap ] || attempt=02
 expect_req REVIEWER "|impl-review-a${attempt}-round-01" NEW 'followup accepted → reviewer'
 [ "$CASE" != check-fix ] || [ "$(jq -r '.fast_check_retries' .agent-work/run-state.json)" = 2 ] || fail 'fix retry not counted once after acceptance'

@@ -754,3 +754,70 @@ fn a_detail_holds_only_the_shown_cost_fields_in_their_types() {
     let none = json!({ "status": "NOT_AGGREGATED" });
     assert_eq!(shown(&none)["status"], "NOT_AGGREGATED");
 }
+
+#[test]
+fn a_detail_holds_only_the_shown_feature_total_fields_in_their_types() {
+    let private = json!({ "session_id": MARK, "path": format!("/Users/{MARK}") });
+    let shown = |total: &Value, explore: &Value| -> Value {
+        let cost = json!({ "status": "AGGREGATED", "feature_total": total, "explore": explore });
+        let text = detail_text("k", "r", &cost, None);
+        assert!(!text.contains(MARK), "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["cost"].clone()
+    };
+    let amounts = [
+        "confirmed_cost_usd",
+        "child_confirmed_cost_usd",
+        "parent_confirmed_cost_usd",
+        "explore_confirmed_cost_usd",
+    ];
+    let blocks = [
+        "parent_shared",
+        "parent_unattributed_in_window",
+        "explore_shared",
+        "explore_unattributed",
+    ];
+    let mut total = json!({
+        "complete": false, "incomplete_reasons": ["parent_shared_cost_unknown", "explore_not_collected"],
+    });
+    for (i, name) in amounts.iter().enumerate() {
+        total[name] = json!(i as f64 + 0.5);
+    }
+    for (i, name) in blocks.iter().enumerate() {
+        total["excluded"][name] =
+            json!({ "requests": i, "estimated_cost_usd": 0.25, "cost_unknown_requests": 1 });
+    }
+    let explore = json!({ "status": "partial", "agents": { "linked": 3 } });
+
+    let mut more = total.clone();
+    more["extra"] = private.clone();
+    more["excluded"]["extra"] = private.clone();
+    more["excluded"]["parent_shared"]["extra"] = private.clone();
+    let reasons = more["incomplete_reasons"].as_array_mut().unwrap();
+    reasons.extend([json!(format!("/Users/{MARK}")), private.clone()]);
+    let more_explore = json!({
+        "status": "partial", "agents": { "linked": 3, "extra": private }, "attributed": private,
+    });
+    let cost = shown(&more, &more_explore);
+    assert_eq!(cost["feature_total"], total);
+    assert_eq!(cost["explore"], explore);
+
+    for wrong in [json!(format!("/Users/{MARK}")), private, json!([MARK, {}])] {
+        let mut bad = json!({ "complete": wrong, "incomplete_reasons": [wrong] });
+        for name in amounts {
+            bad[name] = wrong.clone();
+        }
+        for name in blocks {
+            bad["excluded"][name] = json!({ "requests": wrong, "estimated_cost_usd": wrong });
+        }
+        let bad_explore = json!({ "status": wrong, "agents": { "linked": wrong } });
+        let cost = shown(&bad, &bad_explore);
+        assert_eq!(
+            cost["feature_total"],
+            json!({ "incomplete_reasons": [], "excluded": {
+                "parent_shared": {}, "parent_unattributed_in_window": {},
+                "explore_shared": {}, "explore_unattributed": {},
+            } })
+        );
+        assert_eq!(cost["explore"], json!({ "status": null, "agents": {} }));
+    }
+}

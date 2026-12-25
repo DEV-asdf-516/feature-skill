@@ -348,6 +348,7 @@ worker_rotation_cost_decision() {
   model="$( { [ ! -f "$f" ] || jq -R 'fromjson? | objects' "$f"; } \
     | jq -rs --argjson g "$2" '[.[] | select(.role=="WORKER" and .backend=="claude_native" and .worker_generation==$g) | .model | strings] | last // ""')" || return 1
   [ -z "$model" ] || price="$(claude_model_pricing "$model")" || price='null'
+  price="$(jq -c 'if .kind == "flat" then . else null end' <<< "$price")" || return 1
   { [ ! -f "$f" ] || jq -R 'fromjson? | objects' "$f"; } | jq -cs --arg at "$1" --argjson g "$2" --argjson done "$done_units" --argjson rem "$remaining" \
     --argjson p "$price" --arg model "$model" --arg margin "${WORKER_SESSION_ROTATE_COST_MARGIN:-0.5}" --arg min_calls "${WORKER_SESSION_ROTATE_MIN_CALLS:-3}" \
     --arg basis "${CLAUDE_PRICING_BASIS:-}" "$USAGE_JQ_DEFS"'

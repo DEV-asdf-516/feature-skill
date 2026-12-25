@@ -4,6 +4,7 @@
 # smoke-shards: receipts | obligations | discards | context | outcomes | input-bindings | legacy-freshness | obligation-presence | final-resume | final-corrupt | final-refresh | parent-integrity | run-binding | binding-matrix | binding-compat
 set -eu
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)"; export TMPDIR
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/chain-evidence.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 source "$ROOT/tests/case-select.sh"
@@ -310,6 +311,26 @@ if smoke_case input-bindings; then (
   chain_recovery_revalidate u || fail 'valid current pending PASS could not resume'
   [ "$VERDICT" = 'REVALIDATED_PASS CHECKS_PASSED' ] && [ ! -e "$DIR/results/u/revalidate-running" ] || fail 'valid current pending PASS not consumed'
   pass 'R2 P1-02: real ignored input changed; all receipt forms/readers reject manifest/hash disagreement; current v2 skips checks'
+  mkdir "$TMP/work-repo"; cd "$TMP/work-repo"
+  git init -q; git config user.name fixture; git config user.email fixture@example.invalid
+  printf 'input.dat\n.agent-work/\n' > .gitignore
+  printf 'grep OK input.dat\njq -r .status .agent-work/run-state.json\ncat .agent-work/last-result.json .agent-work/units/u/done.json\n' > verify.sh
+  git add .; git commit -qm fixture; echo OK > input.dat; mkdir -p .agent-work
+  for WORK_DIR in .agent-work "$PWD/.agent-work"; do
+    rm -f .agent-work/last-result.json
+    echo '{"status":"RUNNING","updated_at":"1"}' > .agent-work/run-state.json
+    UNITS_MANIFEST_LOCK="$WORK_DIR/units.lock.json"
+    echo '{"units":[{"id":"u","targeted_test":{"argv":["bash","verify.sh"]},"scope":{"files":["verify.sh"]}}]}' > "$UNITS_MANIFEST_LOCK"
+    paths="$(chain_recovery_ignored_paths u)" || fail "ignored paths unreadable with WORK_DIR=$WORK_DIR"
+    [ "$paths" = input.dat ] || fail "runner work dir read as a test input with WORK_DIR=$WORK_DIR: $(printf '%s' "$paths" | tr '\n' ' ')"
+    before="$(chain_recovery_live_ignored_manifest u)"
+    echo '{"status":"NEED_USER","updated_at":"2"}' > .agent-work/run-state.json; echo '{}' > .agent-work/last-result.json
+    [ "$(chain_recovery_live_ignored_manifest u)" = "$before" ] || fail "runner state writes changed the ignored inputs with WORK_DIR=$WORK_DIR"
+    echo CHANGED > input.dat
+    [ "$(chain_recovery_live_ignored_manifest u)" != "$before" ] || fail "real ignored input change missed with WORK_DIR=$WORK_DIR"
+    echo OK > input.dat
+  done
+  pass 'runner work dir state (present, rewritten or absent) is never a test input; real ignored inputs still bind; relative and absolute WORK_DIR'
 ) || exit; smoke_case_done input-bindings; fi
 
 if smoke_case legacy-freshness; then (

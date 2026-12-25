@@ -106,6 +106,39 @@
       toggle(a, false);
     },
 
+    async 'the cost shows the feature total, its parts, its status and the exclusions'() {
+      const block = (requests, usd, unknown) => ({ requests, estimated_cost_usd: usd, cost_unknown_requests: unknown });
+      const old = {
+        status: 'AGGREGATED', estimated_cost_usd: 10, estimated_observed_invocations: 2, stale: true,
+        main_orchestrator: { status: 'partial', estimated_cost_usd: 2, estimated_observed_requests: 2 },
+      };
+      const total = {
+        confirmed_cost_usd: 15, child_confirmed_cost_usd: 10, parent_confirmed_cost_usd: 2, explore_confirmed_cost_usd: 3,
+        complete: false, incomplete_reasons: ['parent_shared_cost_unknown', 'explore_not_collected'],
+        excluded: {
+          parent_shared: block(2, 1, 1), parent_unattributed_in_window: block(1, 2, 0),
+          explore_shared: block(1, 3, 0), explore_unattributed: block(1, 3, 0),
+        },
+      };
+      const parent = '부모 세션 $2.00 추정 (부분 집계)';
+      equal(costText(old), { main: '$10.00 추정', note: `${parent} / Explore와 피처 합계 미집계 / 이후 호출 미포함` }, 'older summary');
+      const cost = { ...old, feature_total: total, explore: { status: 'observed', agents: { linked: 3 } } };
+      const main = '$10.00 추정 / 피처 확인 $15.00 (자식 $10.00, 부모 $2.00, Explore $3.00)';
+      const excluded = '제외: 공유 $4.00, 미귀속 $5.00';
+      const note = `${parent} / 부분 집계: parent_shared_cost_unknown, explore_not_collected / ${excluded} / 이후 호출 미포함`;
+      equal(costText(cost), { main, note }, 'partial total');
+      const complete = { ...cost, stale: false, feature_total: { ...total, complete: true, incomplete_reasons: [] } };
+      equal(costText(complete), { main, note: `${parent} / 완전 집계 / ${excluded}` }, 'complete total');
+      equal(costText({ status: 'NOT_AGGREGATED' }), { main: '미집계', note: '' }, 'no summary');
+
+      send(list([feature('a')]));
+      toggle(row('name-a'), true);
+      details().at(-1).answer(200, detailOf('a', { cost }));
+      await settle();
+      equal(costOf(row('name-a')).includes(main + note), true, 'phone detail');
+      toggle(row('name-a'), false);
+    },
+
     async 'a moved row gets its focus back'() {
       send(list([feature('a'), feature('b')]));
       const summary = part(row('name-a'), 'summary');

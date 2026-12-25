@@ -34,7 +34,7 @@ def claude_usage_parts($model; $usage):
      elif $top!=null and $detail!=null and $top!=$detail then "CACHE_TTL_SPLIT_CONFLICT"
      elif $top==null and ($detail==null or ($u|csplit)==null or (($u|csplit|add)>$u.cache_creation_input_tokens) or (($u|csplit) as $partial | $partial[0]>$detail[0] or $partial[1]>$detail[1])) then "CACHE_TTL_SPLIT_MISSING"
      else null end) as $err
-  | [cpart("main"; $model; $u; ($top // $detail); $err)]
+  | [cpart("main"; $model; $u; ($top // $detail); $err) + {main_calls:(if ($its|length)==0 then 1 else ($main|length) end)}]
     + [$its[] | if type=="object" and .type=="message" then empty
       elif type=="object" and .type=="advisor_message" then
         . as $a | ($a|cvalidsplit) as $b
@@ -42,3 +42,13 @@ def claude_usage_parts($model; $usage):
             ({speed:$u.speed, inference_geo:$u.inference_geo, service_tier:$u.service_tier} + $a); $b;
             (if ($a|ccomplete|not) then "USAGE_FIELDS_INCOMPLETE" elif $b==null then "CACHE_TTL_SPLIT_MISSING" else null end))
       else cpart("unknown";null;{};null;"USAGE_ITERATION_UNKNOWN") end];
+# Input part must already be validated. A tier comes from the prompt length of this part only.
+def claude_rate_cost($rate):
+  def cost_at($r):
+    (.input_tokens * $r.input + .cache_read_input_tokens * $r.cache_read + .w5 * $r.cache_write_5m
+      + .w1 * $r.cache_write_1h + .output_tokens * $r.output) / 1000000;
+  if $rate.kind == "flat" then {cost:cost_at($rate), tier:null, error:null}
+  elif .kind == "advisor" then {cost:null, tier:null, error:"PRICING_TIER_ADVISOR_UNVERIFIED"}
+  elif .main_calls > 1 then {cost:null, tier:null, error:"PRICING_TIER_ITERATIONS_UNVERIFIED"}
+  else (if .input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens <= $rate.threshold_prompt_tokens then "low" else "high" end) as $tier
+    | {cost:cost_at($rate[$tier]), tier:$tier, error:null} end;

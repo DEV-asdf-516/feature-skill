@@ -76,11 +76,18 @@ jq -nc '{schema_version:1, request_key:"sess-p:m1", session_id:"sess-p", request
   usage_observation_status:"transcript", attribution:{kind:"feature", feature_ids:["c13"]}, context_calls:[], compactions:[], reference_reads:[], envelope_ids:[], purpose:"dispatch"}' > .agent-work/parent-usage.jsonl
 jq -nc '{schema_version:1, request_key:"sess-p:m2", session_id:"sess-p", request_at:"2026-12-08T00:00:02Z", observed_at:"2026-12-08T00:00:03Z", estimated_cost_usd:32, cost_kind:"estimated",
   usage_observation_status:"transcript", attribution:{kind:"shared", feature_ids:["c13","other"]}, context_calls:[], compactions:[], reference_reads:[], envelope_ids:[], purpose:"dispatch"}' >> .agent-work/parent-usage.jsonl
+# Explore: 귀속 64 USD 는 지출에 더하고 공유 128 USD 는 옆에 둔다. 단가 미확인은 귀속·공유만 세고 미귀속은 세지 않는다
+jq -nc '("feature","shared","unattributed") as $kind | {feature:["c13"], shared:["c13","other"], unattributed:[]}[$kind] as $ids | {kind:$kind, feature_ids:$ids} as $attr
+  | {row:"agent", agent_key:("sess-p:" + $kind), session_id:"sess-p", agent_id:$kind, tool_use_id:$kind, outcome:"linked", attribution:$attr, incomplete:[]},
+    ({feature:64, shared:128, unattributed:256}[$kind], null) as $usd
+    | {row:"request", request_key:"sess-p:\($kind)\($usd)", session_id:"sess-p", message_id:"\($kind)\($usd)", request_index:0, agent_key:("sess-p:" + $kind), attribution:$attr, estimated_cost_usd:$usd,
+       cost_kind:(if $usd == null then "unknown" else "estimated" end), usage_error:(if $usd == null then "PRICING_MODEL_UNKNOWN" else null end)}' > .agent-work/explore-usage.jsonl
 sp="$(FEATURE_ID=c13 CB_FMAX=1 cb_spend)"
-jq -e '.child == 15 and .parent_attributed == 16 and .shared == 32 and .total_known == 31 and .parent_unavailable == false' <<< "$sp" >/dev/null || fail "C13: 피처 누적 지출이 attempt·세대·부모 귀속을 합치지 않음: $sp"
+jq -e '.child == 15 and .parent_attributed == 16 and .shared == 32 and .explore_attributed == 64 and .explore_shared == 128 and .unknown_rows == 2 and .total_known == 95 and .parent_unavailable == false' <<< "$sp" >/dev/null || fail "C13: 피처 누적 지출이 attempt·세대·부모 귀속을 합치지 않음: $sp"
 jq -e '.child == 12 and .total_known == 12 and .parent_attributed == null' <<< "$(CB_FMAX=1 cb_spend WORKER)" >/dev/null || fail "C13: 역할 지출이 그 역할의 자식 행(세대 무관)이 아님: $(CB_FMAX=1 cb_spend WORKER)"
+: > .agent-work/explore-usage.jsonl
 rm -f .agent-work/parent-usage.jsonl
-pass "C13c. 누적 지출은 새 리뷰 attempt·워커 세대와 무관하게 합산(중복 행 1회), 부모 귀속 추정 포함·공유는 따로, 역할 지출은 자식 행만"
+pass "C13c. 누적 지출은 새 리뷰 attempt·워커 세대와 무관하게 합산(중복 행 1회), 부모·Explore 귀속 추정 포함·공유는 따로, 역할 지출은 자식 행만"
 
 # 부모의 보조 호출(side iteration) 추정은 귀속 지출에 포함하고 추정 불가는 unknown 으로 센다 / 공유·창 안 미귀속의 추정 불가 요청도 센다 / 귀속 가능한 부모 요청이 없으면(unobserved) 0 달러가 아니라 모르는 부분이다
 jq -nc '{schema_version:1, request_key:"sess-p:m1", session_id:"sess-p", request_at:"2026-12-08T00:00:00Z", observed_at:"2026-12-08T00:00:01Z", estimated_cost_usd:1, cost_kind:"estimated",

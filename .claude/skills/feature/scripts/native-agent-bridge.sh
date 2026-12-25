@@ -619,7 +619,7 @@ native_message_json() { # message-file out
     | fromjson | select(type=="object")' "$1" > "$2.tmp" 2>/dev/null && mv "$2.tmp" "$2"
 }
 native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown]
-  local cap rates usage chk est='{"estimated_cost_usd":null,"assumptions":null}' basis=null row pb=null pf
+  local cap rates usage chk est='{"estimated_cost_usd":null,"assumptions":null}' row identity pb=null pf
   cap="$(native_capture_file)"
   usage="$(jq -c '(.usage // {}) | del(.requests)' "$cap")" || usage='{}'
   # 관측 판정(scripts/lib/telemetry.sh 의 claude_native_usage_check): 구형 집계 캡처의 불완전 사용량은 합산하지 않는다. 요청별 근거가 있는 캡처는 확인된 비용과 미확인 수를 분리한다.
@@ -634,48 +634,25 @@ native_log_usage() { # role model label inv rc status [cost_mode: normal|unknown
   # native subagent 는 비용을 보고하지 않는다 — 전사에서 읽은 토큰을 가격표(scripts/lib/telemetry.sh 의 claude_model_pricing)로 환산한다. 가격표에 없는 모델·환산할 수 없는 usage 는 unknown(0 달러 아님).
   if jq -e '(.usage.requests|type)=="array"' "$cap" >/dev/null 2>&1 && est="$(claude_native_detailed_cost "$cap")"; then
     chk="$(jq -c '.check' <<< "$est")"
-    basis="\"$CLAUDE_PRICING_BASIS\""
   elif [ "${7:-normal}" = unknown ]; then
     est="$(jq -nc --arg m "$(jq -c '.models_observed' "$cap" 2>/dev/null)" '{estimated_cost_usd:null, assumptions:["observed_model=ambiguous(\($m)) — cost withheld"]}')"
   elif rates="$(claude_model_pricing "$2")"; then
-    est="$(claude_native_estimate_cost "$usage" "$rates")" || est='{"estimated_cost_usd":null,"assumptions":null}'
-    basis="\"$CLAUDE_PRICING_BASIS\""
+    est="$(claude_native_estimate_cost "$usage" "$rates")" && est="$(jq -c --argjson r "$rates" '. + {pricing_basis: $r.basis}' <<< "$est")" || est='{"estimated_cost_usd":null,"assumptions":null}'
   elif [ "$(printf '%s' "$chk" | jq -r '.status')" != transcript ]; then
     est="$(printf '%s' "$chk" | jq -c '{estimated_cost_usd:null, assumptions:.detail}')"
   fi
   # prompt_bytes: 재실행 pass 는 프롬프트를 다시 조립하지 않으므로 요청 payload 파일의 bytes 를 직접 쓴다
   pf="$(native_request_field '.prompt_path')"; [ -z "$pf" ] || [ ! -f "$pf" ] || pb="$(LC_ALL=C wc -c < "$pf" | tr -d ' ')"
-  row="$(jq -nc --slurpfile c "$cap" --argjson est "$est" --argjson chk "$chk" --argjson basis "$basis" --arg label "$3" --arg role "$1" --arg model "$2" --arg inv "$4" --argjson rc "$5" --arg st "$6" \
+  identity="$(jq -nc --arg label "$3" --arg role "$1" --arg model "$2" --arg inv "$4" --argjson rc "$5" --arg st "$6" \
     --argjson v "${USAGE_SCHEMA_VERSION:-1}" --arg now "$(date '+%FT%T%z')" --arg req "$(native_request_field '.request_id')" \
     --arg unit "${NATIVE_USAGE_UNIT_ID:-}" --arg gen "${NATIVE_USAGE_WORKER_GENERATION:-}" --argjson extra "${USAGE_ROW_EXTRA_JSON:-null}" --argjson pb "$pb" '
-    $c[0] as $c | ($est.usage // (if $chk.status == "transcript" then ($c.usage // {}) else {} end)) as $u
-    | (if ($c.context_last_turn | type) != "number" then {tokens:null, source:null}
-       elif ($c.context_last_turn_source | type) == "string" then {tokens:$c.context_last_turn, source:$c.context_last_turn_source}
-       elif $chk.status == "transcript" then {tokens:$c.context_last_turn, source:"last_request_usage"}
-       else {tokens:null, source:null} end) as $ctx
-    | ($extra // {}) + { schema_version: $v, invocation_id: $inv, label: $label, role: $role, cli: "claude_native", backend: "claude_native", model: $model,
-        effort: ($c.efforts_observed[0] // null), session: $c.agent_id, request_id: $req, agent_id: $c.agent_id, parent_session_id: $c.session_id,
-        cost_usd: null, cost_kind: (if $est.estimated_cost_usd == null then "unknown" else "estimated" end), estimated_cost_usd: $est.estimated_cost_usd,
-        pricing_basis: (if $est.estimated_cost_usd == null then null else $basis end), pricing_assumptions: $est.assumptions, long_context_turns: null,
-        input_uncached: ($u.input_tokens // null), cache_read: ($u.cache_read_input_tokens // null), cache_write: ($u.cache_creation_input_tokens // null),
-        output: ($u.output_tokens // null), reasoning_output: null,
-        input_effective: (if $u.input_tokens == null then null else ($u.input_tokens + $u.cache_read_input_tokens + $u.cache_creation_input_tokens) end),
-        input_per_turn: null, context_last_turn: $ctx.tokens, context_source: $ctx.source, context_window: null, context_window_source: null, tokens_total: null,
-        context_peak: (if ($c.context_peak | type) == "number" then $c.context_peak else null end),
-        context_first_turn: (if ($c.context_first_turn | type) == "number" then $c.context_first_turn else null end),
-        context_compacted: (if ($c.compaction_observed | type) == "boolean" then $c.compaction_observed else null end),
-        context_compactions: (if ($c.compaction_count | type) == "number" then $c.compaction_count else null end),
-        compaction_pre_tokens: (if ($c.compaction_pre_tokens | type) == "number" then $c.compaction_pre_tokens else null end),
-        num_turns: ($u.api_requests // null), duration_ms: null, duration_api_ms: null,
-        exit_code: $rc, success: ($rc == 0), usage_observation_status: $chk.status,
-        usage_error: ([(if $st == "" then empty else $st end), ($chk.error // empty)] | if length == 0 then null else join("+") end),
-        raw_log: $c.agent_transcript_path, source: "claude-native-transcript", prompt_bytes: $pb, recorded_at: $now }
-      + (if $est.breakdown != null then {usage_breakdown:$est.breakdown} else {} end)
-      + (if $role == "WORKER" and $gen != "" then {unit_id: (if $unit == "" then null else $unit end), worker_generation: ($gen | tonumber)} else {} end)')" || return 1
-  # 쓰기 측 중복 방지: 같은 invocation_id·같은 success 이고 관측 등급이 같거나 높은 행이 이미 있으면 다시 쓰지 않는다(소비 기록 전 중단 뒤 재실행 등).
+    {schema_version: $v, invocation_id: $inv, label: $label, role: $role, model: $model, request_id: $req, exit_code: $rc, status: $st, prompt_bytes: $pb, recorded_at: $now, extra: ($extra // {})}
+    + (if $role == "WORKER" and $gen != "" then {unit_id: (if $unit == "" then null else $unit end), worker_generation: ($gen | tonumber)} else {} end)')" || return 1
+  row="$(claude_native_usage_row "$cap" "$est" "$chk" "$identity")" || return 1
+  # 쓰기 측 중복 방지: 같은 invocation_id·같은 success 이고 재관측 행이거나 관측 등급이 같거나 높은 행이 이미 있으면 다시 쓰지 않는다(소비 기록 전 중단 뒤 재실행 등).
   # success 가 다른 행(거부 행 ↔ 정상 행)은 막지 않는다. 읽지 못하는 줄은 무시한다.
   if [ -f "$WORK_DIR/usage.jsonl" ] && jq -R 'fromjson? | objects' "$WORK_DIR/usage.jsonl" 2>/dev/null \
-      | jq -se --argjson n "$row" "${USAGE_JQ_DEFS:-}"' ($n | usage_obs_rank) as $r | any(.[]; .invocation_id == $n.invocation_id and .success == $n.success and usage_obs_rank >= $r)' >/dev/null 2>&1; then
+      | jq -se --argjson n "$row" "${USAGE_JQ_DEFS:-}"' ($n | usage_obs_rank) as $r | any(.[]; .invocation_id == $n.invocation_id and .success == $n.success and ((.observation_revision // 0) > 0 or usage_obs_rank >= $r))' >/dev/null 2>&1; then
     return 0
   fi
   printf '%s\n' "$row" >> "$WORK_DIR/usage.jsonl"

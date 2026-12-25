@@ -13,6 +13,8 @@ set -uo pipefail
 COST_BUDGET_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$COST_BUDGET_SCRIPTS/lib/telemetry.sh"
 source "$COST_BUDGET_SCRIPTS/lib/parent-usage.sh"
+source "$COST_BUDGET_SCRIPTS/lib/usage-collect.sh"
+source "$COST_BUDGET_SCRIPTS/lib/explore-usage.sh"
 source "$COST_BUDGET_SCRIPTS/lib/cost-budget.sh"
 
 usage() { sed -n '5,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }

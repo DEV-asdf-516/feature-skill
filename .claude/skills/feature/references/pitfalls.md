@@ -105,9 +105,10 @@
 - 회귀의 `-j N` 풀은 첫 사례를 단독으로 먼저 돌린다. 병렬을 너무 올리지 않는다(상한은 `tests/regression-pool.sh`).
 - 워커 회귀 사례는 unit 1개·작은 diff·문서에 기대 힌트 없음이어야 하고, 계약 DEC `evidence` 줄 범위가 base 의 실제 줄과 맞아야 한다.
 - 메인 세션이 검사 명령을 직접 돌릴 때는 `set -o pipefail` 이나 `PIPESTATUS` 로 명령 자체의 종료 코드를 지킨다. `| tail`·`| head` 같은 필터로 끝나는 파이프라인의 성공을 검사 통과로 보고하지 않는다.
-- 공용 저장소(`<home>/…`)에 새로 쓰는 런타임 동작은 bash `store_home` 과 같은 위치를 쓰는지 계약 전에 확인한다. `FEATURE_SKILL_HOME` 이 없을 때 `store_home` 은 실행 중인 버전이 든 저장소이고 `release_home` 은 XDG 기본값이다. 후자만 따르면 `FEATURE_SKILL_HOME` 을 비우고 임시 저장소로 도는 스모크(`smoke-shared-layout.sh`)가 실제 홈에 쓴다. 저장소 전체를 훑는 기존 단언(`smoke-project-init.sh` I3 등)도 계약 전에 grep 으로 모아 범위에 넣는다(feature_009).
+- 공용 저장소(`<home>/…`)에 새로 쓰는 런타임 동작은 bash `store_home` 과 같은 위치를 쓰는지 계약 전에 확인한다. `FEATURE_SKILL_HOME` 이 없을 때 `store_home` 은 실행 중인 버전이 든 저장소이고 `release_home` 은 XDG 기본값이다. 후자만 따르면 `FEATURE_SKILL_HOME` 을 비우고 임시 저장소로 도는 스모크(`smoke-shared-layout.sh`)가 실제 홈에 쓴다.
 - 피처가 새로 만든 스모크는 리뷰 전에 파일마다 묶음 시간의 합을 잰다. 최종 검사에서 한 파일이라도 파일 한도를 넘으면 러너는 `VERIFY_TIMEOUT` 으로 멈추고, 같은 실행에서 난 일반 실패도 verify-fix 로 가지 않는다. 일반 실패가 함께 있었는지는 detail 에 실리는 로그 끝의 `실패 종류:` 줄로 본다.
   묶음이 하나씩 이어 돌아도 한도 안에 들도록 파일을 나누고, 나눈 뒤에는 사례 ID 와 본문을 나누기 전 파일과 대조한다.
+- trap 을 건 감시자 서브셸(`trap '…' TERM` 다음 `sleep N & wait "$!"`)이 sleep 을 띄운 직후·`wait` 에 들기 전에 TERM 을 받으면 macOS `/bin/bash` 3.2 는 trap 을 `wait` 가 끝날 때, 곧 마감까지 미룬다. 감시자를 멈출 때는 `kill -TERM` 을 한 번만 보내지 않고 `kill` 이 실패할 때까지 다시 보낸 뒤 `wait` 한다(`fast-check.sh` 의 `_bounded_dog_stop`, `tests/run-smokes.sh` 의 `run_one`). 한 번만 보내면 바로 끝난 스모크가 마감까지 묶여 TIMEOUT 으로 적힌다. usage-undercount 의 finalize 병합 검사는 `smoke-run-smokes.sh` 사례 16 하나가 이렇게 1200초를 기다려 `FINALIZE_MERGE_FAILED` 로 멈췄다.
 
 ## 7. 백그라운드 작업과 알림
 
@@ -130,7 +131,6 @@
 - 기준선에 포맷 위반이 있으면 구현 계약 확정 전에 확인한다. 이번 피처에서 수정할 위반 경로는 사용자와 확인해 해당 IMP 의 changes 에 넣고, 범위 밖 포맷 변경은 워커에게 맡기지 않는다.
 - 계약 작성 계획은 활성 검사와 선언된 정책 경로만 보인다. 변경 범위의 기존 파일에 이미 있는 기준선 위반은 구현 계약 확정 전에 직접 확인하고, 필요한 검사 정책 변경은 사용자와 확인해 해당 IMP 와 적용 순서에 포함한다.
 - 공용 타입에 필수 필드를 더하면 worktree 에서 임시로 넣고 컴파일러(`tsc --noEmit` 등)로 깨지는 파일을 모두 모아 범위에 넣는다. grep 은 보조다.
-- unit 이 문구·상수·출력 형식을 바꾸고 `targeted_test` 가 스모크 전체를 돌리면, 그 값을 grep·비교하는 다른 테스트를 문서 확정 전에 모아 그 unit 범위에 넣는다. 바꿀 문자열·상수 이름으로 tests 를 검색하고, 형식이 바뀌면(pretty → compact JSON 등) 공백에 기대는 단언도 찾는다. 빠뜨리면 unit 마다 범위 밖 단언 때문에 `UNDECIDED` → 범위 확장 왕복이 생긴다(한 피처에서 7회 났다).
 - 메서드 설명·삭제 예정 표시 등 불필요한 주석을 구현 계약에 요구하지 않는다. 필요한 주석은 프로젝트 conventions 와 실제 주석 검사 규칙을 따른다.
 - 셸이 필요한 `targeted_test` 는 argv 계약에 맞춰 unit 진입 전에 실행 가능한 스크립트를 호출한다. `pipefail` 아래에서는 `head` 로 출력을 끊지 말고 명령 종료 코드와 출력 검사를 분리한다(EPIPE). 선택적으로 생성되는 파일은 존재하는 경로만 도구에 넘긴다.
 - 새 검사 스크립트는 실행 전에 문법과 진입 가능 여부를 확인하고, 기존 코드가 새 요구를 위반하는 경우 해당 검사에서 의도한 이유로 실패하는지 확인한다.

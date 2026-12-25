@@ -142,7 +142,7 @@ jq -e '.cost_kind=="estimated" and ((.estimated_cost_usd - 0.001036) | fabs) < 1
 r26_line="$( ( source "$LOADER"; usage_cost_report_line ) )"
 case "$r26_line" in *"추정 비용(codex·claude native) \$0.001 (API 표준 요금 기준 환산, estimated)"*"부분·미집계 0건(일부 금액 확인 0건"*"claude_native=1건(reported \$0, estimated \$0.001, unknown 0)"*) ;;
   *) fail "R26: 비용 보고 줄이 native 추정 비용을 싣지 않거나 관측된 호출을 미관측으로 셈: $r26_line";; esac
-# 환산할 수 없는 경우는 0 달러가 아니라 unknown: 캐시 쓰기의 TTL 구분 없음 · fast mode · US 전용 추론 · 가격표에 없는 모델(프롬프트 길이별 요금인 haiku 포함)
+# 환산할 수 없는 경우는 0 달러가 아니라 unknown: 캐시 쓰기의 TTL 구분 없음 · fast mode · US 전용 추론 · 가격표에 없는 모델 · 프롬프트 길이별 요금 모델의 집계 캡처
 r26_est() { ( source "$LOADER"; claude_native_estimate_cost "$1" "$(claude_model_pricing claude-opus-5-5)" | jq -r '.estimated_cost_usd' ); }
 [ "$(r26_est '{"input_tokens":3,"cache_read_input_tokens":500,"cache_creation_input_tokens":20,"output_tokens":40}')" = null ] || fail "R26: 캐시 쓰기 TTL 구분이 없는데 단가를 추측해 추정함"
 [ "$(r26_est '{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":40,"speeds":["fast"]}')" = null ] || fail "R26: fast mode 요청을 표준 요금으로 추정함"
@@ -175,7 +175,13 @@ r26_asm() { ( source "$LOADER"; claude_native_estimate_cost "$1" "$(claude_model
 case "$(r26_asm "{$r26_full}")" in *"speed 미보고 요청은 standard 로 가정"*"inference_geo 미보고 요청은 표준 요금"*) ;; *) fail "R26: speed·geo 미보고 가정이 assumptions 에 없음: $(r26_asm "{$r26_full}")";; esac
 case "$(r26_asm "{$r26_full,\"speeds\":[\"standard\",\"unreported\"],\"inference_geos\":[\"global\"]}")" in *"speed 미보고"*) ;; *) fail "R26: 일부 요청의 speed 미보고 가정이 빠짐";; esac
 case "$(r26_asm "{$r26_full,\"speeds\":[\"standard\"],\"inference_geos\":[\"global\"]}")" in *"미보고"*) fail "R26: 보고된 speed·geo 에 가정 문구가 붙음";; esac
-( source "$LOADER"; claude_model_pricing claude-haiku-5-5 >/dev/null || claude_model_pricing claude-opus-5-5-20260101 >/dev/null ) && fail "R26: 가격표에 없는 모델(길이별 요금·날짜 접미사 ID)에 가격을 돌려줌"
+r26_tiered="$( source "$LOADER"; claude_model_pricing claude-haiku-5-5 )" || fail "R26: claude-haiku-5-5 에 가격이 없음"
+jq -e '. == {kind:"tiered", basis:"anthropic-api-standard-2026-12-24", threshold_prompt_tokens:100000,
+  low:{input:0.1, cache_read:0.01, cache_write_5m:0.125, cache_write_1h:0.2, output:0.5},
+  high:{input:0.5, cache_read:0.05, cache_write_5m:0.625, cache_write_1h:1, output:2.5}}' <<< "$r26_tiered" >/dev/null || fail "R26: claude-haiku-5-5 의 구간 요금 불일치: $r26_tiered"
+for r26_model in claude-opus-5-5-20260101 claude-haiku-4-5; do
+  ( source "$LOADER"; claude_model_pricing "$r26_model" >/dev/null ) && fail "R26: 가격표에 없는 모델에 가격을 돌려줌: $r26_model"
+done
 ( source "$LOADER"; printf '{"cli":"claude_native","cost_usd":null,"estimated_cost_usd":null,"usage_observation_status":"unavailable"}\n' > "$TMP/r26.usage"; [ "$(usage_summary "$TMP/r26.usage" | jq -r '.usage_unobserved_invocations')" = 1 ] ) \
   || fail "R26: 전사에 usage 가 없는 native 호출이 미관측으로 세어지지 않음"
 [ ! -e .agent-work/.session-validator-design-01-ddd.native.json ] || fail "R19: accept 하지 않은 검증자 세션이 확정됨"
