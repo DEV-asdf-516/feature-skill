@@ -351,4 +351,21 @@ for missing in evidence receipt; do
 done
 pass "L11: 사슬 복구 진입점의 경로 결속·무출력·호출자 상태·반복 source·불완전 배치 실패"
 
+# ===== L12: DOC_GAP 모듈은 자기 위치의 범위 확장 모듈을 읽는다 =====
+ST="$TMP/state path/state"
+mkdir -p "${ST%/*}" && cp -R "$SKILL_SRC/scripts/lib/state" "$ST" || fail "L12: state 사본 준비 실패"
+( cd "$TMP/empty" && bash --noprofile --norc -c '
+  set -u; FEATURE_SKILL_DIR=/nonexistent-other-runtime; SKILL_DIR="$FEATURE_SKILL_DIR"; WORK_DIR=/nonexistent-gap-work
+  source "$1"
+  declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint doc_gap_accept doc_gap_worker_identity > /dev/null
+  [ "$DOC_GAP_SCOPE_EXT_FILE" = "$WORK_DIR/doc-gap-scope-extension.json" ]
+' _ "$ST/doc-gap.sh" ) > "$TMP/out" 2> "$TMP/err"; rc=$?
+[ "$rc" -eq 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] || { cat "$TMP/out" "$TMP/err"; fail "L12: doc-gap.sh 가 범위 확장 정의를 읽지 못함(rc $rc)"; }
+[ -z "$(ls -A "$TMP/empty")" ] || fail "L12: source 가 현재 디렉터리에 파일을 만듦"
+mv "$ST/doc-gap/scope-extension.sh" "$TMP/scope-extension.keep"
+bash -c 'WORK_DIR=/nonexistent-gap-work; source "$1"' _ "$ST/doc-gap.sh" > "$TMP/out" 2> "$TMP/err"; rc=$?
+mv "$TMP/scope-extension.keep" "$ST/doc-gap/scope-extension.sh"
+[ "$rc" -ne 0 ] && grep -qF "/doc-gap/scope-extension.sh" "$TMP/err" || fail "L12: 빠진 범위 확장 모듈을 성공으로 처리함(rc $rc)"
+pass "L12: DOC_GAP 진입점의 경로 결속·무출력·불완전 배치 실패"
+
 echo "[SMOKE OK] runtime loader"

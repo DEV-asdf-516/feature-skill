@@ -2,7 +2,6 @@
 lines	.claude/skills/feature/scripts/contract-change.sh	1443
 lines	.claude/skills/feature/scripts/feature-run.sh	2797
 lines	.claude/skills/feature/scripts/impl-review-loop.sh	1007
-lines	.claude/skills/feature/scripts/lib/state/doc-gap.sh	1005
 lines	.claude/skills/feature/scripts/native-agent-bridge.sh	1190
 lines	apps/feature-watch/src-tauri/src/lib.rs	1019
 lines	rust/crates/feature-codex-app-server/src/run.rs	2175

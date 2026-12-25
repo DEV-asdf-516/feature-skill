@@ -126,6 +126,7 @@
             │   ├── escalation.sh # 합의 단계 사용자 에스컬레이션 수리 체크포인트·consensus_stage_accepted
             │   ├── review-resolution.sh # 구현 리뷰 교착의 사용자 결정 — 검증·원장·새 attempt 승계·손상 판정
             │   ├── doc-gap.sh   # 구현 후 DOC_GAP 재개 체크포인트
+            │   ├── doc-gap/     # doc-gap.sh 가 읽는 하위 모듈: scope-extension.sh(범위 확장의 요청 검증·적용·승계)
             │   └── decision-record.sh # --record-decision — 대기 체크포인트의 질문으로 사용자 답을 원장에 기록
             ├── cost-budget.sh   # 비용 예산 판정(새 유료 호출 직전)
             ├── parent-usage.sh  # 부모 오케스트레이터 요청별 사용량의 관측·귀속·보고
