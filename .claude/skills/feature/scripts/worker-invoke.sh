@@ -251,7 +251,23 @@ run_worker() { # prompt-file [unit-dir]
     || env_error "워커 고정 역할 지시 블록 구성 실패"
   # 참조 블록: 지문은 렌더링한 블록 본문(머리 포함)의 sha — 리뷰어 참조 전달과 같은 방식
   local ref_shas='[]' ref_i ref_text ref_delivery ref_omit='[]' ref_reason
-  ref_blocks="$(reference_blocks_json "$unit_id")" || env_error "REFERENCE CODE 로드 실패"
+  # 본문 자리의 우선순위에 쓰는 사실: unit 의 쓰기 범위 + 이 턴이 고치는 실패(테스트·검사 로그 또는 리뷰 issue 의 code_refs)가 가리키는 파일
+  local ref_paths="" ref_part ref_relevant
+  if [ -n "$unit_scope" ]; then
+    ref_part="$(jq -r '.files[]?, ((.new_file_roots // [])[] | sub("/+$"; "") + "/")' "$unit_scope")" || env_error "unit $unit_id: scope.json 읽기 실패(참조 선택)"
+    ref_paths="$ref_part"
+  fi
+  if [ -n "${TEST_LOG:-}" ] && [ -f "$TEST_LOG" ]; then
+    ref_part="$(reference_log_paths "$unit_id" "$TEST_LOG")" || env_error "실패 로그의 참조 경로 확인 실패: $TEST_LOG"
+    ref_paths="$ref_paths"$'\n'"$ref_part"
+  fi
+  if [ -n "${REVIEW_FILE:-}" ] && [ -f "$REVIEW_FILE" ]; then
+    ref_part="$(jq -r '.issues[]?.code_refs[]? | sub(":L[0-9]+(-L[0-9]+)?$"; "")' "$REVIEW_FILE")" || env_error "리뷰 issue 의 경로 확인 실패: $REVIEW_FILE"
+    ref_paths="$ref_paths"$'\n'"$ref_part"
+  fi
+  ref_relevant="$(reference_relevance_json "$unit_id" <<< "$ref_paths")" || env_error "참조 관련 경로 계산 실패"
+  ref_blocks="$(reference_blocks_json "$unit_id" "$ref_relevant")" || env_error "REFERENCE CODE 로드 실패"
+  [ "$(jq 'has("relevance")' <<< "$ref_blocks")" = false ] || log "워커 참조 선택${unit_id:+ (unit $unit_id)} [$tag]: 상한 $REF_MAX_REFS 중 관련 블록 $(jq -r '"\(.relevance.slots)개(인용 순서로는 상한 밖이던 것 \(.relevance.promoted)개), 상한 초과 \(.overflow | length)개"' <<< "$ref_blocks")"
   for ref_i in $(jq -r '.blocks | keys[]' <<< "$ref_blocks"); do
     ref_text="$(jq -r --argjson i "$ref_i" '.blocks[$i].text' <<< "$ref_blocks")" \
       && ref_shas="$(jq -c --arg s "$(printf '%s' "$ref_text" | sha256_stdin)" '. + [$s]' <<< "$ref_shas")" \
@@ -492,7 +508,8 @@ $feature_contract
                    omitted_bytes:(($refj | fromjson) as $r | [$r.blocks[] | select(. as $b | any($refo[]; .key == $b.key and .sha == $b.sha)) | .bytes] | add // 0),
                    } + (if $refj == "" then {candidates:null, blocks:null, truncated:null, overflow:null, missing:null, dedup_bytes:null, archive:null, block_keys:null}
          else ($refj | fromjson) as $r | {candidates:$r.candidates, blocks:($r.blocks | length), truncated:$r.truncated, overflow:($r.overflow | length),
-           missing:($r.missing | length), dedup_bytes:$r.dedup_bytes, archive:$r.archive, block_keys:[$r.blocks[] | {key, sha}]} end)),
+           missing:($r.missing | length), dedup_bytes:$r.dedup_bytes, archive:$r.archive, block_keys:[$r.blocks[] | {key, sha}]}
+           + (if $r.relevance then {relevance:$r.relevance} else {} end) end)),
        role_rules:{key:$rlk, mode:$rlm, bytes:$rlb},
        check_plan:{mode:$cpm, bytes:$cpb},
        prompt_bytes:$pb}

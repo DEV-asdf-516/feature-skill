@@ -150,6 +150,7 @@ bash tests/run-smokes.sh smoke-runtime-rebind   # 멈춘 피처의 재결속: �
 bash tests/run-smokes.sh smoke-runtime         # 런타임 로더, 실행 파일 검증, 업그레이드. LLM 호출 없음
 bash tests/run-smokes.sh parity                # 고정된 기준 JS 와 Rust 실행 파일의 차등 시험. INCONCLUSIVE 는 아래 "차등 시험의 판정 불가". LLM 호출 없음
 bash tests/smoke-contract-authoring.sh         # 계약 초안 작성·수용과 단계 진입. LLM 호출 없음
+bash tests/smoke-contract-evidence.sh          # 계약 변경 영향 근거: 검색 결과와 앞뒤 줄, 초안 재조회, 재검색 생략, 검증자 안내. LLM 호출 없음
 bash tests/smoke-feature-contract.sh           # 계약 codec·canonical·스키마·검사기·diff·journal. LLM 호출 없음
 bash tests/smoke-consensus-isolation.sh        # 합의 루프의 판정 격리. LLM 호출 없음
 bash tests/smoke-design-revision-model.sh      # DESIGN_REVISION_MODEL 이 디자이너 호출에만 쓰이는지. LLM 호출 없음
@@ -159,6 +160,8 @@ bash tests/smoke-runner-watch.sh               # 러너 무진행 감시. LLM �
 bash tests/smoke-worker-guard.sh               # codex 워커 가드의 우회 차단. LLM 호출 없음
 bash tests/smoke-feature-patch.sh              # /feature-patch 페이지 빌드. LLM 호출 없음
 bash tests/smoke-delivery-compare.sh           # 역할 전달량 비교 도구의 집계. LLM 호출 없음
+bash tests/run-smokes.sh smoke-regression-conditions # 유료 회귀의 실행 조건(production·override·--resolve), NOT_RUN, 실행 기록의 요청값·관측값. LLM 호출 없음
+bash tests/worker-regression.sh --conditions production --resolve   # 세 회귀 공통: 조건·요청 설정·대체 경계만 기록한다. LLM 호출·승인 소모 없음
 touch .claude/ALLOW_REAL_LLM_REGRESSION   # 유료 회귀 1회 승인 — 사용자 지시 후에만. 없으면 회귀 스크립트가 exit 3 으로 차단
 bash tests/validator-regression.sh   # 검증자 판정 감도. 사례당 실제 검증자 호출 1회
 bash tests/reviewer-regression.sh    # 리뷰어 판정 감도. 사례당 실제 리뷰어 호출 1회
@@ -182,6 +185,33 @@ bash tests/validator-regression.sh -j 3   # 세 회귀 모두 -j N(기본 1 = �
 유료 회귀의 `-j N` 은 사례를 동시에 N 개까지 돌린다(`tests/regression-pool.sh`). 2 이상이면 첫 사례를 혼자 먼저 돌리고, 그 사례가 실행·출력 오류로 끝나면 나머지를 띄우지 않는다. 하네스나 환경 결함이 여러 유료 호출을 한꺼번에 태우지 않게 하려는 것이다. 검증자의 Round 2 사례는 선행 대조군이 모두 끝난 뒤 두 번째 단계에서 돈다. 사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, 마지막 집계는 사례 순서다.
 
 회귀는 기본으로 운영 `config.sh` 의 역할 모델, effort, CLI 를 쓴다. 더 싼 설정으로 돌리려면 `tests/regression.config.sh` 에 `REGRESSION_<ROLE>_MODEL|EFFORT|CLI`(ROLE: `VALIDATOR`, `REVIEWER`, `FIXER`, `WORKER`)를 적는다. 빈 값은 운영 값 그대로이고 운영 `config.sh` 는 바뀌지 않는다(다른 파일은 `REGRESSION_CONFIG_FILE=…`). 파일은 source 하지 않고 값만 읽으며, 모르는 키·잘못된 값은 승인 파일을 소모하기 전에 멈춘다. 덮어쓴 값은 시작과 마지막 집계에 `[REGRESSION CONFIG]` 로 표시된다. 운영과 다른 모델로 돈 결과는 하네스·픽스처 확인일 뿐 운영 설정의 판정 증거가 아니다.
+
+실행 조건은 `--conditions override|production` 으로 고르고, 옵션은 인자 어디에 적어도 된다.
+
+- `override`(기본): 위 덮어쓰기를 적용한다. 워커·리뷰어 회귀와 검증자 Round 2 사례는 backend 를 `legacy_cli`/`legacy_exec` 로 강제하며, 그 사실을 `backend 강제` 로 표시한다.
+- `production`: 덮어쓰기도 강제도 없이 평가 역할의 모델, effort, CLI, backend 를 운영 `config.sh` 그대로 쓴다. `REGRESSION_CONFIG_FILE` 과 함께 쓰면 멈춘다.
+
+그 조건의 backend 를 스크립트가 직접 몰 수 없으면 다른 backend 로 바꾸지 않고 사례를 `NOT_RUN` 으로 남긴다. 통과나 실패로 세지 않고, 실패가 없으면 exit 4 로 끝난다. 고른 사례가 모두 `NOT_RUN` 이면 승인 파일도 소모하지 않는다.
+
+- `BACKEND_NOT_HEADLESS:native`: native Agent 는 대화형 메인 세션만 실행할 수 있다. 운영 워커가 Claude 모델이면 워커 회귀가 여기에 해당한다.
+- `FIXTURE_NEEDS_CLI_BACKEND:<backend>`: Round 2 사례의 가짜 Round 1 호출은 CLI 규약만 흉내 낸다. 평가 역할의 backend 가 `codex_cli`·`claude_cli` 로 확인될 때만 띄운다(`app_server`, `unresolved` 등은 여기에 걸린다).
+- `FIXTURE_ROLE_NOT_COVERED:<ROLE>=<cli>(fake:<cli>)`: 가짜가 대신하는 역할이 가짜가 받지 않는 CLI 로 간다. 검증자 Round 2 는 검증자가 codex, 디자이너(`DESIGN_REVISION_MODEL`·`DESIGNER_CLI`)가 claude 여야 한다. 그 밖이면 디자이너 호출이 가짜 codex 를 지나 실제 codex 로 나간다.
+
+회귀가 기록하고 사례에 넣는 설정은 이 프로젝트에서 러너의 로더가 줄 설정이다. 실행마다 한 번, 로더를 흉내 낸 새 bash 에서 얻는다. 지금 환경을 물려받고(사례 실행이 물려받는 것과 같다) 프로젝트 루트를 cwd 로 두며, 설정 파일은 운영 `paths.sh` 가 고른다. 이 저장소처럼 스킬의 소스 저장소면 `.claude/feature/config.sh`, 아니면 스킬의 `config.sh` 다. 로더처럼 소유권 판정을 먼저 하고, 러너의 셸 옵션(`set -euo pipefail`)으로 출력을 버린 채 source 한다. CHANGE_ME 가드는 거치지 않는다. 사례가 `TEST_CMD`·`LINT_CMD` 를 `true` 로 채우고, 역할 모델·effort 의 CHANGE_ME 는 승인 뒤 따로 본다.
+
+결과는 정적 스냅샷이다. source 가 만들거나 바꾼 셸 변수만 다시 source 해도 같은 값이 되는 대입으로 적는다(`export` 는 그대로, 사라진 이름은 `unset`). 셸 내부 변수와 로더 경로 변수는 뺀다. 값 안의 로더 경로(`$PROJECT_ROOT`, `$FEATURE_SKILL_DIR`)는 변수 참조로 남겨, 사례의 로더가 사례 경로로 채운다(`CONVENTIONS_FILE` 등). 하네스가 스냅샷을 읽을 때는 로더가 정한 두 값을 준다. 역할 라우팅 값(`*_MODEL`, `*_EFFORT`, `*_CLI`, `*_SERVICE_TIER`, `CLAUDE_BACKEND`, `CODEX_BACKEND`, `CLAUDE_BIN`, `CODEX_BIN`)은 참조 없이 운영 값 그대로 적는다. 예를 들어 `VALIDATOR_MODEL="$FEATURE_SKILL_DIR/…"` 는 기록과 사례 모두 로더가 준 전체 경로다. 그래서 `export` 줄, 같은 이름의 여러 줄(마지막 값), `CODEX_BACKEND="${CODEX_BACKEND:-app_server}"` 같은 확장, cwd 나 파일에 따라 갈리는 값도 프로젝트 루트에서 러너가 보는 값 그대로 기록되고, 사례는 파일을 복사한 뒤에도 같은 값으로 돈다. 함수 정의, 연관 배열, 정수·읽기 전용 같은 속성처럼 스냅샷으로 옮길 수 없는 것이 있으면 승인 파일을 소모하기 전에 멈춘다. 이 스냅샷이 운영 설정이고, override 조건은 그 위에 덮어쓰기를 합친다. 라우팅은 운영 `router.sh` 에 묻는다. `compare` 명령은 결과 파일만 대조하므로 설정을 읽지도 실행하지도 않는다. 옵션(`-j`, `--conditions`)을 `compare` 앞에 적어도 같다. 임시 설정 파일은 만든 자리에서 절대 경로로 바꾸므로 `TMPDIR` 이 상대 경로여도 된다.
+
+설정 파일을 끝까지 source 하지 못하면(경로 확정 실패, 소유권 판정, 문법 오류, `return N`(설정이 `set +e` 를 한 뒤여도), 마지막 명령이나 `set -e` 아래 명령의 실패, 도중 `exit`, 스냅샷 쓰기 실패) `[FAIL] CONFIG_SOURCE_FAILED` 로 멈추고 exit 1 로 끝난다. `--resolve` 도 기록을 남기기 전에 같은 곳에서 멈춘다. 띄울 사례의 요청 설정(모델, effort, CLI, backend)을 정하지 못해도 `[FAIL]` 로 멈추고 exit 1 로 끝난다. 빈 모델·effort, 라우터가 받지 않는 값이 여기에 해당하고, `--resolve` 는 기록에 `unresolved` 와 오류를 남기고 exit 1 로 끝난다. 어느 쪽이든 승인 파일은 소모하지 않는다.
+
+승인 파일을 소모하기 직전에 공용 도구와, 띄울 사례의 평가 역할이 쓰는 CLI 실행 파일만 설치를 확인한다. `CLAUDE_BIN`·`CODEX_BIN` 은 스냅샷을 만든 셸이 그 설정의 PATH 와 변수로 절대 경로를 정해 둔다. 상대 경로는 프로젝트 루트 기준이고 이름만 적은 값은 그 설정의 PATH 에서 찾는다. 없거나 실행할 수 없으면 여기서 멈춘다. 래퍼는 그 절대 경로를 부른다. 평가 역할이 쓰지 않는 CLI 가 없으면 그 CLI 자리의 래퍼는 호출을 거절한다. 사례는 스냅샷을 복사한 뒤 `config_fixture_set` 으로 고친다. 프로젝트 검사 명령(`TEST_CMD`·`LINT_CMD` 는 `true`, `CONTRACT_PREFLIGHT_CMD`·`FAST_CHECK_CMD`·`UNIT_CHECK_CMD`·`RISK_VERIFY_CMD` 는 빈 값)은 원본 저장소의 파일을 부르므로 사례에서 끈다. 사례 준비(파일 복사, 계약 수용, 가짜 합의와 임시 설정 복원)가 끝난 뒤, 평가 역할에 닿는 호출 바로 앞에서 러너의 로더로 사례 디렉터리의 설정을 읽어 가짜·래퍼라고 계획한 역할이 실제로 그 실행 파일로 가는지(`role_bin`) 확인한다. 사례 파일이 로더의 설정 파일 선택을 바꿀 수도 있어서다. 평가 역할은 실행 파일이 같아도 backend 가 다를 수 있으므로 모델, effort, CLI, backend 도 기록의 `requested` 와 대조한다. 하나라도 다르면 아무것도 부르지 않고 `ERROR` 로 끝나며, 이유(`FIXTURE_ROUTE_MISMATCH`)에 다른 필드를 적는다. 리뷰어·워커 회귀의 impl 합의 준비는 검증자를 `VALIDATOR_CLI=codex`, `CLAUDE_BACKEND=legacy_cli`, `CODEX_BACKEND=legacy_exec` 와 가짜 codex 로 고정했다가 원래 config 로 되돌린다. 합의 체크포인트의 지문은 config 를 읽지 않으므로 되돌린 뒤에도 유효하다.
+
+실행마다 작업 디렉터리에 `run-record.json` 을 쓴다. 후보 커밋·tree·dirty 여부, 사례별 요청값과 관측값, 실행 종류, 대체한 역할, 프롬프트와 로그 위치가 들어간다. 후보 tree 에는 이번 실행의 작업 디렉터리와 임시 설정(스냅샷, 덮어쓰기를 합친 것)이 들어가지 않는다. 임시 설정은 실행이 어떻게 끝나든(정상, 오류, 신호) 지운다. 임시 index 는 작업 디렉터리 안에 두었다가 지우므로 `TMPDIR` 위치와 무관하다. 작업 디렉터리를 상대 경로로 줘도 절대 경로로 바꿔 쓴다. 관측하지 못한 값은 `unobserved` 이고 요청값으로 채우지 않는다.
+
+- 실행 종류: `provider` 는 평가 호출의 usage 행이 성공 종료와 사용량 관측(`complete`)을 함께 보일 때만이다. 행이 실패를 보이면 `unconfirmed` 로 따로 센다. 평가 실행기를 가짜로 바꾼 스모크는 `REGRESSION_EVALUATED_EXECUTOR=mock` 으로 알리고, 그 호출은 `mock` 으로 남는다. 하네스는 가짜 실행 파일을 스스로 가리지 못한다.
+- 관측값: App Server 는 모델·effort·프롬프트를 호출 기록에서 읽는다. claude CLI 는 응답의 모델만, codex exec 는 backend 만 관측된다. 두 CLI 의 프롬프트는 회귀가 실제 CLI 앞에 둔 래퍼가 남긴 캡처다(`<사례>.captures/call.*/`: argv.json, prompt). usage 행의 `prompt_bytes` 와 맞는 캡처가 하나일 때만 연결한다.
+- 중단: INT/TERM 을 받으면 기록을 `interrupted` 로 확정하고 130/143 으로 끝난다. 끝난 사례는 결과 그대로, 돌던 사례는 `INTERRUPTED`, 띄우지 않은 사례는 `NOT_STARTED` 다.
+
+`--resolve` 는 같은 기록을 모델 호출과 승인 없이 만든다.
 
 스모크 테스트는 매 변경마다 돌린다.
 

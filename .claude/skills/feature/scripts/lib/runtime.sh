@@ -31,7 +31,9 @@
 #     운영·중간 등급 모두 case-13 을 PASS 로 낸 회귀(2026-11-26·11-30)에 대한 대응. 새 category·스키마 필드·라운드 없음(schema_version 만 23).
 # 24: 계약 정본 전환 — 검증자는 [FEATURE CONTRACT] TOON·[REQUEST SOURCES]·[USER DECISIONS] 를 받고, ref 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며 러너가 실재·라운드 diff 를 검사한다.
 # 26: impl 재합의가 최신 WORKER_GAP 결정의 unit·경로에 결속된 change_refs 예외를 인정한다. 결정론적 검사·사슬 지문 포맷은 그대로다.
-VALIDATOR_CONTRACT_VERSION=26
+# 27: 탐색 범위를 고정된 한 단계(직접 호출부·피호출부)에서 '계약의 구체적 주장을 확인하는 데 필요한 만큼'으로 바꾸고 같은 호출 안의 중복 설명을 정리했다.
+#     impl 단계에는 contract-evidence.json(참고 검색 결과)의 경로를 알린다. 입장 조건·category·스키마 필드·라운드는 그대로(schema_version 만 27).
+VALIDATOR_CONTRACT_VERSION=27
 
 # --- 리뷰어 계약 버전 ---
 # 리뷰어 프롬프트·수정자 프롬프트·impl-review 스키마·impl-review-loop 의 연계 검사 중 하나라도 바뀌면 올린다.
@@ -51,7 +53,8 @@ VALIDATOR_CONTRACT_VERSION=26
 # 18: 리뷰어 입력 변경 — [REFERENCE CODE] 가 합친 블록·지문 형식이 되고, 같은 attempt 세션의 Round 2 이상은 이미 전달한 같은 지문의 블록을 생략 안내로 대신한다.
 # 19: 계약 정본 전환 — 리뷰어·수정자는 [FEATURE CONTRACT] TOON 을 받고(Markdown 경로 지시 없음), basis_refs 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며
 #     러너가 실재를 검사한다(refs --stage review). 수정자 판정은 decisions.md 가 아니라 라운드별 disposition 파일(fixer-dispositions-round-NN.jsonl)이다.
-REVIEWER_CONTRACT_VERSION=21
+# 22: 리뷰어 읽기 범위도 같은 목적 기준으로 바꿨다(입장 조건은 그대로). [REFERENCE CODE] 블록이 상한을 넘으면 리뷰 diff 가 바꾼 파일과 직전 리뷰 issue 가 가리킨 파일의 블록에 본문 자리를 먼저 준다.
+REVIEWER_CONTRACT_VERSION=22
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을
@@ -265,8 +268,61 @@ reference_path_inside() { # path → 루트 기준 실제 경로
   [ -f "$p" ] || return 1
   case "$p" in "$root"/*) printf '%s' "${p#"$root"/}";; *) return 1;; esac
 }
-reference_blocks_json() { # [unit-id] → 블록 JSON(stdout). 부수효과: 보관 파일 하나
-  local unit_id="${1:-}" scope=approach baseline cites evidence
+# 본문 자리(REF_MAX_REFS)를 받는 차례 — confirmed: 호출자가 stdin 으로 준 경로(unit 의 쓰기 범위·이번 실패가 가리키는 파일)와 unit 이면 그 IMP 의 changes,
+# evidence: unit 이면 contract-evidence.json 에서 그 경로·이름의 적중 파일 중 지금도 그 용어가 글자 그대로 있는 파일(글자 일치일 뿐이라 confirmed 다음이다. 근거에 없는 새 언급은 더하지 않는다). '/' 로 끝나는 경로는 그 아래 전부다.
+# 근거 파일은 선택 사항이다 — 형식이 다르거나 지금 worktree·정본에 결속되지 않았으면 [WARN] 한 줄 뒤 적중 없이 계속한다. snapshot_tree 는 대조하지 않는다(워커가 고칠 때마다 바뀐다).
+reference_relevance_json() { # [unit-id] (stdin: 한 줄에 경로 하나) → {confirmed:[경로], evidence:[경로]}
+  local unit_id="${1:-}" given own='{"paths":[],"terms":[]}' linked='[]' evidence="$WORK_DIR/contract-evidence.json" root sha parsed reason
+  given="$(jq -Rnc '[inputs | select(. != "")]')" || return 1
+  if [ -n "$unit_id" ]; then
+    own="$(jq -c --arg u "$unit_id" '([.units[]? | select(.id == $u) | .implementation_refs[]]) as $refs
+      | [.implementation.points[]? | select(.id as $i | any($refs[]; . == $i))] as $points
+      | {paths: [$points[].changes[] | if .kind == "NEW_FILE_ROOT" then (.path | rtrimstr("/") + "/") else .path end],
+         terms: [$points[] | (.changes[].path | ., (rtrimstr("/") | split("/") | last)), .symbols[].name]}' "$CONTRACT_FILE")" || return 1
+    if [ -f "$evidence" ]; then
+      root="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)" && sha="$(contract_file_sha "$CONTRACT_FILE")" || return 1
+      parsed="$(jq -sc --argjson own "$own" --arg root "$root" --arg sha "$sha" '
+        if length == 1 and (.[0] | type == "object" and .kind == "contract-evidence" and (.binding | type == "object") and (.terms | type == "array")
+            and all(.terms[]; type == "object" and (.term | type == "string") and (.hits | type == "array") and all(.hits[]; type == "object" and (.path | type == "string"))))
+        then .[0] | .binding as $b
+          | if $b.contract_source != "canonical" then {mismatch: "contract_source \($b.contract_source | tojson), 정본(canonical)이 아님"}
+            elif $b.contract_sha256 != $sha then {mismatch: "contract_sha256 \($b.contract_sha256 | tojson), 지금 정본은 \($sha)"}
+            elif $b.worktree != $root then {mismatch: "worktree \($b.worktree | tojson), 지금은 \($root)"}
+            else {hits: ([.terms[] | .term as $t | select(any($own.terms[]; . == $t)) | .hits[] | {path, term: $t}] | unique)} end
+        else {invalid: "문서 하나·kind contract-evidence·binding 객체·terms[].term·terms[].hits[].path 형식이 아님"} end' "$evidence" 2>/dev/null)" \
+        || parsed='{"invalid":"JSON 이 아님"}'
+      reason="$(jq -r '.invalid // empty' <<< "$parsed")"
+      [ -z "$reason" ] || echo "[WARN] 계약 변경 영향 근거를 읽지 못해 참조 선택에 쓰지 않는다($reason): $evidence" >&2
+      reason="$(jq -r '.mismatch // empty' <<< "$parsed")"
+      [ -z "$reason" ] || echo "[WARN] 계약 변경 영향 근거가 지금 계약에 결속되지 않아 참조 선택에 쓰지 않는다($reason): $evidence" >&2
+      # 근거는 만들 때의 tree 기준이다 — 적힌 적중 중 지금 파일에 그 용어가 아직 글자 그대로 있는 것만 쓴다
+      local kept="" i p t
+      while IFS= read -r -d '' i && IFS= read -r -d '' p && IFS= read -r -d '' t; do
+        [ -f "$root/$p" ] && LC_ALL=C grep -qF -e "$t" -- "$root/$p" && kept="$kept,$i"
+      done < <(jq -j '(.hits // []) | to_entries[] | "\(.key)\u0000\(.value.path)\u0000\(.value.term)\u0000"' <<< "$parsed")
+      linked="$(jq -c --argjson k "[${kept#,}]" '.hits as $h | [$k[] | $h[.].path]' <<< "$parsed")" || return 1
+    fi
+  fi
+  jq -nc --argjson g "$given" --argjson own "$own" --argjson l "$linked" '{confirmed: ($g + $own.paths | unique), evidence: ($l | unique)}'
+}
+# 실패 로그에 이름이 나온 참조 후보 경로. 로그를 해석하지 않는다 — 이미 아는 후보 경로만 글자 그대로 찾고, 더 긴 이름의 일부(a.ts ↔ a.tsx)는 뺀다.
+reference_log_paths() { # unit-id|'' log-file → 한 줄에 경로 하나
+  local paths
+  paths="$(contract_evidence "$1" | jq -r '[.[].path] | unique | .[]')" || return 1
+  [ -n "$paths" ] || return 0
+  REF_CANDIDATE_PATHS="$paths" LC_ALL=C awk '
+    BEGIN { n = split(ENVIRON["REF_CANDIDATE_PATHS"], p, "\n") }
+    { for (i = 1; i <= n; i++) if (!(i in hit)) {
+        rest = $0; before = ""
+        while ((a = index(rest, p[i])) > 0) {
+          before = (a > 1 ? substr(rest, a - 1, 1) : before); rest = substr(rest, a + length(p[i]))
+          if (before !~ /[A-Za-z0-9_.-]/ && rest !~ /^([A-Za-z0-9_\/-]|\.[A-Za-z0-9_])/) { hit[i] = 1; print p[i]; break }
+          before = substr(p[i], length(p[i]), 1)
+        } } }' "$2"
+}
+reference_blocks_json() { # [unit-id [reference_relevance_json 의 {confirmed, evidence}]] → 블록 JSON(stdout). 부수효과: 보관 파일 하나
+  local unit_id="${1:-}" relevant="${2:-}" scope=approach baseline cites evidence
+  [ -n "$relevant" ] || relevant='{"confirmed":[],"evidence":[]}'
   local items="" archive_text="" archive="" sha n=0 a b cite path c reason body mark label cut_total=0 block_total=0
   local specs spec from to key blocks="" phrase cites_line trunc_lines body_bytes text
   if [ ! -f "$CONTRACT_FILE" ] || [ "$(contract_stage)" != IMPL ]; then
@@ -311,12 +367,20 @@ reference_blocks_json() { # [unit-id] → 블록 JSON(stdout). 부수효과: 보
     fi
   fi
   # 병합(같은 경로, 시작 줄 순, 다음 시작 ≤ 현재 끝+1) → 블록 순서는 덮는 인용 중 가장 먼저 나온 인용의 순서
-  specs="$(printf '%s' "$items" | jq -sc '
+  # 블록이 상한을 넘으면 confirmed 경로의 블록, 그다음 evidence 경로의 블록이 본문 자리를 먼저 받는다(같은 차례 안은 인용 순서). 관련성은 자리만 정하고 표시 순서는 인용 순서 그대로다
+  specs="$(printf '%s' "$items" | jq -sc --argjson max "$REF_MAX_REFS" --argjson relevant "$relevant" '
+    def covered($p): any(.[]; . as $r | any($p[]; . == $r or (($r | endswith("/")) and startswith($r))));
     [.[] | select(has("missing") | not)] | group_by(.path)
     | map(sort_by(.a) | reduce .[] as $i ([];
         if length > 0 and $i.a <= .[-1].to + 1 then .[-1].to = ([.[-1].to, $i.c] | max) | .[-1].cites += [$i]
         else . + [{path:$i.path, from:$i.a, to:$i.c, cites:[$i]}] end))
-    | (add // []) | map(.cites |= sort_by(.n) | .key = "\(.path):L\(.from)-L\(.to)") | sort_by(.cites[0].n)')" || return 1
+    | (add // []) | map(.cites |= sort_by(.n) | .key = "\(.path):L\(.from)-L\(.to)") | sort_by(.cites[0].n)
+    | if length <= $max then . else
+        map(([.path, (.cites[].cite | sub(":L[0-9]+-L[0-9]+$"; ""))]) as $p
+          | (if ($relevant.confirmed | covered($p)) then 0 elif ($relevant.evidence | covered($p)) then 1 else 2 end) as $tier
+          | .relevant = ($tier < 2) | .tier = $tier)
+        | to_entries | (sort_by(.value.tier) | .[:$max] | map(.key)) as $picked
+        | map(.key as $k | .value + (if any($picked[]; . == $k) then (if $k >= $max then {promoted:true} else {} end) else {overflow:true} end)) end')" || return 1
   while IFS= read -r spec; do
     [ -n "$spec" ] || continue
     path="$(jq -r '.path' <<< "$spec")"; from="$(jq -r '.from' <<< "$spec")"; to="$(jq -r '.to' <<< "$spec")"; key="$(jq -r '.key' <<< "$spec")"
@@ -338,15 +402,16 @@ $body${trunc_lines:+
 $trunc_lines}"
     blocks="$blocks$(printf '%s' "$text" | jq -Rsc --argjson s "$spec" --arg sha "$sha" --arg mark "$mark" --argjson bytes "$body_bytes" \
       '{key:$s.key, path:$s.path, from:$s.from, to:$s.to, cites:[$s.cites[].cite], sha:$sha, mark:$mark, text:., bytes:$bytes}')"$'\n'
-  done < <(jq -c --argjson max "$REF_MAX_REFS" 'to_entries[] | .value + (if .key >= $max then {overflow:true} else {} end)' <<< "$specs")
+  done < <(jq -c '.[]' <<< "$specs")
   # 본문이 든 JSON 은 명령행 인자가 아니라 stdin 으로 넘긴다(인자 크기 한도)
   { printf '%s' "$items" | jq -sc . && printf '%s\n' "$specs" && printf '%s' "$blocks" | jq -sc .; } \
-  | jq -sc --arg scope "$scope" --arg u "$unit_id" --arg archive "$archive" --argjson max "$REF_MAX_REFS" --argjson dedup "$((cut_total - block_total))" '
+  | jq -sc --arg scope "$scope" --arg u "$unit_id" --arg archive "$archive" --argjson dedup "$((cut_total - block_total))" '
     . as [$items, $specs, $blocks]
     | {version:1, scope:$scope, unit_id:(if $u == "" then null else $u end), archive:(if $archive == "" then null else $archive end),
      candidates:($items | length), truncated:([$items[] | select(has("missing") | not) | select(.c < .b)] | length),
      missing:[$items[] | select(has("missing")) | {cite, reason:.missing}],
-     blocks:$blocks, overflow:[$specs[$max:][] | {key, cites:[.cites[].cite]}], dedup_bytes:$dedup}'
+     blocks:$blocks, overflow:[$specs[] | select(.overflow) | {key, cites:[.cites[].cite]}], dedup_bytes:$dedup}
+      + (if any($specs[]; .relevant) then {relevance:{slots:([$specs[] | select(.relevant and (.overflow | not))] | length), promoted:([$specs[] | select(.promoted)] | length)}} else {} end)'
 }
 # ${REFERENCE_CODE} 자리의 텍스트. omit-json([{key,sha,copy?}])에 key·sha 가 모두 같은 블록은 본문 대신 안내 목록에만 적는다(copy 가 있으면 그 경로를 복구 경로로 적는다). 후보가 없으면 빈 문자열.
 reference_code_render() { # blocks-json [omit-json]
@@ -355,7 +420,7 @@ reference_code_render() { # blocks-json [omit-json]
     if (.blocks | length) == 0 and (.missing | length) == 0 and (.overflow | length) == 0 then empty else
       . as $r
       | ["[REFERENCE CODE — existing code that the evidence of contract decisions (DEC) points at. For checking REQUIRED behavior · structure · reuse contracts]",
-         "(\(.candidates) candidate citations → \(.blocks | length) blocks · truncated \(.truncated) · over limit \(.overflow | length) · missing \(.missing | length). Full source: \(.archive))"]
+         "(\(.candidates) candidate citations → \(.blocks | length) blocks · truncated \(.truncated) · over limit \(.overflow | length) · missing \(.missing | length)\(if .relevance then " · slots given by relevance \(.relevance.slots)" else "" end). Full source: \(.archive))"]
       + ([.blocks[] | . as $b | {key, sha, copy:(first($omit[] | select(.key == $b.key and .sha == $b.sha) | .copy) // null)} | select(omitted)] | if length > 0 then
            ["[BLOCKS ALREADY DELIVERED IN THIS SESSION — same content fingerprint, so not resent. If you do not remember them or are unsure, read the copy listed next to each block"
             + (if all(.[]; .copy != null) then "]" else " (no copy listed: the full source file \($r.archive))]" end)]

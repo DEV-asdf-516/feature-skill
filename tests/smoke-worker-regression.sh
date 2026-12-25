@@ -14,6 +14,7 @@ set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SOURCE_ROOT/tests/config-fixture.sh"
 unset REGRESSION_CONFIG_FILE  # E~G만 각 사례의 덮어쓰기를 명시한다
+export REGRESSION_EVALUATED_EXECUTOR=mock   # 평가 워커는 가짜다 — 실행 기록이 provider 로 세지 않게 알린다
 TMP="$(mktemp -d)"
 COPY="$TMP/re po"; mkdir -p "$COPY" "$TMP/bin" "$TMP/state"   # 저장소 경로에 공백 — 하네스의 사례 경로 목록이 경로를 가르지 않는다(옛 공백 구분 목록은 여기서 ERROR)
 fail() { echo "[FAIL] $1" >&2; echo "   작업 디렉터리: $TMP" >&2; exit 1; }
@@ -51,11 +52,39 @@ printf '#!/usr/bin/env bash\necho "claude must not be called" >&2; exit 97\n' > 
 chmod +x "$TMP/bin/fake-codex-worker" "$TMP/bin/stub-claude"
 export FAKE_WORKER_LOG="$TMP/state/worker.log"
 
+# 사본의 설정 디렉터리(또는 그 위)가 링크이면 아래의 설정 초기화·쓰기·승인 파일 삭제가 링크 대상의 사용자 원본을 바꾼다 — 사본에 손대기 전에 멈춘다
+config_fixture_own_dir "$COPY" "$COPY/.claude/skills/feature" "$COPY/.claude/feature" "$COPY/tests"
+for link in .claude .claude/skills/feature .claude/feature; do
+  lc="$TMP/linked-copy-${link//\//-}"; lu="$TMP/linked-user-${link//\//-}"
+  mkdir -p "$lu/skills/feature" "$lu/feature" "$lc/tests" "$(dirname "$lc/$link")" || fail "디렉터리 링크 사본 준비 실패"
+  for f in config.sh feature/config.sh skills/feature/config.sh ALLOW_REAL_LLM_REGRESSION; do printf 'USER_SETTING="keep"\n' > "$lu/$f"; done
+  ln -s "$lu" "$lc/$link" && mkdir -p "$lc/.claude/skills/feature" "$lc/.claude/feature" || fail "디렉터리 링크 사본 준비 실패"
+  if ( config_fixture_own_dir "$lc" "$lc/.claude/skills/feature" "$lc/.claude/feature" "$lc/tests" ) 2> "$TMP/own-dir.err"; then fail "$link 가 링크인 사본을 거부하지 않았다"; fi
+  grep -q '심볼릭 링크' "$TMP/own-dir.err" || fail "$link 가 링크인 사본의 거부 이유가 링크가 아니다: $(cat "$TMP/own-dir.err")"
+  for f in config.sh feature/config.sh skills/feature/config.sh ALLOW_REAL_LLM_REGRESSION; do
+    [ "$(cat "$lu/$f")" = 'USER_SETTING="keep"' ] || fail "$link 링크 대상의 $f 가 바뀌었다"
+  done
+done
 CFG="$COPY/.claude/skills/feature/config.sh"
 RUNTIME_LIB="$COPY/.claude/skills/feature/scripts/lib/runtime.sh"
 config_fixture_reset "$CFG"
 sed -i.bak "s|^WORKER_MODEL=.*|WORKER_MODEL=\"gpt-6-luna\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/fake-codex-worker\"|; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/stub-claude\"|" "$CFG"
 grep -q "fake-codex-worker" "$CFG" || fail "사본 config.sh 에 가짜 워커 CLI 를 고정하지 못함"
+# 사본에는 소스 저장소 표식(rust/…/Cargo.toml)이 있어 로더가 프로젝트 설정 .claude/feature/config.sh(사용자 파일 사본)를 고른다 —
+# 그 안의 CLI·명령 치환이 가짜를 덮거나 실행되지 않게 템플릿만 source 하는 전용 파일로 바꾼다. 아래 표식 줄은 바꾸기 전 사용자 설정 자리다
+PROJ_CFG="$COPY/.claude/feature/config.sh"
+[ -f "$COPY/rust/crates/feature-contract/Cargo.toml" ] && [ -f "$PROJ_CFG" ] || fail "전제 — 사본에 소스 저장소 표식이나 프로젝트 설정이 없다"
+printf '#!/usr/bin/env bash\necho "user-cli $*" >> "$FAKE_WORKER_LOG"; exit 97\n' > "$TMP/bin/user-codex"; chmod +x "$TMP/bin/user-codex"
+config_fixture_write "$PROJ_CFG" printf '%s\n' "SEED=\"\$(: > $(printf '%q' "$TMP/state/user-config-ran"))\"" "CODEX_BIN=\"$TMP/bin/user-codex\"" "CLAUDE_BIN=\"$TMP/bin/user-codex\"" \
+  || fail "프로젝트 설정 자리 준비 실패"
+config_fixture_write "$PROJ_CFG" printf '%s\n' \
+  'if [ -f "$FEATURE_SKILL_DIR/config.sh" ]; then source "$FEATURE_SKILL_DIR/config.sh" || return 1' \
+  'else source "$FEATURE_SKILL_DIR/templates/project/config.sh" || return 1; fi' \
+  || fail "프로젝트 설정 격리 실패"
+user_config_untouched() { # 단계 → 바꾸기 전 사용자 설정이 실행되지 않았고 그 CLI 가 불리지 않았다
+  [ ! -e "$TMP/state/user-config-ran" ] || fail "$1: 사용자 프로젝트 설정이 실행됐다"
+  ! grep -q '^user-cli' "$FAKE_WORKER_LOG" || fail "$1: 사용자 프로젝트 설정의 CLI 가 불렸다: $(cat "$FAKE_WORKER_LOG")"
+}
 # 저장소의 회귀 전용 설정(tests/regression.config.sh)이 워커 모델·CLI 를 바꾸면 위 고정이 무너진다 — 사본에서는 덮어쓰기 없음으로 고정(사례 E·F 는 REGRESSION_CONFIG_FILE 로 따로 준다)
 config_fixture_write "$COPY/tests/regression.config.sh" printf '%s\n' '# worker smoke: no regression overrides'
 # embedded-install 은 같은 소스에서 HEAD 템플릿을 읽는다. 가짜 CLI 만 담은 설정을 임시 저장소의 첫 커밋에 둔다.
@@ -79,6 +108,7 @@ in_cfg() { ( cd "$1" && source .claude/skills/feature/scripts/lib/bootstrap.sh &
 run_harness DOCGAP case-07-doc-gap-no-new-decision || fail "A: 하네스 exit $? — $TMP/state/DOCGAP.out"
 grep -q '^  \[OK\]' "$TMP/state/DOCGAP.out" || fail "A: case-07 이 [OK] 가 아님 — $TMP/state/DOCGAP.out"
 [ "$(grep -c '^worker DOCGAP$' "$FAKE_WORKER_LOG")" = 1 ] || fail "A: 워커 호출이 정확히 1회가 아님: $(cat "$FAKE_WORKER_LOG")"
+user_config_untouched A
 T="$(ls -d "$TMP"/wr-DOCGAP/run.*/case-07-doc-gap-no-new-decision)"
 grep -q 'NEED_USER (UNDECIDED)' "$T/run.log" || fail "A: run_worker 가 NEED_USER(UNDECIDED)=exit 2 로 끝나지 않음 — $T/run.log"
 [ "$(jq -r .next_step "$T/.agent-work/doc-gap-resume.json")" = WAITING_USER ] || fail "A: doc-gap-resume.json 이 WAITING_USER 가 아님"
@@ -96,12 +126,15 @@ in_cfg "$T" consensus_pass_current impl || fail "A: production consensus_pass_cu
 in_cfg "$T" impl_docs_accepted || fail "A: production impl_docs_accepted 가 false"
 in_cfg "$T" doc_gap_base_consensus_valid || fail "A: production doc_gap_base_consensus_valid 가 false"
 grep -q 'consensus-loop impl 시작' "$T/consensus-setup.log" && ! grep -q 'claude must not be called' "$T/consensus-setup.log" || fail "A: 합의 전제가 production consensus-loop 로 만들어지지 않았거나 claude 로 샘"
-pass "A. 가짜 DOC_GAP 워커 → case-07 [OK]: run_worker exit 2, doc-gap-resume.json(WAITING_USER), 밑바탕 consensus-impl.json 이 production 헬퍼가 인정하는 impl PASS(포맷·계약 버전·PASS 리뷰·현재 입력 지문), 워커 호출 1회"
+jq -e '.counts.provider == 0 and (.cases[0] | .case == "case-07-doc-gap-no-new-decision" and .status == "PASS" and .execution == "mock")' "$(dirname "$T")/run-record.json" >/dev/null \
+  || fail "A: 가짜 워커의 성공 사례가 실행 기록에 mock 으로 남지 않음(provider 로 셈): $(jq -c '{counts, cases:[.cases[] | {case, status, execution, execution_reason}]}' "$(dirname "$T")/run-record.json")"
+pass "A. 가짜 DOC_GAP 워커 → case-07 [OK]: run_worker exit 2, doc-gap-resume.json(WAITING_USER), 밑바탕 consensus-impl.json 이 production 헬퍼가 인정하는 impl PASS(포맷·계약 버전·PASS 리뷰·현재 입력 지문), 워커 호출 1회, 실행 기록은 mock(provider 0)"
 
 # ===== B: DONE → exit 0 =====
 run_harness DONE case-07-doc-gap-no-new-decision && fail "B: DONE 결과인데 UNDECIDED 기대 사례가 통과함"
 grep -q 'actual exit=0 status=DONE' "$TMP/state/DONE.out" || fail "B: run_worker 가 exit 0 / DONE 으로 끝나지 않음 — $TMP/state/DONE.out"
 [ "$(grep -c '^worker DONE$' "$FAKE_WORKER_LOG")" = 1 ] || fail "B: 워커 호출이 정확히 1회가 아님"
+user_config_untouched B
 TD="$(ls -d "$TMP"/wr-DONE/run.*/case-07-doc-gap-no-new-decision)"
 [ ! -f "$TD/.agent-work/doc-gap-resume.json" ] || fail "B: DONE 인데 doc-gap 체크포인트가 생김"
 pass "B. 가짜 DONE 워커 → run_worker exit 0 / status DONE (하네스는 기대 불일치를 정확히 보고)"
@@ -148,6 +181,7 @@ TE="$(ls -d "$TMP"/wr-E/run.*/case-07-doc-gap-no-new-decision)"
 grep -q '^WORKER_EFFORT="low"' "$TE/.claude/skills/feature/config.sh" || fail "E: 사례 저장소 config.sh 에 덮어쓴 effort 가 없음"
 grep -q '^WORKER_EFFORT="low"' "$CFG" && fail "E: 운영(사본) config.sh 가 바뀜"
 [ "$(grep -c '^worker DONE$' "$FAKE_WORKER_LOG")" = 1 ] || fail "E: 워커 호출이 정확히 1회가 아님"
+user_config_untouched E
 pass "E. 회귀 전용 설정 — 빈 값은 운영 그대로, 덮어쓴 effort 만 사례 config 에 반영, 운영 config 불변, [REGRESSION CONFIG] 표시 2회(시작·집계)"
 
 # ===== F: 모르는 키·잘못된 값은 승인 파일을 소모하기 전에 멈춘다 =====

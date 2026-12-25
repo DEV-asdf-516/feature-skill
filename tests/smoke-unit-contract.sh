@@ -358,7 +358,7 @@ cmp -s "$TMP/contract.before" .agent-work/feature-contract.json || fail "C3: 표
 pass "C3: TOON 표현·key 순서만 다른 초안 → canonical 정본 불변, 모든 unit CURRENT"
 
 # ===== R18: --contract-impact — 계약 변경의 영향 미리 보기(읽기 전용: 모델 0회, run-state·체크포인트 불변) =====
-state_sum() { find .agent-work -type f ! -name live.log ! -path '.agent-work/.unit-contract/*' ! -path '.agent-work/.projection/*' ! -path '.agent-work/contract-change/plans/*' | sort | xargs shasum | shasum | cut -d' ' -f1; }
+state_sum() { find .agent-work -type f ! -name live.log ! -path '.agent-work/.unit-contract/*' ! -path '.agent-work/.projection/*' ! -path '.agent-work/contract-change/plans/*' ! -path '.agent-work/contract-evidence.json' | sort | xargs shasum | shasum | cut -d' ' -f1; }
 preview() { : > "$MOCK_LOG"; bash "$RUN" --contract-impact "$@" > "$TMP/impact.log" 2>&1; echo $?; }
 preview_has() { grep -q -- "$1" "$TMP/impact.log"; }
 accepted_preview() { # 수용 뒤 미리 보기에서 첫 줄과 사슬 복구 계획 두 줄(제목·계획)만 뺀 나머지. 제목이 정확히 한 번이 아니거나 바로 다음 줄이 그 제목의 계획이 아니면 1

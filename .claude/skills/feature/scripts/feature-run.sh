@@ -45,7 +45,7 @@
 #     --new-review-attempt : 리뷰 단계에 한정한 **명시적 새 리뷰 시도**. REVIEW_OUTPUT_INVALID(리뷰어 출력 계약 위반)의 무효 기록이나, 열린 구현 리뷰 결정 대기
 #                 (REVIEW_ESCALATION·RESOLVED·CONTRACT_CHANGE_PENDING — review-escalation-resume.json)를 닫고(SUPERSEDED, 보존) 새 attempt Round 1(새 세션)로 리뷰한다.
 #                 피처 전체를 다시 시작하는 --new 가 아니며, 둘 다 없으면 아무 효과가 없다. 이 실행의 첫 리뷰 루프 호출에만 적용된다.
-#     --contract-impact : 미리 보기(모델·검사 명령 0회, run-state·체크포인트·지문 불변 — 쓰는 것은 파생물 .unit-contract/·live.log·실행 중 러너 락뿐). 지금 문서 상태로 재실행하면 어느 합의가 무효가 되고 어느 unit 이
+#     --contract-impact : 미리 보기(모델·검사 명령 0회, run-state·체크포인트·지문 불변 — 쓰는 것은 파생물 .unit-contract/·contract-evidence.json(초안이나 용어 파일이 있을 때)·live.log·실행 중 러너 락뿐). 지금 문서 상태로 재실행하면 어느 합의가 무효가 되고 어느 unit 이
 #                 다시 실행되는지(바뀐 참조 절·뒤 unit 사슬 포함)와, 진행된 unit 이 참조해 고치면 안 되는 절의 목록을 출력하고 끝낸다. 파이프라인 stage 가 아니다.
 #                 워커 진입 뒤 합의 문서를 고치기 전(동결 절 확인)·고친 뒤 재실행 전(영향 확인)에 쓴다. 기존 worktree 를 찾아 검증만 한다 — 부트스트랩하지 않고
 #                 안전 게이트 설정도 복사하지 않는다(누락은 보고만). run-state 가 DONE 이면 일반 재실행은 아무것도 다시 돌리지 않으므로 '잠재적 영향'으로 구분해 보고한다.
@@ -249,6 +249,7 @@ skill_reference_hint() { # status reason [native-range 0|1|2] — 한 줄 출력
   [ "$1:${3:-0}" != NATIVE_AGENT_REQUIRED:2 ] || lead="위에 출력된 dispatch 를 그대로 한 번 수행한다 — 이 파일은 다른 state·경고·거부 때만 읽는다"
   FEATURE_LAST_REFERENCE="[SKILL REFERENCE] $1${2:+($2)} — $lead: $items$ranged$(conventions_read_hint "$1")"
   if contract_plan_return "$1" "${2:-}"; then FEATURE_LAST_REFERENCE="$FEATURE_LAST_REFERENCE || $(contract_plan_hint)"; fi
+  if contract_evidence_return "$1" "${2:-}"; then FEATURE_LAST_REFERENCE="$FEATURE_LAST_REFERENCE || $(contract_evidence_hint)"; fi
   echo "$FEATURE_LAST_REFERENCE"
 }
 # 문서를 쓰거나 고칠 수 있는 반환(NEED_DOCS 전부, NEED_USER 의 문서 동기화)에는 worktree conventions.md 의 경로를 같은 줄에 싣는다.
@@ -268,6 +269,19 @@ contract_plan_return() { # status reason
     NEED_USER:ASK_USER|NEED_USER:DEADLOCK|NEED_USER:MAX_ROUNDS) [ "${STAGE:-}" = impl ];;
     *) return 1;;
   esac
+}
+# 계약 변경 영향 근거는 계약 작성 계획과 같은 반환에 싣는다. 계약이 아직 없는 DESIGN_MISSING 에서는 작성자가 용어 파일을 써 둔 때만이다.
+contract_evidence_return() { # status reason
+  case "$1:$2" in NEED_DOCS:DESIGN_MISSING) [ -f "$WORK_DIR/contract-evidence.terms" ];; *) contract_plan_return "$1" "$2";; esac
+}
+contract_evidence_hint() { # "[CONTRACT EVIDENCE] <절대 경로> — <요약>" 또는 unavailable 과 사유 — 실패해도 0(호출자의 종료 코드·사유는 그대로다)
+  local summary
+  CONTRACT_EVIDENCE_ERROR=""
+  if contract_evidence_prepare && summary="$(contract_evidence_summary)"; then
+    printf '[CONTRACT EVIDENCE] %s — %s' "$(pwd -P)/$CONTRACT_EVIDENCE_FILE" "$summary"
+  else
+    printf '[CONTRACT EVIDENCE] unavailable: %s' "$(tr '\n' ' ' <<< "${CONTRACT_EVIDENCE_ERROR:-원인 불명}" | sed 's/ *$//')"
+  fi
 }
 contract_plan_hint() { # "[CONTRACT PLAN] <절대 경로> — <요약>" 또는 unavailable 과 사유 — 실패해도 0(호출자의 종료 코드·사유는 그대로다)
   local summary
@@ -504,6 +518,7 @@ if [ -n "$CONTRACT_READONLY" ]; then
     || { echo "[FAIL] 초안을 쓰지 못함: $(pwd -P)/$CONTRACT_DRAFT" >&2; exit 1; }
   echo "[contract-draft] 초안: $(pwd -P)/$CONTRACT_DRAFT (기준 정본 sha $(cat "$CONTRACT_DRAFT_BASE")${DRAFT_FROM_CANDIDATE:+, 내용은 디자이너 candidate $DRAFT_FROM_CANDIDATE}) — 고친 뒤 일반 실행이 수용한다"
   echo "$(contract_plan_hint)"
+  echo "$(contract_evidence_hint)"
   exit 0
 fi
 
@@ -1012,8 +1027,8 @@ declare -F doc_gap_scope_extension_apply doc_gap_scope_extension_hint >/dev/null
 # Codex App Server backend 연결부. 없으면 혼합 설치다 — Codex 역할을 codex exec 로 조용히 돌리지 않고 여기서 멈춘다(런타임 실행 파일은 아래 G0 의 runtime_artifact_verify 가 본다).
 [ -f "$SKILL_DIR/scripts/codex-app-server.sh" ] || env_error "스크립트 없음: codex-app-server.sh (Codex App Server backend) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # Unit 정적 검사·위험도별 검증은 같은 파일의 엔진을 쓴다. scripts/ 만 옛 버전이면(헬퍼 없음) 설정된 검사를 조용히 건너뛰게 되므로 혼합 설치로 멈춘다.
-declare -F unit_check_run risk_verify_run unit_check_policy_missing_paths check_plan_prepare contract_plan_prepare check_digest_path >/dev/null \
-  || env_error "scripts/fast-check.sh 에 unit_check_run/risk_verify_run/unit_check_policy_missing_paths/check_plan_prepare/contract_plan_prepare/check_digest_path 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
+declare -F unit_check_run risk_verify_run unit_check_policy_missing_paths check_plan_prepare contract_plan_prepare contract_evidence_prepare check_digest_path >/dev/null \
+  || env_error "scripts/fast-check.sh 에 unit_check_run/risk_verify_run/unit_check_policy_missing_paths/check_plan_prepare/contract_plan_prepare/contract_evidence_prepare/check_digest_path 가 없다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 # 테스트 실행 한도: 첫 모델 호출 전에 확인한다(0 으로 한도를 끄는 길은 없다). 계약·체크포인트·세션 지문에는 넣지 않는다.
 [[ "${TARGETED_TEST_TIMEOUT_SEC:-1800}" =~ ^[1-9][0-9]*$ ]] || env_error "TARGETED_TEST_TIMEOUT_SEC='${TARGETED_TEST_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
 [[ "${VERIFY_TIMEOUT_SEC:-3600}" =~ ^[1-9][0-9]*$ ]] || env_error "VERIFY_TIMEOUT_SEC='${VERIFY_TIMEOUT_SEC:-}' — 양의 정수(초)여야 한다"
@@ -1371,6 +1386,8 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
   if doc_gap_pending && impact_gap_target="$(contract_doc_gap_supersede_target)"; then
     echo "■■ 대기 중인 DOC_GAP 체크포인트($(doc_gap_next_step)) — 파일을 옮기지 않고 닫기(사용자 승인 뒤에만, .claude/ALLOW_CONTRACT_CHANGE 에 아래 대상): bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --runner-approval --supersede-doc-gap $impact_gap_target"
   fi
+  # 초안에서 구체화된 대상을 수용 전에 찾는다. 초안도 용어 파일도 없으면 새로 찾을 것이 없어 산출물을 만들지 않는다. 초안 기준 절은 끝까지가 '수용 뒤 판정'이라 그 앞에 둔다
+  if [ -f "$CONTRACT_DRAFT" ] || [ -f "$CONTRACT_EVIDENCE_TERMS_FILE" ]; then echo "$(contract_evidence_hint)"; fi
   contract_impact_draft_report
   exit 0
 fi

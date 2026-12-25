@@ -675,6 +675,13 @@ CONTRACT_PLAN_FILE="$WORK_DIR/contract-plan.json"
 # 검사 계획 사전 전달(scripts/check-plan.sh)
 [ -f "$FEATURE_SKILL_DIR/scripts/check-plan.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/check-plan.sh (검사 계획 사전 전달) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
 source "$FEATURE_SKILL_DIR/scripts/check-plan.sh"
+# 계약 변경 영향 근거(scripts/contract-evidence.sh) — 계약이 바꾸는 이름·문구를 적은 테스트·검사·고정값 파일의 사전 검색. 참고 정보일 뿐 어떤 게이트·지문의 입력도 아니다
+CONTRACT_EVIDENCE_VERSION=2
+CONTRACT_EVIDENCE_FILE="$WORK_DIR/contract-evidence.json"
+CONTRACT_EVIDENCE_TERMS_FILE="$WORK_DIR/contract-evidence.terms"
+CONTRACT_EVIDENCE_ERROR=""; CONTRACT_EVIDENCE_REUSED=0
+[ -f "$FEATURE_SKILL_DIR/scripts/contract-evidence.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/contract-evidence.sh (계약 변경 영향 근거) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
+source "$FEATURE_SKILL_DIR/scripts/contract-evidence.sh"
 # 프로젝트 계약 preflight(scripts/contract-preflight.sh)
 CONTRACT_PREFLIGHT_DIR="$WORK_DIR/contract-preflight"
 [ -f "$FEATURE_SKILL_DIR/scripts/contract-preflight.sh" ] || { echo "[FAIL] 스크립트 없음: $FEATURE_SKILL_DIR/scripts/contract-preflight.sh (프로젝트 계약 preflight) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }

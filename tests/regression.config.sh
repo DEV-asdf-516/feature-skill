@@ -3,6 +3,7 @@
 #
 # 회귀는 기본으로 운영 설정(.claude/skills/feature/config.sh)의 역할 모델·effort·CLI 를 그대로 쓴다.
 # 여기 적은 값만 그 위에 덮어쓴다(빈 값 = 운영 값 그대로). 운영 config.sh 는 바꾸지 않는다.
+# --conditions production 으로 돌리면 이 파일을 읽지 않는다.
 #
 # 주의: 운영과 다른 모델·effort 로 돈 회귀 결과는 "운영 설정이 판정 경계를 지키는가"의 증거가 아니다.
 #   하네스 경로·픽스처 회귀를 싸게 확인하는 용도다. 덮어쓴 값은 회귀 시작과 마지막 집계에 [REGRESSION CONFIG] 로 표시된다.

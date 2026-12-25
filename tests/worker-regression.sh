@@ -12,7 +12,9 @@
 #   touch .claude/ALLOW_REAL_LLM_REGRESSION        # 유료 실행 1회 승인 (사용자 지시 후에만)
 #   bash tests/worker-regression.sh                 # 전 사례
 #   bash tests/worker-regression.sh case-05-...     # 사례 하나만
-#   bash tests/worker-regression.sh -j 3            # 사례를 동시에 3개까지 (기본 1 = 직렬, 최대 4). -j 는 맨 앞에 둔다
+#   bash tests/worker-regression.sh -j 3            # 사례를 동시에 3개까지 (기본 1 = 직렬, 최대 4)
+#   bash tests/worker-regression.sh --conditions production   # 덮어쓰기·backend 강제 없이 운영 설정 그대로(기본은 override). 헤드리스로 몰 수 없는 backend 면 NOT_RUN(exit 4, 승인 소모 없음)
+#   bash tests/worker-regression.sh --resolve                 # 조건·요청 설정·대체 경계만 기록하고 끝낸다(모델 호출 0회, 승인 불필요)
 # 비용: 사례당 실제 워커 호출 1회. 워커가 실패하거나 UNDECIDED 를 잘못 내면 그대로 FAIL (재호출·수정자 없음).
 # 병렬(-j 2 이상): 첫 사례를 혼자 먼저 돌려 실행 오류(픽스처 전제 실패·ENV_ERROR)가 없을 때만 나머지를 띄운다.
 #   사례 출력은 끝난 순서대로 사례 단위로 묶여 나오고, usage·wall-clock 요약은 사례 순서로 모은다(tests/regression-pool.sh).
@@ -20,25 +22,40 @@
 #   unit 은 정확히 하나), decisions.jsonl}, expected.json, 선택 assert.py(lib/javacheck.py 사용). 구 .agent-work/*.md·manifest 는 남아 있지만 읽지 않는다 —
 #   contract.toon(버전 1)을 초안으로 두고 contract_fixture_accept 가 이전 런타임이 수용한 계약으로 검사해 심은 뒤 projection(feature-scope.json·implementation-units.json)을 정본에서 만든다.
 # 산출물: <작업 디렉터리>/<case>/ 에 temp 저장소 전체(.agent-work/units/<id>/worker-result.json·worker-before/after.tree·워커 원문 로그·
-#   usage.jsonl), run.log, diff.patch, targeted-test.log, assert.log — 실패해도 지우지 않는다.
+#   usage.jsonl), run.log, diff.patch, targeted-test.log, assert.log — 실패해도 지우지 않는다. <작업 디렉터리>/run-record.json 은 실행 조건·요청값·관측값 기록이다.
 # =============================================================
 set -euo pipefail
+unset CDPATH   # 상속된 CDPATH 는 상대 경로 cd 가 경로를 출력하게 해 $(cd … && pwd) 결과를 깨뜨린다
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/worker-cases"
 WORKER_FEATURE_ID="worker-case"   # 모든 사례 contract.toon 의 feature_id
 source "$SOURCE_ROOT/tests/contract-fixture.sh"
+source "$SOURCE_ROOT/tests/config-fixture.sh"
 LIB_DIR="$CASES_DIR/lib"
-SRC_CONFIG="$SOURCE_ROOT/.claude/skills/feature/config.sh"
 SRC_RUNTIME_LIB="$SOURCE_ROOT/.claude/skills/feature/scripts/lib/runtime.sh"
-# 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계). -j 는 다른 인자보다 앞에서만 받는다.
+# 사례 실행기(-j N 동시 실행·첫 사례 선행 확인·결과 파일 집계)와 실행 조건(--conditions·--resolve)·실행 기록
 source "$SOURCE_ROOT/tests/regression-pool.sh"
-regression_parse_jobs "$@"; shift "$REGRESSION_SHIFT"
-regression_apply_config   # tests/regression.config.sh 덮어쓰기 → SRC_CONFIG(승인 파일 소모 전에 검사)
+regression_parse_args "$@"; set -- ${REGRESSION_ARGS[@]+"${REGRESSION_ARGS[@]}"}
+regression_apply_config   # 운영 설정 스냅샷 + tests/regression.config.sh 덮어쓰기 → SRC_CONFIG(승인 파일 소모 전에 검사)
 
 # 사례 이름 인자는 승인 파일을 소모하기 전에 검사한다 (오타·셸 주석 잔재 '#' 로 승인이 낭비되지 않게)
 if [ -n "${1:-}" ] && [ ! -f "$CASES_DIR/$1/expected.json" ]; then
   echo "[FAIL] 일치하는 회귀 사례가 없음: $1 (승인 파일은 소모하지 않음). 사용 가능: $(ls -d "$CASES_DIR"/case-* | xargs -n1 basename | tr '\n' ' ')" >&2; exit 1
 fi
+
+regression_conditions_init WORKER
+WORKER_MOCKED='[{"role":"DESIGNER","step":"합의 계약","replaced_by":"사례의 contract.toon"},{"role":"VALIDATOR","step":"impl 합의 PASS 체크포인트","replaced_by":"fake-codex-pass"}]'
+selected_names=""; case_dirs=()   # 사례 경로는 배열이다 — 저장소 경로에 공백이 있어도 갈라지지 않는다(이름만 공백 구분 목록)
+for case_dir in "$CASES_DIR"/case-*/; do
+  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
+  [ -z "${1:-}" ] || [ "$1" = "$name" ] || continue
+  selected_names="$selected_names $name"; case_dirs+=("$case_dir")
+  regression_plan_case "$name" 1 1 "" "$WORKER_MOCKED"
+done
+if [ -z "$selected_names" ]; then
+  echo "[FAIL] 일치하는 회귀 사례가 없음: ${1:-$CASES_DIR/case-*}" >&2; exit 1
+fi
+regression_conditions_begin "${WORKER_REGRESSION_DIR:-}"
 
 # ---------- 유료 실행 승인 게이트 ----------
 # 이 스크립트는 실제 claude/codex 워커를 부르고 비용이 든다. 사용자가 명시적으로 승인한 실행만 허용한다:
@@ -49,39 +66,22 @@ if [ ! -f "$APPROVAL_FILE" ]; then
   echo "        워커 호출 0회로 종료합니다." >&2
   exit 3
 fi
+regression_require_bins jq uuidgen envsubst git python3 javac java   # 실패할 수 있는 설치 확인은 승인 파일을 소모하기 전에 — 평가 역할의 CLI 만 필수다
 mkdir -p "$SOURCE_ROOT/.agent-work"
 mv "$APPROVAL_FILE" "$SOURCE_ROOT/.agent-work/ALLOW_REAL_LLM_REGRESSION.used.$(date +%s)"   # 한 번 쓴 승인은 재사용하지 않는다
 
-# 대입문만 검사 — config.sh 의 가드 코드 자체에 CHANGE_ME 문자열이 있으므로 전체 grep 은 항상 걸린다
-if grep -Eq '^[[:space:]]*(WORKER_MODEL|WORKER_EFFORT|CLAUDE_BIN|CODEX_BIN)=.*CHANGE_ME' "$SRC_CONFIG"; then
-  echo "[FAIL] config.sh 의 워커 설정(WORKER_MODEL/WORKER_EFFORT 등) CHANGE_ME 를 먼저 채우세요." >&2; exit 1
+change_me="$(regression_change_me WORKER_MODEL WORKER_EFFORT)" || { echo "[FAIL] $SRC_CONFIG 를 끝까지 source 하지 못했다" >&2; exit 1; }
+if [ -n "$change_me" ]; then
+  echo "[FAIL] config.sh 의 워커 설정($change_me) CHANGE_ME 를 먼저 채우세요." >&2; exit 1
 fi
-# config.sh 를 여기서 source 하지 않는다 — TEST_CMD 등이 CHANGE_ME 면 가드가 exit 1 한다. 헤더 출력용으로 대입문만 읽고,
-# 실제 호출은 사례별 temp 저장소에 복사한 config.sh(TEST_CMD/LINT_CMD 만 true) 를 source 해서 production 헬퍼로 한다.
-read_assignment() { sed -n "s/^$1=\"\{0,1\}\([^\"#]*\)\"\{0,1\}[[:space:]]*\(#.*\)\{0,1\}$/\1/p" "$SRC_CONFIG" | tail -1 | sed 's/[[:space:]]*$//'; }
-WORKER_MODEL_CFG="$(read_assignment WORKER_MODEL)"; WORKER_EFFORT_CFG="$(read_assignment WORKER_EFFORT)"; WORKER_CLI_CFG="$(read_assignment WORKER_CLI)"
-CONFIGURED_CLAUDE_BIN="$(read_assignment CLAUDE_BIN)"; CONFIGURED_CODEX_BIN="$(read_assignment CODEX_BIN)"
-[ -n "$CONFIGURED_CLAUDE_BIN" ] && [ -n "$CONFIGURED_CODEX_BIN" ] || { echo "[FAIL] config.sh 의 CLAUDE_BIN/CODEX_BIN 대입문을 읽지 못함" >&2; exit 1; }
-# 역할 → CLI 는 config.sh 의 role_cli 와 같은 규칙(<ROLE>_CLI 우선, 아니면 모델 이름). source 하지 않으므로 여기서 다시 계산한다.
-case "${WORKER_CLI_CFG:-}" in
-  claude|codex) WORKER_CLI_KIND="$WORKER_CLI_CFG";;
-  *) case "$WORKER_MODEL_CFG" in claude*) WORKER_CLI_KIND=claude;; gpt-*|o[0-9]*|codex*) WORKER_CLI_KIND=codex;;
-       *) echo "[FAIL] 모델 '$WORKER_MODEL_CFG'(WORKER) 의 CLI 를 정하지 못함 — config.sh WORKER_CLI 지정" >&2; exit 1;; esac;;
-esac
-needed_bins=(jq uuidgen envsubst git python3 javac java)
-case "$WORKER_CLI_KIND" in claude) needed_bins+=("$CONFIGURED_CLAUDE_BIN");; codex) needed_bins+=("$CONFIGURED_CODEX_BIN");; esac
-for bin in "${needed_bins[@]}"; do
-  command -v "$bin" >/dev/null 2>&1 || { echo "[FAIL] '$bin' 미설치" >&2; exit 1; }
-done
-REAL_CLAUDE="$(command -v "$CONFIGURED_CLAUDE_BIN" || true)"
-REAL_CODEX="$(command -v "$CONFIGURED_CODEX_BIN" || true)"
+# 헤더는 사례가 요청하는 설정(실행 기록의 requested)이다. 실제 호출은 사례별 temp 저장소에 복사한 config.sh 를 source 해서 production 헬퍼로 한다.
+WORKER_BINDING="$(_rp_case_binding 1)"
+WORKER_CLI_KIND="$(jq -r .cli <<< "$WORKER_BINDING")"
+WORKER_ROUTE_MODE=configured; if [ "$REGRESSION_CONDITIONS" = override ]; then WORKER_ROUTE_MODE=legacy; fi
 
 # fast/service tier: 워커가 Codex App Server 로 돌고 config.sh WORKER_SERVICE_TIER 가 있으면 production 호출이 그 등급을 보낸다(유효값은 role_service_tier 가 정한다).
 # 보내지 않으면 codex 가 자기 전역 설정(${CODEX_HOME:-~/.codex}/config.toml 의 service_tier)을 스스로 읽으므로 그 값을 관측해 보고만 한다.
-worker_service_tier() ( # config.sh 를 source 하지 않으므로 라우팅이 읽는 대입문만 옮겨 router.sh 에 묻는다
-  for name in WORKER_MODEL WORKER_CLI CLAUDE_BACKEND CODEX_BACKEND WORKER_SERVICE_TIER; do printf -v "$name" '%s' "$(read_assignment "$name")"; done
-  source "$SOURCE_ROOT/.claude/skills/feature/scripts/lib/backend/router.sh" && role_service_tier WORKER
-)
+worker_service_tier() { regression_route "$WORKER_ROUTE_MODE" role_service_tier WORKER; }
 fast_tier_line() {
   local cfg="${CODEX_HOME:-$HOME/.codex}/config.toml" tier=""
   case "$WORKER_CLI_KIND" in
@@ -101,25 +101,20 @@ fast_tier_line() {
     claude) printf 'disabled (claude 호출 경로에 service tier 옵션 없음)';;
   esac
 }
-echo "Worker CLI: $WORKER_CLI_KIND ($( [ "$WORKER_CLI_KIND" = claude ] && printf '%s' "$REAL_CLAUDE" || printf '%s' "$REAL_CODEX" ))"
-echo "Worker model: $WORKER_MODEL_CFG"
-echo "Worker effort: $WORKER_EFFORT_CFG"
+echo "Worker CLI: $WORKER_CLI_KIND ($( [ "$WORKER_CLI_KIND" = claude ] && printf '%s' "$REGRESSION_REAL_CLAUDE" || printf '%s' "$REGRESSION_REAL_CODEX" ))"
+echo "Worker model: $(jq -r .model <<< "$WORKER_BINDING")"
+echo "Worker effort: $(jq -r .effort <<< "$WORKER_BINDING")"
 echo "Worker fast tier: $(fast_tier_line)"
 echo "Worker prompt: prompts/worker-unit.md (production, run_worker 경유) / schema: schemas/worker-result.schema.json"
 
-# 같은 WORKER_REGRESSION_DIR 를 반복 지정해도 이전 실행 산출물이 섞이지 않게 실행마다 하위 디렉터리를 만든다
-if [ -n "${WORKER_REGRESSION_DIR:-}" ]; then
-  mkdir -p "$WORKER_REGRESSION_DIR"; SCRATCH="$(mktemp -d "$WORKER_REGRESSION_DIR/run.XXXXXX")"
-else
-  SCRATCH="$(mktemp -d)"
-fi
+regression_scratch "${WORKER_REGRESSION_DIR:-}"
+regression_record_start
 echo "작업 디렉터리: $SCRATCH (temp 저장소·워커 원문 로그·결과 JSON·diff 보존)"
 
-# 실제 CLI 래퍼: Claude Code 세션 안에서 돌릴 때 중첩 실행 차단 변수를 지운다(밖에서는 무해). 인자는 그대로 통과 — 호출 형태를 바꾸지 않는다.
+# 실제 CLI 래퍼(regression_capture_wrapper): 호출 인자·프롬프트를 사례별로 남기고 중첩 실행 차단 변수를 지운 채 같은 인자로 넘긴다 — 호출 형태를 바꾸지 않는다.
 mkdir -p "$SCRATCH/bin"
-printf '#!/usr/bin/env bash\nexec env -u CLAUDECODE -u CLAUDE_CODE_CHILD_SESSION "%s" "$@"\n' "$REAL_CLAUDE" > "$SCRATCH/bin/real-claude"
-printf '#!/usr/bin/env bash\nexec env -u CLAUDECODE -u CLAUDE_CODE_CHILD_SESSION "%s" "$@"\n' "$REAL_CODEX" > "$SCRATCH/bin/real-codex"
-chmod +x "$SCRATCH/bin/real-claude" "$SCRATCH/bin/real-codex"
+regression_capture_wrapper "$REGRESSION_REAL_CLAUDE" "$SCRATCH/bin/real-claude"
+regression_capture_wrapper "$REGRESSION_REAL_CODEX" "$SCRATCH/bin/real-codex"
 
 # ---------- impl consensus PASS 전제 (production 경로, 실제 검증자 0회) ----------
 # 워커 stage 는 impl 문서가 승인된 상태를 전제한다 — run_worker 가 UNDECIDED 를 기록할 때 _doc_gap_write 가 impl_docs_accepted
@@ -138,9 +133,14 @@ printf '%s\n' \
   > "$FAKE_PASS_CODEX"
 chmod +x "$FAKE_PASS_CODEX"
 fake_impl_consensus_pass() { # target-root → 0 성공 / 1 실패(메시지 stderr)
-  local root="$1" cfg="$1/.claude/skills/feature/config.sh"
-  # sed 의 백업 파일이 곧 원본 보관본이다 — 합의 루프 뒤 그대로 되돌린다(워커 호출은 실제 CLI 래퍼로)
-  sed -i.fixture-keep "s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$FAKE_PASS_CODEX\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|" "$cfg"
+  local root="$1" cfg="$1/.claude/skills/feature/config.sh" routes
+  # 보관본으로 합의 루프 뒤 그대로 되돌린다(워커 호출은 실제 CLI 래퍼로). 검증자는 모델과 무관하게 가짜 codex exec 로 간다 —
+  # CLAUDE_BACKEND=legacy_cli 는 Claude 모델에 VALIDATOR_CLI=codex 를 허용한다(native 는 ROLE_CLI_CONFLICT). 체크포인트 지문은 config 를 읽지 않는다
+  cp "$cfg" "$cfg.fixture-keep"
+  config_fixture_set "$cfg" VALIDATOR_CLI codex CLAUDE_BACKEND legacy_cli CODEX_BACKEND legacy_exec CODEX_BIN "$FAKE_PASS_CODEX"
+  if ! routes="$(regression_fixture_routes "$root" "VALIDATOR=$FAKE_PASS_CODEX")"; then
+    mv "$cfg.fixture-keep" "$cfg"; echo "impl 합의 준비의 검증자 라우팅이 가짜가 아니다(호출 0회): $routes" >&2; return 1
+  fi
   if ! (cd "$root" && FAKE_PASS_CONTRACT="$VALIDATOR_CONTRACT_CFG" FEATURE_LIVE_TEE=1 CONTRACT_FEATURE_ID="$WORKER_FEATURE_ID" bash .claude/skills/feature/scripts/consensus-loop.sh impl) > "$root/consensus-setup.log" 2>&1; then
     mv "$cfg.fixture-keep" "$cfg"; echo "impl 합의 PASS 체크포인트 생성 실패 — $root/consensus-setup.log" >&2; return 1
   fi
@@ -200,7 +200,7 @@ mark_fail() { echo "  [FAIL] $1"; }
 # 사례별 usage·wall-clock 파일($SCRATCH/<case>.usage.jsonl · .duration)로만 한다 — 동시에 도는 사례가 같은 파일에 덧붙이지 않는다.
 run_worker_case() { # case_dir
   local case_dir="$1" name expected expected_status expected_exit target cfg unit_count unit_id targeted_test unit_dir
-  local t0 t1 wall rc result before_tree after_tree actual_status kind added allowed extra f pat trc arc line i
+  local t0 t1 wall rc result before_tree after_tree actual_status kind added allowed extra f pat trc arc line i routes
   name="$(basename "$case_dir")"
   expected="$case_dir/expected.json"
   expected_status="$(jq -r '.expected_status' "$expected")"
@@ -208,9 +208,11 @@ run_worker_case() { # case_dir
   target="$SCRATCH/$name"; mkdir -p "$target"; git -C "$target" init -q
   bash "$SOURCE_ROOT/tests/embedded-install.sh" "$target" >/dev/null
   cfg="$target/.claude/skills/feature/config.sh"
-  cp "$SRC_CONFIG" "$cfg"   # 실제 워커 설정 그대로 — TEST_CMD/LINT_CMD 와 CLI 실행 파일(래퍼)만 바꾼다
-  sed -i.bak "s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$SCRATCH/bin/real-claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$SCRATCH/bin/real-codex\"|" "$cfg"
-  rm -f "$cfg.bak"
+  cp "$SRC_CONFIG" "$cfg"   # 운영 설정 스냅샷 그대로 — 프로젝트 검사 명령과 CLI 실행 파일(래퍼)만 바꾼다
+  # 프로젝트 검사 명령은 원본 저장소의 파일을 부른다 — 사례 저장소에는 그 대상이 없다
+  config_fixture_set "$cfg" TEST_CMD true LINT_CMD true CONTRACT_PREFLIGHT_CMD "" FAST_CHECK_CMD "" UNIT_CHECK_CMD "" RISK_VERIFY_CMD "" \
+    CLAUDE_BIN "$SCRATCH/bin/real-claude" CODEX_BIN "$SCRATCH/bin/real-codex"
+  if [ "$REGRESSION_CONDITIONS" = override ]; then config_fixture_set "$cfg" CLAUDE_BACKEND legacy_cli CODEX_BACKEND legacy_exec; fi
   cp -R "$case_dir/base/." "$target/"
   (cd "$target" && git add -A && git -c user.email=t@t -c user.name=t commit -qm fixture)
   mkdir -p "$target/.agent-work"
@@ -226,6 +228,11 @@ run_worker_case() { # case_dir
   targeted_test="$(jq -r '.units[0].targeted_test.argv | map(@sh) | join(" ")' "$target/.agent-work/feature-contract.json")"
   unit_dir="$target/.agent-work/units/$unit_id"
   if ! fake_impl_consensus_pass "$target" 2>"$target.setup.err"; then echo "=== $name ==="; mark_fail "픽스처 전제 오류: $(cat "$target.setup.err")"; regression_result ERROR; return 0; fi
+  # 래퍼라고 계획한 워커가 러너가 읽을 사례 config 에서 실제로 그 래퍼·요청 설정으로 가는지 — 사례 준비(복사·계약 수용·가짜 합의와 설정 복원)가 다 끝난 지금,
+  # 워커 호출 바로 앞에서 본다. 아니면 아무것도 부르지 않고 ERROR
+  if ! routes="$(regression_fixture_routes "$target" "WORKER=$SCRATCH/bin/real-$(regression_case_cli "$name")")"; then
+    echo "=== $name ==="; mark_fail "사례 config 의 라우팅이 계획과 다르다(워커 호출 0회): $routes"; regression_result ERROR; return 0
+  fi
 
   echo "=== $name (기대 $expected_status, unit $unit_id) ==="
   t0="$(date +%s)"
@@ -303,15 +310,6 @@ run_worker_case() { # case_dir
   fi
 }
 
-selected_names=""; case_dirs=()   # 사례 경로는 배열이다 — 저장소 경로에 공백이 있어도 갈라지지 않는다(이름만 공백 구분 목록)
-for case_dir in "$CASES_DIR"/case-*/; do
-  case_dir="${case_dir%/}"; name="$(basename "$case_dir")"
-  [ -z "${1:-}" ] || [ "$1" = "$name" ] || continue
-  selected_names="$selected_names $name"; case_dirs+=("$case_dir")
-done
-if [ -z "$selected_names" ]; then
-  echo "[FAIL] 일치하는 회귀 사례가 없음: ${1:-$CASES_DIR/case-*}" >&2; exit 1
-fi
 echo "동시 실행: $REGRESSION_JOBS"
 regression_run_cases run_worker_case "${case_dirs[@]}"   # 평범한 명령으로 부른다('|| …' 문맥이면 사례 서브셸의 set -e 가 꺼진다)
 
@@ -325,6 +323,7 @@ for name in $selected_names; do
   if [ ! -f "$SCRATCH/$name.rc" ]; then notrun=$((notrun + 1)); fail=$((fail + 1)); failed_list="$failed_list $name"; continue; fi
   case "$(regression_status_of "$name")" in
     PASS) pass=$((pass + 1));;
+    NOT_RUN) ;;   # 통과·실패 어느 쪽도 아니다 — regression_finish 가 따로 센다
     ERROR) invalid=$((invalid + 1)); fail=$((fail + 1)); failed_list="$failed_list $name";;
     *) fail=$((fail + 1)); failed_list="$failed_list $name";;
   esac
@@ -345,4 +344,6 @@ echo "  wall-clock(초, 워커 호출 + 사후 게이트):"; awk -F'\t' '{printf
 
 echo; echo "통과 $pass / 실패 $fail (실행 오류 $invalid / 미실행 $notrun)"
 echo "$REGRESSION_CONFIG_SUMMARY"
+regression_finish
 [ "$fail" -eq 0 ] || { for name in $failed_list; do echo "  - $name"; done; echo "실패 사례의 temp 저장소·워커 로그·결과 JSON: $SCRATCH/<case>/"; exit 1; }
+[ "$REGRESSION_NOT_RUN" -eq 0 ] || exit "$REGRESSION_NOT_RUN_EXIT"

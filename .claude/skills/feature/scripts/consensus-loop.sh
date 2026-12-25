@@ -315,12 +315,26 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
 
 [RESPONSE FORMAT] The runner discarded an earlier response for this round because of its form. Its content is withheld and says nothing about the contract: review from scratch. Requirements for every response: it matches the output schema; verdict BLOCK has at least one blocking issue and verdict PASS has none; issue ids are unique; each blocking issue fills exactly the evidence, link and question fields its action, category, evidence_type and origin require and leaves the others empty; every ref names an existing contract record, decision, or repository-relative path with a valid line range (no '..'), and a revision_ref is inside this round's contract diff."
   fi
+  # 계약 변경 영향 근거(참고): 파일이 있으면 지금 정본 기준으로 갱신하고(남은 초안은 보지 않는다. 갱신 실패는 합의를 막지 않는다) 경로만 알린다(내용은 싣지 않는다). native 재실행 pass 는 요청 발행 때의 블록을 그대로 쓴다 —
+  # 그 사이 --contract-impact 가 파일을 처음 만들어도 프롬프트가 달라져 유효한 판정이 낡은 요청으로 거부되지 않게.
+  evidence_block=""
+  if native_resume_active VALIDATOR "$TARGET-validator-round-$tag"; then
+    # 이 값이 생기기 전에 발행된 요청에는 없다 — 그 프롬프트에는 블록이 없었으므로 빈 값으로 렌더링하고, 수용·거부는 브리지의 대조가 정한다
+    evidence_block="$(native_pre_get evidence_block 2>/dev/null)" || evidence_block=""
+  elif [ "$TARGET" = impl ] && [ -f "$CONTRACT_EVIDENCE_FILE" ]; then
+    if contract_evidence_prepare canonical; then
+      evidence_block="[CONTRACT EVIDENCE — advisory search output, optional to read]
+$(pwd -P)/$CONTRACT_EVIDENCE_FILE lists literal text hits in this repository for the paths, names and phrases the contract changes. You MAY read it to check a concrete contract claim, for example an existing test or guard that pins a value the contract changes and whether that file is covered by \`changes\`. A match alone is not a blocker, and no hit or a truncated list does not prove there is no impact. The admission criteria are unchanged."
+    else echo "[CONTRACT EVIDENCE] unavailable: $CONTRACT_EVIDENCE_ERROR — 검증자에게 알리지 않고 계속한다"; fi
+  fi
   validator_payload="$WORK_DIR/reviews/validator-payload-$TARGET-round-$tag.txt"
   contract_validator_payload "$TARGET" "$validator_payload" || { echo "[FAIL] 검증자 입력(payload) 생성 실패: $validator_payload" >&2; exit 1; }
   validator_prompt=$(PROJECT_CONVENTIONS="$PROJECT_CONVENTIONS" WORK_DIR="$WORK_DIR" PREV_CONTEXT="$prev_context" \
     FEATURE_CONTRACT="$(contract_payload_block "$validator_payload" FEATURE_CONTRACT)" REQUEST_SOURCES="$(contract_payload_block "$validator_payload" REQUEST_SOURCES)" \
     USER_DECISIONS="$(contract_payload_block "$validator_payload" USER_DECISIONS)" \
-    render_prompt "$VALIDATOR_PROMPT_FILE" '${PROJECT_CONVENTIONS} ${WORK_DIR} ${PREV_CONTEXT} ${FEATURE_CONTRACT} ${REQUEST_SOURCES} ${USER_DECISIONS}')"$VALIDATOR_OVERLAY"
+    render_prompt "$VALIDATOR_PROMPT_FILE" '${PROJECT_CONVENTIONS} ${WORK_DIR} ${PREV_CONTEXT} ${FEATURE_CONTRACT} ${REQUEST_SOURCES} ${USER_DECISIONS}')"$VALIDATOR_OVERLAY""${evidence_block:+
+
+$evidence_block}"
   # conventions 는 검증자 프롬프트 본문(validator-review-design.md / -impl.md 1행의 ${PROJECT_CONVENTIONS})에 이미 렌더링돼 있으므로 "" 를 넘긴다.
   # 두 프롬프트 파일 모두 이 플레이스홀더를 가져야 한다 — 하나라도 빠지면 그 단계 검증자는 conventions.md 를 받지 못한다(위 start-up 검사가 막는다).
   # 검증자 세션은 호출마다 fresh 다(이름에 invocation id) — 종결 검토가 직전 검증자 대화에 anchoring 되지 않게 하고, 같은 라운드 재시도·Round 1 재시작도 옛 대화를 --resume 하지 않는다.
@@ -334,7 +348,7 @@ while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
     validator_guard_before="$(native_pre_get contract_guard_before)" || { echo "[FAIL] 검증자 native 요청에 호출 전 상태가 없음: $(native_request_file)" >&2; exit 1; }
   else
     validator_guard_before="$(contract_guard_snapshot)"
-    native_pre_begin VALIDATOR && native_pre_put contract_guard_before "$validator_guard_before" || { echo "[FAIL] 검증자 호출 전 상태 기록 실패" >&2; exit 1; }
+    native_pre_begin VALIDATOR && native_pre_put contract_guard_before "$validator_guard_before" && native_pre_put evidence_block "$evidence_block" || { echo "[FAIL] 검증자 호출 전 상태 기록 실패" >&2; exit 1; }
   fi
   run_readonly_json_role VALIDATOR "validator-$TARGET-round-$tag-$(new_invocation_id)" "$TARGET-validator-round-$tag" "$SCHEMA_FILE" "$review" "$validator_prompt" "" \
     || exit 1

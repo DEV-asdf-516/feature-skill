@@ -48,7 +48,72 @@ def compare(result, expected, mode='full'):
         ).returncode == 0
 
 
+PROMPTS = ROOT / '.claude/skills/feature/prompts'
+DEPTH_LIMIT = re.compile(r'\b(?:one|two|three|single|\d+)[- ](?:level|hop)s?\b|callers of callers|callees of callees|(?:only|no further than|as far as) (?:their |the )?direct(?:ly)? (?:dependent|dependenc|callers|callees)'
+                         r'|only (?:for )?files\b[^.]{0,200}\bdirect(?:ly)? depend', re.I)
+
+
+def paragraph(text, title):
+    """제목 있는 문단 하나(다음 **제목.** 문단 전까지)를 돌려준다. 제목이 없거나 둘 이상이면 실패한다."""
+    found = re.findall(rf'^\*\*{re.escape(title)}\*\*.*?(?=^\*\*|\Z)', text, re.M | re.S)
+    assert len(found) == 1, (title, len(found))
+    return found[0]
+
+
+def assert_reading_scope(text, where):
+    """읽기는 단계 수가 아니라 목적으로 제한되고, 읽었다는 사실이 변경 범위·이슈 입장 조건을 넓히지 않는다."""
+    scope = paragraph(text, 'Evidence exploration scope.')
+    for need in (r'producer → consumer', r'call relations', r'state passing', r'tests · check policies', r'as far as needed to confirm',
+                 r'stop exploring .* once it is confirmed or refuted', r'NOT a repository-wide audit', r'latent defects', r'new product requirements',
+                 r'does not join the change scope', r'becomes an issue ONLY IF it meets the admission conditions', r'needs no approval or extra round'):
+        assert re.search(need, scope), (where, need)
+
+
+def check_prompt_boundaries():
+    impl, design = ((PROMPTS / f'validator-review-{t}.md').read_text() for t in ('impl', 'design'))
+    overlays = {p.stem: p.read_text() for p in sorted((PROMPTS / 'validator-overlays').glob('*.md'))}
+    assert set(overlays) == {'compact', 'conservative', 'guided'}
+    for profile, overlay in {'none': '', **overlays}.items():
+        for target, base in (('impl', impl), ('design', design)):
+            where, text = (target, profile), base + f'\n\n[VALIDATOR PROFILE: {profile}]\n' + overlay
+            # "one level of direct-call passing" 은 값이 소비 지점에 닿는지를 보는 입장 조건이지 읽기 제한이 아니다
+            limits = DEPTH_LIMIT.findall(text.replace('(or reaches it through one level of direct-call passing)', ''))
+            assert not limits, (where, limits)
+            assert_reading_scope(text, where)
+            once = ['register a blocking_issue ONLY IF all six conditions below', 'use it ONLY IF all four conditions below', '**ref syntax.**', '`decision:<UD id>`']
+            if target == 'impl':
+                once += ['- **material decision** —', '- **local implementation expression** —', 'NOT a blocker even if left DELEGATED',
+                         'ONLY IF **all** seven admission conditions below', 'Final gate:', 'One root cause is one issue']
+                gap = text[text.index('**Material code-spec gap (CODE_SPEC_GAP).**'):text.index('**A choice the documents left open themselves.**')]
+                assert re.findall(r'^([①-⑦]) ', gap, re.M) == list('①②③④⑤⑥⑦'), where
+            for phrase in once:
+                assert text.count(phrase) == 1, (where, phrase, text.count(phrase))
+            revise = text[text.index('**REVISE_DOC — register'):text.index('**ASK_USER — ')]
+            assert re.findall(r'^(\d)\. ', revise, re.M) == list('123456'), where
+    role = (PROMPTS / 'role-rules/reviewer.md').read_text()
+    limits = DEPTH_LIMIT.findall(role.replace('(or reaches it through one level of direct-call passing)', ''))
+    assert not limits, limits
+    assert_reading_scope(role, 'reviewer')
+    reviewer = role + (PROMPTS / 'reviewer.md').read_text()
+    for phrase in ('**local implementation expression — owned by the worker, NOT an issue.**', 'register an issue ONLY IF all six are satisfied', '**Output format.**', '**action.**'):
+        assert reviewer.count(phrase) == 1, phrase
+    worker = (PROMPTS / 'role-rules/worker-unit.md').read_text() + (PROMPTS / 'worker-unit.md').read_text()
+    for phrase in ('**material decision (you do NOT decide)**', '**local implementation expression (you decide)**', 'NOT DOC_GAP: any local implementation expression', 'Output only the specified JSON schema'):
+        assert worker.count(phrase) == 1, phrase
+
+
+    # 기존 계산 재사용(⑤)의 후보는 변경 대상의 직접 호출부·피호출부다 — 읽기가 넓어져도 막을 수 있는 후보는 넓어지지 않는다
+    reuse = next(line for line in impl.splitlines() if line.startswith('⑤ **Reuse of existing computation'))
+    assert 'among the direct callers · callees of a function the documents name as a change target' in reuse and 'only these are candidates' in reuse and 'read on as needed to confirm it' in reuse
+    assert 'a direct caller or callee of those change targets already returns or passes' in overlays['guided']
+    for name in ('designer-revise-impl.md', 'designer-revise-design.md'):   # 디자이너도 한 단계 밖의 실패 경로를 거리만으로 거부하지 않는다
+        text = (PROMPTS / name).read_text()
+        assert 'Does a REACHABLE_FAILURE cite the code on that path (code_refs) and show a concretely reachable failure path? "It might happen" is "no".' in text, name
+        assert not DEPTH_LIMIT.findall(text), (name, DEPTH_LIMIT.findall(text))
+
+
 def main():
+    check_prompt_boundaries()
     required = {'action': 'REVISE_DOC', 'category': 'REQUIREMENT_CONTRADICTION'}
     security = {'action': 'REVISE_DOC', 'category': 'CHANGE_INTRODUCES_SECURITY_RISK'}
     expected = {'verdict': 'BLOCK', 'issues': [required, security]}

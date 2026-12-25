@@ -8,6 +8,7 @@
 #   config_fixture_set <config-file> <NAME> <value> [<NAME> <value>]...
 #                                                    이름마다 로더가 읽는 줄 모양(앞 공백·export·같은 이름 여러 줄·줄 없음)을 모두 NAME="value" 로 바꾼 뒤,
 #                                                    임시 디렉터리에서 깨끗한 셸로 한 번만 source 해 끝까지 돌고 모든 값이 맞는지 확인한다. 못 맞추면 그 셸을 끝낸다(exit 1)
+#   config_fixture_own_dir <copy-root> <dir>...      사본 루트부터 각 dir 까지 심볼릭 링크인 디렉터리가 있으면 그 셸을 끝낸다(exit 1) — 사본을 만든 직후, 사본에 쓰거나 지우기 전에 부른다
 #   config_fixture_template                          배포 템플릿(HEAD 의 config.sh)을 stdout 에 낸다. 읽지 못하면 실패한다
 #   config_fixture_reset <config-file>               파일을 배포 템플릿으로 통째로 바꾸고(기존 내용은 읽지도 source 하지도 않는다) BASELINE_CHECK="0" 을 넣는다. 못 바꾸면 그 셸을 끝낸다(exit 1).
 #                                                    작업 트리에서 스킬을 복사한 픽스처는 복사 직후 이것을 부른다
@@ -24,6 +25,25 @@ config_fixture_write() { # config-file producer [args...]
   fi
   rm -f "$tmp"
   return 1
+}
+
+# config_fixture_write 는 파일 자신의 링크만 끊는다 — 사본 루트부터 dir 까지 디렉터리가 심볼릭 링크이면 그 아래에 쓴 파일은 링크 대상(사용자 원본)에 써진다.
+# 그런 디렉터리가 있으면 쓰기 전에 그 셸을 끝낸다(exit 1). 링크를 끊거나 옮기지 않는다
+config_fixture_own_dir() { # copy-root dir...
+  local root="$1" dir rest cur
+  [ "$#" -ge 2 ] || { echo "[config-fixture] 사용법: config_fixture_own_dir <copy-root> <dir>..." >&2; exit 1; }
+  shift
+  [ ! -L "$root" ] || { echo "[config-fixture] 사본 루트 $root 가 심볼릭 링크다 — 쓰지 않고 멈춘다" >&2; exit 1; }
+  for dir in "$@"; do
+    case "$dir" in "$root"/*) ;; *) echo "[config-fixture] $dir 가 사본 루트 $root 아래가 아님" >&2; exit 1;; esac
+    rest="${dir#"$root"/}"; cur="$root"
+    while [ -n "$rest" ]; do
+      cur="$cur/${rest%%/*}"
+      case "$rest" in */*) rest="${rest#*/}";; *) rest="";; esac
+      [ ! -L "$cur" ] || { echo "[config-fixture] $cur 가 심볼릭 링크다 — 그 아래에 쓰면 링크 대상이 바뀐다. 쓰지 않고 멈춘다" >&2; exit 1; }
+    done
+    [ -d "$dir" ] || { echo "[config-fixture] $dir 가 디렉터리가 아님" >&2; exit 1; }
+  done
 }
 
 config_fixture_set() { # config-file NAME value [NAME value]...

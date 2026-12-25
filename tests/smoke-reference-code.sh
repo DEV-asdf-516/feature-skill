@@ -18,6 +18,11 @@
 #   R11. 블록 JSON 이 1MiB 를 넘는 참조 8개×100줄 → 실패 없이 생성·렌더링(인자 크기 한도)
 #   R12. render_prompt — 모든 템플릿에서 envsubst 와 같은 결과, 1MiB 넘는 값도 실패 없음(exec 환경 크기 한도)
 #   R13. 리뷰어 참조 생략 근거 — readonly_role_compaction_state(backend 별 true/false/unknown)·session_identity(확정 원장의 실제 ID)
+#   R14. 블록이 상한을 넘을 때의 선택 — 이 unit 의 변경 경로·근거 적중·실패 로그가 가리키는 블록이 먼저 실리고, 밀려난 블록은 [상한 초과]·보관 파일에 남는다. 표시 순서는 인용 순서
+#   R15. 관련 집합이 바뀌면 새로 실린 블록은 전문, 밀려난 블록은 이미 전달한 것으로 적지 않는다
+#   R16. 차례 — 호출자 경로·unit changes(confirmed)가 근거 글자 적중(evidence)보다 먼저 자리를 받는다(이름만 적은 문서 8개가 실패 테스트·변경 파일을 밀어내지 않는다)
+#   R17. 근거 파일 결속 — 다른 정본 sha·draft·다른 worktree 에 결속된 근거는 경고 한 줄 뒤 적중 없이 선택, 지금 정본·worktree 면 쓴다
+#        형식 — 빈 파일·JSON 아님·문서 둘·kind 다름·terms 가 배열 아님 → 경고 한 줄 뒤 적중 없이 계속
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT CLAUDE_PID REF_MAX_REFS REF_MAX_LINES
@@ -272,5 +277,115 @@ printf 'uuid-1' > .agent-work/.session-reviewer-z; [ "$(sid reviewer-z)" = claud
 printf 'uuid-2' > .agent-work/.session-reviewer-w.new; sid reviewer-w >/dev/null && fail "R13: 확정되지 않은 .new 세션을 ID 로 씀"
 rm -f .agent-work/.session-reviewer-*
 pass "R13. 압축 관측 — App Server: 수용된 호출 기록·원장 thread·preflight 압축 알림 지원에 결속, 그 thread·turn 완결(알림 없음) false · 압축 알림/item true · 다른 thread/turn·손상 JSON·버린 줄·미지원·reconcile·미수용·로그/원장 불일치 unknown, native 캡처 boolean 그대로·없으면 unknown, claude CLI json·codex exec unknown / session_identity 는 확정 원장의 실제 ID"
+
+# ---- R14 상한을 넘을 때의 선택 ----
+rm -f .agent-work/worker-baseline.tree
+for i in 1 2 3 4 5 6 7 8 9 10 11; do printf 'body-%s\n' "$i" > "src/f$i.ts"; done
+printf 'body-9\nuses WidgetLimit\n' > src/f9.ts
+cites=""; for i in 1 2 3 4 5 6 7 8 9 10 11; do cites="$cites \`src/f$i.ts:L1-L1\`"; done
+contract_fixture_json ref-smoke IMPL "01-a:src/f10.ts:t.sh" | jq --argjson ev "$(evidence_of "$cites")" '.approach.decisions[0].evidence = $ev
+  | .implementation.points[0].symbols = [{path:"src/f10.ts", name:"WidgetLimit", action:"MODIFY"}]' > "$TMP/contract.json" \
+  && contract_fixture_operations . "$TMP/contract.json" > .agent-work/feature-contract.json || fail "R14: 계약 준비 실패"
+relevance() { ( source "$LOADER" && reference_relevance_json "$@" ) 2> "$TMP/out.log"; }
+keys() { jq -c '[.blocks[].path | ltrimstr("src/f") | rtrimstr(".ts") | tonumber]' <<< "$1"; }
+b0="$(blocks 01-a)" && b="$(blocks 01-a '{"confirmed":[],"evidence":[]}')" || fail "R14: 관련 정보 없는 호출 실패"
+[ "$b0" = "$b" ] && [ "$(keys "$b")" = '[1,2,3,4,5,6,7,8]' ] && jq -e 'has("relevance") | not' <<< "$b" >/dev/null || fail "R14: 관련 정보가 없는데 선택이나 출력이 달라짐: $(keys "$b")"
+rel="$(relevance 01-a < /dev/null)" || fail "R14: 관련 경로 계산 실패"
+[ "$rel" = '{"confirmed":["src/f10.ts"],"evidence":[]}' ] || fail "R14: unit 의 변경 경로가 관련 경로가 아님: $rel"
+b1="$(blocks 01-a "$rel")" || fail "R14: reference_blocks_json 실패"
+[ "$(keys "$b1")" = '[1,2,3,4,5,6,7,10]' ] && jq -e '.relevance == {slots:1, promoted:1} and [.overflow[].key] == ["src/f8.ts:L1-L1","src/f9.ts:L1-L1","src/f11.ts:L1-L1"]' <<< "$b1" >/dev/null || fail "R14: 변경 경로의 블록이 상한 안에 들어오지 않음: $(jq -c 'del(.blocks[].text)' <<< "$b1")"
+t="$(render "$b1")"
+grep -qx 'body-10' <<< "$t" && ! grep -qx 'body-8' <<< "$t" && grep -qF 'src/f8.ts:L1-L1, src/f9.ts:L1-L1, src/f11.ts:L1-L1]' <<< "$t" && grep -qF 'over limit 3 · missing 0 · slots given by relevance 1. Full source' <<< "$t" \
+  && grep -qx 'body-8' "$(jq -r .archive <<< "$b1")" || fail "R14: 밀려난 블록의 표시·보관 또는 자리 수 요약이 다름: $t"
+# 근거 파일: 이 unit 의 용어에 걸린 파일만 관련이다(다른 용어의 적중은 아니다)
+bound() { jq -n --arg root "$PWD" --arg sha "$(shasum -a 256 < .agent-work/feature-contract.json | cut -d' ' -f1)" --argjson terms "$(jq -nc "$1")" \
+  '{kind:"contract-evidence", binding:{worktree:$root, contract_source:"canonical", contract_sha256:$sha, snapshot_tree:"0000000000000000000000000000000000000000"}, terms:$terms}' > .agent-work/contract-evidence.json; }
+bound '[{term:"WidgetLimit", hits:[{path:"src/f9.ts"}]}, {term:"OtherName", hits:[{path:"src/f11.ts"}]}]'
+rel="$(relevance 01-a < /dev/null)"; [ "$rel" = '{"confirmed":["src/f10.ts"],"evidence":["src/f9.ts"]}' ] && [ ! -s "$TMP/out.log" ] || fail "R14: 근거 적중이 관련 경로에 없거나 다른 용어의 적중이 섞임: $rel"
+[ "$(keys "$(blocks 01-a "$rel")")" = '[1,2,3,4,5,6,9,10]' ] || fail "R14: 근거 적중 파일의 블록이 실리지 않음"
+printf 'not json' > .agent-work/contract-evidence.json
+rel="$(relevance 01-a < /dev/null)" && [ "$rel" = '{"confirmed":["src/f10.ts"],"evidence":[]}' ] && grep -q '^\[WARN\] 계약 변경 영향 근거를 읽지 못해' "$TMP/out.log" || fail "R14: 손상된 참고 파일이 실행을 막거나 말없이 무시됨: $rel"
+mv .agent-work/contract-evidence.json "$TMP/broken-evidence.json"
+# 실패 로그: 이름이 나온 후보만, 더 긴 이름의 일부는 아니다. unit 밖 호출은 이 경로만 쓴다
+printf 'FAIL %s/src/f11.ts:3:1 expected\nsee src/f1.tsx and lib/xsrc/f9.ts\n' "$PWD" > "$TMP/fail.log"
+paths="$( ( source "$LOADER" && reference_log_paths "" "$TMP/fail.log" ) 2> "$TMP/out.log")" || fail "R14: reference_log_paths 실패"
+[ "$paths" = src/f11.ts ] || fail "R14: 실패 로그의 경로가 다름: $paths"
+[ "$(keys "$(blocks "" "$(relevance "" <<< "$paths")")")" = '[1,2,3,4,5,6,7,11]' ] || fail "R14: 실패가 가리킨 파일의 블록이 실리지 않음"
+[ "$(keys "$(blocks "" '{"confirmed":["src/"],"evidence":[]}')")" = '[1,2,3,4,5,6,7,8]' ] || fail "R14: 모두 관련이면 인용 순서대로 상한까지여야 함"
+pass "R14. 상한 초과 때 변경 경로·근거 적중·실패 로그의 블록 먼저, 표시는 인용 순서, 밀려난 블록은 상한 초과·보관 파일, 관련 정보 없으면 종전과 같음"
+
+# ---- R15 선택이 바뀐 뒤의 전달 ----
+R=.agent-work/worker-delivered.json; K=feature-worker
+dr() { ( source "$LOADER" && "$@" ) 2> "$TMP/out.log"; }
+delivery_of() { local i s='[]'; for i in $(jq -r '.blocks | keys[]' <<< "$1"); do s="$(jq -c --arg s "$(printf '%s' "$(jq -r --argjson i "$i" '.blocks[$i].text' <<< "$1")" | shasum -a 256 | cut -d' ' -f1)" '. + [$s]' <<< "$s")"; done
+  jq -c --argjson s "$s" '[.blocks | to_entries[] | {kind:"REFERENCE", key:.value.key, sha:$s[.key], text:.value.text}]' <<< "$1"; }
+jq -nc '{agent_id:"agent-1", last_accepted_label:"call-1"}' > ".agent-work/.session-$K.native.json"
+d0="$(delivery_of "$b0")"
+dr delivery_record_issue "$R" call-1 "$K" '{"base":null,"omit":[],"changed":[],"withdrawn":[]}' "$d0" && dr delivery_record_accept "$R" "$K" call-1 false 1 || fail "R15: 첫 전달 기록 실패"
+plan="$(dr delivery_record_plan "$R" "$K" 1 "$(delivery_of "$b1")")" || fail "R15: 계획 실패"
+jq -e '.base == "call-1" and ([.omit[].key] | length) == 7 and all(.omit[]; .key != "src/f10.ts:L1-L1" and .key != "src/f8.ts:L1-L1")' <<< "$plan" >/dev/null || fail "R15: 새로 고른 블록을 전달한 것으로 보거나 밀려난 블록을 생략 목록에 둠: $plan"
+omit="$(jq -c --argjson p "$plan" '[.blocks[] | . as $b | select(any($p.omit[]; .key == $b.key)) | {key, sha}]' <<< "$b1")"
+t="$(render "$b1" "$omit")"
+grep -qx 'body-10' <<< "$t" && ! grep -qx 'body-1' <<< "$t" && ! grep -q '^- src/f8.ts' <<< "$t" && grep -q '^\[OVER LIMIT.*src/f8.ts:L1-L1' <<< "$t" || fail "R15: 새 블록이 전문이 아니거나 밀려난 블록을 전달했다고 적음: $t"
+pass "R15. 선택이 바뀌면 새 블록은 전문, 그대로인 블록만 생략, 밀려난 블록은 상한 초과로만 적음"
+
+# ---- R16 차례: confirmed 가 evidence 보다 먼저 ----
+mkdir -p docs scripts tests
+for i in 1 2 3 4 5 6 7 8; do printf 'see index.js %s\n' "$i" > "docs/d$i.md"; done
+printf 'test body\n' > tests/index.test.js; printf 'script body of index.js\n' > scripts/index.js
+cites=""; for i in 1 2 3 4 5 6 7 8; do cites="$cites \`docs/d$i.md:L1-L1\`"; done
+contract_fixture_json ref-smoke IMPL "01-a:scripts/index.js:t.sh" | jq --argjson ev "$(evidence_of "$cites \`tests/index.test.js:L1-L1\` \`scripts/index.js:L1-L1\`")" '.approach.decisions[0].evidence = $ev' > "$TMP/contract.json" \
+  && contract_fixture_operations . "$TMP/contract.json" > .agent-work/feature-contract.json || fail "R16: 계약 준비 실패"
+bound '[{term:"index.js", hits:[range(1; 9) | {path:"docs/d\(.).md"}] + [{path:"scripts/index.js"}]}]'
+rel="$(relevance 01-a <<< tests/index.test.js)" || fail "R16: 관련 경로 계산 실패"
+[ "$rel" = '{"confirmed":["scripts/index.js","tests/index.test.js"],"evidence":["docs/d1.md","docs/d2.md","docs/d3.md","docs/d4.md","docs/d5.md","docs/d6.md","docs/d7.md","docs/d8.md","scripts/index.js"]}' ] || fail "R16: 차례가 다름: $rel"
+b="$(blocks 01-a "$rel")" || fail "R16: reference_blocks_json 실패"
+jq -e '[.blocks[].path] == ["docs/d1.md","docs/d2.md","docs/d3.md","docs/d4.md","docs/d5.md","docs/d6.md","tests/index.test.js","scripts/index.js"]
+  and [.overflow[].key] == ["docs/d7.md:L1-L1","docs/d8.md:L1-L1"] and .relevance == {slots:8, promoted:2}' <<< "$b" >/dev/null \
+  || fail "R16: 이름만 적은 문서가 실패 테스트·변경 파일을 밀어냄: $(jq -c '{p:[.blocks[].path], o:[.overflow[].key], relevance}' <<< "$b")"
+[ "$(jq -c '[.blocks[].path]' <<< "$(blocks 01-a '{"confirmed":[],"evidence":["docs/d8.md"]}')")" = '["docs/d1.md","docs/d2.md","docs/d3.md","docs/d4.md","docs/d5.md","docs/d6.md","docs/d7.md","docs/d8.md"]' ] \
+  && [ "$(jq -c '[.blocks[].path]' <<< "$(blocks 01-a '{"confirmed":["scripts/index.js"],"evidence":["tests/index.test.js"]}')")" = '["docs/d1.md","docs/d2.md","docs/d3.md","docs/d4.md","docs/d5.md","docs/d6.md","tests/index.test.js","scripts/index.js"]' ] \
+  || fail "R16: evidence 차례가 나머지보다 먼저가 아니거나 confirmed 다음이 아님"
+pass "R16. confirmed(호출자 경로·unit changes) → evidence(근거 적중) → 나머지 차례로 자리, 같은 차례 안과 표시는 인용 순서"
+
+# ---- R17 근거 파일 결속·형식 ----
+ev_terms='[{term:"index.js", hits:[{path:"docs/d8.md"}]}]'
+unused() { # 이름 경고-정규식 — 지금 근거 파일은 경고 한 줄 뒤 적중 없이 선택된다
+  local r; r="$(relevance 01-a < /dev/null)" || fail "$1: 근거 파일이 선택을 멈춤: $(cat "$TMP/out.log")"
+  [ "$r" = '{"confirmed":["scripts/index.js"],"evidence":[]}' ] && [ "$(wc -l < "$TMP/out.log" | tr -d ' ')" = 1 ] && grep -q "$2" "$TMP/out.log" || fail "$1: 경고 한 줄과 적중 없는 선택이 아님: $r / $(cat "$TMP/out.log")"
+}
+bound "$ev_terms"; keep="$(cat .agent-work/contract-evidence.json)"
+rel="$(relevance 01-a < /dev/null)"; [ "$rel" = '{"confirmed":["scripts/index.js"],"evidence":["docs/d8.md"]}' ] && [ ! -s "$TMP/out.log" ] || fail "R17: 지금 정본·worktree 에 결속된 근거를 쓰지 않음: $rel / $(cat "$TMP/out.log")"
+jq '.binding.contract_sha256 = "0000"' <<< "$keep" > .agent-work/contract-evidence.json; unused "R17/다른 정본" '^\[WARN\] 계약 변경 영향 근거가 지금 계약에 결속되지 않아 .*contract_sha256 "0000"'
+jq '.binding.contract_source = "draft"' <<< "$keep" > .agent-work/contract-evidence.json; unused "R17/초안" '^\[WARN\] .*결속되지 않아 .*contract_source "draft"'
+jq '.binding.worktree = "/elsewhere"' <<< "$keep" > .agent-work/contract-evidence.json; unused "R17/다른 worktree" '^\[WARN\] .*결속되지 않아 .*worktree "/elsewhere"'
+jq '.binding.snapshot_tree = "1111111111111111111111111111111111111111"' <<< "$keep" > .agent-work/contract-evidence.json
+rel="$(relevance 01-a < /dev/null)"; [ "$rel" = '{"confirmed":["scripts/index.js"],"evidence":["docs/d8.md"]}' ] && [ ! -s "$TMP/out.log" ] || fail "R17: 작업 트리 스냅샷만 다른 근거를 버림(워커 편집마다 바뀐다): $rel"
+: > .agent-work/contract-evidence.json; unused "R17/빈 파일" '^\[WARN\] 계약 변경 영향 근거를 읽지 못해 .*형식이 아님'
+printf '{"kind":' > .agent-work/contract-evidence.json; unused "R17/JSON 아님" '^\[WARN\] 계약 변경 영향 근거를 읽지 못해 .*JSON 이 아님'
+printf '%s\n%s\n' "$keep" "$keep" > .agent-work/contract-evidence.json; unused "R17/문서 둘" '^\[WARN\] 계약 변경 영향 근거를 읽지 못해 .*형식이 아님'
+jq '.kind = "contract-plan"' <<< "$keep" > .agent-work/contract-evidence.json; unused "R17/kind 다름" '^\[WARN\] 계약 변경 영향 근거를 읽지 못해 .*형식이 아님'
+jq '.terms = {}' <<< "$keep" > .agent-work/contract-evidence.json; unused "R17/terms 배열 아님" '^\[WARN\] 계약 변경 영향 근거를 읽지 못해 .*형식이 아님'
+mv .agent-work/contract-evidence.json "$TMP/r17-evidence.json"
+pass "R17. 다른 정본 sha·draft·다른 worktree 결속과 빈·깨진·문서 둘·kind 다름·terms 비배열 근거 → 경고 한 줄 뒤 적중 없이 선택, 지금 결속이면 사용(snapshot_tree 는 대조하지 않음)"
+
+# ---- R18 근거 적중은 지금 파일에 그 용어가 아직 있을 때만 ----
+for i in 1 2 3 4 5 6 7 8; do printf 'doc %s\n' "$i" > "docs/d$i.md"; done
+printf 'see index.js 9\n' > docs/d9.md
+cites=""; for i in 1 2 3 4 5 6 7 8 9; do cites="$cites \`docs/d$i.md:L1-L1\`"; done
+contract_fixture_json ref-smoke IMPL "01-a:scripts/index.js:t.sh" | jq --argjson ev "$(evidence_of "$cites \`scripts/index.js:L1-L1\`")" '.approach.decisions[0].evidence = $ev' > "$TMP/contract.json" \
+  && contract_fixture_operations . "$TMP/contract.json" > .agent-work/feature-contract.json || fail "R18: 계약 준비 실패"
+picked() { local r; r="$(relevance 01-a < /dev/null)" || fail "R18: 관련 경로 계산 실패"; [ ! -s "$TMP/out.log" ] || fail "R18: 낡은 적중에 경고가 남음: $(cat "$TMP/out.log")"
+  jq -c '{e: .evidence, p: [.blocks[].path | ltrimstr("docs/")], o: [.overflow[].key | sub("\\.md:L1-L1$"; "") | ltrimstr("docs/")]}' <<< "$(blocks 01-a "$r" | jq --argjson r "$r" '. + {evidence: $r.evidence}')"; }
+bound '[{term:"index.js", hits:[{path:"docs/d9.md"}]}]'
+[ "$(picked)" = '{"e":["docs/d9.md"],"p":["d1.md","d2.md","d3.md","d4.md","d5.md","d6.md","d9.md","scripts/index.js"],"o":["d7","d8"]}' ] || fail "R18: 용어가 그대로인 적중이 evidence 가 아님: $(picked)"
+printf 'doc 9\n' > docs/d9.md; printf 'see index.js 8\n' > docs/d8.md
+[ "$(picked)" = '{"e":[],"p":["d1.md","d2.md","d3.md","d4.md","d5.md","d6.md","d7.md","scripts/index.js"],"o":["d8","d9"]}' ] || fail "R18: 용어가 빠진 d9 가 낡은 근거로 자리를 받거나 근거에 없는 d8 이 올라감: $(picked)"
+bound '[{term:"index.js", hits:[{path:"docs/d8.md"}]}]'
+[ "$(picked)" = '{"e":["docs/d8.md"],"p":["d1.md","d2.md","d3.md","d4.md","d5.md","d6.md","d8.md","scripts/index.js"],"o":["d7","d9"]}' ] || fail "R18: 다시 만든 근거의 d8 이 자리를 받지 않음: $(picked)"
+mv docs/d8.md "$TMP/d8.md"
+rel="$(relevance 01-a < /dev/null)"; [ "$rel" = '{"confirmed":["scripts/index.js"],"evidence":[]}' ] && [ ! -s "$TMP/out.log" ] || fail "R18: 없어진 적중 파일이 evidence 에 남음: $rel / $(cat "$TMP/out.log")"
+mv "$TMP/d8.md" docs/d8.md; mv .agent-work/contract-evidence.json "$TMP/r18-evidence.json"
+pass "R18. 근거에 적힌 적중 중 지금 파일에 그 용어가 아직 있는 것만 evidence(옮겨 간 언급·없어진 파일은 빠지고, 근거에 없던 새 언급은 올라가지 않음), 근거를 다시 만들면 새 적중이 자리를 받음"
 
 echo "[SMOKE] 전부 통과"

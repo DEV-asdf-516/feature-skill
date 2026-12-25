@@ -19,6 +19,7 @@
 | `run-state.json` / `worker-result.json` | 러너 상태(재개 힌트) / 워커 결과 JSON(`DONE`/`UNDECIDED`, `undecided`, `delegated_choices`, `tests`: 모든 unit 완료 후 unit 결과를 합친 것) |
 | `worker-baseline.tree` | 워커 진입 직전 작업 트리의 git tree SHA. 리뷰 diff 와 `new_file_roots` 소유권 판정의 시점 기준선(변경 소유권 증거가 아니며 원복 근거로 쓰지 않는다) |
 | `contract-plan.json` | 구현 계약을 쓰는 오케스트레이터용 계획: 실제 검사, 정책 경로, 역할 권한(안내일 뿐 판정이 아니다) |
+| `contract-evidence.json` | 계약이 바꾸는 경로·이름·문구를 적은 기존 테스트·검사·고정값 파일의 검색 결과(참고 정보일 뿐 판정이 아니다). 작성자가 더하는 검색어는 선택 파일 `contract-evidence.terms` |
 | `contract-preflight/` | 프로젝트 계약 preflight 실행 기록(설정했을 때만, 형식은 `fast-check/` 와 같고 결과 `items` 가 붙는다) |
 | `decisions.jsonl` | append-only 원장: USER_DECISION(`--record-decision` 또는 오케스트레이터) + DISPOSITION(러너가 붙인 디자이너·수정자 처분) |
 | `user-escalation-resume-<target>.json` | design/impl 합의 에스컬레이션의 사용자 수리 체크포인트: 사유·마지막 리뷰(경로+해시)·blocker 사본·발생 시점 지문·답 줄·수리 지문, `WAITING_USER` → `USER_RESOLVED`(검증자 PASS 아님) / `SUPERSEDED` |
