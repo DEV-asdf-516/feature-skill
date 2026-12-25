@@ -5,7 +5,6 @@ lines	tests/smoke-codex-app-server.sh	1837
 lines	tests/smoke-contract-change.sh	1150
 lines	tests/smoke-native-bridge.sh	1659
 lines	tests/smoke-native-continuation.sh	1196
-lines	tests/smoke-run-smokes.sh	1148
 lines	tests/smoke-verification-gates.sh	1279
 time	tests/install-smoke.sh
 time	tests/smoke-codex-app-server.sh
