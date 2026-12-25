@@ -24,7 +24,7 @@ source "$PROJECT_SRC/tests/contract-fixture.sh"
 git -C "$PROJECT_SRC" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || fail "기준 커밋 $BASE_COMMIT 이 이 저장소에 없다 — 수정 전 실패를 입증할 수 없다"
 cp -R "$PROJECT_SRC/.claude/skills/feature" "$TMP/skills/current" && config_fixture_reset "$TMP/skills/current/config.sh" || fail "현재 스킬 복사 실패"
 mkdir -p "$TMP/base-tree" && git -C "$PROJECT_SRC" archive "$BASE_COMMIT" .claude/skills/feature | tar -xf - -C "$TMP/base-tree" \
-  && mv "$TMP/base-tree/.claude/skills/feature" "$TMP/skills/baseline" || fail "기준 런타임 조립 실패"
+  && mv "$TMP/base-tree/.claude/skills/feature" "$TMP/skills/baseline" && runtime_fixture_align_review_contract "$TMP/skills/baseline" || fail "기준 런타임 조립 실패"
 for rt in current baseline; do
   rm -rf "$TMP/skills/$rt/bin" && cp -R "$FEATURE_SMOKE_RUNTIME_DIR" "$TMP/skills/$rt/bin" || fail "$rt: Rust 런타임 복사 실패"
   config_fixture_reset "$TMP/skills/$rt/config.sh"
@@ -33,11 +33,7 @@ for rt in current baseline; do
 done
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 mkdir -p "$TMP/repo/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$TMP/repo/.codex/hooks/worker_guard.sh" && chmod +x "$TMP/repo/.codex/hooks/worker_guard.sh"
-use_runtime() { # 런타임 — 목 검증자·리뷰어가 답에 적는 계약 버전도 그 런타임의 값으로 맞춘다
-  rm -rf "$TMP/repo/.claude/skills/feature" && cp -R "$TMP/skills/$1" "$TMP/repo/.claude/skills/feature" || fail "$1 런타임 설치 실패"
-  MOCK_VC="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$TMP/skills/$1/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
-  MOCK_RC="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$TMP/skills/$1/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
-}
+use_runtime() { rm -rf "$TMP/repo/.claude/skills/feature" && cp -R "$TMP/skills/$1" "$TMP/repo/.claude/skills/feature" || fail "$1 런타임 설치 실패"; }
 
 cd "$TMP/repo" || exit 1
 git init -q -b main

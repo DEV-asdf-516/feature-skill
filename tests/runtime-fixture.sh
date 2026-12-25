@@ -33,3 +33,18 @@ reference_js_verify() {
     [ "$blob" = "$sha" ] || { echo "기준 JS $path 의 SHA256SUMS 항목이 e596faf 의 git blob 과 다르다" >&2; return 1; }
   done < "$dir/SHA256SUMS"
 }
+
+# 기준 커밋에서 꺼낸 스킬 사본의 검증·리뷰 계약 버전을 현재 스킬의 값으로 맞춘다.
+# 두 런타임이 같은 피처를 번갈아 실행하는 스모크는 그 사이에 합의·리뷰 체크포인트가 유효하게 남아야 비교가 성립한다 — 버전이 다르면 기준 런타임이 합의부터 다시 돌려 비교할 정지에 닿지 못한다.
+# 사용: runtime_fixture_align_review_contract <기준 스킬 디렉터리> — 통과 0, 실패 1
+runtime_fixture_align_review_contract() {
+  local dir="$1" current="$_runtime_fixture_root/.claude/skills/feature" pair name schema version
+  for pair in VALIDATOR_CONTRACT_VERSION:spec-review REVIEWER_CONTRACT_VERSION:impl-review; do
+    name="${pair%%:*}"; schema="$dir/schemas/${pair##*:}.schema.json"
+    version="$(sed -n "s/^$name=\([0-9][0-9]*\).*/\1/p" "$current/scripts/lib/runtime.sh")"
+    [ -n "$version" ] && grep -q "^$name=[0-9]" "$dir/scripts/lib/runtime.sh" || { echo "[runtime-fixture] $name 을 읽지 못했다" >&2; return 1; }
+    awk -v name="$name" -v version="$version" '{ if (index($0, name "=") == 1) sub(/=[0-9]+/, "=" version); print }' "$dir/scripts/lib/runtime.sh" > "$dir/scripts/lib/runtime.sh.aligned" \
+      && mv "$dir/scripts/lib/runtime.sh.aligned" "$dir/scripts/lib/runtime.sh" \
+      && jq --argjson v "$version" '.properties.schema_version.enum = [$v]' "$schema" > "$schema.aligned" && mv "$schema.aligned" "$schema" || return 1
+  done
+}

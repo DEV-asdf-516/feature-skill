@@ -67,7 +67,7 @@ chmod +x "$TMP/bin/claude" "$TMP/bin/codex"
 git -C "$PROJECT_SRC" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || fail "기준 커밋 $BASE_COMMIT 이 이 저장소에 없다 — 수정 전 실패를 입증할 수 없다"
 manage() { (shared_layout_manage "$@"); }
 SOURCE="$TMP/source"
-mkdir -p "$SOURCE" && (set -o pipefail; git -C "$PROJECT_SRC" archive "$BASE_COMMIT" .claude .codex feature-live install.sh | tar -xf - -C "$SOURCE") && config_fixture_reset "$SOURCE/.claude/skills/feature/config.sh" \
+mkdir -p "$SOURCE" && (set -o pipefail; git -C "$PROJECT_SRC" archive "$BASE_COMMIT" .claude .codex feature-live install.sh | tar -xf - -C "$SOURCE") && runtime_fixture_align_review_contract "$SOURCE/.claude/skills/feature" && config_fixture_reset "$SOURCE/.claude/skills/feature/config.sh" \
   && git init -q -b main "$SOURCE" && _shared_layout_commit "$SOURCE" old "2026-01-01T00:00:00+00:00" \
   && shared_layout_source "$SOURCE" && _shared_layout_commit "$SOURCE" new "2026-01-02T00:00:00+00:00" || fail "소스 저장소 준비 실패"
 for ref in new old; do

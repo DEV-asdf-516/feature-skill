@@ -336,7 +336,7 @@ printf 'test body\n' > tests/index.test.js; printf 'script body of index.js\n' >
 cites=""; for i in 1 2 3 4 5 6 7 8; do cites="$cites \`docs/d$i.md:L1-L1\`"; done
 contract_fixture_json ref-smoke IMPL "01-a:scripts/index.js:t.sh" | jq --argjson ev "$(evidence_of "$cites \`tests/index.test.js:L1-L1\` \`scripts/index.js:L1-L1\`")" '.approach.decisions[0].evidence = $ev' > "$TMP/contract.json" \
   && contract_fixture_operations . "$TMP/contract.json" > .agent-work/feature-contract.json || fail "R16: 계약 준비 실패"
-bound '[{term:"index.js", hits:[range(1; 9) | {path:"docs/d\(.).md"}] + [{path:"scripts/index.js"}]}]'
+bound '[{term:"index.js", hits:([range(1; 9) | {path:"docs/d\(.).md"}] + [{path:"scripts/index.js"}])}]'
 rel="$(relevance 01-a <<< tests/index.test.js)" || fail "R16: 관련 경로 계산 실패"
 [ "$rel" = '{"confirmed":["scripts/index.js","tests/index.test.js"],"evidence":["docs/d1.md","docs/d2.md","docs/d3.md","docs/d4.md","docs/d5.md","docs/d6.md","docs/d7.md","docs/d8.md","scripts/index.js"]}' ] || fail "R16: 차례가 다름: $rel"
 b="$(blocks 01-a "$rel")" || fail "R16: reference_blocks_json 실패"
