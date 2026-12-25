@@ -2,7 +2,7 @@
 # =============================================================
 # native Agent 워커 스모크 — E2·N(세션 교체 판단) (모델 호출 0회). 사례 설명·공용 fixture 는 tests/native-worker-common.sh.
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
-# smoke-shards: e2 | n | c14
+# smoke-shards: e2 | n | n-recheck | n-final | c14
 # =============================================================
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/case-select.sh"   # 공용 준비가 작업 디렉터리를 옮기기 전에 읽는다
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native-worker-common.sh" || exit 1
@@ -195,6 +195,8 @@ n_row 01-intake | jq -e '.input_effective >= 1500 and .context_peak == 1000' >/d
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
 pass "N-누적. 요청별 컨텍스트는 T 미만·누적만 T 이상 → 유지"
 
+smoke_case_done n; fi
+if smoke_case n-recheck || smoke_case n-final; then
 # 경계 재평가 사례의 공통 준비: unit 01 을 상한 꺼짐으로 마쳐(850000 < T, 유지) unit 02 요청이 나온 뒤 그 요청을 치운다. 상한은 기본값(400000)으로 돌아오므로 다음 실행에서 재평가가 교체 조건을 충족한다.
 # n_tree = unit 01 의 완료 tree(저널 기록), N_LEDGER = 현재 native 원장
 N_LEDGER=.agent-work/.session-feature-worker.native.json
@@ -219,6 +221,8 @@ n_untouched() { # 사례 — 원장·저널이 스냅샷과 같고 은퇴 원장
     && [ ! -e "$N_LEDGER.gen1" ] && [ ! -e .agent-work/worker-handoff.json ] && [ "$(req_count)" = "$n" ] && [ ! -e "$ND/pending.json" ] \
     || fail "$1: 원장·저널이 바뀌었거나 은퇴 원장·handoff·새 요청이 생김 (요청 $(req_count)개)"
 }
+fi
+if smoke_case n-recheck; then
 
 # (경계 재평가 — 저널 일치) 그대로 재실행 → unit 02 시작 전에 unit 01 의 증거로 교체. 이어서 그 NEW 요청을 치우고 두 번 더 실행해도 다시 교체하지 않는다
 n_recheck_setup "N-재평가"
@@ -330,6 +334,8 @@ done
 grep -qF 'native 세션 원장이 깨졌거나 key/role 이 다름' "$TMP/run.log" || fail "N-재평가-원장: 형식 불일치 사유가 요청 발행과 같은 검사의 문구가 아님"
 pass "N-재평가-원장. 원장 project_root·agent 정의 해시·형식 버전 불일치 + 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음"
 
+smoke_case_done n-recheck; fi
+if smoke_case n-final; then
 # (정상 완료 경계 — 원장 상세 불일치) unit 02 를 같은 Agent 로 850000 까지 쓰고, 그 결과를 받는 재실행 pass 의 targeted test 가 원장 project_root 를 바꾼다
 # (테스트 픽스처 — 수용과 완료 사이의 원장 변조. 자연 흐름에서는 수용 검사가 막는다) → 완료 경계의 교체가 원장을 은퇴시키기 전에 WORKER_SESSION_MISMATCH.
 # 원장(변조된 그대로)·저널 세대·handoff 불변, unit 03 요청 없음. 저널의 완료 기록(last_completed_*)은 교체 판단 전에 쓰이므로 비교에서 뺀다.
@@ -417,7 +423,7 @@ jq -e '.version == 4 and ([.worker_sessions.generations[] | [.generation, .invoc
   and (.worker_sessions.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"])' .agent-work/post-run-report.json >/dev/null \
   || fail "N-보고서: worker_sessions 의 세대별 지표·교체 기록이 맞지 않음: $(jq -c '.worker_sessions' .agent-work/post-run-report.json)"
 pass "N-보고서. 교체가 있는 DONE → post-run-report worker_sessions 에 세대 1·2(호출 1·2건), 세대 1 peak 850000, rotations 1건"
-smoke_case_done n; fi
+smoke_case_done n-final; fi
 
 if smoke_case c14; then
 # ================= C14. 비용 기반 교체(WORKER_SESSION_ROTATE_POLICY=cost) =================

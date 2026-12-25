@@ -38,7 +38,7 @@
 #   D2. 앞 unit(02) 이 무효화됐는데 뒤 unit(03) 완료 체크포인트가 있으면 UNIT_CHECKPOINT_CHAIN_STALE (워커 0회, 원복 없음);
 #       사용자가 02 의 before.tree 로 되돌리고 03 체크포인트를 치우면 02→03 순서로 다시 돈다
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
-# smoke-shards: units | fix | session
+# smoke-shards: units | fix | session | session-codex
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -682,6 +682,9 @@ rm -f "$MOCK_STATE/stream-ctx"
 sed -i.bak 's|^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*|WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}"|' "$CFG" && rm -f "$CFG.bak"
 pass "R2: claude stream-json 실측 context_last_turn 우선(창 크기 없음→고정 임계치 7<10 유지·7≥5 교체, 창 크기 있음→비율 0.7 유지·0.8 교체), stream 원본 보존·result 추출"
 
+smoke_case_done session; fi
+
+if smoke_case session-codex; then
 # ===== 사례 Y: codex 워커도 Feature 당 세션 1개 — thread_id 는 원장에만, 저널은 session_bound 만 (불변식 fail-closed) =====
 reset_tree
 sed -i.bak 's/^WORKER_CLI=.*/WORKER_CLI="codex"/' "$CFG" && rm -f "$CFG.bak"
@@ -838,6 +841,6 @@ grep -q '"tampered-after-snapshot"' "$MOCK_STATE/ctx-worker-03.txt" && grep -q '
   || fail "P-6: unit 03 프롬프트가 문맥 전문이 아님: $(cat "$MOCK_STATE/ctx-worker-03.txt")"
 grep -q '워커 규칙 전달 (unit 03-reassign) \[worker\]: full — ' "$TMP/run.log" || fail "P-6: 규칙 전달 로그가 전문(claude CLI 압축 unknown)이 아님"
 pass "P-6: 완료 unit 의 context-updates 가 바뀐 뒤 다음 unit 은 재구성된 문맥 전문(claude CLI — 수용 기록 없음), 규칙 전문"
-smoke_case_done session; fi
+smoke_case_done session-codex; fi
 
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"

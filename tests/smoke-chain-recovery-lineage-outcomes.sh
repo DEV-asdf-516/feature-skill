@@ -6,10 +6,10 @@
 #   text     TST-005. 문구 무영향 확정 경로의 결과별 판정 기록
 # TST-016 은 outcomes·text 의 정지마다 --contract-impact --json 을 함께 본다.
 # =============================================================
-# smoke-shards: unsafe | outcomes | outcomes-stops | outcomes-dead | text
+# smoke-shards: unsafe-base | unsafe | outcomes | outcomes-stops | outcomes-dead | text
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-lineage-fixture.sh"
 
-if smoke_case unsafe; then
+if smoke_case unsafe-base || smoke_case unsafe; then
 # ===== TST-004 =====
 object_file() { printf '.git/objects/%s/%s' "${1:0:2}" "${1:2}"; }
 unsafe() { # 이름 기대-사유 [reason [검증 전]] — 지금 상태에서 한 번 돌린다
@@ -20,10 +20,14 @@ unsafe() { # 이름 기대-사유 [reason [검증 전]] — 지금 상태에서 
   [ "$(authority)" = "$before" ] || { diff <(printf '%s\n' "$before") <(authority) >&2; fail "TST-004 $1: 권위 기록이 바뀜"; }
   [ -z "${4:-}" ] || { [ "$(under_recovery)" = "$listing" ] && [ "$(recovery .unit)" = null ]; } || fail "TST-004 $1: 세대 검증 전에 recovery/ 를 씀"
 }
+fi
+if smoke_case unsafe-base; then
 chain_feature baseline
 mv "$(object_file "$(jq -r .tree "$AW/units/02-make/done-tree.json")")" "$TMP/lost-object"; run
 [ "$(calls 'worker 02-make')" = 1 ] || fail "TST-004 기준: 유실된 DONE tree 가 워커 재실행으로 가지 않음($RC·$(reason)): $(paste -sd'|' "$MOCK_LOG")"
 pass "TST-004 기준 런타임: 유실된 DONE tree 를 재실행으로 낮춰 워커를 부름"
+smoke_case_done unsafe-base; fi
+if smoke_case unsafe; then
 restore blank; chain_feature; hold_at 02-make; keep at02
 mv "$(object_file "$(jq -r .tree "$AW/units/02-make/done-tree.json")")" "$TMP/lost-object-2"; unsafe "유실 객체" EVIDENCE_OBJECT_MISSING
 [ "$(recovery .generation)" = "$KID" ] && [ "$(recovery .unit)" = 02-make ] && [ "$(jq -c . "$DIR/results/02-make/verdict.json")" = "$(recovery .)" ] || fail "TST-004 유실 객체: 판정 기록과 결과가 다름"

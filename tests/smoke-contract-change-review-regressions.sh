@@ -6,7 +6,7 @@
 # 공유 상태가 필요한 절은 같은 묶음에서 실행한다: P22는 P21의 피처를 이어 쓴다.
 # 공용 준비: tests/contract-change-fixture.sh. 게이트의 기본 흐름은 tests/smoke-contract-change.sh 에 있다.
 # =============================================================
-# smoke-shards: recovery | designer
+# smoke-shards: recovery | designer | designer-late
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/contract-change-fixture.sh"
 
 if smoke_case recovery; then
@@ -250,6 +250,9 @@ grep -q '다음(지금 상태 기준): 옵션 없는 일반 실행은 impl 합�
   || { tail -20 "$TMP/run.log" >&2; fail "W2: 적용 뒤 일반 실행이 계획대로(impl 재합의 → unit 02 재실행 → DONE) 가지 않음 ($rc/$(reason) / $(calls))"; }
 pass "W2(P1-1): WORKER_PENDING 위 변경 승인 → 계획이 gap 닫기(SUPERSEDE_DOC_GAP)를 보이고, 적용 뒤 재실행이 계획대로 진행(DOC_GAP_SCOPE_EXCEEDED 없음, unit 01 완료 유지)"
 
+smoke_case_done designer; fi
+
+if smoke_case designer-late; then
 # ----- V11. 닫은 DOC_GAP 이 예약한 impl 재합의 + 그 자체로는 재합의가 없는 변경 → 계획·적용 결과·미리 보기가 실제 다음 실행과 같다 -----
 use f14
 expect "f14 준비" 3 DESIGN_MISSING
@@ -337,6 +340,6 @@ printf '(.approach.decisions[] | select(.id == "%s") | .contract) |= . + " Refin
 ! grep -q 'DESIGNER_CANDIDATE_APPROVAL_REQUIRED' "$TMP/run.log" && jq -e --arg d "$DEC2" '.approach.decisions[] | select(.id == $d) | .contract | endswith("Refine relocked.")' "$AW/feature-contract.json" >/dev/null \
   || { tail -20 "$TMP/run.log" >&2; fail "D6: 승인된 unit 02 만 다듬은 candidate 가 추가 승인 없이 수용되지 않음 ($(calls))"; }
 pass "D6(P1-3): lock 재확정 적용 뒤 새 lock 전에도 디자이너 candidate 의 unit 01 무효화를 멈추고 초안 계획에 보이며, 승인된 unit 02 만 다듬으면 그대로 수용"
-smoke_case_done designer; fi
+smoke_case_done designer-late; fi
 
 echo "[SMOKE PASS] smoke-contract-change-review-regressions 전체 통과"

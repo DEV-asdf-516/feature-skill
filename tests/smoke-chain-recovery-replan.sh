@@ -6,12 +6,14 @@
 #   stale     TST-009. 다른 ID·바뀐 소스/index/계약·동시 실행
 #   holds     TST-010·011. 취소와 같은 계획 재개, 미완료 작업의 보류, RECOVERY_ACTIVE, 미기록 검사
 # =============================================================
-# smoke-shards: preserve | late | stale | holds
+# smoke-shards: preserve-base | preserve | late-base | late | stale | holds
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-replan-fixture.sh"
 
-if smoke_case preserve; then
+if smoke_case preserve-base; then
 feature baseline; preserve_failure; baseline_replan "TST-008 보존"
 pass "TST-008 기준 런타임: 보존 unit 의 마지막 실패는 계획·명령 없는 replan 과 같은 정지의 반복"
+smoke_case_done preserve-base; fi
+if smoke_case preserve; then
 restore blank; feature; preserve_failure; preview "TST-008 보존"
 jq -e '.chain_recovery.replan | [.units[] | [.id, .action, .effect, .reason]] == [["01-keep","rerun","call-worker","TARGETED_TEST_FAILED"],["02-core","revalidate","recheck","EARLIER_UNIT_CHANGES"],
     ["03-func","revalidate","recheck","EARLIER_UNIT_CHANGES"],["04-next","revalidate","recheck","EARLIER_UNIT_CHANGES"],["05-open","revalidate","recheck","EARLIER_UNIT_CHANGES"]]
@@ -31,9 +33,11 @@ restore approved; first="$id"; printf '%s\n' "$first" > "$RTOKEN"; echo '{"upser
 pass "TST-008: version 2 계획의 revalidate unit 은 검사 전 거부(CONTEXT_CHANGED)에도 승인한 워커를 쓴다"
 smoke_case_done preserve; fi
 
-if smoke_case late; then
+if smoke_case late-base; then
 feature baseline; exhausted; baseline_replan "TST-008 소진"
 pass "TST-008 기준 런타임: 소진된 마지막 수리도 계획·명령 없는 replan"
+smoke_case_done late-base; fi
+if smoke_case late; then
 restore blank; feature; exhausted; preview "TST-008 소진"; keep exhausted
 jq -e '.chain_recovery.replan | [.units[] | [.id, .action, .final_repair]] == [["01-keep","preserve",0],["02-core","preserve",0],["03-func","rerun",0],["04-next","revalidate",0],["05-open","revalidate",1]]
   and .plan.carried["03-func"].late_repairs == 1 and .plan.grants["03-func"] == {worker_calls:2, final_repair:0}' <<< "$Q" >/dev/null || fail "TST-008 소진 계획: $Q"

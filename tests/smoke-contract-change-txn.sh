@@ -9,7 +9,7 @@
 #   판정은 구현의 대조 방식을 따라 하지 않는다: 기록 파일은 줄·객체 단위로 온전한지 보고(grep 으로 ID 만 찾지 않는다), 기록의 MISSING 은 그 경로에 파일이 없다는 뜻으로 본다.
 #   러너가 각 트랜잭션을 별도 묶음으로 돌린다. 직접 호출의 ONLY 필터도 유지한다.
 #   행렬은 픽스처 목록(적용 완료는 중단 지점까지)을 나눠 묶음 둘이나 셋으로 돈다(-a·-b·-c) — 한 묶음의 CPU 시간을 한도 안에 두려는 것이고 칸의 합집합은 그대로다.
-# smoke-shards: hold-a | hold-b | restore-a | restore-b | restore-c | apply-a | apply-b | apply-c | rollback-a | rollback-b | ledger-lf
+# smoke-shards: hold-a | hold-b | restore-a | restore-b | restore-c | apply-a | apply-b | apply-c | rollback-a | rollback-b | rollback-c | ledger-lf
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -508,11 +508,11 @@ done_rollback() {
 }
 RB_MUTS="none txn:trail snapdraft:new request:bogus request:orphan request:trail pointer:trail io:mv:contract-draft io:mv:txn-input pointer:del request:held request:del snapdraft:del snapbase:del draft:del draft:tamper draft:new inpbase:del canonical:tamper state:ledger journal:del journal:tamper
   refault:after-rollback-request refault:after-rollback-draft refault:after-rollback-input io:final"
-if parts_wanted rollback; then
+if parts_wanted rollback 3; then
   CELLS=0; STOPS=0
   for s in full nobase decisions noreq swapped; do mk_txn rb "$s"; done
   START=contract_change_recover; RECOVER=contract_change_recover; TARGET=target_rollback
-  matrix rollback "$(parts rollback "rb-full rb-nobase rb-decisions" "rb-noreq rb-swapped")" "start after-rollback-request after-rollback-draft after-rollback-input" "$RB_MUTS"
+  matrix rollback "$(parts rollback "rb-full rb-nobase" "rb-decisions rb-noreq" "rb-swapped")" "start after-rollback-request after-rollback-draft after-rollback-input" "$RB_MUTS"
   pass "되돌림: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 적용 전 정본·ledger·요청·초안과 기준 sha 가 일관되고, 남겼으면 멈춤이고 되돌리면 마친다(이중 중단 포함)"
   for chg in 'del(.request_id, .request_path)' '.request_id = null | .request_path = null' '.request_path += ".copy"' 'del(.input_dir)' '.relock = true'; do
     marker_case rb-full rollback "$chg"

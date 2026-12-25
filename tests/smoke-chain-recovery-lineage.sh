@@ -8,7 +8,7 @@
 #   records  TST-002·017. 수용 기록이 없는 계보 → LINEAGE_UNPROVEN(패치는 역적용되는 상태), 기준은 역적용만으로 재사용
 #   removal  TST-003. 경로 삭제·계약 REMOVE·의존/문맥 변경·실패하는 테스트와 [RECOVERY LATER CHANGES]
 # =============================================================
-# smoke-shards: chain | matrix | records | removal
+# smoke-shards: chain | chain-check | matrix-base | matrix | records | removal
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-lineage-fixture.sh"
 
 if smoke_case chain; then
@@ -37,6 +37,9 @@ pass "TST-001·006: 02 의 테스트가 실패하면 같은 계획 안에서 워
 restore active; reseal units/03-edit/done.json; run
 [ "$(calls 'worker 02-make')" = 1 ] && [ "$(calls 'worker 01-core')" = 1 ] && [ "$(verdict 02-make)" = "RERUN_REQUIRED LINEAGE_UNPROVEN false null" ] || fail "TST-001 이력 없음: $(verdict 02-make) / $(paste -sd'|' "$MOCK_LOG")"
 pass "TST-001: 뒤 unit 의 수용 기록이 없으면 검사 없이 LINEAGE_UNPROVEN → 워커 1회"
+smoke_case_done chain; fi
+
+if smoke_case chain-check; then
 # ===== TST-019 단위 검사를 설정한 TST-001 =====
 # 정상 완료에서도 단위 검사가 돌므로 실행 기록은 복구 실행 직전에 비우고 그 뒤 것만 센다
 UNIT_CHECK_LOG="$TMP/unit-check.log"
@@ -73,9 +76,9 @@ names_check "$(ls "$DIR"/results/02-make/final-provisional-*/revalidate.json)" "
   || fail "TST-019: 판정 근거가 영수증과 테스트 로그가 아님: $(jq -c .evidence "$DIR/results/02-make/verdict.json")"
 pass "TST-019: 단위 검사를 설정하면 02 의 재검증 PASS 영수증이 그 실행의 PASS 단위 검사 기록과 테스트 로그를 가리킨다"
 for rt in current baseline; do config_fixture_set "$TMP/skills/$rt/config.sh" UNIT_CHECK_CMD ""; done
-smoke_case_done chain; fi
+smoke_case_done chain-check; fi
 
-if smoke_case matrix; then
+if smoke_case matrix-base || smoke_case matrix; then
 # ===== TST-002 변경 종류 =====
 lines() { seq 1 9 | sed 's/^/line /'; }
 echo "base a" > src/a.txt; echo "base open" > src/open.txt
@@ -107,12 +110,16 @@ use_runtime current
 begin . 01-core:src/a.txt:- 02-made:src/made/:- 03-hunk:src/hunk.txt:- 04-near:src/near.txt:- 05-share:src/share.txt:- 06-ren:src/ren/:- 07-again:src/again.txt:- \
   08-mode:src/mode.sh:- 09-bin:src/bin.dat:- "10-later:$LATER:-" "11-last:src/made/m.txt,src/share.txt,src/again.txt:-" 12-open:src/open.txt:-
 replan "$CHANGE_01"; activate
+fi
+if smoke_case matrix-base; then
 # 같은 fixture 를 unit 마다 그 직전 상태에서 기준 런타임으로 한 번 더 돌린다 — 되돌려지지도 병합되지도 않는 변경은 전부 검사 없이 멈춘다
 for u in 02-made 03-hunk 04-near 05-share 06-ren 07-again 09-bin; do
   ! reverse_applies "$u" 2>/dev/null || fail "TST-002 전제: $u 의 패치가 역적용된다"
   hold_at "$u"; keep before; baseline_stops "TST-002 $u" "$u"; restore before
 done
 pass "TST-002 기준 런타임: 역적용·병합이 안 되는 뒤 변경 일곱 종류가 모두 검사 전에 정지"
+smoke_case_done matrix-base; fi
+if smoke_case matrix; then
 run
 [ "$RC" = 0 ] || fail "TST-002: 복구가 끝나지 않음($RC·$(reason))"
 for u in 02-made 03-hunk 04-near 05-share 07-again 08-mode 09-bin 10-later 11-last; do
