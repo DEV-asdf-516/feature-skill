@@ -54,7 +54,7 @@ bash tests/run-smokes.sh --strict-selectors --plan tests/smoke-contract-change.s
 
 ### 컨벤션 린트
 
-[conventions.md](../conventions.md)의 줄 수 한도와 작업 시간 한도는 `tests/lint-conventions.sh` 가 검사한다. 실행기는 스모크를 띄우기 전에 줄 수를, `run.json` 을 쓴 뒤에 작업 시간을 본다.
+[conventions.md](../conventions.md)의 줄 수 한도와 작업 시간 한도는 `tests/lint-conventions.sh` 가 검사한다. 실행기는 스모크를 띄우기 전에 줄 수를, `run.json` 을 쓴 뒤에 작업 시간을 본다. 작업 시간은 작업별 CPU 시간(`user_cpu_sec` + `sys_cpu_sec`)이다. 벽시계 시간은 같은 스모크가 장비 부하에 따라 몇 배씩 달라져서 쓰지 않는다.
 
 - 줄 수 위반이 있으면 스모크를 시작하지 않고 1 로 끝난다. 작업 시간 위반은 통과(0)를 1 로 바꾸고 `run.json` 의 `exit_code` 도 고친다. 124·125 와 기존 실패는 그대로다.
 - 면제 목록(`tests/lint-conventions.exempt`)의 형식이 틀리거나 `git`·`run.json` 을 읽지 못하면 판정하지 않고 125 다.

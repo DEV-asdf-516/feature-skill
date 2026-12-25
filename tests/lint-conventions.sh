@@ -4,7 +4,7 @@
 # 파일 경로: tests/lint-conventions.sh
 # 사용법:
 #   bash tests/lint-conventions.sh                   # 줄 수: 추적 파일과 무시되지 않은 새 파일
-#   bash tests/lint-conventions.sh --times <run.json> # 작업 시간: run-smokes.sh 가 쓴 run.json 의 jobs[].sec
+#   bash tests/lint-conventions.sh --times <run.json> # 작업 시간: run-smokes.sh 가 쓴 run.json 의 작업별 CPU 시간(user_cpu_sec + sys_cpu_sec)
 # 면제 목록: tests/lint-conventions.exempt — 탭 구분, "lines<TAB>경로<TAB>기록 줄 수" 또는 "time<TAB>작업 ID". 빈 줄과 # 줄은 건너뛴다.
 # 출력: 위반마다 "LINT <규칙> <대상>: <이유>" 한 줄(stdout).
 # 종료 코드: 0 위반 없음 / 1 위반 있음 / 125 판정 불가(인자·면제 목록 형식·git·run.json 오류 — 일부만 읽은 결과로 판정하지 않는다)
@@ -34,16 +34,19 @@ exempt="$(awk -F'\t' '
 export LINT_EXEMPT="$exempt"
 
 if [ "$MODE" = times ]; then
-  # -s: 빈 파일은 jq 가 값 없이 0 으로 끝나므로 문서 수까지 본다
+  # -s: 빈 파일은 jq 가 값 없이 0 으로 끝나므로 문서 수까지 본다.
+  # 벽시계(sec)는 같은 스모크가 장비 부하에 따라 몇 배씩 달라지므로 CPU 시간(사용자+시스템)으로 잰다
   over="$(jq -r -s --argjson limit "$TIME_LIMIT_SEC" '
     if length != 1 or (.[0] | type) != "object" or (.[0].jobs | type) != "array" then error("jobs 배열을 가진 문서 하나가 아니다")
-    else .[0].jobs[] | select(.sec > $limit) | [.id, (.sec | floor | tostring)] | @tsv end' \
+    else .[0].jobs[] | (.id | tostring) as $id
+      | if (.user_cpu_sec | type) != "number" or (.sys_cpu_sec | type) != "number" then error("작업 \($id) 에 CPU 시간이 없다") else . end
+      | (.user_cpu_sec + .sys_cpu_sec) as $cpu | select($cpu > $limit) | [$id, ($cpu | floor | tostring)] | @tsv end' \
     "$RUN_JSON" 2>&1)" || die "run.json 을 읽지 못했다: $RUN_JSON ($over)"
   found="$(printf '%s\n' "$over" | awk -F'\t' -v limit="$TIME_LIMIT_SEC" '
     BEGIN { n = split(ENVIRON["LINT_EXEMPT"], e, "\n"); for (i = 1; i <= n; i++) { split(e[i], p, "\t"); if (p[1] == "time") listed[p[2]] = 1 } }
-    NF && !($1 in listed) { printf "LINT time %s: %s초 — 한도 %s초를 넘는다\n", $1, $2, limit }')" || die "작업 시간을 대조하지 못했다(awk)"
+    NF && !($1 in listed) { printf "LINT time %s: CPU %s초 — 한도 %s초를 넘는다\n", $1, $2, limit }')" || die "작업 시간을 대조하지 못했다(awk)"
   [ -z "$found" ] || { printf '%s\n' "$found"; exit 1; }
-  echo "lint-conventions: 작업 시간 위반 없음(한도 ${TIME_LIMIT_SEC}초)"
+  echo "lint-conventions: 작업 시간 위반 없음(CPU 한도 ${TIME_LIMIT_SEC}초)"
   exit 0
 fi
 

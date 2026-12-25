@@ -8,7 +8,8 @@
 #   L. 줄 수: 한도 이하 / 목록에 없는 초과 / 목록의 기록과 같음·그 아래 / 기록보다 늘어남 / 한도 안으로 들어옴 / 대상이 아닌 목록 항목
 #      제외 트리·대상이 아닌 확장자·gitignore 는 세지 않고, 추적하지 않는 새 파일은 센다. 대상 확장자 전부, 위반 여러 건은 모두 보고
 #   M. 면제 목록 형식 오류(모르는 종류·필드 수·정수가 아닌 기록·중복)·목록 없음·git 저장소 아님·잘못된 인자 → 125, 위반 줄 없음
-#   T. 작업 시간: 한도 초과(목록에 없음 1, 있음 0) / 경계(300 은 통과) / 목록에만 있고 빠른 작업 0 / lines 항목은 시간 면제가 아님 / 읽을 수 없는 run.json 125
+#   T. 작업 시간(CPU = 사용자+시스템): 한도 초과(목록에 없음 1, 있음 0) / 경계(300 은 통과) / 벽시계만 긴 작업 0 / 목록에만 있고 빠른 작업 0 /
+#      lines 항목은 시간 면제가 아님 / 읽을 수 없거나 CPU 시간이 없는 run.json 125
 #   W. 실행기 연결: 줄 수 위반·목록 오류 → 스모크를 시작하지 않고 1·125 / 통과 → 0 / 시간 위반 → 0 이 1 로(run.json 의 exit_code 포함), 면제하면 0 /
 #      시간 초과(124)는 그대로 / 린트 없는 트리 → 건너뛴 사실을 적고 0
 # 실행기 사본은 바깥 실행의 런타임(FEATURE_SMOKE_RUNTIME_DIR — tests/runtime-fixture.sh)을 물려받아 빌드하지 않는다.
@@ -106,10 +107,11 @@ GIT_CEILING_DIRECTORIES="$WORK" lint
 # ---- T. 작업 시간 ----
 new_repo times
 run_json() { printf '%s' "$1" > "$WORK/run.json"; lint --times "$WORK/run.json"; }
-run_json '{"jobs":[{"id":"tests/smoke-a.sh","sec":300},{"id":"tests/smoke-b.sh@C1+C2","sec":12.5}]}'
-expect "T1: 한도와 같은 시간은 통과" 0 "작업 시간 위반 없음"
-run_json '{"jobs":[{"id":"tests/smoke-a.sh","sec":300.5},{"id":"tests/smoke-b.sh@C1+C2","sec":412.9},{"id":"tests/smoke-c.sh","sec":3}]}'
-expect "T2: 목록에 없는 초과(파일·묶음)" 1 "LINT time tests/smoke-a.sh: 300초 — 한도 300초를 넘는다" "LINT time tests/smoke-b.sh@C1+C2: 412초"
+job() { printf '{"id":"%s","sec":%s,"user_cpu_sec":%s,"sys_cpu_sec":%s}' "$@"; }   # id wall user sys
+run_json "{\"jobs\":[$(job tests/smoke-a.sh 300 250 50),$(job tests/smoke-b.sh@C1+C2 900 10 2.5)]}"
+expect "T1: 한도와 같은 CPU 시간·벽시계만 긴 작업은 통과" 0 "작업 시간 위반 없음"
+run_json "{\"jobs\":[$(job tests/smoke-a.sh 10 250 50.5),$(job tests/smoke-b.sh@C1+C2 40 400 12.9),$(job tests/smoke-c.sh 3 1 1)]}"
+expect "T2: 목록에 없는 초과(파일·묶음, 사용자+시스템 합)" 1 "LINT time tests/smoke-a.sh: CPU 300초 — 한도 300초를 넘는다" "LINT time tests/smoke-b.sh@C1+C2: CPU 412초"
 [ "$(violations)" = 2 ] && ok "T2: 빠른 작업은 보고하지 않음" || fail "T2: 위반 수 $(violations) — $OUT"
 exempt "time${T}tests/smoke-a.sh" "time${T}tests/smoke-b.sh@C1+C2" "time${T}tests/smoke-fast.sh"
 lint --times "$WORK/run.json"; expect "T3: 목록에 있는 초과·목록에만 있는 작업" 0
@@ -123,6 +125,8 @@ check_unreadable() { # 이름 run.json-내용
 check_unreadable "JSON 이 아님" 'not json'
 check_unreadable "jobs 배열 없음" '{"wall_sec":1}'
 check_unreadable "빈 파일" ''
+check_unreadable "CPU 시간이 없는 작업" '{"jobs":[{"id":"tests/smoke-a.sh","sec":900}]}'
+check_unreadable "숫자가 아닌 CPU 시간" '{"jobs":[{"id":"tests/smoke-a.sh","sec":1,"user_cpu_sec":"400","sys_cpu_sec":0}]}'
 lint --times "$WORK/absent.json"; [ "$RC" = 125 ] && [ -z "$OUT" ] && ok "T5: 없는 파일 → 125" || fail "T5: 없는 파일 — exit $RC — $OUT"
 
 # ---- W. 실행기 연결 ----
@@ -152,17 +156,19 @@ expect "W3: 위반 없음 → 0" 0 "줄 수 위반 없음" "작업 시간 위반
 new_runner wire-times
 sed 's/^TIME_LIMIT_SEC=300$/TIME_LIMIT_SEC=1/' "$TESTS/lint-conventions.sh" > "$REPO/tests/lint-conventions.sh"
 grep -q '^TIME_LIMIT_SEC=1$' "$REPO/tests/lint-conventions.sh" || { echo "FAIL: 린트 사본의 시간 한도를 바꾸지 못했다" >&2; exit 1; }
-printf '#!/usr/bin/env bash\nsleep 1.3\n' > "$REPO/tests/smoke-slow.sh"
+# 한도는 CPU 시간이라 기다리는 스모크로는 넘지 않는다 — 2초 동안 셸을 돌린다
+printf '#!/usr/bin/env bash\nend=$((SECONDS + 2)); while [ "$SECONDS" -lt "$end" ]; do :; done\n' > "$REPO/tests/smoke-slow.sh"
+printf '#!/usr/bin/env bash\nsleep 1.5\n' > "$REPO/tests/smoke-wait.sh"
 run_runner SMOKE_PROGRESS_SEC=0
-expect "W4: 시간 위반 → 통과가 1 로" 1 "PASS tests/smoke-slow.sh" "LINT time tests/smoke-slow.sh: 1초 — 한도 1초를 넘는다"
+expect "W4: 시간 위반 → 통과가 1 로" 1 "PASS tests/smoke-slow.sh" "LINT time tests/smoke-slow.sh: CPU " "한도 1초를 넘는다"
 [ "$(run_json_code)" = 1 ] && ok "W4: run.json exit_code 도 1" || fail "W4: run.json exit_code $(run_json_code)"
-grep -q 'LINT time tests/smoke-a.sh' <<< "$OUT" && fail "W4: 빠른 작업을 위반으로 보고" || ok "W4: 빠른 작업은 보고하지 않음"
+grep -q 'LINT time tests/smoke-\(a\|wait\).sh' <<< "$OUT" && fail "W4: 빠른 작업·기다리기만 한 작업을 위반으로 보고" || ok "W4: 빠른 작업·기다리기만 한 작업은 보고하지 않음"
 exempt "time${T}tests/smoke-slow.sh"
 run_runner SMOKE_PROGRESS_SEC=0
 expect "W5: 면제한 시간 위반 → 0" 0 "작업 시간 위반 없음"
 [ "$(run_json_code)" = 0 ] && ok "W5: run.json exit_code 0" || fail "W5: run.json exit_code $(run_json_code)"
 exempt
-printf '#!/usr/bin/env bash\nexec sleep 30\n' > "$REPO/tests/smoke-slow.sh"
+printf '#!/usr/bin/env bash\nwhile :; do :; done\n' > "$REPO/tests/smoke-slow.sh"
 run_runner SMOKE_PROGRESS_SEC=0 SMOKE_TIMEOUT_SEC=2 CLEANUP_GRACE_TICKS=10
 expect "W6: 시간 초과(124)는 시간 위반이 덮지 않음" 124 "TIMEOUT" "LINT time tests/smoke-slow.sh"
 [ "$(run_json_code)" = 124 ] && ok "W6: run.json exit_code 124" || fail "W6: run.json exit_code $(run_json_code)"

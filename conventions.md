@@ -16,7 +16,7 @@ A file, a function, a smoke case, and a commit each have exactly one reason to c
 
 ## Smoke run time
 
-A smoke job finishes within 300 seconds. The clock is the per-job wall time the runner records in `run.json`. A job is one file; for a file split into case shards, a job is one shard.
+A smoke job uses at most 300 seconds of CPU time. The clock is the per-job user plus system CPU time the runner records in `run.json`; wall time is not used because it varies several-fold with machine load. A job is one file; for a file split into case shards, a job is one shard.
 
 - If a job exceeds 300 seconds, shorten it in the same change. Move setup into a shared fixture first; if it still exceeds, split it with `# smoke-shards:`.
 - Do not add cases to a job that already exceeds 300 seconds. Split it first, then add.
