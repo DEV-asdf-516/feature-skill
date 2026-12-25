@@ -33,7 +33,11 @@ for rt in current baseline; do
 done
 cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$TMP/repo/.claude/hooks/" 2>/dev/null || echo "core rules" > "$TMP/repo/.claude/hooks/core_rules.md"
 mkdir -p "$TMP/repo/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$TMP/repo/.codex/hooks/worker_guard.sh" && chmod +x "$TMP/repo/.codex/hooks/worker_guard.sh"
-use_runtime() { rm -rf "$TMP/repo/.claude/skills/feature" && cp -R "$TMP/skills/$1" "$TMP/repo/.claude/skills/feature" || fail "$1 런타임 설치 실패"; }
+use_runtime() { # 런타임 — 목 검증자·리뷰어가 답에 적는 계약 버전도 그 런타임의 값으로 맞춘다
+  rm -rf "$TMP/repo/.claude/skills/feature" && cp -R "$TMP/skills/$1" "$TMP/repo/.claude/skills/feature" || fail "$1 런타임 설치 실패"
+  MOCK_VC="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$TMP/skills/$1/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
+  MOCK_RC="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$TMP/skills/$1/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
+}
 
 cd "$TMP/repo" || exit 1
 git init -q -b main
