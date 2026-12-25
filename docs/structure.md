@@ -66,6 +66,8 @@
         ├── feature-skill.sh     # 관리 명령 — update·init·rollback·status 와, 버전을 골라 실행하는 entry·run·exec·hook
         ├── feature-run.sh       # 러너 — 단계 연결·재개 지점·종료 코드 (--feature <id> 로 전용 worktree 확정)
         ├── contract-impact.sh   # unit 계약 영향 확정·완료 체크포인트 현재성 게이트·--contract-impact 미리 보기 — feature-run.sh 가 source
+        ├── contract-change.sh   # 실행 중 계약 변경의 수용 전 게이트 — 변경 계획 계산·후보 판정·보관과 복원. feature-run.sh·consensus-loop.sh 가 source
+        ├── contract-change-txn.sh # 승인된 계약 변경의 적용 트랜잭션(적용·마무리·롤백·중단 복구) — contract-change.sh 가 source
         ├── check-fix-resume.sh  # 빠른 검사 수정 턴(check-fix) 재개 판정·수용 — feature-run.sh 가 source
         ├── unit-run.sh          # unit 실행·검증(run_unit — 워커 턴·Unit 정적 검사·targeted test·done.json) — feature-run.sh 가 source
         ├── feature-worktree.sh  # 피처 전용 worktree 부트스트랩(dirty 원본을 snapshot tree 로 materialize, 재실행 재사용) + finalize(B/O/F 3-way 무커밋 반영·archive·정리)

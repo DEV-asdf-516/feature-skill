@@ -1,5 +1,4 @@
 # Pre-existing violations of conventions.md. Delete a line when its file or job is back within the limit; do not add lines.
-lines	.claude/skills/feature/scripts/contract-change.sh	1443
 lines	.claude/skills/feature/scripts/feature-run.sh	2797
 lines	tests/install-smoke.sh	1548
 lines	tests/smoke-codex-app-server.sh	1837
