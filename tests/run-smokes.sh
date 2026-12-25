@@ -15,6 +15,7 @@
 #   파일의 결과 줄은 묶음이 모두 끝난 뒤에만 쓴다. 파일 한도(SMOKE_TIMEOUT_SEC)는 묶음마다 새로 주지 않는다 — 한도는 그 파일의 묶음이 하나라도 도는 시간(구간 합집합)에 건다 — 대기열 시간은 넣지 않고, 동시에 도는 묶음이 겹쳐 쓰지도 않는다.
 # 스모크를 띄우기 전에 rust/ 를 검사·빌드해 Rust 런타임을 스테이징한다(cargo 필요 — 아래 'Rust 런타임' 절). 전체·배포 프로파일은 fmt·clippy·test·release 빌드,
 #   패턴·quick·compatibility 는 release 빌드·스테이징만(--affected 는 rust/ 가 바뀌었을 때만 넷 다). 중첩 실행은 바깥 실행의 런타임을 쓴다.
+# 컨벤션 린트(tests/lint-conventions.sh): 줄 수 위반이면 스모크를 띄우지 않고 1, 작업 시간 위반이면 통과(0)를 1 로 바꾼다. 린트가 판정하지 못하면 125 다.
 # 호출 쪽의 NTFY_*·CLAUDE_PID·모델/effort 강제 변수는 지우고 실행한다(실제 알림·판정 오염 방지). 로그는 작업별 파일로 남기고, 실패한 것은 끝 20줄과 재현 명령을 보여 준다.
 # 진행: SMOKE_PROGRESS_SEC(초, 기본 30, 0 이면 끔)마다 stderr 에 완료/전체·실행·대기·실패 수와 오래 도는 작업(마지막 통과 기록·경과)을 적는다 — 결과 줄·summary.txt 와 섞이지 않는다.
 # 기록: 로그 디렉터리에 plan.json(계획)·run.json(작업별 시작·끝·종료 코드·CPU·로그, 최대 동시 작업 수, cargo 단계 시간)을 남긴다.
@@ -799,6 +800,15 @@ home_writes() {
         jobs:.}' ) \
   > "$LOGS/plan.json" 2>/dev/null || echo "[run-smokes] plan.json 을 쓰지 못했다(jq) — 실행은 계속한다" >&2
 
+# 컨벤션 린트(conventions.md): 줄 수는 스모크를 띄우기 전에, 작업 시간은 run.json 을 쓴 뒤에 본다.
+# 실행기 사본만 둔 픽스처 트리에는 린트가 없으므로 건너뛴 사실만 적는다
+LINT="$ROOT/tests/lint-conventions.sh"
+if [ -f "$LINT" ]; then
+  bash "$LINT" || { lint_rc=$?; [ "$lint_rc" = 1 ] || lint_rc=125; echo "컨벤션 린트(줄 수) 실패 — 스모크를 실행하지 않는다" >&2; exit "$lint_rc"; }
+else
+  echo "[run-smokes] tests/lint-conventions.sh 없음 — 컨벤션 린트를 건너뛴다"
+fi
+
 # Rust 런타임: 실행마다 한 번 rust/ 를 검사·빌드하고, install.sh 와 같은 스테이징·검증 코드로 소스 스킬의 bin/ 에 둔 뒤
 # FEATURE_SMOKE_RUNTIME_DIR 로 스모크에 넘긴다(스모크는 빌드하지 않고 tests/runtime-fixture.sh 로 이 런타임을 쓴다). 바깥 run-smokes 가 이미 넘겼으면 다시 빌드하지 않는다.
 # cargo·스테이징·검증이 실패하면 어떤 스모크도 시작하지 않고 exit 1.
@@ -919,4 +929,16 @@ jq -R -s --arg plan "$LOGS/plan.json" --arg wall "$wall" --argjson rc "$exit_cod
      job_sec_total:([$jobs[].sec] | add // 0), cpu_sec_total:([$jobs[] | .user_cpu_sec + .sys_cpu_sec] | add // 0),
      longest:([$jobs[]] | sort_by(-.sec) | .[0:5] | map({id, sec})), jobs:$jobs}' "$LOGS/jobs.detail.tsv" > "$LOGS/run.json" 2>/dev/null \
   && echo "기록: $LOGS/run.json (계획 $LOGS/plan.json)" || echo "[run-smokes] run.json 을 쓰지 못했다(jq)" >&2
+# 작업 시간 린트: 위반은 통과(0)만 실패(1)로 바꾸고, 판정 불가는 시간 초과(124)가 아니면 125 다. 바뀐 종료 코드는 run.json 에도 적는다
+if [ -f "$LINT" ]; then
+  final_code="$exit_code"
+  bash "$LINT" --times "$LOGS/run.json"; lint_rc=$?
+  if [ "$lint_rc" = 1 ]; then [ "$exit_code" != 0 ] || final_code=1
+  elif [ "$lint_rc" != 0 ] && [ "$exit_code" != 124 ]; then final_code=125; fi
+  if [ "$final_code" != "$exit_code" ]; then
+    exit_code="$final_code"
+    [ ! -f "$LOGS/run.json" ] || { jq --argjson rc "$exit_code" '.exit_code = $rc' "$LOGS/run.json" > "$LOGS/run.json.tmp" && mv "$LOGS/run.json.tmp" "$LOGS/run.json"; } \
+      || echo "[run-smokes] run.json 의 종료 코드를 고치지 못했다(jq)" >&2
+  fi
+fi
 exit "$exit_code"

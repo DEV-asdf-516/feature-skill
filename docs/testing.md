@@ -52,6 +52,16 @@ bash tests/run-smokes.sh --strict-selectors --plan tests/smoke-contract-change.s
 
 실패를 재현하는 가장 작은 픽스처와 경로를 고른다. 같은 진입점을 확인하는 기존 사례가 있으면 거기에 추가하고, 단계 사이의 연결 자체를 확인해야 할 때만 종단 스모크를 쓴다. 공용 픽스처와 한 번 빌드한 런타임을 재사용하고, 사례마다 빌드·설치하거나 임의의 `sleep`으로 기다리지 않는다. 단순화를 위해 실패 검증이나 사례 간 격리를 빼지 않는다.
 
+### 컨벤션 린트
+
+[conventions.md](../conventions.md)의 줄 수 한도와 작업 시간 한도는 `tests/lint-conventions.sh` 가 검사한다. 실행기는 스모크를 띄우기 전에 줄 수를, `run.json` 을 쓴 뒤에 작업 시간을 본다.
+
+- 줄 수 위반이 있으면 스모크를 시작하지 않고 1 로 끝난다. 작업 시간 위반은 통과(0)를 1 로 바꾸고 `run.json` 의 `exit_code` 도 고친다. 124·125 와 기존 실패는 그대로다.
+- 면제 목록(`tests/lint-conventions.exempt`)의 형식이 틀리거나 `git`·`run.json` 을 읽지 못하면 판정하지 않고 125 다.
+- 면제 목록의 `lines` 항목은 기록한 줄 수보다 늘면 위반이고, 한도 안으로 들어왔는데 목록에 남아 있어도 위반이다. `time` 항목은 그 작업의 시간 위반만 면제한다.
+- 줄 수만 볼 때는 `bash tests/lint-conventions.sh`, 지난 실행의 시간만 볼 때는 `bash tests/lint-conventions.sh --times <로그 디렉터리>/run.json` 을 쓴다.
+- 실행기 사본만 둔 픽스처 트리처럼 린트가 없는 곳에서는 건너뛴 사실을 한 줄로 적는다.
+
 ### 사례 분할
 
 긴 스모크는 머리 주석의 한 줄로 사례 묶음을 선언한다. 묶음마다 작업 하나가 되어 다른 작업과 같은 예산으로 돈다.
@@ -157,6 +167,7 @@ bash tests/smoke-design-revision-model.sh      # DESIGN_REVISION_MODEL 이 디�
 bash tests/smoke-reference-code.sh             # 참조 코드 블록의 병합·지문·렌더링. LLM 호출 없음
 bash tests/smoke-test-timeouts.sh              # targeted test·최종 verify 의 시간 한도와 불명 종료. LLM 호출 없음
 bash tests/smoke-runner-watch.sh               # 러너 무진행 감시. LLM 호출 없음
+bash tests/smoke-lint-conventions.sh           # 컨벤션 린트의 줄 수·작업 시간 판정, 면제 목록, 실행기 연결. LLM 호출 없음
 bash tests/smoke-worker-guard.sh               # codex 워커 가드의 우회 차단. LLM 호출 없음
 bash tests/smoke-feature-patch.sh              # /feature-patch 페이지 빌드. LLM 호출 없음
 bash tests/smoke-delivery-compare.sh           # 역할 전달량 비교 도구의 집계. LLM 호출 없음
