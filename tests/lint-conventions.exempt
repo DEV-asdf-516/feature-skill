@@ -2,7 +2,6 @@
 lines	.claude/skills/feature/scripts/contract-change.sh	1443
 lines	.claude/skills/feature/scripts/feature-run.sh	2797
 lines	.claude/skills/feature/scripts/native-agent-bridge.sh	1190
-lines	rust/crates/feature-codex-app-server/src/run.rs	2175
 lines	tests/install-smoke.sh	1548
 lines	tests/smoke-codex-app-server.sh	1837
 lines	tests/smoke-contract-change.sh	1150
