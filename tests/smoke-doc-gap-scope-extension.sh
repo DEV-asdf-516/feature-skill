@@ -33,7 +33,7 @@
 #   S12. --record-decision 거부: 사유를 모두 내고 원장·정본·run-state·last-result·체크포인트 불변(모델 0), 원장 변조는 기존 사유
 #   S13. --record-decision 재전송·동시 기록·원장 교체 전후 중단·replaces
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
-# smoke-shards: apply | recovery | restart | record
+# smoke-shards: apply | recovery | binding | restart | restart-late | record
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -417,7 +417,9 @@ rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = DECISION_JOURNAL_TAMPERED ] && [ ! -s "$MOCK_LOG" ] && [ "$(manifests_sha)" = "$BASE_M" ] && [ "$(gap '.scope_extension // "none"')" = none ] \
   || { tail -15 "$TMP/run.log"; fail "S8: 원장 기존 줄 수정 + 요청 → manifest 불변·미기록 DECISION_JOURNAL_TAMPERED 기대, 실제 rc $rc/$(reason)"; }
 pass "S8: 원장 기존 줄이 바뀐 상태의 범위 확장 요청 → manifest·lock 을 고치기 전에 DECISION_JOURNAL_TAMPERED(모델 0, scope_extension 미기록)"
+smoke_case_done recovery; fi
 
+if smoke_case binding; then
 # ===== S9: 승인 결속·복구 검증 =====
 # S9a: journal(APPLYING) 뒤 중단 중 정본이 바뀌면(DEC 수정) 이어 적용하지 않는다(새 승인 지문 발급 금지), 되돌리면 이어 적용
 to_waiting_02 S9a; answer_ext 02 '{"02-drop":["cfg/build.conf"]}'; write_request '{"02-drop":["cfg/build.conf"]}'
@@ -575,7 +577,7 @@ rc="$(run_runner)"
   && grep -q 'check-ignore' .agent-work/run-state.json || { tail -15 "$TMP/run.log"; rm -f lnk; fail "S9i: check-ignore 실패 → ENV_ERROR(모델 0, 미적용) 기대, 실제 rc $rc/$(status)/$(reason)"; }
 rm -f lnk
 pass "S9i: check-ignore 가 0/1 이 아닌 종료(심볼릭 링크 아래 경로)면 판정 실패로 멈춤(ENV_ERROR, 모델 0, manifest·체크포인트 불변)"
-smoke_case_done recovery; fi
+smoke_case_done binding; fi
 
 if smoke_case restart; then
 # ===== S10(goal 71 R25): 적용된 확장 뒤 명시 재시작(체크포인트 archive) — 확장 경로가 빠진 projection 은 lock 과 어긋나 멈추고, 사유가 빠진 승인 경로를 이름으로 보인다 =====
@@ -669,7 +671,9 @@ rc="$(run_runner)"
   && [ -f "$rb" ] && [ -f "$rb2" ] || { tail -20 "$TMP/run.log"; fail "S10c: 연달아 승인한 재확정 뒤 확장이 붙은 답이 DONE·U02 완료 기록·확장 파일·승인 증거를 유지하지 않음 ($rc/$(reason))"; }
 rm -f src/u03-new.txt src/u03-new2.txt src/u03-more.txt
 pass "S10c(4차 P1-1): 닫은 직후 unit 03 범위를 연달아 두 번 승인으로 재확정 → 새 질문의 확장 답이 두 재확정 기록을 건너 이어져 DONE(U02 완료 기록·확장 경로·재확정 기록 유지). 연결 기록 위조·적용 완료 기록 없음·기록 파일 없음은 거부"
+smoke_case_done restart; fi
 
+if smoke_case restart-late; then
 # ===== S10d(feature_007 4차 P2-1): 적용된 확장이 있는 대기 중 source 변경 → DOC_GAP_SOURCE_CHANGED 안내의 '변경 유지' 명령을 그대로 따르면 CHECKPOINT_MISSING 없이 진행 =====
 to_waiting_02 S10d
 answer_ext 02 '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
@@ -818,7 +822,7 @@ rc="$(run_runner)"
   || { tail -20 "$TMP/run.log"; fail "S10f: 복구한 재확정 기록으로 확장 답이 DONE 까지 가지 않음 ($rc/$(reason))"; }
 rm -f src/u03-new.txt src/u03-more.txt
 pass "S10f(5차 P2-1·9차 계열): COMMITTED 뒤 재확정 기록이 0바이트·없음·형식만 맞는 위조·다른 ID·두 객체 → 복구가 고정한 적용 전 지문으로 다시 써 확장 답이 DONE. 확정할 수 없는 깨진 기록은 워커 진입·답 수리 전에 CONTRACT_CHANGE_INTERRUPTED"
-smoke_case_done restart; fi
+smoke_case_done restart-late; fi
 
 if smoke_case record; then
 # ===== S11~S13: --record-decision — 답을 체크포인트의 질문으로 기록한다 =====

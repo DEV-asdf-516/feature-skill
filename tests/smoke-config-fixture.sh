@@ -16,7 +16,7 @@
 #   S5. 부작용 — 모든 사례가 끝난 뒤, 설정 파일의 상대 경로 파일이 실행 위치·저장소 루트·호출 위치·설정 위치 어디에도 없다
 #   S7. reset 은 템플릿 뒤에 BASELINE_CHECK="0" 을 넣는다 — 작업 트리 템플릿의 기본값(1)을 HEAD 로 둔 저장소에서도 픽스처는 0 이다(S3·S4·S6 의 기대값도 이 한 줄만 다르다)
 #   S8. 복사 검사 — 스킬 폴더를 통째로 복사하는 tests/*.sh 는 같은 문장이나 바로 다음 문장에서 reset(또는 config.sh 전체 덮어쓰기)을 한다. 빠뜨린 파일은 이름과 줄이 나온다
-#   S9. 사용자 config.sh 에 알림 토픽과 명령 치환이 있어도 smoke-contract-change·-txn·native-pipeline 의 준비 구간이 만든 사본에는 그 줄이 없고 명령도 실행되지 않는다
+#   S9. 사용자 config.sh 에 알림 토픽과 명령 치환이 있어도 smoke-contract-change(준비는 contract-change-fixture.sh)·-txn·native-pipeline 의 준비 구간이 만든 사본에는 그 줄이 없고 명령도 실행되지 않는다
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -201,7 +201,7 @@ cp "$PROJECT_SRC"/tests/{config-fixture,contract-fixture,case-select}.sh "$REPO9
   && cp "$PROJECT_SRC/.claude/hooks/feature_native_agent.sh" "$REPO9/.claude/hooks/" && cp "$TMP/template.cfg" "$SK9/config.sh" || fail "S9: 저장소 준비 실패"
 (cd "$REPO9" && git init -q -b main && git add -Af && git -c user.email=smoke@test -c user.name=smoke commit -qm template) || fail "S9: 커밋 실패"
 { cat "$TMP/template.cfg"; printf '%s\n' 'NTFY_TOPIC="s9-user-topic"' "  TEST_CMD=\"\$(printf s9-user >> '$USER9')\"" "printf s9-user >> '$USER9'"; } > "$SK9/config.sh"
-for name in smoke-contract-change smoke-contract-change-txn smoke-native-pipeline; do
+for name in contract-change-fixture smoke-contract-change-txn smoke-native-pipeline; do
   end="$(grep -n 'rm -f "$CFG.bak"' "$PROJECT_SRC/tests/$name.sh" | head -1 | cut -d: -f1)"; [ -n "$end" ] || fail "S9: $name 의 준비 구간을 찾지 못함"
   { head -n "$end" "$PROJECT_SRC/tests/$name.sh"; printf '%s\n' 'cp "$CFG" "$S9_OUT"'; } > "$REPO9/tests/$name.sh"
   (cd "$TMP/caller" && S9_OUT="$TMP/s9-$name.cfg" bash "$REPO9/tests/$name.sh") > "$TMP/s9.log" 2>&1 && [ -s "$TMP/s9-$name.cfg" ] || fail "S9: $name 의 준비 구간 실패: $(cat "$TMP/s9.log")"

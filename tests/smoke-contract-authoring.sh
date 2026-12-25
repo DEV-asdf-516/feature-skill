@@ -32,7 +32,7 @@
 #   D1. 디자이너의 범위 변경 거부 → --contract-draft --from-candidate 초안으로 이어서 완료, 지금 정본의 것이 아닌 candidate 는 거부
 #   V1. 첫 버전 1 초안·버전 내려가기 거부 / V2. 버전 1 design PASS 재사용 / V3. 버전 1 IMPL 의 초안·완료 unit·열린 gap 이어가기
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
-# smoke-shards: chain | draft | late
+# smoke-shards: chain | draft | late | preflight | preflight-late
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIVE_TEE CLAUDE_PID
@@ -266,8 +266,8 @@ park_draft
 pass "A10: --contract-show 는 TOON 출력·정본·state·run-state 불변, --contract-draft 는 초안·base 를 쓰고 있으면 덮지 않음, 다른 모드와 함께 쓰면 exit 1"
 smoke_case_done chain; fi
 
-# A11 은 뒤 묶음들이 쓰는 두 번째 프로젝트와 도우미를 만든다 — draft·late 묶음에서 함께 돈다
-if smoke_case draft || smoke_case late; then
+# A11 은 뒤 묶음들이 쓰는 두 번째 프로젝트와 도우미를 만든다 — draft·late·preflight·preflight-late 묶음에서 함께 돈다
+if smoke_case draft || smoke_case late || smoke_case preflight || smoke_case preflight-late; then
 # ===== A11 =====
 # 검증자만 PASS 를 내는 가짜 codex 로 바꾼다(그 밖의 역할은 호출되면 실패)
 cat > "$TMP/codex-pass" <<'EOF'
@@ -664,7 +664,9 @@ expect2 "V3 gap 해결" 0 null
 [ "$(calls)" = 'worker 02-more|reviewer' ] && [ "$(sha < "$AW/units/01-core/done.json")" = "$done_sha" ] && [ "$(cat "$AW/consensus-design.json" "$AW/consensus-impl.json" | sha)" = "$consensus_sha" ] \
   && [ "$(jq .schema_version "$AW/feature-contract.json")" = 1 ] || fail "V3: 완료 unit·PASS 가 유지되지 않거나 추가 호출이 있음: $(calls)"
 pass "V3: 버전 1 IMPL — 워커 전·gap 중 버전 1 초안 수용, gap 중 버전 2 이행은 OWNERSHIP_DOC_GAP, 완료 unit·합의 PASS 유지(해결 뒤 호출 = 워커 02 + 리뷰어)"
+smoke_case_done late; fi
 
+if smoke_case preflight || smoke_case preflight-late; then
 # ===== F. 프로젝트 계약 preflight — 가상의 프로젝트: 검사 설정 두 개(config/lint-ignore·config/fast-ignore), 실제 시그니처(src/api.txt), 주석 규칙 =====
 mkdir -p "$P2/config"; echo src/gen/ > "$P2/config/lint-ignore"; : > "$P2/config/fast-ignore"; echo 'render(id: number): string' > "$P2/src/api.txt"
 cat > "$TMP/bin/preflight" <<'EOM'
@@ -706,6 +708,8 @@ pf_same() { # 이름 — 정본·state·합의·초안·소스(검사 설정 포
 }
 
 # F1. 위반
+fi
+if smoke_case preflight; then
 pf_ready pf
 violation() { # 이름 모드 기대-진단
   mode "$2"; expect2 "F1 $1" 3 CONTRACT_DRAFT_INVALID
@@ -779,6 +783,9 @@ echo signature > "$PF/mode"; reruns '명령 변경' 1 1 "$TMP/c2.json" 'CONTRACT
 step() { ( cd "$WT" && source "$LOADER2" && CONTRACT_PREFLIGHT_CMD="$1" && contract_preflight_step IMPL "$TMP/c1.json" "$TMP/gate.diags" ) > "$TMP/gate.log" 2>&1; echo $?; }
 [ "$(step ' ')" = 0 ] && [ "$(step true)" = 2 ] && grep -q '검사 없이 수용하지 않는다' "$TMP/gate.log" || fail "F4: 게이트 없는 실행이 미설정=생략·설정=환경 오류가 아님"
 pass "F4: 직전 기록이 PASS·UNKNOWN 이고 추적되는 입력이 모두 같아도 다시 실행(외부 도구만 바뀐 위반을 잡는다), 설정됐는데 게이트가 없으면 환경 오류"
+smoke_case_done preflight; fi
+
+if smoke_case preflight-late; then
 
 # F5. 디자이너 candidate 의 실행 오류 — 러너 경유
 pf_ready pfc; mode revised; : > "$MOCK_STATE/block"
@@ -881,6 +888,6 @@ grep -q '디자이너 차례에 계약이 초안 수용으로 바뀌었다' "$TM
 rc="$(run2 --contract-draft --from-candidate "$d1_cand")"
 [ "$rc" = 1 ] && [ ! -e "$AW/contract-draft.toon" ] || fail "D1: 정본이 바뀐 뒤의 옛 candidate 를 초안으로 받음(rc $rc)"
 pass "D1: 디자이너의 범위 변경 → 바뀐 경로와 --from-candidate 안내, 그 초안은 새 계약으로 Round 1 부터(지적에 디자이너 차례가 있음) 완료, 옛 candidate 는 거부"
-smoke_case_done late; fi
+smoke_case_done preflight-late; fi
 
 echo "[SMOKE OK] contract authoring"

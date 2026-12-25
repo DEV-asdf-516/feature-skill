@@ -4,7 +4,7 @@
 #   final    TST-007. 뒤 unit 이 깨뜨린 기능·바뀐 ignored 입력·보존 unit 의 마지막 검사, 소진된 마지막 수리, 영수증 version 1·2
 # TST-016 은 final 의 정지마다 --contract-impact --json 을 함께 본다.
 # =============================================================
-# smoke-shards: baseline | final
+# smoke-shards: baseline | final | final-repair | final-inputs
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-lineage-fixture.sh"
 
 # ===== TST-007 마지막 검사 =====
@@ -51,12 +51,16 @@ restore active; echo "$BROKEN" | testing 01-keep; run; stopped "TST-007 기준 �
 pass "TST-007 기준 런타임: 보존 unit 의 마지막 실패와 소진된 마지막 수리가 replan 만 보이고 적용할 명령 없이 같은 정지를 되풀이"
 smoke_case_done baseline; fi
 
+if smoke_case final || smoke_case final-repair || smoke_case final-inputs; then restore blank; final_feature; keep active; fi
 if smoke_case final; then
-restore blank; final_feature; keep active; exhaust; run; exhausted "TST-007 소진"; replan_stop "TST-007 소진" 03-func final-late
+exhaust; run; exhausted "TST-007 소진"; replan_stop "TST-007 소진" 03-func final-late
 pass "TST-007: 03·04 의 마지막 수리는 한 번씩, 다시 깨진 03 은 REPLAN_REQUIRED 로 DONE 을 막고 추가 호출 없음"
 restore active; echo "$BROKEN" | testing 01-keep; run; replan_stop "TST-007 보존" 01-keep final-preserve
 [ "$(jq -r .attempt "$DIR/results/01-keep/final-preserve/verdict.json")" = worker ] && [ ! -e "$DIR/results/01-keep/late.json" ] || fail "TST-007 보존: 보존 unit 에 수리 권한이 생김"
 pass "TST-007: 보존 unit 의 마지막 실패는 워커 없이 REPLAN_REQUIRED"
+smoke_case_done final; fi
+
+if smoke_case final-repair; then
 # 깨진 기능을 마지막 수리가 고치면 그 뒤의 트리에서 다시 확인하고 끝난다
 restore active; echo "$BROKEN || grep -q fixed src/f.txt" | testing 03-func; echo 'echo fixed >> src/f.txt' | work 03-func; run
 [ "$RC" = 0 ] && [ "$(grep -v '^test' "$MOCK_LOG" | paste -sd'|' -)" = 'worker 02-core|worker 05-open|worker 03-func|reviewer|full-test' ] || fail "TST-007 수리: $RC $(paste -sd'|' "$MOCK_LOG")"
@@ -64,6 +68,9 @@ jq -e --arg g "$KID" '.version == 2 and .id == $g and .unit == "04-next" and .ve
   and ([.contract_binding, .unit_contract_fingerprint, .done_evidence, .lineage_sha256, .ignored_inputs_sha256, .targeted_test_log_sha256] | all(test("^[0-9a-f]{64}$")))' "$DIR/results/04-next/revalidate.json" >/dev/null || fail "TST-007: 영수증이 version 2 가 아님: $(cat "$DIR/results/04-next/revalidate.json")"
 [ "$(jq -r .unit_contract_fingerprint "$DIR/results/04-next/revalidate.json")" = "$(jq -r .unit_contract_fingerprint "$AW/units/04-next/done.json")" ] || fail "TST-007: 영수증의 unit 계약 지문이 완료 기록과 다름"
 pass "TST-007: 뒤 unit 이 깨뜨린 기능은 마지막 수리 1회 뒤 리뷰·전체 검증까지, 새 영수증은 version 2"
+smoke_case_done final-repair; fi
+
+if smoke_case final-inputs; then
 # 검사 사이에 바뀐 ignored 입력 + 이전 런타임의 version 1 영수증
 restore active; hold_at 05-open; keep at05
 # 진도 기록을 읽지 못한 것과 어긋난 것을 구분하고, 지나간 정지는 조회에 남지 않는다
@@ -91,4 +98,4 @@ sum="$(shasum -a 256 < tests/extra.data | cut -d' ' -f1)"
 [ "$(cat "$DIR"/results/03-func/final-provisional-*/revalidate.json | jq -r --arg s "$sum" 'select(.version == 2) | .ignored_inputs[] | select(.path == "tests/extra.data" and .sha256 == $s) | .path')" = tests/extra.data ] || fail "TST-007: 마지막 영수증이 최신 ignored 입력에 묶이지 않음"
 no_recovery "TST-007 끝난 복구"
 pass "TST-007: 승인한 입력의 변경은 BLOCKED_UNSAFE, 판정 불가는 RETRY_CHECK, 마지막 PASS 는 최신 소스·ignored 입력에 결속, version 1 영수증도 인정"
-smoke_case_done final; fi
+smoke_case_done final-inputs; fi

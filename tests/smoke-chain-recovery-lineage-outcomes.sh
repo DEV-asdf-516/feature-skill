@@ -6,7 +6,7 @@
 #   text     TST-005. 문구 무영향 확정 경로의 결과별 판정 기록
 # TST-016 은 outcomes·text 의 정지마다 --contract-impact --json 을 함께 본다.
 # =============================================================
-# smoke-shards: unsafe | outcomes | text
+# smoke-shards: unsafe | outcomes | outcomes-stops | outcomes-dead | text
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery-lineage-fixture.sh"
 
 if smoke_case unsafe; then
@@ -84,10 +84,12 @@ stop_verdict() { # 이름 정지-사유 "판정 사유 실행 결과" [unit] —
   case "$3" in RETRY_CHECK*) shows "$1" "$u" retry-check none ACTIVE verdict.json;; *) shows "$1" "$u" resolve-unsafe none STALE verdict.json;; esac
 }
 
-if smoke_case outcomes; then
-# ===== TST-005 재검증 경로 =====
+if smoke_case outcomes || smoke_case outcomes-stops || smoke_case outcomes-dead; then
 with_unit_check; CHAIN_EDIT='.units[1].targeted_test.timeout_sec = 6'
 chain_feature; hold_at 02-make; keep at02
+fi
+if smoke_case outcomes; then
+# ===== TST-005 재검증 경로 =====
 reseal units/03-edit/done.json; run
 [ "$(verdict 02-make)" = "RERUN_REQUIRED LINEAGE_UNPROVEN false null" ] && [ "$(calls 'worker 02-make')" = 1 ] || fail "TST-005 검사 전 거부: $(verdict 02-make)"
 restore at02; echo '[ -f src/made/fixed.txt ]' | testing 02-make; echo 'echo x > src/made/fixed.txt' | work 02-make; run
@@ -102,6 +104,9 @@ restore at02; echo 'exit 1' | testing 02-make; echo 'kill -9 "$(cat .agent-work/
 [ "$(calls 'worker 02-make')" = 1 ] && [ "$(verdict 02-make)" = "RERUN_REQUIRED TARGETED_TEST_FAILED true FAIL" ] || fail "TST-016 준비: 확정 실패 뒤 워커까지 가지 않음"
 shows "TST-016 확정 실패" 02-make revalidate worker ACTIVE verdict.json
 pass "TST-016: 판정 전 conditional-worker, 성공 뒤에는 다음 미완료 unit 과 그 판정, 확정 실패 뒤 worker, 끝난 뒤 종전 출력 — 조회는 파일·승인 불변"
+smoke_case_done outcomes; fi
+
+if smoke_case outcomes-stops; then
 restore at02; echo 'sleep 60' | testing 02-make; keep timeout; run
 stop_verdict "TST-005 시간 초과" UNIT_CHECKPOINT_CHAIN_STALE "RETRY_CHECK TARGETED_TEST_TIMEOUT true TIMEOUT"
 grep -q '^  detail: .*RETRY_CHECK.*같은 러너 명령' "$TMP/run.log" || fail "TST-005: 정지 설명에 다음 단계가 없음"
@@ -112,6 +117,12 @@ restore at02; : > "$MOCK_STATE/unit-check-error"; run; stop_verdict "TST-005 정
 restore at02; printf ' ' >> "$AW/units/02-make/context-updates.json"; keep mismatch; run
 stop_verdict "TST-005 증거 불일치" UNIT_CHECKPOINT_CHAIN_STALE "BLOCKED_UNSAFE EVIDENCE_MISMATCH false null"
 pass "TST-005 재검증: 검사 전 거부·실패·성공·시간 초과·판정 불가·실행 오류·증거 불일치가 각자의 판정, 기록·결과·출력이 같음"
+smoke_case_done outcomes-stops; fi
+
+if smoke_case outcomes-dead; then
+# 기준 런타임과 견줄 시간 초과·증거 불일치 상태는 outcomes 묶음과 같은 순서로 다시 만든다
+restore at02; echo 'sleep 60' | testing 02-make; keep timeout
+restore at02; printf ' ' >> "$AW/units/02-make/context-updates.json"; keep mismatch
 # 결과가 기록되기 전에 죽은 검사 — 기준 런타임도 재사용 후보로 인정하는, 범위가 그대로인 04 에서 본다
 restore at02; echo "$KILL_RUNNER" | testing 04-more; run; [ "$RC" != 0 ] && [ -e "$DIR/results/04-more/revalidate-running" ] || fail "TST-005 준비: 검사 도중 중단이 아님"
 sleep 1; shows "TST-016 미기록 검사" 04-more inspect none STALE verdict.json; rm -f "$MOCK_STATE/test-04-more.sh"; keep killed; nonce="$(cat "$DIR/results/04-more/revalidate-running")"; run
@@ -131,7 +142,7 @@ restore killed; receipt_v1 02-make 03-edit; for n in 1 2; do run; stopped "TST-0
 printf '%s\n' "$KID" > "$FLAG"_CANCEL; run; [ -f "$DIR/cancelled.json" ] || fail "TST-005 기준: 취소되지 않음"
 bash "$RUN" --contract-impact --json 2>/dev/null | jq -r .chain_recovery.resume_approval_id > "$FLAG"; run; [ "$(calls 'test 04-more')" -ge 1 ] || fail "TST-005 기준: 취소·재개 뒤에도 검사하지 않음"
 pass "TST-005 기준 런타임: 시간 초과·불일치가 같은 문장으로 멈추고, 죽은 검사는 취소·재개 승인 전까지 같은 정지만 반복"
-smoke_case_done outcomes; fi
+smoke_case_done outcomes-dead; fi
 
 if smoke_case text; then
 # ===== TST-005 문구 무영향 확정 경로 =====
