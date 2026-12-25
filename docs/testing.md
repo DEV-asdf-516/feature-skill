@@ -112,7 +112,12 @@ install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 
 
 ```bash
 bash tests/run-smokes.sh             # 무과금 스모크 전체를 병렬로(-j N, 이름 패턴 인자 가능). 시작할 때 rust/ 의 cargo fmt·clippy·test·release 빌드를 한 번 하고 런타임을 bin/ 에 스테이징한다(테스트에는 cargo 와, 가짜 App Server·기준 JS 용 node 가 필요하다). LLM 호출 없음
-bash tests/run-smokes.sh install-smoke          # 첫 설치(install.sh — 실패·반복·실제 cargo 빌드 1회), init 의 훅 등록 검사, 러너·훅·가드, 문서의 크기·절·명령 검사. LLM 호출 없음
+bash tests/run-smokes.sh install-smoke          # 첫 설치(install.sh — 실패·반복·실제 cargo 빌드 1회), init 의 훅 등록 검사, 프로젝트 사본의 설정 로드·러너 시작·삭제 가드. LLM 호출 없음
+bash tests/smoke-live-log.sh                   # live.log 아카이브·중첩 tee 중복 방지, feature-live 저장소별 단일 실행 lock. LLM 호출 없음
+bash tests/smoke-review-loop-scope.sh          # 리뷰 루프의 리뷰어 계약 연계 검사, 범위 밖 변경·index 변경·기준선 변조의 보존 중단. LLM 호출 없음
+bash tests/smoke-regression-approval-gate.sh   # 유료 회귀 승인 게이트(차단·1회용 소모). LLM 호출 없음
+bash tests/smoke-usage-recorder.sh             # usage telemetry recorder 의 기록 함수. LLM 호출 없음
+bash tests/smoke-prompt-docs-contract.sh       # 프롬프트 철학 가드, SKILL.md·참조 문서·사용자 문서의 크기·절·명령 검사. LLM 호출 없음
 bash tests/run-smokes.sh smoke-version-store    # feature-skill update·rollback·status: 실패·강제 종료·동시 실행에서 기본 버전 보존, 손상된 버전, 진입 문서. LLM 호출 없음
 bash tests/run-smokes.sh smoke-shared-layout    # 버전 디렉터리에서 실행: 경로 확정, 설정 우선순위, manifest 검증, 실행 파일 재검증, 쓰기 없음. LLM 호출 없음
 bash tests/run-smokes.sh smoke-feature-binding  # 피처의 버전 결속과 entry·run·exec 의 선택: 동시 시작, 업데이트 경합, 실패 코드, archive. LLM 호출 없음

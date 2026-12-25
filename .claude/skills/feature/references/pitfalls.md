@@ -27,7 +27,7 @@
 - 역할 라우터의 빈 값 대체는 native·app_server 이다. legacy 는 명시할 때만 쓰고, 원장의 backend 필드 없음 해석은 옛 기록 해석이라 별개다.
 - 스크립트에서 `"$CLAUDE_BIN"`·`"$CODEX_BIN"` 을 직접 부르지 않는다. 역할 호출 헬퍼를 거치고, 새 역할·플래그는 두 CLI 분기를 함께 추가한다.
 - 설치 확인은 설정된 역할의 CLI 만 본다(`require_role_bins`).
-- 새 러너 reason 은 `exit-states-resume.md` 에 그 reason 이 든 절 제목을 둔다. 없으면 install-smoke 가 실패한다.
+- 새 러너 reason 은 `exit-states-resume.md` 에 그 reason 이 든 절 제목을 둔다. 없으면 `tests/smoke-prompt-docs-contract.sh` 가 실패한다.
 - 쉘 문자열에서 `$VAR` 바로 뒤에 한글이 오면 `${VAR}` 로 쓴다. zsh 에서 `$T:path` 는 수식어로 깨지므로 `"${T}:path"` 로 쓴다.
 - macOS bash 3.2 에는 `mapfile` 이 없고, 인자 없는 `eslint --fix` 는 저장소 전체를 고친다.
 - 로더(`scripts/lib/bootstrap.sh`)는 `BASH_SOURCE` 로 자기 위치를 찾아 bash 에서만 돈다. zsh 에서 직접 source 하지 말고 `bash -c '...'` 로 감싼다.
@@ -46,7 +46,7 @@
 
 ## 3. 스킬 문서 크기
 
-- `tests/install-smoke.sh` 의 진입 문서·참조 문서 항목이 SKILL.md 총 크기와 references 한 줄 길이를 강제한다. 한도 값은 그 파일을 본다.
+- `tests/smoke-prompt-docs-contract.sh` 의 진입 문서·참조 문서 항목이 SKILL.md 총 크기와 references 한 줄 길이를 강제한다. 한도 값은 그 파일을 본다.
 - 새 절차·reason 은 SKILL.md 가 아니라 references 에 쓴다. 긴 문단은 문장 경계에서 줄을 나누고, 표의 한 행에 긴 설명을 넣지 않는다.
 - SKILL.md 를 고쳐야 하면 같은 양을 줄이는 편집과 함께 하고, 사용자에게 먼저 묻는다.
 - 공용 스킬의 회귀 사례·주석·문서에는 사용자 프로젝트의 도메인명·클래스명을 쓰지 않고 가상의 중립 예제를 쓴다.

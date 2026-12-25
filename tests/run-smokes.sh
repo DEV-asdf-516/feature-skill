@@ -281,7 +281,7 @@ affected_select() { # → stdout: 선택한 스모크 파일. 전역 AFFECTED_*
         if [ -n "$hits" ]; then printf '%s\n' "$hits"; affected_note "$path: 참조하는 스모크 $(echo $hits)"; elif [ -z "$HELPER_HITS" ]; then affected_full "훅 변경을 참조하는 스모크가 없다: $path"; fi
         [ -z "$HELPER_HITS" ] || affected_note "$path: 참조하는 도우미$HELPER_HITS";;
       README.md|CHANGELOG.md|LICENSE|docs/*|install.sh|feature-live|*.sh)
-        # docs/ 는 이름 대신 glob(docs/*.md)으로 검사하는 스모크가 있다(install-smoke 의 문서 크기·절·명령 검사) — 디렉터리 참조도 본다
+        # docs/ 는 이름 대신 glob(docs/*.md)으로 검사하는 스모크가 있다(smoke-prompt-docs-contract 의 문서 크기·절·명령 검사) — 디렉터리 참조도 본다
         hits="$(set -o pipefail; { refs_to "${path##*/}" && { [ "${path#docs/}" = "$path" ] || refs_to "docs/"; }; } | sort -u)" && helper_refs -F -e "${path##*/}" \
           || { affected_full "참조 검색 실패(grep 오류): $path"; return 0; }
         if [ -n "$hits" ]; then printf '%s\n' "$hits"; affected_note "$path: 참조하는 스모크 $(echo $hits)"

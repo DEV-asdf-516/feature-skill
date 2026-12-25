@@ -291,7 +291,7 @@ export NTFY_TIMEOUT=5                            # 선택. HTTP 제한 시간(�
 
 ```bash
 bash tests/run-smokes.sh        # 무과금 스모크 전체. cargo 와 node 필요
-bash tests/run-smokes.sh install-smoke     # 설치와 훅 연결, 문서 검사만
+bash tests/run-smokes.sh install-smoke     # 설치와 훅 연결만
 bash tests/run-smokes.sh --quick           # 빠른 핵심 사례
 bash tests/run-smokes.sh --affected        # 기준점 이후 바뀐 파일이 닿는 사례(정할 수 없으면 전체)
 bash tests/run-smokes.sh smoke-native-continuation.sh:C13   # 사례 하나가 든 묶음만
