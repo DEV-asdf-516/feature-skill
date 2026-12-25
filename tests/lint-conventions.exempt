@@ -3,7 +3,6 @@ lines	.claude/skills/feature/scripts/feature-run.sh	2797
 lines	tests/install-smoke.sh	1548
 lines	tests/smoke-codex-app-server.sh	1837
 lines	tests/smoke-native-bridge.sh	1659
-lines	tests/smoke-verification-gates.sh	1279
 time	tests/install-smoke.sh
 time	tests/smoke-codex-app-server.sh
 time	tests/smoke-contract-authoring.sh
@@ -21,4 +20,3 @@ time	tests/smoke-native-worker-rotation.sh
 time	tests/smoke-native-worker.sh
 time	tests/smoke-review-resolution.sh
 time	tests/smoke-unit-contract.sh
-time	tests/smoke-verification-gates.sh

@@ -81,7 +81,7 @@ if smoke_case C2; then
 - 사례 선택 없이 직접 실행(`bash tests/smoke-….sh`)하면 종전처럼 모든 사례를 한 프로세스에서 순서대로 돈다.
 - 새 묶음을 만들면 `bash tests/run-smokes.sh --plan <파일>` 로 작업 목록을, `bash tests/run-smokes.sh <파일>` 로 각 묶음이 혼자 통과하는지를 확인한다.
 
-나뉜 파일: `smoke-native-continuation`(C1~C15, 5묶음), `smoke-native-continuation-delivery`(C16~C23, 3묶음 — 두 파일은 공용 준비를 `tests/native-continuation-fixture.sh` 에서 source 한다), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R5~R6 의 3묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(final 1묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal · guards · release 의 3묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
+나뉜 파일: `smoke-native-continuation`(C1~C15, 5묶음), `smoke-native-continuation-delivery`(C16~C23, 3묶음 — 두 파일은 공용 준비를 `tests/native-continuation-fixture.sh` 에서 source 한다), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R5~R6 의 3묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(final 1묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal · guards · release 의 3묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음), `smoke-verification-gates`(flow · evidence 의 2묶음), `smoke-baseline-check`(baseline · verify 의 2묶음 — 둘은 공용 준비를 `tests/verification-gates-fixture.sh` 에서 source 한다). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
 
 install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 S 로 지점 S + 4 개를 정하고, 지점마다 일반 실패와 강제 종료를 넣어 2 × (S + 4) 건을 지점·유형별로 기록한다. 각 몫은 자기 기대 집합과 기록이 정확히 같아야 통과하고, 기록에서 한 건을 빼거나 겹친 사본을 대조가 거부하는지도 매번 확인한다.
 
@@ -130,7 +130,10 @@ bash tests/smoke-consensus-fingerprint.sh # 사용자 결정 scope 별 PASS 지�
 bash tests/smoke-user-escalation-resume.sh # 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS) 사용자 결정 뒤 검증자·디자이너 0회로 다음 단계, 미답·잘못된 답·stale provenance 차단, DOC_GAP 체인. LLM 호출 없음
 bash tests/smoke-worker-regression.sh     # worker-regression 하네스: 가짜 워커 DONE/DOC_GAP 종료 코드·impl PASS provenance 전제·usage summary. LLM 호출 없음
 bash tests/smoke-fast-check.sh            # 프로젝트 빠른 검사 연결: 미설정 생략·첫 검사/수정자 뒤 위반 시 리뷰어 0회·수정→재검사→리뷰→TEST→LINT·한도 소진·실행 오류·타임아웃·읽기 전용 위반·worktree 실행·승인 오용 방지·혼합 설치·한글 경로·TERM 무시 자식 정리·수정 턴 중단 뒤 재실행·미결정 복구·확정 멱등. LLM 호출 없음
-bash tests/smoke-verification-gates.sh    # 검증 게이트: Unit 정적 검사·위험도별 추가 검증·DONE 사후 분석 보고서, mock LLM 호출 수 비교 출력. LLM 호출 없음
+bash tests/smoke-verification-gates.sh    # 검증 게이트: Unit 정적 검사, mock LLM 호출 수 비교 출력. LLM 호출 없음
+bash tests/smoke-risk-verify.sh           # 검증 게이트: 위험도별 추가 검증, mock LLM 호출 수 비교 출력. LLM 호출 없음
+bash tests/smoke-baseline-check.sh        # 기준선 사전 검사·검사 설정 요약과 필수 검사·최종 verify 의 기준선 귀속. LLM 호출 없음
+bash tests/smoke-post-run-report.sh       # DONE 뒤 사후 분석 보고서: 비용 집계 일치·재실행 0회·손상 기록·부모 원장. LLM 호출 없음
 bash tests/smoke-tool-output.sh           # 러너 출력 표현 훅: 유효한 foreground 출력만 결과 블록·필수 줄·검증된 원문 경로로 교체, interrupted·background·이미지·블록 0/2개·섞인 명령·원문보다 크지 않은 표현·Agent/SendMessage·저장 실패·sha 불일치는 원출력 + 진단 행, 한도 넘는 stderr 의 필수 줄 보존. LLM 호출 없음
 bash tests/smoke-compaction-recovery.sh   # 조기 압축 설정 조회·후보 검사(설정 불변), 압축 복구 projection(PREPARED·살아 있는 감시자·감시 기록 없는 RESULT_READY·lstart 불일치·두 피처·NEED_USER·결속 없음·child), PreCompact 지침, 압축 분석. LLM 호출 없음
 bash tests/smoke-parent-usage.sh          # 부모 오케스트레이터 사용량: 합성 전사의 귀속(피처·shared·창 안 미귀속·미관측 세션), 스트리밍·재개·잘린 줄 멱등 수집, 가격 estimated/unknown·보조 호출 분리, 목적·지표, --cost-report·analyze 쓰기 없음·compare 라벨, 본문 미저장. LLM 호출 없음
