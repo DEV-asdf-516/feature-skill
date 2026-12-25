@@ -142,6 +142,8 @@ bash tests/smoke-native-agent-definitions.sh # native agent 정의 사전 준비
 bash tests/smoke-cli-exit-mismatch.sh     # 편집 역할이 변경을 만든 뒤 non-zero 로 끝나도 같은 편집을 반복하지 않음(WORKER_OUTCOME_UNCERTAIN·검증자/리뷰어 게이트). LLM 호출 없음
 bash tests/smoke-ntfy-notify.sh           # DONE 완료 ntfy 푸시 알림: 발송 1회·본문·타임아웃·미설정/HTTP 실패 무해·중복 방지·토큰 미노출·OS 분기 없음. LLM/실제 HTTP 호출 없음
 bash tests/smoke-codex-app-server.sh      # Codex App Server backend: 가짜 App Server 프로세스로 핸드셰이크·신규/재개·스키마·역할 정책(agents.enabled 누출 없음)·크래시 재개(추가 turn 0회)·완료 분기·backend 변경·격리·설치·사용량(누적값 차이·unknown). LLM 호출 없음
+bash tests/smoke-codex-app-server-gates.sh     # Codex App Server backend: 리뷰·합의 루프 통합, 하위 Agent 금지, 읽기 전용 스냅샷, 편집 역할의 필수 훅 게이트. LLM 호출 없음
+bash tests/smoke-codex-app-server-lifecycle.sh # Codex App Server backend: 단독 명령, thread 보관, 퇴화 감시, 승인 거절 경쟁, reconcile, 역할별 서비스 등급. LLM 호출 없음
 bash tests/smoke-codex-app-server-pipeline.sh # Codex 검증자·워커·리뷰어(App Server) + native 수정자 혼합 종단(DONE), codex exec·claude CLI 0회. LLM 호출 없음
 bash tests/run-smokes.sh smoke-node-free       # node 없는 PATH 에서 운영 진입점 전부(Python 가짜 App Server). LLM 호출 없음
 bash tests/run-smokes.sh smoke-runtime-upgrade # JS 런타임 시절의 피처·호출 기록 재개. LLM 호출 없음
