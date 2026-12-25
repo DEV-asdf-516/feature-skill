@@ -1,11 +1,8 @@
 # Pre-existing violations of conventions.md. Delete a line when its file or job is back within the limit; do not add lines.
-time	tests/smoke-contract-authoring.sh
 time	tests/smoke-contract-change-txn.sh@apply
 time	tests/smoke-contract-change-txn.sh@hold
 time	tests/smoke-contract-change-txn.sh@restore
 time	tests/smoke-contract-change-txn.sh@rollback
-time	tests/smoke-doc-gap-scope-extension.sh
-time	tests/smoke-doc-gap.sh
 time	tests/smoke-fast-check.sh
 time	tests/smoke-implementation-units.sh
 time	tests/smoke-native-discard-recovery.sh@R4

@@ -32,6 +32,8 @@
 #   S11. --record-decision: 질문에 경로를 끼운 손 줄은 INVALID 그대로, 같은 승인을 명령으로 기록하면 질문 원문·scope_extension 이 결속돼 확장 적용 → DONE
 #   S12. --record-decision 거부: 사유를 모두 내고 원장·정본·run-state·last-result·체크포인트 불변(모델 0), 원장 변조는 기존 사유
 #   S13. --record-decision 재전송·동시 기록·원장 교체 전후 중단·replaces
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: apply | recovery | restart | record
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -73,6 +75,7 @@ chmod +x "$TMP/bin/test-unit"
 
 # --- 계약 fixture ---
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 export MOCK_FC="$CONTRACT_FIXTURE_BIN"
 FID=smoke-scope-ext
 export CONTRACT_FEATURE_ID="$FID"
@@ -210,6 +213,7 @@ write_request() { # unit_files-json [gap_tag] [fingerprint]
 }
 lib() { ( source "$LOADER" >/dev/null 2>&1; "$@" ); }
 
+if smoke_case apply; then
 # ===== S1: 정상 확장 =====
 to_waiting_02 S1
 grep -q 'doc-gap-scope-extension.json' .agent-work/run-state.json && grep -qF "$(gap .gap_impl_fingerprint)" .agent-work/run-state.json && grep -q 'scope_extension' .agent-work/run-state.json \
@@ -328,7 +332,9 @@ bad_case version-1 v1_req
   _doc_gap_ext_policy_path tools/check.sh && _doc_gap_ext_policy_path tools/fast.sh && _doc_gap_ext_policy_path rules/a.yml && _doc_gap_ext_policy_path cfg/lint.yml \
   && ! _doc_gap_ext_policy_path cfg/build.conf && ! _doc_gap_ext_policy_path rulesx/a.yml ) || fail "S3: 검사 정책 입력 판정 불일치"
 pass "S3: 허용 범위 밖 요청 19종(제어 문자 경로·옛 요청 version 포함) → DOC_GAP_SCOPE_EXTENSION_INVALID(모델 0, manifest·체크포인트·요청 불변), 검사 정책 입력·하네스 게이트 판정"
+smoke_case_done apply; fi
 
+if smoke_case recovery; then
 # ===== S4: 중복·중단 =====
 to_waiting_02 S4; answer_ext 02 '{"02-drop":["cfg/build.conf"]}'; write_request '{"02-drop":["cfg/build.conf"]}'
 BASE_M="$(manifests_sha)"; REQ_SHA="$(sha .agent-work/doc-gap-scope-extension.json)"
@@ -569,7 +575,9 @@ rc="$(run_runner)"
   && grep -q 'check-ignore' .agent-work/run-state.json || { tail -15 "$TMP/run.log"; rm -f lnk; fail "S9i: check-ignore 실패 → ENV_ERROR(모델 0, 미적용) 기대, 실제 rc $rc/$(status)/$(reason)"; }
 rm -f lnk
 pass "S9i: check-ignore 가 0/1 이 아닌 종료(심볼릭 링크 아래 경로)면 판정 실패로 멈춤(ENV_ERROR, 모델 0, manifest·체크포인트 불변)"
+smoke_case_done recovery; fi
 
+if smoke_case restart; then
 # ===== S10(goal 71 R25): 적용된 확장 뒤 명시 재시작(체크포인트 archive) — 확장 경로가 빠진 projection 은 lock 과 어긋나 멈추고, 사유가 빠진 승인 경로를 이름으로 보인다 =====
 to_waiting_02 S10
 answer_ext 02 '{"02-drop":["cfg/build.conf"],"03-tail":["src/u03-extra.txt"]}'
@@ -810,7 +818,9 @@ rc="$(run_runner)"
   || { tail -20 "$TMP/run.log"; fail "S10f: 복구한 재확정 기록으로 확장 답이 DONE 까지 가지 않음 ($rc/$(reason))"; }
 rm -f src/u03-new.txt src/u03-more.txt
 pass "S10f(5차 P2-1·9차 계열): COMMITTED 뒤 재확정 기록이 0바이트·없음·형식만 맞는 위조·다른 ID·두 객체 → 복구가 고정한 적용 전 지문으로 다시 써 확장 답이 DONE. 확정할 수 없는 깨진 기록은 워커 진입·답 수리 전에 CONTRACT_CHANGE_INTERRUPTED"
+smoke_case_done restart; fi
 
+if smoke_case record; then
 # ===== S11~S13: --record-decision — 답을 체크포인트의 질문으로 기록한다 =====
 record() { : > "$MOCK_LOG"; bash "$RUN" --record-decision "$1" > "$TMP/rec.log" 2>&1; echo $?; }
 rec_result() { grep -q "^\[FEATURE-RESULT v1\] exit=$1 status=$2 reason=$3\$" "$TMP/rec.log"; }
@@ -924,6 +934,7 @@ case "$ra$rb" in 00|01|10) ;; *) cat "$TMP/rec-a.log" "$TMP/rec-b.log"; fail "S1
 mkdir .agent-work/.runner.lock && echo $$ > .agent-work/.runner.lock/pid; B="$(frozen_state)"
 fail1 locked --record-decision "$TMP/in.json"; rm -rf .agent-work/.runner.lock
 pass "S13: 교체 전 중단은 원장 불변·교체 뒤 중단은 다음 실행이 수용, 재전송은 같은 id(추가 없음), 다른 답은 지금 id 의 replaces 로만, 동시 기록은 한 줄, 락 보유 중이면 exit 1"
+smoke_case_done record; fi
 
 rm -rf "$TMP"
 echo "[SMOKE OK] doc-gap scope extension"

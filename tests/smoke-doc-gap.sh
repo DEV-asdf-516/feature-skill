@@ -29,6 +29,8 @@
 #      gap 의 unit 결정으로 고치면 같은 체크포인트에서 review-gap 워커 1회 → DONE
 #   O. --record-decision 으로 리뷰 gap 답 기록 → DONE, 리뷰 gap 의 scope_extension 은 거부
 # 이 사례들에서 .agent-work 에 Markdown 계약 파일(request·design·implementation·approach·decisions .md)이 생기지 않는다.
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: review | worker | reuse
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -59,6 +61,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'echo "test-$1" >> "$MOCK_LOG"' > "$TMP/bin/
 
 # --- 계약 fixture: 정본·원장(초안 수용) ---
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 FID=smoke-doc-gap
 export CONTRACT_FEATURE_ID="$FID"
 mkdir -p .agent-work/reviews && printf '{"feature":"%s"}\n' "$FID" > .agent-work/feature.json
@@ -198,6 +201,7 @@ record_guide() { # 이름 — 채운 입력이 그대로 기록된다(모델 0�
   [ "$rc" -eq 0 ] && grep -q 'status=DECISION_RECORDED' "$TMP/rec.log" && [ ! -s "$MOCK_LOG" ] || { cat "$TMP/rec.log"; fail "$1: 안내의 입력이 기록되지 않음(exit $rc)"; }
 }
 
+if smoke_case review; then
 # ===== 사례 A: 리뷰어 DOC_GAP only =====
 reset_tree; printf 'DOCGAP' > "$MOCK_STATE/review-next"
 rc="$(run_runner)"
@@ -326,7 +330,9 @@ rc="$(run_runner)"
 [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "E: tree 복구 후 재개 실패 ($rc/$(status))"; }
 no_reconsensus E
 pass "E: 대기 중 source 변경 → DOC_GAP_SOURCE_CHANGED(모델 0회, 원복 없음), 복구 후 재개"
+smoke_case_done review; fi
 
+if smoke_case worker; then
 # ===== 사례 F: unit 워커 DOC_GAP =====
 reset_tree; touch "$MOCK_STATE/undecided-02"
 rc="$(run_runner)"
@@ -440,7 +446,9 @@ rc="$(run_runner)"
 ( source "$LOADER"; impl_docs_accepted ) && fail "H-4: 답이 없는데 impl_docs_accepted 가 true"
 cp "$TMP/h4.journal" .agent-work/decisions.jsonl
 pass "H: 해결 provenance 는 좁은 우회문 — RESOLVED 뒤 정본 변경·위조는 재합의, 대기 중 DEC 밖 변경은 G1 거부(OWNERSHIP_DOC_GAP)·우회 수용은 DOC_GAP_SCOPE_EXCEEDED, 원장 답 삭제는 DECISION_JOURNAL_TAMPERED"
+smoke_case_done worker; fi
 
+if smoke_case reuse; then
 # ===== 사례 I: 코드 변경 없는 Gap A 직후 Gap B — Gap B 의 review-gap 워커를 건너뛰지 않는다 (feature 061 재현) =====
 tree_now() { bash -c "source $LOADER; snapshot_worktree_tree"; }
 sha_of() { shasum -a 256 "$1" | cut -c1-64; }
@@ -646,6 +654,7 @@ contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 R-01
 rc="$(run_runner)"; [ "$rc" -eq 0 ] && [ "$(status)" = DONE ] || { tail -20 "$TMP/run.log"; fail "O: 기록한 답 + DEC 반영 뒤 DONE 기대, 실제 $rc/$(reason)"; }
 no_reconsensus O
 pass "O: 리뷰 gap 답을 detail 의 입력으로 기록(link REVIEW_ISSUE·질문 원문), 대기 중 바뀐 source 위의 기록은 거부 → DEC 반영 → review-gap 워커 → DONE"
+smoke_case_done reuse; fi
 
 rm -rf "$TMP"
 echo "smoke-doc-gap: 전부 통과"

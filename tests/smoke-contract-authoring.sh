@@ -31,6 +31,8 @@
 #   F6. 수용 때 UNKNOWN 이던 unit 은 그 unit 진입에서 다시 확인 — 틀리면 그 unit 의 워커 0회 / F7. 이 저장소의 어댑터(tests/contract-preflight.sh)를 초안·candidate 수용에 연결
 #   D1. 디자이너의 범위 변경 거부 → --contract-draft --from-candidate 초안으로 이어서 완료, 지금 정본의 것이 아닌 candidate 는 거부
 #   V1. 첫 버전 1 초안·버전 내려가기 거부 / V2. 버전 1 design PASS 재사용 / V3. 버전 1 IMPL 의 초안·완료 unit·열린 gap 이어가기
+# 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
+# smoke-shards: chain | draft | late
 # =============================================================
 set -u
 unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIVE_TEE CLAUDE_PID
@@ -43,6 +45,7 @@ TMP="$(cd "$TMP" && pwd -P)"; WORK="$TMP/work"; SRC="$WORK/proj"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
 source "$PROJECT_SRC/tests/contract-fixture.sh"
+source "$PROJECT_SRC/tests/case-select.sh"
 FC_BIN="$SKILL_SRC/bin/feature-contract"
 fc() { "$FC_BIN" "$@"; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | awk '{print $1}'; }
@@ -87,6 +90,7 @@ unchanged() { # 이름
   done
 }
 
+if smoke_case chain; then
 # ===== A1 =====
 expect_stop A1 3 DESIGN_MISSING
 grep -q "$AW/contract-draft.toon" "$TMP/run.log" || fail "A1: DESIGN_MISSING 안내가 worktree 절대 경로의 contract-draft.toon 을 가리키지 않음"
@@ -260,7 +264,10 @@ for extra in --new --finalize --contract-impact --reapprove --new-review-attempt
 done
 park_draft
 pass "A10: --contract-show 는 TOON 출력·정본·state·run-state 불변, --contract-draft 는 초안·base 를 쓰고 있으면 덮지 않음, 다른 모드와 함께 쓰면 exit 1"
+smoke_case_done chain; fi
 
+# A11 은 뒤 묶음들이 쓰는 두 번째 프로젝트와 도우미를 만든다 — draft·late 묶음에서 함께 돈다
+if smoke_case draft || smoke_case late; then
 # ===== A11 =====
 # 검증자만 PASS 를 내는 가짜 codex 로 바꾼다(그 밖의 역할은 호출되면 실패)
 cat > "$TMP/codex-pass" <<'EOF'
@@ -375,7 +382,9 @@ plan_line() { # 이름 계약-단계 — 마지막 반환의 [SKILL REFERENCE] �
 tree_sum() { (cd "$WT" && git status --porcelain && find src -type f -exec shasum -a 256 {} + | LC_ALL=C sort); }
 UNITS2=("01-core:src/a.txt:tests/a.sh" "02-more:src/b.txt:tests/b.sh")
 TRUE_TESTS='.units[].targeted_test.argv = ["true"]'
+fi
 
+if smoke_case draft; then
 # ===== B0. 템플릿 자체 =====
 TW="$TMP/template-wt"; mkdir -p "$TW/docs" "$TW/src/orders"
 printf 'spec\n' > "$TW/docs/order-spec.md"; seq 10 > "$TW/src/orders/service.js"; seq 6 > "$TW/src/orders/repository.js"
@@ -607,7 +616,9 @@ new_feature esc-design; contract_fixture_design "$WT" esc-design "${UNITS2[@]}" 
 echo ASK > "$MOCK_STATE/block"; expect2 "B6 design ASK_USER" 2 ASK_USER; esc_guide "B6 design" design
 ! grep -qF '[CONTRACT PLAN]' "$TMP/run.log" "$AW/last-result.json" && [ ! -e "$AW/contract-plan.json" ] || fail "B6: 설계 에스컬레이션에 계약 작성 계획이 붙음: $(jq -c .skill_reference "$AW/last-result.json")"
 pass "B6: impl 합의 ASK_USER·DEADLOCK·MAX_ROUNDS(첫 중단·대기 재실행)의 참조 줄·last-result.json 에 계획 경로·요약, design 합의 ASK_USER 에는 없음, 답 기록 안내는 한 번"
+smoke_case_done draft; fi
 
+if smoke_case late; then
 # ===== V1. 첫 계약과 내려가기 =====
 new_feature ver
 [ "$(jq -r '.skill_reference[0] | test("CONTRACT PLAN")' "$AW/last-result.json")" = false ] && [ ! -e "$AW/contract-plan.json" ] || fail "V1: 설계 문서를 쓰는 DESIGN_MISSING 반환에 계약 작성 계획이 붙음"
@@ -870,5 +881,6 @@ grep -q '디자이너 차례에 계약이 초안 수용으로 바뀌었다' "$TM
 rc="$(run2 --contract-draft --from-candidate "$d1_cand")"
 [ "$rc" = 1 ] && [ ! -e "$AW/contract-draft.toon" ] || fail "D1: 정본이 바뀐 뒤의 옛 candidate 를 초안으로 받음(rc $rc)"
 pass "D1: 디자이너의 범위 변경 → 바뀐 경로와 --from-candidate 안내, 그 초안은 새 계약으로 Round 1 부터(지적에 디자이너 차례가 있음) 완료, 옛 candidate 는 거부"
+smoke_case_done late; fi
 
 echo "[SMOKE OK] contract authoring"
