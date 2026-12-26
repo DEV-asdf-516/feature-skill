@@ -2,7 +2,7 @@ mod support;
 
 use std::fs;
 use std::future::{pending, ready};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use feature_watch_app::mobile::settings::{DEFAULT_PORT, Settings, StartError, id
 use feature_watch_app::mobile::{Limits, Switch};
 use feature_watch_app::watch::Watch;
 use serde_json::{Value, json};
-use support::{HOST, LOGIN, fixture, free_port, owner_get, owner_stream, tailscale_status};
+use support::{
+    HOST, LOGIN, assert_closed, fixture, free_port, owner_get, owner_stream, tailscale_status,
+};
 use tauri::async_runtime::{block_on, spawn};
 use tokio::sync::oneshot;
 
@@ -68,11 +70,10 @@ impl App {
         block_on(self.switch.turn_on(ready(Ok(running()))))
     }
 
-    /// A change that failed: off, the file as before, no port open, and observations go on.
-    fn assert_untouched(&self, before: Option<String>, port: u16) {
+    /// A change that failed leaves the switch off, preserves settings and keeps observing.
+    fn assert_untouched(&self, before: &Option<String>) {
         assert!(!self.is_on());
-        assert_eq!(self.stored(), before);
-        assert_closed(port);
+        assert_eq!(&self.stored(), before);
         self.observe();
     }
 }
@@ -96,10 +97,6 @@ fn settings(enabled: bool, port: u16) -> Settings {
 fn earlier(enabled: bool, port: u16) -> String {
     json!({ "enabled": enabled, "port": port, "host": "old.ts.net", "login": "old@example.com" })
         .to_string()
-}
-
-fn assert_closed(port: u16) {
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
 #[test]
@@ -199,7 +196,7 @@ fn settings_are_complete_or_refused() {
             Err(StartError::SettingsUnreadable)
         );
         assert_eq!(app.turn_on(), Err(StartError::SettingsUnreadable));
-        app.assert_untouched(Some(text), free_port());
+        app.assert_untouched(&Some(text));
     }
     fs::remove_dir_all(&app.root).unwrap();
 }
@@ -296,15 +293,15 @@ fn a_failed_start_changes_nothing() {
     for (status, reason) in refused.into_iter().zip(reasons) {
         let status = ready(status.map(|s| s.to_string().into_bytes()));
         assert_eq!(block_on(app.switch.turn_on(status)), Err(reason));
-        app.assert_untouched(before.clone(), port);
+        app.assert_untouched(&before);
+        assert_closed(port);
     }
 
     let taken = TcpListener::bind(("127.0.0.1", port)).unwrap();
     assert_eq!(app.turn_on(), Err(StartError::PortUnavailable(port)));
-    assert!(!app.is_on());
-    assert_eq!(app.stored(), before);
-    app.observe();
+    app.assert_untouched(&before);
     drop(taken);
+    assert_closed(port);
 
     let writable = |mode| fs::set_permissions(&app.config, fs::Permissions::from_mode(mode));
     writable(0o500).unwrap();
@@ -313,7 +310,8 @@ fn a_failed_start_changes_nothing() {
         matches!(failed, Err(StartError::SettingsNotSaved(_))),
         "{failed:?}"
     );
-    app.assert_untouched(before, port);
+    app.assert_untouched(&before);
+    assert_closed(port);
     writable(0o700).unwrap();
 
     // Switching off closes the port even when it cannot be stored.
@@ -325,7 +323,8 @@ fn a_failed_start_changes_nothing() {
         matches!(failed, Err(StartError::SettingsNotSaved(_))),
         "{failed:?}"
     );
-    app.assert_untouched(on, port);
+    app.assert_untouched(&on);
+    assert_closed(port);
     writable(0o700).unwrap();
     fs::remove_dir_all(&app.root).unwrap();
 }
