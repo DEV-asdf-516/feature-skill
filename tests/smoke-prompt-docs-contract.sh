@@ -115,7 +115,7 @@ for n in $pitfall_cites; do case " $pitfall_sections " in *" $n "*) ;; *) fail "
 moves="$(grep -rnE 'doc-gap-resume\.json`? ?(을 )?(archive ?로 ?)?(옮기고|옮겨|치우고|치운 뒤|이동)' "$ENTRY" "$REFS" "$SRC_SKILL/scripts" | cut -c1-200 || true)"
 [ -z "$moves" ] || fail "DOC_GAP 안내: 체크포인트 파일을 옮기라고 함: $moves"
 for r in DOC_GAP_SCOPE_EXCEEDED DOC_GAP_LOCATION_UNRESOLVED DOC_GAP_SCOPE_EXTENSION_INVALID RESOLVED_GAP_REPEATED; do
-  awk -v r="\`$r\`" '/^### / { on = index($0, r) > 0 } on' "$REFS/exit-states-resume.md" | grep -Fq -- '--supersede-doc-gap' || fail "DOC_GAP 안내: '$r' 절에 --supersede-doc-gap 이 없음"
+  awk -v r="\`$r\`" '/^### / { on = index($0, r) > 0 } on && /--supersede-doc-gap/ { found = 1 } END { exit !found }' "$REFS/exit-states-resume.md" || fail "DOC_GAP 안내: '$r' 절에 --supersede-doc-gap 이 없음"
 done
 # (f) 줄 길이: Read 도구는 한 줄이 2,000자를 넘으면 뒷부분을 잘라 보여 준다 — 진입 문서·참조 문서의 어느 줄도 그 근처에 가지 않게 한다(코드 블록 포함).
 #     표의 한 행은 나눌 수 없으므로 긴 설명은 표가 아니라 절(### reason)과 문단으로 쓴다.
@@ -140,9 +140,9 @@ done
 [ "$(heading_count "$REFS/native-agent.md" '`NATIVE_AGENT_REQUIRED`')" = 1 ] || fail "참조 문서 계약: native-agent.md 에서 \`NATIVE_AGENT_REQUIRED\` 를 담은 ##·### 제목이 정확히 하나가 아님"
 round_trip="$(awk '/^[ \t]*(```|~~~)/ { f = !f } !f && /^## / { on = index($0, "`NATIVE_AGENT_REQUIRED`") > 0 } on' "$REFS/native-agent.md")"
 for phrase in '정확히 한 번' 'dispatch_line' '다시 호출하지 않는다' '같은 `feature-run.sh` 명령을 재실행' '`model`·`isolation` 인자를 주지 않는다' '요약·재작성'; do
-  printf '%s\n' "$round_trip" | grep -Fq -- "$phrase" || fail "참조 문서 계약: native-agent.md 정상 왕복 절에 '$phrase' 가 없음"
+  [[ "$round_trip" == *"$phrase"* ]] || fail "참조 문서 계약: native-agent.md 정상 왕복 절에 '$phrase' 가 없음"
 done
-printf '%s\n' "$round_trip" | grep -q '^#.*`NATIVE_DISPATCH_DENIED`' && fail "참조 문서 계약: native-agent.md 정상 왕복 절 안에 NATIVE_DISPATCH_DENIED 복구 절이 있음"
+grep -q '^#.*`NATIVE_DISPATCH_DENIED`' <<< "$round_trip" && fail "참조 문서 계약: native-agent.md 정상 왕복 절 안에 NATIVE_DISPATCH_DENIED 복구 절이 있음"
 # 통합 절과 WORKER_SESSION_* 의 추가 읽기 경로는 진입 문서가 명시한다
 grep -Fq '`DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`' "$ENTRY" || fail "SKILL.md: 통합 절(reason 둘이 한 절) 안내가 없음"
 grep -q 'WORKER_SESSION_\*.*references/pipeline-contracts.md' "$ENTRY" || fail "SKILL.md: WORKER_SESSION_* 의 pipeline-contracts.md 읽기 경로가 없음"
