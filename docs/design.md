@@ -76,7 +76,7 @@
   - 앞선 호출(예: test-fix 전 워커 턴)이 초과했다가 마지막 호출에서 줄어도 증거가 남는다.
   - 관측값이 하나도 없으면 판단을 보류하고 세션을 유지하며, 마지막 unit 뒤에는 그 자리에서 교체하지 않는다(아래 후속 경계에서 다시 본다).
 - 후속 경계: 모든 unit 이 끝난 뒤 verify-fix, check-fix, review-gap 워커 호출 직전에 같은 기준을 다시 본다(native 는 마지막 unit 의 행과 unit 밖 행, claude CLI·codex 는 마지막 워커 호출 행). 그 지점의 기존 게이트가 결속한 tree(승인 지문, doc-gap 체크포인트, unit 완료, 수정자, 이전 수정 턴의 after tree)가 현재와 같을 때만 교체하고(`worker-handoff.json` version 2), 아니면 사유를 로그에 남기고 세션을 유지한다. 새 세대의 첫 후속 호출은 구현 문맥 전문을 받는다.
-- `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`: native 워커 전용 절대 상한, 기본 200000(교체는 unit 경계에서만 일어나므로 다음 unit 이 자랄 여유를 남기고 요청마다 다시 읽는 캐시 컨텍스트를 줄이는 값. 실측 최적값은 아니고 [비용 비교 실험](experiments/worker-rotation-cost.md)으로 확인한다). 0 은 이 상한만 끈다(고정 임계치·비율은 그대로, 전체 비활성은 `WORKER_SESSION_ROTATE_INPUT_TOKENS=0`). `config.sh` 에 이 줄이 없어도 200000 이고, 0 이상의 정수가 아니면 워커 호출 전에 `env_error` 로 멈춘다.
+- `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`: native 워커 전용 절대 상한, 기본 240000(교체는 unit 경계에서만 일어나므로 다음 unit 이 자랄 여유를 남기고 요청마다 다시 읽는 캐시 컨텍스트를 줄이는 값. 실측 최적값은 아니고 [비용 비교 실험](experiments/worker-rotation-cost.md)으로 확인한다). 0 은 이 상한만 끈다(고정 임계치·비율은 그대로, 전체 비활성은 `WORKER_SESSION_ROTATE_INPUT_TOKENS=0`). `config.sh` 에 이 줄이 없어도 200000 이고, 0 이상의 정수가 아니면 워커 호출 전에 `env_error` 로 멈춘다.
 - 비용 기반 교체(선택): `WORKER_SESSION_ROTATE_POLICY` 는 `threshold`(기본, 위 규칙만, 종전 동작) / `cost`.
   - `cost` 는 위 규칙의 결과가 '유지'인 같은 경계(위 판단·재평가·후속 경계, 같은 게이트 뒤)에서만 관측값으로 한 번 더 비교한다(모델·LLM 호출 없음). 위 규칙이 교체하면 비용은 보지 않는다.
   - C = 현재 세대의 마지막 컨텍스트, F = 세대들의 첫 요청 컨텍스트(native 행의 `context_first_turn`), E = 세대별 첫 완료 unit 의 재탐색 증가분, R = 남은 unit × 완료 unit 당 워커 호출 수, 단가 = 관측 모델의 Claude 가격표 캐시 읽기와 관측한 5분/1시간 분할의 캐시 쓰기 실효 단가.

@@ -24,7 +24,7 @@
 #   H. 워커 실행 중 정본(그 unit closure 레코드)·사용자 결정 원장 변경 → impl 합의 무효이므로 NATIVE_PENDING_CONTRACT_STALE(재합의 게이트 우회 없음, 결과 미수용).
 #      합의 입력이 아닌 변경(검사 설정 등)은 K·L 이 수용 직전 입력 지문 대조(NATIVE_STALE_REQUEST)로 본다.
 #   I. 워커 요청 대기 중 WORKER_MODEL 을 codex 모델로 변경 → NATIVE_PENDING_BACKEND_CHANGED, CLI 0회, 설정 원복 시 같은 요청 수용.
-#   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 200000·바로 아래 값은 유지)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치·반복 시 중복 교체 없음/완료 직후 중단/외부 tree 변경/완료 tree 증거 없음/저널 대체/부모 세션 변경/계약 변경/원장 상세 불일치)·정상 완료 경계의 원장 불일치·다른 메인 세션의 재실행 pass·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
+#   N. native 교체 판단 : unit·세대·Agent 의 모든 호출 행의 context_peak — 비율·절대 상한(설정 줄 없어도 기본 240000·바로 아래 값은 유지)·임계치 미만·압축·진행 중 초과·누적만 초과·경계 재평가(저널 일치·반복 시 중복 교체 없음/완료 직후 중단/외부 tree 변경/완료 tree 증거 없음/저널 대체/부모 세션 변경/계약 변경/원장 상세 불일치)·정상 완료 경계의 원장 불일치·다른 메인 세션의 재실행 pass·마지막 unit·handoff 변조·전체 비활성·상한만 끔·설정 형식 오류.
 #   M. 구현 후 미결정(UNDECIDED) → 체크포인트 정리 뒤 검증자·디자이너 0회로 같은 Agent RESUME(규칙·문맥 full), 결과 수용 → DONE.
 #      (사용자 결정의 계약 반영·범위 확장을 거치는 DOC_GAP 재개는 DOC_GAP 경로의 journal 전환(U05)과 함께 되살린다)
 # check-fix·review-gap 호출 지점의 native 재실행 pass 는 tests/smoke-native-pipeline.sh 가 실행한다.
@@ -87,7 +87,7 @@ sed -i.bak "s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.
   s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"native\"|; s|^WORKER_MODEL=.*|WORKER_MODEL=\"claude-opus-5-5\"|; s|^DESIGN_REVISION_MODEL=.*|DESIGN_REVISION_MODEL=\"gpt-6-sol\"|; \
   s|^VALIDATOR_MODEL=.*|VALIDATOR_MODEL=\"gpt-6.2-astra\"|; s|^REVIEWER_MODEL=.*|REVIEWER_MODEL=\"gpt-5.6-sol\"|; s|^FIXER_MODEL=.*|FIXER_MODEL=\"gpt-5.6-sol\"|; \
   s|^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*|WORKER_SESSION_ROTATE_INPUT_TOKENS=\"\${WORKER_SESSION_ROTATE_INPUT_TOKENS:-1000000}\"|; \
-  s|^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=.*|WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=\"\${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-200000}\"|" "$CFG" && rm -f "$CFG.bak"
+  s|^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=.*|WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=\"\${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-240000}\"|" "$CFG" && rm -f "$CFG.bak"
 
 cd "$TMP/repo" || exit 1
 git init -q

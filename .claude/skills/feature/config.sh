@@ -102,9 +102,9 @@ WORKER_SESSION_ROTATE_INPUT_TOKENS="${WORKER_SESSION_ROTATE_INPUT_TOKENS:-100000
 # native Agent 런타임은 창 크기를 노출하지 않으므로 native 워커는 실제로 위 고정 임계치와 아래 절대 상한으로 판단한다.
 WORKER_SESSION_ROTATE_CONTEXT_RATIO="${WORKER_SESSION_ROTATE_CONTEXT_RATIO:-0.8}"
 # native Agent 워커 전용 절대 컨텍스트 상한(토큰): unit·세대·Agent 의 어느 호출 행이든 context_peak 이 이 값 이상이면 위 두 조건과 별개로 다음 unit 부터 교체한다.
-# 0 = 이 상한만 끈다. 기본 200000은 이전 unit 문맥의 반복 캐시 읽기를 줄이기 위한 경계값이다.
+# 0 = 이 상한만 끈다. 기본 240000은 이전 unit 문맥의 반복 캐시 읽기를 줄이기 위한 경계값이다.
 # 설정 줄이 없어도 같은 값을 쓴다. 명시 값은 유지한다. claude CLI·codex 워커에는 적용하지 않는다.
-WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-200000}"
+WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS="${WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS:-240000}"
 # 세션 교체 정책: threshold(기본, 위 임계치·상한만 — 종전 동작) / cost. cost 는 위 규칙이 '유지'로 끝난 같은 경계에서 한 번 더,
 # 관측값만으로 같은 세션 유지의 반복 캐시 읽기 비용과 새 세션의 캐시 쓰기 비용을 비교한다(모델 호출 없음). 위 규칙이 교체하면 비용은 보지 않는다.
 #   교체 조건: R_min × (C − F_max − E_max) × 캐시 읽기 단가 > (F_max + E_max) × (캐시 쓰기 단가 − 캐시 읽기 단가) × (1 + 아래 여유)
