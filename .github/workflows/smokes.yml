@@ -31,7 +31,7 @@ jobs:
           bash tests/run-smokes.sh --full --plan --json > "$RUNNER_TEMP/plan.json"
           jq -ce '
             .jobs | group_by(.file) | sort_by(-length) | map(.[0].file) as $files
-            | [5, ($files | length)] | min as $n
+            | [9, ($files | length)] | min as $n
             | {include: [range($n) as $i | {
                 group: ($i + 1), files: [$files[range($i; ($files | length); $n)]]
               }]}
