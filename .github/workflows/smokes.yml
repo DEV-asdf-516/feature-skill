@@ -1,0 +1,35 @@
+name: Full smokes
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Full suite at the PR base
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          bash tests/run-smokes.sh --full -j 4 | tee "$RUNNER_TEMP/full.log"
+      - name: Report timings
+        if: always()
+        shell: bash
+        run: |
+          report=$(sed -n 's|^기록: \(.*\/run.json\) (계획 .*|\1|p' "$RUNNER_TEMP/full.log")
+          jq -c 'del(.jobs)' "$report"
+          jq -c '.jobs[] | [.id,.result,.sec,.user_cpu_sec,.sys_cpu_sec]' "$report"
