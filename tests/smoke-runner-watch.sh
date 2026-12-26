@@ -82,14 +82,14 @@ mkdir -p "$WORK/nolock"
 t0="$(date +%s)"; out="$(bash "$WATCH" "$WORK/nolock" --interval 1 --startup-sec 2 2>&1)"; rc=$?
 [ "$rc" = 3 ] && printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] START_TIMEOUT' && ! printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] END' && [ $(( $(date +%s) - t0 )) -ge 2 ] \
   && ok "러너 없음 → 시작 대기 뒤 START_TIMEOUT·exit 3" || fail "러너 없음: rc=$rc out=$out"
-# 시작 검사의 폴링 지점을 표시한다. 감시자마다 별도 서브셸이므로 실제 러너나 다른 사례의 sleep 에는 영향이 없다.
-startup_watch() {
-  sleep() {
-    if [ -d "$WORK_DIR/.runner.lock" ]; then echo poll-lock; else echo poll-start; fi
-    command sleep 0.1
-  }
-  source "$WATCH" "$1" --interval 1 --startup-sec 20
-}
+# 시작 검사에서만 폴링 지점을 표시한다. 실행기가 초기 상태를 읽기 전에 파일을 쓰는 경합을 피한다.
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/sleep" <<'SH'
+#!/bin/sh
+if [ -d "$WATCH_ROOT/.agent-work/.runner.lock" ]; then echo poll-lock; else echo poll-start; fi
+exec /bin/sleep 0.1
+SH
+chmod +x "$WORK/bin/sleep"
 wait_for_line() {
   local n=0
   until grep -qF "$2" "$1" 2>/dev/null; do
@@ -99,7 +99,7 @@ wait_for_line() {
 }
 # 5b. 감시자가 먼저 시작 → .agent-work·pid 없는 락(mkdir 직후) → pid 기록 → 러너 종료: 조기 END 없이 RUNNER 다음 END
 SR="$WORK/startrace"; mkdir -p "$SR"; OUT2="$WORK/out2.txt"
-startup_watch "$SR" > "$OUT2" 2>&1 & W2=$!
+PATH="$WORK/bin:$PATH" WATCH_ROOT="$SR" bash "$WATCH" "$SR" --interval 1 --startup-sec 20 > "$OUT2" 2>&1 & W2=$!
 wait_for_line "$OUT2" poll-start
 mkdir -p "$SR/.agent-work/.runner.lock"; printf '{"stage":"design","status":"RUNNING"}\n' > "$SR/.agent-work/run-state.json"
 wait_for_line "$OUT2" poll-lock
@@ -114,7 +114,7 @@ wait "$W2"; rc=$?
   && ok "감시자 먼저 시작 → RUNNER → END(run-state 상태 포함)" || fail "시작 경쟁: rc=$rc $(cat "$OUT2")"
 # 5c. 감시가 pid 를 보기 전에 러너가 끝남(아주 빠른 exit 42) → 종료 상태를 잃지 않는 END
 FR="$WORK/fastrun"; mkdir -p "$FR"; OUT3="$WORK/out3.txt"
-startup_watch "$FR" > "$OUT3" 2>&1 & W3=$!
+PATH="$WORK/bin:$PATH" WATCH_ROOT="$FR" bash "$WATCH" "$FR" --interval 1 --startup-sec 20 > "$OUT3" 2>&1 & W3=$!
 wait_for_line "$OUT3" poll-start
 mkdir -p "$FR/.agent-work"; printf '{"stage":"review","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$FR/.agent-work/run-state.json"
 n=0; while alive "$W3" && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
