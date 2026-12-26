@@ -187,11 +187,17 @@ esac
 # 리뷰 체크포인트는 건드리지 않는다 — 이 중단은 리뷰 결과가 아니므로 리뷰 JSON 을 만들지 않고, 수정자(리뷰 JSON 이 입력 계약이다)도 부르지 않는다.
 # 재실행은 같은 체크포인트로 돌아와 검사부터 다시 한다(코드가 바뀌었으면 기존 재개 규칙이 새 attempt Round 1 로 보낸다).
 # 실행 오류를 위반으로 보내지 않는다: 도구가 못 돈 것을 코드 수정으로 풀 수 없고, 검사가 코드를 바꿨으면 그 진단은 지금의 코드에 대한 것이 아니다.
-fast_check_gated=0
+fast_check_gated=0; review_fast_receipt=""
 fast_check_gate() { # label
-  local fc_rc=0
-  fast_check_gated=1
+  local fc_rc=0 gate_key=""
+  fast_check_gated=1; review_fast_receipt=""
+  if fast_check_configured && [ "$(role_backend REVIEWER)" = claude_native ]; then
+    gate_key="$(fast_check_inputs 2>/dev/null)" || gate_key=""
+  fi
   fast_check_run "$1" || fc_rc=$?
+  if [ "$fc_rc" = 0 ] && [ -n "$gate_key" ]; then
+    review_fast_receipt="$(fast_check_receipt "$gate_key" 2>/dev/null)" || review_fast_receipt=""
+  fi
   case "$fc_rc" in
     0|10) return 0;;
     20)
@@ -390,12 +396,6 @@ elif [ "$invalid_resume" = 0 ] && [ -f "$RESUME_STATE" ]; then
   fi
 fi
 
-# 리뷰어 차례로 들어가는 실행: attempt 디렉터리를 만들기 전에 검사한다(위반으로 멈춘 재실행이 빈 attempt 디렉터리를 쌓지 않게).
-# 무효 출력 재개(invalid_resume)는 그 판정(저장된 출력을 쓸 수 있는가)이 먼저다 — 아래 재개 판정을 지난 뒤 루프 진입 직전에 검사한다.
-if [ "$invalid_resume" = 0 ] && [ "$next_step" = REVIEWER_PENDING ]; then
-  fast_check_gate "before-review round $round"
-fi
-
 # native Agent 리뷰어의 Round 1 재실행 pass: Round 1 은 결과를 받기 전까지 체크포인트가 없다(save_review_checkpoint 는 판정 뒤에만). 1차 실행이 attempt 디렉터리를
 # 만들고 요청을 발행한 뒤 exit 42 로 나갔으므로, 아래의 "비어 있는 다음 번호" 규칙을 그대로 타면 재실행이 attempt 를 하나 올려 다른 호출 지점이 되고
 # 진행 중인 요청과 어긋난다(NATIVE_PENDING_MISMATCH). 진행 중인 요청이 리뷰어의 Round 1 이면 그 요청의 attempt 를 그대로 잇는다 — 새 리뷰 시도를
@@ -410,6 +410,18 @@ if [ -z "$attempt" ] && [ "$NEW_ATTEMPT" != 1 ] && native_pending_present && [ "
         echo "[$(date '+%F %T')] 리뷰어 native 요청 진행 중(attempt $attempt round 1) — 같은 attempt 로 호출 지점에 돌아가 결과를 확인한다"
       fi;;
   esac
+fi
+
+# 새 attempt를 만들기 전에 검사한다. 같은 native 리뷰의 결과를 받는 두 번째 진입에 한해
+# 발행 시 PASS와 현재 입력을 대조한다. 저장 출력·승인 재사용, 다른 round에는 이 근거를 쓰지 않는다.
+if [ "$invalid_resume" = 0 ] && [ "$next_step" = REVIEWER_PENDING ]; then
+  if [ -n "$attempt" ] && [ "$NEW_ATTEMPT" != 1 ] &&
+     native_review_check_current "$(printf 'impl-review-a%02d-round-%02d' "$attempt" "$round")"; then
+    fast_check_gated=1
+    echo "[$(date '+%F %T')] [fast-check] 동일 native 리뷰의 발행 전 PASS 확인(attempt $attempt round $round) — 검사 명령 추가 실행 없음"
+  else
+    fast_check_gate "before-review round $round"
+  fi
 fi
 
 # Phase 4 재진입마다 attempt 디렉터리를 새로 잡아 이전 승인·리뷰 증거를 보존한다 (체크포인트 재개 시엔 기존 attempt 유지)
@@ -686,7 +698,7 @@ $feature_contract_block
       delivery_record_issue "$ref_record" "$review_label" "reviewer-a$attempt_tag" "$review_plan" "$review_blocks" \
         || { echo "[FAIL] 리뷰어 전달 기록 실패: $ref_record" >&2; exit 1; }
       reviewer_guard_before="$(contract_guard_snapshot)"
-      native_pre_begin REVIEWER && native_pre_put contract_guard_before "$reviewer_guard_before" && native_pre_put delivery_plan "$review_plan" \
+      native_pre_begin REVIEWER && native_pre_put fast_check_receipt "$review_fast_receipt" && native_pre_put contract_guard_before "$reviewer_guard_before" && native_pre_put delivery_plan "$review_plan" \
         || { echo "[FAIL] 리뷰어 호출 전 상태 기록 실패" >&2; exit 1; }
     fi
     USAGE_DELIVERY_JSON="$review_delivery"

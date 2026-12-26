@@ -103,14 +103,14 @@ implementation:
     - id: TST-001
       acceptance_refs[1]: AC-001
       implementation_refs[1]: IMP-001
-      input_fixture: "Customer limit 100, items totalling 150."
-      observable_assertion: CreditLimitExceeded is thrown and no order is saved.
+      input_fixture: "Existing tests/orders-smoke.sh over-limit case: customer limit 100, items totalling 150."
+      observable_assertion: CreditLimitExceeded is thrown, one rejection is logged and no order is saved.
       setup_boundary: In-memory repository; no network.
     - id: TST-002
       acceptance_refs[1]: AC-001
       implementation_refs[2]: IMP-001,IMP-002
-      input_fixture: Fixture customer from tests/orders-fixtures.
-      observable_assertion: The limit comes from findCreditLimit.
+      input_fixture: "Two customers from tests/orders-fixtures with limits 100 and 200 place orders totalling 150 each."
+      observable_assertion: Only the first order is rejected. The second order is saved.
 approach:
   decisions[2]:
     - id: DEC-001

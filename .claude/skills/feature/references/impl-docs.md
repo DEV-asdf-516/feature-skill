@@ -2,7 +2,18 @@
 
 > feature 스킬 참조 문서(`SKILL.md` 에서 분리한 원문). 읽는 시점: `NEED_DOCS(IMPL_DOCS_MISSING)`·`CONTRACT_DRAFT_INVALID`·`CONTRACT_INVALID` 반환 직후, 그리고 계약 초안의 implementation·approach·units 절을 쓰거나 고치기 직전. 본문의 "Phase 0 3번/4번" 은 `references/phase0-design.md` 다 — **구현 계약을 쓰기 전에 그 파일의 3번(conventions 재대조)·4번(material decision 확인 세 가지)도 함께 읽는다.** 이 파일만 읽고 쓰면 컨벤션 대조 절차 없이 쓰는 것이다.
 
-### 구현 계약 작성 (`IMPL_DOCS_MISSING` 반환 시)
+## 구현 시작 절차
+
+1. 같은 피처 명령에 `--contract-draft`를 붙여 수용된 설계에서 초안과 .base를 받는다. 기존 초안을 임의로 덮지 않는다. `[CONTRACT PLAN]`의 활성 검사·정책·쓰기 권한, `[CONTRACT EVIDENCE]`의 적중 근거와 변경될 단언, worktree conventions를 대조한다. 제공된 초안을 사용할 때도 필수 검사를 그대로 거친다.
+2. 직접 작성·수정할 때는 아래 구현 계약 작성의 해당 항목 1~4를 확인한다. stage IMPL에 설계를 유지하고 다음을 추가한다.
+   - IMP마다 정확한 CREATE/MODIFY 경로, 공개 심볼·소유 책임·외부 동작·상태 순서·필요한 설정과 테스트를 지정한다. 등록·내보내기·검사 경로와 영향받는 기존 테스트를 확인한다. 파일 삭제는 허용하지 않는다.
+   - TST는 관찰 결과로 AUTOMATED AC를 덮는다. 기존 검사와 선택자로 충분하면 재사용한다. 빠진 단언은 기존 사례에 보강하고 새로운 실패 양상이나 명시적 요구에만 별도 사례를 추가한다.
+   - DEC는 material 결정과 강제 규칙을 REQUIRED로 명시하고, 구현 표현은 DELEGATED로 남긴다. 실제 근거·변경 경로 연결·공용 책임 재사용·동작 분기를 확인한다. 불확실한 제품 결정은 사용자에게 묻는다.
+   - unit은 기능별로 순서대로 나눈다. IMP와 TST는 각각 한 번만 소유한다. 필요한 의존을 연결하고 해당 동작을 검증할 최소 충분한 targeted_test argv를 고른다. 영향이 불명확하면 검사한다. 검사기·테스트 선택자가 있으면 실행 없는 계획을 확인한다.
+3. 초안을 준비한 뒤 원래 러너 명령으로 검사를 받는다. 충돌·필수 경로·프로젝트 전제·검증 누락·새 권한 문제는 아래 해당 항목을 먼저 확인한다. 워커 진입 후 범위나 계약을 고치기 전에 러너의 변경 계획과 사용자 승인을 거친다.
+
+
+## 구현 계약 작성 (`IMPL_DOCS_MISSING` 반환 시)
 
 **완료 기준에서 역으로 배정한다.** 명시된 필수 목록이 있으면 기존 최종 검사 입력 전체를 읽고, 각 항목의 책임 unit·검사 근거·현재 판정 가능 여부를 맞춘다. 이미 충족, 맡았지만 미구현, 담당 없음, 근거 부족, 승인된 제외·대체를 구분한다. 일부를 보충했으면 남은 차집합과 중복을 함께 확인한다. 별칭을 필수로 따로 셀지, 실행 불가의 대상 환경과 원인, 보고서가 실제 쓰는 항목, 음성 테스트가 마지막 성공 사례에서도 살아 있는지는 소스를 확인한다. 기존 목록·검사가 없으면 새 보편 게이트를 만들지 않는다. 정리한 ID 배열과 담당 행이 이미 있으면 `bash <skill_dir>/scripts/compare-required-coverage.sh <ID 배열> <담당 행 배열>` 로 누락·중복·근거 없는 행을 한 번에 대조할 수 있다. 행은 `{id,unit,status,evidence}`, 상태는 `pass|planned|blocked|approved_exception`이고 승인된 제외에는 `decision`도 넣는다. 이 도구는 출처 근거와 실제 사용자 승인을 대신 판정하지 않으며 자동 실행되지 않는다.
 
@@ -24,6 +35,9 @@
 1. **`implementation` 절 — 무엇을** 구현하는가(도메인 지식)를 **material implementation contract** 수준으로 확정한다. 계획서가 아니지만 코드 blueprint 도 아니다 — 워커가 제품·아키텍처·책임 경계·재사용 관계·비용 특성을 새로 선택하지 않을 만큼만 구체화한다.
    - `points`(IMP): 구현 대상마다 `design_refs`, `changes`(변경·생성 대상 경로와 파일 연산 — 아래 2번), material public·package `symbols`(path·name·`ADD`/`MODIFY`/`USE`·signature), `responsibility`(누가 판단·조립하는가), `behavior`(테스트할 observable behavior), 필요할 때만 `inputs`·`outputs`·`state`(외부 상태 변경)·`call_order`(중요한 호출·상태 변경 순서), 근거 `evidence`.
    - `tests`(TST): `acceptance_refs`·`implementation_refs`·`input_fixture`·`observable_assertion`(테스트 계약). INVARIANT 가 아닌 DES 는 AC(MANUAL 포함)가 가리키거나 그 DES 를 실현하는 IMP 를 TST 가 덮어야 한다(`TRACE_DES_UNVERIFIED`).
+   - **기존 검증을 먼저 배정한다.** TST 는 확인할 동작을 기록한다. 새 테스트 함수·파일의 수를 정하지 않는다. 기존 테스트의 입력, 실제 진입점, 관찰 결과와 실행 선택자를 대조한다. 이미 회귀를 잡으면 해당 경로·사례를 `input_fixture` 에 인용하고 기존 검사를 실행한다. 바꿀 내용이 없는 테스트 파일은 `changes` 에 넣지 않는다.
+     같은 경로에서 단언 하나가 빠졌으면 그 사례를 보완한다. 새 사례는 놓치는 실패 양상이나 사용자·프로젝트의 명시 요구가 있을 때 추가한다. 여러 AC 를 같은 입력과 단언으로 검증하면 `acceptance_refs` 로 묶는다. 구현 문자열·private helper 호출만 확인하면 실제 동작이 깨져도 통과할 수 있으므로 공개 진입점과 관찰 가능한 결과를 우선한다.
+     각 AUTOMATED AC 는 TST 에 연결하고 TST 마다 소유 unit 을 하나만 지정한다. 별도 TST 를 맡지 않은 unit 은 `test_refs: []` 도 가능하다. 모든 unit 의 `targeted_test` 는 계속 필수다. 빈 명령이나 MANUAL 전환으로 검사를 생략하지 않는다.
    - 쓰지 않는 것: private helper 이름·개수, local 변수 이름, local collection 배치, for/stream, 동일 overload 중 하나, 의미 차이 없는 intermediate result type, production pseudocode(material control-flow 가 복잡해 오해를 막을 때만 DEC 의 `control_flow` 로).
 2. **변경 범위 — IMP 의 `changes`.** 이번 피처가 변경·생성하는 **정확한 경로**와 그 경로에 하는 파일 연산 `operation` 을 IMP 마다 적는다. 러너가 워커 진입 때 정본에서 실행 projection `feature-scope.json`(모든 changes 의 합집합)과 `implementation-units.json`(unit 별 scope)을 만들고 `feature-scope.lock.json`·`implementation-units.lock.json` 으로 확정한다 — 두 파일은 작성 대상이 아니다.
    - `CREATE`: 지금 없는 경로. `NEW_FILE_ROOT` 는 이것만 받는다(`CHANGE_OPERATION_KIND`).

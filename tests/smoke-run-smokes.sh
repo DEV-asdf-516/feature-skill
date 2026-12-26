@@ -60,6 +60,37 @@ run_case
 [ "$RC" = 1 ] && ok "2: exit 1" || fail "2: exit $RC (1 기대) — $OUT"
 grep -q '^FAIL tests/smoke-fail.sh [0-9]*s$' <<< "$OUT" && ok "2: 실패 줄" || fail "2: 실패 줄 — $OUT"
 
+# ---- 2b. 첫 실패 후 대기열만 중단한다. 미실행 묶음을 통과·실패·누락·실행 시간으로 세지 않는다.
+new_case failfast
+smoke smoke-first.sh "$FAIL_BODY"
+shard_smoke smoke-next.sh 'A | B' 'echo ran > "$PIDS/late"; exit 1'
+mkdir -p "$CASE/.agent-work"
+printf '%s\t%s\tPASS\n' tests/smoke-first.sh 30 tests/smoke-next.sh@A 2 tests/smoke-next.sh@B 1 > "$CASE/.agent-work/smoke-timings.tsv"
+bash "$CASE/tests/run-smokes.sh" -j 1 --fail-fast > "$CASE/out.txt" 2>&1; RC=$?
+fflogs="$(logs_of)"
+[ "$RC" = 1 ] && [ ! -e "$CASE/pids/late" ] && grep -q '^SKIP tests/smoke-next.sh ' "$fflogs/summary.txt" &&
+  jq -e '.fail_fast and .exit_code==1 and .missing==[] and (.jobs|length)==1 and (.skipped|length)==2' "$fflogs/run.json" >/dev/null &&
+  grep -qF $'smoke-next.sh@A\t2\tPASS' "$CASE/.agent-work/smoke-timings.tsv" &&
+  ok "2b: 실패 후 미실행 작업만 SKIP" || fail "2b: 실패 후 대기열 판정 — $(cat "$CASE/out.txt")"
+smoke smoke-first.sh "$PASS_BODY"
+shard_smoke smoke-next.sh 'A | B' 'for c in A B; do if smoke_case "$c"; then smoke_case_done "$c"; fi; done'
+bash "$CASE/tests/run-smokes.sh" -j 1 --fail-fast > "$CASE/out.txt" 2>&1; RC=$?
+[ "$RC" = 0 ] && jq -e '.skipped==[] and (.jobs|length)==3 and all(.jobs[]; .result=="PASS")' "$(logs_of)/run.json" >/dev/null &&
+  ok "2b: 수정 뒤 모든 작업 실행" || fail "2b: 수정 뒤 전부 검사하지 않음 — $(cat "$CASE/out.txt")"
+
+# ---- 2c. 먼저 실행한 두 작업은 서로의 시작을 확인한다. 나중에 끝난 시간 초과도 일반 실패보다 우선한다.
+new_case failfast_parallel
+smoke smoke-first.sh 'for i in {1..100}; do [ ! -e "$PIDS/started" ] || exit 1; sleep 0.05; done; exit 125'
+smoke smoke-timeout.sh 'touch "$PIDS/started"
+for i in {1..100}; do grep -q "^FAIL tests/smoke-first.sh " out.txt && exit 124; sleep 0.05; done; exit 125'
+smoke smoke-late.sh 'touch "$PIDS/late"'
+mkdir -p "$CASE/.agent-work"
+printf '%s\t%s\tPASS\n' tests/smoke-first.sh 30 tests/smoke-timeout.sh 20 tests/smoke-late.sh 1 > "$CASE/.agent-work/smoke-timings.tsv"
+bash "$CASE/tests/run-smokes.sh" -j 2 --fail-fast > "$CASE/out.txt" 2>&1; RC=$?
+[ "$RC" = 124 ] && [ ! -e "$CASE/pids/late" ] &&
+  jq -e '.exit_code==124 and .missing==[] and (.jobs|length)==2 and .skipped==["tests/smoke-late.sh"]' "$(logs_of)/run.json" >/dev/null &&
+  ok "2c: 실행 중이던 시간 초과도 보존" || fail "2c: 동시 실패 우선순위 — $(cat "$CASE/out.txt")"
+
 # ---- 3. 전부 통과
 new_case pass
 smoke smoke-pass.sh "$PASS_BODY"; smoke smoke-pass2.sh "$PASS_BODY"
@@ -131,11 +162,16 @@ d="$(logs_of)/pgids"
 [ -d "$d" ] && [ -z "$(ls -A "$d")" ] && ok "7: 소유 기록 비어 있음" || fail "7: 소유 기록 남음($d)"
 
 # ---- 8. 스모크가 뜨는 도중의 TERM 반복
+# A missed TERM must fail this case promptly. Keep the recognisable long
+# sleeper in the owned group, but let its leader fail well before the outer
+# suite timeout so normal group cleanup can reap the sleeper.
 # 스모크 자식은 6101, 감시자는 한도 6102 의 sleep 을 쓰므로 프로세스 이름만으로 잔존을 찾을 수 있다(스모크가 아예 못 떴어도 감시자가 남으면 잡힌다).
 new_case startup-signal
 STARTUP_BODY='trap "" TERM
 ( trap "" TERM; exec sleep 6101 ) &
-sleep 6101'
+sleep 20
+echo "startup fixture did not receive shutdown" >&2
+exit 1'
 smoke smoke-startup-a.sh "$STARTUP_BODY"; smoke smoke-startup-b.sh "$STARTUP_BODY"
 i=0; fails_before=$fails
 for d in 0 0.05 0.1 0.15 0.2 0.25 0.3 0.4 0.5; do

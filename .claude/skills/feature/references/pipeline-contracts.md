@@ -63,6 +63,10 @@
 
 ## 구현 단위 직렬 실행 (worker stage)
 
+최초 구현의 `targeted_test` 실행 주체는 러너다. 현재 버전의 `pre_bash_guard.sh`는 native 워커의 진행 중인 요청·세션·Agent와 발행 시 기록한 명령 인자가 모두 일치하면 같은 Bash 실행을 `NOT_RUN`으로 돌려보낸다. 워커는 우회하거나 재시도하지 않고 수정한 결과를 인계한다. 실제 통과 여부는 인계 뒤 러너가 실행한 기록으로만 판단한다.
+
+이 최적화는 기본 `.agent-work` 배치의 단순 명령과 worktree로 이동하는 `cd … &&`, 표준 오류 병합 및 끝부분 표시 조합만 다룬다. 다른 인자·좁은 진단, 복구·수정 턴, 기존 실행 기록, 미확인 요청에는 적용하지 않는다. 기존 설치의 프로젝트 훅은 직접 관리하는 파일일 수 있다. 필요하면 세션 시작 전에 `FEATURE_WORKER_TARGETED_GUARD=0`으로 중복 실행 차단만 끈다.
+
 큰 feature 를 워커 한 턴에 맡기면 후반부로 갈수록 conventions 가 soft constraint 처럼 밀려 기존 utility/predicate 재구현, `a == X || a == Y` 나열, 불필요한 분기, 책임 배치 이탈이 누적된다. 작은 기능 범위에서는 워커가 기존 컨벤션을 잘 따르므로, 설계 일관성은 전체 문서 합의로 유지하고 **실제 코드 작성만 unit 크기의 턴으로 제한**한다.
 워커 모델을 바꾸는 것도, 리뷰 구조를 바꾸는 것도 아니다. **Unit 은 구현·검증·재개 단위이고, Worker 는 Feature 전체의 단일 구현 주체다** — 구현 단계는 Feature 당 하나의 지속되는 Claude CLI 세션(`FEATURE_WORKER_SESSION`, 최초 `--session-id` → 이후 `--resume`)이 unit 순서대로 턴을 이어 가며, 앞 unit 에서 파악한 기존 API·컨벤션·선택된 구현을 다음 unit 이 같은 세션 문맥에서 재사용한다.
 unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세스 1회가 아니다 — unit 별 테스트·체크포인트 게이트를 위해), 다음 unit 시작 권한도 러너만 갖는다. 그 앞뒤(design/impl 합의, 전체 review/fixer, 전체 verify)의 의미는 그대로다. unit 별 design·review·fixer, Worker pool, Group/Wave, 병렬은 두지 않는다.
@@ -109,7 +113,7 @@ unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세�
   — `input_effective` 자체는 invocation 누적 입력이라 기준이 아니다)이 `WORKER_SESSION_ROTATE_INPUT_TOKENS`(기본 1000000, 0 이면 비활성; 창 크기 `context_window` 까지 관측되면 고정 임계치 대신 `context_last_turn / context_window ≥ WORKER_SESSION_ROTATE_CONTEXT_RATIO`(기본 0.8);
   실측 없이 근사를 쓰면 그 사실을 로그에 남긴다; 판단은 그 unit 에서 이 실행이 부른 마지막 워커 호출의 행만 — `units/<id>/last-usage-label`) 이상이면 `worker-handoff.json`(`schemas/worker-handoff.schema.json` — generation·last/next unit·source_tree·계약 지문·context 파일)을 쓰고 다음 unit 부터 fresh 세대로 교체한다.
   **native Agent 워커**: 증거 행은 `usage.jsonl` 에서 `role` WORKER·`backend` claude_native·`unit_id` = 판단하는 unit·`worker_generation` = 저널의 현재 세대·`agent_id` = 현재 native 원장의 Agent 인 행 전부다(마지막 호출 한 행이 아니다 — 앞선 호출이 초과했다가 뒤 호출에서 줄어도 증거가 남는다; 읽을 수 없는 줄은 건너뛴다).
-  행의 관측값은 `context_peak`(그 호출 안 본 모델 호출 컨텍스트의 최대값 — `references/native-agent.md`), 없으면 `context_last_turn` 이다(`input_per_turn` 근사는 쓰지 않는다). 어느 행이든 ① 창 크기 `context_window` > 0 이면 관측값/창 ≥ `WORKER_SESSION_ROTATE_CONTEXT_RATIO`, 아니면 관측값 ≥ `WORKER_SESSION_ROTATE_INPUT_TOKENS` ② `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`(native 절대 상한, 기본 400000, 0 = 상한만 끔) > 0 이고 관측값 ≥ 상한 — 중 하나를 충족하면 교체한다.
+  행의 관측값은 `context_peak`(그 호출 안 본 모델 호출 컨텍스트의 최대값 — `references/native-agent.md`), 없으면 `context_last_turn` 이다(`input_per_turn` 근사는 쓰지 않는다). 어느 행이든 ① 창 크기 `context_window` > 0 이면 관측값/창 ≥ `WORKER_SESSION_ROTATE_CONTEXT_RATIO`, 아니면 관측값 ≥ `WORKER_SESSION_ROTATE_INPUT_TOKENS` ② `WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS`(native 절대 상한, 기본 200000, 0 = 상한만 끔) > 0 이고 관측값 ≥ 상한 — 중 하나를 충족하면 교체한다.
   관측값이 있는 행이 하나도 없으면 판단 보류(`[WARN] 세션 교체 판단 보류`, 세션 유지 — 측정값이 없다고 새 세션을 만들지 않는다). 충족했어도 다음 unit 이 없으면(마지막 unit) 교체하지 않고 로그만 남긴다. `WORKER_SESSION_ROTATE_INPUT_TOKENS=0` 이면 판단 전체를 하지 않는다.
   상한 값이 0 이상의 정수가 아니면 워커 호출 전(첫 unit 의 첫 호출 포함)과 판단 시점에 모델 0회로 `env_error` 다. 근거 로그는 `context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit <U> generation <G> 호출 <n>건) <관측값>tok ≥ <충족 조건>` 이다
   (native 에는 창 크기가 없어 고정 임계치 조건은 `(창 크기 관측 불가 — 비율 미적용)` 으로 적힌다).
@@ -230,6 +234,8 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 | Unit 정적 검사 `UNIT_CHECK_CMD` | unit 워커 턴 뒤, 그 unit 의 targeted test 앞(수정 턴 뒤 매번 다시) | 그 unit 이 바꾼 파일 | 같은 unit 수정 턴(`worker-unit-fix.md`) | `MAX_TEST_RETRIES` — targeted test 수정과 공유(unit 별) |
 | 프로젝트 빠른 검사 `FAST_CHECK_CMD` | 모든 unit 뒤, 리뷰어 호출 직전마다 | 피처 전체 변경 | `worker-check-fix.md` → 재검사 → 리뷰 | `MAX_TEST_RETRIES` — 피처 누적 |
 | 위험도별 추가 검증 `RISK_VERIFY_CMD` | 리뷰 승인 뒤, `TEST_CMD` 앞(verify 진입마다) | 승인된 코드 | 기존 `worker-fix.md` → 재리뷰 → 재검증 | `MAX_TEST_RETRIES` — 최종 테스트 수정과 공유 |
+
+**같은 native 리뷰의 복귀.** 실제 리뷰 요청을 발행하기 직전에는 항상 빠른 검사를 실행한다(설정된 경우). 같은 요청의 RESULT_READY를 소비하는 진입에서는 발행 때 보존한 PASS 근거와 현재 tree·index·기준선·범위·명령·한도·환경·변경 파일 목록을 대조한다. 모두 일치하고 작업 디렉터리 밖에 무시된 프로젝트 입력이 없으면 추가 검사 없이 결과를 처리한다. 이 경우 history에 통과 횟수를 추가하지 않는다. 증거가 없거나 다르면 다시 검사한다. 새 리뷰, 다음 round, 별도 저장 출력·승인 재사용, 최종 TEST_CMD·LINT_CMD 및 병합 결과 검사는 이 경로를 쓰지 않는다. 러너 내부의 FEATURE_CONTINUATION_PARENT·FEATURE_CONTINUATION_GENERATION·FEATURE_RELEASE_VERIFIED_BY는 빠른 검사 환경에서 제외한다.
 
 **검사 설정 요약 · 필수 검사.** 러너는 첫 모델 호출 전에(DONE 재실행·`--finalize` 는 그 전에 끝난다) 실제 게이트와 같은 판정 함수(`*_configured`)로 `[CHECKS] UNIT_CHECK=ENABLED|SKIPPED FAST_CHECK=… RISK_VERIFY=… TEST=ENABLED LINT=ENABLED | REQUIRED_CHECKS=…` 한 줄을 출력한다(stdout 전용 — 워커 프롬프트·검사 계획·정책 지문에 들어가지 않는다). `config.sh` 의 `REQUIRED_CHECKS`(선택, 공백 구분, 허용 값 `UNIT_CHECK FAST_CHECK RISK_VERIFY`)에 든 검사가 미설정이면 모델·검사 명령 0회로 `ENV_ERROR` 로 멈추고, 허용 값 밖의 값도 오타로 보고 같은 방식으로 멈춘다. 비어 있거나 줄이 없으면 종전 그대로다.
 

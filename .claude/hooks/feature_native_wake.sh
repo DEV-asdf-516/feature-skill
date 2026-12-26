@@ -120,6 +120,36 @@ if ! waiter_claim && [ "$mode" = wait ]; then
 fi
 
 # 전달 직전: 표식을 먼저 놓고 기록을 다시 본다. start 는 새 기록을 쓴 뒤 표식을 보므로, 세대가 바뀌었으면 여기서 알아채 이어 기다리거나 start 가 후속 대기 명령을 낸다. 바뀌었으면 1
+# A foreground reminder is not evidence of receipt. Suppress the second
+# wake only when this session has actually started the very next dispatch.
+foreground_acted() {
+  local next file i
+  [ "$mode" = hook ] && [ "$tool" = Agent ] && [ "$phase" = TERMINAL ] && [ -n "$sid" ] &&
+    [ "${FEATURE_DELIVERY_MODE:-envelope}" != legacy ] && [ "${FEATURE_TOOL_OUTPUT_COMPACT:-1}" != 0 ] &&
+    [[ "$gen" =~ ^[a-zA-Z0-9-]+$ ]] || return 1
+  next="$(jq -er --arg g "$gen" --arg s "$sid" --slurpfile r "$req" '
+    select(.generation==$g and .owner.session_id==$s and .outcome.code=="NEXT_NATIVE"
+      and $r[0].post_tool.late==true and $r[0].post_tool.status=="completed") | .resume.next_request_id' "$rec")" || return 1
+  [[ "$next" =~ ^native-[a-zA-Z0-9-]+$ ]] || return 1
+  for i in 1 2 3; do
+    [ ! -d "${rec%.json}.$gen.foreground" ] || break
+    sleep 0.15
+  done
+  [ -d "${rec%.json}.$gen.foreground" ] && [ ! -L "${rec%.json}.$gen.foreground" ] || return 1
+  file="${req%/*}/$next.json"
+  local until_sec=$((SECONDS + 7))
+  if [ -n "${deadline:-}" ] && [ "$(( $(date +%s) + 8 ))" -ge "$deadline" ]; then return 1; fi
+  while [ -f "$file" ] && [ "$SECONDS" -lt "$until_sec" ]; do
+    if jq -e --arg sid "$sid" --arg next "$next" --arg gen "$gen" --slurpfile rec "$rec" '
+      $rec[0].generation==$gen and $rec[0].resume.next_request_id==$next and
+      .request_id==$next and .owner_session_id==$sid and .dispatch_attempt.session_id==$sid
+      and (.dispatch_attempt.tool_use_id|type=="string" and length>0)
+      and (.state=="DISPATCHING" or .state=="DISPATCHED" or .state=="RESULT_READY" or .state=="CONSUMED")' "$file" >/dev/null; then return 0; fi
+    sleep 0.25
+  done
+  return 1
+}
+
 settled() {
   waiter_release
   [ "$(jq -r '"\(.phase)|\(.generation)"' "$rec" 2>/dev/null)" = "$phase|$gen" ] && return 0
@@ -163,6 +193,11 @@ while :; do
   case "$phase" in
     TERMINAL|STOPPED)
       settled || continue
+      if foreground_acted 2>/dev/null; then
+        settled || continue
+        mark "$phase"; exit 0
+      fi
+      settled || continue
       mark "$phase"
       envelope_say
       jq -r '"[FEATURE-CONTINUATION] request \(.request_id) → \(.phase) \(.outcome.code // "?"): \(.outcome.detail // "")"
@@ -199,5 +234,5 @@ while :; do
       exit 2
     fi
   fi
-  sleep "$POLL"
+  wake_pause "$POLL" supervisor "${rec%.json}.supervisor.lock"
 done

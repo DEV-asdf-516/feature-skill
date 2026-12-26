@@ -70,6 +70,8 @@ role_ro VALIDATOR "validator-design-01-bbb" "design-validator-round-01" "$TMP/v1
 # R05-T: exit 42 뒤 안내 — 감시자 없는 실행(manual)은 Agent 가 끝난 뒤 재실행을, 감시자가 무장된 실행(armed)은 재실행 금지·읽기 전용 상태 명령·재실행이 맞는 경우를 말한다
 grep -q '자동 재개 감시가 없는 실행이다.*Agent 가 끝나면(완료 알림 또는 foreground 완료) 같은 명령을 재실행한다' "$TMP/last.log" || { cat "$TMP/last.log"; fail "R05-T: 수동 모드 exit 42 안내가 Agent 종료 뒤 재실행을 말하지 않음"; }
 r05_armed="$(source "$LOADER"; NATIVE_CONTINUATION_STATUS=armed native_after_dispatch_text)" || fail "R05-T: armed 안내 생성 실패"
+grep -qF 'Batch independent Read/Grep/Glob calls' "$(req_get '.prompt_path')" || fail "R05: 독립 읽기 일괄 요청 지침 누락"
+grep -qF '폴링하지 않는다' <<< "$r05_armed" || fail "R05-T: 정상 자동 재개 시 반복 조회 금지 안내 누락"
 ! grep -q '안전' <<< "$r05_armed" && grep -qF '같은 명령을 다시 실행하지 않는다' <<< "$r05_armed" && grep -qF '[FEATURE-CONTINUATION]' <<< "$r05_armed" \
   && grep -q 'scripts/native-continuation.sh status --dir [^ ]*/repo/.agent-work/native-agent' <<< "$r05_armed" \
   && grep -qF '수동 모드·감시자 시작 불가 또는 상실·dispatch 거부·소유 세션 종료·대기 상한 초과' <<< "$r05_armed" \

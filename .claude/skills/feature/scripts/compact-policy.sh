@@ -76,6 +76,10 @@ cmd_status() {
   for v in $COMPACT_ENV_VARS; do
     if [ -n "${!v+x}" ]; then echo "  $v=${!v}"; else echo "  $v: 미설정"; fi
   done
+  echo "별도 워커 교체 설정(셸에서 상속된 값만 표시, 프로젝트 설정 우선):"
+  for v in WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS WORKER_SESSION_ROTATE_INPUT_TOKENS; do
+    if [ -n "${!v+x}" ]; then echo "  $v=${!v}"; else echo "  $v: 미설정"; fi
+  done
   echo "settings 파일:"
   settings_view project "$PROJECT_DIR/.claude/settings.json"
   settings_view local "$PROJECT_DIR/.claude/settings.local.json"
@@ -93,10 +97,12 @@ check_candidate() { # candidate model → 0 수용 / 1 거부 (사유 출력)
     return 0
   fi
   case "$c" in ''|*[!0-9]*) echo "- $c: 거부 — 정수 토큰 수가 아니다"; return 1;; esac
+  [ "${#c}" -le 18 ] || { echo "- $c: 거부 — 셸 정수 범위 초과"; return 1; }
   if [ "$c" -lt "$MIN_WINDOW" ]; then echo "- $c: 거부 — $MIN_WINDOW 미만이다"; return 1; fi
   win="$(model_window "$model")"
   if [ -n "$win" ] && [ "$c" -gt "$win" ]; then echo "- $c: 거부 — 모델 $model 의 컨텍스트 창($win)보다 크다"; return 1; fi
   echo "- $c: 수용 — $( [ -n "$win" ] && echo "모델 $model 창 $win 이하" || echo "상한 미확인(모델 ${model:-미상}의 창 크기를 모른다)")"
+  echo "    다음 Claude Code 세션에만 적용(설정 파일 불변): CLAUDE_CODE_AUTO_COMPACT_WINDOW=$c claude"
   echo "    적용(공식 경로 중 하나, 사람이 직접): 프로젝트 $PROJECT_DIR/.claude/settings.local.json 의 env 블록 {\"env\": {\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"$c\"}}"
   echo "      또는 세션에서 /autocompact $c — 사용자 모델별 설정에 저장된다(전역 변경, 다른 프로젝트에도 적용)."
   return 0

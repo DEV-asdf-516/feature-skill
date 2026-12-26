@@ -27,7 +27,7 @@ unit01_requested() { # 사례 — reset_tree 뒤 첫 실행(unit 01 NEW 요청)�
 }
 
 # N·C14 묶음이 함께 쓰는 값과 도우미 — 묶음 밖에 둔다
-N_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'   # 본 모델 호출 하나의 컨텍스트 850000(T 기본 1000000 미만, C 기본 400000 이상)
+N_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'   # 본 모델 호출 하나의 컨텍스트 850000(T 기본 1000000 미만, C 기본 200000 이상)
 N_COMPACT='{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"auto","preTokens":850000}}'
 n_rotated() { # 사례 — 교체 뒤 상태: handoff 세대 2·은퇴한 원장 .gen1·저널 세대 2
   jq -e '.generation==2' .agent-work/worker-handoff.json >/dev/null 2>&1 && [ -f .agent-work/.session-feature-worker.native.json.gen1 ] \
@@ -138,24 +138,30 @@ grep -qF '비율 0.8(창 1000tok)' "$TMP/run.log" || fail "N-비율: 교체 근�
 unset WORKER_SESSION_ROTATE_INPUT_TOKENS WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
 pass "N-비율. 창 크기가 있는 행 → 비율 0.8 로 교체, rotations.reasons [ratio], 읽을 수 없는 줄은 건너뜀"
 
-# (절대 상한 + 기본값) 템플릿 config.sh 에 새 설정 줄이 없어도 400000 — context_peak 500000(옛 기본 800000 미만, T 기본 1000000 미만) → 교체
-N_MID='{"input_tokens":0,"cache_read_input_tokens":500000,"cache_creation_input_tokens":0,"output_tokens":5}'
+# (절대 상한 + 기본값) 템플릿 config.sh 에 새 설정 줄이 없어도 200000 — context_peak 200000(T 기본 1000000 미만) → 교체
+N_MID='{"input_tokens":0,"cache_read_input_tokens":200000,"cache_creation_input_tokens":0,"output_tokens":5}'
 cp "$CFG" "$TMP/cfg.orig"
 grep -v '^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=' "$TMP/cfg.orig" > "$CFG"
 ! grep -q '^WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=' "$CFG" || fail "N-상한: 픽스처 — 설정 줄을 빼지 못함"
 SIM_USAGE_1="$N_MID" n_unit01
 run; expect_req 02-drop worker NEW "N-상한"
 n_rotated "N-상한"
-jq -e '.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"] and .[0].thresholds.native_max_context_tokens == 400000
-  and .[0].thresholds.rotate_input_tokens == 1000000 and .[0].observed.context_peak == 500000 and .[0].observed.context_window == null and .[0].observed.context_window_source == null' \
-  .agent-work/worker-session.json >/dev/null || fail "N-상한: rotations 기록이 절대 상한(기본 400000) 교체가 아님: $(jq -c '.rotations' .agent-work/worker-session.json)"
-grep -qF 'context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 01-intake generation 1 호출 1건) 500000tok ≥ native 절대 상한 400000tok' "$TMP/run.log" || fail "N-상한: 교체 근거 문구가 다름"
+jq -e '.rotations | length == 1 and .[0].reasons == ["native_absolute_cap"] and .[0].thresholds.native_max_context_tokens == 200000
+  and .[0].thresholds.rotate_input_tokens == 1000000 and .[0].observed.context_peak == 200000 and .[0].observed.context_window == null and .[0].observed.context_window_source == null' \
+  .agent-work/worker-session.json >/dev/null || fail "N-상한: rotations 기록이 절대 상한(기본 200000) 교체가 아님: $(jq -c '.rotations' .agent-work/worker-session.json)"
+grep -qF 'context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 01-intake generation 1 호출 1건) 200000tok ≥ native 절대 상한 200000tok' "$TMP/run.log" || fail "N-상한: 교체 근거 문구가 다름"
 cp "$TMP/cfg.orig" "$CFG"
-pass "N-상한. 설정 줄이 없는 config.sh 에서도 절대 상한 400000 → context_peak 500000 으로 교체, rotations.reasons [native_absolute_cap]"
+pass "N-상한. 설정 줄이 없는 config.sh 에서도 절대 상한 200000 → context_peak 200000 으로 교체, rotations.reasons [native_absolute_cap]"
 
-# (절대 상한 경계) 기본 설정에서 context_peak 399999(상한 400000 바로 아래) → 유지
-SIM_USAGE_1='{"input_tokens":0,"cache_read_input_tokens":399999,"cache_creation_input_tokens":0,"output_tokens":5}' n_unit01; run; n_kept "N-상한경계"
-pass "N-상한경계. context_peak 399999 < 기본 상한 400000 → 세션 유지(RESUME)"
+# 명시한 기존 상한을 유지한다.
+export WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=400000
+SIM_USAGE_1="$N_MID" n_unit01; run; n_kept "N-명시상한"
+unset WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS
+pass "N-명시상한. 200000 < 프로젝트 지정 상한 400000 → 세션 유지"
+
+# (절대 상한 경계) 기본 설정에서 context_peak 199999(상한 200000 바로 아래) → 유지
+SIM_USAGE_1='{"input_tokens":0,"cache_read_input_tokens":199999,"cache_creation_input_tokens":0,"output_tokens":5}' n_unit01; run; n_kept "N-상한경계"
+pass "N-상한경계. context_peak 199999 < 기본 상한 200000 → 세션 유지(RESUME)"
 
 # (모든 임계치 미만) 기본 설정·sim 기본 usage → 유지
 n_unit01; run; n_kept "N-미만"
@@ -197,7 +203,7 @@ pass "N-누적. 요청별 컨텍스트는 T 미만·누적만 T 이상 → 유�
 
 smoke_case_done n; fi
 if smoke_case n-recheck || smoke_case n-final; then
-# 경계 재평가 사례의 공통 준비: unit 01 을 상한 꺼짐으로 마쳐(850000 < T, 유지) unit 02 요청이 나온 뒤 그 요청을 치운다. 상한은 기본값(400000)으로 돌아오므로 다음 실행에서 재평가가 교체 조건을 충족한다.
+# 경계 재평가 사례의 공통 준비: unit 01 을 상한 꺼짐으로 마쳐(850000 < T, 유지) unit 02 요청이 나온 뒤 그 요청을 치운다. 상한은 기본값(200000)으로 돌아오므로 다음 실행에서 재평가가 교체 조건을 충족한다.
 # n_tree = unit 01 의 완료 tree(저널 기록), N_LEDGER = 현재 native 원장
 N_LEDGER=.agent-work/.session-feature-worker.native.json
 n_recheck_setup() { # 사례

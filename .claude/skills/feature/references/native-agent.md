@@ -30,6 +30,9 @@
 
 ### 자동 재개 — 결과 준비 뒤 재개는 런타임이 소유한다
 
+- 전경 Agent가 끝나고 `SubagentStop`이 먼저 결과를 저장했으면, 구현 검증자·워커·수정자의 `PostToolUse`가 최대 16초 동안 같은 감시 세대의 다음 요청을 확인한다. 준비된 NEXT_NATIVE가 있을 때만 [Claude Code의 additionalContext](https://code.claude.com/docs/en/hooks#posttooluse)로 같은 envelope을 전달한다. 훅은 모델을 호출하지 않는다. 새 알림을 기다리느라 이미 받은 유효한 dispatch를 미루지 않는다.
+- `<id>.<generation>.foreground` 디렉터리는 전달을 시도한 표시다. 비동기 훅은 다음 요청의 소유 세션과 실제 도구 호출 기록이 확인될 때만 두 번째 깨우기를 생략한다. 확인할 수 없으면 최대 7초 뒤 원래 경로로 알린다. 같은 요청 ID는 여전히 한 번만 전달한다. 경고·거부·세대 변경·수동 모드의 절차는 그대로다.
+- 기본 2초 확인 주기 안에서는 캡처 생성, 재개 프로세스 종료, 감시 잠금 해제를 가볍게 감지해 일찍 깨어난다. 이 신호만으로 결과를 승인하거나 요청을 보내지 않는다. 상태와 세대를 다시 검사한다.
 - 최상위 러너는 exit 42 로 나가기 전, dispatch 안내를 출력하기 **전에** 요청마다 감시자(`scripts/native-continuation.sh start`)를 띄우고 시작 확인을 받는다. 기록: `.agent-work/native-agent/continuation/<request_id>.json`(phase `STARTING → WAIT_NATIVE → RESUMING → TERMINAL|STOPPED`, heartbeat, 진단, 재개 결과), `.events.jsonl`(전이), `.runner.log`(재개한 러너 출력). 감시 기록은 감시자만 쓴다 — 훅의 전달 흔적은 `<id>.wake.json`·`<id>.notice.json`(세대별)에 따로 남는다. 원본 저장소 `.agent-work/native-continuations/` 의 기록 경로 색인은 감시자를 띄우기 전에, 기존 감시자를 재사용할 때도 쓴다(색인 실패 = 시작 실패, 색인 없는 감시자 없음).
 - 감시자는 요청 파일의 영속 state 만 본다(이벤트·알림이 아니다). 감시가 늦게 시작해 `RESULT_READY` 가 먼저 있어도 첫 확인에서 재개한다. `RESULT_READY` 를 보면 러너 락이 풀리기를 기다린 뒤 state 를 다시 확인하고, 같은 피처의 일반 재개 명령(`feature-run.sh [--feature <id>] [--branch <b>] [--worktree <절대 경로>]` — 처음 실행의 피처·브랜치·worktree 그대로, `--new`·`--finalize`·`--review-resolution` 등 의미를 바꾸는 옵션 없음, 인자는 기록의 JSON 배열)을 **한 번** 실행한다. 재개한 러너가 다시 exit 42 면 그 러너가 다음 요청의 감시자를 띄운다(`NEXT_NATIVE`). 같은 요청 그대로 42 면 반복하지 않고 `RESUME_NO_PROGRESS` 로 멈춘다.
 - 다른 실행(수동 재실행)이 먼저 소비하면 `CONSUMED_ELSEWHERE` 로 끝난다. 락 경합, 그리고 락을 잡은 직후 pending 이 재개 대상 요청(`RESULT_READY`)이 아닌 경우를 러너가 75 로 알리고(감시자가 띄운 실행만, 아무것도 하지 않음) 감시자가 state 를 다시 본다 — 동시 러너·이중 소비가 없다.

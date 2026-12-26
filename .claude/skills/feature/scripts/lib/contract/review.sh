@@ -6,19 +6,50 @@
 # (분리 전 config.sh 기준 1571–1624, 1795–1907, 2584–2598)
 # =============================================================
 
+# git ls-tree 는 인자 순서와 무관하게 tree 순서로 한 번씩 출력한다. 한꺼번에 조회하되 기존 지문처럼
+# manifest 순서로 되돌린다. 중복 경로도 반복하며 파일이 디렉터리로 바뀌면 그 아래 엔트리도 모두 포함한다.
+_feature_scope_exact_entries() { # tree manifest → git ls-tree -r -z 의 바이트열
+  local tree="$1" paths=() path rows complete=0 simple=1
+  # 마지막 빈 레코드는 jq 성공 표식이다. 도중에 읽기가 끊겼으면 일부 파일로 지문을 만들지 않는다.
+  while IFS= read -r -d '' path; do
+    [ -n "$path" ] || { complete=1; break; }
+    [[ "$path" != *$'\n'* ]] || simple=0
+    paths+=("$path")
+  done < <(jq -j '.files[] | if . == "" or index("\u0000") then error("invalid path") else ., "\u0000" end' "$2" && printf '\000')
+  [ "$complete" = 1 ] || return 1
+  [ "${#paths[@]}" -gt 0 ] || return 0
+  if [ "${#paths[@]}" -gt 1 ] && [ "$simple" = 1 ]; then
+    # 따옴표로 이스케이프된 경로가 있거나 인자 길이 제한을 넘으면 아래의 경로별 -z 조회를 쓴다.
+    if rows="$(git --literal-pathspecs -c core.quotePath=false ls-tree -r "$tree" -- "${paths[@]}")" && [[ "$rows" != *$'\t"'* ]]; then
+      { printf '%s\n' "${paths[@]}"; printf '\n%s\n' "$rows"; } | LC_ALL=C awk '
+        $0 == "" { listing = 1; next }
+        !listing { order[++n] = "/" $0; want["/" $0] = 1; next }
+        {
+          p = "/" substr($0, index($0,"\t") + 1)
+          do { if (p in want) entry[p] = entry[p] $0 "\n" } while (sub(/\/[^\/]*$/, "", p))
+        }
+        END { for (i = 1; i <= n; i++) printf "%s", entry[order[i]] }
+      ' | LC_ALL=C tr '\n' '\000'
+      return
+    fi
+  fi
+  for path in "${paths[@]}"; do
+    git ls-tree -r -z "$tree" -- ":(literal)$path" || return 1
+  done
+}
+
 # 범위 지문: 현재 작업 트리의 git tree 객체에서 범위 경로의 엔트리(모드·유형·blob·경로)를 해시한다.
 # 내용뿐 아니라 실행 권한·symlink 목적지·생성/삭제까지 잡히고, snapshot_worktree_tree 와 같은 기준(untracked 포함, WORK_DIR 제외)이다.
 # manifest(lock) 자체도 포함한다 — 범위 정의가 바뀌면 이전 승인은 다른 범위에 대한 것이다.
 # roots 아래는 신규 파일만 피처 변경이므로, 워커 진입 기준선(worker-baseline.tree)에 이미 있던 엔트리는 제외한다(기준선이 없으면 전부 포함).
 compute_feature_fingerprint() {
-  local tree path root baseline=""
+  local tree manifest root fingerprint baseline=""
   tree="$(snapshot_worktree_tree)" || return 1
+  manifest="$(feature_scope_file)" || return 1
   [ -f "$WORK_DIR/worker-baseline.tree" ] && baseline="$(cat "$WORK_DIR/worker-baseline.tree")"
-  {
-    printf 'feature-scope\0'; cat "$(feature_scope_file)"; printf '\0'
-    while IFS= read -r path; do
-      git ls-tree -r -z "$tree" -- ":(literal)$path"
-    done < <(jq -r '.files[]' "$(feature_scope_file)")
+  fingerprint="$(set -o pipefail; {
+    printf 'feature-scope\0'; cat "$manifest" || return 1; printf '\0'
+    _feature_scope_exact_entries "$tree" "$manifest" || return 1
     while IFS= read -r root; do
       root="${root%/}"
       if [ -n "$baseline" ]; then
@@ -29,8 +60,9 @@ compute_feature_fingerprint() {
       else
         git ls-tree -r "$tree" -- ":(literal)$root/"
       fi
-    done < <(jq -r '(.new_file_roots // [])[]' "$(feature_scope_file)")
-  } | sha256_stdin
+    done < <(jq -r '(.new_file_roots // [])[]' "$manifest")
+  } | sha256_stdin)" || return 1
+  printf '%s\n' "$fingerprint"
 }
 # 승인·리뷰 입력 지문. manifest 가 없으면(구버전 산출물) 작업 트리 전체 지문으로 호환한다.
 # manifest 가 '있는데' 잘못된 경우는 조용히 전체 지문으로 돌아가지 않는다 — 범위 격리가 소리 없이 풀리기 때문에 실패시킨다.

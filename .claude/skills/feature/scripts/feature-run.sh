@@ -223,6 +223,11 @@ skill_reference_section() { # file marker — "<from>\t<to>\t<제목 줄>"(펜�
 }
 # 세 번째 인자(native-agent.md 절 범위): 0 범위 없음, 1 절 범위, 2 정상 PREPARED — 절 범위 + 출력된 dispatch 를 그대로 수행하고 파일은 다른 state·경고·거부 때만 읽는다는 문구.
 # 출력한 줄은 FEATURE_LAST_REFERENCE 에 남는다 — 종료 결과 블록(feature_result_block)이 같은 줄을 싣는다.
+# 대화형 Claude 부모만 짧은 정상 경로를 쓴다. 다른 CLI·역할 실행과 명시적인 축약 해제는 원문을 받는다.
+feature_parent_view() {
+  [ "${FEATURE_TOOL_OUTPUT_COMPACT:-1}" != 0 ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] &&
+    [ -n "${CLAUDE_PID:-}" ] && [ -z "${FEATURE_ROLE_CHILD:-}" ]
+}
 FEATURE_LAST_REFERENCE=""
 skill_reference_hint() { # status reason [native-range 0|1|2] — 한 줄 출력(없으면 무출력)
   local names name marker range from to head item items="" ranged="" lead
@@ -237,15 +242,26 @@ skill_reference_hint() { # status reason [native-range 0|1|2] — 한 줄 출력
       NATIVE_AGENT_REQUIRED:native-agent.md) if [ "${3:-0}" != 0 ]; then marker='`NATIVE_AGENT_REQUIRED`'; else marker=""; fi;;
       *) marker="";;
     esac
+    if feature_parent_view; then
+      case "$1:${2:-}:$name" in
+        NATIVE_AGENT_REQUIRED::native-agent.md)
+          if [ "${3:-0}" = 2 ]; then marker="반복 절차 (exit 42"; fi;;
+        NEED_DOCS:DESIGN_MISSING:phase0-design.md) marker="설계 시작 절차";;
+        NEED_DOCS:IMPL_DOCS_MISSING:phase0-design.md) marker="구현 전 근거 확인";;
+        NEED_DOCS:IMPL_DOCS_MISSING:impl-docs.md) marker="구현 시작 절차";;
+        DONE:*:done-finalize.md|FINALIZE:FINALIZED:done-finalize.md) marker="승인 후 정상 반영";;
+      esac
+    fi
     item="$SKILL_DIR/references/$name"
     if [ -n "$marker" ] && range="$(skill_reference_section "$item" "$marker")"; then
       IFS=$'\t' read -r from to head <<< "$range"
       item="$item:L$from-L$to ($head; Read offset=$from limit=$((to - from + 1)))"
-      ranged=" — 줄 범위가 있는 항목은 그 절 전체를 읽고, 절이 가리키는 다른 절·파일도 읽는다"
+      ranged=" — 표시된 절 전체를 읽고 추가 절은 해당 조건일 때만 읽는다"
     fi
     items="$items${items:+ , }$item"
   done
   lead="다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시)"
+  [ "$1:${3:-0}" != NATIVE_AGENT_REQUIRED:2 ] || ranged=""
   [ "$1:${3:-0}" != NATIVE_AGENT_REQUIRED:2 ] || lead="위에 출력된 dispatch 를 그대로 한 번 수행한다 — 이 파일은 다른 state·경고·거부 때만 읽는다"
   FEATURE_LAST_REFERENCE="[SKILL REFERENCE] $1${2:+($2)} — $lead: $items$ranged$(conventions_read_hint "$1")"
   if contract_plan_return "$1" "${2:-}"; then FEATURE_LAST_REFERENCE="$FEATURE_LAST_REFERENCE || $(contract_plan_hint)"; fi

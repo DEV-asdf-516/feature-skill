@@ -54,6 +54,7 @@ apply_unit_contract_impact() { # unit-id affected|unaffected|unaffected_text_onl
 units_contract_preflight() { # check | apply | preview(읽기 전용 — 답 템플릿 JSON 을 stdout 에, 아무것도 쓰지 않고 멈추지 않는다)
   local mode="$1" id ud st need="" why="" unresolved="" dir bad ts targets="" target_fp optional="" optional_json='[]' changes
   [ -f "$UNITS_MANIFEST_LOCK" ] || { [ "$mode" = preview ] && units_manifest_present; } || return 0
+  unit_checkpoint_batch preflight >/dev/null 2>&1 && return 0
   for id in $(unit_ids); do
     ud="$WORK_DIR/units/$id"
     { [ -f "$ud/done.json" ] || [ -f "$ud/worker-before.tree" ] || [ -f "$ud/worker-result.json" ]; } || continue

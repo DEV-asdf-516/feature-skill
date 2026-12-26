@@ -206,33 +206,96 @@ pub(super) struct Closure<'a> {
     unbound: Vec<&'a JsValue>,
 }
 
+fn bound_closure<'a>(c: &'a JsValue, u: &'a JsValue, journal: &'a [JsValue]) -> Closure<'a> {
+    let records = closure_records(c, &closure_ids(c, u));
+    let mut decisions = Vec::new();
+    if journal.iter().any(is_user_decision) {
+        let bound = bound_decision_ids(u, &records, journal);
+        decisions.extend(
+            journal
+                .iter()
+                .filter(|j| is_user_decision(j) && bound.contains(&id_of(j))),
+        );
+    }
+    Closure {
+        unit: u,
+        records,
+        decisions,
+        unbound: vec![],
+    }
+}
+
+fn unbound_decisions<'a>(
+    journal: &'a [JsValue],
+    bound_anywhere: &HashSet<JsString>,
+) -> Vec<&'a JsValue> {
+    journal
+        .iter()
+        .filter(|j| {
+            is_user_decision(j)
+                && !bound_anywhere.contains(&id_of(j))
+                && !GAP_LINKS.iter().any(|k| is(link_kind(j), k))
+        })
+        .collect()
+}
+
 pub(super) fn unit_closure<'a>(
     c: &'a JsValue,
     unit_id: &JsString,
     journal: &'a [JsValue],
 ) -> Result<Closure<'a>, Failure> {
     let u = unit_of(c, unit_id)?;
-    let records = closure_records(c, &closure_ids(c, u));
-    let bound = bound_decision_ids(u, &records, journal);
-    let bound_anywhere: HashSet<JsString> = list(get(Some(c), "units"))
-        .iter()
-        .flat_map(|x| bound_decision_ids(x, &closure_records(c, &closure_ids(c, x)), journal))
-        .collect();
-    let user_decisions = journal.iter().filter(|j| is_user_decision(j));
-    Ok(Closure {
-        unit: u,
-        records,
-        decisions: user_decisions
-            .clone()
-            .filter(|j| bound.contains(&id_of(j)))
-            .collect(),
-        unbound: user_decisions
-            .filter(|j| {
-                !bound_anywhere.contains(&id_of(j))
-                    && !GAP_LINKS.iter().any(|k| is(link_kind(j), k))
-            })
-            .collect(),
-    })
+    let mut cl = bound_closure(c, u, journal);
+    // No unbound decisions can exist in a journal containing only dispositions.
+    if journal.iter().any(is_user_decision) {
+        let bound_anywhere = list(get(Some(c), "units"))
+            .iter()
+            .flat_map(|x| bound_decision_ids(x, &closure_records(c, &closure_ids(c, x)), journal))
+            .collect();
+        cl.unbound = unbound_decisions(journal, &bound_anywhere);
+    }
+    Ok(cl)
+}
+
+/// Inspect an immutable group of checkpoints. The spec bytes come from exactly
+/// the same jq -Sc projection (including its final LF) as unit_spec_hash.
+/// The ordered list must agree with the contract before any result is exposed.
+pub(super) fn checkpoint_hashes(
+    c: &JsValue,
+    journal: &[JsValue],
+    conventions: JsValue,
+    specs: &[u8],
+) -> Result<JsValue, Failure> {
+    let units = list(get(Some(c), "units"));
+    let lines = specs.split_inclusive(|b| *b == b'\n');
+    let mut ids = HashSet::new();
+    let mut local = Vec::with_capacity(units.len());
+    let mut bound = HashSet::new();
+    for (unit, line) in units.iter().zip(lines) {
+        let spec = parse_strict(line, &crate::CONTRACT_JSON_RULES)
+            .map_err(|_| env("malformed checkpoint spec"))?;
+        let id = id_of(unit);
+        if !line.ends_with(b"\n") || id_of(&spec) != id || !ids.insert(id.clone()) {
+            return Err(env("invalid checkpoint order"));
+        }
+        let cl = bound_closure(c, unit, journal);
+        bound.extend(cl.decisions.iter().map(|j| id_of(j)));
+        let bytes = canonical(&closure_local(&cl)).to_utf8_lossy();
+        local.push(obj(vec![
+            ("id", JsValue::String(id)),
+            ("spec", JsValue::String(js(&sha256_hex(line)))),
+            ("local", JsValue::String(js(&sha256_hex(bytes.as_bytes())))),
+        ]));
+    }
+    if specs.iter().filter(|b| **b == b'\n').count() != units.len() || !specs.ends_with(b"\n") {
+        return Err(env("wrong checkpoint spec count"));
+    }
+    let unbound = unbound_decisions(journal, &bound);
+    let bytes = canonical(&global_fields(&unbound, conventions)).to_utf8_lossy();
+    Ok(obj(vec![
+        ("global", JsValue::String(js(&sha256_hex(bytes.as_bytes())))),
+        ("units", JsValue::Array(local)),
+    ]))
 }
 
 pub(super) fn closure_local(cl: &Closure) -> JsValue {
@@ -250,11 +313,15 @@ pub(super) fn closure_local(cl: &Closure) -> JsValue {
 }
 
 pub(super) fn closure_global(cl: &Closure, conventions: JsValue) -> JsValue {
+    global_fields(&cl.unbound, conventions)
+}
+
+fn global_fields(unbound: &[&JsValue], conventions: JsValue) -> JsValue {
     obj(vec![
         ("conventions", conventions),
         (
             "unbound_decisions",
-            JsValue::Array(cl.unbound.iter().map(|j| (*j).clone()).collect()),
+            JsValue::Array(unbound.iter().map(|j| (*j).clone()).collect()),
         ),
         ("versions", versions()),
     ])

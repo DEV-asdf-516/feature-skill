@@ -76,7 +76,13 @@ if [ "$NEW" = 1 ] && [ -f "$WORK_DIR/live.log" ]; then
   mkdir -p "$WORK_DIR/archive/$ARCHIVE_NAME"
   mv "$WORK_DIR/live.log" "$WORK_DIR/archive/$ARCHIVE_NAME/live.log"
 fi
-exec > >(tee -a "$WORK_DIR/live.log") 2>&1
+# Claude Code는 3·42를 도구 오류로 처리할 수 있어 PostToolUse만으로는 반복 출력을 줄일 수 없다.
+# 감시자가 읽는 자동 재개 로그와 진단은 그대로 둔다. 업무 판정과 종료 코드는 이 필터를 거치지 않는다.
+if feature_parent_view && [ -z "${FEATURE_CONTINUATION_PARENT:-}" ] && [ -s "$SKILL_DIR/scripts/lib/parent-output.awk" ]; then
+  exec > >(tee -a "$WORK_DIR/live.log" | LC_ALL=C awk -f "$SKILL_DIR/scripts/lib/parent-output.awk") 2>&1
+else
+  exec > >(tee -a "$WORK_DIR/live.log") 2>&1
+fi
 
 # 하위 루프가 같은 live.log에 tee를 중첩해 로그를 중복 기록하지 않게 한다.
 export FEATURE_LIVE_TEE=1

@@ -270,6 +270,34 @@ expect_error() { # 사례 kind
 }
 
 if smoke_case gate; then
+# 동일 native 인계의 반환만 통과 근거를 공유한다. 환경, 코드, 검사 입력을 바꿔 재실행 조건을 확인한다.
+(
+  source "$LOADER"
+  source "$SKILL_SRC/scripts/fast-check.sh"
+  git clone -q --local --no-hardlinks "$TMP/repo" "$TMP/proof" || exit 1
+  cd "$TMP/proof" || exit 1
+  PROJECT_ROOT="$PWD"
+  mkdir -p .agent-work
+  FAST_CHECK_CMD='test -f src/a.txt'
+  first="$(fast_check_inputs)" || exit 1
+  fast_check_run 'before-review round 1' || exit 1
+  saved="$(fast_check_receipt "$first")" || exit 1
+  tree="$(snapshot_worktree_tree)" || exit 1
+  native_resume_active() { [ "$1/$2" = REVIEWER/expected ]; }
+  native_pre_get() { [ "$1" = fast_check_receipt ] && printf '%s' "$saved"; }
+  native_request_field() { case "$1" in .state) echo RESULT_READY;; .pre_tree) echo "$tree";; esac; }
+  native_review_check_current expected || exit 1
+  ! native_review_check_current another || exit 1
+  ! PROOF_CHANGED=1 native_review_check_current expected || exit 1
+  ! FAST_CHECK_CMD='false' native_review_check_current expected || exit 1
+  printf 'edit\n' >> src/a.txt
+  ! native_review_check_current expected || exit 1
+  git show HEAD:src/a.txt > src/a.txt
+  native_review_check_current expected || exit 1
+  echo 'changed' >> .agent-work/fast-check/check-0001.changed-files.txt
+  ! native_review_check_current expected || exit 1
+) || fail "동일 리뷰 fast check 통과 근거가 유효하지 않거나 다른 입력이 통과함"
+
 # ===== 사례 A: 미설정 — 종전 흐름, 생략 명시, 실행·통과로 집계하지 않음 =====
 reset_tree; set_check ""
 rc="$(run_runner)"

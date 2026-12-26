@@ -212,10 +212,43 @@ require_worker_outcome_guard_resolved() {
   fi
   jq '.active = false' "$WORKER_OUTCOME_GUARD" > "$WORKER_OUTCOME_GUARD.tmp" && mv "$WORKER_OUTCOME_GUARD.tmp" "$WORKER_OUTCOME_GUARD"
 }
+# jq 한 번으로 쓰기 집합을 위반(V)과 기준선 확인 대상(R)으로 나눈다. R 경로가 기준선에 하나라도 있거나
+# 입력을 줄 단위로 보존할 수 없거나 조회에 실패하면, 아직 아무것도 출력하지 않은 채 경로별 판정으로 넘긴다.
+_feature_scope_violations_batch() { # before-tree after-tree baseline
+  local rows row owned specs=() violations=()
+  rows="$(set -o pipefail
+    git diff --no-renames --name-status -z "$1" "$2" -- \
+      | jq -Rrse --slurpfile m "$(feature_scope_file)" --arg base "$3" '
+        ($m[0].files | INDEX(.)) as $files
+        | [($m[0].new_file_roots // [])[] | sub("/+$"; "") + "/"] as $roots
+        | if ($m | length != 1) or ($m[0].files | type != "array" or any(.[]; type != "string")) then false
+          elif . == "" then ""
+          elif contains("\ufffd") or contains("\n") or (endswith("\u0000") | not) then false
+          else split("\u0000") as $d
+          | if ($d | length) % 2 != 1 then false else
+            [range(1; $d | length; 2) as $i | $d[$i] as $p
+             | if $files | has($p) then empty
+               elif ($d[$i-1] == "A" or ($base != "" and $d[$i-1] == "M"))
+                    and any($roots[]; . as $r | $p | startswith($r)) then "R" + $p
+               else "V" + $p end] | join("\n") end end')" || return 1
+  [ -n "$rows" ] || return 0
+  while IFS= read -r row; do
+    case "$row" in
+      R*) [ -z "$3" ] || specs+=(":(literal)${row#R}");;
+      V*) violations+=("${row#V}");;
+      *) return 1;;
+    esac
+  done <<< "$rows"
+  if [ "${#specs[@]}" -gt 0 ]; then
+    owned="$(git ls-tree "$3" -- "${specs[@]}")" && [ -z "$owned" ] || return 1
+  fi
+  [ "${#violations[@]}" = 0 ] || printf '%s\n' "${violations[@]}"
+}
 feature_scope_violations() { # before-tree after-tree [ownership-baseline-tree]
   # --no-renames: rename 을 삭제+추가로 분해한다. 아니면 범위 밖 파일을 범위 안 경로로 옮겼을 때 목적지만 보여
   # 출발지(범위 밖 파일의 삭제)가 검사를 통과한다. 리뷰용 diff 는 rename 형태를 유지해도 되지만 위반 검사는 고정.
   local before="$1" after="$2" baseline="${3:-}" status changed
+  _feature_scope_violations_batch "$before" "$after" "$baseline" && return 0
   git diff --no-renames --name-status -z "$before" "$after" -- | while IFS= read -r -d '' status && IFS= read -r -d '' changed; do
     [ -z "$changed" ] && continue
     path_in_exact_feature_files "$changed" && continue

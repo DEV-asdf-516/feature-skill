@@ -111,11 +111,20 @@ interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설
 - 후보: 현행 기본(설정 없음), `100000`, `150000`, `200000`, `300000`. `config.sh` 의 `ORCHESTRATOR_AUTO_COMPACT_WINDOW` 에 비교할 후보 하나를 적어 둘 수 있다(비어 있으면 기본 동작, 적용하지 않고 기록·검사에만 쓴다).
 - 조회: `feature-skill exec compact-policy.sh status`: claude 버전, 이 명령을 띄운 프로세스의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`·`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`·`DISABLE_AUTO_COMPACT`·`DISABLE_COMPACT`(실행 중인 세션의 값이라는 증거가 아니다), 프로젝트 `.claude/settings.json`·`.claude/settings.local.json`·사용자 settings 의 `autoCompactWindow`·`autoCompactEnabled`·`env`.
 - 검사: `feature-skill exec compact-policy.sh plan [<tokens>|default] [--model <id>]`: 정수 ≥ 100000 이고, 모델 창을 아는 경우(`claude-opus-5-5`·`claude-opus-5-6`·`claude-sonnet-5-5`·`claude-sonnet-5-6`·`claude-fable-5-2` = 1,000,000) 그 창 이하만 수용한다. 창을 모르는 모델은 상한을 "미확인" 으로 표시한다. `--model` 이 없으면 `CLAUDE_CODE_SESSION_ID` 전사의 마지막 부모 요청 모델을 쓴다.
-- 적용(사람이 직접, 공식 경로 중 하나): 프로젝트 `.claude/settings.local.json` 의 `{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<tokens>"}}`, 또는 세션에서 `/autocompact <tokens>`(사용자 모델별 설정에 저장, 전역 변경). 지금 셸에 export 해도 이미 떠 있는 세션에는 적용되지 않는다.
+- 새 세션에서 한 번만 시험할 때는 `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 claude`로 시작한다. 다른 설정의 우선순위를 확인하려면 `feature-skill exec compact-policy.sh status`로 셸에 설정된 워커 교체 기준도 함께 확인한다. 워커 교체는 이 창과 독립적이다. [Claude Code 환경 변수](https://code.claude.com/docs/en/env-vars)와 [세션별 CLI 옵션](https://code.claude.com/docs/en/cli-reference)을 참조한다.
+- 저장할 때는 프로젝트 `.claude/settings.local.json` 의 `{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<tokens>"}}` 또는 세션에서 `/autocompact <tokens>`(사용자 모델별 설정에 저장, 전역 변경)를 사용한다. 지금 셸에 export 해도 이미 떠 있는 세션에는 적용되지 않는다.
 - 우선순위(문서화된 순서): `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 환경 변수 > `/autocompact` > `--autocompact` > `autoCompactWindow`. settings 의 `env` 블록은 세션 시작 때 환경 변수가 된다.
 - 범위·한계: window 는 하위 에이전트에도 적용된다(부모 전용 제어가 아니다). 설정한 window 는 실제 압축 시점이나 엄격한 토큰 상한이 아니다. 실행 중인 세션이 새 값을 쓰는지는 그 세션의 `/autocompact` 로 확인하고, 효과는 `parent-usage.sh` 보고의 압축 횟수, thrashing, 압축 뒤 구간 비용으로 비교한다(실모델 비교는 사용자 승인 뒤).
 
-## 러너 출력 표현(tool-output 훅)
+## 부모에게 전달하는 러너 출력
+
+대화형 Claude 부모 세션에서 정상인 설계·구현 초안 요청과 자동 재개가 설정된 PREPARED 결과는 러너가 `live.log`에 전체 출력을 저장한 뒤 부모에게 마지막 결과 블록 한 개를 전달한다. 도구가 오류로 처리할 수 있는 exit 3·42에서도 동작한다. 경고·거부, 모호한 블록, 다른 dispatch 줄, 64 KiB 초과 출력 및 자동 재개 러너는 원문 경로를 유지한다. 문서 안내의 offset·limit은 현재 설치의 제목 경계에서 계산하며 절을 찾지 못하면 파일 전체로 돌아간다.
+
+전경 Agent의 다음 요청이 확정되면 같은 세션의 `PostToolUse`가 `additionalContext`로 기존 안내를 전달할 수 있다. 최대 16초만 기다린다. 비동기 알림은 같은 세대의 다음 요청에 실제 dispatch 시도가 확인되어야 생략된다. 역할 결과 수용과 실행 권한은 기존 러너와 훅이 계속 검사한다. [Claude Code의 PostToolUse 규칙](https://code.claude.com/docs/en/hooks#posttooluse)을 참조한다.
+
+진단이 없는 정상 DONE에서만 승인 지문과 완료 기록을 대조한 뒤 `[DONE SUMMARY]`를 함께 보낸다. 원장은 유지된다. 조회가 불완전하거나 지문이 다르면 보고서에서 직접 확인한다. 이 경로들과 아래 Bash 출력 훅은 Claude Code 시작 전에 `FEATURE_TOOL_OUTPUT_COMPACT=0`으로 끌 수 있다.
+
+### Bash 도구 출력 훅
 
 러너는 매 종료의 마지막에 `[FEATURE-RESULT v1]` 블록(종료 코드, 상태, 사유, detail, `[SKILL REFERENCE]`/`[CONVENTIONS]` 줄, exit 42 의 dispatch, worktree, live.log 경로)을 낸다.
 프로젝트의 `.claude/skills/feature/scripts/hooks/tool-output.sh` 를 `PostToolUse`(`"matcher": "Bash"`, 기존 PostToolUse 항목 뒤)로 등록하면(기본 `settings.json` 에 포함, 미등록이면 `feature-skill init` 이 `[WARN]` 과 항목을 출력)
@@ -138,7 +147,7 @@ interactive 오케스트레이터 세션을 기본보다 일찍 압축하는 설
 - **러너 실행**: Bash 에서 실제로 실행되는 `feature-run.sh --feature <id>` 와 `feature-skill run --feature <id>`(절대 경로, 인용된 인자, `bash <스크립트>`, `bash -c` 본문 포함). 실행 디렉터리가 이 저장소의 worktree 안이어야 한다. 실행 디렉터리는 전사 레코드의 `cwd` 에서 시작해 앞선 `cd` 를 따라간다. 변수나 `~` 가 든 `cd` 뒤에는 알 수 없는 것으로 본다. `echo`, `grep` 인자나 heredoc 에 적힌 예시는 실행이 아니다.
 - **러너 결과**: 그 실행의 `tool_use_id` 와 같은 결과를 바로 받은 요청 하나까지만 근거를 넘긴다. 시간이 가깝거나 세션, `cwd` 가 같다는 이유로는 넘기지 않는다.
 - **경로**: Read, Edit, Write, NotebookEdit, Grep, Glob 의 경로와 Bash 파일 명령(`cat`, `ls`, `jq`, `cp` 등)의 피연산자, `bash`·`python`·`node` 의 스크립트 인자. 상대 경로는 실행 디렉터리 기준으로 풀어 절대 경로와 같게 본다. 검색어, `jq`·`sed` 프로그램, git 하위 명령의 인자(`git grep`, `git -C <경로>`)는 증거가 아니다.
-- **전달된 봉투**: 훅 첨부, 작업 완료 알림, 이어가기 전달처럼 실제 전달 레코드에 있고 피처, worktree, 요청 id 가 모두 이 저장소의 기록과 맞는 `[FEATURE-ENVELOPE v1]` 헤더만 센다. 문서 예시, 사용자 인용, 도구 결과에 복사된 헤더는 세지 않는다.
+- **전달된 봉투**: 훅 첨부, 작업 완료 알림, 이어가기 전달처럼 실제 전달 레코드에 있고 피처, worktree, 요청 id 가 모두 이 저장소의 기록과 맞는 `[FEATURE-ENVELOPE v1]` 헤더만 센다. `PostToolUse:Agent`의 `hook_additional_context`는 훅의 `toolUseID`까지 해당 피처의 dispatch 기록에 있어야 한다. 문서 예시, 사용자 인용, 도구 결과에 복사된 헤더는 세지 않는다.
 - **native dispatch**: 피처의 요청 기록에 있는 dispatch `tool_use_id` 와 그 결과.
 - **다른 저장소**: 이 저장소 밖의 절대 경로에 `<이름>-feature-<id>` 디렉터리가 있거나, 다른 저장소의 worktree 를 가리키는 전달 봉투거나, 이 저장소 밖에서 돌렸거나 이 저장소에 없는 피처 id 를 준 러너면 "다른 피처 증거"로 표시한다. 이 피처의 증거와 함께 있으면 `shared` 다. 다른 저장소의 파일은 읽지 않는다.
 

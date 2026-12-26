@@ -31,6 +31,15 @@ jq -e --arg fp "$(cat .agent-work/approved.fingerprint)" '.version==4 and .statu
   and (.cost_summary|type)=="object" and (.verification_summary|type)=="object" and (.failure_analysis|type)=="array" and (.rule_candidates|type)=="array"' "$REPORT" >/dev/null \
   || fail "D1: 보고서 구조 불일치: $(jq -c 'keys' "$REPORT")"
 grep -q '사후 분석 보고서: .agent-work/post-run-report.json' "$TMP/run.log" || fail "D1: 로그에 보고서 경로가 없음"
+view="$SKILL_SRC/scripts/lib/done-summary.jq"
+jq -ce -f "$view" "$REPORT" > "$TMP/view.json" || fail "D1: 보고용 필드 추출 실패"
+jq -e --slurpfile full "$REPORT" '
+  . as $v | $full[0] as $f
+  | all(keys[]; . as $k | $k == "cost_summary" or $v[$k] == $f[$k])
+    and all(["observed","main_orchestrator","totals_are_lower_bound","reviewer","fixer","worker_fix_turns"][];
+            . as $k | ($v.cost_summary | has($k)) and $v.cost_summary[$k] == $f.cost_summary[$k])
+    and (.cost_summary | has("role_prompt_delivery") | not)' "$TMP/view.json" >/dev/null || fail "D1: 보고용 필드 불일치"
+jq '.status="USER_ACCEPTED_UNAPPROVED"' "$REPORT" | jq -ce -f "$view" >/dev/null 2>&1 && fail "D1: 미승인 결과를 DONE 으로 읽음"
 # D2/D3: 기존 usage 집계(usage-summary.json = usage_summary)와 같은 숫자, reported / estimated 분리
 jq -e --slurpfile s .agent-work/usage-summary.json '.cost_summary.observed as $o | $s[0] as $u
   | $o.invocations==$u.invocations and $o.reported_cost_usd==$u.reported_cost_usd and $o.estimated_cost_usd==$u.estimated_cost_usd

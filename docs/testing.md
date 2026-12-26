@@ -33,6 +33,8 @@
 
 `.claude/feature/config.sh` 가 이 저장소의 프로젝트 설정이다. 배포되는 템플릿(`.claude/skills/feature/config.sh`)을 읽은 뒤 이 저장소의 `TEST_CMD`·`LINT_CMD`·`CONTRACT_PREFLIGHT_CMD` 를 덮는다. 로더는 스킬이 이 저장소 안에서 돌 때만 이 파일을 쓴다.
 
+이 저장소의 피처 러너는 `bash tests/run-smokes.sh --fail-fast`로 전체 검사를 시작한다. 첫 작업이 실패하면 이미 실행한 작업을 끝까지 기다리고 대기 작업만 `SKIP`으로 기록한다. 실행한 작업에서 시간 초과나 결과 불명이 확인되면 기존의 종료 코드 우선순위를 적용한다. `jobs.txt`와 `summary.txt`에는 미실행을 구분하고 `run.json`의 `skipped`에 미실행 작업 ID를 남긴다. 생략된 작업은 CPU·실행시간 산정과 시간 이력 갱신에서 제외한다. 수정 뒤에는 전체 계획부터 다시 실행한다. 여러 실패를 한 번에 조사할 때는 옵션 없이 `bash tests/run-smokes.sh`를 쓴다. 일반 실행과 CI의 기본 동작은 유지된다.
+
 `CONTRACT_PREFLIGHT_CMD` 는 `tests/contract-preflight.sh` 다. unit 의 `targeted_test` 가 `tests/run-smokes.sh` 를 직접 부르면 `--plan --json` 으로 선택을 확인하고, 틀렸거나 `--strict-selectors` 가 없으면 계약을 수용하지 않는다. 빌드·스모크·모델은 부르지 않는다. unit 이 만들 파일에 달린 선택은 `UNKNOWN` 으로 두었다가 그 unit 이 시작될 때 다시 확인한다. 현재 계획이 유효해도 앞 unit 이 선택된 파일이나 실행기를 변경하면 `SMOKE_PLAN_MAY_CHANGE`로 같은 재확인을 예약한다. 그 밖의 PASS는 반복 확인하지 않으며, 명시적 선택자의 strict 필수 여부는 미래 파일 판정과 독립적으로 검사한다.
 
 ```bash

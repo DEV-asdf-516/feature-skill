@@ -121,9 +121,10 @@ PARENT_USAGE_PARSE_JQ='
     {order: [], req: {}, runners: {}, pend: empty_span, st: {lines: 0, unparsable_lines: 0, trailing_unparsable_lines: 0, sidechain_records: 0, foreign_session_records: 0, synthetic_records: 0, unidentified_records: 0}};
     .st.lines += 1
     | ($line | try fromjson catch null) as $r
-    | if ($line | test("\\S") | not) then .
-      else .st.trailing_unparsable_lines = (if ($r | type) == "object" then 0 else .st.trailing_unparsable_lines + 1 end) end
-    | if ($r | type) != "object" then (if ($line | test("\\S")) then .st.unparsable_lines += 1 else . end)
+    | if ($r | type) == "object" then .st.trailing_unparsable_lines = 0
+      elif $line | test("\\S") then .st.trailing_unparsable_lines += 1 | .st.unparsable_lines += 1
+      else . end
+    | if ($r | type) != "object" then .
       elif $r.isSidechain == true then .st.sidechain_records += 1
       # The bound path may be an alias, but its explicit session IDs may not.
       # Filter before deduplication AND evidence absorption; legacy rows may omit the ID.
@@ -140,18 +141,19 @@ PARENT_USAGE_PARSE_JQ='
                  | .req[$id] = {idx: ((.order | length) - 1), span: .pend}
                  | .pend = empty_span
                else . end)
-            | .req[$id].at = ($r.timestamp // null)
-            | .req[$id].tools = (reduce $tools[] as $t ((.req[$id].tools // []);
-                                   if $t.id != "" and any(.[]; .id == $t.id) then map(if .id == $t.id then $t else . end) else . + [$t] end))
-            | .runners = (reduce ($tools[] | select(.id != "")) as $t (.runners;
-                                   if ($t.runner_calls | length) > 0 then .[$t.id] = {local: ($t.runner_calls | map(.local[]) | unique), other: any($t.runner_calls[]; .other)} else del(.[$t.id]) end))
-            | .req[$id].usage = $m.usage
-            | .req[$id].model = ($m.model // null)
-            | .req[$id].rid = ($r.requestId // null)
-            | .req[$id].ver = ($r.version // null)
-            | .req[$id].effort = ($r.effort | strings // null)
+            | .req[$id] |= (. + {at: ($r.timestamp // null), usage: $m.usage, model: ($m.model // null),
+                                     rid: ($r.requestId // null), ver: ($r.version // null), effort: ($r.effort | strings // null)}
+                | .tools = (reduce $tools[] as $t ((.tools // []);
+                    if $t.id != "" and any(.[]; .id == $t.id) then map(if .id == $t.id then $t else . end) else . + [$t] end)))
+            | if ($tools | length)==0 then . else
+                .runners = (reduce ($tools[] | select(.id != "")) as $t (.runners;
+                  if ($t.runner_calls | length) > 0 then .[$t.id] = {local: ($t.runner_calls | map(.local[]) | unique), other: any($t.runner_calls[]; .other)} else del(.[$t.id]) end))
+              end
           end
-      else .runners as $runners | .pend |= absorb($r; $runners) end)
+      elif $r.type=="user" or $r.type=="attachment" or $r.isCompactSummary==true or
+           ($r.type=="system" and $r.subtype=="compact_boundary") or ($r.message|type=="object")
+      then .runners as $runners | .pend |= absorb($r; $runners)
+      else . end)
   | . as $S
   | ($S.order[] as $id | $S.req[$id] as $q
      | ($q.usage | type == "object") as $uo

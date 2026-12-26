@@ -191,6 +191,30 @@ printf '{"generation":"older","kind":"TERMINAL"}\n' > "$EV/wt-fd/.agent-work/nat
 out="$(FEATURE_DELIVERY_MODE=legacy ev_notice)"
 printf '%s' "$out" | grep -qF -- '- request native-d1 (feature 없음): TERMINAL NEED_DOCS' && printf '%s' "$out" | grep -qF '다음 행동은 각 기록과 러너 출력의 종료 상태를 따른다' \
   && ! printf '%s' "$out" | grep -q 'FEATURE-ENVELOPE' || fail "C17(legacy): 다음 입력 알림 문구가 종전과 다름: $out"
+# 전경 Agent가 끝난 시점에 실제로 대기 중인 다음 요청만 함께 전달한다.
+nf="$(ev_feature foreground)"
+ev_request "$nf" native-1 NEW CONSUMED sess-main
+prev="$nf/requests/native-1.json"
+jq '.post_tool={tool_use_id:"toolu_ev",late:true,status:"completed"}' "$prev" > "$TMP/post"
+cp "$TMP/post" "$prev"
+ev_request "$nf" native-2 RESUME PREPARED sess-main
+ev_record "$nf" native-1 g1 TERMINAL NEXT_NATIVE "next" "$(ev_resume "$nf" 42 native-1 native-2 "$NOW_ISO")"
+reply="$(bash "$ENVELOPE_SH" foreground "$prev" sess-main toolu_ev)"
+[ "${reply%%$'\t'*}" = g1 ] && jq -e --arg line "FEATURE-NATIVE-DISPATCH $nf/requests/native-2.json" '
+  .hookSpecificOutput.hookEventName=="PostToolUse" and
+  (.hookSpecificOutput.additionalContext|split("\n")|map(select(contains($line)))|length)==1' <<< "${reply#*$'\t'}" >/dev/null ||
+  fail "C17: 전경 후속 요청이 원본과 다름"
+[ -z "$(bash "$ENVELOPE_SH" foreground "$prev" other toolu_ev)" ] &&
+  [ -z "$(bash "$ENVELOPE_SH" foreground "$prev" sess-main other)" ] || fail "C17: 다른 세션·도구가 후속 요청을 받음"
+# 표식만으로는 전달 확인이 아니다. 다음 요청의 실제 dispatch가 있어야 깨우기를 생략한다.
+mkdir "$nf/continuation/native-1.g1.foreground"
+w="$(ev_wake "$prev"; echo "$EV_WRC")"
+[ "$(tail -1 <<< "$w")" = 2 ] && grep -q 'FEATURE-NATIVE-DISPATCH' <<< "$w" || fail "C17: 미확인 전경 전달 후 대체 깨우기 누락"
+next="$nf/requests/native-2.json"
+jq '.state="DISPATCHED" | .dispatch_attempt={session_id:"sess-main",tool_use_id:"toolu_new"}' "$next" > "$TMP/post"
+cp "$TMP/post" "$next"
+[ -z "$(bash "$ENVELOPE_SH" foreground "$prev" sess-main toolu_ev)" ] &&
+  [ "$(ev_wake "$prev"; echo "$EV_WRC")" = 0 ] || fail "C17: 다음 요청을 시작한 뒤 다시 전달함"
 pass "C17. 전달 envelope — C07 NEXT_NATIVE dispatch 안내 동일·로그 꼬리 없음, C08 누락·중복 깨우기·처리됨(dispatch·나중 실행)·세션/정의 경고·피처 분리, C09 상태·detail·참조 줄 원문·오류 꼬리·finalize 질문, 감시자 상실·대기 상한 envelope, legacy 종전 문구"
 smoke_case_done C17; fi
 

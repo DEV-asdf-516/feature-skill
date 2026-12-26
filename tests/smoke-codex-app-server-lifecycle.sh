@@ -615,11 +615,11 @@ for was in $TIER_SETTINGS null empty; do
   for now in $TIER_SETTINGS; do
     tier_set REVIEWER "$now"; t0="$(turns)"; s0="$(spawns)"; before="$(cat "$LEDGER" "$(rec sess)" "$TMP/side/sess.json")"
     if [ "$(tier_eff "$was")" = "$(tier_eff "$now")" ]; then
-      tier_call REVIEWER sess && [ "$(turns)" -eq $((t0 + 1)) ] && [ "$(jq -r .mode "$(rec sess)")" = resume ] && tier_accept REVIEWER sess || { cat "$TMP/tier.log"; fail "TR6($was→$now): 같은 유효 등급의 세션을 재개하지 않음"; }
+      tier_call REVIEWER sess && [ "$(turns)" -eq $((t0 + 1)) ] && [ "$(jq -r .mode "$(rec sess)")" = resume ] && tier_accept REVIEWER sess || { cat "$TMP/tier.log"; fail "TR6(${was}→$now): 같은 유효 등급의 세션을 재개하지 않음"; }
     else
-      tier_call REVIEWER sess && fail "TR6($was→$now): 다른 등급의 세션을 재개함"
-      expect_fail "TR6($was→$now)" "$TMP/tier.log" SESSION_LEDGER_MISMATCH "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
-      [ "$(turns)" -eq "$t0" ] && [ "$(spawns)" -eq "$s0" ] && [ "$(cat "$LEDGER" "$(rec sess)" "$TMP/side/sess.json")" = "$before" ] || fail "TR6($was→$now): 전송했거나 원장·기록·이전 결과가 바뀜"
+      tier_call REVIEWER sess && fail "TR6(${was}→$now): 다른 등급의 세션을 재개함"
+      expect_fail "TR6(${was}→$now)" "$TMP/tier.log" SESSION_LEDGER_MISMATCH "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
+      [ "$(turns)" -eq "$t0" ] && [ "$(spawns)" -eq "$s0" ] && [ "$(cat "$LEDGER" "$(rec sess)" "$TMP/side/sess.json")" = "$before" ] || fail "TR6(${was}→$now): 전송했거나 원장·기록·이전 결과가 바뀜"
     fi
   done
   [ "$(execs)" -eq 0 ] || fail "TR6($was): codex exec 가 호출됨"
@@ -636,13 +636,13 @@ for was in $TIER_SETTINGS null empty; do
     for key in res res-other; do
       cp "$TMP/tier-res.rec" "$(rec res)"; cp "$TMP/tier-res.out" "$result"; out="$TMP/side/out-$now-$key.json"
       if [ "$(tier_eff "$was")" = "$(tier_eff "$now")" ]; then
-        tier_result_call "$key" "$out" && [ "$(state_of res)" = CONSUMED ] && [ "$(jq -c . "$out")" = "$(jq -c . "$TMP/tier-res.out")" ] || { cat "$TMP/tier.log"; fail "TR7($was→$now, $key): 같은 유효 등급의 결과를 다시 쓰지 않음"; }
+        tier_result_call "$key" "$out" && [ "$(state_of res)" = CONSUMED ] && [ "$(jq -c . "$out")" = "$(jq -c . "$TMP/tier-res.out")" ] || { cat "$TMP/tier.log"; fail "TR7(${was}→$now, $key): 같은 유효 등급의 결과를 다시 쓰지 않음"; }
       else
-        tier_result_call "$key" "$out" && fail "TR7($was→$now, $key): 다른 등급의 결과를 씀"
-        expect_fail "TR7($was→$now, $key)" "$TMP/tier.log" CODEX_TURN_RESULT_UNCONSUMED "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
-        cmp -s "$(rec res)" "$TMP/tier-res.rec" && cmp -s "$result" "$TMP/tier-res.out" && [ ! -e "$out" ] || fail "TR7($was→$now, $key): 이전 결과·기록이 바뀌었거나 결과가 넘어감"
+        tier_result_call "$key" "$out" && fail "TR7(${was}→$now, $key): 다른 등급의 결과를 씀"
+        expect_fail "TR7(${was}→$now, $key)" "$TMP/tier.log" CODEX_TURN_RESULT_UNCONSUMED "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
+        cmp -s "$(rec res)" "$TMP/tier-res.rec" && cmp -s "$result" "$TMP/tier-res.out" && [ ! -e "$out" ] || fail "TR7(${was}→$now, $key): 이전 결과·기록이 바뀌었거나 결과가 넘어감"
       fi
-      [ "$(turns)" -eq 1 ] && [ "$(spawns)" -eq 1 ] && [ "$(execs)" -eq 0 ] && [ ! -e "$(rec res-other)" ] || fail "TR7($was→$now, $key): 새 호출이 생김"
+      [ "$(turns)" -eq 1 ] && [ "$(spawns)" -eq 1 ] && [ "$(execs)" -eq 0 ] && [ ! -e "$(rec res-other)" ] || fail "TR7(${was}→$now, $key): 새 호출이 생김"
     done
   done
 done
@@ -668,12 +668,12 @@ for was in $TIER_SETTINGS null empty; do
   for now in $TIER_SETTINGS; do
     tier_set WORKER "$now"; tier_journal; rc=$?
     if [ "$(tier_eff "$was")" = "$(tier_eff "$now")" ]; then
-      [ "$rc" -eq 0 ] || { cat "$TMP/tier.log"; fail "TR8($was→$now): 같은 유효 등급의 저널에서 멈춤(rc=$rc)"; }
+      [ "$rc" -eq 0 ] || { cat "$TMP/tier.log"; fail "TR8(${was}→$now): 같은 유효 등급의 저널에서 멈춤(rc=$rc)"; }
     else
-      [ "$rc" -eq 2 ] || { cat "$TMP/tier.log"; fail "TR8($was→$now): 다른 등급의 저널로 이어 감(rc=$rc)"; }
-      expect_fail "TR8($was→$now)" "$TMP/tier.log" WORKER_SESSION_MISMATCH "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
+      [ "$rc" -eq 2 ] || { cat "$TMP/tier.log"; fail "TR8(${was}→$now): 다른 등급의 저널로 이어 감(rc=$rc)"; }
+      expect_fail "TR8(${was}→$now)" "$TMP/tier.log" WORKER_SESSION_MISMATCH "(service_tier $(tier_text "$was")→$(tier_text "$now"))"
     fi
-    [ "$(cat "$JOURNAL")" = "$before" ] || fail "TR8($was→$now): 저널이 바뀜"
+    [ "$(cat "$JOURNAL")" = "$before" ] || fail "TR8(${was}→$now): 저널이 바뀜"
   done
 done
 for kind in legacy_exec claude_native; do

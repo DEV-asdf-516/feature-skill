@@ -6,6 +6,7 @@
 # 러너의 exit 42 dispatch 안내(native-agent-bridge.sh native_print_dispatch)와 NEXT_NATIVE envelope 은 같은 함수(dispatch_block)로 도구 인자·dispatch 한 줄을 만든다.
 #
 # 사용:
+#   foreground <request.json> <session> <tool-id>   completed foreground handoff → generation + PostToolUse context, or empty
 #   dispatch <request.json>                                              PREPARED 요청의 도구·인자·dispatch 한 줄·금지 줄
 #   render <continuation.json> [--session <sid>] [--kind SUPERVISOR_LOST|WAKE_TIMEOUT]   자동 재개 결과 envelope
 #          [--wait-command <명령>] [--note <한 줄>]                      WAKE_TIMEOUT 의 후속 대기 명령과 마감 근거
@@ -40,6 +41,29 @@ diag_tail() { # runner-log
   [ -n "$1" ] && [ -f "$1" ] || return 0
   echo "  ----- 진단: 러너 출력 끝 ${n}줄 ($1) -----"
   tail -n "$n" "$1"
+}
+
+# Clean DONE only. No approval decision is made here. Nonempty diagnoses,
+# stale reports and malformed records require the original reporting path.
+done_summary() {
+  local wd="$1" summary
+  [ "${FEATURE_TOOL_OUTPUT_COMPACT:-1}" != 0 ] && [ -s "$wd/approved.fingerprint" ] &&
+    [ -s "$wd/post-run-report.json" ] && [ ! -L "$wd/post-run-report.json" ] || return 0
+  summary="$(jq -cse --rawfile approval "$wd/approved.fingerprint" --slurpfile state "$wd/run-state.json" '
+    select(length==1 and ($state|length)==1 and $state[0].status=="DONE") | .[0]
+    | select(.status=="DONE" and .outcome.review_status=="APPROVED" and .outcome.verification_status=="PASS"
+       and (.source_fingerprint|test("^[0-9a-f]{64}$")) and .source_fingerprint==($approval|rtrimstr("\n"))
+       and .record_integrity.complete==true and .failure_analysis==[] and .rule_candidates==[]
+       and .cost_summary.totals_are_lower_bound==false and .verification_summary.feature.final_verify.observed==true)
+    | {status, failure_analysis, rule_candidates,
+       checks:(.verification_summary | del(.unit.unit_check.by_unit, .unit.targeted_test.by_unit, .baseline.commands)),
+       child:(.cost_summary | {observed, invocations_by_role:(.by_role|map_values(.invocations)),
+          worker_fix_turns:.worker_fix_turns.total.invocations, reviewer_reinvocations:.reviewer.re_invocations}),
+       parent:(.cost_summary.main_orchestrator | {status, attributed:(.attributed |
+          {requests, total_estimated_cost_usd, cost_unknown_requests_including_auxiliary})})}
+  ' "$wd/post-run-report.json" 2>/dev/null)" || return 0
+  [ "${#summary}" -le 4096 ] || return 0
+  printf '  [DONE SUMMARY] %s\n' "$summary"
 }
 
 cmd_render() {
@@ -85,7 +109,7 @@ cmd_render() {
       ngen="$(jq -r '.generation // empty' "$ndir/continuation/$nrid.json" 2>/dev/null)"
       if [ -n "$nrid" ] && [ "$nstate" = PREPARED ] && [ "$pend" = "$nrid" ] && { [ -z "$owner" ] || [ "$owner" = "$sid" ]; } && [ -z "$warn" ]; then
         jq -r --arg g "${ngen:--}" '"  다음 요청: \(.request_id) state \(.state) — role \(.role) / model \(.model) / effort \(.effort) / intent \(.session_intent) / owner session \(.owner_session_id // "-") / 감시 세대 \($g)"' "$nreq"
-        echo "  다음 행동: 아래 dispatch 를 지금 정확히 한 번 보낸다(러너 재실행 불필요). 형식·결속은 PreToolUse 훅이 검사한다."
+        echo "  다음 행동: 아래 dispatch 를 지금 정확히 한 번 보낸다(러너 재실행 불필요). 자동 재개 알림을 기다린다. 정상 대기 중에는 반복 조회하지 않는다."
         dispatch_block "$nreq"
       else
         echo "  다음 행동: dispatch 하지 않는다 — 다음 요청을 바로 보낼 수 있는 상태가 아니다(관측: request ${nrid:-없음} state ${nstate:-없음}, pending ${pend:-없음}, owner session ${owner:--}, 이 세션 ${sid:--}, agent 정의 경고 ${warn:-없음}). 이미 dispatch 된 요청은 다시 보내지 않는다. 같은 feature-run 명령을 재실행해 러너 출력을 따르고, 절차는 $NATIVE_REF 를 읽는다."
@@ -96,7 +120,9 @@ cmd_render() {
       case "$code" in
         NEED_USER) echo "  다음 행동: [SKILL REFERENCE] 문서를 읽고, 위 detail 의 질문·선택지를 사용자에게 그대로 전한 뒤 답을 기록하고 같은 feature-run 명령을 재실행한다.";;
         NEED_DOCS) echo "  다음 행동: [SKILL REFERENCE] 문서와 [CONVENTIONS] 파일을 읽은 뒤 문서를 쓰고 같은 feature-run 명령을 재실행한다.";;
-        RUNNER_EXIT_0) echo "  다음 행동: 결과를 사용자에게 보고하고 finalize 여부를 묻는다 — finalize·커밋은 하지 않았다(사용자 승인 뒤에만).";;
+        RUNNER_EXIT_0)
+          if [ -n "$sid" ] && [ "$(jq -r '.owner.session_id // ""' "$rec")" = "$sid" ]; then done_summary "$wd"; fi
+          echo "  다음 행동: 결과를 사용자에게 보고하고 finalize 여부를 묻는다 — finalize·커밋은 하지 않았다(사용자 승인 뒤에만).";;
       esac;;
     *)
       if [ "$(jq -r '.resume != null' "$rec")" = true ]; then
@@ -120,6 +146,43 @@ cmd_render() {
   echo "  기록: $rec / 러너 로그: ${log:--}"
 }
 
+# A foreground Agent returns after SubagentStop. For a quick transition,
+# attach the next verified instruction to that tool result. No state change
+# or dispatch here. The asynchronous wake still owns delivery on failure.
+cmd_foreground() {
+  local req="$1" sid="$2" tu="$3" dir rid rec gen next text result
+  [ -n "$sid" ] && [ -n "$tu" ] && [ -f "$req" ] || return 0
+  dir="${req%/requests/*}"; rid="${req##*/}"; rid="${rid%.json}"
+  [[ "$rid" =~ ^native-[a-zA-Z0-9-]+$ ]] || return 0
+  rec="$dir/continuation/$rid.json"
+  [ -f "$rec" ] && [ ! -L "$rec" ] && [ ! -L "$req" ] || return 0
+  gen="$(jq -er --arg sid "$sid" --arg req "$req" --arg tu "$tu" --arg dir "$dir" --arg rid "$rid" --slurpfile r "$req" '
+    select(.request_path==$req and .request_id==$rid and .native_dir==$dir and .owner.session_id==$sid and
+      ($r|length)==1 and $r[0].request_id==$rid and $r[0].request_path==$req and
+      $r[0].owner_session_id==$sid and $r[0].post_tool.tool_use_id==$tu and
+      $r[0].post_tool.late==true and $r[0].post_tool.status=="completed" and
+      ($r[0].role=="WORKER" or $r[0].role=="FIXER" or ($r[0].label|startswith("impl-validator-"))))
+    | .generation' "$rec")" || return 0
+  [[ "$gen" =~ ^[a-zA-Z0-9-]+$ ]] || return 0
+  local deadline=$((SECONDS + 16))
+  while [ -d "${rec%.json}.supervisor.lock" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.15; done
+  next="$(jq -er --arg gen "$gen" 'select(.phase=="TERMINAL" and .generation==$gen and .outcome.code=="NEXT_NATIVE")
+    | .resume.next_request_id' "$rec")" || return 0
+  [[ "$next" =~ ^native-[a-zA-Z0-9-]+$ ]] || return 0
+  text="$(cmd_render "$rec" --session "$sid")" || return 0
+  grep -Fqx -- "    FEATURE-NATIVE-DISPATCH $dir/requests/$next.json" <<< "$text" || return 0
+  result="$(jq -cn --arg text "$text" '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:$text}}')" || return 0
+  jq -e --arg gen "$gen" --arg next "$next" --arg sid "$sid" --arg file "$dir/requests/$next.json" \
+    --slurpfile p "$dir/pending.json" --slurpfile n "$dir/requests/$next.json" '
+    .phase=="TERMINAL" and .generation==$gen and .owner.session_id==$sid and
+    .outcome.code=="NEXT_NATIVE" and .resume.next_request_id==$next and
+    ($p|length)==1 and $p[0].request_id==$next and $p[0].request_path==$file and
+    ($n|length)==1 and $n[0].request_id==$next and $n[0].state=="PREPARED" and
+    $n[0].owner_session_id==$sid and $n[0].request_path==$file and
+    $n[0].dispatch_line==("FEATURE-NATIVE-DISPATCH "+$file)' "$rec" >/dev/null || return 0
+  printf '%s\t%s\n' "$gen" "$result"
+}
+
 cmd_result() {
   local f="${1:-}"
   [ -f "$f" ] || [ -p "$f" ] || [ -c "$f" ] || { echo "[ENVELOPE] 결과 파일을 읽을 수 없다: $f" >&2; return 1; }
@@ -136,6 +199,7 @@ cmd_result() {
 
 case "${1:-}" in
   dispatch) [ -f "${2:-}" ] || usage_error "dispatch <request.json>"; dispatch_block "$2";;
+  foreground) [ "$#" = 4 ] || exit 2; shift; cmd_foreground "$@";;
   render) shift; cmd_render "$@";;
   result) cmd_result "${2:-}";;
   *) usage_error "dispatch <request.json> | render <continuation.json> [--session <sid>] [--kind SUPERVISOR_LOST|WAKE_TIMEOUT] | result <result.json>";;

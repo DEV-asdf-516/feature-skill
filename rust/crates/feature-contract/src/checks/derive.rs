@@ -633,6 +633,7 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> 
                 args,
                 &[
                     ("unit", false),
+                    ("checkpoint-specs", false),
                     ("journal", false),
                     ("conventions", false),
                     ("out", false),
@@ -642,7 +643,10 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> 
             let Some(conv) = opts.value("conventions").cloned() else {
                 return Err(usage(text));
             };
-            if opts.truthy("unit").is_none() {
+            let specs = opts.truthy("checkpoint-specs");
+            if opts.truthy("unit").is_some() == specs.is_some()
+                || (specs.is_some() && opts.value("out").is_some())
+            {
                 return Err(usage(text));
             }
             let c = read_contract_json(&file)?;
@@ -659,6 +663,10 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<Vec<u8>, Failure> 
             };
             let conventions = JsValue::String(utf8_text(&conv_bytes)?);
             let journal = read_journal_file(opts.value("journal"), &sc)?;
+            if let Some(path) = specs {
+                return closure::checkpoint_hashes(&c, &journal, conventions, &read_bytes(path)?)
+                    .map(|v| canon_line(&v));
+            }
             let cl = unit_closure(&c, &unit_arg(&opts), &journal)?;
             let local = closure_local(&cl);
             let global = closure_global(&cl, conventions);

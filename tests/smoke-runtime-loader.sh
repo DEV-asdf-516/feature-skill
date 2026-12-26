@@ -94,11 +94,11 @@ SELF="$(cd "$SELF" && pwd)"   # TMPDIR 끝의 '/' 로 생기는 '//' 를 없앤�
 self_probe() { ( cd "$SELF" && bash -c 'set -euo pipefail; source "$1"; printf "%s|%s|%s|%s" "${FEATURE_CONFIG_FILE#"$2"/}" "$TEST_CMD" "$CONTRACT_PREFLIGHT_CMD" "${WORKER_MODEL:+set}"' _ "$SELF/.claude/skills/feature/scripts/lib/bootstrap.sh" "$SELF" ) 2>&1; }
 [ "$(self_probe)" = '.claude/skills/feature/config.sh|true||set' ] || fail "L2b: rust 소스가 없는 저장소가 스킬의 config.sh 를 쓰지 않음: $(self_probe)"
 : > "$SELF/rust/crates/feature-contract/Cargo.toml"
-[ "$(self_probe)" = '.claude/feature/config.sh|bash tests/run-smokes.sh|bash tests/contract-preflight.sh|set' ] || fail "L2b: 소스 저장소가 자기 설정을 쓰지 않음: $(self_probe)"
+[ "$(self_probe)" = '.claude/feature/config.sh|bash tests/run-smokes.sh --fail-fast|bash tests/contract-preflight.sh|set' ] || fail "L2b: 소스 저장소가 자기 설정을 쓰지 않음: $(self_probe)"
 # 설치된 공용 런타임에는 config.sh 가 없고 templates/project/config.sh 가 있다. 둘 다 없으면 설정 없이 진행하지 않는다
 mkdir -p "$TMP/shared-rt/templates/project" "$TMP/empty-rt" && cp "$TMP/good/config.sh" "$TMP/shared-rt/templates/project/config.sh"
 self_source() { bash -c 'set -uo pipefail; PROJECT_ROOT="$1"; FEATURE_SKILL_DIR="$1"; source "$2"; rc=$?; printf "%s|%s|%s" "$rc" "${TEST_CMD-}" "${WORKER_MODEL:+set}"' _ "$1" "$PROJECT_SRC/.claude/feature/config.sh" 2>/dev/null; }
-[ "$(self_source "$TMP/shared-rt")" = '0|bash tests/run-smokes.sh|set' ] && [ "$(self_source "$TMP/empty-rt")" = '1||' ] || fail "L2b: 공용 런타임 배치의 템플릿을 읽지 않거나, 템플릿이 없는데 성공함: $(self_source "$TMP/shared-rt") / $(self_source "$TMP/empty-rt")"
+[ "$(self_source "$TMP/shared-rt")" = '0|bash tests/run-smokes.sh --fail-fast|set' ] && [ "$(self_source "$TMP/empty-rt")" = '1||' ] || fail "L2b: 공용 런타임 배치의 템플릿을 읽지 않거나, 템플릿이 없는데 성공함: $(self_source "$TMP/shared-rt") / $(self_source "$TMP/empty-rt")"
 pass "L2b: 스킬 소스 저장소는 .claude/feature/config.sh 를 쓰고(템플릿 값 위에 저장소의 검사 명령), 다른 저장소는 종전대로, 공용 런타임 배치의 템플릿도 읽는다"
 
 # ===== L3 =====
@@ -384,6 +384,10 @@ printf '# changed\n' >> "$SK/scripts/native-agent-definitions.sh"; fp_changed="$
 cp "$TMP/definitions.keep" "$SK/scripts/native-agent-definitions.sh"
 [ "${#fp_before}" -eq 64 ] && [ "${#fp_changed}" -eq 64 ] && [ "$fp_before" != "$fp_changed" ] && [ "$(skill_fp)" = "$fp_before" ] \
   || fail "L13: agent 정의 모듈의 변경이 스킬 지문에 반영되지 않음($fp_before / $fp_changed)"
+# 일괄 해시의 항목 누락을 성공 지문으로 받아서는 안 된다.
+if (cd "$ROOT" && bash -c 'source "$1"; sha256sum() { printf "%064d  one-file\n" 1; }; native_skill_fingerprint' _ "$LOADER") >/dev/null; then
+  fail "L13: 일부 파일의 해시만 반환했는데 스킬 지문 생성 성공"
+fi
 pass "L13: 브리지의 agent 정의 모듈 로드·불완전 배치 실패·스킬 지문 포함"
 
 echo "[SMOKE OK] runtime loader"

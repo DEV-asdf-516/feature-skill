@@ -76,7 +76,8 @@ jq -nc '{type: "assistant", isSidechain: false, timestamp: "2026-01-01T00:00:01Z
 settings_snap() { shasum -a 256 "$CP/proj/.claude/settings.json" "$CP/proj/.claude/settings.local.json" "$CP/home/.claude/settings.json" "$CFG"; }
 before="$(settings_snap)"
 policy() { env -u CLAUDE_CODE_SESSION_ID HOME="$CP/home" CLAUDE_CONFIG_DIR="$CP/home/.claude" CLAUDE_BIN="$CP/bin/claude" CLAUDE_PROJECT_DIR="$CP/proj" "$@"; }
-st="$(policy CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000 bash "$SCRIPTS/compact-policy.sh" status)" || fail "K1: status 실패: $st"
+st="$(policy CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000 WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=360000 bash "$SCRIPTS/compact-policy.sh" status)" || fail "K1: status 실패: $st"
+grep -qF 'WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=360000' <<< "$st" || fail "K1: 워커 상한 환경 값 누락"
 for want in "claude 버전: 9.9.9 (Claude Code)" "CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000" "실행 중인 Claude Code 세션의 값이라는 증거가 아니다" "DISABLE_AUTO_COMPACT: 미설정" \
   "project $CP/proj/.claude/settings.json: autoCompactWindow=미설정 autoCompactEnabled=true" "local $CP/proj/.claude/settings.local.json: autoCompactWindow=미설정 autoCompactEnabled=미설정 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000" \
   "user $CP/home/.claude/settings.json: autoCompactWindow=300000 autoCompactEnabled=미설정 env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70" \
@@ -92,6 +93,7 @@ plan_rc=0; pl="$(policy bash "$SCRIPTS/compact-policy.sh" plan 2000000 --model c
 plan_rc=0; pl="$(policy bash "$SCRIPTS/compact-policy.sh" plan 15e4 --model claude-opus-5-5)" || plan_rc=$?
 [ "$plan_rc" = 1 ] && grep -qF -- "- 15e4: 거부 — 정수 토큰 수가 아니다" <<< "$pl" || fail "K1: 정수가 아닌 후보가 거부되지 않음: $pl"
 pl="$(policy bash "$SCRIPTS/compact-policy.sh" plan 200000 --model claude-opus-5-5)" || fail "K1: 200000 이 거부됨: $pl"
+grep -qF 'CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 claude' <<< "$pl" || fail "K1: 단일 세션용 적용 경로 누락"
 for want in "- 200000: 수용 — 모델 claude-opus-5-5 창 1000000 이하" "$CP/proj/.claude/settings.local.json 의 env 블록 {\"env\": {\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"200000\"}}" \
   "/autocompact 200000 — 사용자 모델별 설정에 저장된다(전역 변경" "하위 에이전트에도 적용된다(부모 전용 아님)" "토큰 상한이 아니다" "/autocompact 로 확인한다"; do
   grep -qF -- "$want" <<< "$pl" || fail "K1: plan 200000 에 '$want' 가 없음: $pl"

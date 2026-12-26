@@ -33,7 +33,7 @@
 #                                 duration_sec, log, changed_files, tree_before, tree_after, index_before, index_after, index_modified, modified_paths[],
 #                                 out_of_scope_paths[], started_at, finished_at}
 #   check-NNNN.log.digest.json    위반·실행 오류일 때만: 원본 로그의 보조 색인(8 KiB 이하 — 아래 '검사 진단 요약'). 판정·게이트 입력이 아니다
-#   이 기록은 증거일 뿐 성공 캐시가 아니다 — 어떤 게이트도 과거 PASS 기록으로 검사를 건너뛰지 않는다(경계마다 다시 실행한다).
+#   다른 검사 경계에서 과거 PASS를 재사용하지 않는다. 같은 native 리뷰의 발행·수용은 하나의 경계다.
 #   readonly-restored.json        직전 읽기 전용 위반(seq)의 복구를 확인했다는 표식(아래 '읽기 전용 위반 뒤의 재실행')
 #
 # 읽기 전용 위반 뒤의 재실행 (세 검사 공통 — check_readonly_violation_pending):
@@ -68,6 +68,54 @@ FAST_CHECK_STATUS=""; FAST_CHECK_KIND=""; FAST_CHECK_LOG=""; FAST_CHECK_DETAIL="
 fast_check_cmd() { printf '%s' "${FAST_CHECK_CMD:-}"; }
 _check_cmd_set() { [ -n "${1//[[:space:]]/}" ]; }   # 공백뿐인 값도 미설정이다
 fast_check_configured() { _check_cmd_set "$(fast_check_cmd)"; }
+# The two passes of one native review have different runner process IDs.
+# Do not expose those internal IDs as check inputs or store environment values.
+FAST_CHECK_ENV_UNSET=(-u FEATURE_CONTINUATION_PARENT -u FEATURE_CONTINUATION_GENERATION -u FEATURE_RELEASE_VERIFIED_BY)
+
+# Only for the return from the very same read-only reviewer handoff. A fresh
+# review, a saved verdict or an approval reuse always runs the usual gate.
+# Projects with ignored inputs outside the runner directory are not eligible.
+fast_check_inputs() (
+  set -o pipefail
+  local ignored baseline scope head
+  fast_check_configured || return 1
+  [ -z "${SCOPE_MANIFEST_OVERRIDE:-}" ] || return 1
+  ignored="$(git ls-files --others --ignored --exclude-standard --directory |
+    awk -v work="$WORK_DIR/" 'index($0, work) != 1 {print "other"; exit}')" || return 1
+  [ -z "$ignored" ] || return 1
+  head="$(git rev-parse --verify HEAD)" && baseline="$(read_worker_baseline_tree)" && scope="$(feature_scope_hash)" || return 1
+  {
+    printf '%s\0' "$PWD" "$head" "$baseline" "$scope" "$FAST_CHECK_CMD" "${FAST_CHECK_TIMEOUT_SEC:-120}"
+    env "${FAST_CHECK_ENV_UNSET[@]}" jq -cnS 'env | del(._, .SHLVL)'
+  } | sha256_stdin
+)
+
+fast_check_receipt() ( # inputs-digest [expected tree on return]
+  set -o pipefail
+  local key="$1" seq list index record="$FAST_CHECK_RECORD"
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] && [ -f "$record" ] && [ ! -L "$record" ] || return 1
+  index="$(compute_index_fingerprint)" || return 1
+  seq="$(jq -ner --argjson v "$FAST_CHECK_RECORD_VERSION" --arg t "${2:-}" --arg i "$index" \
+    --arg cmd "$FAST_CHECK_CMD" --arg cwd "$PWD" --arg limit "${FAST_CHECK_TIMEOUT_SEC:-120}" '
+    [inputs] | select(length == 1) | .[0] |
+    select(.version==$v and .status=="PASS" and .exit_code==0 and .timed_out==false and
+           .cmd==$cmd and .cwd==$cwd and (.timeout_sec|tostring)==$limit and .index_modified==false and
+           .index_before==$i and .index_after==$i and .tree_before==.tree_after and
+           ($t=="" or .tree_after==$t)) | .seq' "$record")" || return 1
+  [[ "$seq" =~ ^[1-9][0-9]*$ ]] || return 1
+  list="$FAST_CHECK_DIR/check-$(printf '%04d' "$seq").changed-files.txt"
+  [ -f "$list" ] && [ ! -L "$list" ] || return 1
+  { printf '%s\0' "$key"; cat "$record" && printf '\0' && cat "$list"; } | sha256_stdin
+)
+
+native_review_check_current() { # review label
+  local label="$1" tree key expected now
+  fast_check_configured && native_resume_active REVIEWER "$label" || return 1
+  [ "$(native_request_field '.state')" = RESULT_READY ] || return 1
+  expected="$(native_pre_get fast_check_receipt)" && [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+  tree="$(snapshot_worktree_tree)" && [ -n "$tree" ] && [ "$tree" = "$(native_request_field '.pre_tree')" ] || return 1
+  key="$(fast_check_inputs)" && now="$(fast_check_receipt "$key" "$tree")" && [ "$now" = "$expected" ]
+}
 unit_check_configured() { _check_cmd_set "${UNIT_CHECK_CMD:-}"; }
 risk_verify_configured() { _check_cmd_set "${RISK_VERIFY_CMD:-}"; }
 
@@ -486,6 +534,7 @@ project_check_run() {
     local check_env=("${PC_VAR}_ROOT=$root" "${PC_VAR}_CHANGED_FILES=$list") extra_env
     [ "$PC_RESULT_ENV" != 1 ] || check_env+=("${PC_VAR}_RESULT=$result_file")
     for extra_env in ${PC_ENV[@]+"${PC_ENV[@]}"}; do check_env+=("$extra_env"); done
+    if [ "$PC_VAR" = FAST_CHECK ]; then check_env=("${FAST_CHECK_ENV_UNSET[@]}" "${check_env[@]}"); fi
     bounded_group_run "$name" "$timeout" 2 "$timeout_marker" "$log" "$root" env "${check_env[@]}" bash -o pipefail -c "$cmd"
     rc="$BOUNDED_EXIT_CODE"; timed_out="$BOUNDED_TIMED_OUT"
   fi

@@ -3,7 +3,7 @@
 
 # ===== Command lexer =====
 # Drops comments and heredoc bodies: their text is neither a command nor an operand.
-def ev_uncomment: gsub("(?<q>\u0027[^\u0027]*\u0027|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S])|(?<![^\\s;&|()])#[^\\n]*"; .q // "");
+def ev_uncomment: if contains("#") then gsub("(?<q>\u0027[^\u0027]*\u0027|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S])|(?<![^\\s;&|()])#[^\\n]*"; .q // "") else . end;
 def ev_text:
   . as $s
   | (if contains("<<") | not then null else
@@ -19,14 +19,15 @@ def ev_text:
     end;
 # Blanks and shell separators inside quotes (or escaped) move to a private code range, so a quoted text stays one word.
 def ev_mask:
-  gsub("(?<q>\u0027[^\u0027]*\u0027|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S])";
-    if .q == "\\\n" then "" else .q | gsub("(?<c>[ \\t\\n;&|()<>])"; .c | explode | map(. + 57344) | implode) end);
+  if test("[\u0027\u0022\\\\]") then gsub("(?<q>\u0027[^\u0027]*\u0027|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S])";
+    if .q == "\\\n" then "" else .q | gsub("(?<c>[ \\t\\n;&|()<>])"; .c | explode | map(. + 57344) | implode) end) else . end;
 def ev_unmask: explode | map(if . >= 57344 and . < 57472 then . - 57344 else . end) | implode;
 def ev_unquote:
+  if test("[\u0027\u0022\\\\\uE000-\uE07f]") then
   [match("\u0027(?<s>[^\u0027]*)\u0027|\"(?<d>(?:[^\"\\\\]|\\\\[\\s\\S])*)\"|\\\\(?<e>[\\s\\S])|(?<p>[^\u0027\"\\\\]+|[\u0027\"\\\\])"; "g")
    | .captures | map({key: .name, value: .string}) | from_entries
-   | .s // (.d | strings | gsub("\\\\(?<c>[\"\\\\$`])"; .c)) // .e // .p // ""] | join("") | ev_unmask;
-def ev_redirections: gsub("(?:(?<![^\\s;&|()])[0-9]+|&)?(?:>>|>\\||>&|<&|<>|<<<|>|<)[ \\t]*[^\\s;&|()<>]*"; " ");
+   | .s // (.d | strings | gsub("\\\\(?<c>[\"\\\\$`])"; .c)) // .e // .p // ""] | join("") | ev_unmask else . end;
+def ev_redirections: if contains(">") or contains("<") then gsub("(?:(?<![^\\s;&|()])[0-9]+|&)?(?:>>|>\\||>&|<&|<>|<<<|>|<)[ \\t]*[^\\s;&|()<>]*"; " ") else . end;
 def ev_lead_skip: until((.[0] // "") | test("^(?:[A-Za-z_][A-Za-z0-9_]*=.*|(?:env|time|command|exec|nohup)$)") | not; .[1:]);
 def ev_base: sub("^.*/"; "");
 
@@ -193,16 +194,22 @@ def ev_delivery_texts:
   if .type == "attachment" then
     .attachment | objects
     | if (.type == "hook_success" or .type == "hook_additional_context") and .hookEvent == "UserPromptSubmit" then .content | texts
+      elif .type == "hook_additional_context" and .hookEvent == "PostToolUse" and .hookName == "PostToolUse:Agent" then .content | texts
       elif .type == "queued_command" and .commandMode == "task-notification" then .prompt | texts
       else empty end
   elif .type == "user" and (.origin.kind? == "task-notification" or (.isMeta == true and .origin == null)) then .message | objects | .content | texts
   else empty end;
 # Non-assistant record → {local, other, envelope_ids}
 def ev_delivery($fm):
-  [ev_delivery_texts
+  (if .type=="attachment" and (.attachment|type)=="object" and .attachment.hookEvent=="PostToolUse"
+   then ($fm.dispatch[(.attachment.toolUseID | strings // "")] // "")
+   else null end) as $post_owner
+  | [ev_delivery_texts
+   | select(contains("[FEATURE-ENVELOPE v1]"))
    | match("(?:^|\\n|\"PostToolUse:(?:Agent|SendMessage)\": )\\[FEATURE-ENVELOPE v1\\] id=(?<r>[^\\s:]+):(?<g>[^\\s:]+):(?<o>[^\\s:]+) feature=(?<f>[A-Za-z0-9._-]+) worktree=(?<w>/[^\\r\\n]*)"; "g")
    | (.captures | map({key: .name, value: .string}) | from_entries)
    | . as $h
+   | select($post_owner==null or $post_owner==$h.f)
    | ($h.w | sub("\\s+$"; "") | ev_norm) as $w
    | if any($fm.features[]; .id == $h.f and (.paths | index($w)) != null and (.requests | index($h.r)) != null) then {local: [$h.f], other: false, id: ($h.r + ":" + $h.g + ":" + $h.o)}
      elif $w | ev_within($fm.repo_paths + [$fm.features[].paths[]]) then empty

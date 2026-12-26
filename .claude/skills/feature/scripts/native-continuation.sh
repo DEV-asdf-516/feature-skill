@@ -330,7 +330,7 @@ do_resume() { # req ndir
       && exec env ${unsetargs[@]+"${unsetargs[@]}"} ${envargs[@]+"${envargs[@]}"} FEATURE_CONTINUATION_PARENT="$rid" FEATURE_CONTINUATION_GENERATION="$GEN" bash "$runner" ${argv[@]+"${argv[@]}"} ) >> "$runlog" 2>&1 &
     child=$!
     rec_set "$REC" '.resume.runner_pid=$p' --arg p "$child" || true
-    while kill -0 "$child" 2>/dev/null; do heartbeat "$(jq -cn --arg p "$child" '{waiting:"resumed_runner", pid:$p}')"; sleep "$POLL"; done
+    while kill -0 "$child" 2>/dev/null; do heartbeat "$(jq -cn --arg p "$child" '{waiting:"resumed_runner", pid:$p}')"; wake_pause "$POLL" runner "$child"; done
     wait "$child"; rc=$?
     if [ "$rc" = 76 ] && [ "$(cat "${REC%.json}.cancel" 2>/dev/null)" = "$GEN" ]; then
       stop_with STOPPED CANCELLED "사용자 취소(cancel) — 재개 러너 실행 직전 확인에서 멈췄다(러너 미실행). 요청·결과는 그대로 남는다"
@@ -419,7 +419,7 @@ cmd_run() {
       [ "$(jq -r '.state // empty' "$req" 2>/dev/null)" = "$st" ] || continue
       stop_with STOPPED NATIVE_WAIT_TIMEOUT "native 대기 상한(${WAIT_MAX}s) 초과 — 요청 state $st 그대로 보존. Agent 실패로 보지 않으며 재전송·정리하지 않는다. 같은 feature-run 명령을 다시 실행하면 새 감시자가 이어서 본다"
     fi
-    sleep "$POLL"
+    wake_pause "$POLL" capture "$cap"
   done
 }
 

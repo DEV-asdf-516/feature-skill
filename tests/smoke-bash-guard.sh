@@ -228,4 +228,33 @@ for rel in .agent-work/contract-draft.toon ./.agent-work/decisions.jsonl; do
   edit_guard Write "$rel"; [ "$RC" = 0 ] || fail "G9: 상대 경로 $rel 의 오케스트레이터 입력 쓰기가 막힘"
 done
 pass "G9. 편집 도구로 러너 권위 파일(정본·상태·체크포인트·lock·unit 기록·요청·계약 변경 기록) 직접 변경 차단 — 초안·원장·메모·답 입력은 통과"
+# G10. Only an active native worker can duplicate its own queued first test.
+wt="$(cd "$TMP/p-wt" && pwd -P)"; root="$(cd "$TMP/p" && pwd -P)"
+nd="$wt/.agent-work/native-agent"; req="$nd/requests/native-1.json"
+mkdir -p "$nd/requests"
+jq -n --arg req "$req" '{role:"WORKER",request_id:"native-1",request_path:$req,slot:"WORKER|01-unit|worker"}' > "$nd/pending.json"
+jq --arg wt "$wt" --arg root "$root" '.+{worktree_root:$wt,origin_root:$root,owner_session_id:"main",
+  state:"DISPATCHED",agent_definition:"feature-worker",session_intent:"RESUME",resume_agent_id:"worker1",
+  dispatch_attempt:{session_id:"main",tool_use_id:"dispatch1"},pre_state:{runner_targeted_argv:"[\"python3\",\"-B\",\"test.py\",\"Report\"]"}}' "$nd/pending.json" > "$req"
+scheduled_test() { # expected-rc agent command
+  local rc=0
+  jq -n --arg c "cd $wt && $3" --arg a "$2" --arg d "$root" '{tool_name:"Bash", hook_event_name:"PreToolUse",
+    cwd:$d, agent_type:"feature-worker",agent_id:$a,session_id:"main",tool_input:{command:$c}}' |
+    CLAUDE_CONFIG_DIR="$TMP/claude" CLAUDE_PROJECT_DIR="$root" "$G" 2> "$TMP/err" || rc=$?
+  [ "$rc" = "$1" ] && { [ "$rc" = 0 ] || grep -q '^NOT_RUN:' "$TMP/err"; } || fail "G10: $3 rc $rc, expected $1"
+}
+scheduled_test 2 worker1 "python3 -B test.py Report 2>&1 | tail -3"
+scheduled_test 0 worker2 "python3 -B test.py Report"
+scheduled_test 0 worker1 "python3 -B test.py Report.test_error"
+scheduled_test 0 worker1 "echo python3 -B test.py Report"
+FEATURE_WORKER_TARGETED_GUARD=0 scheduled_test 0 worker1 "python3 -B test.py Report"
+jq '.state="DISPATCHING" | .session_intent="NEW" | del(.resume_agent_id)' "$req" > "$TMP/first"
+cp "$TMP/first" "$req"
+scheduled_test 0 worker1 "python3 -B test.py Report"
+meta="$TMP/claude/projects/p/main/subagents"; mkdir -p "$meta"
+echo '{"toolUseId":"dispatch1"}' > "$meta/agent-worker1.meta.json"
+scheduled_test 2 worker1 "python3 -B test.py Report"
+jq '.state="CONSUMED"' "$TMP/first" > "$req"
+scheduled_test 0 worker1 "python3 -B test.py Report"
+pass "G10. 정상 첫 구현의 동일 검사만 러너가 실행하며 진단·별도 세션·완료 요청에는 관여하지 않음"
 echo "[SMOKE OK] bash guard"

@@ -2,7 +2,20 @@
 
 > feature 스킬 참조 문서(`SKILL.md` 에서 분리한 원문). 읽는 시점: 러너가 exit 0(`DONE`) 으로 돌아온 직후, `--finalize` 를 실행하기 직전과 그 결과(exit 0/1/2)를 처리할 때, 사용자가 커밋을 요청했을 때.
 
+## 승인 후 정상 반영
+
+- DONE은 리뷰 승인·최종 검사 통과·승인 지문 일치를 뜻한다. 러너가 제공한 완료 요약을 먼저 사용한다. 없으면 아래 Phase 2의 jq 조회로 post-run-report.json을 읽는다. 비용의 보고/추정/미관측과 하한, 수정 턴·리뷰 라운드, 단위·전체 검사, 실패 분석과 개선 후보를 구분한다. 요약에 없는 결정과 위임 사항은 해당 기록에서만 확인한다. 보고서 누락·손상 또는 미결정·계약 위반·반복 수정 이력이 있으면 아래 Phase 2 절에서 해당 진단을 확인한다. 후보를 자동 반영하지 않는다.
+- 변경과 주요 결정, 수동 삭제 등 미수행 사항을 보고한다. 사용자에게 원본 반영 승인을 받는다. 명시적인 승인이 없으면 원본을 건드리지 않는다. 승인 시 원본에서 `bash <skill_dir>/scripts/feature-run.sh --feature <id> --finalize`를 한 번 실행한다. 병합 결과 검사가 필요하면 러너가 수행한다. 충돌·미검증·정리 실패·지문 변경 등 정상 반영 외의 결과는 아래 Phase 2의 해당 분기를 읽고 사용자에게 돌린다. 임의 해결·검사 생략·자동 재실행은 금지한다.
+- FINALIZED는 원본 working tree에만 반영한 상태다. archive 경로와 결과를 알리고 `/feature-patch <id>`로 패치 페이지를 만들 수 있다고 안내한다. 커밋·푸시는 각각 별도 승인과 아래 강제 규칙을 따른다. 미승인 수용·반영 진단·재승인도 해당 전용 절을 먼저 읽는다.
+
 ## Phase 2 — 보고 + finalize 질문 (오케스트레이터)
+
+피처 worktree 에서 보고에 쓰는 필드를 한 번에 읽는다. 같은 응답에서 원장·선택 기록도 필요한 필드만 조회한다. 전체 전사나 호출별 전달 내역은 집계가 불완전하거나 원인 확인이 필요한 항목만 추가로 읽는다. 명령이 실패하면 원본 보고서의 상태와 필수 필드를 직접 확인한다.
+
+```bash
+jq -ce -f <skill_dir>/scripts/lib/done-summary.jq .agent-work/post-run-report.json
+```
+
 
 `DONE`이면 변경 요약·라운드 수(`run-state.json.history`, `usage.jsonl`)·원장 `decisions.jsonl` 의 주요 사용자 결정·`delegated_choices`를 한 번에 보고한다. 러너가 DONE 직후 만든 `.agent-work/post-run-report.json`(모델 호출 없이 기존 기록을 집계한 사후 분석 — 형식은 `references/pipeline-contracts.md` 의 "DONE 뒤 사후 분석 보고서")을 읽어 함께 보고한다: 관측 비용(보고 비용과 추정 비용을 구분하고, `cost_unknown_invocations` 는 0 달러가 아니라 미관측으로 말한다.
 `totals_are_lower_bound` 가 true 면 usage 기록 일부를 읽지 못한 것이므로 합계를 "최소 이만큼"으로 말한다)·수정 턴과 리뷰어 재호출 횟수·unit/feature 단계별 검증 결과·`failure_analysis`·`rule_candidates`. `candidate_cause` 는 후보일 뿐이고 `root_cause` 가 `UNKNOWN` 이면 원인을 단정해 말하지 않으며, 절감액은 계산돼 있지 않다(unknown). `rule_candidates` 는 **제시만 한다** — DONE 뒤 코드·conventions·검사 규칙을 스스로 고치지 않고, 사용자가 고른 개선만 별도 작업으로 한다(이 worktree 의 승인된 코드는 건드리지 않는다). 보고서가 없으면(생성 실패 경고) 같은 명령으로 재실행하면 모델 호출 없이 다시 만들어진다. 실행 중 워커 `DOC_GAP`, 리뷰어 `CONTRACT_VIOLATION`/`UNDECIDED_APPROACH`, 반복된 수정자 수정이 있었으면 그 지점의 계약 implementation·approach 절이 material decision 을 충분히 정했는지(어떤 material 선택이

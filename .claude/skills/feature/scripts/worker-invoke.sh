@@ -559,6 +559,16 @@ $feature_contract
     && native_pre_put scope_hash_before "$scope_hash_before" && native_pre_put units_hash_before "$units_hash_before" && native_pre_put contract_guard_before "$contract_guard_before" \
     && native_pre_put baseline_before "$baseline_before" && native_pre_put before_tree "$before_tree" && native_pre_put resolved_gaps "$resolved_gaps" \
     && native_pre_put doc_gap_review "${DOC_GAP_REVIEW:-}" && native_pre_put answered_gap_binding "$answered_gap_binding" && native_pre_put delivery "$delivery" || env_error "워커 호출 전 상태 기록 실패(native 요청)"
+  # Only the first ordinary implementation turn has an unconditional runner-owned test.
+  # Reproductions, recovery and fix turns must retain their normal diagnostic tools.
+  if [ "${NATIVE_PRE_ENABLED:-0}" = 1 ] && [ "${FEATURE_WORKER_TARGETED_GUARD:-1}" != 0 ] &&
+     [ "$prompt_file" = worker-unit.md ] && [ "$tag" = worker ] && [ -n "$unit_id" ] &&
+     [ -z "${CHAIN_RECOVERY_PLAN:-}" ] && [ ! -e "$unit_dir/targeted-test.history.jsonl" ]; then
+    local scheduled
+    if scheduled="$(jq -ce '.targeted_test.argv | select(type=="array" and length>0 and all(.[]; type=="string"))' "$unit_dir/unit.json")"; then
+      native_pre_put runner_targeted_argv "$scheduled" || env_error "unit $unit_id: 검사 명령 전달 기록 실패"
+    fi
+  fi
   else
     # 재실행 pass: 호출 전 구간을 건너뛰고 요청에 저장된 값으로 복원한다. 프롬프트는 다시 조립하지 않는다(요청의 payload 가 Agent 가 받은 원문이다).
     stamp="$(native_pre_get stamp)" && raw="$(native_pre_get raw)" && index_before="$(native_pre_get index_before)" \

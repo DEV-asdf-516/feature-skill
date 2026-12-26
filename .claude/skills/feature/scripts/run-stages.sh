@@ -126,8 +126,20 @@ while :; do
       units_contract_preflight apply
       unit_check_policy_preflight
       while :; do
+        # 한 번의 읽기 전용 순회에서 검증된 앞부분만 묶는다. 모델·검사 호출 전에는 버린다.
+        checked_prefix=""
+        if ! unit_check_configured && [ -z "$CHAIN_RECOVERY_PLAN" ]; then
+          checked_prefix="$(unit_checkpoint_batch prefix 2>/dev/null)" || checked_prefix=""
+        fi
         for unit_id in $(unit_ids); do
           chain_unit_work_started=""; chain_restart_units=""
+          if [ -n "$checked_prefix" ] && [ "${checked_prefix%%$'\n'*}" = "$unit_id" ]; then
+            unit_check_require_readonly_restored "$unit_id" "$WORK_DIR/units/$unit_id"
+            checked_prefix="${checked_prefix#"$unit_id"}"; checked_prefix="${checked_prefix#$'\n'}"
+            log "unit $unit_id: 완료 체크포인트 유효(spec + 현재 계약 지문) — 건너뜀"
+            continue
+          fi
+          checked_prefix=""
           if [ -n "$CHAIN_RECOVERY_PLAN" ]; then
             if unit_done_valid "$unit_id"; then
               recovery_rc=0; chain_recovery_catch_up "$unit_id" || recovery_rc=$?

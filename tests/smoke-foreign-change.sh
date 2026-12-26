@@ -24,6 +24,7 @@
 #  12. 피처가 만든 root 파일의 삭제(D)·symlink 화(T) 는 위반 (허용은 A/M 만)
 #  13. 수정자가 worker-baseline.tree 를 빈 tree 로 바꾸고 root 아래 기존 파일 수정 → SCOPE_BASELINE_CHANGED, 원복 없음
 #  14. 수정자가 기준선과 manifest 를 함께 바꿈 → SCOPE_MANIFEST_CHANGED 로 먼저 멈춰도 가드 기록, manifest 만 복구한 재실행은 재중단
+#  15. 단위별 범위의 혼합 변경을 일괄 검사한다. 새 경로 중 기준선의 기존 파일이 섞이면 해당 파일만 위반이다.
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -361,5 +362,31 @@ cp "$TMP/existing.before14" src/owned/existing.txt
 MOCK_REVIEW=APPROVE bash "$LOOP" >"$TMP/case14c.log" 2>&1 || { cat "$TMP/case14c.log"; fail "사례14: 기준선 복구 후 재개 실패"; }
 [ "$(grep -c '^reviewer$' "$MOCK_LOG")" -eq 1 ] || fail "사례14: 복구 후 리뷰어가 재개되지 않음"
 pass "사례14: 기준선+manifest 복합 변경 → SCOPE_MANIFEST_CHANGED 로 멈춰도 가드 기록, manifest 만 복구 시 재중단(모델 0회), 전부 복구 후 재개"
+
+# ===== 사례 15: unit 의 exact + roots 일괄 판정, 기준선에 있던 파일이 섞이면 개별 판정 =====
+(
+  source "$LOADER"
+  SCOPE_MANIFEST_OVERRIDE="$TMP/unit-scope.json"
+  printf '{"files":["src/feature.txt"],"new_file_roots":["src/generated/"]}' > "$SCOPE_MANIFEST_OVERRIDE"
+  mkdir -p src/generated
+  echo base > src/generated/old
+  base="$(snapshot_worktree_tree)" || exit 1
+  echo changed >> src/feature.txt
+  echo a > 'src/generated/a b'
+  echo b > 'src/generated/b*'
+  first="$(snapshot_worktree_tree)" || exit 1
+  found="$(_feature_scope_violations_batch "$base" "$first" "$base")" && [ -z "$found" ] || fail "사례15: exact+신규 파일 일괄 판정 실패"
+  echo more >> 'src/generated/b*'
+  second="$(snapshot_worktree_tree)" || exit 1
+  found="$(_feature_scope_violations_batch "$first" "$second" "$base")" && [ -z "$found" ] || fail "사례15: 새로 만든 파일의 재수정 거부"
+  [ "$(feature_scope_violations "$first" "$second")" = 'src/generated/b*' ] || fail "사례15: 기준선 없이 수정 허용"
+  echo foreign > src/extra
+  mixed="$(snapshot_worktree_tree)" || exit 1
+  found="$(_feature_scope_violations_batch "$base" "$mixed" "$base")" && [ "$found" = src/extra ] || fail "사례15: 일괄 판정의 범위 밖 위반 누락"
+  echo changed >> src/generated/old
+  last="$(snapshot_worktree_tree)" || exit 1
+  [ "$(feature_scope_violations "$base" "$last" "$base")" = $'src/extra\nsrc/generated/old' ] || fail "사례15: 기준선의 기존 파일 분류 오류"
+) || exit 1
+pass "사례15: 단위 범위의 exact+roots 묶음, 기준선 유무에 따른 소유권 판정"
 
 echo "[SMOKE] 전부 통과 — 임시 저장소: $TMP (필요 없으면 직접 정리)"

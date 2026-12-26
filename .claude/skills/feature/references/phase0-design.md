@@ -2,6 +2,19 @@
 
 > feature 스킬 참조 문서(`SKILL.md` 에서 분리한 원문). 읽는 시점: 피처 최초 진입, `NEED_DOCS(DESIGN_MISSING)` 반환 직후, 그리고 request.txt·계약 초안(request·design 절)을 쓰거나 고치기 직전. 아래 "구현 계약 작성" 은 `references/impl-docs.md` 다.
 
+## 설계 시작 절차
+
+1. 러너가 지정한 worktree에서만 작업한다. `.agent-work/request.txt`에 사용자 원문을 처음 한 번 그대로 적는다. 외부 입력으로 준비된 초안도 같은 경로와 검사를 적용한다. 원문·권한·결정이 불분명하면 기존 원장과 이벤트를 대조한 뒤 한 번만 질문한다. SPEC_DOCUMENT 인용은 파일을 직접 확인한다.
+2. `conventions.md`가 있으면 작성 직전에 처음부터 끝까지 직접 Read한다. 사용자 지목 선례·실제 진입점에서 소비처까지 확인하고 규칙을 인용 코드와 대조한다. 요구가 정한 것과 프로젝트에서 확인한 사실만 확정한다. 설계를 직접 정하거나 고칠 때는 이 파일의 3번·4번 전체를 읽고 근거를 대조한다. 요구 변경·기존 결정 수정은 2번 절차를 먼저 읽는다.
+3. 새 초안은 `templates/feature-contract.toon` 형식을 따른다. 실제 feature_id와 현재 schema_version을 쓰고 stage DESIGN으로 `request`(SRC, REQ, amendments)와 `design`(DES, 관찰 가능한 AUTOMATED/MANUAL AC)만 담는다. 각 REQ의 출처, DES의 요구·결정·근거 연결을 확인한다. 삭제 요구는 사용자와 처리 방법을 정하고 MANUAL로 둔다. 구현·방식·unit은 설계 합의 뒤에 쓴다.
+4. `.agent-work/contract-draft.toon`을 준비한 뒤 원래 러너 명령을 다시 실행한다. 정본을 직접 편집하지 않는다. 입력 오류·재개·설치 문제는 아래 해당 절차와 러너의 다음 지시를 따른다.
+
+## 구현 전 근거 확인
+
+- 초안 직전 worktree의 `conventions.md`가 있으면 Read로 전문을 다시 읽는다. DEC마다 사용자 근거와 선례, 적용 규칙, 실제 생산자·소비자 경로를 확인한다. 지정 선례와 규칙이 충돌하면 규칙을 우선하며 새 제품 판단은 묻는다.
+- 구현 결정을 직접 작성·수정할 때 이 파일의 3번·4번을 읽는다. 같은 현재 문맥에서 방금 확인한 동일 원문은 재사용할 수 있지만 압축·재개·수정·불확실성이 있으면 재조회한다. 이 예외는 conventions 재대조에는 적용되지 않는다.
+- 파일 존재·줄 범위만으로 런타임 동작을 판단하지 않는다. 실제 사용 심볼·전이 의존성·대상 환경·필수 등록 및 테스트 경로까지 확인한다. 환경 의존 주장이나 근거가 갈리면 4번 D의 근거 경로 표를 적용한다.
+
 ## 사전 조건
 
 1. 프로젝트 설정 `config.sh` — 공용 런타임이면 원본 저장소의 `.claude/feature/config.sh`(피처 worktree 안의 사본은 읽지 않는다), 프로젝트 사본이면 `<skill_dir>/config.sh` — 의 역할별 `*_MODEL`·`*_EFFORT`·`TEST_CMD`·`LINT_CMD`가 실제 환경과 일치. 빈 값이나 `CHANGE_ME`가 남으면 가드가 실행 거부(공용 런타임은 빠진 이름과 줄을 옮겨 올 템플릿 경로를 함께 알린다). 선택 검사는 `references/pipeline-contracts.md`. 이 interactive 오케스트레이터 세션(계약 초안 작성)의 모델은 `config.sh` 로 제어되지 않는다 — `DESIGN_REVISION_MODEL` 은 검증자가 BLOCK 한 계약 candidate 를 고치는 하위 실행(child DESIGNER)에만 쓰인다.

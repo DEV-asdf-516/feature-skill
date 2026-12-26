@@ -162,7 +162,13 @@ for with in 0 1; do
 done
 cmp -s "$TMP/fake0.json" "$TMP/fake1.json" && jq -e '.attribution == {kind:"feature", feature_ids:["fa"]} and .estimated_cost_usd != null' "$TMP/fake1.json" >/dev/null || fail "E3: 가짜 헤더가 귀속·금액을 바꿈: $(cat "$TMP/fake1.json")"
 bind s4
+printf '%s\n' '{"request_id":"req-fa","dispatch_attempt":{"tool_use_id":"tu_fg"}}' > "$FA/.agent-work/native-agent/requests/req-fa.json"
+POST='{type:"attachment", attachment:{type:"hook_additional_context",hookEvent:"PostToolUse",hookName:"PostToolUse:Agent",toolUseID:"tu_fg",content:[$t]}}'
 {
+  rec "$POST" "$real_fa"; say d_post
+  rec "$POST" "$(header req-fb fb "$FB")"; say d_post_other
+  rec "${POST/\"tu_fg\"/[]}" "$real_fa"; say d_invalid
+  rec '{type:"attachment", attachment:"partial"}' ""; say d_partial
   rec "$HOOK" "$real_fa
   본문"; say d_hook
   rec "$SUCCESS" "앞 줄
@@ -175,7 +181,7 @@ $real_fa"; say d_success
   rec "$TASK" "$(header req-fa fa "$OFA")"; read_req d_mixed "$REPO" "$FA/src/x.txt"
 } > "$(transcript s4)"
 collect
-expect E3 '{"d_hook":"feature:fa","d_success":"feature:fa","d_task":"feature:fa","d_queued":"feature:fa","d_meta":"feature:fa","d_both":"shared:fa,fb","d_other":"none!","d_mixed":"shared:fa!"}'
+expect E3 '{"d_post":"feature:fa","d_post_other":"none","d_invalid":"none","d_partial":"none","d_hook":"feature:fa","d_success":"feature:fa","d_task":"feature:fa","d_queued":"feature:fa","d_meta":"feature:fa","d_both":"shared:fa,fb","d_other":"none!","d_mixed":"shared:fa!"}'
 latest | jq -e '.d_task.envelope_ids == ["req-fa:g1:NEXT_NATIVE"] and .d_other.envelope_ids == []' >/dev/null || fail "E3: envelope_ids 불일치"
 pass "E3(TST-004): 네 전달 형식의 검증된 헤더만 증거, 가짜 헤더는 귀속·금액 불변"
 

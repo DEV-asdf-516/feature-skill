@@ -117,6 +117,23 @@ Address this before completing your current task.'
 RUNTIME_SCRIPTS="$(dirname "${BASH_SOURCE[0]}")/.."
 if [ -f "$RUNTIME_SCRIPTS/release-manifest.json" ]; then RUNTIME_SCRIPTS="$RUNTIME_SCRIPTS/scripts"; else RUNTIME_SCRIPTS="$RUNTIME_SCRIPTS/skills/feature/scripts"; fi
 
+# Only a finished foreground Agent can carry its successor. Read the renderer
+# shipped next to this hook, never an executable path from an event payload.
+foreground_next() {
+  local root renderer packet gen response rid
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)" || return 1
+  if [ -f "$root/release-manifest.json" ]; then renderer="$root/scripts/native-envelope.sh"
+  else renderer="$root/skills/feature/scripts/native-envelope.sh"; fi
+  [ -f "$renderer" ] || return 1
+  packet="$(bash "$renderer" foreground "$@")" || return 1
+  IFS=$'\t' read -r gen response <<< "$packet"
+  [[ "$gen" =~ ^[a-zA-Z0-9-]+$ ]] && [ -n "$response" ] || return 1
+  rid="${1##*/}"; rid="${rid%.json}"
+  # A marker asks the async hook for a grace period, never an acknowledgement.
+  mkdir "${1%/requests/*}/continuation/$rid.$gen.foreground" || return 1
+  printf '%s\n' "$response"
+}
+
 case "$event" in
   PreToolUse)
     tool="$(printf '%s' "$payload" | jq -r '.tool_name // ""')"
@@ -263,6 +280,11 @@ case "$event" in
         if jq -e '.post_tool.launch_confirmed != true' "$req" >/dev/null 2>&1; then
           req_update "$req" "$post_filter" --argjson r "$resp" --argjson ok "$confirmed" --argjson late true --arg tool "$tool" --arg tu "$tu" --arg now "$(now)" || true
           trace POST_LATE_RECORDED "$req"
+          if [ "$tool" = Agent ] && [ "${FEATURE_DELIVERY_MODE:-envelope}" != legacy ] &&
+             [ "${FEATURE_TOOL_OUTPUT_COMPACT:-1}" != 0 ] && [ "$(jq -r '.status' <<< "$resp")" = completed ]; then
+            req_unlock   # The supervisor must be able to consume the request while we wait.
+            foreground_next "$req" "$(jq -r '.session_id' <<< "$payload")" "$tu" 2>/dev/null || true
+          fi
         else trace POST_DUPLICATE_IGNORED "$req"; fi;;
       *) trace "POST_IGNORED_STATE_$state" "$req";;
     esac

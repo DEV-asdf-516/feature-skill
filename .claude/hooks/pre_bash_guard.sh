@@ -212,5 +212,56 @@ if echo "$CMD" | grep -qE '(^|[;&|({!`[:space:]])(pgrep|pkill)[^;&|]*[[:space:]]
   exit 2
 fi
 
+# An implementation worker may ask to repeat the exact check already scheduled at
+# handoff. Match only literal argv with an optional worktree cd and output tail.
+# Unrecognized shell syntax, other agents, stale requests and diagnostics pass
+# through the existing permissions. Never evaluate text from the request or tool.
+worker_repeats_targeted() {
+  local line="$CMD" wt="$CWD" origin dir rid req who sid aid meta="" key=""
+  [[ "$INPUT" == *feature-worker* ]] && [ "${FEATURE_WORKER_TARGETED_GUARD:-1}" != 0 ] || return 1
+  [[ "$line" != *$'\n'* ]] || return 1
+  if [[ "$line" == 'cd '*' && '* ]]; then
+    wt="${line%% && *}"; wt="$(resolve_dir "$CWD" "${wt#cd }")" || return 1
+    line="${line#* && }"
+  fi
+  [ -f "$wt/.agent-work/native-agent/pending.json" ] && [ -n "${CLAUDE_PROJECT_DIR:-}" ] || return 1
+  wt="$(cd "$wt" && pwd -P)" && origin="$(cd "$CLAUDE_PROJECT_DIR" && pwd -P)" || return 1
+  dir="$wt/.agent-work/native-agent"
+  [ ! -L "$dir/pending.json" ] || return 1
+  rid="$(jq -er 'select(.role=="WORKER") | .request_id' "$dir/pending.json")" || return 1
+  [[ "$rid" =~ ^native-[A-Za-z0-9-]+$ ]] || return 1
+  req="$dir/requests/$rid.json"
+  [ -f "$req" ] && [ ! -L "$req" ] || return 1
+  who="$(jq -er 'select(.tool_name=="Bash" and .hook_event_name=="PreToolUse") |
+    [.session_id,.agent_id] | select(all(.[]; type=="string" and test("^[a-zA-Z0-9_-]+$"))) | @tsv' <<< "$INPUT")" || return 1
+  IFS=$'\t' read -r sid aid <<< "$who"
+  # Before a foreground Agent returns, its id may only be bound by Claude's sidecar.
+  for meta in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$sid/subagents/agent-$aid.meta.json"; do
+    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
+    [ -z "$key" ] || return 1
+    key="$(jq -er '.toolUseId | strings | select(length>0)' "$meta")" || return 1
+  done
+  jq -e --arg wt "$wt" --arg origin "$origin" --arg rid "$rid" --arg req "$req" --arg key "$key" \
+    --arg cmd "$line" --slurpfile pending "$dir/pending.json" --slurpfile request "$req" '
+    . as $event | $pending[0] as $p | $request[0] |
+    select(($pending|length)==1 and ($request|length)==1 and .role=="WORKER" and
+      (.state=="DISPATCHING" or .state=="DISPATCHED")) |
+    select(.worktree_root==$wt and .origin_root==$origin and .request_id==$rid and .request_path==$req and
+      $p.request_id==$rid and $p.request_path==$req and .slot==$p.slot and (.slot|test("^WORKER[|][^|]+[|]worker$")) and
+      .owner_session_id==$event.session_id and .dispatch_attempt.session_id==$event.session_id and
+      .agent_definition==$event.agent_type and (.agent_definition|test("^feature-worker(-[a-f0-9]+)?$")) and
+      ((.session_intent=="RESUME" and .resume_agent_id==$event.agent_id) or
+       (.session_intent=="NEW" and (.dispatched_agent_id==$event.agent_id or
+         ($key!="" and .dispatch_attempt.tool_use_id==$key))))) |
+    (.pre_state.runner_targeted_argv | fromjson) as $a |
+    select($a|type=="array" and length>0 and all(.[]; type=="string" and test("^[-a-zA-Z0-9_./+@=:,]+$"))) |
+    ($cmd | sub("([ ]+2>&1)?([ ]+[|][ ]+tail[ ]+(-n[ ]+|-)[0-9]+)?[ ]*$";"") | [splits(" +")]) as $got |
+    ($got==$a or ($a[0]=="gradlew" and $got==(["./gradlew"]+$a[1:])))' <<< "$INPUT" >/dev/null
+}
+if worker_repeats_targeted 2>/dev/null; then
+  echo "NOT_RUN: the runner executes this exact test immediately after the unit handoff. Do not retry or wrap it. If implementation is complete, return the unit result and leave this check to the runner." >&2
+  exit 2
+fi
+
 [ ${#CONSUME[@]} -eq 0 ] || rm -f "${CONSUME[@]}"   # 1회용 소모
 exit 0

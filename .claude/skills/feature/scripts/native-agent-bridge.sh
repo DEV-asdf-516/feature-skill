@@ -136,14 +136,32 @@ native_pre_collect_json() {
 }
 
 # 스킬 지문: 프롬프트 템플릿·스키마·agent 템플릿·이 브리지·계약 버전. 요청 발행 뒤 이것이 바뀌면 캡처된 결과는 낡은 계약의 것이다(불수용).
-native_skill_fingerprint() {
-  local sd; sd="$(native_skill_dir)"
-  { find "$sd/prompts" "$sd/schemas" "$sd/agents" -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(native_sha256_file "$f")" "${f#$sd/}"; done
-    printf 'bridge %s\n' "$(native_sha256_file "$(native_bridge_file)")"
-    printf 'definitions %s\n' "$(native_sha256_file "$(dirname "$(native_bridge_file)")/native-agent-definitions.sh")"
+native_skill_fingerprint() (
+  # 요청 발행과 수용 때마다 원본을 다시 읽되 파일마다 해시 프로세스를 띄우지 않는다.
+  # 체크섬 출력에서 경로를 파싱하지 않고 입력 순서의 경로와 결합해 기존 지문의 바이트 순서를 보존한다.
+  set -o pipefail
+  local sd bridge defs listing path hashes digest i=0 files=() sum=(sha256sum)
+  sd="$(native_skill_dir)" || return 1
+  bridge="$(native_bridge_file)" || return 1
+  defs="${bridge%/*}/native-agent-definitions.sh"
+  listing="$(cd "$sd" && find prompts schemas agents -type f | LC_ALL=C sort)" || return 1
+  [ -n "$listing" ] || return 1
+  while IFS= read -r path; do files+=("$sd/$path"); done <<< "$listing"
+  command -v sha256sum >/dev/null 2>&1 || sum=(shasum -a 256)
+  hashes="$("${sum[@]}" "${files[@]}" "$bridge" "$defs")" || return 1
+  {
+    while IFS=' ' read -r digest _; do
+      digest="${digest#\\}"  # GNU checksum tools escape unusual file names
+      [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+      if [ "$i" -lt "${#files[@]}" ]; then printf '%s %s\n' "$digest" "${files[$i]#"$sd"/}"
+      elif [ "$i" -eq "${#files[@]}" ]; then printf 'bridge %s\n' "$digest"
+      else printf 'definitions %s\n' "$digest"; fi
+      i=$((i + 1))
+    done <<< "$hashes"
+    [ "$i" -eq "$((${#files[@]} + 2))" ] || return 1
     printf 'versions %s %s %s %s\n' "${FEATURE_RUNTIME_CONTRACT_VERSION:-}" "${VALIDATOR_CONTRACT_VERSION:-}" "${REVIEWER_CONTRACT_VERSION:-}" "${REVIEW_CHECKER_VERSION:-}"
   } | sha256_stdin
-}
+)
 
 # agent 정의(scripts/native-agent-definitions.sh). 고정된 피처는 자기 버전의 모듈을 써야 하므로 이 파일 위치에서 찾는다.
 # 단독 실행의 첫 진입에서는 return 을 쓸 수 없어 exit 로 끝낸다
@@ -378,7 +396,7 @@ native_dispatch_unconfirmed() {
 # 결과 준비 뒤 다음 단계: 자동 재개 감시자가 있으면 메인은 재실행하지 않는다(완료 알림을 기다리는 것이 재개 조건이 아니다).
 native_after_dispatch_text() {
   case "${NATIVE_CONTINUATION_STATUS:-}" in
-    armed) printf '%s' "결과가 준비되면(RESULT_READY) 러너가 자동으로 재개한다(감시자: $(native_dir)/continuation/$(native_request_field '.request_id').json). 진행은 자동 재개가 소유한다 — 같은 명령을 다시 실행하지 않는다. 재개 결과(다음 dispatch·NEED_USER·DONE 등)는 [FEATURE-CONTINUATION] 알림 또는 [FEATURE-ENVELOPE v1] envelope 으로 온다. 상태 확인은 읽기 전용 명령으로 한다: $(printf 'bash %q status --dir %q' "$(native_skill_dir)/scripts/native-continuation.sh" "$(native_dir)"). 재실행은 알림이 수동 모드·감시자 시작 불가 또는 상실·dispatch 거부·소유 세션 종료·대기 상한 초과를 알릴 때만 한다."
+    armed) printf '%s' "결과가 준비되면(RESULT_READY) 러너가 자동으로 재개한다(감시자: $(native_dir)/continuation/$(native_request_field '.request_id').json). 진행은 자동 재개가 소유한다 — 같은 명령을 다시 실행하지 않는다. 재개 결과(다음 dispatch·NEED_USER·DONE 등)는 [FEATURE-CONTINUATION] 알림 또는 [FEATURE-ENVELOPE v1] envelope 으로 온다. 정상 대기 중에는 폴링하지 않는다. 정체 진단이 필요할 때만 읽기 전용 명령을 쓴다: $(printf 'bash %q status --dir %q' "$(native_skill_dir)/scripts/native-continuation.sh" "$(native_dir)"). 재실행은 알림이 수동 모드·감시자 시작 불가 또는 상실·dispatch 거부·소유 세션 종료·대기 상한 초과를 알릴 때만 한다."
       [ -z "${NATIVE_CONTINUATION_WAIT_CMD:-}" ] || printf '\n  [후속 대기 필요] 이 요청은 이미 dispatch 됐고 지금 감시 세대를 기다리는 깨우기가 없다 — 아래 명령을 Bash 도구로 run_in_background: true 로 한 번 실행한다(결과를 기다리기만 한다. 완료 알림이 오면 알림이 가리키는 출력 파일을 읽고 그 안내를 따른다. 실행하지 않으면 유휴 중에는 알림이 없고 다음 입력 때 알린다).\n    %s' "$NATIVE_CONTINUATION_WAIT_CMD";;
     no_progress) printf '%s' "[주의] 이 실행은 자동 재개였는데 같은 요청에서 다시 멈췄다 — 감시자를 다시 띄우지 않는다. 사용자에게 이 출력과 요청 상태를 보고한다.";;
     *) printf '%s' "자동 재개 감시가 없는 실행이다(${NATIVE_CONTINUATION_STATUS:-하위 루프·단독 실행}) — Agent 가 끝나면(완료 알림 또는 foreground 완료) 같은 명령을 재실행한다.";;
@@ -517,6 +535,8 @@ native_prepare() { # mode ROLE session label prompt conv schema
     origin_snap='{"unavailable":"요청 발행 때 원본 저장소 스냅샷을 만들지 못했다"}'
     echo "[WARN] native 요청: 원본 저장소($(native_origin_root)) 스냅샷을 만들지 못했다 — 이 요청은 수용 때 원본 변경을 비교하지 못한다(NATIVE_ORIGIN_CHANGED 비교 불가로 기록)" >&2
   fi
+  local skill_fp
+  skill_fp="$(native_skill_fingerprint)" && [ -n "$skill_fp" ] || { echo "[FAIL] native 요청: 스킬 지문 계산 실패" >&2; return 1; }
   pre_state="$(native_pre_collect_json)" || return 1
   role_payload="$(native_role_payload "$prompt" "$conv" "$schema")" || return 1
   { printf 'FEATURE-NATIVE-REQUEST %s\n' "$req"
@@ -524,6 +544,7 @@ native_prepare() { # mode ROLE session label prompt conv schema
     printf 'Perform only this one request. Every relative path in the role prompt below (including %s/…) is relative to worktree_root — use absolute paths prefixed with worktree_root for file tools, and start every Bash call with "cd %s && …". Do not create or edit files outside worktree_root (including the origin repository). No sub-Agents, background jobs or git commit/push.\n' "$WORK_DIR" "$PROJECT_ROOT"
     # 재개된 Agent 는 이전 턴의 파일 읽기 기록을 잃는다(2.1.330 실측: 재개 턴의 Edit 가 "File has not been read yet" 로 실패했는데도 완료를 보고) — 매 요청에 명시한다.
     printf 'Before editing a file, Read it again within this request (read records from earlier requests do not carry over). If a tool call ends in an error, fix the cause and retry, and do not report a change you could not apply as done.\n'
+    printf 'Batch independent Read/Grep/Glob calls in one response. Request only the relevant ranges. Reuse unchanged results within this request. Keep dependent calls and writes ordered. If a command moves to the background, track that task to completion. Never start a duplicate or a sleep loop.\n'
     printf '[/FEATURE-NATIVE-REQUEST]\n\n'
     printf '%s\n' "$role_payload"
   } > "$payload_file.tmp" && mv "$payload_file.tmp" "$payload_file" || return 1
@@ -532,7 +553,7 @@ native_prepare() { # mode ROLE session label prompt conv schema
     --arg defpath "$NATIVE_DEF_PATH" --arg defsha "$NATIVE_DEF_SHA" --arg defw "$NATIVE_DEF_WRITTEN" --arg session "$session" --arg intent "$NATIVE_SESSION_MODE" --arg resume "$NATIVE_SESSION_AGENT_ID" \
     --arg slot "$(native_slot "$role" "$label")" --arg label "$label" --arg ppath "$payload_file" --arg psha "$(printf '%s' "$role_payload" | sha256_stdin)" \
     --arg dsha "$(native_sha256_file "$payload_file")" --arg schema "$schema" --arg ssha "$([ -z "$schema" ] || native_sha256_file "$schema")" \
-    --arg skill "$(native_skill_fingerprint)" --arg infp "${NATIVE_INPUT_FP:-}" --arg pre "$pre_tree" --argjson osnap "$origin_snap" \
+    --arg skill "$skill_fp" --arg infp "${NATIVE_INPUT_FP:-}" --arg pre "$pre_tree" --argjson osnap "$origin_snap" \
     --arg owner "${CLAUDE_CODE_SESSION_ID:-}" --arg req "$req" --argjson prestate "$pre_state" --argjson cb "$cost_budget" --arg now "$(date '+%FT%T%z')" --arg rtid "$(binding_runtime_id)" \
     '{version:$v, request_id:$id, state:"PREPARED", feature_id:$feature, worktree_root:$root, origin_root:$origin, role:$role, mode:$mode,
       backend:"claude_native", model:$model, effort:$effort, agent_definition:$agent, agent_definition_path:$defpath, agent_definition_sha256:$defsha, agent_definition_written:(if $defw=="" then null else $defw end),
@@ -593,7 +614,8 @@ native_verify_binding() { # mode ROLE session label prompt conv schema
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 config.sh 의 $role 모델/effort 가 바뀌었다(요청 $(jq -r '.model + "/" + .effort' "$req") → 현재 $(role_model "$role")/$(role_effort "$role"))"
   [ -f "$r_definition_path" ] && [ "$(native_sha256_file "$r_definition_path")" = "$r_definition_sha256" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 agent 정의 파일($(jq -r '.agent_definition_path' "$req"))이 바뀌었다"
-  [ "$(native_skill_fingerprint)" = "$r_skill_fingerprint" ] \
+  local current_skill_fp
+  current_skill_fp="$(native_skill_fingerprint)" && [ -n "$current_skill_fp" ] && [ "$current_skill_fp" = "$r_skill_fingerprint" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 스킬(프롬프트·스키마·agent 템플릿·브리지·계약 버전)이 바뀌었다 — 낡은 계약의 결과다"
   [ "${NATIVE_INPUT_FP:-}" = "$r_input_fingerprint" ] \
     || native_reject NATIVE_STALE_REQUEST "요청 발행 뒤 이 호출의 입력 지문(문서·작업 트리)이 바뀌었다 — 낡은 입력에 대한 결과다${NATIVE_INPUT_FP_DETAIL:+ ($NATIVE_INPUT_FP_DETAIL)}"

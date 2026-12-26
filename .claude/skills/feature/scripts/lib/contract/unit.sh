@@ -312,7 +312,66 @@ unit_done_valid() { # unit-id [record] — record: 복구 코드가 완료 기�
     *) return 1;;
   esac
 }
-all_units_done() { local id; for id in $(unit_ids); do unit_done_valid "$id" || return 1; done; }
+# 한 번의 읽기 전용 검사 안에서만 사용한다. 모델·검사·상태 쓰기를 넘어서 캐시하지 않는다.
+# 모든 대상이 CURRENT인 경우만 성공하며, 이전 런타임·손상·drift·복구는 원래 판정으로 돌린다.
+unit_checkpoint_batch() ( # preflight | all | prefix [stop-before-id] → 검증한 unit id 한 줄씩
+  set -o pipefail
+  local mode="$1" stop="${2:-}" order id dir manifest specs hashes
+  local files=() ids=() opts=()
+  [ -z "${CHAIN_RECOVERY_PLAN:-}" ] && ! unit_recovery_records_present || return 1
+  [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$CONTRACT_FILE" ] || return 1
+  manifest="$(units_manifest_file)" || return 1
+  order="$(unit_ids)" || return 1
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    [ "$id" != "$stop" ] || break
+    dir="$WORK_DIR/units/$id"
+    if [ "$mode" = preflight ]; then
+      [ -f "$dir/done.json" ] || [ -f "$dir/worker-before.tree" ] || [ -f "$dir/worker-result.json" ] || continue
+    else
+      if [ ! -f "$dir/done.json" ] && [ "$mode" = prefix ]; then break; fi
+      [ -f "$dir/done.json" ] && [ ! -e "$dir/worker-rerun-owed.json" ] && [ ! -L "$dir/worker-rerun-owed.json" ] || return 1
+      files+=("$dir/done.json")
+    fi
+    [ -f "$dir/contract/contract.json" ] || return 1
+    files+=("$dir/contract/contract.json")
+    ids+=("$id")
+  done <<< "$order"
+  [ "${#ids[@]}" -ge 2 ] || return 1
+  # unit_spec_hash와 같은 정렬·줄 끝 LF를 쓴다. 명령 치환이 제거한 마지막 LF는 <<<가 복원한다.
+  specs="$(jq -Sc '.units[]' "$manifest")" || return 1
+  [ ! -f "$DECISIONS_JOURNAL" ] || opts+=(--journal "$DECISIONS_JOURNAL")
+  hashes="$({ conventions_contract_content || printf '(absent)'; } |
+    feature_contract closure --checkpoint-specs /dev/fd/9 --conventions - ${opts[@]+"${opts[@]}"} "$CONTRACT_FILE" 9<<< "$specs")" || return 1
+  jq -ne --arg wd "$WORK_DIR" --arg mode "$mode" --arg order "$order" --argjson hashes "$hashes" \
+    --argjson cv "$UNIT_CONTRACT_VERSION" --argjson dv "$UNIT_DONE_VERSION" --argjson n "${#ids[@]}" '
+    ($hashes.units | INDEX(.id)) as $h
+    | ($hashes.units | map(.id)) as $ids
+    | if (($ids | join("\n")) != $order or ($h|length) != ($ids|length)) then false
+      else
+        (reduce inputs as $row ({}; .[input_filename] += [$row])) as $records
+        | [$ids[] as $id | ($wd + "/units/" + $id) as $dir
+           | $records[$dir + "/contract/contract.json"] as $meta
+           | select($meta != null)
+           | $records[$dir + "/done.json"] as $done
+           | (($meta|length)==1 and $meta[0].version==$cv and
+              $meta[0].local_fingerprint==$h[$id].local and
+              $meta[0].global_fingerprint==$hashes.global and
+              ($mode=="preflight" or (
+                ($done|length)==1 and $done[0].version==$dv and $done[0].unit_id==$id and
+                $done[0].spec_hash==$h[$id].spec and $done[0].worker_status=="DONE" and
+                $done[0].targeted_test_status=="PASS" and
+                ($done[0].unit_contract_fingerprint | type=="string" and length>0) and
+                $done[0].unit_contract_fingerprint==$meta[0].fingerprint)))]
+        | length==$n and all
+      end' "${files[@]}" >/dev/null || return 1
+  printf '%s\n' "${ids[@]}"
+)
+
+all_units_done() {
+  unit_checkpoint_batch all >/dev/null 2>&1 && return 0
+  local id; for id in $(unit_ids); do unit_done_valid "$id" || return 1; done
+}
 
 # ---------- unit 간 rolling implementation context ----------
 # 파일: $WORK_DIR/implementation-context.json = {version, completed_units[], facts[{kind,subject,note,source_unit}]}.
@@ -343,10 +402,11 @@ fold_context_updates() { # base-facts-json updates-file source-unit
 #   stop-id 가 있으면 그 unit 직전까지(현재 unit 워커 호출 전) — 그 앞의 unit 이 하나라도 무효면 실패(조용히 건너뛰지 않는다).
 #   stop-id 가 없으면 첫 무효 unit 에서 멈춘다(그 뒤 unit 의 update 는 무효 unit 재실행 뒤 다시 포함된다).
 impl_context_write() { # [stop-id]
-  local stop="${1:-}" id facts='[]' done_ids='[]' upd
+  local stop="${1:-}" id facts='[]' done_ids='[]' upd prefix=""
+  prefix="$(unit_checkpoint_batch prefix "$stop" 2>/dev/null)" || prefix=""
   for id in $(unit_ids); do
     [ "$id" != "$stop" ] || { stop=""; break; }
-    if ! unit_done_valid "$id"; then
+    if [[ $'\n'"$prefix"$'\n' != *$'\n'"$id"$'\n'* ]] && ! unit_done_valid "$id"; then
       [ -z "$stop" ] || return 1
       break
     fi

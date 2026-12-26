@@ -227,6 +227,8 @@ okmut() { # 이름 jq-필터
   jq "$2" "$TMP/impl.json" > "$TMP/case.json" || fail "C6 $1: jq 필터 실패"
   expect_ok "C6 $1" chk IMPL template-example "$TMP/case.json"
 }
+# 기존 검사에서 두 동작을 검증하는 계약은 새 테스트 파일이나 unit 별 신규 TST 를 요구하지 않는다.
+okmut '기존 검증 재사용' '.implementation.points[1].changes |= map(select(.kind=="EXACT_FILE")) | .implementation.tests |= .[:1] | .units[1].test_refs = [] | .units[1].targeted_test = .units[0].targeted_test'
 okmut 'feature-local 구조(reuse 생략)' '.approach.decisions[0] |= del(.reuse)'
 okmut '앞 unit 이 만드는 argv[0]' '.units[1].targeted_test.argv = ["src/orders/credit.js"]'
 okmut '앞 unit 의 NEW_FILE_ROOT 아래 argv[0]' '.implementation.points[1].changes[1].path = "tests/gen/" | .units[0].implementation_refs = ["IMP-001", "IMP-002"] | .units[1].implementation_refs = ["IMP-003"] | .implementation.points += [.implementation.points[0] | .id = "IMP-003" | .changes = [{"kind":"EXACT_FILE","path":"src/orders/other.js","purpose":"x"}]] | .approach.decisions[1].implementation_refs += ["IMP-003"] | .units[1].targeted_test.argv = ["tests/gen/run.sh"] | .units[0].test_refs = ["TST-001", "TST-002"] | .units[1].test_refs = []'

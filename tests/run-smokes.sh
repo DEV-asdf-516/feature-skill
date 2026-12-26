@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================
 # 무과금 스모크 병렬 실행기 (모델 호출 0회 — 유료 회귀 *-regression.sh 는 어떤 프로파일에서도 실행하지 않는다)
-# 사용: bash tests/run-smokes.sh [-j N] [--quick | --affected [--base <ref>] | --compatibility | --full | --release] [--plan [--json]] [이름 패턴[:사례]...]
+# 사용: bash tests/run-smokes.sh [-j N] [--fail-fast] [--quick | --affected [--base <ref>] | --compatibility | --full | --release] [--plan [--json]] [이름 패턴[:사례]...]
+#   --fail-fast 첫 실패 이후 대기 중인 작업은 SKIP으로 기록한다. 실행 중인 작업은 정리까지 기다린다. 성공에 필요한 작업은 그대로다.
 #       bash tests/run-smokes.sh --strict-selectors [-j N] [--plan [--json]] tests/smoke-<이름>.sh[:<사례>]...
 #   bash tests/run-smokes.sh                       전체(= --full): tests/smoke-*.sh + install-smoke.sh + validator-fixture-smoke.py, Rust 검사·빌드 전부
 #   bash tests/run-smokes.sh -j 4 native           경로에 'native' 가 들어간 파일만(합집합), 동시에 4개. 분할된 파일은 묶음 전부를 돈다
@@ -41,10 +42,25 @@
 #   신호로 끝나면 128+신호번호.
 # =============================================================
 set -u
+# Handle cancellation before the first subprocess. Until the job directories
+# and cleanup functions exist there is no smoke group to signal.
+smoke_cleanup_ready=0
+xargs_pid=""
+on_signal() {
+  if [ "$smoke_cleanup_ready" = 1 ]; then
+    [ -z "${xargs_pid:-}" ] || kill -TERM "$xargs_pid" 2>/dev/null
+    progress_stop
+    owned_cleanup
+  fi
+  exit "$1"
+}
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 JOBS="$( (sysctl -n hw.ncpu || nproc) 2>/dev/null | head -1)"; JOBS="${JOBS:-4}"; [ "$JOBS" -le 8 ] || JOBS=8
-PROFILE=""; BASE_REF=""; PLAN_ONLY=0; PLAN_JSON=0; STRICT=0; patterns=()
+PROFILE=""; BASE_REF=""; PLAN_ONLY=0; PLAN_JSON=0; STRICT=0; FAIL_FAST=0; patterns=()
 config_error() { echo "$* — 스모크를 실행하지 않는다" >&2; exit 125; }
 usage_error() { # code message — 인자 오류. --json 이면 같은 내용을 계획 JSON 의 errors 로도 낸다(파일을 읽지 못한 실행 오류와 구분된다)
   [ "$PLAN_JSON" = 0 ] || jq -nc --arg c "$1" --arg m "$2" '{version:1, jobs:[], errors:[{selector:null, code:$c, message:$m, candidates:[]}]}'
@@ -57,6 +73,7 @@ while [ "$#" -gt 0 ]; do
       [ -z "$PROFILE" ] || usage_error OPTION_INVALID "프로파일은 하나만 고른다: --$PROFILE, $1"; PROFILE="${1#--}"; shift;;
     --base) [ "$#" -ge 2 ] || usage_error OPTION_INVALID "--base 뒤에 기준 ref 가 필요하다"; BASE_REF="$2"; shift 2;;
     --plan) PLAN_ONLY=1; shift;;
+    --fail-fast) FAIL_FAST=1; shift;;
     --json) PLAN_JSON=1; shift;;
     --strict-selectors) STRICT=1; shift;;
     --) shift; patterns+=("$@"); break;;
@@ -464,10 +481,11 @@ lock_dir() { # dir — mkdir 잠금(SMOKE_LOCK_WAIT_TICKS × 0.1초, 기본 300 
   until mkdir "$1" 2>/dev/null; do n=$((n + 1)); [ "$n" -lt "$max" ] || return 1; sleep 0.1; done
 }
 # 결과 줄 하나를 기록한다: 작업 줄은 jobs.txt, 결과 단위(파일 전체·일부 선택한 묶음)의 줄은 stdout 과 summary.txt
-emit_result() { # logs-dir job-id file is-shard status-line(PASS|FAIL) secs extra
+emit_result() { # logs-dir job-id file is-shard status-line(PASS|FAIL|SKIP) secs extra
   local logs="$1" id="$2" file="$3" shard="$4" st="$5" secs="$6" extra="$7" line fname n want worst
   line="$st $id ${secs}s${extra:+ $extra}"
   printf '%s\n' "$line" >> "$logs/jobs.txt"
+  if [ "$st" = FAIL ]; then : > "$logs/failed"; fi
   if [ "$shard" = 0 ] || ! grep -qxF "$file" "$logs/complete-files"; then
     printf '%s\n' "$line" | tee -a "$logs/summary.txt"
     return 0
@@ -481,27 +499,33 @@ emit_result() { # logs-dir job-id file is-shard status-line(PASS|FAIL) secs extr
     # 묶음이 모두 끝났다 — 가장 나쁜 결과(TIMEOUT > INCONCLUSIVE > 실패 > 통과)를 파일 결과로, 시간은 첫 묶음 시작부터
     # 집계를 읽지 못하면 파일 결과 줄을 쓰지 않는다(MISSING) — 일부만 읽은 결과로 통과를 쓰지 않게
     if ! worst="$(awk -F'\t' '{ m = split($1, w, " "); r = 0; x = ""; for (i = 4; i <= m; i++) x = x (x == "" ? "" : " ") w[i]
-        if (w[1] == "FAIL") r = 1; if (x ~ /^INCONCLUSIVE/) r = 2; if (x ~ /^TIMEOUT/) r = 3
+        if (w[1] == "SKIP") r = 1; if (w[1] == "FAIL") r = 2; if (x ~ /^INCONCLUSIVE/) r = 3; if (x ~ /^TIMEOUT/) r = 4
         if (r > best || NR == 1) { best = r; bx = x } } END { print best "\t" bx }' "$logs/shards/$fname.results")"; then
       echo "[run-smokes] $file: 묶음 결과를 읽지 못했다(파일 결과 줄 없음 → MISSING)" >&2; rmdir "$logs/shards/$fname.lock"; return 0
     fi
-    secs=$(( $(date +%s) - $(cat "$logs/shards/$fname.start") ))
+    secs=0
+    if [ -f "$logs/shards/$fname.start" ]; then secs=$(( $(date +%s) - $(cat "$logs/shards/$fname.start") )); fi
     case "${worst%%$'\t'*}" in
       0) line="PASS $file ${secs}s";;
-      1) line="FAIL $file ${secs}s";;
+      1) line="SKIP $file ${secs}s (fail-fast)";;
+      2) line="FAIL $file ${secs}s";;
       *) line="FAIL $file ${secs}s ${worst#*$'\t'}";;
     esac
     printf '%s\n' "$line" | tee -a "$logs/summary.txt"
   fi
   rmdir "$logs/shards/$fname.lock"
 }
-run_one() { # job-line logs-dir timeout-sec grace-ticks
+run_one() { # job-line logs-dir timeout-sec grace-ticks fail-fast
   local job="$1" t id name interp=bash log rec marker unowned s rc cmd_pid dog_pid dog_rc=0 dog_stops=0 tries=0 monitor_was_on=0 child_grace
   local cases="" shard=0 limit ivdir ivs ivls ive ivrec ivf iv_fail="" ivp="" m0 m1 tm user sys status extra want got ivsorted ivnames
   local m0_ms m1_ms now_ms used_ms=0 limit_ms deadline_ms a b timed_out=0
   local ivre='^(-|[0-9]+\.[0-9]+( [0-9]+\.[0-9]+)?)$'
   t="${job%%|*}"; cases="${job#*|}"
   if [ -n "$cases" ]; then shard=1; id="$t@$cases"; ivp="묶음 구간 "; else id="$t"; fi
+  if [ "${5:-0}" = 1 ] && [ -f "$2/failed" ]; then
+    emit_result "$2" "$id" "$t" "$shard" SKIP 0 "(fail-fast)" >/dev/null
+    return 0
+  fi
   name="$(basename "$id")"; log="$2/$name.log"; rec="$2/pgids/$name"; marker="$2/$name.timeout"; unowned="$2/$name.unowned"
   s="$(date +%s)"; m0="$(mono)"; child_grace=$(( $4 / 2 )); [ "$child_grace" -ge 1 ] || child_grace=1
   case "$t" in *.py) interp=python3;; esac
@@ -588,7 +612,7 @@ run_one() { # job-line logs-dir timeout-sec grace-ticks
       BASELINE_CHECK FAST_CHECK_CMD FAST_CHECK_TIMEOUT_SEC UNIT_CHECK_CMD UNIT_CHECK_TIMEOUT_SEC UNIT_CHECK_POLICY_PATHS CHECK_GUIDE_FILE RISK_VERIFY_CMD RISK_VERIFY_TIMEOUT_SEC \
       CONTRACT_PREFLIGHT_CMD CONTRACT_PREFLIGHT_TIMEOUT_SEC TEST_POLICY_PATHS LINT_POLICY_PATHS FAST_CHECK_POLICY_PATHS RISK_VERIFY_POLICY_PATHS REQUIRED_CHECKS \
       ORCHESTRATOR_AUTO_COMPACT_WINDOW FEATURE_MAX_COST_USD FEATURE_WARN_COST_USD ROLE_MAX_COST_USD ROLE_WARN_COST_USD COST_BUDGET_UNOBSERVED_POLICY \
-      CORE_RULES_FILE CONVENTIONS_FILE WORKER_SKILLS FEATURE_TEST_RUN"
+      CORE_RULES_FILE CONVENTIONS_FILE WORKER_SKILLS FEATURE_TEST_RUN FEATURE_WORKER_TARGETED_GUARD FEATURE_TOOL_OUTPUT_COMPACT"
   for v in $harness_settings $(compgen -v CODEX_APP_SERVER_); do unset_args+=(-u "$v"); done
   [ "$shard" = 0 ] || { : > "$2/cases/$name"; case_env=(SMOKE_CASES="$(printf '%s' "$cases" | tr '+' ' ')" SMOKE_CASE_LOG="$2/cases/$name"); }
   if [ -n "$iv_fail" ]; then
@@ -771,16 +795,7 @@ progress_stop() { # 갓 갈라진 진행 출력은 자기 trap 을 걸기 전까
   while kill -TERM "$progress_pid" 2>/dev/null; do sleep 0.02; done
   wait "$progress_pid" 2>/dev/null; progress_pid=""
 }
-# 신호를 받으면 새 스모크를 더 띄우지 않도록 xargs 를 멈추고, 소유한 스모크 그룹을 정리한 뒤 128+신호번호로 끝난다.
-on_signal() { # exit-code
-  [ -z "${xargs_pid:-}" ] || kill -TERM "$xargs_pid" 2>/dev/null
-  progress_stop
-  owned_cleanup
-  exit "$1"
-}
-trap 'on_signal 129' HUP
-trap 'on_signal 130' INT
-trap 'on_signal 143' TERM
+smoke_cleanup_ready=1
 
 # 중첩 실행도 자기 빈 홈과 no-store 를 쓴다. 평소에는 보호 경로가 모두 없으므로
 # 대규모 설치본의 목록과 해시를 훑지 않고, 쓰기 흔적(깨진 링크 포함)의 유무만 본다.
@@ -845,9 +860,10 @@ fi
 [ "$PROFILE" = full ] || [ "$PROFILE" = release ] || echo "선택 실행($PROFILE): 고른 작업만 돈다 — 전체 검증은 인자 없이 또는 --full"
 if [ "$SMOKE_PROGRESS_SEC" -gt 0 ]; then progress_loop "$SMOKE_PROGRESS_SEC" "$n_jobs" & progress_pid=$!; fi
 # 전경 명령이 끝날 때까지 trap 이 미뤄지지 않도록 xargs 를 배경에서 돌리고 wait 로 기다린다
-printf '%s\n' "$ordered" | xargs -P "$JOBS" -I{} bash -c 'run_one "$1" "$2" "$3" "$4"' _ {} "$LOGS" "$SMOKE_TIMEOUT_SEC" "$CLEANUP_GRACE_TICKS" &
+printf '%s\n' "$ordered" | xargs -P "$JOBS" -I{} bash -c 'run_one "$1" "$2" "$3" "$4" "$5"' _ {} "$LOGS" "$SMOKE_TIMEOUT_SEC" "$CLEANUP_GRACE_TICKS" "$FAIL_FAST" &
 xargs_pid=$!
 wait "$xargs_pid"
+xargs_pid=""
 progress_stop
 # run_one 이 정리하지 못하고 끝난 스모크(셸이 죽었거나 그룹 소멸을 확인하지 못함)의 그룹·감시자를 정리한다
 owned_cleanup
@@ -855,7 +871,7 @@ owned_cleanup
 # 시간 기록: "<작업 ID>\t<초>\t<상태>". 통과 시간은 덮어쓰고, 실패·중단 시간은 통과 기록이 없을 때만 남긴다. 동시 실행끼리 잠금 뒤 합친다
 mkdir -p "$(dirname "$TIMINGS")" && if lock_dir "$TIMINGS.lock"; then
   tmp_timings="$(mktemp "$TIMINGS.XXXXXX")"
-  { [ ! -f "$TIMINGS" ] || cat "$TIMINGS"; awk '{ s = ($1 == "PASS") ? "PASS" : "FAIL"; sub(/s$/, "", $3); print $2 "\t" $3 "\t" s }' "$LOGS/jobs.txt"; } \
+  { [ ! -f "$TIMINGS" ] || cat "$TIMINGS"; awk '$1 != "SKIP" { s = ($1 == "PASS") ? "PASS" : "FAIL"; sub(/s$/, "", $3); print $2 "\t" $3 "\t" s }' "$LOGS/jobs.txt"; } \
     | awk -F'\t' '{ st = ($3 == "") ? "PASS" : $3; if (st == "PASS" || !($1 in t) || s[$1] != "PASS") { t[$1] = $2; s[$1] = st } } END { for (k in t) print k "\t" t[k] "\t" s[k] }' \
     > "$tmp_timings" && mv "$tmp_timings" "$TIMINGS"
   rm -f "$tmp_timings"; rmdir "$TIMINGS.lock"
@@ -866,6 +882,11 @@ agg_err=""
 fails="$(grep -c '^FAIL ' "$LOGS/summary.txt")"; [ "$?" -le 1 ] || agg_err+=" summary.txt"
 passes="$(grep -c '^PASS ' "$LOGS/summary.txt")"; [ "$?" -le 1 ] || agg_err+=" summary.txt"
 job_fails="$(grep -c '^FAIL ' "$LOGS/jobs.txt")"; [ "$?" -le 1 ] || agg_err+=" jobs.txt"
+skipped="$(awk '$1=="SKIP" {print $2}' "$LOGS/jobs.txt")" || agg_err+=" skipped"
+if [ -n "$skipped" ]; then
+  [ "$FAIL_FAST" = 1 ] && [ "$job_fails" -gt 0 ] || agg_err+=" unexpected-skip"
+  echo "실패 뒤 미실행 작업 $(printf '%s\n' "$skipped" | grep -c .)개 (SKIP) — 다음 실행에서 다시 검사한다"
+fi
 inconclusive="$(grep -c ' INCONCLUSIVE(' "$LOGS/jobs.txt")"; [ "$?" -le 1 ] || agg_err+=" jobs.txt"
 # 시간 초과는 작업 ID(basename)로 합쳐 한 번씩 센다: 감시자·실행기가 남긴 표식(결과 줄이 쓰이기 전에 run_one 이 죽어도 남는다) ∪ 작업 결과 줄의 TIMEOUT(표식을 못 써도 남는다)
 timeout_ids="$(set -o pipefail; { find "$LOGS" -maxdepth 1 -name '*.timeout'; s1=$?; awk '/ TIMEOUT\(/ { print $2 }' "$LOGS/jobs.txt"; s2=$?; [ "$s1$s2" = 00 ]; } \
@@ -918,14 +939,15 @@ if [ "$timeouts" != 0 ]; then exit_code=124
 elif [ -n "$agg_err" ] || [ -n "$missing" ] || [ -n "$dups" ] || [ "$inconclusive" != 0 ]; then exit_code=125
 elif [ "$fails" != 0 ] || [ "$job_fails" != 0 ] || [ -n "$home_changed" ]; then exit_code=1; fi
 # 실행 결과를 JSON 으로 남긴다(작업별 시작·끝·CPU·로그, 최대 동시 작업 수, cargo 단계 시간)
-jq -R -s --arg plan "$LOGS/plan.json" --arg wall "$wall" --argjson rc "$exit_code" --arg missing "$missing" --arg cargo "$(cat "$LOGS/cargo.tsv")" --arg mono0 "$RUN_MONO0" '
+jq -R -s --arg plan "$LOGS/plan.json" --arg wall "$wall" --argjson rc "$exit_code" --arg missing "$missing" --arg cargo "$(cat "$LOGS/cargo.tsv")" --arg mono0 "$RUN_MONO0" \
+  --arg skipped "$skipped" --argjson fast "$FAIL_FAST" '
   (split("\n") | map(select(. != "") | split("\t") | {id:.[0], file:.[1], cases:(.[2] | split("+") | map(select(. != ""))),
      start:((.[3] | tonumber) - ($mono0 | tonumber)), end:((.[4] | tonumber) - ($mono0 | tonumber)), exit:(.[5] | tonumber), result:.[6],
      user_cpu_sec:(.[7] | tonumber), sys_cpu_sec:(.[8] | tonumber), log:.[9], limit_sec:(.[10] // "" | if . == "" then null else tonumber end)}
      | .sec = (.end - .start))) as $jobs
   | {caller:($ENV.FEATURE_TEST_RUN // null), wall_sec:($wall | tonumber), exit_code:$rc, plan:$plan,
      cargo:($cargo | split("\n") | map(select(. != "") | split("\t") | {step:.[0], sec:(.[1] | tonumber)})),
-     missing:($missing | split("\n") | map(select(. != ""))),
+     missing:($missing | split("\n") | map(select(. != ""))), fail_fast:($fast==1), skipped:($skipped | split("\n") | map(select(. != ""))),
      max_concurrent:([$jobs[] | [.start, 1], [.end, -1]] | sort | reduce .[] as $e ({n:0, m:0}; .n += $e[1] | .m = ([.m, .n] | max)) | .m),
      job_sec_total:([$jobs[].sec] | add // 0), cpu_sec_total:([$jobs[] | .user_cpu_sec + .sys_cpu_sec] | add // 0),
      longest:([$jobs[]] | sort_by(-.sec) | .[0:5] | map({id, sec})), jobs:$jobs}' "$LOGS/jobs.detail.tsv" > "$LOGS/run.json" 2>/dev/null \

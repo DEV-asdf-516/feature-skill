@@ -11,6 +11,24 @@
 # 기록 version 1(예산 필드 없음)은 그 기록을 만든 버전의 계약대로 훅 시작 뒤 WAKE_LEGACY_SEC 까지만 기다린다.
 # =============================================================
 WAKE_RECORD_VERSION=2
+# Keep the heartbeat and full JSON checks on their original cadence. In the
+# default interval only, wake early for a cheap completion hint. The caller
+# must still verify the generation, state and outcome. No signal is sent.
+wake_pause() { # interval capture|runner|supervisor path-or-pid
+  local tick
+  if [ "$1" != 2 ] || { [ "$2" = supervisor ] && [ ! -d "$3" ]; } ||
+     { [ "$2" = capture ] && [ -f "$3" ]; }; then
+    sleep "$1"; return
+  fi
+  for tick in 1 2 3 4 5 6 7 8; do
+    case "$2" in
+      capture) [ ! -f "$3" ] || return 0;;
+      runner) kill -0 "$3" 2>/dev/null || return 0;;
+      supervisor) [ -d "$3" ] || return 0;;
+    esac
+    sleep 0.25 || return 1
+  done
+}
 WAKE_RESUME_WAIT_DEFAULT=7200
 WAKE_MARGIN_SEC=120
 WAKE_SAFETY_SEC=30

@@ -352,7 +352,7 @@ unset WORKER_SESSION_ROTATE_INPUT_TOKENS
 pass "E. R18 — 유효한 handoff 뒤에만 새 Agent(재실행 pass 는 source tree 대조에 안 걸림), 변조된 handoff → WORKER_SESSION_MISMATCH"
 
 # ================= G7. 모든 unit 완료 뒤 후속 워커 호출 직전의 세션 교체(결속된 경계에서만) =================
-# unit 03(마지막)의 호출 하나가 native 절대 상한(기본 400000)을 넘는다 — unit 경계에서는 다음 unit 이 없어 교체하지 않고, 첫 후속 경계(verify-fix)에서 판단한다.
+# unit 03(마지막)의 호출 하나가 native 절대 상한(기본 200000)을 넘는다 — unit 경계에서는 다음 unit 이 없어 교체하지 않고, 첫 후속 경계(verify-fix)에서 판단한다.
 G7_BIG='{"input_tokens":0,"cache_read_input_tokens":850000,"cache_creation_input_tokens":0,"output_tokens":5}'
 g7_to_verify_fix() { # 마지막 unit 까지 수용시키고 verify-fix 지점까지 돌린다 — MOCK_STATE 표식은 호출자가 둔다
   run; expect_req 01-intake worker NEW "$1/01"
@@ -375,7 +375,7 @@ jq -e '.rotations | length == 1 and (.[0] | .boundary == "followup" and .next_si
   and (.thresholds_source.config_file | endswith("config.sh")) and .thresholds_source.settings.WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS.source == "config"
   and .thresholds_source.settings.WORKER_SESSION_ROTATE_INPUT_TOKENS.value == "1000000")' .agent-work/worker-session.json >/dev/null \
   || fail "G7-교체: rotations 항목에 followup 경계·next_site·설정 출처가 없음: $(jq -c '.rotations' .agent-work/worker-session.json)"
-grep -q '세션 교체 예약: context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 03-reassign generation 1 호출 [0-9]*건) 850000tok ≥ native 절대 상한 400000tok — generation 2, verify-fix 부터 fresh claude_native 세션.*\[설정 .*WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=400000(config).*, config .*config.sh\]' "$TMP/run.log" \
+grep -q '세션 교체 예약: context_peak(호출 안 최대 컨텍스트 — 누적 과금 입력 아님, unit 03-reassign generation 1 호출 [0-9]*건) 850000tok ≥ native 절대 상한 200000tok — generation 2, verify-fix 부터 fresh claude_native 세션.*\[설정 .*WORKER_NATIVE_ROTATE_MAX_CONTEXT_TOKENS=200000(config).*, config .*config.sh\]' "$TMP/run.log" \
   || fail "G7-교체: 후속 경계 교체 로그(근거·지점·설정 출처)가 다름: $(grep '세션 교체' "$TMP/run.log")"
 g7_payload="$(req_get '.prompt_path')"
 grep -qF '[IMPLEMENTATION CONTEXT]' "$g7_payload" && grep -qF '"completed_units"' "$g7_payload" && grep -qF 'The judgment priority is the contract (design · implementation · approach sections) > current code > this block' "$g7_payload" \

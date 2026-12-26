@@ -37,6 +37,19 @@ ref_hint_ok "$LOG_TARGET/.need-docs-design.out" 'NEED_DOCS(DESIGN_MISSING)' phas
 # 표식이 없는 상태(NEED_DOCS)는 줄 범위 없이 파일 전체를 가리킨다
 grep '^\[SKILL REFERENCE\] NEED_DOCS(DESIGN_MISSING)' "$LOG_TARGET/.need-docs-design.out" | grep -q 'phase0-design\.md:L' \
   && fail "로딩 경로: DESIGN_MISSING 안내의 phase0-design.md 에 줄 범위가 붙음"
+
+# Claude 부모는 같은 종료 코드를 받고 진행 원문은 live.log에 남는다.
+rc=0
+(cd "$LOG_TARGET" && CLAUDE_CODE_SESSION_ID=smoke-parent CLAUDE_PID="$$" bash "$LOG_SKILL/scripts/feature-run.sh") > "$SCRATCH/parent.out" 2>&1 || rc=$?
+[ "$rc" = 3 ] && grep -q 'phase0-design.md:L.*Read offset=' "$SCRATCH/parent.out" &&
+  [ "$(grep -c 'SKILL REFERENCE.*DESIGN_MISSING' "$SCRATCH/parent.out")" = 1 ] &&
+  grep -q '^\[SKILL REFERENCE\].*phase0-design.md:L' "$LOG_TARGET/.agent-work/live.log" ||
+    fail "부모용 DESIGN_MISSING 절·원문 로그·종료 코드 불일치"
+for marker in '[WARN] unexpected' '[FAIL] bad' '[주의] check' 'Permission denied'; do
+  { echo "$marker"; cat "$SCRATCH/parent.out"; } > "$SCRATCH/with-warning"
+  LC_ALL=C awk -f "$LOG_SKILL/scripts/lib/parent-output.awk" "$SCRATCH/with-warning" | cmp -s - "$SCRATCH/with-warning" ||
+    fail "부모용 출력이 경고를 숨김"
+done
 [ "$(cat "$LOG_TARGET/.agent-work/archive/live-regression/live.log")" = '이전 피처 로그' ] \
   || fail "live.log 아카이브: 이전 로그 내용이 보존되지 않음"
 [ -f "$LOG_TARGET/.agent-work/archive/live-regression/previous.txt" ] \
@@ -77,6 +90,14 @@ grep '^\[SKILL REFERENCE\] NEED_DOCS(DESIGN_MISSING)' "$LOG_TARGET/.need-docs-de
 consensus_start_count="$(grep -c 'consensus-loop design 시작' "$LOG_TARGET/.agent-work/live.log")"
 [ "$consensus_start_count" = 1 ] \
   || fail "중첩 tee: consensus-loop 시작 로그가 ${consensus_start_count}회 기록됨 (1회여야 함)"
+
+# 구현 시작 절차는 나머지 구현 문서 전체를 포함하지 않는다.
+rc=0
+(cd "$LOG_TARGET" && CLAUDE_CODE_SESSION_ID=smoke-parent CLAUDE_PID="$$" bash "$LOG_SKILL/scripts/feature-run.sh") > "$SCRATCH/parent-impl.out" 2>&1 || rc=$?
+last="$(awk '/^## 구현 계약 작성 / {print NR-1; exit}' "$LOG_SKILL/references/impl-docs.md")"
+[ "$rc" = 3 ] && [ -n "$last" ] &&
+  grep -Eq "impl-docs.md:L[0-9]+-L$last .*Read offset=" "$SCRATCH/parent-impl.out" ||
+  fail "부모용 구현 지침이 다음 절까지 포함됨"
 
 : > "$LOG_TARGET/.agent-work/live.log"
 set +e

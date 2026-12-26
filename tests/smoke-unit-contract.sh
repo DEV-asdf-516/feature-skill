@@ -178,6 +178,30 @@ done
 jq -e '.versions.schema_version==1 and .unbound_decisions==[]' .agent-work/units/01-unit/contract/baseline/global.json >/dev/null || fail "B: 전역 스냅샷(global.json)에 버전 묶음·미결속 결정이 없음"
 jq -e '[.records[].id] | index("DES-005") != null' .agent-work/units/02-unit/contract/baseline/local.json >/dev/null \
   && ! jq -e '[.records[].id] | index("DES-005") != null' .agent-work/units/03-unit/contract/baseline/local.json >/dev/null || fail "B: 공용 DES-005 가 01·02 closure 에만 있지 않음"
+# 이 실행에서 만든 네 체크포인트의 일괄 판정과 순차 판정을 대조한다.
+(
+  source "$LOADER"
+  [ "$(unit_checkpoint_batch all)" = "$(unit_ids)" ] && [ "$(unit_checkpoint_batch prefix 03-unit)" = $'01-unit\n02-unit' ] || exit 1
+  last=.agent-work/units/04-unit
+  cp .agent-work/implementation-units.lock.json "$TMP/lock.keep"
+  jq '.units[-1].goal="Changed"' "$TMP/lock.keep" > .agent-work/implementation-units.lock.json
+  ! all_units_done || exit 1
+  cp "$TMP/lock.keep" .agent-work/implementation-units.lock.json
+  cp "$last/done.json" "$TMP/done.keep"
+  echo '{}' >> "$last/done.json"
+  ! unit_checkpoint_batch all >/dev/null || exit 1
+  cp "$TMP/done.keep" "$last/done.json"
+  cp "$last/contract/contract.json" "$TMP/contract.keep"
+  jq '.local_fingerprint="stale"' "$TMP/contract.keep" > "$last/contract/contract.json"
+  ! unit_checkpoint_batch preflight >/dev/null || exit 1
+  ! all_units_done || exit 1
+  cp "$TMP/contract.keep" "$last/contract/contract.json"
+  all_units_done || exit 1
+  cp -R .agent-work "$TMP/owed"
+  WORK_DIR="$TMP/owed"
+  echo '{}' > "$WORK_DIR/units/04-unit/worker-rerun-owed.json"
+  ! all_units_done || exit 1
+) || fail "B: 일괄 판정이 순차 판정과 다르거나 변조·재실행 의무를 누락함"
 pass "B: unit 마다 closure 스냅샷(local·global) + done.json 계약 지문, 최초 턴 kind=FIRST, 다른 unit 레코드 미포함"
 
 # ===== R11/R7/R9: UNDECIDED → gap 체크포인트 archive + 결속 결정·DEC 수정 → RESUME + ID diff =====
