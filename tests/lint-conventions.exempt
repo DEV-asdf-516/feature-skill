@@ -1,2 +1,1 @@
 # Pre-existing violations of conventions.md. Delete a line when its file or job is back within the limit; do not add lines.
-time	tests/smoke-native-pipeline.sh
