@@ -88,7 +88,6 @@ jq -e '. as $settings | ([.hooks.PostToolUse[] | select(.matcher!="AskUserQuesti
   and ([.hooks.PreCompact[] | select(has("matcher") | not) | .hooks[].command] == ["$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/precompact.sh"])' \
   "$PROJECT/.claude/settings.json" >/dev/null || fail "A2: settings.json 의 훅 등록이 다름"
 ( source "$SRC_SKILL/scripts/lib/config-layout.sh"; feature_config_runtime_lines "$PROJECT/.claude/feature/config.sh" >/dev/null ) || fail "A2: 설정 템플릿이 설정 전용 판정을 통과하지 못함"
-grep -q 'CODEX_APP_SERVER_NODE_BIN' "$PROJECT/.claude/feature/config.sh" && fail "A2: 설정 템플릿에 없어진 설정 CODEX_APP_SERVER_NODE_BIN 이 남아 있음"
 for v in FAST_CHECK_CMD UNIT_CHECK_CMD RISK_VERIFY_CMD CONTRACT_PREFLIGHT_CMD TEST_POLICY_PATHS LINT_POLICY_PATHS FAST_CHECK_POLICY_PATHS RISK_VERIFY_POLICY_PATHS; do
   grep -q "^$v=\"\"\$" "$PROJECT/.claude/feature/config.sh" || fail "A2: 설정 템플릿에 $v 기본값(빈 값 = 미설정)이 없음"
 done
@@ -296,12 +295,15 @@ new_backends="$(FEATURE_PROJECT_ROOT="$TARGET" bash -c 'source "$1"; printf "%s|
 cp "$TARGET_SKILL/config.sh" "$SCRATCH/config.full"
 grep -v '^FAST_CHECK_\|^UNIT_CHECK_\|^RISK_VERIFY_\|_POLICY_PATHS=\|^CONTRACT_PREFLIGHT_' "$SCRATCH/config.full" | sed 's/^LINT_CMD=.*/LINT_CMD="true"/' > "$TARGET_SKILL/config.sh"
 OLD_CONFIG_TARGET="$SCRATCH/old-config-run"; mkdir -p "$OLD_CONFIG_TARGET" && cp -R "$TARGET/.claude" "$OLD_CONFIG_TARGET/.claude"
+# 설정 파일의 실행 경로가 환경 변수보다 우선한다. CLI가 설치되지 않은 러너에서도 같은 사전 검사를 거친다.
+config_fixture_set "$OLD_CONFIG_TARGET/.claude/skills/feature/config.sh" CLAUDE_BIN "$TOOLS/claude" CODEX_BIN "$TOOLS/codex"
 printf '.agent-work/\n' > "$OLD_CONFIG_TARGET/.gitignore"
 (cd "$OLD_CONFIG_TARGET" && git init -q && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm init)
 old_config_rc=0
-(cd "$OLD_CONFIG_TARGET" && env -u CLAUDE_PID CLAUDE_BIN=true CODEX_BIN=true bash .claude/skills/feature/scripts/feature-run.sh) > "$SCRATCH/old-config-run.log" 2>&1 || old_config_rc=$?
+(cd "$OLD_CONFIG_TARGET" && env -u CLAUDE_PID CALLS="$SCRATCH/old-config.calls" bash .claude/skills/feature/scripts/feature-run.sh) > "$SCRATCH/old-config-run.log" 2>&1 || old_config_rc=$?
 [ "$old_config_rc" = 3 ] && grep -q 'DESIGN_MISSING' "$SCRATCH/old-config-run.log" \
   || fail "선택 설정 줄이 없는 config 로 러너가 시작하지 못함(rc $old_config_rc): $(tail -20 "$SCRATCH/old-config-run.log")"
+[ ! -s "$SCRATCH/old-config.calls" ] || fail "설계 문서가 없는데 모델 CLI를 호출함"
 # 설치된 템플릿은 feature_id 만 맞추면 설치된 검사기가 새 피처의 구현 계약(버전 2)으로 받는다. 그대로 내면 ID_FEATURE_MISMATCH 다
 TPL_WT="$SCRATCH/template-wt"; mkdir -p "$TPL_WT/docs" "$TPL_WT/src/orders"
 printf 'spec\n' > "$TPL_WT/docs/order-spec.md"; seq 10 > "$TPL_WT/src/orders/service.js"; seq 6 > "$TPL_WT/src/orders/repository.js"

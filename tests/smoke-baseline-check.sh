@@ -15,7 +15,7 @@
 #   V03. 최종 verify 실패의 명령별 기준선 귀속 — 워커 진입 PASS 뒤 그대로 = NEW / PATH 변경·역할 호출 밖 범위 안 편집 = EXTERNAL_UNCERTAIN /
 #        ignored 파일 변경 = IGNORED_CHANGED_UNCERTAIN / 워커 진입 FAIL = PRE_EXISTING(면제 없음) / 적용할 기록 없음 = UNKNOWN. 재시도 수·다음 단계는 같고,
 #        [BASELINE] 줄·사후 보고서가 미검사 이유(꺼짐·환경 키)를 적는다. 사용자 수용 최종 검사 실패 detail 에도 귀속 줄(수정 턴·재시도·verify 기록 없음)
-#   V04. 검사 명령은 pipefail 로 돈다 — false | tail -1 은 기준선·최종 verify 에서 FAIL, UNIT_CHECK 에서 ERROR / yes | head -1(SIGPIPE)은 INCONCLUSIVE(수정 턴 없음)
+#   V04. 검사 명령은 pipefail 로 돈다 — false | tail -1 은 기준선·최종 verify 에서 FAIL, UNIT_CHECK 에서 ERROR / 앞 단계의 SIGPIPE는 INCONCLUSIVE(수정 턴 없음)
 #   C1~C5. 첫 모델 호출 전 [CHECKS] 요약 한 줄 / 필수 검사 미설정은 모델·검사 0회 ENV_ERROR / 알 수 없는 값 거부 / 설정돼 있으면 종전 흐름, DONE 재실행은 게이트 전에 끝남
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 사례는 reset_tree 로 서로 독립이다.
 # smoke-shards: baseline | verify
@@ -241,10 +241,13 @@ rc="$(run_runner)"
   || fail "V04a: 기준선 false | tail -1 에서 모델 0회 BASELINE_CHECK_FAILED 기대(exit $rc, $(reason), 호출 $(seq_all))"
 jq -e '.status=="FAIL" and .commands.test.status=="PASS" and .commands.lint.status=="FAIL" and .commands.lint.exit_code==1' .agent-work/baseline-check.json >/dev/null \
   || fail "V04a: 기준선 기록이 LINT FAIL(exit 1)이 아님: $(cat .agent-work/baseline-check.json)"
-rm -f .agent-work/baseline-check.json; set_cfg_pipe LINT_CMD "yes | head -1"
+# yes 는 실행 환경에 따라 끊긴 파이프를 exit 1로 보고하기도 한다.
+# 앞 단계만 SIGPIPE로 종료하고 뒤 단계는 성공시켜 pipefail과 신호 분류를 함께 검증한다.
+signal_pipe="python3 -c 'import signal; signal.signal(signal.SIGPIPE, signal.SIG_DFL); signal.raise_signal(signal.SIGPIPE)' | cat"
+rm -f .agent-work/baseline-check.json; set_cfg_pipe LINT_CMD "$signal_pipe"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = BASELINE_CHECK_INCONCLUSIVE ] && [ "$(llm)" -eq 0 ] \
-  || fail "V04b: 기준선 yes | head -1 에서 모델 0회 BASELINE_CHECK_INCONCLUSIVE 기대(exit $rc, $(reason))"
+  || fail "V04b: 기준선 SIGPIPE에서 모델 0회 BASELINE_CHECK_INCONCLUSIVE 기대(exit $rc, $(reason))"
 jq -e '.status=="INCONCLUSIVE" and .commands.lint.status=="INCONCLUSIVE" and .commands.lint.cause=="signal" and .commands.lint.exit_code==141' .agent-work/baseline-check.json >/dev/null \
   || fail "V04b: 기준선 기록이 LINT INCONCLUSIVE(signal, exit 141)가 아님: $(cat .agent-work/baseline-check.json)"
 cp "$TMP/config.baseline" "$CFG"; rm -f .agent-work/baseline-check.json .agent-work/baseline-check/*
@@ -255,10 +258,10 @@ rc="$(run_runner)"
   || fail "V04c: 최종 verify 의 false | tail -1 이 실패(worker-fix → 재리뷰 → 재검증)로 처리되지 않음(exit $rc, $(status), 호출 $(seq_all))"
 [ "$(jq -sr '[.[] | "\(.status):\(.exit_code)"] | join(",")' .agent-work/reviews/verify.history.jsonl)" = "FAIL:1,PASS:0" ] \
   || fail "V04c: verify 기록이 FAIL(exit 1) → PASS 가 아님: $(jq -sc '.' .agent-work/reviews/verify.history.jsonl)"
-reset_tree; set_cfg_pipe LINT_CMD "echo full-lint >> $TMP/calls.log; yes | head -1"
+reset_tree; set_cfg_pipe LINT_CMD "echo full-lint >> $TMP/calls.log; $signal_pipe"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = VERIFY_INCONCLUSIVE ] && [ "$(seq_all)" = "$BASE_SEQ" ] && [ "$(calls verify-fix)" -eq 0 ] \
-  || fail "V04d: 최종 verify 의 yes | head -1 이 worker-fix 없는 VERIFY_INCONCLUSIVE 가 아님(exit $rc, $(reason), 호출 $(seq_all))"
+  || fail "V04d: 최종 verify의 SIGPIPE가 worker-fix 없는 VERIFY_INCONCLUSIVE 가 아님(exit $rc, $(reason), 호출 $(seq_all))"
 jq -e '.test_retries==0' .agent-work/run-state.json >/dev/null || fail "V04d: 검사 불가가 수정 한도를 소모함: $(jq -c '.test_retries' .agent-work/run-state.json)"
 jq -se 'length==1 and (.[0] | .status=="INCONCLUSIVE" and .cause=="signal" and .exit_code==141)' .agent-work/reviews/verify.history.jsonl >/dev/null \
   || fail "V04d: verify 기록이 INCONCLUSIVE(signal, exit 141) 한 건이 아님: $(jq -sc '.' .agent-work/reviews/verify.history.jsonl)"

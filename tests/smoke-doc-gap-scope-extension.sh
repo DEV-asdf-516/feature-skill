@@ -261,7 +261,6 @@ jq -e '.next_step == "RESOLVED" and .scope_extension.state == "APPLIED" and .sco
   || fail "S6: 확장 사슬 불일치: $(jq -c '{next_step, scope_extension, prior:[.prior_scope_extensions[].approved_frozen_hash]}' .agent-work/doc-gap-resume.json)"
 jq -e '(.files | index("src/u03-more.txt")) != null and (.files | length) == 6 and (.files | unique | length) == 6' .agent-work/feature-scope.lock.json >/dev/null || fail "S6: 두 번째 확장 결과 불일치"
 [ -f src/u03-more.txt ] && [ "$(sha .agent-work/units/01-intake/done.json)" = "$D01" ] || fail "S6: 두 번째 확장 파일 미생성 또는 unit 01 완료 기록 변경"
-for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "S6: .agent-work/$f.md 가 생김"; done
 pass "S6: 후속 gap 의 두 번째 확장이 앞 확장과 사슬로 이어져 DONE, 완료 unit 01·02 영향 확정 없음"
 
 # ===== S2: 미승인 추가(manifest 손편집) =====

@@ -16,8 +16,8 @@ use feature_watch_core::registry::{self, AddedVia};
 use feature_watch_core::time::{format_local, parse_local};
 use serde_json::{Value, json};
 use support::{
-    Client, HOST, LOGIN, MARK, OWNER, QUESTION, broken_project, fixture, marked, owner_get,
-    owner_stream, run_state,
+    Client, HOST, LOGIN, MARK, OWNER, QUESTION, assert_closed, broken_project, fixture, marked,
+    owner_get, owner_stream, run_state,
 };
 use tauri::async_runtime::{block_on, spawn};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
@@ -328,7 +328,7 @@ fn the_ninth_stream_ends_the_oldest_and_stop_ends_all_and_releases_the_port() {
         "{:?}",
         began.elapsed()
     );
-    assert!(TcpStream::connect(("127.0.0.1", app.port)).is_err());
+    assert_closed(app.port);
     for phone in &mut phones[1..] {
         assert_eq!(phone.event(), None);
     }
@@ -378,7 +378,7 @@ fn a_slow_observation_delays_no_answer_and_no_stop() {
     assert_eq!(owner_get(app.port, &path).status, 200);
 
     block_on(app.server.stop());
-    assert!(TcpStream::connect(("127.0.0.1", app.port)).is_err());
+    assert_closed(app.port);
     assert_eq!((open.event(), second.event()), (None, None));
     let took = began.elapsed();
     assert!(took < Duration::from_secs(5), "{took:?}");
@@ -406,7 +406,7 @@ fn stop_cuts_a_held_connection_at_the_limit() {
     let took = began.elapsed();
     assert!(took >= Duration::from_millis(390), "{took:?}");
     assert!(took < Duration::from_millis(700), "{took:?}");
-    assert!(TcpStream::connect(("127.0.0.1", app.port)).is_err());
+    assert_closed(app.port);
     assert_eq!(held.drained(), 0);
     fs::remove_dir_all(root).unwrap();
 }
@@ -451,15 +451,7 @@ fn a_phone_that_stops_reading_is_cut_while_another_gets_every_latest_list() {
     for second in 0..50 {
         let at = format!("2026-12-17 10:30:{second:02}");
         run_state(&dirs[1], "ENV_ERROR", "R", &at);
-        let now = SystemTime::now();
-        app.watch.observe(now);
-        let began = Instant::now();
-        app.hub.publish(now);
-        assert!(
-            began.elapsed() < Duration::from_millis(250),
-            "{:?}",
-            began.elapsed()
-        );
+        app.observe(SystemTime::now());
         let (_, data) = reading.event().unwrap();
         assert!(
             data["list"].to_string().contains(&at.replace(' ', "T")),

@@ -158,17 +158,22 @@ fn complete_unit(dir: &Path) {
 }
 
 #[test]
-fn an_hour_has_the_same_observations_for_any_number_of_phones() {
+fn phones_do_not_change_the_observation_schedule() {
     let (root, home, dirs) = fixture("hour");
-    for (visible, expected) in [(false, 60), (true, 1800)] {
-        for phones in 0..=2 {
-            let mut app = Loop::new(home.clone(), visible);
-            let _phones: Vec<_> = (0..phones).map(|_| app.hub.subscribe(app.now)).collect();
-            let mut observed = 0;
-            while app.now < clock() + secs(3600) {
-                observed += usize::from(app.pass());
-            }
-            assert_eq!(observed, expected, "visible {visible}, {phones} phones");
+    for phones in 0..=2 {
+        let mut app = Loop::new(home.clone(), false);
+        let _phones: Vec<_> = (0..phones).map(|_| app.hub.subscribe(app.now)).collect();
+        // Hidden for an hour: each minute starts with one observation.
+        for tick in 0..360 {
+            assert_eq!(app.pass(), tick % 6 == 0, "{phones} phones, tick {tick}");
+        }
+        assert_eq!(app.now, clock() + secs(3600));
+
+        // Opening the window makes every pass observe, even between discoveries.
+        app.visible = true;
+        for tick in 1..=3 {
+            assert!(app.pass(), "{phones} phones, visible tick {tick}");
+            assert_eq!(app.now, clock() + secs(3600 + 2 * tick));
         }
     }
 

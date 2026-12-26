@@ -81,9 +81,25 @@ if smoke_case C2; then
 - 사례 선택 없이 직접 실행(`bash tests/smoke-….sh`)하면 종전처럼 모든 사례를 한 프로세스에서 순서대로 돈다.
 - 새 묶음을 만들면 `bash tests/run-smokes.sh --plan <파일>` 로 작업 목록을, `bash tests/run-smokes.sh <파일>` 로 각 묶음이 혼자 통과하는지를 확인한다.
 
-나뉜 파일: `smoke-native-continuation`(C1~C15, 5묶음), `smoke-native-continuation-delivery`(C16~C23, 3묶음 — 두 파일은 공용 준비를 `tests/native-continuation-fixture.sh` 에서 source 한다), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R4b · R5~R6 의 4묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(baseline · final 의 2묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal-a · journal-b · journal-stops · guards · release 의 5묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음), `smoke-doc-gap-scope-extension`(apply · recovery · restart · record 의 4묶음), `smoke-doc-gap`(review · worker · reuse 의 3묶음), `smoke-fast-check`(gate · fix 의 2묶음), `smoke-unit-contract`(flow · stale · impact 의 3묶음 — 완료 뒤 review 에서 멈춘 상태를 만드는 RV 는 stale·impact 에서 함께 돈다), `smoke-native-worker`(flow · delivery · rotation 의 3묶음), `smoke-native-worker-rotation`(e2 · n · c14 의 3묶음), `smoke-contract-change-txn`(보관 2 · 복원 3 · 적용 3 · 되돌림 2 몫과 ledger-lf 의 11묶음), `smoke-review-resolution`(fix · decide · gates · accept 의 4묶음), `smoke-implementation-units`(units · fix · session 의 3묶음), `smoke-contract-authoring`(chain · draft · late 의 3묶음 — 두 번째 프로젝트를 만드는 A11 은 draft·late 에서 함께 돈다), `smoke-verification-gates`(flow · evidence 의 2묶음), `smoke-baseline-check`(baseline · verify 의 2묶음 — 둘은 공용 준비를 `tests/verification-gates-fixture.sh` 에서 source 한다). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
+나뉜 파일: `smoke-native-pipeline`(P1~P9, 5묶음), `smoke-native-continuation`(C1~C15, 5묶음), `smoke-native-continuation-delivery`(C16~C23, 3묶음 — 두 파일은 공용 준비를 `tests/native-continuation-fixture.sh` 에서 source 한다), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R4b · R5~R6 의 4묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(baseline · final 의 2묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal-a · journal-b · journal-stops · guards · release 의 5묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음), `smoke-doc-gap-scope-extension`(apply · recovery · restart · record 의 4묶음), `smoke-doc-gap`(review · worker · reuse 의 3묶음), `smoke-fast-check`(gate · fix 의 2묶음), `smoke-unit-contract`(flow · stale · impact 의 3묶음 — 완료 뒤 review 에서 멈춘 상태를 만드는 RV 는 stale·impact 에서 함께 돈다), `smoke-native-worker`(flow · delivery · rotation 의 3묶음), `smoke-native-worker-rotation`(e2 · n · c14 의 3묶음), `smoke-contract-change-txn`(보관 2 · 복원 3 · 적용 3 · 되돌림 2 몫과 ledger-lf 의 11묶음), `smoke-review-resolution`(fix · decide · gates · accept 의 4묶음), `smoke-implementation-units`(units · fix · session 의 3묶음), `smoke-contract-authoring`(chain · draft · late 의 3묶음 — 두 번째 프로젝트를 만드는 A11 은 draft·late 에서 함께 돈다), `smoke-verification-gates`(flow · evidence 의 2묶음), `smoke-baseline-check`(baseline · verify 의 2묶음 — 둘은 공용 준비를 `tests/verification-gates-fixture.sh` 에서 source 한다). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
 
 install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 S 로 지점 S + 4 개를 정하고, 지점마다 일반 실패와 강제 종료를 넣어 2 × (S + 4) 건을 지점·유형별로 기록한다. 각 몫은 자기 기대 집합과 기록이 정확히 같아야 통과하고, 기록에서 한 건을 빼거나 겹친 사본을 대조가 거부하는지도 매번 확인한다.
+
+### PR에서 실행하는 전체 검사
+
+[Full smokes](../.github/workflows/smokes.yml)는 Rust 검사와 빌드를 한 번 수행하고, 실행 권한을 보존한 런타임을 모든 작업에 전달한다. `--full --plan --json`에 들어 있는 파일을 묶음 수가 많은 순서로 최대 아홉 그룹에 돌아가며 배정한다. 새 파일도 자동으로 포함되며, 파일별 한도와 결과 집계를 위해 같은 파일의 사례는 한 그룹에서 전부 실행한다. 각 그룹은 전달받은 런타임을 검증하고 `--strict-selectors`로 파일을 실행한다. 한 그룹이 실패해도 나머지 그룹은 끝까지 실행한다.
+
+### 좋은 테스트 — 실제 오류를 재현하는 사례
+
+| 검사 | 보존할 동작 | 확인 근거 |
+|---|---|---|
+| `smoke-chain-recovery-evidence.sh:input-bindings` | 러너 자신의 상태 기록은 검사 입력에서 제외하고 실제 무시된 입력 파일의 변경은 감지한다. | 2026-12-25 실패. `467854c` 직전의 입력 탐색 코드로 같은 실패를 재현했다. |
+| `smoke-prompt-docs-contract.sh` 15(f) | 실제로 읽는 참조 문서의 한 줄이 1,500바이트를 넘으면 위치를 보고한다. | 2026-12-17 설치 검사에서 1,625바이트 줄을 검출했다. 별도 파일로 분리된 검사에서도 재현했다. |
+| `smoke-runner-watch.sh` 1 | 정체 보고에 러너와 자식 프로세스를 함께 남긴다. | 2026-12-04 정체 헤더만 관찰된 실패 이후 `ff6799d`에서 트리와 헤더를 함께 출력한다. |
+| `smoke-run-smokes.sh` 16 | 호출자 등록부의 동시 갱신은 허용하고 격리 홈에 대한 쓰기는 실패시킨다. | 2026-12-21 실제 홈 변경 때문에 전체 검사가 실패했다. `83bbd8e`에 동시 갱신 재현 사례가 있다. |
+| `smoke-run-smokes.sh` 13c·44 | 즉시 끝나는 명령에서 감시자가 신호를 놓치거나 자식 프로세스를 남기지 않는다. | 13c는 `b3067d9`에서 신호 경합 수정과 함께 추가했고, 44는 `467854c`에서 스모크 실행기까지 확장했다. |
+| `smoke-watch-register.sh` W5 | 임시 프로젝트로 사용자의 감시 목록을 오염시키지 않는다. | `c0c1cdf` 전의 등록 함수를 사용하면 임시 저장소가 등록되어 실패한다. |
+| `watch_closure_finishes_only_the_bound_stopped_run` | 종료된 실행에 과거 질문을 다시 표시하지 않는다. | `26eddd8`의 회귀 검사. 종료된 행에 대기 중인 질문을 다시 넣으면 실패한다. |
 
 ### 진행 출력과 기록
 
@@ -147,7 +163,7 @@ bash tests/smoke-native-agent-definitions.sh # native agent 정의 사전 준비
 bash tests/smoke-native-bridge-recovery.sh  # native bridge 단독 복구 명령(redispatch·discard): 절대 경로 재진입·worktree 루트 격리·Agent 정의 미발견. LLM 호출 없음
 bash tests/smoke-native-cost-budget.sh      # 비용 예산 admission: 역할 호출 직전의 예산 판정·미관측 정책·검사 지점. LLM 호출 없음
 bash tests/smoke-cli-exit-mismatch.sh     # 편집 역할이 변경을 만든 뒤 non-zero 로 끝나도 같은 편집을 반복하지 않음(WORKER_OUTCOME_UNCERTAIN·검증자/리뷰어 게이트). LLM 호출 없음
-bash tests/smoke-ntfy-notify.sh           # DONE 완료 ntfy 푸시 알림: 발송 1회·본문·타임아웃·미설정/HTTP 실패 무해·중복 방지·토큰 미노출·OS 분기 없음. LLM/실제 HTTP 호출 없음
+bash tests/smoke-ntfy-notify.sh           # DONE 완료 ntfy 푸시 알림: 발송 1회·본문·타임아웃·미설정/HTTP 실패 무해·중복 방지·토큰 미노출·알 수 없는 OS에서도 발송. LLM/실제 HTTP 호출 없음
 bash tests/smoke-codex-app-server.sh      # Codex App Server backend: 가짜 App Server 프로세스로 핸드셰이크·신규/재개·스키마·역할 정책(agents.enabled 누출 없음)·크래시 재개(추가 turn 0회)·완료 분기·backend 변경·격리·설치·사용량(누적값 차이·unknown). LLM 호출 없음
 bash tests/smoke-codex-app-server-gates.sh     # Codex App Server backend: 리뷰·합의 루프 통합, 하위 Agent 금지, 읽기 전용 스냅샷, 편집 역할의 필수 훅 게이트. LLM 호출 없음
 bash tests/smoke-codex-app-server-lifecycle.sh # Codex App Server backend: 단독 명령, thread 보관, 퇴화 감시, 승인 거절 경쟁, reconcile, 역할별 서비스 등급. LLM 호출 없음

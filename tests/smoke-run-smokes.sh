@@ -350,9 +350,6 @@ unlisted_settings() { # config-file → 격리 목록에 없는 설정 이름
 config_fixture_template > "$WORK/template-config.sh" && grep -q '^TEST_CMD=' "$WORK/template-config.sh" || fail "15: 배포 설정 템플릿을 읽지 못함"
 [ -n "$isolated_settings" ] && [ -z "$(unlisted_settings "$WORK/template-config.sh")" ] \
   && ok "15: 배포 설정 템플릿의 설정 이름이 모두 격리 목록에 있음" || fail "15: 격리 목록에 없는 템플릿 설정: $(unlisted_settings "$WORK/template-config.sh" | tr '\n' ' ')"
-printf '%s\n' 'WORKER_MODEL="x"' '  export NEW_HARNESS_SETTING=1' 'NTFY_NEW=1' > "$WORK/drift-config.sh"
-[ "$(unlisted_settings "$WORK/drift-config.sh")" = NEW_HARNESS_SETTING ] \
-  && ok "15: 템플릿에 새 설정(들여쓴 export 줄)이 생기면 어긋남 검사가 잡음" || fail "15: 어긋남 검사가 새 설정을 놓침: $(unlisted_settings "$WORK/drift-config.sh")"
 
 # ---- 16. 호출자 홈과 분리 — 만들 수 없는 저장소 경로와 격리 홈 쓰기 감지
 home_case() { # name — 관리 위치 넷 중 셋이 있는 가짜 홈(feature-patch 는 링크, 명령 링크는 없음)

@@ -82,22 +82,41 @@ mkdir -p "$WORK/nolock"
 t0="$(date +%s)"; out="$(bash "$WATCH" "$WORK/nolock" --interval 1 --startup-sec 2 2>&1)"; rc=$?
 [ "$rc" = 3 ] && printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] START_TIMEOUT' && ! printf '%s\n' "$out" | grep -q '^\[RUNNER-WATCH\] END' && [ $(( $(date +%s) - t0 )) -ge 2 ] \
   && ok "러너 없음 → 시작 대기 뒤 START_TIMEOUT·exit 3" || fail "러너 없음: rc=$rc out=$out"
+# 시작 검사에서만 폴링 지점을 표시한다. 실행기가 초기 상태를 읽기 전에 파일을 쓰는 경합을 피한다.
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/sleep" <<'SH'
+#!/bin/sh
+if [ -d "$WATCH_ROOT/.agent-work/.runner.lock" ]; then echo poll-lock; else echo poll-start; fi
+exec /bin/sleep 0.1
+SH
+chmod +x "$WORK/bin/sleep"
+wait_for_line() {
+  local n=0
+  until grep -qF "$2" "$1" 2>/dev/null; do
+    [ "$n" -lt 100 ] || { fail "감시자가 '$2' 에 도달하지 않음: $(cat "$1")"; return 1; }
+    sleep 0.1; n=$((n + 1))
+  done
+}
 # 5b. 감시자가 먼저 시작 → .agent-work·pid 없는 락(mkdir 직후) → pid 기록 → 러너 종료: 조기 END 없이 RUNNER 다음 END
 SR="$WORK/startrace"; mkdir -p "$SR"; OUT2="$WORK/out2.txt"
-bash "$WATCH" "$SR" --interval 1 --startup-sec 20 > "$OUT2" 2>&1 & W2=$!
-sleep 1.2; mkdir -p "$SR/.agent-work/.runner.lock"; printf '{"stage":"design","status":"RUNNING"}\n' > "$SR/.agent-work/run-state.json"
-sleep 2.2
+PATH="$WORK/bin:$PATH" WATCH_ROOT="$SR" bash "$WATCH" "$SR" --interval 1 --startup-sec 20 > "$OUT2" 2>&1 & W2=$!
+wait_for_line "$OUT2" poll-start
+mkdir -p "$SR/.agent-work/.runner.lock"; printf '{"stage":"design","status":"RUNNING"}\n' > "$SR/.agent-work/run-state.json"
+wait_for_line "$OUT2" poll-lock
 alive "$W2" && ! grep -q '^\[RUNNER-WATCH\] END' "$OUT2" && ok "pid 없는 락(시작 중)에서 END 없음" || fail "pid 기록 전에 감시자가 끝남: $(cat "$OUT2")"
-bash -c 'sleep 2' & R2=$!; printf '%s\n' "$R2" > "$SR/.agent-work/.runner.lock/pid"
-wait "$R2"; printf '{"stage":"design","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$SR/.agent-work/run-state.json"; mv "$SR/.agent-work/.runner.lock" "$WORK/lock.done"
+sleep 300 & R2=$!; printf '%s\n' "$R2" > "$SR/.agent-work/.runner.lock/pid"
+wait_for_line "$OUT2" "[RUNNER-WATCH] RUNNER feature=? pid=$R2"
+printf '{"stage":"design","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$SR/.agent-work/run-state.json"; mv "$SR/.agent-work/.runner.lock" "$WORK/lock.done"
+kill "$R2" 2>/dev/null; wait "$R2" 2>/dev/null
 n=0; while alive "$W2" && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
 wait "$W2"; rc=$?
 [ "$rc" = 0 ] && grep -q "^\[RUNNER-WATCH\] RUNNER .*pid=$R2" "$OUT2" && grep -q '^\[RUNNER-WATCH\] END .*status=NATIVE_AGENT_REQUIRED' "$OUT2" \
   && ok "감시자 먼저 시작 → RUNNER → END(run-state 상태 포함)" || fail "시작 경쟁: rc=$rc $(cat "$OUT2")"
 # 5c. 감시가 pid 를 보기 전에 러너가 끝남(아주 빠른 exit 42) → 종료 상태를 잃지 않는 END
 FR="$WORK/fastrun"; mkdir -p "$FR"; OUT3="$WORK/out3.txt"
-bash "$WATCH" "$FR" --interval 1 --startup-sec 20 > "$OUT3" 2>&1 & W3=$!
-sleep 1.2; mkdir -p "$FR/.agent-work"; printf '{"stage":"review","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$FR/.agent-work/run-state.json"
+PATH="$WORK/bin:$PATH" WATCH_ROOT="$FR" bash "$WATCH" "$FR" --interval 1 --startup-sec 20 > "$OUT3" 2>&1 & W3=$!
+wait_for_line "$OUT3" poll-start
+mkdir -p "$FR/.agent-work"; printf '{"stage":"review","status":"NATIVE_AGENT_REQUIRED","reason":"PREPARED"}\n' > "$FR/.agent-work/run-state.json"
 n=0; while alive "$W3" && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
 wait "$W3"; rc=$?
 [ "$rc" = 0 ] && grep -q '^\[RUNNER-WATCH\] END .*pid 를 보기 전에 .*status=NATIVE_AGENT_REQUIRED' "$OUT3" && ok "pid 미확인 빠른 종료 → END(상태 포함)" || fail "빠른 종료: rc=$rc $(cat "$OUT3")"

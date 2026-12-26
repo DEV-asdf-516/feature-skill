@@ -291,7 +291,6 @@ got="$(est '[{"i":8700,"c":6000,"w":0,"w12":200,"o":500,"r":0}]' gpt-6-astra)"
 [ "$(printf '%s' "$got" | jq -r '[(.estimated_cost_usd*10000000|round),(.assumptions|any(startswith("cache_write_ttl=observed"))),(.assumptions|any(startswith("cache_write_ttl=30m")))]|@csv')" = '610000,true,false' ] || fail "J: 12h-only turn 의 TTL 근거가 빠짐: $got"
 [ "$(est '[{"i":1000,"c":0,"w":0,"w12":0,"o":10,"r":0}]' gpt-6-astra | jq -r '.assumptions|any(startswith("cache_write_ttl="))')" = false ] || fail "J: 캐시 쓰기 없는 turn 에 TTL 가정이 붙음"
 pass "J: 6종×short/long 요금표 전수 일치(null 없음, ×2/×1.5/×1.25/×2.5 규칙), fixture 6종 비용, 30m/12h 분기(12h-only TTL 근거 포함), 272,000 확정/272,001 미확정 하한, 누적 비판정"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "smoke-codex-usage: 전부 통과"

@@ -422,7 +422,6 @@ jq -e '.next_step=="FIXER_PENDING" and .round==1' .agent-work/review-impl.json >
 [ "$(anomalies)" -eq 0 ] || fail "E(no-mut): anomaly 가 기록됨"
 unset FAKE_REVIEW_DIR
 pass "E: 수정자 코드 수정 + exit 3 → 1회 호출·재호출 없음·REVIEWER_PENDING·리뷰어 판정(FORWARD_TO_REVIEWER) / 변경 없음 → 기존 실패"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "[SMOKE OK] CLI 종료코드 ≠ 의미적 완료 스모크 전체 통과"

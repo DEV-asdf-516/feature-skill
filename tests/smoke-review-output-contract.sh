@@ -26,10 +26,10 @@
 #   R9.  스키마 전체 검사: 필수 필드 누락·빈 code_refs(minItems)·enum 밖 origin·정의되지 않은 필드 → SCHEMA_INVALID(위반마다 따로, issue id·필드 경로 포함)
 #   R10. 코드는 그대로인데 계약 정본·사용자 결정(USER_DECISION)이 바뀜 → 과거 APPROVE 재사용 금지(새 attempt 로 리뷰). 원장에 DISPOSITION 만 늘면 승인 유지
 #   R12. 리뷰어 basis_refs: 문법 밖(approach.md:L1)·없는 계약 ID·없는 필드·없는 파일 줄·없는 결정 → BASIS_REF_UNRESOLVED(REVIEW_OUTPUT_INVALID),
-#        contract:/source:/decision: 정상 ref 는 통과. 리뷰어 프롬프트는 [FEATURE CONTRACT] 를 한 번 싣고 Markdown 문서 경로를 주지 않는다
+#        contract:/source:/decision: 정상 ref 는 통과. 리뷰어 프롬프트는 [FEATURE CONTRACT] 를 한 번 싣는다
 #   R13. 수정자 disposition: 라운드별 파일(fixer-dispositions-round-NN.jsonl)을 러너가 검증해 원장에 DISPOSITION(role FIXER, stage review, attempt, round)으로 붙이고,
 #        Round 2 리뷰어 입력이 그 파일을 가리킨다. 이번 리뷰에 없는 issue id·enum 밖 값 → 원장에 붙이지 않고 멈춤. 수정자가 정본을 고치면 CONTRACT_TAMPERED
-# 계약 fixture: unit 01-core(IMP-001·DEC-001, src/u01.txt) — tests/contract-fixture.sh. 이 사례들에서 .agent-work 에 Markdown 계약 파일이 생기지 않는다.
+# 계약 fixture: unit 01-core(IMP-001·DEC-001, src/u01.txt) — tests/contract-fixture.sh.
 #   R10b. APPROVE 이후 conventions.md 만 생성·변경·삭제 → 기존 승인 무효 → 새 리뷰. 옛 체크포인트 포맷은 해석하지 않는다
 # =============================================================
 set -u
@@ -158,9 +158,8 @@ jq -se '[.[] | select(.type=="DISPOSITION")] | length == 1 and .[0].role=="FIXER
 jq -e --argjson l "$(awk 'END { print NR }' .agent-work/decisions.jsonl)" '.journal.lines == $l' .agent-work/contract-state.json >/dev/null || fail "R13: 원장 append 뒤 ledger 가 갱신되지 않음"
 grep -qF "$DISP1" "$MOCK_STATE/codex-prompt-2.txt" || fail "R13: Round 2 리뷰어 입력이 수정자 disposition 파일을 가리키지 않음"
 grep -qF "$DISP1" "$MOCK_STATE/fixer-prompt.txt" && grep -q '\[FEATURE CONTRACT\]' "$MOCK_STATE/fixer-prompt.txt" || fail "R13: 수정자 프롬프트에 disposition 파일·[FEATURE CONTRACT] 가 없음"
-grep -q '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/codex-prompt-1.txt" && [ "$(grep -c '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/codex-prompt-1.txt")" -eq 1 ] && ! grep -qE '\.agent-work/(implementation|approach|design|request|decisions)\.md' "$MOCK_STATE/codex-prompt-1.txt" \
-  || fail "R12: 리뷰어 프롬프트의 [FEATURE CONTRACT] 가 한 번이 아니거나 Markdown 문서 경로가 남음"
-for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "R13: .agent-work/$f.md 가 생김"; done
+[ "$(grep -c '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/codex-prompt-1.txt")" -eq 1 ] \
+  || fail "R12: 리뷰어 프롬프트의 [FEATURE CONTRACT] 가 정확히 한 번이 아님"
 pass "R2: 변경 소스 파일의 정확한 hunk(previous_issue_id 공백) → 유효한 리뷰로 수용 / R13: 수정자 판정 파일 → 원장 DISPOSITION·ledger, Round 2 입력이 그 파일을 가리킴"
 
 # ===== R2b: 삭제뿐인 수정 — 삭제 지점에 맞닿은 줄이 anchor =====

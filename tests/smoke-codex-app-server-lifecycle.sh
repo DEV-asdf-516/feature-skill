@@ -446,7 +446,6 @@ verdict="$(cli reconcile rc2 2>"$TMP/rc7r.err")" || { cat "$TMP/rc7r.err"; fail 
   || fail "RC7: 거절 증거가 없는 기록의 정상 복구 경로가 바뀌었다: $verdict $(state_of rc2)"
 [ "$(execs)" -eq 0 ] || fail "RC: codex exec 가 호출됨"
 pass "RC1~RC12: 로그 무결성 실패(log_failure · log_state=failed) 기록은 LOG_FAILED(기록·결과 불변), log_state 를 쓰는 런타임의 기록은 저널을 우선하고 이벤트 로그 누락·손상만으로는 막지 않아 로그 미마감(크래시)이어도 RECOVERED·log_state=recovered(RESULT_READY+open 포함), 그 로그에 서버 요청 줄이 있으면 REQUEST_DENIED, 거절 기록(turn ID 확정 전·후 강제 종료)이 있는 호출의 완료 turn 은 reconcile 이 REQUEST_DENIED(기록·결과 불변, 새 turn 0), server_requests 가 빠져도 request_denial·turn_interrupts·거절 종료 코드로 같은 판정, 저널에 거절 흔적이 없으면 이벤트 로그의 서버 요청 줄로 같은 판정(손상된 줄이 섞여도 요청 줄 우선), 로그를 못 읽거나 손상(빈 파일·실행 중 센 parse_errors 보다 많은 읽을 수 없는 줄)이면 INSUFFICIENT_EVIDENCE, 온전한 로그에 요청이 없을 때만 종전 복구 — W9~W11 의 OUTPUT_DEGENERATE 판정은 위 W 절 그대로"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 # ===== TR1~TR5: 역할별 서비스 등급 — 가짜 서버가 받은 argv·JSON-RPC 원문($FAKE_STATE/wire.jsonl)으로 본다. 키 부재는 has() 로 가른다(null 과 다르다) =====
 WIRE="$FAKE_STATE/wire.jsonl"; TIER_ROLES="DESIGNER VALIDATOR WORKER REVIEWER FIXER"

@@ -1,0 +1,82 @@
+name: Full smokes
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smokes-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Distribute the full plan by file
+        id: plan
+        run: |
+          # All shards of a file share a timeout. Deal files with many shards first.
+          bash tests/run-smokes.sh --full --plan --json > "$RUNNER_TEMP/plan.json"
+          jq -ce '
+            .jobs | group_by(.file) | sort_by(-length) | map(.[0].file) as $files
+            | [9, ($files | length)] | min as $n
+            | {include: [range($n) as $i | {
+                group: ($i + 1), files: [$files[range($i; ($files | length); $n)]]
+              }]}
+            | select(.include | length > 0)
+          ' "$RUNNER_TEMP/plan.json" | sed 's/^/matrix=/' >> "$GITHUB_OUTPUT"
+      - name: Check and build the Rust workspace once
+        working-directory: rust
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release
+      - name: Package the staged runtime with executable permissions
+        run: |
+          source .claude/skills/feature/scripts/lib/runtime-artifact.sh
+          runtime_artifact_stage_build "$PWD/rust" "$RUNNER_TEMP/bin"
+          tar -C "$RUNNER_TEMP" -cf runtime.tar bin
+      - uses: actions/upload-artifact@v6
+        with:
+          name: runtime
+          path: runtime.tar
+          retention-days: 1
+
+  smoke:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: Smokes ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Compatibility smokes read historical blobs from the repository.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: runtime
+          path: ${{ runner.temp }}
+      - name: Run all cases of each selected file
+        env:
+          FILES: ${{ toJSON(matrix.files) }}
+        run: |
+          tar -C .claude/skills/feature -xf "$RUNNER_TEMP/runtime.tar"
+          source tests/runtime-fixture.sh
+          mapfile -t files < <(jq -r '.[]' <<< "$FILES")
+          bash tests/run-smokes.sh -j 4 --strict-selectors "${files[@]}"

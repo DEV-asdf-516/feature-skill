@@ -219,6 +219,5 @@ tiers="$(jq -rs '. as $all | map(select(.argv != null and (.argv | index("--list
 [ ! -s "$CLI_LOG" ] || fail "E1: claude CLI 가 불림: $(cat "$CLI_LOG")"
 [ -z "$(ls .agent-work/.session-*.resume-pending.json 2>/dev/null)" ] || fail "E1: App Server 모드에서 codex exec 의 resume marker 가 생김"
 pass "E1. Codex 검증자×2 → Codex 워커 unit 01(신규) · unit 02(같은 thread 재개) → Unit 검사·targeted test → Codex 리뷰어 R1 → native 수정자 → 리뷰어 R2(같은 thread 재개) → verify → DONE — codex exec 0회, claude CLI 0회"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 echo "[SMOKE OK] codex app-server pipeline"

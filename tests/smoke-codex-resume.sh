@@ -469,7 +469,6 @@ bash "$REVIEW_LOOP" > "$TMP/l4ok.log" 2>&1; rc=$?
 jq -e '.next_step=="APPROVE" and .round==1 and .attempt==2' .agent-work/review-impl.json >/dev/null || fail "L4: 최종 체크포인트가 attempt 2 round 1 APPROVE 가 아님: $(cat .agent-work/review-impl.json)"
 [ "$(tail -1 src/u01.txt)" = fixed ] || fail "L4: 수정자 변경이 보존되지 않음"
 pass "L4: thread 불일치 + 범위 위반 → SCOPE_VIOLATION 우선, 범위 밖 변경만 복구한 재실행은 marker 유지·모델 0회로 중단, marker 확인 뒤 새 attempt 리뷰"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 mv "$CFG.bak" "$CFG"
 

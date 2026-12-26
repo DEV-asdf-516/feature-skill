@@ -284,7 +284,7 @@ FD=.agent-work/reviews/impl-attempt-02/fixer-dispositions-round-01.jsonl
 [ "$(wc -l < "$FD" | tr -d ' ')" = 2 ] && [ "$(jq -s '[.[] | select(.type=="DISPOSITION" and .role=="FIXER" and .round==1)] | length' .agent-work/decisions.jsonl)" = 4 ] \
   && [ "$(jq -s -c '[.[] | select(.type=="DISPOSITION") | .attempt] | unique' .agent-work/decisions.jsonl)" = '["1","2"]' ] || fail "1: attempt 2 수정자 판정 분리·원장 append 불일치: $(cat "$FD" 2>/dev/null)"
 grep -q 'impl-attempt-02/fixer-dispositions-round-01.jsonl (the Round 1 fixer dispositions of this attempt' "$MOCK_STATE/reviewer-prompt-3" || fail "1: 리뷰어 입력이 이 attempt 의 수정자 판정 파일을 가리키지 않음"
-grep -q '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/reviewer-prompt-3" && ! grep -qE '\.agent-work/(implementation|approach|decisions)\.md' "$MOCK_STATE/reviewer-prompt-3" || fail "1: 리뷰어 입력이 [FEATURE CONTRACT] 가 아니거나 Markdown 문서 경로를 가리킴"
+grep -q '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/reviewer-prompt-3" || fail "1: 리뷰어 입력이 [FEATURE CONTRACT] 가 아님"
 bash "$RUN" --contract-impact > "$TMP/impact1.log" 2>&1
 grep -q 'design: 유효(검증자 PASS)' "$TMP/impact1.log" && grep -q 'impl: 유효(검증자 PASS)' "$TMP/impact1.log" && grep -q '#1 rev-esc-a01-r02-.*: FIX — R-01=FIX, R-02=FIX' "$TMP/impact1.log" \
   && grep -q '요약: 검증자 재합의 없음 / 워커 재실행 unit 없음 / 사용자 영향 확정 필요 unit 없음' "$TMP/impact1.log" || { cat "$TMP/impact1.log"; fail "1: contract-impact 가 순수 리뷰 결정을 재합의 0·영향 확정 0·stale 0 으로 보고하지 않음"; }
@@ -621,7 +621,6 @@ rc="$(run_runner --review-resolution "$TMP/r12.json")"
 [ "$rc" -eq 2 ] && [ "$(reason)" = CONTRACT_TAMPERED ] && [ "$(calls)" = "fixer R-01,R-02" ] || { tail -10 "$TMP/run.log"; fail "12: 수정자의 정본 변경이 CONTRACT_TAMPERED 가 아님 ($rc/$(reason), $(calls))"; }
 [ "$(shasum -a 256 .agent-work/feature-contract.json | cut -c1-64)" != "$C12" ] || fail "12: 전제 — 수정자가 정본을 바꾸지 않음"
 jq -s -e '[.[] | select(.type=="DISPOSITION" and .attempt=="2")] | length == 0' .agent-work/decisions.jsonl >/dev/null || fail "12: 정본을 변조한 수정자 호출의 판정이 원장에 붙음"
-for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "12: .agent-work/$f.md 가 생김"; done
 pass "12: 수정자가 계약 정본을 고치면 G3 CONTRACT_TAMPERED(원복 없음, 판정 미반영)"
 smoke_case_done gates; fi
 

@@ -3,11 +3,11 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use feature_watch_core::registry::{self, AddedVia};
 use serde_json::{Value, json};
@@ -289,4 +289,27 @@ pub fn tailscale_status(state: &str, this: Value) -> Value {
 pub fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// A dropped listener can still accept connections briefly during concurrent process launches.
+/// Only a refusal proves that the port closed. A timeout or permission error must fail the test.
+#[track_caller]
+pub fn assert_closed(port: u16) {
+    let addr = ([127, 0, 0, 1], port).into();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "port {port} still accepts connections"
+        );
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
+            // The listener may close during the handshake. Check again for refusal.
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("could not check port {port}: {e}"),
+            Ok(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
