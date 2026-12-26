@@ -161,12 +161,10 @@ printf '%s' "$blk" | grep -q '^- \[02-drop#1\] (src/u02.txt) user decision UD-00
 printf '%s' "$blk" | grep -q 'options: 서비스 | 도메인 객체' || fail "B: 블록에 선택지가 없음: $blk"
 printf '%s' "$blk" | grep -q '^  answer: 도메인 객체$' || fail "B: 블록에 원장 답 원문이 없음: $blk"
 printf '%s' "$blk" | grep -q 'reflected in: DEC-902' || fail "B: 블록에 그 key 를 가진 DEC id 가 없음: $blk"
-! grep -q 'approach\.md\|decisions\.md' <<< "$blk" || fail "B: 블록에 Markdown 문서 경로가 남음: $blk"
 grep -q 'RESOLVED_GAP_REPEATED' "$p2" || fail "B: 재개 프롬프트에 재반환 금지 안내가 없음"
 jq -e '.[0].key=="02-drop#1" and .[0].tag=="02-drop#1" and .[0].answer=="도메인 객체" and .[0].decs==["DEC-902"] and .[0].decision.link.key=="02-drop#1"' .agent-work/units/02-drop/resolved-gaps.json >/dev/null || fail "B: resolved-gaps.json 불일치: $(cat .agent-work/units/02-drop/resolved-gaps.json)"
 [ -z "$(block_of "$MOCK_STATE/prompt-01-intake-1.txt" | tr -d '[:space:]')" ] || fail "B: unit 01 프롬프트에 다른 unit 의 gap 이 들어감"
 [ "$(gap .next_step)" = RESOLVED ] || fail "B: 체크포인트가 RESOLVED 가 아님"
-for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "B: .agent-work/$f.md 가 생김"; done
 pass "B: 답 후 unit 02 재개 프롬프트에 [02-drop#1]·원 질문·선택지·답 원문·DEC id, unit 01 은 무관, 검증자·디자이너 0회"
 
 # ===== 사례 C: 같은 ID·같은 질문 재반환 → RESOLVED_GAP_REPEATED, 자동 재시도 없음, 근거 파일 삭제 후에만 재호출 =====

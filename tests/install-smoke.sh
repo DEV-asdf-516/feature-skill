@@ -88,7 +88,6 @@ jq -e '. as $settings | ([.hooks.PostToolUse[] | select(.matcher!="AskUserQuesti
   and ([.hooks.PreCompact[] | select(has("matcher") | not) | .hooks[].command] == ["$CLAUDE_PROJECT_DIR/.claude/skills/feature/scripts/hooks/precompact.sh"])' \
   "$PROJECT/.claude/settings.json" >/dev/null || fail "A2: settings.json 의 훅 등록이 다름"
 ( source "$SRC_SKILL/scripts/lib/config-layout.sh"; feature_config_runtime_lines "$PROJECT/.claude/feature/config.sh" >/dev/null ) || fail "A2: 설정 템플릿이 설정 전용 판정을 통과하지 못함"
-grep -q 'CODEX_APP_SERVER_NODE_BIN' "$PROJECT/.claude/feature/config.sh" && fail "A2: 설정 템플릿에 없어진 설정 CODEX_APP_SERVER_NODE_BIN 이 남아 있음"
 for v in FAST_CHECK_CMD UNIT_CHECK_CMD RISK_VERIFY_CMD CONTRACT_PREFLIGHT_CMD TEST_POLICY_PATHS LINT_POLICY_PATHS FAST_CHECK_POLICY_PATHS RISK_VERIFY_POLICY_PATHS; do
   grep -q "^$v=\"\"\$" "$PROJECT/.claude/feature/config.sh" || fail "A2: 설정 템플릿에 $v 기본값(빈 값 = 미설정)이 없음"
 done

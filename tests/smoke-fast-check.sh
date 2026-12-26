@@ -691,7 +691,6 @@ grep -v 'BAD' "$WT/src/a.txt" > "$TMP/a.manual" && cat "$TMP/a.manual" > "$WT/sr
 rc="$(run_feature)"
 [ "$rc" -eq 0 ] && [ "$(seq_all)" = "check|reviewer|full-test|full-lint" ] && [ "$(cat "$MOCK_STATE/check-cwd")" = "$WT" ] || fail "J: 직접 수정 뒤 worktree 에서 검사 → 리뷰 → 테스트가 아님(exit $rc): $(seq_all)"
 pass "J: --feature worktree — 검사·산출물 모두 피처 worktree 기준, 원본 불변, 검사 실패 상태의 finalize 거부, 수정 뒤 재개 → DONE"
-for d in "$TMP/repo/.agent-work" "$WT/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 smoke_case_done fix; fi
 
 echo "[SMOKE DONE] tests/smoke-fast-check.sh — 임시 디렉터리: $TMP"

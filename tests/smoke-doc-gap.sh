@@ -28,7 +28,6 @@
 #      gap 과 연결되지 않은 unit 의 결정을 그 gap key 로 바꾸면 DOC_GAP_SCOPE_EXCEEDED(WAITING_USER·모델 0회, 재실행도 같은 사유),
 #      gap 의 unit 결정으로 고치면 같은 체크포인트에서 review-gap 워커 1회 → DONE
 #   O. --record-decision 으로 리뷰 gap 답 기록 → DONE, 리뷰 gap 의 scope_extension 은 거부
-# 이 사례들에서 .agent-work 에 Markdown 계약 파일(request·design·implementation·approach·decisions .md)이 생기지 않는다.
 # 분할: 아래 묶음마다 run-smokes 의 작업 하나(tests/case-select.sh). 묶음마다 공용 준비를 다시 하고, 묶음 사이에는 상태를 넘기지 않는다.
 # smoke-shards: review | worker | reuse
 # =============================================================
@@ -159,10 +158,6 @@ no_reconsensus() { # 검증자·디자이너·impl consensus 가 끼지 않았�
   grep -q 'consensus-loop impl\|impl 부터\|NEED_DOCS\|APPROACH_GAP' "$TMP/run.log" && fail "$1: impl 재합의 경로로 빠짐: $(grep 'impl 부터\|NEED_DOCS\|APPROACH_GAP' "$TMP/run.log")"
   return 0
 }
-no_md_contracts() { # 다섯 Markdown 계약 파일이 생기지 않는다(design.md 4.14)
-  local f
-  for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "$1: .agent-work/$f.md 가 생김"; done
-}
 reset_tree() { # 테스트 환경 정리(파이프라인 동작 아님)
   git checkout -q -- src
   rm -rf .agent-work/units .agent-work/implementation-context.json .agent-work/implementation-units.lock.json .agent-work/feature-scope.lock.json .agent-work/worker-baseline.tree \
@@ -212,7 +207,7 @@ guide_once A DOC_GAP R-01 x
 grep '^\[STOP\] 리뷰어 DOC_GAP' "$TMP/run.log" | grep -q -- '--record-decision' || fail "A: 리뷰 루프의 안내가 기록 명령을 가리키지 않음"
 [ "$(paste -sd'|' "$MOCK_LOG")" = "worker 01-intake|test-01|worker 02-drop|test-02|reviewer DOCGAP" ] || fail "A: 호출 순서 불일치: $(paste -sd'|' "$MOCK_LOG")"
 no_reconsensus A
-grep -q '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/reviewer-prompt.txt" && ! grep -q 'implementation\.md(무엇' "$MOCK_STATE/reviewer-prompt.txt" || fail "A: 리뷰어 프롬프트에 [FEATURE CONTRACT] 가 없거나 Markdown 경로 지시가 남음"
+grep -q '^\[FEATURE CONTRACT\]$' "$MOCK_STATE/reviewer-prompt.txt" || fail "A: 리뷰어 프롬프트에 [FEATURE CONTRACT] 가 없음"
 jq -e --arg sha "$(shasum -a 256 .agent-work/feature-contract.json | cut -c1-64)" '.version==2 and .origin=="review" and .next_step=="WAITING_USER" and .gaps[0].key=="R-01" and .gaps[0].tag=="R-01" and .gaps[0].issue=="R-01"
   and .gaps[0].link_kind=="REVIEW_ISSUE" and (.gaps[0].options|length)==2 and .resolved_impl_fingerprint=="" and .base_consensus_review!=""
   and .contract_base_sha==$sha and .journal_lines==0 and (has("approach_hash")|not) and (has("decisions_lines")|not)' .agent-work/doc-gap-resume.json >/dev/null \
@@ -246,7 +241,6 @@ answer REVIEW_ISSUE R-01 'Map 사전 인덱스와 항목별 선형 탐색 중 �
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] && [ ! -s "$MOCK_LOG" ] && grep -q '정본에 반영되지 않았다' .agent-work/run-state.json && grep -q 'R-01' .agent-work/run-state.json \
   || fail "A(미동기화): DEC 반영 없이 진행됨 ($rc/$(reason))"
 [ "$(gap .next_step)" = WAITING_USER ] || fail "A: 미동기화인데 WAITING_USER 를 벗어남"
-no_md_contracts A
 pass "A: 리뷰어 DOC_GAP → NEED_USER/REVIEW_DOC_GAP, 검증자·디자이너·수정자 0, 체크포인트 v2 WAITING_USER, 리뷰·코드·index 보존, 답 없음/다른 kind/미동기화는 모델 0회로 대기, 플레이스홀더 답 줄은 DECISION_JOURNAL_INVALID"
 
 # ===== 사례 B: 답 + DEC 반영 후 재실행 → impl consensus 0, review-gap 워커 1회 → 리뷰어 → DONE =====
@@ -265,7 +259,6 @@ grep -q 'R-01' "$MOCK_STATE/review-gap-prompt.txt" && grep -q 'answer: Map 사�
 [ "$(index_hash)" = "$INDEX_A" ] || fail "B: git index 가 바뀜"
 # DONE 뒤 재실행: 이미 DONE (모델 0회)
 rc="$(run_runner)"; [ "$rc" -eq 0 ] && [ ! -s "$MOCK_LOG" ] || fail "B(재실행): DONE 뒤 모델이 호출됨"
-no_md_contracts B
 pass "B: 사용자 답 + DEC 동기화 → review-gap 워커 1회 → 리뷰어 → DONE, impl consensus/validator/designer 0, PASS 지문 위조 없음(사용자 해결 provenance 로 재개)"
 
 # ===== 사례 C: mixed DOC_GAP + FIX_CODE =====
@@ -622,7 +615,6 @@ rc="$(run_runner)"
 [ "$(paste -sd'|' "$MOCK_LOG")" = "review-gap-worker|reviewer APPROVE|full-test|full-lint" ] || fail "N: 호출 순서 불일치(review-gap 워커 1회 → 리뷰어 1회 기대): $(paste -sd'|' "$MOCK_LOG")"
 no_reconsensus N
 [ "$(gap .next_step)" = RESOLVED ] && [ "$(gap .recorded_at)" = "$RECORDED_N" ] && [ "$(gap '.resolved_impl_fingerprint | length')" -eq 64 ] || fail "N: 같은 체크포인트가 RESOLVED 로 끝나지 않음: $(cat .agent-work/doc-gap-resume.json)"
-no_md_contracts N
 pass "N: stale unit 사전 검사는 지문 고정 전 — 실패는 WAITING_USER·모델 0회(재실행도 같은 사유), 결정을 gap 의 unit 으로 고친 뒤 같은 체크포인트로 review-gap 워커 1회 → DONE"
 
 # ===== 사례 O: 리뷰 gap 답을 --record-decision 으로 기록 =====

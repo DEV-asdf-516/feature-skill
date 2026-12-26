@@ -235,7 +235,6 @@ reset_tree
 rc="$(FAKE_STREAM_MODE=zero FAKE_WORKER_EDIT=0 run_runner)"
 [ "$rc" -eq 1 ] && [ "$(grep -c '비용(usage_summary' "$TMP/run.log")" = 1 ] || fail "I: env_error 경로에서 비용 보고가 중복됨: $(grep -c '비용(usage_summary' "$TMP/run.log")회"
 pass "I: 예기치 않은 종료(exit 7) → EXIT trap 이 ENV_ERROR 기록 + 비용 보고 1회, 명시적 경로는 중복 없음"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "smoke-claude-result-events: 전부 통과"

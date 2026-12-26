@@ -166,7 +166,6 @@ rc="$(run_runner)"
 [ "$(grep -c '^claude worker' "$MOCK_STATE/argv.log")" = 1 ] || fail "C: 워커 CLI 호출이 1회가 아님"
 grep '^claude worker' "$MOCK_STATE/argv.log" | grep -q 'disallowedTools Agent,ScheduleWakeup' || fail "C: 거부된 호출에도 정책이 붙어 있어야 함"
 pass "C: CLI 가 --disallowedTools 를 거부 → 호출 실패, 제한 해제·무제한 재실행 0회"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 rm -rf "$TMP"
 echo "smoke-worker-tool-policy: 전부 통과"

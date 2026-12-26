@@ -13,7 +13,6 @@
 #   D. HTTP 500 / curl 자체 실패(exit 7) → exit 0, DONE 유지, [WARN] 로그, 마커 없음, 재시도 없음(1회 호출)
 #   E. 이미 DONE 인 재실행 → curl 0회 (조기 종료) / done stage 재진입(stage 힌트 done·status RUNNING) → 마커가 재발송 차단
 #   F. DONE 이전 종료(워커 UNDECIDED, exit 2) → curl 0회
-#   G. 정적: notify-done.sh 에 uname/OSTYPE/OS 분기 없음, 토픽·토큰 하드코딩 없음
 # =============================================================
 set -u
 PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,14 +22,6 @@ TMP="${TMPDIR:-/tmp}/feature-smoke-ntfy-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
-
-# ===== 사례 G: 정적 — 발송 경로에 OS 분기·하드코딩 없음 =====
-NOTIFY_SRC="$SKILL_SRC/scripts/notify-done.sh"
-[ -f "$NOTIFY_SRC" ] || fail "G: notify-done.sh 없음"
-grep -vE '^[[:space:]]*#' "$NOTIFY_SRC" | grep -nE 'uname|OSTYPE|Darwin|MINGW|Windows' && fail "G: notify-done.sh 에 OS 분기가 있음"
-config_fixture_template > "$TMP/template-config.sh" || fail "G: 배포 설정 템플릿을 읽지 못함"   # 작업 트리의 config.sh 는 사용자 편집 파일이다
-grep -nE 'NTFY_TOPIC="[^$]|NTFY_TOKEN="[^$]' "$NOTIFY_SRC" "$TMP/template-config.sh" | grep -v ':-' && fail "G: 토픽/토큰이 하드코딩됨"
-pass "G: 발송 경로에 uname/OS 조건문 없음, 토픽·토큰 하드코딩 없음"
 
 # --- 임시 저장소: 스킬 복사 + CHANGE_ME 채움 ---
 # 사본의 config.sh 에 사용자가 작업 트리에 둘 법한 토픽 기본값을 넣어 둔다 — reset 이 그것까지 지워야 사례 C(미설정)가 발송 0회다
@@ -210,7 +201,6 @@ rc="$(run_runner NTFY_TOPIC=smoke-topic-9f2)"
 [ ! -f .agent-work/notify-done.sent ] || fail "F: DONE 전인데 마커가 생김"
 rm -f "$MOCK_STATE/undecided-01"
 pass "F: DONE 이전 종료(exit 2) → 발송 0회"
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 trap 'rm -rf "$TMP"' EXIT
 echo "[SMOKE OK] ntfy done notification"

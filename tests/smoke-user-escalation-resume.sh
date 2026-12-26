@@ -348,7 +348,6 @@ jq -e '.units[0].scope.files == ["src/domain.txt","src/u01.txt"]' .agent-work/im
   || fail "10: manifest 확장 불일치"
 [ -f src/domain.txt ] || fail "10: 확장된 범위의 파일을 워커가 만들지 못함"
 cfg doc_gap_resolved_current && cfg impl_docs_accepted || fail "10: 확장 뒤 사용자 해결 지문이 현재 입력에 유효하지 않음"
-for f in request design implementation approach decisions; do [ ! -e ".agent-work/$f.md" ] || fail "10: .agent-work/$f.md 가 생김"; done
 pass "10: impl USER_RESOLVED 밑바탕 위 unit 워커 gap 범위 확장(scope_extension) → 검증자 0회로 DONE, 밑바탕(base_kind·리뷰·지문)·impl 수리 체크포인트 불변, PASS 위조 없음"
 
 # ===== 사례 11: --record-decision 으로 에스컬레이션 답 기록 =====

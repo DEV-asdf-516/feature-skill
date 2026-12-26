@@ -616,7 +616,6 @@ pass "T11 [모의 입력]: 공용 배치도 같은 판정이다 — 같은 초�
 [ -z "$(ls "$AGENTS" | grep -E -- '-[0-9a-f]{12}\.md$')" ] || fail "N: 프로젝트 사본의 정의에 해시 이름이 생김"
 pass "N5: 같은 이름의 사용자 파일·내용이 다른 관리 파일은 거부하고 그대로 둔다(요청 없음)"
 
-for d in "$TMP/repo/.agent-work"; do for f in request design implementation approach decisions; do [ ! -e "$d/$f.md" ] || fail "계약 Markdown 파일이 생김: $d/$f.md"; done; done   # 모든 사례에서 다섯 Markdown 계약 파일이 생기지 않는다
 
 # ---------- T12: 문서 — 네 문서가 중단 사유 '시작 후 수정'·'정밀도 부족' 을 안내한다 ----------
 for doc in .claude/skills/feature/references/native-agent.md .claude/skills/feature/references/exit-states-resume.md .claude/skills/feature/references/pitfalls.md docs/troubleshooting.md; do

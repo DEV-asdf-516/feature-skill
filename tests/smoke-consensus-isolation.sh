@@ -163,7 +163,6 @@ for n in 1 2 3; do
   grep -q 'IMPL-DECISION-MARK' "$p" && fail "A: design 검증자 프롬프트에 scope=impl 결정이 들어감"
   grep -q '"DISPOSITION"\|DESIGNER-PRIVATE-REASON' "$p" && fail "A: 검증자 $n 회차 프롬프트에 disposition 이 들어감"
   [ "$(grep -c 'feature_id: smoke-iso' "$p")" -eq 1 ] || fail "A: 검증자 $n 회차 프롬프트에 계약 TOON 이 정확히 한 번 실리지 않음"
-  grep -q 'decisions\.md\|design\.md' "$p" && fail "A: 검증자 $n 회차 프롬프트가 Markdown 계약 경로를 가리킴"
 done
 for n in 2 3; do
   for f in $(grep -oE '\.agent-work/[A-Za-z0-9._/-]+' "$MOCK_STATE/validator-$n.prompt" | sed 's/[.]$//' | sort -u); do

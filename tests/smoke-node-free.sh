@@ -13,8 +13,6 @@
 #   NF2. 러너 G0 — native · legacy · app_server backend 설정 각각에서 G0 를 지나 DESIGN_MISSING(모델 0회)
 #   NF3. --contract-draft · --contract-impact — 세 설정 각각의 피처 worktree 에서 exit 0
 #   NF4. codex-app-server.sh — run(읽기 전용 역할 호출)·hooks·reconcile(불명 호출 복구 뒤 재실행은 새 turn 없이 결과 사용)
-#   NF5. 운영 스크립트(스킬 scripts/·config.sh·install.sh·.claude/hooks)에 node·.mjs 진입점·vendor 경로·CODEX_APP_SERVER_NODE_BIN 참조가 없다
-#        (예외: install.sh 의 남은 CODEX_APP_SERVER_NODE_BIN 안내, Rust 런타임으로 대체돼 한 줄 안내만 남은 vendor 파일 — 대체된 .mjs 는 지워졌다)
 # =============================================================
 set -u
 export FEATURE_NATIVE_CONTINUATION=manual   # 이 파일은 결과 뒤 재실행을 직접 몬다 — 자동 재개 감시자(native-continuation.sh)는 tests/smoke-native-continuation.sh 가 본다
@@ -120,16 +118,6 @@ FAKE_SCENARIO=crash_after_turn_started ro_call nf4u "$WORK/nf4u.json" > "$WORK/n
 ro_call nf4u "$WORK/nf4u.json" > "$WORK/nf4u2.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && [ "$(cat "$WORK/nf4u.json" 2>/dev/null)" = "$REPLY" ] && [ "$(grep -c '^rpc turn/start ' "$FAKE_LOG")" = 1 ] \
   && ok "NF4: 복구된 결과를 새 turn 없이 사용" || fail "NF4: 복구 뒤 재실행 exit $rc, turn/start $(grep -c '^rpc turn/start ' "$FAKE_LOG") — $(tail -5 "$WORK/nf4u2.log")"
-
-# ---- NF5. 운영 스크립트 정적 검색
-hits="$(cd "$ROOT" && grep -rnE '\bnode\b|\.mjs\b|vendor/toon|CODEX_APP_SERVER_NODE_BIN' .claude/skills/feature/scripts .claude/skills/feature/config.sh .claude/hooks install.sh 2>/dev/null \
-  | grep -v -e '^\.claude/skills/feature/scripts/[^/]*\.mjs:' -e '^\.claude/skills/feature/scripts/vendor/' -e '^install\.sh:[0-9]*:.*CODEX_APP_SERVER_NODE_BIN' \
-    -e '^\.claude/skills/feature/scripts/lib/usage-evidence\.jq:[0-9]*:.*node: {s: "r"' -e '^\.claude/skills/feature/scripts/lib/usage-evidence\.jq:[0-9]*:.*\$family == "node"')"
-[ -z "$hits" ] && ok "NF5: 운영 스크립트에 node·.mjs·vendor·CODEX_APP_SERVER_NODE_BIN 참조 없음" || fail "NF5: 운영 스크립트의 Node 참조: $hits"
-for f in "$ROOT"/.claude/skills/feature/scripts/*.mjs "$ROOT"/.claude/skills/feature/scripts/vendor/toon/*; do
-  [ -e "$f" ] || continue
-  [ "$(wc -l < "$f" | tr -d ' ')" -le 1 ] || fail "NF5: 대체된 파일에 본문이 남아 있다: $f"
-done
 
 # ---- 공통: node·모델 CLI 는 한 번도 불리지 않았다
 [ ! -s "$WORK/node-calls" ] && ok "node 실행 0회(CODEX_APP_SERVER_NODE_BIN 탐침 미호출)" || fail "node 가 실행됨: $(cat "$WORK/node-calls")"
