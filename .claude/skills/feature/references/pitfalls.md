@@ -19,6 +19,7 @@
 - `pre_bash_guard.sh` 의 계약 변경 승인 가드도 명령 문자열을 그대로 본다. `rg -- '--contract-change-apply' README.md` 처럼 옵션 이름을 찾기만 하는 명령도 대상 없는 적용으로 막힌다. 실행 경로(러너·launcher·`feature-skill exec`)로 좁히면 우회로가 생기므로 넓게 막는다 — 옵션 이름 검색은 `rg -- 'contract-change-apply'` 처럼 앞의 `--` 를 빼고 한다.
 - 프로젝트의 `.claude/hooks/pre_bash_guard.sh` 는 프로젝트 소유 파일이라 업데이트가 바꾸지 않는다. settings.json 의 matcher 만 맞추면 이전 훅이 그대로 돈다. `feature-skill status` 가 능력 표식(`# feature-skill-capability: …`)이 없는 훅을 불일치로 알리고, `feature-skill init` 은 배포본 그대로였던 이전 훅만 갱신한다(고친 훅은 병합 안내만). 링크인 훅 파일과 `.claude/hooks` 가 링크를 지나 프로젝트 밖(공유 폴더)을 가리키는 훅은 init 이 만들거나 바꾸지 않는다 — status 안내대로 직접 병합한다. 존재·실행 권한 검사는 배포본에 능력 표식이 있는 훅만 한다.
 - 승인된 계약 변경이 lock 을 재확정하면(RELOCK_PROJECTION) 그 전·후 manifest 지문이 `contract-change/applied/<계획 ID>/manifests-rebase.json` 에 남고, 범위 확장 사슬 검사는 그 기록을 따라 앞 확장의 승인 지문과 새 체크포인트를 잇는다. 이 기록이나 `applied.jsonl` 의 그 줄을 지우면 확장이 붙은 답이 거부된다. 확장이 걸린 unit 의 id 를 바꾸거나 없애는 변경은 계획(초안)과 디자이너 candidate 판정이 `SCOPE_EXTENSION_UNATTRIBUTED` 로 수용 전에 막는다. 두 lock 이 보관된 재확정 창에서도 확장 귀속은 lock 유무와 무관하게 검사한다. 승인 하나에 여러 unit 이 들어 있으면 승계가 승인 단위라 같은 승인의 다른 완료 unit 확장까지 잃기 때문이다. id 변경 승계는 지원하지 않으니 id 를 유지하고 범위만 바꾼다.
+- 워커·수정자의 삭제·원복 금지를 바꾸거나 더할 때는 프롬프트 문구가 아니라 `pre_bash_guard.sh` 와 codex `worker_guard.sh` 에 둔다. 비대화형 세션의 삭제는 조용히 일어나고, git 은 같은 작업 트리의 변경이 누구 것인지 기록하지 않는다.
 
 ## 2. 설정과 설치
 
@@ -49,13 +50,13 @@
 - `tests/smoke-prompt-docs-contract.sh` 의 진입 문서·참조 문서 항목이 SKILL.md 총 크기와 references 한 줄 길이를 강제한다. 한도 값은 그 파일을 본다.
 - 새 절차·reason 은 SKILL.md 가 아니라 references 에 쓴다. 긴 문단은 문장 경계에서 줄을 나누고, 표의 한 행에 긴 설명을 넣지 않는다.
 - SKILL.md 를 고쳐야 하면 같은 양을 줄이는 편집과 함께 하고, 사용자에게 먼저 묻는다.
-- 공용 스킬의 회귀 사례·주석·문서에는 사용자 프로젝트의 도메인명·클래스명을 쓰지 않고 가상의 중립 예제를 쓴다.
+- 공용 스킬의 프롬프트·코드에는 특정 프로젝트의 규칙을 넣지 않는다. 회귀 사례·주석·문서에는 사용자 프로젝트의 도메인명·클래스명 대신 가상의 중립 예제를 쓰고, 컨벤션 회귀 사례는 사례의 `base/conventions.md` 에 넣되 문서·코드에 정답 힌트를 적지 않는다.
 
 ## 4. 계약·지문·체크포인트
 
 - 워커 진입 뒤 impl 재합의가 필요한 범위·unit 변경은 남은 unit 전체에서 필요한 변경을 모아 한 번에 계획하고, `--contract-impact` 로 재실행 영향을 확인해 사용자 결정을 받는다.
 - 프로젝트 사본이나 러너 사본으로 도는 피처에서는 native 워커·수정자가 도는 동안 사본의 파일을 바꾸지 않는다(`NATIVE_STALE_REQUEST` 로 결과가 버려진다. 공용 버전은 바뀌지 않으므로 `feature-skill update` 는 언제 해도 된다). 걸리면 범위 경로의 `git diff <pre_tree>` 패치를 `.agent-work/notes/` 에 보관하고, 허락 뒤 `ALLOW_RESTORE` 를 따로 만들어 범위 파일만 `git restore --source=<pre_tree> --worktree --` 한 뒤 러너가 준 `discard` 로 재실행한다.
-- 검증자가 local 표현·단순 문구 차이만 blocking 으로 올리면 현재 검증자 계약과 근거로 REJECT 한다. 명시적 material convention 위반이나 구현 불가한 계약 모순을 경미한 표현 차이로 처리하지 않는다.
+- 검증자가 local 표현·단순 문구 차이만 blocking 으로 올리면 현재 검증자 계약과 근거로 REJECT 한다. 지적을 줄이려고 피처 문서를 늘리지 않는다. 명시적 material convention 위반이나 구현 불가한 계약 모순을 경미한 표현 차이로 처리하지 않는다.
 - 선택 기능(빠른 검사·unit 검사 등)은 피처 진행 중에 켜거나 끄지 않는다. 설정 여부가 워커 세션 지문에 들어가 다음 호출이 멈춘다.
 - 읽기 전용 역할의 `-o` 결과 출처를 파일 해시·mtime 으로 추정하지 않는다. 호출 전용 임시 `-o` 를 쓰고 쓸 수 있을 때만 정식 위치로 옮긴다.
 - 함수를 `if recheck` 처럼 조건으로 부르면 그 호출 트리에서 `set -e` 가 꺼진다. 항상 0 을 돌려주는 검사는 일반 문장으로 부른다.
