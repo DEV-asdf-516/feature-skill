@@ -3,7 +3,7 @@
 name: feature-worker
 description: feature-skill pipeline only — runs only from a handoff request issued by feature-run.sh (unit implementation). Do not use for general tasks.
 model: claude-opus-5-6
-effort: medium
+effort: low
 tools: Read, Grep, Glob, Edit, Write, Bash
 disallowedTools: advisor
 permissionMode: acceptEdits
