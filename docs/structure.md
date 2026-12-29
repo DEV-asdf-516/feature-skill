@@ -72,6 +72,7 @@
         ├── reapprove.sh         # DONE 이후 승인 지문 확인과 재승인 — feature-run.sh 가 source
         ├── run-resume.sh        # 재개 지점 결정·사용자 수용 뒤 최종 검사·구현 리뷰 사용자 결정 — feature-run.sh 가 source
         ├── run-stages.sh        # 상태 기계(단계의 실행과 전이) — feature-run.sh 가 source
+        ├── run-doc-gap.sh       # 대기 중인 gap의 수용, 워커 재개, 리뷰 재진입 전이
         ├── contract-impact.sh   # unit 계약 영향 확정·완료 체크포인트 현재성 게이트·--contract-impact 미리 보기 — feature-run.sh 가 source
         ├── contract-change.sh   # 실행 중 계약 변경의 수용 전 게이트 — 변경 계획 계산·후보 판정·보관과 복원. feature-run.sh·consensus-loop.sh 가 source
         ├── contract-change-txn.sh # 승인된 계약 변경의 적용 트랜잭션(적용·마무리·롤백·중단 복구) — contract-change.sh 가 source
@@ -137,8 +138,25 @@
             │   ├── escalation.sh # 합의 단계 사용자 에스컬레이션 수리 체크포인트·consensus_stage_accepted
             │   ├── review-resolution.sh # 구현 리뷰 교착의 사용자 결정 — 검증·원장·새 attempt 승계·손상 판정
             │   ├── doc-gap.sh   # 구현 후 DOC_GAP 재개 체크포인트
-            │   ├── doc-gap/     # doc-gap.sh 가 읽는 하위 모듈: scope-extension.sh(범위 확장의 요청 검증·적용·승계)
-            │   └── decision-record.sh # --record-decision — 대기 체크포인트의 질문으로 사용자 답을 원장에 기록
+            │   ├── doc-gap/
+            │   │   ├── evidence.sh · evidence.jq # 승인된 원문 인용 검증
+            │   │   ├── worker.sh                 # unit별 해결 근거 전달과 반복 질문 판정
+            │   │   └── scope-extension.sh        # 범위 확장 요청의 검증·적용·승계
+            │   ├── decision-record.sh # 답 검증과 append-only 원장 기록
+            │   └── decision/
+            │       ├── event.sh   # 대기 이벤트 지문과 입력 템플릿
+            │       ├── submit.sh  # 기록 전용·적용 명령 분기
+            │       ├── prepare.sh # 원장·초안·확장 요청 후보의 사전 검증
+            │       ├── draft.jq   # 확정된 답을 계약 레코드에 연결
+            │       └── apply.sh   # 검증된 입력을 일반 수용 게이트에 게시
+            ├── handoff.sh       # 부모 세션 인계 모듈 진입점
+            ├── handoff/
+            │   ├── binding.sh    # 인계 기록의 현재성 확인. 읽기 전용 훅은 이 모듈만 사용
+            │   ├── questions.sh  # 미답 목록과 편집 가능한 입력 사본
+            │   ├── action.sh     # 종료 사유별 행동·실행 조건·명령 선택
+            │   ├── progress.sh   # 중단의 전제와 재실행 입력 비교
+            │   ├── references.sh # 참조 문서 범위와 계약 작성 자료
+            │   └── result.sh     # 종료 결과 발행. 출력 표현은 native-envelope.sh 담당
             ├── cost-budget.sh   # 비용 예산 판정(새 유료 호출 직전)
             ├── parent-usage.sh  # 부모 오케스트레이터 요청별 사용량의 관측·귀속·보고
             └── telemetry.sh     # usage.jsonl 기록·요금표·비용 추정·usage_summary

@@ -120,6 +120,11 @@ restore at02; : > "$MOCK_STATE/unit-check-error"; run; stop_verdict "TST-005 정
 [ "$(calls 'test 02-make')" = 0 ] || fail "TST-005: 정적 검사 오류 뒤 테스트를 실행함"
 restore at02; printf ' ' >> "$AW/units/02-make/context-updates.json"; keep mismatch; run
 stop_verdict "TST-005 증거 불일치" UNIT_CHECKPOINT_CHAIN_STALE "BLOCKED_UNSAFE EVIDENCE_MISMATCH false null"
+jq -e '.next_action.code=="INSPECT_IMPACT" and .next_action.when=="read_only"' "$AW/last-result.json" >/dev/null || fail "TST-005: no read-only next step"
+run
+stopped "TST-005 반복" UNIT_CHECKPOINT_CHAIN_STALE
+jq -e '.next_action.code=="NO_PROGRESS" and .next_action.command==null and .recovery.reason=="EVIDENCE_MISMATCH"' "$AW/last-result.json" >/dev/null &&
+  [ ! -s "$MOCK_LOG" ] || { tail -12 "$TMP/run.log"; fail "TST-005: unchanged recovery reentered a stage"; }
 pass "TST-005 재검증: 검사 전 거부·실패·성공·시간 초과·판정 불가·실행 오류·증거 불일치가 각자의 판정, 기록·결과·출력이 같음"
 smoke_case_done outcomes-stops; fi
 

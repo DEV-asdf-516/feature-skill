@@ -289,8 +289,9 @@ kill "$quick_control" 2>/dev/null; wait "$quick_control" 2>/dev/null || :
 # 13b: 바깥 run-smokes 의 한도 초과가, 스모크 안에서 bounded_group_run(유예 10초)이 돌리는 TERM 무시 테스트 그룹을 남기지 않는다
 new_case cross-runner
 GROUP_BODY='trap "" TERM; ( trap "" TERM; exec sleep 600 ) & echo $! > ignore-child.pid; echo $$ > ignore.pid; sleep 600'
-smoke smoke-cross.sh "WORK_DIR=\"\$PIDS/wd\"; FEATURE_SKILL_DIR=$(printf %q "$SKILL_DIR")
-source $(printf %q "$FAST_CHECK")
+# Bash 3.2 can emit malformed UTF-8 for a quoted non-ASCII path in generated scripts.
+smoke smoke-cross.sh "WORK_DIR=\"\$PIDS/wd\"; FEATURE_SKILL_DIR=$(LC_ALL=C; printf %q "$SKILL_DIR")
+source $(LC_ALL=C; printf %q "$FAST_CHECK")
 bounded_group_run inner 600 10 \"\$PIDS/inner.timeout\" \"\$PIDS/inner.log\" \"\$PIDS\" bash -c $(printf %q "$GROUP_BODY")"
 run_case SMOKE_TIMEOUT_SEC=3
 [ "$RC" = 124 ] && grep -q '^FAIL tests/smoke-cross.sh [0-9]*s TIMEOUT(3s)$' <<< "$OUT" && ok "13b: 바깥 TIMEOUT·exit 124" || fail "13b: exit $RC — $OUT"
@@ -315,7 +316,7 @@ case "\$1" in
 esac
 printf '%s\n' "\$*" >> $(printf %q "$CASE/pids/cargo.log")
 [ "\$1" != "\${FAKE_CARGO_FAIL:-}" ] || { echo "fake cargo: \$1 failed"; exit 1; }
-[ "\$1" != build ] || { mkdir -p target/release && cp $(printf %q "$FEATURE_SMOKE_RUNTIME_DIR")/feature-* target/release/; }
+[ "\$1" != build ] || { mkdir -p target/release && cp $(LC_ALL=C; printf %q "$FEATURE_SMOKE_RUNTIME_DIR")/feature-* target/release/; }
 EOF
   printf '#!/usr/bin/env bash\ncase "$1" in -vV) echo "host: %s";; *) echo "rustc 0.0.0 (fake)";; esac\n' \
     "$(jq -r .target "$FEATURE_SMOKE_RUNTIME_DIR/runtime-manifest.json")" > "$CASE/fakebin/rustc"
@@ -399,7 +400,7 @@ home_case home-unredirected
 before="$(find "$FAKE_HOME" | sort)"
 # 소스 저장소는 커밋만 있으면 된다 — ref 확정 다음이 첫 저장소 접근이다
 git init -q -b main "$CASE/source" && git -C "$CASE/source" -c user.email=smoke@test -c user.name=smoke commit -q --allow-empty -m base || fail "16: 소스 저장소 준비 실패"
-smoke smoke-update.sh "bash $(printf %q "$SKILL_DIR/scripts/feature-skill.sh") update --source $(printf %q "$CASE/source") > \"\$PIDS/update.out\" 2>&1"
+smoke smoke-update.sh "bash $(LC_ALL=C; printf %q "$SKILL_DIR/scripts/feature-skill.sh") update --source $(printf %q "$CASE/source") > \"\$PIDS/update.out\" 2>&1"
 run_home
 [ "$RC" = 1 ] && grep -q '^FAIL tests/smoke-update.sh [0-9]*s$' <<< "$OUT" && grep -q '저장소 디렉터리를 만들거나 쓸 수 없다' "$CASE/pids/update.out" \
   && ok "16: 위치를 돌리지 않은 update 는 저장소를 만들지 못하고 실패" || fail "16: 위치를 돌리지 않은 update — exit $RC — $(cat "$CASE/pids/update.out" 2>/dev/null) — $OUT"

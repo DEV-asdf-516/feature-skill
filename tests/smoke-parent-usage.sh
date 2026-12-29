@@ -476,6 +476,8 @@ stop_run() { # worktree 문장 → RC, $TMP/stop.log, $TMP/collects(수집 호�
   RC=0; : > "$TMP/collects"
   WORK_DIR=.agent-work COLLECTS="$TMP/collects" bash -c 'set -euo pipefail; cd "$1"; ROOT="$1"
     source "$2/scripts/lib/telemetry.sh"; source "$2/scripts/lib/parent-usage.sh"; source "$2/scripts/lib/usage-collect.sh"; source "$2/scripts/lib/explore-usage.sh"; source "$3"
+    FEATURE_SKILL_DIR="$2"; SKILL_DIR="$2"; LAUNCH_ROOT="$ROOT"; RESUME_ARGV_JSON="[]"
+    source "$2/scripts/lib/paths.sh"; source "$2/scripts/lib/handoff.sh"
     eval "$(declare -f parent_usage_collect | sed "1s/parent_usage_collect/real_collect/")"
     parent_usage_collect() { echo x >> "$COLLECTS"; real_collect "$@"; }
     STATE="$WORK_DIR/run-state.json"; STAGE=worker; RUN_STATE_LOADED=1; NATIVE_CONTINUATION_STATUS=armed; NATIVE_CONTINUATION_WAIT_CMD=""

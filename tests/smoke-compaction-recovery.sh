@@ -255,6 +255,23 @@ grep -qF "이 세션에 결속된 진행 중 피처가 2개다 — 어느 피처
   && ! grep -q "FEATURE-NATIVE-DISPATCH" <<< "$m1" || fail "K3: 두 피처 결속 세션이 사용자 확인 없이 행동을 고름: $m1"
 [ "$s4" = "$(snap "$WD" "$WDB")" ] || fail "K3: 두 피처 복구 훅이 기록을 바꿈"
 
+# A verified exception action survives compaction. Its question text stays on disk.
+jq --arg binding "$(source "$SCRIPTS/lib/handoff/binding.sh"; runner_action_binding "$WDB")" \
+  '.next_action={version:1,binding:$binding,code:"ANSWER_ONCE",when:"after_user_answer",text:"fill the input",command:"bash runner --apply-decision input",questions:[{question:"SECRET-QUESTION"}]}' \
+  "$WDB/run-state.json" > "$WDB/new-state" && mv "$WDB/new-state" "$WDB/run-state.json"
+jq --slurpfile s "$WDB/run-state.json" '.session_id="sess-nu" | .detail=$s[0].detail | .next_action=$s[0].next_action' \
+  "$WDB/last-result.json" > "$WDB/new-result" && mv "$WDB/new-result" "$WDB/last-result.json"
+single="$(compact_hook sess-nu)"
+grep -qF '[COMMAND after_user_answer] bash runner --apply-decision input' <<< "$single" &&
+  ! grep -q 'SECRET-QUESTION' <<< "$single" &&
+  ! grep -q -- '--apply-decision' <<< "$(compact_hook sess-main)" || fail "K3: cross-session or incomplete action projection"
+jq '.reason="NATIVE_CONTINUATION_UNAVAILABLE" | .next_action.when="stop"' "$WDB/run-state.json" > "$WDB/new-state" && mv "$WDB/new-state" "$WDB/run-state.json"
+mkdir -p "$WDB/native-agent/requests"
+file="$WDB/native-agent/requests/held.json"
+jq -nc --arg f "$file" '{request_path:$f,request_id:"held",owner_session_id:"sess-nu",state:"PREPARED"}' > "$file"
+cp "$file" "$WDB/native-agent/pending.json"
+project sess-nu | jq -e '.[0].next_action.code=="REPORT_AND_STOP"' >/dev/null || fail "K3: stale handoff overrode a stopped PREPARED request"
+
 # 압축 분석(C06): 압축 두 번이 세 요청 간격 → 압축 2회·thrashing 1·압축 뒤 구간 2개
 T="$TMP/compact-thrash.jsonl"
 { for i in 1 2 3 4 5; do

@@ -33,7 +33,7 @@ claim_runner_lock() {
 if ! claim_runner_lock; then
   lock_pid="$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null || true)"
   cont_dir="$ROOT/$WORK_DIR/native-agent"
-  cont_status_cmd="$(printf 'bash %q status --dir %q' "$SKILL_DIR/scripts/native-continuation.sh" "$cont_dir")"
+  cont_status_cmd="bash $(feature_shell_word "$SKILL_DIR/scripts/native-continuation.sh") status --dir $(feature_shell_word "$cont_dir")"
   if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null \
     && holder_rid="$(bash "$SKILL_DIR/scripts/native-continuation.sh" status --dir "$cont_dir" --holder-pid "$lock_pid" 2>/dev/null)"; then
     echo "[FAIL] 이 트리($ROOT)에서 러너가 이미 실행 중(pid $lock_pid) — 자동 재개 요청 $holder_rid 가 진행을 소유한다. 같은 명령을 다시 실행하지 않고 [FEATURE-CONTINUATION] 알림을 기다린다. 상태 확인(읽기 전용): $cont_status_cmd" >&2
@@ -48,7 +48,7 @@ release_runner_lock() { [ "$(cat "$RUNNER_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] &
 record_parent_session() {
   [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$CONTRACT_IMPACT" = 0 ] || return 0
   jq -nc --arg sid "$CLAUDE_CODE_SESSION_ID" --arg pid "${CLAUDE_PID:-}" --arg cp "${FEATURE_CONTINUATION_PARENT:-}" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-    --arg kind "$(if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then echo continuation; elif [ "$NEW" = 1 ]; then echo new; elif [ "$NEW_REVIEW_ATTEMPT" = 1 ]; then echo new-review-attempt; elif [ "$FINALIZE" = 1 ]; then echo finalize; elif [ -n "$RECORD_DECISION_INPUT" ]; then echo record-decision; else echo run; fi)" \
+    --arg kind "$(if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then echo continuation; elif [ "$NEW" = 1 ]; then echo new; elif [ "$NEW_REVIEW_ATTEMPT" = 1 ]; then echo new-review-attempt; elif [ "$FINALIZE" = 1 ]; then echo finalize; elif [ "$APPLY_DECISION" = 1 ]; then echo apply-decision; elif [ -n "$RECORD_DECISION_INPUT" ]; then echo record-decision; else echo run; fi)" \
     '{session_id: $sid, claude_pid: (if $pid == "" then null else $pid end), kind: $kind,
       continuation_parent_request_id: (if $cp == "" then null else $cp end), started_at: $at}' >> "$WORK_DIR/parent-sessions.jsonl" \
     || echo "[WARN] 부모 세션 결속 기록 실패($WORK_DIR/parent-sessions.jsonl) — 이 실행의 부모 사용량 귀속 근거가 빠진다" >&2
@@ -66,6 +66,7 @@ if [ -n "${FEATURE_CONTINUATION_PARENT:-}" ]; then
 fi
 
 STATE="$WORK_DIR/run-state.json"
+RUNNER_PREVIOUS_STOP="$(runner_previous_stop)"
 WORKER_RESULT="$WORK_DIR/worker-result.json"
 WORKER_SCHEMA="$SKILL_DIR/schemas/worker-result.schema.json"
 
@@ -106,7 +107,7 @@ write_state() { # stage status reason detail
   #   기존 history 는 명령행 인자가 아니라 파일에서 읽는다 — 긴 history 가 인자 길이 한도를 넘어 상태 전이를 잃지 않게 한다(파일 없음 = 빈 history)
   jq -s --arg stage "$stage" --arg status "$2" --arg reason "$3" --arg detail "$4" --arg now "$now" \
     --argjson retries "$retries" --argjson stale "$stale" --argjson fast_check_retries "$fcr" \
-    --arg plan "${WAIT_PLAN_ID:-}" --arg cand "${WAIT_PLAN_CANDIDATE:-}" \
+    --arg plan "${WAIT_PLAN_ID:-}" --arg cand "${WAIT_PLAN_CANDIDATE:-}" --argjson action "${FEATURE_NEXT_ACTION:-null}" \
     '(.[0].history // []) as $history
      | (if $reason=="" then null else $reason end) as $r
      | (if $status == "NEED_USER" and $plan != "" and $cand != "" then
@@ -117,7 +118,8 @@ write_state() { # stage status reason detail
         else null end) as $p
      | {version:1, stage:$stage, status:$status, reason:$r,
       detail:(if $detail=="" then null else $detail end), test_retries:$retries, stale_count:$stale, fast_check_retries:$fast_check_retries,
-      updated_at:$now, history:($history + [{stage:$stage,status:$status,reason:$r,at:$now} + (if $p == null then {} else {plan:$p} end)])}' \
+      updated_at:$now, history:($history + [{stage:$stage,status:$status,reason:$r,at:$now} + (if $p == null then {} else {plan:$p} end)])}
+      + (if $action == null then {} else {next_action:$action} end)' \
     "$state_in" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
 }
 log() { echo "[$(date '+%F %T')] [feature-run] $*"; }
@@ -158,6 +160,8 @@ stop_need_user() { # reason detail
     esac
   fi
   [ -z "${FEATURE_RESULT_RECOVERY:-}" ] || log "사슬 복구 판정: $FEATURE_RESULT_RECOVERY"
+  runner_action_prepare NEED_USER "$1"
+  runner_progress_mark NEED_USER "$1"
   write_state "$STAGE" NEED_USER "$1" "$2"
   report_usage_on_exit
   skill_reference_hint NEED_USER "$1"
@@ -166,6 +170,8 @@ stop_need_user() { # reason detail
 }
 stop_need_docs() {
   log "NEED_DOCS ($1): $2"
+  runner_action_prepare NEED_DOCS "$1"
+  runner_progress_mark NEED_DOCS "$1"
   write_state "$STAGE" NEED_DOCS "$1" "$2"
   report_usage_on_exit
   skill_reference_hint NEED_DOCS "$1"
@@ -247,6 +253,7 @@ native_propagate_rc() { # rc
 }
 env_error() {
   log "ENV_ERROR: $*"
+  runner_action_prepare ENV_ERROR ENV_ERROR
   write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "$*"
   report_usage_on_exit
   skill_reference_hint ENV_ERROR ""
@@ -261,6 +268,7 @@ FEATURE_EXIT_DETAIL=""
 fail_known() { FEATURE_EXIT_DETAIL="$*"; echo "[FAIL] $*" >&2; exit 1; }
 on_unexpected_exit() { # rc
   local why="${FEATURE_EXIT_DETAIL:-예기치 않은 종료 (exit $1)}"
+  runner_action_prepare ENV_ERROR ENV_ERROR
   if ! jq -e '.status=="ENV_ERROR"' "$STATE" >/dev/null 2>&1; then
     write_state "${STAGE:-preflight}" ENV_ERROR ENV_ERROR "$why"
     [ -z "${WORK_DIR:-}" ] || report_usage_on_exit
@@ -271,7 +279,7 @@ on_unexpected_exit() { # rc
 # 조회가 DONE 을 ENV_ERROR 로 덮으면 다음 일반 재실행이 DONE 조기 종료를 지나쳐 다시 돈다. 사유는 로그·종료 코드로만 남는다.
 if [ "$CONTRACT_IMPACT" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; feature_result_block() { :; }; fi
 # 답 기록도 run-state·usage-summary·last-result.json 을 쓰지 않는다 — 대기 중인 반환이 다음 일반 실행의 재개 근거다. 결과 블록은 출력만 한다.
-if [ -n "$RECORD_DECISION_INPUT" ]; then write_state() { :; }; report_usage_on_exit() { :; }; FEATURE_RESULT_NO_PERSIST=1; fi
+if [ -n "$RECORD_DECISION_INPUT" ] && [ "$APPLY_DECISION" = 0 ]; then write_state() { :; }; report_usage_on_exit() { :; }; FEATURE_RESULT_NO_PERSIST=1; fi
 # 계약 변경 적용도 run-state 를 쓰지 않는다 — 적용 뒤 일반 실행이 산출물로 재개 지점을 정한다
 if [ -n "$CONTRACT_CHANGE_APPLY$CONTRACT_CHANGE_RESTORE" ] || [ "$SUPERSEDE_DOC_GAP" = 1 ] || [ "$CONTRACT_CHANGE_HOLD" = 1 ]; then write_state() { :; }; report_usage_on_exit() { :; }; FEATURE_RESULT_NO_PERSIST=1; fi
 # DONE 피처의 재실행(옵션 없음·--reapprove)은 run-state·usage-summary 를 쓰지 않는다. DONE 분기 앞의 기존 중단점(결정 태그 검사·환경 오류)도

@@ -144,6 +144,8 @@ worker_result_valid() { # result.json
     and (.undecided|type)=="array" and (.delegated_choices|type)=="array" and (.tests|type)=="array"
     and (.context_updates|type)=="object" and (.context_updates.upsert|type)=="array" and (.context_updates.remove|type)=="array"
     and all(.undecided[]; (.kind=="DOC_GAP" or .kind=="USER_DECISION") and (.location|type)=="string" and (.decision_needed|type)=="string"
+          and ((has("basis_ref")|not) or (.basis_ref|type)=="string")
+          and (.options|type)=="array" and all(.options[]; type=="string")
           and (.paths|type)=="array" and (.paths|length)>0 and all(.paths[]; plain_file_path) and ((.paths|unique|length) == (.paths|length)))
     and ((.status=="DONE" and (.undecided|length)==0) or (.status=="UNDECIDED" and (.undecided|length)>0))
   ' "$1" >/dev/null 2>&1

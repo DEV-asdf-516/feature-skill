@@ -249,11 +249,11 @@ cat "$d/js.out"; cat "$d/js.err" >&2
 exit "$rj"
 EOF
 SMOKE_COPY="$WORK/dual/smoke-feature-contract.sh"
-sed -e "s|^PROJECT_SRC=.*|PROJECT_SRC=$(printf %q "$ROOT")|" -e 's|^fc() { "\$FC_BIN" "\$@"; }$|fc() { bash "$DUAL" "$@"; }|' \
+sed -e 's|^PROJECT_SRC=.*|PROJECT_SRC="$DUAL_ROOT"|' -e 's|^fc() { "\$FC_BIN" "\$@"; }$|fc() { bash "$DUAL" "$@"; }|' \
   "$ROOT/tests/smoke-feature-contract.sh" > "$SMOKE_COPY"
 grep -q '^fc() { bash "\$DUAL" "\$@"; }$' "$SMOKE_COPY" || fail "P4: smoke-feature-contract.sh 의 fc 정의를 dual 래퍼로 바꾸지 못함"
 : > "$WORK/dual/count"
-DUAL="$DUAL" DUAL_REF="$REF" DUAL_RUST="$RUST" DUAL_CMP="$DIAG_CMP" DUAL_DIR="$WORK/dual" DUAL_LOG="$DUAL_LOG" \
+DUAL_ROOT="$ROOT" DUAL="$DUAL" DUAL_REF="$REF" DUAL_RUST="$RUST" DUAL_CMP="$DIAG_CMP" DUAL_DIR="$WORK/dual" DUAL_LOG="$DUAL_LOG" \
   bash "$SMOKE_COPY" > "$WORK/dual/smoke.log" 2>&1 || fail "P4: 기준 JS 로 돌린 smoke-feature-contract 사본 실패 — $(tail -5 "$WORK/dual/smoke.log")"
 n_dual="$(grep -c . "$WORK/dual/count")"; cases=$((cases + n_dual))
 [ "$n_dual" -gt 50 ] || fail "P4: 비교한 fc 호출이 너무 적다($n_dual)"

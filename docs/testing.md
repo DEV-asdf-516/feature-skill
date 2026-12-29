@@ -83,9 +83,24 @@ if smoke_case C2; then
 - 사례 선택 없이 직접 실행(`bash tests/smoke-….sh`)하면 종전처럼 모든 사례를 한 프로세스에서 순서대로 돈다.
 - 새 묶음을 만들면 `bash tests/run-smokes.sh --plan <파일>` 로 작업 목록을, `bash tests/run-smokes.sh <파일>` 로 각 묶음이 혼자 통과하는지를 확인한다.
 
-나뉜 파일: `smoke-native-pipeline`(P1~P9, 5묶음), `smoke-native-continuation`(C1~C15, 5묶음), `smoke-native-continuation-delivery`(C16~C23, 3묶음 — 두 파일은 공용 준비를 `tests/native-continuation-fixture.sh` 에서 source 한다), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R4b · R5~R6 의 4묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(baseline · final 의 2묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal-a · journal-b · journal-stops · guards · release 의 5묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음), `smoke-doc-gap-scope-extension`(apply · recovery · restart · record 의 4묶음), `smoke-doc-gap`(review · worker · reuse 의 3묶음), `smoke-fast-check`(gate · fix 의 2묶음), `smoke-unit-contract`(flow · stale · impact 의 3묶음 — 완료 뒤 review 에서 멈춘 상태를 만드는 RV 는 stale·impact 에서 함께 돈다), `smoke-native-worker`(flow · delivery · rotation 의 3묶음), `smoke-native-worker-rotation`(e2 · n · c14 의 3묶음), `smoke-contract-change-txn`(보관 2 · 복원 3 · 적용 3 · 되돌림 2 몫과 ledger-lf 의 11묶음), `smoke-review-resolution`(fix · decide · gates · accept 의 4묶음), `smoke-implementation-units`(units · fix · session 의 3묶음), `smoke-contract-authoring`(chain · draft · late 의 3묶음 — 두 번째 프로젝트를 만드는 A11 은 draft·late 에서 함께 돈다), `smoke-verification-gates`(flow · evidence 의 2묶음), `smoke-baseline-check`(baseline · verify 의 2묶음 — 둘은 공용 준비를 `tests/verification-gates-fixture.sh` 에서 source 한다). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
+나뉜 파일: `smoke-native-pipeline`(P1~P9, 5묶음), `smoke-native-continuation`(C1~C15, 5묶음), `smoke-native-continuation-delivery`(C16~C23, 3묶음 — 두 파일은 공용 준비를 `tests/native-continuation-fixture.sh` 에서 source 한다), `smoke-install-migration`(M1~M3 · M4 · M4 지점 행렬 네 몫 · M6·M5 의 7묶음), `smoke-native-discard-recovery`(R1~R3 · R4 · R4b · R5~R6 의 4묶음), `smoke-chain-recovery-lineage`(chain · matrix · records · removal 의 4묶음), `smoke-chain-recovery-lineage-outcomes`(unsafe · outcomes · text 의 3묶음), `smoke-chain-recovery-lineage-final`(baseline · final 의 2묶음), `smoke-chain-recovery-replan`(preserve · late · stale · holds 의 4묶음), `smoke-chain-recovery-replan-journal`(journal-a · journal-b · journal-stops · guards · release 의 5묶음 — 두 계열은 공용 준비를 `tests/chain-recovery-lineage-fixture.sh`·`tests/chain-recovery-replan-fixture.sh` 에서 source 한다), `smoke-runtime-rebind`(5묶음), `smoke-doc-gap-scope-extension`(apply · recovery · binding · restart · restart-late · record 의 6묶음), `smoke-doc-gap`(review · worker · reuse 의 3묶음), `smoke-apply-decision`(gap · resume · routed 의 3묶음), `smoke-fast-check`(gate · fix 의 2묶음), `smoke-unit-contract`(flow · stale · impact 의 3묶음 — 완료 뒤 review 에서 멈춘 상태를 만드는 RV 는 stale·impact 에서 함께 돈다), `smoke-native-worker`(flow · delivery · rotation 의 3묶음), `smoke-native-worker-rotation`(e2 · n · c14 의 3묶음), `smoke-contract-change-txn`(보관 2 · 복원 3 · 적용 3 · 되돌림 2 몫과 ledger-lf 의 11묶음), `smoke-review-resolution`(fix · decide · gates · accept 의 4묶음), `smoke-implementation-units`(units · fix · session · session-codex 의 4묶음), `smoke-contract-authoring`(chain · draft · late 의 3묶음 — 두 번째 프로젝트를 만드는 A11 은 draft·late 에서 함께 돈다), `smoke-verification-gates`(flow · evidence 의 2묶음), `smoke-baseline-check`(baseline · verify 의 2묶음 — 둘은 공용 준비를 `tests/verification-gates-fixture.sh` 에서 source 한다). 묶음마다 준비를 다시 하므로 묶음 수는 CPU 합과 꼬리 시간의 균형으로 정한다 — 전체 실행이 처리량에 묶여 있으면 묶음을 늘려도 빨라지지 않는다.
 
 install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 S 로 지점 S + 4 개를 정하고, 지점마다 일반 실패와 강제 종료를 넣어 2 × (S + 4) 건을 지점·유형별로 기록한다. 각 몫은 자기 기대 집합과 기록이 정확히 같아야 통과하고, 기록에서 한 건을 빼거나 겹친 사본을 대조가 거부하는지도 매번 확인한다.
+
+### 사용자 결정과 중단 복구
+
+실제 모델을 호출하지 않고 임시 Git 저장소에서 실행한다. 아래 명령은 전체 검사와 같은 실행기를 사용한다.
+
+```bash
+bash tests/run-smokes.sh --strict-selectors tests/smoke-doc-gap-evidence.sh tests/smoke-apply-decision.sh tests/smoke-apply-escalation.sh
+bash tests/run-smokes.sh --strict-selectors tests/smoke-next-action.sh tests/smoke-compaction-recovery.sh tests/smoke-native-continuation-delivery.sh:C17
+bash tests/run-smokes.sh --strict-selectors tests/smoke-chain-recovery-decisions.sh tests/smoke-chain-recovery-lineage-outcomes.sh:outcomes-stops tests/smoke-implementation-units.sh:session
+```
+
+- `doc-gap-fixture.sh`는 워커·리뷰 gap의 원본과 모의 CLI를 준비한다. 인용 판정, 답 적용, 기존 재개 검사가 같은 입력을 사용한다.
+- `user-escalation-fixture.sh`는 설계·구현 합의 중단을 재현한다. 기록 전용과 한 번에 적용하는 경로에서 원래 BLOCK 보존을 확인한다.
+- `smoke-apply-decision.sh`의 `gap`은 권한·범위·입력 거부, `resume`은 기록 직후 중단과 부분 답변의 범위 승인 대조, `routed`는 공백과 작은따옴표를 포함한 worktree에서 명령 재현을 맡는다.
+- `smoke-chain-recovery-decisions.sh`는 승인된 복구 중 발생한 인용·새 질문·범위 확장의 결속을 검사한다. 같은 입력과 달라진 입력은 별도로 검증한다.
 
 ### PR에서 실행하는 전체 검사
 
@@ -108,7 +123,7 @@ install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 
 - 시작할 때 프로파일·파일 수·작업 수·동시 실행 수·로그 경로를 출력한다. 실행 중에는 `SMOKE_PROGRESS_SEC`(기본 30, 0 이면 끔)마다 stderr 에 완료/전체·실행·대기·실패 수와 오래 도는 작업 셋(경과, 마지막 `[SMOKE PASS]`·`ok:` 줄)을 적는다. 진행 줄은 결과 줄과 `summary.txt` 에 섞이지 않는다.
 - 로그 디렉터리: `summary.txt`(파일 단위 결과), `jobs.txt`(작업 단위 결과), 작업별 로그, `plan.json`(계획), `run.json`(작업별 시작·끝·종료 코드·결과·받은 한도(초, 소수)·사용자/시스템 CPU 초·로그, 최대 동시 작업 수, 작업 시간 합, CPU 합, 가장 긴 작업 다섯, cargo 단계별 시간). 두 JSON 의 `caller` 는 이 실행을 부른 쪽이다. /feature 러너가 부르면 `runner:<러너가 남긴 테스트 로그 경로>` 이고(`units/<id>/targeted-test-NN.log`, `reviews/verify-….log`), 그 밖(워커가 직접 돌린 확인, 사람)은 `null` 이다. 같은 작업이 `null` 실행과 바로 뒤의 `runner:` 실행에 모두 있으면 겹쳐 돌린 후보다. 이름이 같다는 것만으로 불필요한 실행이라고 단정하지 않는다.
 - 실패한 작업은 로그 끝 20줄, 첫 실패 표시(`[SMOKE FAIL]`·`FAIL:`), 재현 명령(`bash tests/run-smokes.sh --strict-selectors <파일>:<사례>`)을 보여 준다.
-- 작업별 시간은 `.agent-work/smoke-timings.tsv`(`<작업 ID>\t<초>\t<상태>`)에 쌓고 긴 작업부터 넘기는 데 쓴다. 통과 시간이 있으면 실패·중단 시간으로 덮지 않는다. 같은 저장소의 실행끼리는 잠금 뒤 합친다. 순서는 성능만 바꾼다 — 정렬이 실패하거나 작업 집합과 다른 목록을 내면 알리고 계획 순서로 돈다. 작업 집합은 정렬 전에 확정하고 누락(MISSING)·결과 단위 대조의 기준으로 쓴다.
+- 작업별 시간은 `.agent-work/smoke-timings.tsv`(`<작업 ID>\t<초>\t<상태>`)에 쌓고 긴 작업부터 넘기는 데 쓴다. 통과 시간이 있으면 실패·중단 시간으로 덮지 않는다. 같은 저장소의 실행끼리는 잠금 뒤 합친다. 한 파일에서 선택한 묶음의 기록 시간 합이 파일 한도에 닿으면 가장 긴 묶음 순위에 그 파일의 작업을 모은다. 한도를 따로 늘리지 않고 가능한 한 동시 실행하도록 배정한다. 정렬이 실패하거나 작업 집합과 다른 목록을 내면 알리고 계획 순서로 돈다. 작업 집합은 정렬 전에 확정하고 누락(MISSING)·결과 단위 대조의 기준으로 쓴다.
 - 계획·판정·집계의 목록 계산(묶음 선언·작업 목록·사례 기록·결과 줄 대조·중복·시간 초과 수)은 중간 명령의 실패까지 본다. 실행 전 계산이 실패하면 125 로 아무것도 실행하지 않고, 실행 뒤 집계가 실패하면 결과를 확정하지 않고 125(시간 초과가 확인됐으면 124)로 끝난다.
 
 ### 워커와 러너의 중복 실행 관측

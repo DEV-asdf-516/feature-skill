@@ -49,7 +49,8 @@ flowchart TD
     P3 -.DOC_GAP → 사용자 결정 → review-gap 워커 → 리뷰.-> ESC
     P4["최종 검증 (러너)\n승인 지문 → TEST_CMD/LINT_CMD → 지문 재확인"] -->|통과| DONE["DONE → 오케스트레이터 보고\n(커밋은 사용자 지시 시 수정자에게 위임)"]
     P4 -->|실패| P2R["워커 1회 수정 → 재리뷰\n(MAX_TEST_RETRIES 회)"] --> P3
-    P2 -.UNDECIDED(DOC_GAP/USER_DECISION) → 사용자 결정 → 같은 unit 워커.-> ESC
+    P2 -.승인된 구현 근거 원문은 같은 unit에서 재개.-> P2
+    P2 -.미확정 DOC_GAP 및 USER_DECISION.-> ESC
     P1 -.ASK_USER/교착/라운드 초과.-> ESC["사용자 에스컬레이션"]
     P15 -.ASK_USER/교착/라운드 초과.-> ESC
     ESC -.설계 blocker 전부에 사용자 답 → USER_RESOLVED, 설계 검증자 재호출 없음.-> P15
@@ -71,7 +72,7 @@ flowchart TD
 
 구현 계약이 파일 삭제를 요구하거나 실제 파일·unit 소유와 맞지 않으면 모델을 부르기 전에 거부한다.
 
-사용자 결정은 `decisions.jsonl` 에 추가만 한다. 러너가 물은 질문의 답은 `--record-decision` 으로 기록한다. 계약을 이렇게 나눈 이유는 [design.md](docs/design.md)에 있다.
+중단되면 러너 결과의 `[NEXT ACTION]`과 실행 조건을 먼저 확인한다. 질문이 있으면 미답 항목만 전달하고, 출력된 파일에 실제 답을 채워 `--apply-decision` 명령을 한 번 실행한다. 사용자가 승인한 unit별 추가 파일은 답의 `scope_extension`에 한 번만 적는다. `NO_PROGRESS`면 입력이나 근거가 바뀔 때까지 멈춘다. [답 적용 절차](.claude/skills/feature/references/exit-states-resume.md)와 [설계 근거](docs/design.md)를 참고한다.
 
 ### 재개와 안전장치
 
@@ -187,6 +188,7 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 | `--contract-change-hold` | 차단된 변경 후보(초안과 ledger 뒤 원장 줄)를 `contract-change/held/` 로 보관 |
 | `--contract-change-restore <보관본>` | 보관 뒤 원장·ledger·초안·기준 sha 가 그대로이고 보관본 파일이 보관 기록과 같을 때만 보관본을 되돌림(충돌하면 아무것도 바꾸지 않음, 한 보관본은 한 번만) |
 | `--supersede-doc-gap <피처:gap event_id:체크포인트 sha>` | 대기 중인 DOC_GAP 체크포인트 하나를 옮기지 않고 SUPERSEDED 로 닫기 (기록 보존, `.claude/ALLOW_CONTRACT_CHANGE` 에 그 대상 — 사용자 승인 뒤) |
+| `--apply-decision <파일>` | 답을 원장에 연결하고 TOON 초안과 선택적 범위 확장 요청을 생성해 기존 게이트로 재개한다. 후속 모델 호출 가능 |
 | `--record-decision <파일>` | 러너가 물은 질문(합의 쟁점, 구현 중 미결정)에 대한 사용자 답을 원장에 기록 (모델 호출 없음). 채울 입력은 멈출 때 출력된다 |
 | `--cost-report [--json]` | 피처 비용 조회 (읽기 전용) |
 | `--review-resolution <파일>` | 구현 리뷰 교착에 대한 사용자 결정 제출 |

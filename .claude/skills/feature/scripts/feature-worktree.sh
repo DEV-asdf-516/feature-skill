@@ -190,7 +190,7 @@ feature_worktree_bootstrap() { # id [branch-override] [path-override]
     if runner_active_in "$path"; then
       local lock_pid holder_rid cont_dir="$path/$WORK_DIR/native-agent" cont_status_cmd
       lock_pid="$(cat "$path/$WORK_DIR/.runner.lock/pid" 2>/dev/null || true)"
-      cont_status_cmd="$(printf 'bash %q status --dir %q' "$FEATURE_SKILL_DIR/scripts/native-continuation.sh" "$cont_dir")"
+      cont_status_cmd="bash $(feature_shell_word "$FEATURE_SKILL_DIR/scripts/native-continuation.sh") status --dir $(feature_shell_word "$cont_dir")"
       if holder_rid="$(bash "$FEATURE_SKILL_DIR/scripts/native-continuation.sh" status --dir "$cont_dir" --holder-pid "$lock_pid" 2>/dev/null)"; then
         echo "[FAIL] $path 에서 러너가 이미 실행 중(pid $lock_pid) — 자동 재개 요청 $holder_rid 가 진행을 소유한다. 같은 명령을 다시 실행하지 않고 [FEATURE-CONTINUATION] 알림을 기다린다. 상태 확인(읽기 전용): $cont_status_cmd" >&2
       else

@@ -73,6 +73,7 @@ if [ -n "$manage" ]; then scripts="$own/scripts"; else scripts="$(dirname "$(jq 
 envelope="$scripts/native-envelope.sh"
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 wait_command() { # generation
+  local LC_ALL=C  # Preserve UTF-8 path bytes in the single-line follow-up command.
   if [ -n "$manage" ]; then printf '%q wait %q %q' "$manage" "$rec" "$1"; else printf 'bash %q --wait %q %q' "$self" "$rec" "$1"; fi
 }
 # envelope 모드에서 렌더링에 성공하면 그 출력을 내고 끝난다 — 실패하면 1 을 돌려 호출부가 종전 문구를 낸다

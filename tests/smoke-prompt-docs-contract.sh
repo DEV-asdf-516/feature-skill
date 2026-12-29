@@ -39,16 +39,20 @@ for phrase in '행동하기 전에 그 파일을 Read 로 읽고' '파일이 없
               '--contract-draft' 'contract-draft.toon' 'decisions.jsonl' 'contract-state.json' 'Concise English' 'request.amendments' \
               'CONTRACT_DRAFT_INVALID' 'CONTRACT_INVALID' 'DECISION_JOURNAL_INVALID' 'CONTRACT_TAMPERED' 'DECISION_JOURNAL_TAMPERED' 'REQUEST_SOURCE_CHANGED' \
               'LEGACY_FEATURE_CONTRACT' 'DESIGNER_CANDIDATE_REJECTED' 'UNIT_TEST_COMMAND_INVALID' 'RUNTIME_ARTIFACT_INVALID' \
-              '[CONTRACT PLAN]' '--record-decision' 'DECISION_INPUT_INVALID' 'CONTRACT_PREFLIGHT_ERROR' 'CHANGE_DELETE_DENIED' \
+              '[CONTRACT PLAN]' '--apply-decision' '--record-decision' 'DECISION_INPUT_INVALID' 'CONTRACT_PREFLIGHT_ERROR' 'CHANGE_DELETE_DENIED' \
+              '[NEXT ACTION]' 'APPROVED_CONTRACT' 'WAIT_FOR_ANSWER' 'NO_PROGRESS' \
               'feature-skill entry' '.claude/feature/' 'PROJECT_PATH_INVALID' 'RUNTIME_*' 'MIGRATION_*'; do
   grep -Fq -- "$phrase" "$ENTRY" || fail "SKILL.md 진입 문서에 필수 항목 누락: '$phrase'"
 done
 # (d) 러너가 내는 모든 NEED_USER/NEED_DOCS reason 이 참조 문서에 설명돼 있다(요약 편집으로 종료 사유가 문서에서 사라지지 않게)
-runner_reasons="$(grep -ohE 'stop_need_(user|docs) [A-Z][A-Z_]+' "$SRC_SKILL"/scripts/*.sh | awk '{print $2}' | sort -u)"
+runner_reasons="$(grep -rohE --include='*.sh' 'stop_need_(user|docs) [A-Z][A-Z_]+' "$SRC_SKILL/scripts" | awk '{print $2}' | sort -u)"
 [ "$(printf '%s\n' "$runner_reasons" | grep -c .)" -ge 20 ] || fail "참조 문서 계약: 러너 reason 추출 실패"
 # (e) 사용자 결정 태그·승인 경계 등 필수 계약의 원문이 참조 문서에 남아 있다
 ref_require() { grep -Fq -- "$2" "$REFS/$1" || fail "참조 문서 계약: references/$1 에 '$2' 가 없음"; }
 ref_require exit-states-resume.md '--record-decision <입력 파일>'
+ref_require exit-states-resume.md '--apply-decision <입력 파일>'
+ref_require pipeline-contracts.md 'basis_ref'
+ref_require pipeline-contracts.md 'record_ref'
 ref_require exit-states-resume.md '"event":{"kind":"ESCALATION","target":"impl","fingerprint":"<출력된 값>"}'
 ref_require exit-states-resume.md '러너도 오케스트레이터도 사용자 대신 답하지 않는다'
 ref_require exit-states-resume.md '`event.kind` `ESCALATION`'

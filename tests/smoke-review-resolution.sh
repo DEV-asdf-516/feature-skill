@@ -239,6 +239,11 @@ cp "$CFG" "$TMP/cfg.orig"   # 사례가 바꾸기 전의 설정 — 여러 묶�
 if smoke_case fix; then
 # ===== 사례 1: 결함 재현 + 새 FIX 경로 =====
 to_deadlock 1
+jq -e '.next_action.code=="REVIEW_DECISION" and .next_action.when=="after_user_answer" and
+   (.next_action.command|contains(" --review-resolution ")) and [.next_action.questions[].key]==["R-01","R-02"]' .agent-work/last-result.json >/dev/null ||
+  fail "1: 리뷰 교착에 이슈별 결정 명령이 없음"
+jq -es 'length==2 and .[0]==.[1]' .agent-work/review-resolution.template.json "$(jq -r .next_action.input .agent-work/last-result.json)" >/dev/null ||
+  fail "1: 검증된 템플릿과 부모의 입력 사본이 다름"
 jq -e '.version==2 and .next_step=="WAITING_USER" and .reason=="DEADLOCK" and .attempt==1 and .round==2 and ([.issues[].id]==["R-01","R-02"])
   and (.escalation_id|startswith("rev-esc-a01-r02-")) and .review_sha256!="" and .snapshot.contract.impl_pass_fingerprint!="" and .resolution==null' \
   .agent-work/review-escalation-resume.json >/dev/null || fail "1: 대기 기록 불일치: $(cat .agent-work/review-escalation-resume.json)"
@@ -319,6 +324,10 @@ answer_file "$TMP/x.json" R-01=FIX R-02=STOP
 rc="$(run_runner --review-resolution "$TMP/x.json")"
 [ "$rc" -eq 2 ] && [ "$(reason)" = REVIEW_ESCALATION ] && jq -r .detail .agent-work/run-state.json | grep -q 'STOP(보류)' || fail "3(STOP): 대기 유지 기대 ($rc/$(reason))"
 no_models "3(STOP)"; [ "$(snap | shasum -a 256)" = "$S0" ] || fail "3(STOP): 상태가 바뀜"
+jq -e '.next_action.code=="USER_PAUSED" and .next_action.command==null' .agent-work/last-result.json >/dev/null || fail "3(STOP): 사용자 보류에 재실행 명령을 제시함"
+rc="$(run_runner)"
+[ "$rc" = 2 ] && jq -e '.next_action.code=="USER_PAUSED" and .next_action.command==null' .agent-work/last-result.json >/dev/null &&
+  [ ! -s "$MOCK_LOG" ] || fail "3(STOP): 입력 변경 없이 보류를 해제함"
 rc="$(run_runner --review-resolution "$TMP/none.json")"; [ "$rc" -eq 1 ] || fail "3(없는 파일): exit 1 기대 ($rc)"
 # 대기 기록 손상 → 대기 없음으로 읽지 않는다(fail-closed): 러너·--new-review-attempt·리뷰 루프 직접 실행 모두 모델 0회로 멈추고 파일을 건드리지 않는다
 cp .agent-work/review-escalation-resume.json "$TMP/esc.keep"

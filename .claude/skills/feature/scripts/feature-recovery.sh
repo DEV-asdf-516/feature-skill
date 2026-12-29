@@ -22,11 +22,12 @@ source "$SCRIPTS_DIR/lib/paths.sh"
 feature_paths_runtime "$(dirname "$SCRIPTS_DIR")"; SKILL_DIR="$FEATURE_SKILL_DIR"
 # 공용 배치의 러너는 프로젝트 안에 없다 — 이 버전의 물리 경로를 준다
 RUNNER=.claude/skills/feature/scripts/feature-run.sh
-[ "$FEATURE_LAYOUT" != shared ] || RUNNER="$(printf '%q' "$SKILL_DIR/scripts/feature-run.sh")"
+[ "$FEATURE_LAYOUT" != shared ] || RUNNER="$(feature_shell_word "$SKILL_DIR/scripts/feature-run.sh")"
 WORK_DIR="${WORK_DIR:-.agent-work}"
 source "$SCRIPTS_DIR/lib/telemetry.sh"
 source "$SCRIPTS_DIR/lib/parent-usage.sh"
 source "$SCRIPTS_DIR/lib/binding.sh"
+source "$SCRIPTS_DIR/lib/handoff/binding.sh"
 MAX_CHARS=9000
 
 usage_error() { echo "[RECOVERY] 사용법 오류: $1" >&2; exit 2; }
@@ -50,7 +51,7 @@ own_feature() { # worktree → 0 이면 이 버전이 다룬다. 공용 배치�
 
 project_feature() { # worktree branch session_id → projection JSON (진행 중이 아니면 무출력)
   local wt="$1" br="$2" sid="$3" wd rs status reason stage fid pend req="" rid="" rstate="" owner="" rec="" phase="" live=false lock_pid="" lock=false
-  local cmd action text ref="" halt gen ocode
+  local cmd action text ref="" halt gen ocode projected=null
   wd="$(_parent_usage_wd "$wt")"
   rs="$wd/run-state.json"
   status="$(jq -r '.status // ""' "$rs" 2>/dev/null)"
@@ -75,11 +76,11 @@ project_feature() { # worktree branch session_id → projection JSON (진행 중
   lock_pid="$(head -1 "$wd/.runner.lock/pid" 2>/dev/null)"
   case "$lock_pid" in ''|*[!0-9]*) ;; *) kill -0 "$lock_pid" 2>/dev/null && lock=true;; esac
   if [ -n "$rec" ]; then
-    cmd="cd $(printf '%q' "$(jq -r '.launch_root' "$rec")") && bash $(printf '%q' "$(jq -r '.runner' "$rec")")$(jq -r '.argv[]? | @sh' "$rec" | sed 's/^/ /' | tr -d '\n')"
+    cmd="cd $(feature_shell_word "$(jq -r '.launch_root' "$rec")") && bash $(feature_shell_word "$(jq -r '.runner' "$rec")")$(jq -r '.argv[]? | @sh' "$rec" | sed 's/^/ /' | tr -d '\n')"
   elif [ "$(cd "$wt" 2>/dev/null && pwd -P)" = "$(cd "$PROJECT_DIR" 2>/dev/null && pwd -P)" ]; then
-    cmd="cd $(printf '%q' "$PROJECT_DIR") && bash $RUNNER"
+    cmd="cd $(feature_shell_word "$PROJECT_DIR") && bash $RUNNER"
   else
-    cmd="cd $(printf '%q' "$PROJECT_DIR") && bash $RUNNER --feature $(printf '%q' "$fid")"
+    cmd="cd $(feature_shell_word "$PROJECT_DIR") && bash $RUNNER --feature $(feature_shell_word "$fid")"
   fi
   # 멈춤 판정이 dispatch·재실행 안내보다 먼저다. 취소는 감시자가 아직 반영하지 않았을 수 있어 기록의 phase 와 함께 .cancel(이번 세대)도 본다.
   # 러너 재실행은 새 감시 세대를 열어 취소를 푸므로, 멈춘 경우의 안내는 재실행이 아니라 사용자 보고·확인이다.
@@ -99,6 +100,10 @@ project_feature() { # worktree branch session_id → projection JSON (진행 중
   elif [ "$halt" = OWNER_MISMATCH ]; then
     action=OWNER_MISMATCH
     text="pending 요청 $rid(state ${rstate:-?})는 다른 메인 세션($owner)의 것이다 — 이 세션에서 dispatch·러너 재실행을 하지 않는다(선점 금지). 사용자에게 보고하고 지시를 받는다"
+  elif [ "$status" = NEED_USER ] && [ "$lock" = false ] && [ "$live" = false ] &&
+       jq -e '.next_action.when=="stop"' "$rs" >/dev/null 2>&1; then
+    action=REPORT_AND_STOP
+    text="러너 중단을 먼저 확인한다. pending 요청을 보내거나 같은 명령을 반복하지 않는다."
   elif [ "$rstate" = PREPARED ]; then
     action=DISPATCH_ONCE
     text="pending 요청 $rid(PREPARED)의 dispatch 를 한 번 보낸다 — 도구·인자·한 줄은 bash $SCRIPTS_DIR/native-envelope.sh dispatch $req 가 내는 dispatch 블록 그대로(단일 피처면 아래에 실었다). 이미 보냈으면 다시 보내지 않는다(PreToolUse 게이트가 PREPARED 만 통과시킨다)"
@@ -128,19 +133,35 @@ project_feature() { # worktree branch session_id → projection JSON (진행 중
   fi
   if [ -n "$status" ] && jq -e --arg s "$status" --arg r "$reason" '.status == $s and (.reason // "") == $r' "$wd/last-result.json" >/dev/null 2>&1; then
     ref="$(jq -r '.skill_reference[0] // empty' "$wd/last-result.json" 2>/dev/null)"
+    # Never override a pending request, a live runner or a session ownership check.
+    # Keep user questions out of compact context. The exact stop owns their text.
+    if [ -z "$halt" ] && { [ -z "$req" ] || [ "$action" = REPORT_AND_STOP ]; } && [ "$lock" = false ] && [ ! -L "$rs" ] && [ ! -L "$wd/last-result.json" ]; then
+      projected="$(jq -cse --arg sid "$sid" --arg wt "$(cd "$wt" && pwd -P)" --arg binding "$(runner_action_binding "$wd" 2>/dev/null)" --slurpfile s "$rs" '
+        select(length==1 and ($s|length)==1) | .[0]
+        | select(.session_id==$sid and .worktree==$wt and .status==$s[0].status and .reason==$s[0].reason and .detail==$s[0].detail
+          and $binding!="" and .next_action.binding==$binding and .next_action.version==1 and .next_action==$s[0].next_action)
+        | .next_action | del(.questions)' "$wd/last-result.json" 2>/dev/null)" || projected=null
+    fi
   fi
-  jq -nc --arg fid "$fid" --arg wt "$wt" --arg br "$br" --arg rs "$rs" --arg status "$status" --arg reason "$reason" --arg stage "$stage" \
+  # A bound session can still locate its own runtime for ordinary document
+  # authoring. Use the local entry point above, never a stale answer command.
+  if [ "$projected" = null ] && [ -z "$halt$req" ] && [ "$lock" = false ] &&
+     ! { [ "$action" = WRITE_DOCS ] && { [ "$reason" = DESIGN_MISSING ] || [ "$reason" = IMPL_DOCS_MISSING ]; }; } &&
+     jq -e 'has("next_action")' "$rs" >/dev/null 2>&1; then
+    projected='{"code":"REPORT_AND_STOP","text":"현재 세션의 마지막 중단과 일치하지 않는다. 이전 질문·명령을 재사용하지 않는다.","when":"stop","command":null}'
+  fi
+  jq -nc --argjson projected "$projected" --arg fid "$fid" --arg wt "$wt" --arg br "$br" --arg rs "$rs" --arg status "$status" --arg reason "$reason" --arg stage "$stage" \
     --arg req "$req" --arg rid "$rid" --arg rstate "$rstate" --arg owner "$owner" --arg rec "$rec" --argjson live "$live" --argjson lock "$lock" \
     --arg action "$action" --arg text "$text" --arg cmd "$cmd" --arg ref "$ref" --arg wd "$wd" \
     --argjson reqj "$( [ -n "$req" ] && jq -c '{role, session_intent}' "$req" 2>/dev/null || echo null)" \
     --argjson recj "$( [ -n "$rec" ] && jq -c '{phase, outcome_code: (.outcome.code // null), generation}' "$rec" 2>/dev/null || echo null)" \
     'def n: if . == "" then null else . end;
      {feature_id: $fid, worktree: $wt, branch: $br, run_state: {path: $rs, status: ($status | n), reason: ($reason | n), stage: ($stage | n)},
-      user_answer_pending: ($status == "NEED_USER"), documents_pending: ($status == "NEED_DOCS"),
+      user_answer_pending: (if $projected==null then $status=="NEED_USER" else ($projected.when | IN("after_user_answer","after_user_approval")) end), documents_pending: ($status == "NEED_DOCS"),
       pending_request: (if $req == "" then null else {id: $rid, state: ($rstate | n), role: $reqj.role, intent: $reqj.session_intent, owner_session_id: ($owner | n), path: $req} end),
       continuation: (if $rec == "" then null else $recj + {path: $rec, supervisor_live: $live} end),
       runner_lock_active: $lock, runner_command: $cmd,
-      next_action: {code: $action, text: $text},
+      next_action: ($projected // {code: $action, text: $text}),
       skill_reference: ($ref | n), decisions: ($wd + "/decisions.jsonl"), conventions: ($wt + "/conventions.md")}'
 }
 
@@ -166,6 +187,10 @@ feature_lines() { # projection-json multi(0|1)
     "  사용자 답 대기: \(if .user_answer_pending then "예" else "아니오" end) · 문서 대기: \(if .documents_pending then "예" else "아니오" end)\(if .runner_lock_active then " · 러너 실행 중" else "" end)",
     "  사용자 결정 원장: \(.decisions) · conventions: \(.conventions)",
     "  \(if $multi == 1 then "다음 허용 행동(사용자가 이 피처로 확정한 뒤에만)" else "다음 허용 행동" end): \(.next_action.text)",
+    (if $multi == 0 and .next_action.command then
+       (if .next_action.cwd and .next_action.cwd!=.worktree then "  cwd: \(.next_action.cwd | tojson)" else empty end),
+       "  [COMMAND \(.next_action.when)] \(.next_action.command)"
+     else empty end),
     (if .skill_reference then "  참조: \(.skill_reference)" else empty end)' <<< "$1"
 }
 
@@ -195,7 +220,7 @@ render_compact() { # session_id
   [ "$shown" = "$n" ] || echo "- … 외 $((n - shown))개 (bash $SCRIPTS_DIR/feature-recovery.sh project <session_id> 로 확인한다)"
   echo "다음 행동 전에:"
   echo "1. $SKILL_DIR/SKILL.md 를 다시 읽는다."
-  echo "2. 참조 문서는 위 '참조' 줄(없으면 SKILL.md 의 '참조 문서' 표에서 현재 상태의 행)이 가리킨 파일·절만 $SKILL_DIR/references/ 에서 다시 읽는다. 파일이 없으면 진행하지 말고 사용자에게 설치 누락을 보고한다."
+  echo "2. 질문 원문과 조건은 해당 run-state.json의 next_action에서 확인한다. 상세 진단·수동 처리 또는 행동이 없는 이전 기록은 위 참조 절을 읽는다. 필요한 파일이 없으면 설치 누락을 보고한다."
   echo "3. 설계·구현 문서를 쓰거나 고치기 전에 그 피처의 'conventions' 경로(worktree 사본)를 Read 로 처음부터 끝까지 다시 읽는다(없는 파일이면 그 피처에는 conventions 가 없다)."
   echo "4. 계약 원문·테스트 로그·역할 결과는 여기 싣지 않았다 — 현재 행동에 필요한 파일과 범위만 읽는다. 상태가 의심되면 기억이 아니라 위 기록과 러너 재실행 결과로 확인한다."
 }

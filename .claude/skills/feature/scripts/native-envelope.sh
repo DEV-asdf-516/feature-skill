@@ -17,9 +17,47 @@
 set -u
 command -v jq >/dev/null 2>&1 || { echo "[ENVELOPE] jq 없음" >&2; exit 1; }
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SELF_DIR/lib/handoff/binding.sh"
 NATIVE_REF="$(cd "$SELF_DIR/.." && pwd)/references/native-agent.md"
 
 usage_error() { echo "[ENVELOPE] 사용법 오류: $1" >&2; exit 2; }
+
+# One rendering for the foreground result and its asynchronous projection.
+# Keep the full legacy detail on disk. Questions are quoted data, never shell arguments.
+ACTION_LINES='
+  def action_lines:
+    .next_action as $a
+    | if ($a.version == 1 and ($a.code|type)=="string") then
+        "  [NEXT ACTION] \($a.code) — \($a.text)",
+        (if $a.code=="WAIT_FOR_ANSWER" then empty else ($a.questions[]? | "  [QUESTION] " + tojson) end),
+        (if $a.command and $a.cwd and $a.cwd!=.worktree then "  cwd: \($a.cwd | tojson)" else empty end),
+        (if $a.command then "  [COMMAND \($a.when)] \($a.command)" else empty end)
+      else empty end;
+  def stop_detail:
+    if ((.next_action.code == "ANSWER_ONCE" and (.next_action.questions|length)>0)
+         or .next_action.code == "APPLY_RECORDED" or .next_action.code=="WAIT_FOR_ANSWER" or .next_action.code=="USER_PAUSED") then empty
+    elif (.detail // "") != "" then "  detail: \(.detail)" else empty end;'
+
+# A newer run can stop for the same reason. Bind the action to this specific resume.
+resume_action() { # continuation, work directory, session
+  local rec="$1" wd="$2" sid="$3" wt binding
+  [ -n "$sid" ] && [ -f "$wd/last-result.json" ] && [ ! -L "$wd/last-result.json" ] &&
+    [ -f "$wd/run-state.json" ] && [ ! -L "$wd/run-state.json" ] || return 1
+  wt="$(cd "$wd/.." && pwd -P)" || return 1
+  binding="$(runner_action_binding "$wd" 2>/dev/null)" && [ -n "$binding" ] || return 1
+  jq -ers --arg sid "$sid" --arg wt "$wt" --arg binding "$binding" --slurpfile rec "$rec" --slurpfile state "$wd/run-state.json" "$ACTION_LINES"'
+    select(length==1 and ($state|length)==1 and ($rec|length)==1)
+    | .[0] as $r | $state[0] as $s | $rec[0] as $c
+    | select($c.phase=="TERMINAL" and $c.owner.session_id==$sid and $r.session_id==$sid and $r.worktree==$wt
+        and ($c.request_id|length)>0 and ($c.generation|length)>0
+        and (if $c.outcome.code=="RUNNER_ERROR" then $r.status=="ENV_ERROR" else $c.outcome.code==$r.status end)
+        and $r.next_action.continuation=={request_id:$c.request_id,generation:$c.generation}
+        and $r.exit_code==$c.resume.runner_rc and $r.status==$c.resume.run_status and $r.reason==$c.resume.run_reason
+        and $r.status==$s.status and $r.reason==$s.reason and $r.detail==$s.detail
+        and $r.next_action.version==1 and $r.next_action==$s.next_action and $r.next_action.binding==$binding)
+    | $r | "  run-state: \(.status) (\(.reason // "-"))", stop_detail, action_lines, .skill_reference[]?' \
+    "$wd/last-result.json" 2>/dev/null
+}
 
 dispatch_block() { # request.json
   jq -r '(if .session_intent=="NEW"
@@ -112,17 +150,33 @@ cmd_render() {
         echo "  다음 행동: 아래 dispatch 를 지금 정확히 한 번 보낸다(러너 재실행 불필요). 자동 재개 알림을 기다린다. 정상 대기 중에는 반복 조회하지 않는다."
         dispatch_block "$nreq"
       else
-        echo "  다음 행동: dispatch 하지 않는다 — 다음 요청을 바로 보낼 수 있는 상태가 아니다(관측: request ${nrid:-없음} state ${nstate:-없음}, pending ${pend:-없음}, owner session ${owner:--}, 이 세션 ${sid:--}, agent 정의 경고 ${warn:-없음}). 이미 dispatch 된 요청은 다시 보내지 않는다. 같은 feature-run 명령을 재실행해 러너 출력을 따르고, 절차는 $NATIVE_REF 를 읽는다."
+        echo "  [NEXT ACTION] PRESERVE_EVIDENCE — dispatch 하지 않는다(관측: request ${nrid:-없음} state ${nstate:-없음}, pending ${pend:-없음}, owner session ${owner:--}, 이 세션 ${sid:--}, agent 정의 경고 ${warn:-없음}). 요청을 다시 보내거나 러너를 반복 실행하지 않는다. 상세 진단: $NATIVE_REF"
       fi;;
-    NEED_USER|NEED_DOCS|RUNNER_EXIT_0)
+    NEED_USER|NEED_DOCS|RUNNER_ERROR|RUNNER_EXIT_0)
+      if [ "$code" != RUNNER_EXIT_0 ] && resume_action "$rec" "$wd" "$sid"; then
+        [ "$code" != RUNNER_ERROR ] || diag_tail "$log"
+        echo "  기록: $rec / 러너 로그: ${log:--}"
+        return 0
+      fi
+      if [ "$code" != RUNNER_EXIT_0 ] && jq -e 'has("next_action")' "$wd/run-state.json" >/dev/null 2>&1; then
+        echo "  [NEXT ACTION] REPORT_AND_STOP — 세션·재개 세대 또는 마지막 결과가 일치하지 않는다. 질문이나 명령을 이전 실행에서 가져오지 않는다."
+        echo "  기록: $rec / 러너 로그: ${log:--}"
+        return 0
+      fi
       jq -r '"  run-state: \(.status // "?") (\(.reason // "-"))", "  detail: \(.detail // "")"' "$wd/run-state.json" 2>/dev/null || echo "  run-state: 읽을 수 없다($wd/run-state.json)"
       reference_lines "$log"
       case "$code" in
-        NEED_USER) echo "  다음 행동: [SKILL REFERENCE] 문서를 읽고, 위 detail 의 질문·선택지를 사용자에게 그대로 전한 뒤 답을 기록하고 같은 feature-run 명령을 재실행한다.";;
-        NEED_DOCS) echo "  다음 행동: [SKILL REFERENCE] 문서와 [CONVENTIONS] 파일을 읽은 뒤 문서를 쓰고 같은 feature-run 명령을 재실행한다.";;
+        NEED_USER|NEED_DOCS) echo "  [NEXT ACTION] REPORT_AND_STOP — 이 재개와 일치하는 행동을 확인하지 못했다. 이전 명령·질문을 반복하지 않고 진단을 확인한다.";;
+        RUNNER_ERROR)
+          echo "  [NEXT ACTION] FIX_ENVIRONMENT — 오류를 먼저 해소한다. 불명확한 호출을 재전송하지 않는다."
+          diag_tail "$log";;
         RUNNER_EXIT_0)
-          if [ -n "$sid" ] && [ "$(jq -r '.owner.session_id // ""' "$rec")" = "$sid" ]; then done_summary "$wd"; fi
-          echo "  다음 행동: 결과를 사용자에게 보고하고 finalize 여부를 묻는다 — finalize·커밋은 하지 않았다(사용자 승인 뒤에만).";;
+          if jq -e '.status=="DONE"' "$wd/run-state.json" >/dev/null 2>&1; then
+            if [ -n "$sid" ] && [ "$(jq -r '.owner.session_id // ""' "$rec")" = "$sid" ]; then done_summary "$wd"; fi
+            echo "  다음 행동: 결과를 사용자에게 보고하고 finalize 여부를 묻는다 — finalize·커밋은 하지 않았다(사용자 승인 뒤에만)."
+          else
+            echo "  [NEXT ACTION] REPORT_AND_STOP — DONE을 확인하지 못했다. 현재 상태를 보고하고 finalize·커밋하지 않는다."
+          fi;;
       esac;;
     *)
       if [ "$(jq -r '.resume != null' "$rec")" = true ]; then
@@ -130,7 +184,6 @@ cmd_render() {
         reference_lines "$log"
       fi
       case "$code" in
-        RUNNER_ERROR) echo "  다음 행동: 러너의 종료 상태와 [SKILL REFERENCE] 를 따른다(아래 진단).";;
         SUPERVISOR_LOST) echo "  다음 행동: 자동 재개 감시자가 사라졌다 — 자동 재개되지 않는다. 사용자에게 보고하고, 결과가 준비됐으면(RESULT_READY) 같은 feature-run 명령을 실행한다.";;
         WAKE_TIMEOUT)
           [ -z "$note" ] || echo "  $note"
@@ -186,9 +239,9 @@ cmd_foreground() {
 cmd_result() {
   local f="${1:-}"
   [ -f "$f" ] || [ -p "$f" ] || [ -c "$f" ] || { echo "[ENVELOPE] 결과 파일을 읽을 수 없다: $f" >&2; return 1; }
-  jq -r '"[FEATURE-RESULT v1] exit=\(.exit_code) status=\(.status // "-") reason=\(if (.reason // "") == "" then "-" else .reason end)",
+  jq -r "$ACTION_LINES"'"[FEATURE-RESULT v1] exit=\(.exit_code) status=\(.status // "-") reason=\(if (.reason // "") == "" then "-" else .reason end)",
          "  worktree: \(.worktree // "-")",
-         (if (.detail // "") != "" then "  detail: \(.detail)" else empty end),
+         stop_detail, action_lines,
          (.recovery // empty | "  recovery: verdict=\(.verdict) reason=\(.reason) unit=\(.unit) phase=\(.phase) test_executed=\(.test_executed) next=\(.next_action) model_call=\(.model_call_allowed)"),
          (.skill_reference // [] | .[] | "  " + .),
          (if .dispatch != null then "  dispatch:", .dispatch else empty end),

@@ -4,7 +4,7 @@
 
 ## 계약을 세 절로 나누는 이유
 
-계약은 `.agent-work/feature-contract.json` 정본(canonical JSON) 하나다. 오케스트레이터는 `request.txt`(요구 원문, 불변)와 TOON 초안 `contract-draft.toon`(템플릿 `templates/feature-contract.toon`)만 쓰고, 러너가 시작 때 검사·수용한다. 사용자 결정은 append-only 원장 `decisions.jsonl` 의 USER_DECISION 이고, 러너가 물은 질문의 답은 `--record-decision` 으로 기록한다. 계약의 자연어 값은 Concise English, 원문 인용은 그대로다.
+계약은 `.agent-work/feature-contract.json` 정본(canonical JSON) 하나다. 오케스트레이터는 `request.txt`(요구 원문, 불변)와 TOON 초안 `contract-draft.toon`(템플릿 `templates/feature-contract.toon`)만 쓰고, 러너가 시작 때 검사·수용한다. 사용자 결정은 append-only 원장 `decisions.jsonl` 의 USER_DECISION 이고, 러너가 물은 질문의 답은 `--apply-decision`으로 적용하거나 `--record-decision`으로 기록한다. 계약의 자연어 값은 Concise English, 원문 인용은 그대로다.
 
 - `request`, `design` 절: 왜·무엇을 만드는지(요구 수준). SRC(원문)·REQ(해석·NON_GOAL 제외)·amendments(요구 변경), DES(목표·API/데이터 계약, 에러, 동시성, 불변식)·AC(수용 기준)
 - `implementation` 절(IMP·TST): 무엇을 코드로 바꾸는지를 material contract 수준으로 적는다. 변경·생성 파일과 그 연산(`changes`, 범위 projection 의 원천. 파일 삭제는 어느 역할도 할 수 없어 계약이 거부된다), 이름을 고정해야 하는 심볼과 시그니처, 입출력 의미, 호출 관계, 재사용할 기존 symbol, 제거·대체되는 기존 경로, 호출 순서(상태 변경 순서 포함), 테스트할 observable behavior, 완료 뒤 성립하는 구조. 신규 내부 메서드의 이름을 위임하는 기준은 [구현 계약 작성](../.claude/skills/feature/references/impl-docs.md)을 따른다.
@@ -43,7 +43,7 @@
 - 워커는 절이 있는 함수에서 열거된 결정점만 구현한다. 문서에 없는 결정점이 정말 필요하면 구현하지 않고 `UNDECIDED`로 돌려보낸다. 소스에 분기 ID 주석은 금지다.
 - 리뷰어는 계약 밖 결정점만 issue 로 낸다(`UNDECLARED_BEHAVIOR`: 절이 없는 함수라도 요구에 없는 외부 동작을 추가했으면 해당, `REDUNDANT_CONTROL_FLOW`: 같은 조건·결과의 반복이나 도달 불가 분기, `CONTRACT_VIOLATION`: 열거된 분기 누락). 정상 대응하는 분기는 출력에서 뺀다.
 - 검증자는 이미 합의된 동작이 절에서 빠졌는지만 본다. 새 예외 상황을 발굴해 추가하라고 요구하지 않는다.
-- 워커의 `UNDECIDED`는 `DOC_GAP`(제품 동작은 정해져 있는데 approach 에 그 분기만 빠짐)과 `USER_DECISION`(어느 계약에도 없는 제품 정책)으로 나뉘며, 둘 다 사용자 판단으로 간다(kind 는 진단 정보). 사용자 답은 `--record-decision` 으로 원장에, 동기화는 approach DEC(`resolved_gap_refs`)에 한다.
+- 워커가 보고한 `DOC_GAP` 중 이미 수용된 구현 계약의 정확한 인용은 선택을 요구하지 않는다. 러너가 같은 unit의 소유권과 전체 문구를 확인하고 체크포인트에 출처를 남긴다. 인용으로 계약·권한을 바꿀 수 없다. 나머지 미확정 항목과 `USER_DECISION`은 실제 답을 받아야 한다. 답 적용과 재개 조건은 [러너 절차](../.claude/skills/feature/references/exit-states-resume.md)에 있다.
 
 테스트는 계약의 TST 가 명시한 동작 계약을 검증하는 것만 쓴다. 작성 순서는 강제하지 않는다.
 
@@ -125,7 +125,7 @@
 - **합의 Round 2 (종결 검토)**: Round 1은 입장 조건을 만족하는 문제를 전부 낸다. Round 2부터는 직전 이슈의 해결 여부와 직전 수정이 만든 직접 회귀만 다룬다. 러너는 blocker의 `origin`(UNRESOLVED_PREVIOUS / REVISION_REGRESSION / NEWLY_EXPOSED_BY_REVISION)과 연계 필드(직전 이슈 id, 스냅샷 대비 실제 바뀐 문서)를 대조한다. "라운드당 N건" 같은 페이지네이션은 없다.
 - **ASK_USER 분리**: 문서 재작성으로 풀리지 않는 문제(허용 범위 밖 공용 컴포넌트 수정, 제품 정책 선택)는 디자이너를 거치지 않고 `user_question`, `options`를 그대로 사용자에게 전달한다.
 - **합의 에스컬레이션의 사용자 결정**: `ASK_USER`, `DEADLOCK`, `MAX_ROUNDS` 로 멈추면 합의 루프가 마지막 실제 리뷰(경로, 내용 해시, blocker 사본)와 발생 시점 지문을 `user-escalation-resume-<target>.json`(`WAITING_USER`)에 남긴다.
-  - 사용자가 그 리뷰의 모든 blocker 에 `link{kind:ESCALATION}` USER_DECISION 답(`--record-decision` 으로 기록한다. 선택·수용·기각 모두 같은 형식, 발생 뒤 append 한 줄만 인정, 빈 답·`<답>` 플레이스홀더·다른 scope·다른 key·그 blocker 와 다른 질문 문구 불가)을 달면(`ASK_USER` 는 선택을 그 단계 절에도 반영해야 한다. 절이 발생 시점과 같으면 수리되지 않는다) 재실행은 `USER_RESOLVED` 로 수리하고 같은 단계의 검증자·디자이너를 다시 부르지 않는다. 검증자가 사용자 결정을 다시 심판하지 않는다.
+  - 사용자가 그 리뷰의 모든 blocker 에 `link{kind:ESCALATION}` USER_DECISION 답(`--apply-decision` 또는 `--record-decision` 으로 기록한다. 선택·수용·기각 모두 같은 형식, 발생 뒤 append 한 줄만 인정, 빈 답·`<답>` 플레이스홀더·다른 scope·다른 key·그 blocker 와 다른 질문 문구 불가)을 달면(`ASK_USER` 는 선택을 그 단계 절에도 반영해야 한다. 절이 발생 시점과 같으면 수리되지 않는다) 재실행은 `USER_RESOLVED` 로 수리하고 같은 단계의 검증자·디자이너를 다시 부르지 않는다. 검증자가 사용자 결정을 다시 심판하지 않는다.
   - `USER_RESOLVED` 는 검증자 `PASS` 가 아니다: `consensus-<target>.json` 은 PASS 가 되지 않고 리뷰 JSON 의 BLOCK 도 그대로이며, 다음 단계의 게이트(design 수리 뒤 impl 합의, 코드 리뷰, verify)는 그대로 돈다.
   - 우회는 좁다. 대기 중 request 절, conventions, (impl) design 절, 범위(changes·units)·원장 기존 줄이 바뀌었거나 계약 버전이 달라졌으면, 또는 수리 뒤 계약·결정을 또 바꿨으면 체크포인트는 `SUPERSEDED` 가 되고 Round 1 부터 재합의한다.
   - impl 을 사용자 수리로 통과한 뒤 워커·리뷰어가 DOC_GAP 을 내면 기존 `doc-gap-resume.json` 경로가 그 수리를 밑바탕(`base_kind=USER_RESOLVED`)으로 이어받는다.
@@ -167,7 +167,7 @@
   - 디자이너의 ACCEPT/REJECT 사유는 검증자에게 전달되지 않으므로, 디자이너가 REJECT 한 이슈를 검증자가 독립적으로 다시 성립한다고 보면 DEADLOCK 으로 사용자에게 간다.
   - 디자이너는 blocker 의 구조화된 필드만 받고(`reviews/designer-input-*.json`) 세션은 stage 단위로 이어간다.
 - **설계 모호성**: 추측하지 않고 사용자에게 묻는다. 질문/답변은 원장 `decisions.jsonl` 에
-  USER_DECISION(`scope` design|impl, `question`, `answer`) 한 줄로 append 되어(러너가 물은 질문이면 `--record-decision` 이 질문 원문으로 만든다) 디자이너·수정자 처분(DISPOSITION, 러너가 붙인다)과 구분 추적된다.
+  USER_DECISION(`scope` design|impl, `question`, `answer`) 한 줄로 append 되어(러너가 물은 질문이면 답 기록 모듈이 질문 원문으로 만든다) 디자이너·수정자 처분(DISPOSITION, 러너가 붙인다)과 구분 추적된다.
   - scope 는 그 결정이 처음 영향을 주는 단계로 정한다(질문이 발생한 단계와 무관). 요구·외부 동작·design 절에 영향을 주면 어느 단계에서 나왔어도 `design`, 합의된 설계는 그대로이고 구현 수단(implementation, approach, units 절, 범위)에만 영향을 주면 `impl`.
   - 늦게 나온 제품 요구는 request.txt 를 고치지 않고 초안의 `request.amendments` 에 AMD 로 append 하고(원문 보존, 어느 옛 규칙을 어느 범위에서 대체하는지 명시) scope=design 결정으로 기록한다. 검증자는 이 두 근거가 함께 있을 때만, 그 범위에서만 뒤 요구를 기준으로 읽는다.
 - **사용자 결정의 의존성 범위**: design PASS 지문은 `scope=design` 결정만, impl PASS 지문은 `scope=design`+`scope=impl` 결정을 본다.

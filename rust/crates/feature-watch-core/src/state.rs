@@ -784,6 +784,7 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
                 stage.as_deref(),
                 reason.as_deref(),
                 stop,
+                &run_state["next_action"],
                 ledger_file,
             )? {
                 Some(wait) => {

@@ -12,7 +12,7 @@
 #   로더(scripts/lib/bootstrap.sh)가 먼저 source 되어 있고, 현재 디렉터리가 저장소 루트(WORK_DIR 상대 경로)다.
 #   함수: log, env_error(exit 1), stop_need_user(reason detail → exit 2), stop_need_docs(reason detail → exit 3)
 #   변수: SKILL_DIR, WORKER_SCHEMA, WORKER_RESULT, STAGE, 선택 RUN_TAG / TEST_LOG / REVIEW_FILE+GAP_CONTEXT+DOC_GAP_REVIEW(review-gap 호출)
-#   UNDECIDED(DOC_GAP·USER_DECISION 모두) 는 impl 재합의가 아니라 doc-gap-resume.json + NEED_USER(UNDECIDED) 다.
+#   UNDECIDED는 doc-gap-resume.json에 기록한다. 검증한 unit 계약 인용만 있으면 같은 unit으로 돌아가고 그 밖의 질문은 NEED_USER다.
 # =============================================================
 
 # ---------- 워커 호출 ----------
@@ -72,55 +72,7 @@ worker_native_input_fingerprint() { # [unit-dir]
 }
 
 # ---------- [Added] 해결된 unit 미결정의 재개 컨텍스트 (P0-3) ----------
-# unit 워커가 UNDECIDED 로 멈춘 뒤 사용자 답이 원장에 붙고 러너가 체크포인트를 WORKER_PENDING 으로 수리했을 때,
-# 같은 unit 의 다음 워커 턴에만 "원 질문·선택지·답(원문) + 그 gap key 를 가진 DEC id"를 ${GAP_CONTEXT} 로 넣는다(설계 4.11 [RESOLVED GAPS]). 연결은 key 로만 한다 —
-# doc-gap-resume.json 의 gaps[].key(<unit-id>#<n>[@m]) 와 원장 USER_DECISION 의 link.key, 정본 DEC 의 resolved_gap_refs. 다른 unit 의 gap 은 넣지 않는다.
-# DEC id 는 이 unit 의 closure(feature-contract closure 출력 local.json)에서 읽는다.
-# 정상 최초 호출(체크포인트 없음/다른 unit/미수리)에는 빈 문자열이다. 답이 없는 항목은 doc_gap_resolved_current 가 거르므로 여기 오지 않는다.
-# 부산물: unit-dir/resolved-gaps.json(이번 턴에 전달한 해결 항목 — RESOLVED_GAP_REPEATED 판정의 근거). 모델 호출 없음.
-unit_resolved_gaps_json() { # unit-id → JSON 배열([{key,tag,question,options,location,answer,decision,decs}]) 또는 빈 출력
-  local id="$1" tag answer rows='[]'
-  [ -f "$DOC_GAP_RESUME" ] || return 0
-  [ "$(doc_gap_next_step)" = WORKER_PENDING ] && [ "$(doc_gap_field '.origin')" = worker ] && [ "$(doc_gap_field '.unit_id')" = "$id" ] || return 0
-  if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then chain_recovery_open_worker_gap "$id" || return 0; fi
-  doc_gap_resolved_current || return 0
-  unit_contract_current "$id" || return 1
-  while IFS= read -r tag; do
-    answer="$(doc_gap_answer_line "$tag")"
-    [ -n "$answer" ] || return 0   # 일부만 해결된 상태는 해결로 추정하지 않는다(러너가 먼저 막지만 fail-closed)
-    rows="$(printf '%s' "$rows" | jq -c --arg tag "$tag" --argjson a "$answer" --slurpfile g "$DOC_GAP_RESUME" --slurpfile l "$UC_DIR/local.json" \
-      '. + [ ($g[0].gaps[] | select(.tag==$tag) | {key, tag, question, options, location, answer:$a.answer, decision:$a,
-              decs:[$l[0].records[] | select((.id | startswith("DEC-")) and ((.resolved_gap_refs // []) | index($tag)) != null) | .id]}) ]')"
-  done < <(jq -r --arg p "$id#" '.gaps[] | select(.key|startswith($p)) | .tag' "$DOC_GAP_RESUME")
-  [ "$(printf '%s' "$rows" | jq 'length')" -gt 0 ] || return 0
-  printf '%s' "$rows"
-}
-# RESOLVED_GAP_REPEATED 가드(unit-dir/resolved-gap-repeated.json): 활성이면 현재 작업 트리가 expected(반복 턴 이전 tree)와 같아야 통과(가드 비활성화).
-# 다르면 1 — 호출자가 모델 호출 없이 중단. 반복 턴의 변경은 이미 결정된 사항을 모른 채 만들어졌으므로 자동으로 이어 받지 않는다(자동 원복도 없음).
-require_resolved_gap_repeated_guard_resolved() { # unit-dir
-  local g="$1/resolved-gap-repeated.json" expected current
-  [ -f "$g" ] || return 0
-  jq -e '.active == true' "$g" >/dev/null 2>&1 || return 0
-  expected="$(jq -r '.expected' "$g")"
-  current="$(snapshot_worktree_tree)" || return 1
-  if [ "$current" != "$expected" ]; then
-    echo "[STOP] 직전 워커 턴($(jq -r '.label' "$g"))이 이미 결정된 미결정을 다시 반환했고 그 턴의 코드 변경이 남아 있음 — 기대: $expected / 현재: $current. 자동 복구하지 않음." >&2
-    return 1
-  fi
-  jq '.active = false' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
-}
-# 반복 판정: 해결 항목(resolved-gaps)과 이번 결과의 undecided 를 '질문 + 위치(location)' 완전 일치(공백 trim)로 대조한다 — 질문 문자열만 비교하면
-# 같은 문구가 다른 위치에서 새로 생긴 미결정을 오탐한다. 출력: 반복 항목 JSON 배열(없으면 []).
-resolved_gap_repeated_items() { # resolved-gaps-json result-path
-  jq -c --argjson rg "$1" '
-    def norm: (. // "") | gsub("^\\s+|\\s+$"; "");
-    [ .undecided[] | (.decision_needed|norm) as $q | (.location|norm) as $loc
-      | ($rg[] | select((.question|norm) == $q and (.location|norm) == $loc)) as $r
-      | {key:$r.key, tag:$r.tag, question:$r.question, location:$r.location, answer:$r.answer, returned:{location, decision_needed, options, kind}} ]' "$2"
-}
-unit_resolved_gap_context() { # resolved-gaps-json → 프롬프트 블록 텍스트(질문·선택지·답은 원장 USER_DECISION 원문 그대로)
-  printf '%s' "$1" | jq -r '.[] | "- [\(.key)] (\(.location)) user decision \(.decision.id) — question: \(.decision.question)\n  options: \((.decision.options // .options) | join(" | "))\n  answer: \(.decision.answer)\n  reflected in: \(if (.decs | length) > 0 then (.decs | join(", ")) + " — reread that DEC in [UNIT CONTRACT] and implement it as is" else "none (no DEC in this unit closure carries this gap key)" end)"'
-}
+source "$(dirname "${BASH_SOURCE[0]}")/lib/state/doc-gap/worker.sh" || return $?
 
 # ---------- [Added: GOAL-44] 워커 규칙 원문 위치 · 압축 관측 ----------
 # 짧은 재명시에 싣는 규칙 원문 경로(현재 worktree 기준) — 워커가 턴 도중 압축을 겪어도 기억 대신 디스크에서 다시 읽을 수 있게 한다.
@@ -834,18 +786,19 @@ $feature_contract
   log "워커${unit_id:+ (unit $unit_id)} status: $status / undecided: $n / delegated_choices: $(jq '.delegated_choices|length' "$result")"
   jq -r '.undecided[]? | "  [UNDECIDED] \(.location) [paths: \(.paths | join(", "))]: \(.decision_needed)"' "$result"
   if [ "$status" = UNDECIDED ]; then
-    # DOC_GAP 이든 USER_DECISION 이든 구현 시점에 워커가 정할 권한이 없는 solution-shape 선택이다 — 둘 다 사용자 판단으로 간다(kind 는 진단 정보).
-    # impl 재합의(검증자·디자이너)로 돌아가지 않는다: 체크포인트(doc-gap-resume.json, 이 호출 후 tree 포함)를 남기고 NEED_USER. 사용자가 답하면
-    # 같은 워커(unit 이면 그 unit 부터, review-gap 이면 같은 리뷰로)가 바로 다시 돈다. 이 unit 은 완료 처리하지 않는다.
+    # Record before routing. A resolved note still goes through the normal gap checks before the next turn.
     [ "$recovery_gap_published" = 1 ] ||
       doc_gap_record_worker "$result" "$unit_id" "${DOC_GAP_REVIEW:-}" "$after_tree" "$answered_gap_binding" || env_error "doc-gap-resume.json 기록 실패"
     # 이 턴이 빠른 검사 수정 턴(check-fix)이면 그 진행 기록을 사용자에게 돌아가기 전에 닫는다(러너가 정의한 함수 — 하네스 단독 실행에는 없다).
     # 닫지 않으면 사용자는 미결정을 받았는데 내부 상태는 '수정 턴 진행 중'으로 남는다. 이 지점은 게이트·결과 계약·세션 수용·체크포인트 기록이 모두 끝난 뒤다.
     ! declare -F check_fix_pending_close_undecided >/dev/null || check_fix_pending_close_undecided "$tag" "$result" "$after_tree"
+    if [ -n "$unit_id" ] && jq -e 'all(.gaps[]; .resolution.source == "APPROVED_CONTRACT")' "$DOC_GAP_RESUME" >/dev/null; then
+      log "unit $unit_id: 승인된 구현 근거 확인 — $(doc_gap_field '[.gaps[].resolution.ref] | join(", ")'). 사용자 결정·범위 변경 없이 doc-gap 검사로"
+      UNIT_GAP_READY=1
+      return 0
+    fi
     log "워커 미결정 항목 — 사용자 결정 필요:"; doc_gap_report
-    local gap_guide; gap_guide="$(doc_gap_scope_extension_hint)"; [ -n "$gap_guide" ] || gap_guide=" $(decision_record_guide DOC_GAP)"
-    local gap_site="${unit_id:+unit $unit_id}"
-    stop_need_user UNDECIDED "워커 (${gap_site:-$tag}) 의 undecided 항목을 사용자에게 질문 → 답을 --record-decision 으로 원장(decisions.jsonl)에 기록하고(명령과 입력은 이 안내 끝에 있다) → 그 결정을 담은 approach DEC 를 추가·수정해 resolved_gap_refs 에 그 key 를 넣은 초안(--contract-draft)을 수용 → 재실행(검증자·디자이너 없이 ${unit_id:+unit $unit_id 부터 }워커 재개). 단, 답이 구현 수단이 아니라 요구·외부 동작·설계 자체를 바꾸면 gap 답이 아니라 새 제품 요구다 — scope=design 결정과 request amendment·design 절 변경으로 기록한다(정상 design → impl 재합의, 이 gap 우회 경로 아님). 항목: $(doc_gap_field '[.gaps[] | "[\(.key)] \(.question) (options: \(.options|join(" | ")); tag: \(.tag))"] | join(" ; ")').$gap_guide"
+    stop_need_user UNDECIDED "워커 (${unit_id:-$tag}) 미결정. $(doc_gap_wait_detail)"
   fi
 }
 

@@ -30,7 +30,7 @@
 - `.agent-work/request.txt` — 사용자 요구 원문. 오케스트레이터가 최초 1회 쓴다. 이후 불변이다(바꾸면 `REQUEST_SOURCE_CHANGED`).
 - `.agent-work/contract-draft.toon` — 오케스트레이터가 쓰는 계약 초안(TOON). 형식·필드는 `<skill_dir>/templates/feature-contract.toon`(예시가 든 템플릿 — 그대로 내면 `ID_FEATURE_MISMATCH` 로 거부된다)을 따른다. 새 피처의 초안은 `schema_version: 2` 다(규칙: `references/pipeline-contracts.md` 의 "계약 문서 버전"). 러너가 다음 실행 시작 때 검사·수용해 정본으로 만든다. 거부되면 `CONTRACT_DRAFT_INVALID` 와 `contract-draft.rejection.json` 진단이 나오고 초안은 그대로 남는다.
 - `.agent-work/feature-contract.json` — 정본(canonical JSON). 러너만 쓴다. 고치려면 `feature-run.sh --feature <id> --contract-draft` 로 초안(+ 기준 sha `contract-draft.base`)을 받아 고친 뒤 재실행한다. 직접 고치면 `CONTRACT_TAMPERED`.
-- `.agent-work/decisions.jsonl` — 사용자 결정 원장(append-only). 러너가 멈추며 물은 질문의 답은 `--record-decision` 으로 기록하고(`references/exit-states-resume.md` 의 "사용자 답 기록"), 러너에 질문이 없는 결정(이 단계의 질문·요구 변경)만 오케스트레이터가 USER_DECISION 줄로 직접 append 한다. DISPOSITION 줄(디자이너·수정자 처분)은 러너가 붙인다. 기존 줄을 바꾸면 `DECISION_JOURNAL_TAMPERED`.
+- `.agent-work/decisions.jsonl` — 사용자 결정 원장(append-only). 러너가 멈추며 물은 질문의 답은 `--apply-decision` 또는 `--record-decision`으로 기록하고(`references/exit-states-resume.md` 의 "사용자 답 기록"), 러너에 질문이 없는 결정(이 단계의 질문·요구 변경)만 오케스트레이터가 USER_DECISION 줄로 직접 append 한다. DISPOSITION 줄(디자이너·수정자 처분)은 러너가 붙인다. 기존 줄을 바꾸면 `DECISION_JOURNAL_TAMPERED`.
 - 계약의 자연어 값(statement·contract·behavior 등)은 Concise English 로 쓴다. 사용자 원문(`verbatim`)·결정 질문/답·코드 인용은 원문 그대로 둔다.
 
 ## Phase 0 — 초기화 + 계약 작성 (오케스트레이터)

@@ -117,6 +117,7 @@ waiter_alive() { # rec
   proc_alive "$(cat "$d/pid" 2>/dev/null)" "$(cat "$d/lstart" 2>/dev/null)"
 }
 wait_hint() { # rec request-state origin generation
+  local LC_ALL=C  # Bash 3.2 %q must escape non-ASCII paths byte-for-byte.
   case "$2" in DISPATCHING|DISPATCHED|RESULT_READY) ;; *) return 0;; esac
   [ -n "$3" ] && ! waiter_alive "$1" || return 0
   # 공용 런타임 프로젝트의 훅 파일은 인자를 넘기지 않는 위임 파일이다 — 후속 대기는 관리 명령이 결속 버전을 검증한 뒤 그 버전의 훅으로 기다린다
@@ -177,7 +178,8 @@ cmd_start() {
      && case "$(rec_get "$rec" '.phase')" in WAIT_NATIVE|RESUMING) true;; *) false;; esac; then reuse=1; fi
   if [ -n "$reuse" ]; then
     IFS=$'\x1f' read -r skip r_gen skip skip skip contract skip r_budget r_wait r_lock r_resume skip <<< "$(wake_record_read "$rec")"
-    local recover="요청·감시자는 그대로다. 새 예산으로 다시 감시하려면 bash $(printf '%q' "$SELF") cancel --dir $(printf '%q' "$dir") $rid 로 이 세대를 멈춘 뒤(재개 러너가 떠 있지 않을 때) 같은 feature-run 명령을 실행한다"
+    local recover
+    recover="요청·감시자는 그대로다. 새 예산으로 다시 감시하려면 bash $(LC_ALL=C; printf '%q' "$SELF") cancel --dir $(LC_ALL=C; printf '%q' "$dir") $rid 로 이 세대를 멈춘 뒤(재개 러너가 떠 있지 않을 때) 같은 feature-run 명령을 실행한다"
     case "$contract" in
       v2) budget="$r_budget"; budget_text="세대 $r_gen 의 기록: 워커 $r_wait + 락 $r_lock + 재개 결과 $r_resume + 여유 $WAKE_MARGIN_SEC = $budget"
         [ "$r_wait/$r_lock/$r_resume" = "$WAIT_MAX/$LOCK_WAIT/$RESUME_WAIT" ] \

@@ -87,7 +87,7 @@ chain_recovery_status() { # read-only, also used by --contract-impact
     status=WAITING_USER
     next="$(doc_gap_field '.unit_id')" || return 1
     action=answer command=""
-    condition="대기 중인 질문의 답을 --record-decision 으로 기록하고 계약에 반영해야 합니다."
+    condition="현재 이벤트의 실제 답을 --apply-decision으로 반영합니다. 부분 기록에는 --record-decision을 사용합니다."
     if file="$(chain_recovery_newest "$dir/results/$next"/verdict.json "$dir/results/$next"/*/verdict.json)"; then verdict="$(jq -c . "$file")" || return 1; fi
   elif ! chain_recovery_gap_permitted && next="$(chain_recovery_gap_undeliverable)"; then
     chain_recovery_status_guard "$next" initial 1 GAP_BINDING_MISMATCH "승인된 답을 원래 워커 대화에 보낼 근거를 복원한 뒤 실행합니다." "$DOC_GAP_RESUME"

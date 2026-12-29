@@ -179,14 +179,14 @@ case "$(user_escalation_step "$TARGET")" in
       esc_reason="$(user_escalation_field "$TARGET" '.reason')"
       esc_unanswered="$(user_escalation_unanswered "$TARGET" | paste -sd, -)"
       if [ -n "$esc_unanswered" ]; then
-        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답 없는 blocker: $esc_unanswered. 모델 호출 없음. 답은 아래 안내 끝의 --record-decision 명령과 입력으로 기록한다(발생 뒤 원장에 기록된 실제 답만 인정한다 — '<답>' 같은 플레이스홀더 불가):" >&2
+        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답 없는 blocker: $esc_unanswered. 모델 호출 없음. 실제 답은 러너의 --apply-decision으로 적용한다. 부분 기록은 --record-decision을 사용한다." >&2
         user_escalation_report "$TARGET" >&2
         jq -n --arg t "$TARGET" --arg s "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg r "$(user_escalation_field "$TARGET" '.review')" --arg u "$esc_unanswered" \
           '{phase:$t, status:$s, issues:$i, review:$r, unanswered:$u}' > "$WORK_DIR/state.json"
         exit 2
       fi
       if ! user_escalation_docs_synced "$TARGET"; then
-        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 모든 blocker 에 답은 있지만 $TARGET 단계 계약 절이 발생 시점과 같다. ASK_USER 의 선택을 계약 초안으로 반영한 뒤 재실행(러너·디자이너가 대신 쓰지 않는다). 모델 호출 없음." >&2
+        echo "[STOP] 사용자 결정 대기 중($esc_reason) — 답은 모두 기록됐지만 $TARGET 단계 계약이 그대로다. 같은 답을 다시 묻지 않는다. 단일 레코드는 러너의 APPLY_RECORDED로 반영한다. 모델 호출 없음." >&2
         jq -n --arg t "$TARGET" --arg s "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg r "$(user_escalation_field "$TARGET" '.review')" \
           '{phase:$t, status:$s, issues:$i, review:$r, unanswered:"", docs_unsynced:true}' > "$WORK_DIR/state.json"
         exit 2

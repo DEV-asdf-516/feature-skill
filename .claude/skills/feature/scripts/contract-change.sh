@@ -49,7 +49,7 @@ contract_change_answer_ctx() { # → {gap, escalation:{design, impl}}
     WAITING_USER|WORKER_PENDING|REVIEW_PENDING)
       [ "$step" = WAITING_USER ] || ! doc_gap_resolved_current || fixed=true
       gap="$(jq -c --arg s "$step" --argjson f "$fixed" '{step:$s, event_id:(.event_id // null), journal_lines:((.journal_lines // 0) | tonumber), unit:(.unit_id // ""), fixed_current:$f,
-        items:[.gaps[] | {key, link_kind:(.link_kind // "WORKER_GAP")}]}' "$DOC_GAP_RESUME" 2>/dev/null)" || gap=null;;
+        items:[.gaps[] | select(.resolution == null) | {key, link_kind:(.link_kind // "WORKER_GAP")}]}' "$DOC_GAP_RESUME" 2>/dev/null)" || gap=null;;
   esac
   for t in design impl; do
     e=null

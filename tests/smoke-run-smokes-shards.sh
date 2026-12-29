@@ -117,6 +117,13 @@ run_case SMOKE_LOCK_WAIT_TICKS=3
 [ "$RC" = 125 ] && grep -q '^MISSING tests/smoke-lk.sh$' <<< "$OUT" && grep -q '^  · PASS tests/smoke-lk.sh@A ' <<< "$OUT" && grep -q 'MISSING 1$' <<< "$OUT" \
   && ok "23: 묶음은 통과했어도 파일 집계 줄이 없으면 MISSING·exit 125" || fail "23: 집계 누락 — exit $RC — $OUT"
 
+# 24와 33은 A를 먼저 시작한 뒤 다른 파일이 끝나야 B가 시작되는 조건이 필요하다.
+# 모의 기록의 합은 두 파일 한도보다 작게 둔다. 실행 시간과 한도 판정은 실제 구간으로 한다.
+interleave_shards() { # split-file other-file
+  mkdir -p "$CASE/.agent-work"
+  printf '%s\t%s\tPASS\n' "tests/$1@A" 3 "tests/$2" 2 "tests/$1@B" 1 > "$CASE/.agent-work/smoke-timings.tsv"
+}
+
 # ---- 24. 구간 잠금 경합 — 순서를 A → 다른 파일(2초) → B 로 정하고(-j 2), A 는 구간 잠금을 6초 쥐었다가 푼 뒤 3초 더 돈다.
 #      B 는 잠금을 기다린 뒤 잠금 안에서 잰 시각으로 한도를 받아야 한다 — 기다리는 동안 A 가 쓴 6초를 뺀다.
 #      A 가 잠금을 풀고도 도는 중이어야 B 가 A 의 구간을 읽는 시각까지로 세므로 잠금 밖 시각(A 의 2초만 빼 18 안팎)과 갈린다
@@ -125,7 +132,7 @@ shard_smoke smoke-ct.sh 'A | B' 'iv="$(dirname "$(dirname "$SMOKE_CASE_LOG")")/s
 if smoke_case A; then mkdir "$iv.lock" || exit 1; sleep 6; rmdir "$iv.lock"; sleep 3; smoke_case_done A; fi
 if smoke_case B; then smoke_case_done B; fi'
 smoke smoke-q2.sh 'sleep 2'
-mkdir -p "$CASE/.agent-work"; printf 'tests/smoke-ct.sh@A\t30\tPASS\ntests/smoke-q2.sh\t20\tPASS\ntests/smoke-ct.sh@B\t10\tPASS\n' > "$CASE/.agent-work/smoke-timings.tsv"
+interleave_shards smoke-ct.sh smoke-q2.sh
 (cd "$CASE" && SMOKE_TIMEOUT_SEC=20 bash tests/run-smokes.sh -j 2 > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
 b_limit="$(jq -r '.jobs[] | select(.id == "tests/smoke-ct.sh@B") | .limit_sec' "$(logs_of)/run.json" 2>/dev/null)"
 [ "$RC" = 0 ] && awk -v l="$b_limit" 'BEGIN { exit !(l ~ /^[0-9]+(\.[0-9]+)?$/ && l + 0 <= 16) }' \
@@ -321,12 +328,12 @@ shard_smoke smoke-cs.sh 'A | B' 'for c in A B; do if smoke_case $c; then touch "
 # ---- 33. 종료 경합 — 묶음 B 가 잠금 안에서 시작 시각을 잰 뒤 구간 목록(ls)이 4초 늦어지고, 그사이 A 가 끝을 적는다(A 의 끝 > B 의 시작).
 #      B 는 A 의 구간을 자기 시작 시각에서 잘라 세야 한다: 한도 8초, B 의 남은 한도 = 8 − (B 시작 − A 시작), 구간 합집합이 한도 안이니 exit 0.
 #      순서는 A → 다른 파일 → B(-j 2): 다른 파일은 A 의 스모크가 뜬 표식(slow)을 기다렸다 끝나므로 B 는 A 가 시작을 적은 뒤에 뜬다
-new_case shard-endrace; mkdir -p "$CASE/fakebin" "$CASE/.agent-work"
+new_case shard-endrace; mkdir -p "$CASE/fakebin"
 printf '#!/bin/sh\nif [ -e %q ]; then case "$*" in *smoke-er.sh.iv) %q 4;; esac; fi\nexec /bin/ls "$@"\n' "$CASE/pids/slow" "$REAL_SLEEP" > "$CASE/fakebin/ls"; chmod +x "$CASE/fakebin/ls"
 shard_smoke smoke-er.sh 'A | B' 'if smoke_case A; then touch "$PIDS/slow"; sleep 3; smoke_case_done A; fi
 if smoke_case B; then sleep 2.2; smoke_case_done B; fi'
 smoke smoke-ex.sh 'n=0; while [ ! -e "$PIDS/slow" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done'
-printf 'tests/smoke-er.sh@A\t30\tPASS\ntests/smoke-ex.sh\t20\tPASS\ntests/smoke-er.sh@B\t10\tPASS\n' > "$CASE/.agent-work/smoke-timings.tsv"
+interleave_shards smoke-er.sh smoke-ex.sh
 (cd "$CASE" && PATH="$CASE/fakebin:$PATH" SMOKE_TIMEOUT_SEC=8 bash tests/run-smokes.sh -j 2 > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
 c33="$(jq -r '[.jobs[] | select(.id == "tests/smoke-er.sh@A")][0] as $a | [.jobs[] | select(.id == "tests/smoke-er.sh@B")][0] as $b
   | "\($a.end > $b.start) \((($b.limit_sec - (8 - ($b.start - $a.start))) | fabs) < 0.002) B 한도 \($b.limit_sec)s"' "$(logs_of)/run.json" 2>&1)"

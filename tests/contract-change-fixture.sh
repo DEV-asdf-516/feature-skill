@@ -105,7 +105,7 @@ put() { fc encode "$1" > "$AW/contract-draft.toon" || fail "초안 encode 실패
 expect() { # 이름 기대-exit 기대-reason [옵션…]
   local name="$1" want="$2" why="$3" rc; shift 3
   rc="$(run "$@")"
-  [ "$rc" = "$want" ] && { [ "$why" = - ] || [ "$(reason)" = "$why" ]; } || { tail -25 "$TMP/run.log" >&2; fail "$name: exit $want·$why 기대, 실제 ${rc}·$(reason)"; }
+  [ "$rc" = "$want" ] && { [ "$why" = - ] || [ "$(reason)" = "$why" ]; } || { tail -25 "$TMP/run.log" >&2; fail "$name: exit ${want}·${why} 기대, 실제 ${rc}·$(reason)"; }
 }
 # 권위 상태 지문: 정본·state·원장·체크포인트·unit 기록·lock·요청·작업 트리
 auth_sum() {

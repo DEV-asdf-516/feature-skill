@@ -9,7 +9,7 @@
 # =============================================================
 # 구현 후 DOC_GAP 재개 체크포인트 — $WORK_DIR/doc-gap-resume.json
 #   impl consensus 는 최초 워커 진입 전의 사전 게이트다. 그 뒤 워커(unit)·리뷰어·review-gap 워커가 발견한 DOC_GAP/USER_DECISION 은
-#   impl 재합의로 돌아가지 않고 사용자에게 직접 간다: NEED_USER → 오케스트레이터가 원장(decisions.jsonl)에 USER_DECISION 을 붙이고 정본 DEC 에 반영(초안 수용) → 검증자·디자이너 없이 워커 → 리뷰.
+#   unit의 확정된 계약 원문은 구현 메모로 전달한다. 나머지 질문은 사용자 답과 정본 DEC를 확인한 뒤 검증자·디자이너 없이 워커 → 리뷰로 간다.
 #   사용자 결정이 그 gap 의 최종 결정이며 validator PASS 와는 다른 provenance 다 — consensus-impl.json 을 위조하거나 PASS 지문을 덮어쓰지 않는다.
 #   대신 이 파일이 "이미 PASS 한 impl 계약(base_consensus_review) + 사용자가 답한 gap + 동기화된 DEC" 의 지문(resolved_impl_fingerprint)을 들고,
 #   러너는 consensus_pass_current impl 이 stale 이어도 그 지문이 현재 입력과 같으면 impl 단계로 되돌리지 않는다(impl_docs_accepted).
@@ -39,13 +39,14 @@ _doc_gap_journal_prefix_ok() {
   local n; n="$(doc_gap_field '.journal_lines')"
   [ "$(contract_journal_lines)" -ge "$n" ] && [ "$(_doc_gap_journal_prefix_sha "$n")" = "$(doc_gap_field '.journal_prefix_sha256')" ]
 }
-# gap 기록 때의 정본 스냅샷 대비 현재 정본의 동기화 판정(design 4.11) → {synced, violations[{rule: DOC_GAP_SCOPE_EXCEEDED|DOC_GAP_UNSYNCED, …}]}
-_doc_gap_sync_json() { contract_gap_sync "$(doc_gap_field '.contract_base')" "$(doc_gap_field '[.gaps[].key] | join(",")')"; }
+source "$(dirname "${BASH_SOURCE[0]}")/doc-gap/evidence.sh" || return $?
+
 # 해결 범위 검사: 정본 변경이 전부 현재 gap key 를 가진 DEC 의 추가·수정이고(그 밖의 절·삭제는 범위 밖), 원장은 기록 시점 내용을 prefix 로 유지(append-only). 0 = OK, 1 = 범위 밖 변경.
 #   승계된 확장 기록의 사슬이 끊겼으면(_doc_gap_ext_chain_ok) 어느 경우든 범위 밖이다.
 doc_gap_resolution_scope_ok() {
   _doc_gap_ext_chain_ok || return 1
   _doc_gap_journal_prefix_ok || return 1
+  doc_gap_evidence_valid || return 1
   _doc_gap_sync_json | jq -e 'all(.violations[]; .rule != "DOC_GAP_SCOPE_EXCEEDED")' >/dev/null
 }
 # key 유일화: 리뷰어 issue id(R-01 …)는 리뷰마다, 워커 미결정 번호(#1 …)는 호출마다 다시 1 부터라 서로 다른 gap 이 같은 key 를 가질 수 있다.
@@ -84,6 +85,7 @@ _doc_gap_carry_prior() {
     . as $c | [(.prior_gaps // [])[], (.gaps[] | ({key, tag, issue, link_kind, question, options, refs, location, impact,
       origin:$c.origin, review:$c.review, review_sha256:$rsha, attempt:$c.attempt, round:$c.round, unit_id:$c.unit_id, result:$c.result,
       answer:($ans[.tag] // ""), resolved_impl_fingerprint:$c.resolved_impl_fingerprint, resolved_at:$c.updated_at}
+      + (if .resolution then {kind,basis_ref,resolution} else {} end)
       + (if (.paths|type)=="array" then {paths} else {} end)))]' "$DOC_GAP_RESUME"   # paths 는 기록에 있을 때만 넘긴다 — 없던 기록에 사후로 만들어 넣지 않는다
 }
 # 앞선 해결(prior_gaps) 가운데 지금도 연결이 확인되는 것의 tag → JSON 배열. 하나라도 어긋난 항목은 조용히 빠진다(그 해결로는 계약 변경을 덮지 않는다 — fail closed).
@@ -157,6 +159,10 @@ _doc_gap_write() { # gaps-json origin review attempt round unit_id result source
       resolved_impl_fingerprint:"", recorded_at:$now, updated_at:$now}
      + (if ($pext | length) > 0 then {prior_scope_extensions:$pext} else {} end)
      + (if $recovery_answer!="" then {recovery_answer:$recovery_answer} else {} end)' > "$DOC_GAP_RESUME.tmp" || return 1
+  if [ "$2" = worker ] && [ -n "$6" ] && jq -e 'any(.gaps[]; (.basis_ref // "") != "")' "$DOC_GAP_RESUME.tmp" >/dev/null; then
+    doc_gap_evidence_notes "$CONTRACT_FILE" "$DOC_GAP_RESUME.tmp" > "$DOC_GAP_RESUME.notes.tmp" &&
+      mv "$DOC_GAP_RESUME.notes.tmp" "$DOC_GAP_RESUME.tmp" || return 1
+  fi
   if [ "$recovery_publish" = 1 ]; then
     chain_recovery_gap_publish_prepare "$6" "$7" "$8" "${10:-}" &&
       chain_recovery_gap_publish_finish
@@ -175,14 +181,14 @@ doc_gap_record_review() { # review attempt round source_tree
     paths:([.code_refs[] | code_ref_path | select(plain_file_path)] | unique)} | if (.paths|length) == 0 then del(.paths) else . end]' "$1")"
   _doc_gap_write "$gaps" review "$1" "$2" "$3" "" "" "$4"
 }
-# 워커 undecided(DOC_GAP·USER_DECISION 모두 — 구현 시점의 solution-shape 선택은 둘 다 사용자 판단) → 체크포인트(WAITING_USER).
+# 워커 undecided → 체크포인트. kind와 명시적인 근거를 보존한다. 옛 결과의 근거는 추정하지 않는다.
 # unit 호출이면 unit_id, review-gap 워커면 review 경로를 남겨 재개 시 같은 워커를 다시 부른다. key 는 <unit|review-gap>#<n>(스키마에 id 없음).
 # 호출자(run_worker)가 worker_result_valid + worker_undecided_path_violations 로 paths 계약을 확인한 결과만 넘긴다.
 doc_gap_record_worker() { # result unit_id review source_tree [recovery answer] [accept proof]
   local gaps prefix="${2:-review-gap}"
   gaps="$(jq -c --arg p "$prefix" '[.undecided | to_entries[] | ($p + "#" + ((.key + 1)|tostring)) as $k
     | {key:$k, tag:$k, issue:$k, link_kind:"WORKER_GAP", question:.value.decision_needed, options:.value.options, refs:[.value.location], impact:.value.kind,
-       location:.value.location, paths:.value.paths}]' "$1")"   # location = 워커가 적은 원문(표시용), paths = 구조화된 경로(연결 판정용)
+       kind:.value.kind, basis_ref:(.value.basis_ref // ""), location:.value.location, paths:.value.paths}]' "$1")"
   _doc_gap_write "$gaps" worker "$3" 0 0 "$2" "$1" "$4" "${5:-}" "${6:-}"
 }
 # ---------- gap ↔ 파일 경로 (unit 연결 판정의 유일한 입력) ----------
@@ -279,7 +285,7 @@ doc_gap_answer_line() { # gap key
 }
 doc_gap_unanswered() { # → 답 없는 gap 의 tag, 한 줄 하나
   local tag
-  while IFS= read -r tag; do [ -n "$(doc_gap_answer_line "$tag")" ] || printf '%s\n' "$tag"; done < <(doc_gap_field '.gaps[].tag')
+  while IFS= read -r tag; do [ -n "$(doc_gap_answer_line "$tag")" ] || printf '%s\n' "$tag"; done < <(doc_gap_field '.gaps[] | select(.resolution == null) | .tag')
 }
 # 모든 gap key 가 기록 뒤 추가·수정된 DEC 의 resolved_gap_refs 에 덮였는가(범위 밖 변경은 doc_gap_resolution_scope_ok 가 따로 본다)
 doc_gap_approach_synced() { _doc_gap_sync_json | jq -e 'all(.violations[]; .rule != "DOC_GAP_UNSYNCED")' >/dev/null; }
@@ -435,7 +441,7 @@ impl_docs_accepted() { consensus_stage_accepted impl || doc_gap_resolved_current
 doc_gap_report() {
   local open
   open="$(doc_gap_unanswered | jq -Rsc 'split("\n") | map(select(length > 0))')" || return 1
-  jq -r --argjson open "$open" '.gaps[] | .key as $id | select($open | index($id)) | "  [\(.key)] \(.question)\n      선택지: \(.options | join(" | "))\n      근거·코드: \(.refs | join(", "))\n      영향: \(.impact)\n      정본 반영: 그 결정을 담은 approach DEC 를 추가·수정하고 resolved_gap_refs 에 \(.key) 를 넣은 초안(--contract-draft)"' "$DOC_GAP_RESUME"
+  jq -r --argjson open "$open" '.gaps[] | .key as $id | select($open | index($id)) | "  [\(.key)] \(.question)\n      선택지: \(.options | join(" | "))\n      근거·코드: \(.refs | join(", "))\n      영향: \(.impact)\n      단일 레코드의 DEC와 참조는 --apply-decision이 반영한다"' "$DOC_GAP_RESUME"
   printf '  %s\n' "$(decision_record_guide DOC_GAP)"
 }
 # Keep the final stop detail on the same unanswered set as the readable report.
@@ -444,6 +450,17 @@ doc_gap_open_detail() {
   open="$(printf '%s\n' "$1" | jq -Rsc 'split("\n") | map(select(length > 0))')" || return 1
   jq -r --argjson open "$open" '[.gaps[] | .tag as $tag | select($open | index($tag)) |
     "[\(.key)] \(.question) (options: \(.options|join(" | ")); link: \(.link_kind) \(.key))"] | join(" ; ")' "$DOC_GAP_RESUME"
+}
+doc_gap_wait_detail() {
+  local keys guide fixes=""
+  keys="$(doc_gap_unanswered)" || return 1
+  guide="$(doc_gap_scope_extension_hint)" || return 1
+  [ -n "$guide" ] || guide=" $(decision_record_guide DOC_GAP)"
+  if [ "$(doc_gap_field .origin)" = review ]; then
+    fixes="$(jq -r '[.issues[] | select(.action=="FIX_CODE") | .id] | join(",")' "$(doc_gap_field .review)")" || return 1
+  fi
+  printf '답 없는 gap: %s. %s%s.%s' "$(printf '%s' "$keys" | paste -sd, -)" "$(doc_gap_open_detail "$keys")" \
+    "${fixes:+. 같은 리뷰의 FIX_CODE $fixes 도 review-gap 워커가 처리한다}" "$guide"
 }
 # review-gap 워커 프롬프트 블록: pending gap + 원장의 사용자 결정(질문·선택지·답 원문).
 doc_gap_prompt_block() {

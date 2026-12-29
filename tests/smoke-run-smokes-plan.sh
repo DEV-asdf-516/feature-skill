@@ -114,6 +114,20 @@ fake_tool() { # name script-body — fakebin 에 둔다(PATH 앞에 붙여 실�
 run_fake() { # env-assignments... — fakebin 을 PATH 앞에 두고 -j 1 로 실행. 결과: RC, OUT
   (cd "$CASE" && env PATH="$CASE/fakebin:$PATH" SMOKE_PROGRESS_SEC=0 "$@" bash tests/run-smokes.sh -j 1 > out.txt 2>&1); RC=$?; OUT="$(cat "$CASE/out.txt")"
 }
+# 36b. 같은 파일의 묶음이 흩어져 파일 한도를 직렬로 쓰지 않게 한다. 작업·한도는 유지한다.
+new_case shared_budget_order
+shard_smoke smoke-group.sh 'A | B' "$PASS_BODY"
+smoke smoke-other.sh "$PASS_BODY"
+mkdir -p "$CASE/.agent-work"
+printf '%s\t%s\tPASS\n' tests/smoke-group.sh@A 20 tests/smoke-group.sh@B 90 tests/smoke-other.sh 60 > "$CASE/.agent-work/smoke-timings.tsv"
+ordered_jobs() {
+  SMOKE_TIMEOUT_SEC="$1" bash "$CASE/tests/run-smokes.sh" --plan -j "$2" | sed -n 's/^  작업 tests\/smoke-//p' | paste -sd, -
+}
+[ "$(ordered_jobs 100 2)" = "group.sh@B,group.sh@A,other.sh" ] &&
+  [ "$(ordered_jobs 120 2)" = "group.sh@B,other.sh,group.sh@A" ] &&
+  [ "$(ordered_jobs 100 1)" = "group.sh@B,other.sh,group.sh@A" ] &&
+  ok "36b: 파일 한도에 닿을 때만 같은 파일의 묶음을 모음" || fail "36b: 예상 시간과 파일 한도에 따른 순서 오류"
+
 # ---- 36. 작업 집합은 실행 순서를 정하기 전에 확정한다 — 순서 정렬(sort -k1,1nr)이 첫 줄만 내고 실패하거나(exit 2) 실패 없이 줄을 빠뜨려도(exit 0)
 #      알리고 계획 순서로 둘 다 돈다(A 통과·B 실패 → exit 1). 누락 대조도 작업 집합 기준이라 줄어든 순서 목록이 B 를 감추지 못한다
 for mode in fail drop; do

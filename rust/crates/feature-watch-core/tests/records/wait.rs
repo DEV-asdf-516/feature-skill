@@ -144,6 +144,19 @@ fn a_review_escalation_with_an_issue_the_runner_reads_as_corrupt_never_asks() {
     let state = observe(&dir).unwrap();
     assert_eq!((state.category, state.attention), ("ANSWER_NEEDED", true));
     assert_eq!(state.wait_identity.as_deref(), Some("e1"));
+    let run_path = dir.join("run-state.json");
+    let mut run: Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+    run["next_action"] = json!({"version":1,"event_id":"previous","code":"USER_PAUSED"});
+    write(&run_path, &run);
+    assert_eq!(shown(&dir).0, "ANSWER_NEEDED");
+    run["next_action"]["event_id"] = json!("e1");
+    write(&run_path, &run);
+    assert_eq!(
+        shown(&dir),
+        ("DOCS_WAIT", "리뷰 보류 중".to_string(), false)
+    );
+    run["next_action"] = Value::Null;
+    write(&run_path, &run);
     // review-resolution.sh review_escalation_step's issue condition.
     let mut broken = vec![json!(null), json!("R-1")];
     for key in [
@@ -370,6 +383,46 @@ fn a_wait_record_or_ledger_that_cannot_be_read_is_unreadable_and_never_asks() {
             "{rejected}"
         );
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_matching_approved_notes_are_excluded_from_a_mixed_wait() {
+    let dir = scratch("mixed-gap");
+    run_state(
+        &dir,
+        &[(
+            "worker",
+            "NEED_USER",
+            Some("UNDECIDED"),
+            "2026-12-17 10:00:05",
+        )],
+    );
+    let path = dir.join("run-state.json");
+    let mut run: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    run["next_action"] = json!({"version":1,"code":"ANSWER_ONCE","event_id":"gap-1",
+        "approved_notes":[{"key":"02-drop#1","ref":"IMP-002.behavior"}]});
+    write(&path, &run);
+    let ck = dir.join("doc-gap-resume.json");
+    let mut record = json!({"version":2,"event_id":"gap-1","origin":"worker","next_step":"WAITING_USER",
+        "journal_lines":0,"recorded_at":"2026-12-17T10:00:00+0900","gaps":[
+            {"tag":"02-drop#1","kind":"DOC_GAP","question":"Keep the limit.","options":[],"link_kind":"WORKER_GAP",
+             "basis_ref":"IMP-002.behavior","resolution":{"source":"APPROVED_CONTRACT","ref":"IMP-002.behavior","text":"Keep the limit."}},
+            {"tag":"02-drop#2","kind":"USER_DECISION"}]});
+    write(&ck, &record);
+    assert_eq!(shown(&dir).0, "ANSWER_NEEDED");
+    let reply = json!({"type":"USER_DECISION","id":"UD-001","scope":"impl",
+        "link":{"kind":"WORKER_GAP","key":"02-drop#2"},"question":"Which?","answer":"A",
+        "source":{"kind":"USER_MESSAGE"},"recorded_at":"2026-12-17T10:00:30+0900"});
+    fs::write(dir.join("decisions.jsonl"), format!("{reply}\n")).unwrap();
+    assert_eq!(shown(&dir).0, "DOCS_WAIT");
+    record["event_id"] = json!("gap-2");
+    write(&ck, &record);
+    assert_eq!(observe(&dir).unwrap_err(), "WAIT_RECORD_UNREADABLE");
+    record["event_id"] = json!("gap-1");
+    record["gaps"][0]["kind"] = json!("USER_DECISION");
+    write(&ck, &record);
+    assert_eq!(observe(&dir).unwrap_err(), "WAIT_RECORD_UNREADABLE");
     fs::remove_dir_all(dir).unwrap();
 }
 

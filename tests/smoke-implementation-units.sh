@@ -589,6 +589,11 @@ jq '.model="other-model"' "$TMP/journal.keep" > .agent-work/worker-session.json
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] || { tail -20 "$TMP/run.log"; fail "V: exit 2/WORKER_SESSION_MISMATCH 기대, 실제 $rc/$(reason)"; }
 grep -q '^worker \|^test-' "$MOCK_LOG" && fail "V: 전제 불일치인데 워커/테스트가 호출됨: $(paste -sd'|' "$MOCK_LOG")"
+jq -e '.next_action.code=="RESTORE_SESSION" and .next_action.command==null' .agent-work/last-result.json >/dev/null || fail "V: 세션 불일치에 명령을 제시함"
+rc="$(run_runner)"
+[ "$rc" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && [ ! -s "$MOCK_LOG" ] &&
+  jq -e '.next_action.code=="NO_PROGRESS" and .next_action.command==null' .agent-work/last-result.json >/dev/null &&
+  ! grep -q '시작 stage:' "$TMP/run.log" || { tail -12 "$TMP/run.log"; fail "V: 같은 세션 오류로 단계를 다시 시작함"; }
 cp "$TMP/journal.keep" .agent-work/worker-session.json
 sid="$(jq -r '.session_id' "$TMP/journal.keep")"
 rm -f .agent-work/.session-feature-worker

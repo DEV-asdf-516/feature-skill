@@ -20,6 +20,10 @@
               "USER_DECISION"
             ]
           },
+          "basis_ref": {
+            "type": "string",
+            "description": "Empty for questions, choices, conflicts and scope requests. For a unit DOC_GAP that only restates an approved fact, cite IMP-nnn.behavior, IMP-nnn.responsibility or DEC-nnn.contract, copy its complete value into decision_needed and leave options empty."
+          },
           "location": {
             "type": "string",
             "minLength": 1
@@ -45,6 +49,7 @@
         },
         "required": [
           "kind",
+          "basis_ref",
           "location",
           "paths",
           "decision_needed",

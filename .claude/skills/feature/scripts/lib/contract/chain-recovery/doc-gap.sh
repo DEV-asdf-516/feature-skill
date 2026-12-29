@@ -4,24 +4,40 @@
 
 # The official DOC_GAP checkpoint authorizes only a narrow document/ledger
 # transition, not a change to scope, policy, index, or working files.
-chain_recovery_gap_fixed() { # optionally, validated old unit and feature lock SHA-256
+chain_recovery_gap_fixed() { # [witness [validated old unit and feature lock SHA-256]]
   local p
   (set -o pipefail; {
     contract_change_policy_sha || return 1
     printf '%s\0' "${TARGETED_TEST_UNSET_ENV:-}" "${TARGETED_TEST_TIMEOUT_SEC:-}" "${UNIT_CHECK_TIMEOUT_SEC:-}"
     p="$CONTRACT_REQUEST_TXT"
     [ -f "$p" ] && [ ! -L "$p" ] && sha256_stdin < "$p" || return 1
-    if [ "$#" = 2 ]; then
-      [[ "$1" =~ ^[0-9a-f]{64}$ && "$2" =~ ^[0-9a-f]{64}$ ]] || return 1
-      printf '%s\n' "$1" "$2"
+    if [ "$#" = 3 ]; then
+      [[ "$2" =~ ^[0-9a-f]{64}$ && "$3" =~ ^[0-9a-f]{64}$ ]] || return 1
+      printf '%s\n' "$2" "$3"
     else
       for p in "$UNITS_MANIFEST_LOCK" "$FEATURE_SCOPE_LOCK"; do
         [ -f "$p" ] && [ ! -L "$p" ] || return 1
         sha256_stdin < "$p" || return 1
       done
     fi
-    jq -ceS 'del(.journal,.canonical_sha256,.updated_at,.pending)' "$CONTRACT_STATE"
+    chain_recovery_gap_frozen_state "${1:-}"
   } | sha256_stdin)
+}
+
+# G1 replaces last_accept as part of accepting the linked DEC. Compare the
+# original receipt in the frozen hash only after verifying this exact transition.
+# Older witnesses keep their original, stricter full-state comparison.
+chain_recovery_gap_frozen_state() { # witness path or empty when sealing the question
+  local witness="${1:-/dev/null}" current
+  current="$(contract_file_sha "$CONTRACT_FILE")" && [ -n "$current" ] || return 1
+  jq -ceS --slurpfile w "$witness" --arg now "$current" '
+    select(.canonical_sha256==$now and .pending==null)
+    | if ($w[0].prior_receipt // null) != null and $now != $w[0].event.contract_base_sha then
+        select(.last_accept=={role:"ORCHESTRATOR", stage:null, round:null, checkpoint_sha256:null,
+          base_sha:$w[0].event.contract_base_sha, new_sha:$now})
+        | del(.last_accept) + ($w[0].prior_receipt | with_entries(select(.key=="last_accept")))
+      else . end
+    | del(.journal,.canonical_sha256,.updated_at,.pending)' "$CONTRACT_STATE"
 }
 
 chain_recovery_scope_targets_permitted() { # canonical unit_files object
@@ -61,7 +77,7 @@ chain_recovery_gap_extended_fixed() { # witness file
     live="$(sha256_stdin < "$f")" || return 1
     [ "$live" = "$expected" ] || { [ "$st" = APPLYING ] && [ "$live" = "$original" ]; } || return 1
   done
-  chain_recovery_gap_fixed "$(jq -r --arg p "$UNITS_MANIFEST_LOCK" '.locks[$p]' "$witness")" \
+  chain_recovery_gap_fixed "$witness" "$(jq -r --arg p "$UNITS_MANIFEST_LOCK" '.locks[$p]' "$witness")" \
     "$(jq -r --arg p "$FEATURE_SCOPE_LOCK" '.locks[$p]' "$witness")"
 }
 
@@ -315,7 +331,9 @@ chain_recovery_gap_witness() { # stored and validated publisher acceptance
   jq -nc --arg plan "$CHAIN_RECOVERY_ID" --arg fixed "$fixed" --arg result "$(sha256_stdin < "$result")" --argjson event "$desc" --argjson attempt "$(chain_recovery_attempt_number "$id")" --argjson owner "$owner" \
     --arg u "$UNITS_MANIFEST_LOCK" --arg us "$(sha256_stdin < "$UNITS_MANIFEST_LOCK")" \
     --arg f "$FEATURE_SCOPE_LOCK" --arg fs "$(sha256_stdin < "$FEATURE_SCOPE_LOCK")" \
-    '{version:1, plan_id:$plan, fixed:$fixed, result_sha:$result, event:$event, recovery_attempt:$attempt, worker_owner:$owner, locks:{($u):$us,($f):$fs}}' > "$tmp" &&
+    --slurpfile state "$CONTRACT_STATE" \
+    '{version:1, plan_id:$plan, fixed:$fixed, result_sha:$result, event:$event, recovery_attempt:$attempt, worker_owner:$owner,
+      prior_receipt:($state[0] | with_entries(select(.key=="last_accept"))), locks:{($u):$us,($f):$fs}}' > "$tmp" &&
     mv "$tmp" "$dir/gap-$f.json"
 }
 
@@ -334,7 +352,7 @@ chain_recovery_gap_permitted() {
   [ -f "$result" ] && [ ! -L "$result" ] || return 1
   [ ! -L "$DECISIONS_JOURNAL" ] || return 1
   case "$(doc_gap_field '.scope_extension.state // ""')" in
-    "") fixed="$(chain_recovery_gap_fixed)" || return 1;;
+    "") fixed="$(chain_recovery_gap_fixed "$recorder")" || return 1;;
     *) fixed="$(chain_recovery_gap_extended_fixed "$recorder")" || return 1;;
   esac
   jq -es --arg plan "$CHAIN_RECOVERY_ID" --arg fixed "$fixed" --arg r "$(sha256_stdin < "$result")" --argjson e "$desc" '
@@ -518,7 +536,8 @@ chain_recovery_gap_predecessors_current() { # unit, immutable event JSON
   dir="$(chain_recovery_result_dir)"
   while :; do
     event="$(jq -er '.event_id | select(type=="string" and test("^[a-zA-Z0-9_-]+$"))' <<< "$desc")" || return 1
-    for key in "${seen[@]}"; do [ "$event" != "$key" ] || return 1; done
+    # Bash 3.2 with nounset treats the first empty array expansion as unbound.
+    for key in ${seen[@]+"${seen[@]}"}; do [ "$event" != "$key" ] || return 1; done
     seen+=("$event")
     previous="$(jq -er 'if has("recovery_answer") then .recovery_answer | select(type=="string" and length>0) else "" end' <<< "$desc")" || return 1
     [ -n "$previous" ] || return 0

@@ -249,7 +249,7 @@ chain_recovery_answer_previous() { # unit
     previous_sha="$(sha256_stdin < "$dir/answer-$event/answer.json")" || return 1
   local first="$event" cur="$event" sha="$previous_sha" seen=() prior
   while [ -n "$cur" ]; do
-    for prior in "${seen[@]}"; do [ "$cur" != "$prior" ] || return 1; done
+    for prior in ${seen[@]+"${seen[@]}"}; do [ "$cur" != "$prior" ] || return 1; done
     seen+=("$cur")
     meta="$(chain_recovery_answer_snapshot "$id" "$cur" "$sha")" &&
       cur="$(jq -r '.previous.event // ""' <<< "$meta")" &&
@@ -396,7 +396,7 @@ chain_recovery_answer_history() { # unit, dir, observed retries, head event
   local records=() seen=() prior
   root="$(chain_recovery_answer_dir "$id")" || return 1
   while [ -n "$event" ]; do
-    for prior in "${seen[@]}"; do [ "$event" != "$prior" ] || return 1; done
+    for prior in ${seen[@]+"${seen[@]}"}; do [ "$event" != "$prior" ] || return 1; done
     seen+=("$event")
     meta="$(chain_recovery_answer_snapshot "$id" "$event" "$sha")" &&
       gap="$(jq -er .gap <<< "$meta")" &&

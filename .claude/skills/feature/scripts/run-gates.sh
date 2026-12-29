@@ -412,41 +412,41 @@ if [ -n "$CONTRACT_CHANGE_APPLY" ]; then
     *) env_error "계약 변경 적용 실패(계획 $CONTRACT_CHANGE_APPLY) — 기록 $ROOT/$CONTRACT_CHANGE_TXN 이 남았으면 다음 실행이 복구한다";;
   esac
 fi
-[ ! -f "$CONTRACT_DRAFT" ] || contract_feature_id_required   # 종전과 같이 초안이 있을 때만 피처 id 가 필요하다
-contract_rc=0; contract_change_gate "$([ -n "$RECORD_DECISION_INPUT" ] && echo exclude || echo include)" || contract_rc=$?
-case "$contract_rc" in
-  0) ;;
-  1) if [ "$CONTRACT_CHANGE_REASON" = CONTRACT_CHANGE_BLOCKED ]; then
-       contract_change_next="차단 사유를 해소한 뒤 다시 계획한다. 후보(초안·ledger 뒤 새 결정 줄)를 거두려면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-change-hold 로 보관한다(파일을 손으로 옮기거나 원장 줄을 지우지 않는다)"
-     else
-       contract_change_next="위 계획을 사용자에게 보이고 승인을 받으면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --runner-approval --contract-change-apply $(jq -r '.plan_id' "$CONTRACT_CHANGE_PLAN") 로 적용한다(적용 직전 같은 계산을 다시 해 ID 가 다르면 적용하지 않는다). 거절하면 초안을 고치거나 거둔다"
-     fi
-     # 이 멈춤이 승인을 기다리는 계획을 run-state 의 멈춤 항목에 함께 싣는다(write_state) — 관찰자가 applied.jsonl 의 같은 계획 ID·후보 정본 sha 로만 해결을 판정한다.
-     #   run-state 를 쓰지 않는 실행(--record-decision 등)은 싣지도 않는다. 계획을 읽지 못하면 싣지 않을 뿐 멈춤은 같다
-     WAIT_PLAN_ID="$(jq -r '.plan_id // empty' "$CONTRACT_CHANGE_PLAN" 2>/dev/null || true)"
-     WAIT_PLAN_CANDIDATE="$(jq -r '.binding.candidate_canonical_sha256 // empty' "$CONTRACT_CHANGE_PLAN" 2>/dev/null || true)"
-     stop_need_user "$CONTRACT_CHANGE_REASON" "$CONTRACT_CHANGE_DETAIL. $contract_change_next";;
-  *) env_error "계약 변경 계획 계산 실패: $CONTRACT_CHANGE_DETAIL";;
-esac
-contract_rc=0; contract_journal_sync || contract_rc=$?
-case "$contract_rc" in
-  0) ;;
-  1) stop_need_user DECISION_JOURNAL_TAMPERED "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 기록된 앞부분이 바뀌었다(append-only): $CONTRACT_GATE_DETAIL — 바뀐 줄을 되돌린 뒤 재실행한다. 자동 복구 없음";;
-  2) stop_need_docs DECISION_JOURNAL_INVALID "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 새 줄을 받을 수 없다(USER_DECISION 스키마·id·link·gap 답 scope·플레이스홀더): $CONTRACT_GATE_DETAIL — 오케스트레이터가 자기 새 줄을 고친 뒤 재실행";;
-  *) env_error "사용자 결정 원장 검증 실패($DECISIONS_JOURNAL)";;
-esac
-if [ -n "$RECORD_DECISION_INPUT" ]; then
-  if [ -n "$CHAIN_RECOVERY_PLAN" ] &&
-      ! { [ -n "$CHAIN_RECOVERY_GAP_VALIDATED" ] && jq -e '.event.kind == "DOC_GAP"' "$RECORD_DECISION_INPUT" >/dev/null; }; then
-    chain_recovery_stop_verdict "" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME"
-    stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "사슬 복구 중에는 현재 확인된 DOC_GAP에 대한 답만 기록할 수 있습니다."
-  fi
-  contract_rc=0; decision_record_run "$RECORD_DECISION_INPUT" || contract_rc=$?
+runner_contract_inputs() {
+  local contract_rc
+  [ ! -f "$CONTRACT_DRAFT" ] || contract_feature_id_required
+  contract_rc=0; contract_change_gate "$([ -n "$RECORD_DECISION_INPUT" ] && echo exclude || echo include)" || contract_rc=$?
   case "$contract_rc" in
-    0) log "$DECISION_RECORD_STATUS: $DECISION_RECORD_DETAIL"; feature_result_block 0 "$DECISION_RECORD_STATUS" "" "$DECISION_RECORD_DETAIL"; exit 0;;
-    2) stop_need_docs DECISION_INPUT_INVALID "사용자 답 입력($RECORD_DECISION_INPUT)을 기록하지 않았다(원장·체크포인트·run-state 불변, 모델 호출 0회): $DECISION_RECORD_DETAIL — 입력을 고친 뒤 같은 명령을 다시 실행한다";;
-    *) env_error "사용자 답 기록 실패: $DECISION_RECORD_DETAIL";;
+    0) ;;
+    1) if [ "$CONTRACT_CHANGE_REASON" = CONTRACT_CHANGE_BLOCKED ]; then
+         contract_change_next="차단 사유를 해소한 뒤 다시 계획한다. 후보(초안·ledger 뒤 새 결정 줄)를 거두려면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --contract-change-hold 로 보관한다(파일을 손으로 옮기거나 원장 줄을 지우지 않는다)"
+       else
+         contract_change_next="위 계획을 사용자에게 보이고 승인을 받으면 bash $SKILL_DIR/scripts/feature-run.sh${FEATURE_ID:+ --feature $FEATURE_ID} --runner-approval --contract-change-apply $(jq -r '.plan_id' "$CONTRACT_CHANGE_PLAN") 로 적용한다(적용 직전 같은 계산을 다시 해 ID 가 다르면 적용하지 않는다). 거절하면 초안을 고치거나 거둔다"
+       fi
+       # 이 멈춤이 승인을 기다리는 계획을 run-state 의 멈춤 항목에 함께 싣는다(write_state) — 관찰자가 applied.jsonl 의 같은 계획 ID·후보 정본 sha 로만 해결을 판정한다.
+       #   run-state 를 쓰지 않는 실행(--record-decision 등)은 싣지도 않는다. 계획을 읽지 못하면 싣지 않을 뿐 멈춤은 같다
+       WAIT_PLAN_ID="$(jq -r '.plan_id // empty' "$CONTRACT_CHANGE_PLAN" 2>/dev/null || true)"
+       WAIT_PLAN_CANDIDATE="$(jq -r '.binding.candidate_canonical_sha256 // empty' "$CONTRACT_CHANGE_PLAN" 2>/dev/null || true)"
+       stop_need_user "$CONTRACT_CHANGE_REASON" "$CONTRACT_CHANGE_DETAIL. $contract_change_next";;
+    *) env_error "계약 변경 계획 계산 실패: $CONTRACT_CHANGE_DETAIL";;
   esac
+  contract_rc=0; contract_journal_sync || contract_rc=$?
+  case "$contract_rc" in
+    0) ;;
+    1) stop_need_user DECISION_JOURNAL_TAMPERED "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 기록된 앞부분이 바뀌었다(append-only): $CONTRACT_GATE_DETAIL — 바뀐 줄을 되돌린 뒤 재실행한다. 자동 복구 없음";;
+    2) stop_need_docs DECISION_JOURNAL_INVALID "사용자 결정 원장($ROOT/$DECISIONS_JOURNAL)의 새 줄을 받을 수 없다(USER_DECISION 스키마·id·link·gap 답 scope·플레이스홀더): $CONTRACT_GATE_DETAIL — 오케스트레이터가 자기 새 줄을 고친 뒤 재실행";;
+    *) env_error "사용자 결정 원장 검증 실패($DECISIONS_JOURNAL)";;
+  esac
+}
+runner_contract_inputs
+RUNNER_INPUTS_CHECKED=1
+runner_replay_stop
+if [ -n "$RECORD_DECISION_INPUT" ]; then
+  source "$SKILL_DIR/scripts/lib/state/decision/submit.sh" || env_error "답 제출 모듈을 읽지 못했다"
+  runner_submit_decision
+  RECORD_DECISION_INPUT=""
+  watch_register_run || true
+  runner_contract_inputs
 fi
 if [ -f "$CONTRACT_DRAFT" ]; then
   contract_feature_id_required

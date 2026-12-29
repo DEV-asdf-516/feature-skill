@@ -390,4 +390,29 @@ if (cd "$ROOT" && bash -c 'source "$1"; sha256sum() { printf "%064d  one-file\n"
 fi
 pass "L13: 브리지의 agent 정의 모듈 로드·불완전 배치 실패·스킬 지문 포함"
 
+# Handoff helpers are pinned to the selected runtime. Hooks load only the
+# read-only binding, without importing the answer or publication paths.
+HF="$TMP/handoff path"
+mkdir -p "$HF" && cp -R "$SK/scripts/lib/handoff.sh" "$SK/scripts/lib/handoff" "$HF/" || fail "L14: handoff copy"
+( cd "$TMP/empty" && bash --noprofile --norc -c '
+  set -eu
+  FEATURE_SKILL_DIR=/nonexistent-other-runtime
+  source "$1/handoff/binding.sh"
+  declare -F runner_action_binding >/dev/null
+  ! declare -F runner_input_path >/dev/null || exit 1
+  ! declare -F decision_record_run >/dev/null || exit 1
+  source "$1/handoff.sh"
+  declare -F runner_input_path runner_action_prepare runner_replay_stop skill_reference_hint feature_result_block >/dev/null
+  ! declare -F decision_apply_run >/dev/null || exit 1
+' _ "$HF" ) > "$TMP/out" 2> "$TMP/err"; rc=$?
+[ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ -z "$(ls -A "$TMP/empty")" ] ||
+  { cat "$TMP/out" "$TMP/err"; fail "L14: handoff modules leaked across roles or wrote during load"; }
+for mod in binding questions action progress references result; do
+  mv "$HF/handoff/$mod.sh" "$HF/aside"
+  bash -c 'source "$1/handoff.sh"' _ "$HF" > "$TMP/out" 2> "$TMP/err"; rc=$?
+  mv "$HF/aside" "$HF/handoff/$mod.sh"
+  [ "$rc" != 0 ] && grep -qF "handoff/$mod.sh" "$TMP/err" || fail "L14: missing $mod was not reported"
+done
+pass "L14: isolated hook binding, runtime-local handoff modules and missing-module rejection"
+
 echo "[SMOKE OK] runtime loader"

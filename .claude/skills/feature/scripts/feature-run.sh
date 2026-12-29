@@ -32,6 +32,7 @@
 #     --review-resolution : 구현 리뷰 DEADLOCK/MAX_ROUNDS(REVIEW_ESCALATION) 대기에 대한 사용자 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP/ACCEPT_CURRENT)을 러너가 검증해 원장에 수용하고
 #                 이어서 진행한다(scripts/lib/state/review-resolution.sh). 검증 실패·STOP 은 모델 0회로 대기 상태 그대로 멈춘다. --new / --finalize / --contract-impact /
 #                 --reapprove / --new-review-attempt 와 함께 쓸 수 없다.
+#     --apply-decision : 실제 답으로 원장·TOON 초안·선택적 범위 확장 요청을 준비한 뒤 일반 게이트로 재개한다.
 #     --record-decision : 열린 대기(워커·리뷰 DOC_GAP, 합의 ASK_USER/DEADLOCK/MAX_ROUNDS)의 사용자 답을 원장에 기록하고 끝낸다(scripts/lib/state/decision-record.sh, 모델 0회).
 #                 질문·scope·link·id·시각은 체크포인트에서 채운다. 기존 worktree 만 찾고 러너 락·무결성 게이트는 일반 실행과 같다. run-state·last-result.json·체크포인트·정본은
 #                 바꾸지 않고, 합의 통과·gap 해결·범위 확장 적용은 다음 일반 실행이 판정한다. 다른 모드와 함께 쓸 수 없다.
@@ -91,7 +92,7 @@
 #            실행 오류(루프 exit 6: 도구 누락·타임아웃·해석 불가 종료 코드·읽기 전용 위반) → 자동 수정 없이 사용자(FAST_CHECK_ERROR).
 #            설정돼 있으면 verify 로 바로 재개하는 실행도 review 를 지난다(승인 재사용 전에 검사를 다시 돌린다 — 리뷰어 호출은 없다).
 #   doc-gap: 구현 후 DOC_GAP 재개 경로(doc-gap-resume.json 이 pending 인 동안 impl 지문 추론보다 우선). impl consensus 는 최초 워커 진입 전
-#            사전 게이트일 뿐이고, 워커·리뷰어가 구현 중 발견한 DOC_GAP/USER_DECISION 은 사용자 결정이 최종이다 — 검증자·디자이너 재호출 없음.
+#            사전 게이트다. unit의 승인 근거 인용은 같은 워커로 돌아가고, 미확정 사항은 사용자가 결정한다. 검증자·디자이너 재호출 없음.
 #            WAITING_USER(답 전 — 모델 0회) → 답·approach 동기화·source tree 불변 확인 → WORKER_PENDING(unit 이면 그 unit 부터 worker stage,
 #            리뷰 이슈면 review-gap 워커 1회가 DOC_GAP 결정 + 같은 리뷰의 FIX_CODE 를 함께) → REVIEW_PENDING → review → RESOLVED.
 #   verify : 승인 지문 → (선택) 위험도별 추가 검증 RISK_VERIFY_CMD → TEST_CMD → LINT_CMD → 지문 재확인
@@ -188,173 +189,11 @@ if [ -n "$missing_refs" ]; then
   echo "[FAIL] 필수 참조 문서 누락:$missing_refs (위치: $SKILL_DIR) — SKILL.md 가 분기 직전에 읽도록 지시하는 상세 지침이 없다. 이전 세션 기억이나 SKILL.md 요약만으로 진행하지 말고, 문서를 되돌린 뒤 재실행하라. $(runtime_repair_hint)" >&2
   exit 1
 fi
-# 종료 상태 → 오케스트레이터가 다음 행동 전에 읽을 참조 문서(절대 경로). 압축·재개 뒤에도 러너 출력만 보면 어느 파일을 읽을지 알 수 있다.
-skill_reference_for() { # status reason
-  case "$1:$2" in
-    NEED_DOCS:DESIGN_MISSING) echo phase0-design.md;;
-    NEED_DOCS:DECISION_INPUT_INVALID) echo exit-states-resume.md;;
-    # 구현 문서 분기는 impl-docs.md 가 "Phase 0 3번(conventions 재대조)·4번(material decision 확인 세 가지)" 을 절차로 참조한다 —
-    # 그 원문은 phase0-design.md 에만 있으므로 함께 안내한다(impl-docs.md 만 읽으면 컨벤션 대조 절차 없이 문서를 쓰게 된다).
-    NEED_DOCS:*) echo "impl-docs.md phase0-design.md";;
-    NEED_USER:WORKER_SESSION_*) echo "pipeline-contracts.md exit-states-resume.md";;
-    NEED_USER:NATIVE_*|NATIVE_AGENT_REQUIRED:*) echo "native-agent.md";;
-    NEED_USER:*) echo exit-states-resume.md;;
-    DONE:*|FINALIZE:*|USER_ACCEPTED_UNAPPROVED:*|APPLY_UNAPPROVED:*) echo done-finalize.md;;
-    # Codex 역할이 App Server backend 로 도는 설정이면 그 중단 코드(CODEX_TURN_* · CODEX_APP_SERVER_* · SESSION_BACKEND_MISMATCH)의 절차 문서도 함께 안내한다 —
-    # 이 코드들은 하위 루프의 exit 1 로 올라와 ENV_ERROR 로 보인다. "원인 확인 후 재실행" 만으로는 불명 turn 의 확인·정리 절차를 알 수 없다.
-    ENV_ERROR:*) if codex_app_server_configured; then echo "exit-states-resume.md codex-app-server.md"; else echo exit-states-resume.md; fi;;
-  esac
-}
-codex_app_server_configured() { # 어느 역할이든 Codex App Server backend 로 라우팅돼 있는가(로더를 읽기 전이면 아니오)
-  local r
-  declare -F role_backend >/dev/null || return 1
-  for r in DESIGNER VALIDATOR WORKER REVIEWER FIXER; do [ "$(role_backend "$r" 2>/dev/null)" != codex_app_server ] || return 0; done
-  return 1
-}
-skill_reference_section() { # file marker — "<from>\t<to>\t<제목 줄>"(펜스 밖 ##·### 제목 중 marker 를 담은 것이 정확히 하나일 때만, 아니면 반환 1)
-  awk -v m="$2" '
-    /^[ \t]*(```|~~~)/ { fence = !fence; next }
-    fence || !/^#+[ \t]/ { next }
-    { level = match($0, /[^#]/) - 1 }
-    from && !to && level <= flevel { to = NR - 1 }
-    (level == 2 || level == 3) && index($0, m) { n++; from = NR; flevel = level; head = $0 }
-    END { if (n != 1) exit 1; printf "%d\t%d\t%s\n", from, (to ? to : NR), head }
-  ' "$1"
-}
-# 세 번째 인자(native-agent.md 절 범위): 0 범위 없음, 1 절 범위, 2 정상 PREPARED — 절 범위 + 출력된 dispatch 를 그대로 수행하고 파일은 다른 state·경고·거부 때만 읽는다는 문구.
-# 출력한 줄은 FEATURE_LAST_REFERENCE 에 남는다 — 종료 결과 블록(feature_result_block)이 같은 줄을 싣는다.
-# 대화형 Claude 부모만 짧은 정상 경로를 쓴다. 다른 CLI·역할 실행과 명시적인 축약 해제는 원문을 받는다.
-feature_parent_view() {
-  [ "${FEATURE_TOOL_OUTPUT_COMPACT:-1}" != 0 ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] &&
-    [ -n "${CLAUDE_PID:-}" ] && [ -z "${FEATURE_ROLE_CHILD:-}" ]
-}
-FEATURE_LAST_REFERENCE=""
-skill_reference_hint() { # status reason [native-range 0|1|2] — 한 줄 출력(없으면 무출력)
-  local names name marker range from to head item items="" ranged="" lead
-  FEATURE_LAST_REFERENCE=""
-  names="$(skill_reference_for "$1" "${2:-}")"
-  [ -n "$names" ] || return 0
-  for name in $names; do
-    case "$1:$name" in
-      NEED_USER:exit-states-resume.md|NEED_DOCS:exit-states-resume.md|NEED_USER:native-agent.md) marker="\`${2:-}\`";;
-      ENV_ERROR:exit-states-resume.md) marker='`ENV_ERROR`';;
-      NEED_USER:pipeline-contracts.md) marker='(worker stage)';;
-      NATIVE_AGENT_REQUIRED:native-agent.md) if [ "${3:-0}" != 0 ]; then marker='`NATIVE_AGENT_REQUIRED`'; else marker=""; fi;;
-      *) marker="";;
-    esac
-    if feature_parent_view; then
-      case "$1:${2:-}:$name" in
-        NATIVE_AGENT_REQUIRED::native-agent.md)
-          if [ "${3:-0}" = 2 ]; then marker="반복 절차 (exit 42"; fi;;
-        NEED_DOCS:DESIGN_MISSING:phase0-design.md) marker="설계 시작 절차";;
-        NEED_DOCS:IMPL_DOCS_MISSING:phase0-design.md) marker="구현 전 근거 확인";;
-        NEED_DOCS:IMPL_DOCS_MISSING:impl-docs.md) marker="구현 시작 절차";;
-        DONE:*:done-finalize.md|FINALIZE:FINALIZED:done-finalize.md) marker="승인 후 정상 반영";;
-      esac
-    fi
-    item="$SKILL_DIR/references/$name"
-    if [ -n "$marker" ] && range="$(skill_reference_section "$item" "$marker")"; then
-      IFS=$'\t' read -r from to head <<< "$range"
-      item="$item:L$from-L$to ($head; Read offset=$from limit=$((to - from + 1)))"
-      ranged=" — 표시된 절 전체를 읽고 추가 절은 해당 조건일 때만 읽는다"
-    fi
-    items="$items${items:+ , }$item"
-  done
-  lead="다음 행동 전에 반드시 읽는다(전에 읽었어도 디스크에서 다시)"
-  [ "$1:${3:-0}" != NATIVE_AGENT_REQUIRED:2 ] || ranged=""
-  [ "$1:${3:-0}" != NATIVE_AGENT_REQUIRED:2 ] || lead="위에 출력된 dispatch 를 그대로 한 번 수행한다 — 이 파일은 다른 state·경고·거부 때만 읽는다"
-  FEATURE_LAST_REFERENCE="[SKILL REFERENCE] $1${2:+($2)} — $lead: $items$ranged$(conventions_read_hint "$1")"
-  if contract_plan_return "$1" "${2:-}"; then FEATURE_LAST_REFERENCE="$FEATURE_LAST_REFERENCE || $(contract_plan_hint)"; fi
-  if contract_evidence_return "$1" "${2:-}"; then FEATURE_LAST_REFERENCE="$FEATURE_LAST_REFERENCE || $(contract_evidence_hint)"; fi
-  echo "$FEATURE_LAST_REFERENCE"
-}
-# 문서를 쓰거나 고칠 수 있는 반환(NEED_DOCS 전부, NEED_USER 의 문서 동기화)에는 worktree conventions.md 의 경로를 같은 줄에 싣는다.
-# 러너는 conventions.md 본문을 출력하지 않는다 — 오케스트레이터는 러너를 백그라운드 로그로 돌리거나 출력을 head/grep 으로 줄여 읽고
-# (실제 실행에서 출력 끝 본문 블록을 한 번도 읽지 않은 채 문서를 써 컨벤션 위반 구조가 REQUIRED 로 확정된 적이 있다), SKILL.md 는 어차피 파일을 Read 로 다시 읽게 한다.
-# 그때 살아남는 것은 이 [SKILL REFERENCE] 한 줄이다. 그래서 본문이 아니라 "파일을 Read 도구로 직접 읽으라" 는 지시와 경로만 이 줄에 둔다.
-conventions_read_hint() { # status — 한 줄에 이어 붙일 문구(해당 없으면 무출력)
-  case "$1" in NEED_DOCS|NEED_USER) ;; *) return 0;; esac
-  [ -n "${CONVENTIONS_FILE:-}" ] && [ -f "$CONVENTIONS_FILE" ] || return 0
-  printf ' || [CONVENTIONS] 설계·구현 문서를 쓰거나 고치기 전에 이 파일을 Read 도구로 처음부터 끝까지 직접 읽고 규칙별로 대조한다(세션 기억·이전에 읽은 내용·절 번호 나열로 대신하지 않는다): %s' "$CONVENTIONS_FILE"
-}
-# 구현 계약을 쓰거나 고치는 반환인가 — 여기서만 계약 작성 계획을 새로 만들어 같은 줄에 경로와 요약을 싣는다. 계획 본문은 출력·프롬프트에 넣지 않는다.
-contract_plan_return() { # status reason
-  case "$1:$2" in
-    NEED_DOCS:IMPL_DOCS_MISSING|NEED_DOCS:CONTRACT_DRAFT_INVALID|NEED_DOCS:CONTRACT_INVALID) return 0;;
-    NEED_USER:UNDECIDED|NEED_USER:REVIEW_DOC_GAP|NEED_USER:DOC_GAP_*|NEED_USER:DESIGNER_CANDIDATE_REJECTED|NEED_USER:CONTRACT_PREFLIGHT_ERROR) return 0;;
-    NEED_USER:ASK_USER|NEED_USER:DEADLOCK|NEED_USER:MAX_ROUNDS) [ "${STAGE:-}" = impl ];;
-    *) return 1;;
-  esac
-}
-# 계약 변경 영향 근거는 계약 작성 계획과 같은 반환에 싣는다. 계약이 아직 없는 DESIGN_MISSING 에서는 작성자가 용어 파일을 써 둔 때만이다.
-contract_evidence_return() { # status reason
-  case "$1:$2" in NEED_DOCS:DESIGN_MISSING) [ -f "$WORK_DIR/contract-evidence.terms" ];; *) contract_plan_return "$1" "$2";; esac
-}
-contract_evidence_hint() { # "[CONTRACT EVIDENCE] <절대 경로> — <요약>" 또는 unavailable 과 사유 — 실패해도 0(호출자의 종료 코드·사유는 그대로다)
-  local summary
-  CONTRACT_EVIDENCE_ERROR=""
-  if contract_evidence_prepare && summary="$(contract_evidence_summary)"; then
-    printf '[CONTRACT EVIDENCE] %s — %s' "$(pwd -P)/$CONTRACT_EVIDENCE_FILE" "$summary"
-  else
-    printf '[CONTRACT EVIDENCE] unavailable: %s' "$(tr '\n' ' ' <<< "${CONTRACT_EVIDENCE_ERROR:-원인 불명}" | sed 's/ *$//')"
-  fi
-}
-contract_plan_hint() { # "[CONTRACT PLAN] <절대 경로> — <요약>" 또는 unavailable 과 사유 — 실패해도 0(호출자의 종료 코드·사유는 그대로다)
-  local summary
-  CHECK_PLAN_ERROR=""
-  if contract_plan_prepare && summary="$(contract_plan_summary)"; then
-    printf '[CONTRACT PLAN] %s — %s' "$(pwd -P)/$CONTRACT_PLAN_FILE" "$summary"
-  else
-    printf '[CONTRACT PLAN] unavailable: %s' "$(tr '\n' ' ' <<< "${CHECK_PLAN_ERROR:-원인 불명}" | sed 's/ *$//')"
-  fi
-}
-# 실행을 끝내는 모든 종료(env_error·stop_need_*·exit 42·DONE·사용자 수용·finalize·미승인 반영·재승인 거부·예기치 않은 종료)의 마지막 출력:
-# [FEATURE-RESULT v1] 블록(scripts/native-envelope.sh result)과 같은 필드의 <WORK_DIR>/last-result.json. 한 실행에 한 번만 낸다.
-# dispatch 블록은 exit 42 이고 요청이 PREPARED 일 때만 싣는다. 읽기 전용 모드·인자 오류는 부르지 않는다(--apply-unapproved --plan 은 블록만 내고 last-result.json 을 쓰지 않는다). 실패해도 종료 코드·상태는 바꾸지 않는다.
-FEATURE_RESULT_PRINTED=""
-# 사슬 복구 판정(DES-003). 복구 정지 직전에 호출자가 채우고, 결과 블록이 recovery 로 싣는다 — 비었으면 last-result.json 의 키는 종전 그대로다.
-FEATURE_RESULT_RECOVERY=""
-recovery_verdict_json() { # generation|'' unit|'' phase attempt verdict reason test_executed test_result|'' [evidence…]
-  local head=("$@"); shift 8
-  jq -nc --arg g "${head[0]}" --arg u "${head[1]}" --arg p "${head[2]}" --arg a "${head[3]}" --arg v "${head[4]}" --arg r "${head[5]}" --argjson e "${head[6]}" --arg t "${head[7]}" --arg now "$(date '+%FT%T%z')" '
-    def nn: if . == "" then null else . end;
-    {version:1, generation:($g|nn), unit:($u|nn), phase:$p, attempt:$a, verdict:$v, reason:$r, evidence:$ARGS.positional, test_executed:$e, test_result:($t|nn),
-     next_action:({REUSE_ELIGIBLE:"continue", REVALIDATED_PASS:"continue", RERUN_REQUIRED:"rerun", RETRY_CHECK:"retry-check", REPLAN_REQUIRED:"replan", BLOCKED_UNSAFE:"resolve-unsafe"}[$v]),
-     model_call_allowed:($v == "RERUN_REQUIRED"), recorded_at:$now}' --args "$@"
-}
-recovery_guard_publish() { # verdict reason [evidence…] — 세대를 검증하기 전이거나 한 unit 의 일이 아닌 정지: 결과에만 싣고 recovery/ 아래에는 아무것도 쓰지 않는다
-  local active="$WORK_DIR/recovery/active.json" generation=""
-  if [ -f "$active" ] && [ ! -L "$active" ]; then
-    generation="$(jq -rs 'select(length == 1) | .[0] | objects | .approval_id | strings | select(test("^[0-9a-f]{64}$"))' "$active" 2>/dev/null)" || generation=""
-  fi
-  FEATURE_RESULT_RECOVERY="$(recovery_verdict_json "$generation" "" initial none "$1" "$2" false "" "${@:3}")" || FEATURE_RESULT_RECOVERY=""
-}
-feature_result_block() { # exit_code status reason detail
-  [ -z "$FEATURE_RESULT_PRINTED" ] || return 0
-  FEATURE_RESULT_PRINTED=1
-  local req="" dispatch="" warn=false wt live json recovery
-  if [ "$1" = 42 ] && declare -F native_request_file >/dev/null; then
-    req="$(native_request_file 2>/dev/null)" || req=""
-    if [ -n "$req" ] && [ "$(jq -r '.state' "$req" 2>/dev/null)" = PREPARED ]; then
-      dispatch="$(bash "$SKILL_DIR/scripts/native-envelope.sh" dispatch "$req" 2>/dev/null)" || dispatch=""
-      [ -z "$(jq -r '.agent_definition_written // empty' "$req" 2>/dev/null)" ] || warn=true
-    fi
-  fi
-  # 선언하는 worktree 와 last-result.json 저장 위치는 같다. 피처 worktree 가 아직 있으면 그 worktree, finalize 정리로 사라졌으면 finalize 를 실행한 원본(archive 가 있는 곳).
-  wt="${FEATURE_ROOT:-}"; [ -n "$wt" ] && [ -d "$wt/$WORK_DIR" ] || wt="$(pwd -P)"
-  live="$wt/$WORK_DIR/live.log"; [ -f "$live" ] || live=""
-  recovery="$(jq -cse 'select(length == 1) | .[0] | objects' <<< "${FEATURE_RESULT_RECOVERY:-}" 2>/dev/null)" || recovery=null
-  json="$(jq -n --argjson recovery "$recovery" --argjson rc "$1" --arg s "${2:-}" --arg r "${3:-}" --arg d "${4:-}" --arg wt "$wt" --arg live "$live" --arg ref "$FEATURE_LAST_REFERENCE" \
-      --arg disp "$dispatch" --argjson warn "$warn" --arg sid "${CLAUDE_CODE_SESSION_ID:-}" \
-    '{version:1, finished_at:now, session_id:(if $sid=="" then null else $sid end), exit_code:$rc, status:$s, reason:(if $r=="" then null else $r end), detail:(if $d=="" then null else $d end), worktree:$wt,
-      live_log:(if $live=="" then null else $live end), skill_reference:(if $ref=="" then [] else [$ref] end),
-      dispatch:(if $disp=="" then null else $disp end), dispatch_warning:$warn} + (if $recovery == null then {} else {recovery:$recovery} end)')" || return 0
-  # 읽기 전용 계획(--apply-unapproved --plan)은 블록을 출력만 한다 — 영속 상태(last-result.json)를 바꾸지 않는다
-  if [ -d "$wt/$WORK_DIR" ] && [ "${FEATURE_RESULT_NO_PERSIST:-0}" != 1 ]; then
-    { printf '%s\n' "$json" > "$wt/$WORK_DIR/last-result.json.tmp" && mv "$wt/$WORK_DIR/last-result.json.tmp" "$wt/$WORK_DIR/last-result.json"; } 2>/dev/null || true
-  fi
-  printf '%s\n' "$json" | bash "$SKILL_DIR/scripts/native-envelope.sh" result /dev/stdin || true
-}
+# 부모 세션 인계 — 참조·다음 행동·반복 판정·결과 블록.
+source "$SKILL_DIR/scripts/lib/handoff.sh" || { echo "[FAIL] 부모 세션 인계 모듈을 읽지 못했다. $(runtime_repair_hint)" >&2; exit 1; }
+
+[ -f "$SKILL_DIR/scripts/run-doc-gap.sh" ] || { echo "[FAIL] 스크립트 없음: run-doc-gap.sh — $(runtime_repair_hint)" >&2; exit 1; }
+source "$SKILL_DIR/scripts/run-doc-gap.sh"
 
 # 인자 해석과 단독 명령(scripts/run-entry.sh)
 [ -f "$SKILL_DIR/scripts/run-entry.sh" ] || { echo "[FAIL] 스크립트 없음: run-entry.sh (인자 해석과 단독 명령) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)" >&2; exit 1; }
@@ -594,27 +433,6 @@ fi
 # unit 실행·검증(scripts/unit-run.sh)
 [ -f "$SKILL_DIR/scripts/unit-run.sh" ] || env_error "스크립트 없음: unit-run.sh (unit 실행·검증) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/unit-run.sh"
-
-
-# ---------- 합의 단계 사용자 에스컬레이션 안내 ----------
-consensus_failure_note() { [ ! -s "$WORK_DIR/consensus-failure.txt" ] || printf ' — %s' "$(cat "$WORK_DIR/consensus-failure.txt")"; }   # 합의 루프가 이번 실행에 남긴 실패 사유
-# 합의 루프가 exit 2 로 돌아왔을 때의 NEED_USER detail. 사용자 에스컬레이션(WAITING_USER)이면 답 없는 blocker 를 채운 --record-decision 입력을 끝에 준다.
-# 그 외 exit 2(DESIGNER_SCOPE_VIOLATION 등)는 에스컬레이션 체크포인트가 없으므로 state.json 을 보라는 안내만 한다.
-escalation_detail() { # target docs
-  if [ "$(user_escalation_step "$1")" != WAITING_USER ]; then printf '%s' "$WORK_DIR/state.json 의 status 와 사유를 확인$(jq -r '.detail // empty | " — " + .' "$WORK_DIR/state.json")"; return 0; fi
-  local unanswered open_questions
-  unanswered="$(user_escalation_unanswered "$1" | paste -sd, -)"
-  open_questions="$(jq -r --arg ids "$unanswered" '
-    ($ids | split(",")) as $open |
-    [.issues[] | .id as $id | select($open | index($id)) |
-       "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)]
-      | join(" ; ")' "$(user_escalation_file "$1")")"
-  printf '%s' "사용자 결정이 최종이다 — 아래 **아직 답 없는** blocker의 사용자 결정을 --record-decision 으로 원장 $ROOT/$DECISIONS_JOURNAL 에 기록하고(검증자 요구를 기각하는 것도 답이다. 플레이스홀더 답은 거부된다) 결정 내용을 $2 에 계약 초안(--contract-draft)으로 반영한 뒤(ASK_USER 는 그 절이 발생 시점과 같으면 수리되지 않는다) 재실행하면 $1 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(USER_RESOLVED — 검증자 PASS 아님). 답이 일부만 있으면 모델 호출 0회로 다시 멈춘다. request 절·상위 절·범위(파생 scope·units)·conventions 를 함께 바꾸면 이 우회 대상이 아니라 Round 1 부터 재합의한다. 체크포인트·리뷰 JSON 을 손으로 고치지 않는다. 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 계약 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: ${open_questions:-없음}.$([ -z "$unanswered" ] || printf ' %s' "$(decision_record_guide ESCALATION "$1")")"
-}
-consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자 수리인지 로그에 남긴다(둘은 다른 provenance)
-  [ "$(jq -r '.status // ""' "$WORK_DIR/state.json" 2>/dev/null)" != USER_RESOLVED ] \
-    || log "$1 단계: 사용자 수리(USER_RESOLVED, $(user_escalation_field "$1" '.reason'), blocker $(user_escalation_field "$1" '[.issues[].id] | join(",")')) — 검증자 PASS 아님, $(user_escalation_file "$1")"
-}
 
 
 if [ "${BASELINE_CHECK:-1}" != 0 ] && [ ! -f "$WORK_DIR/worker-baseline.tree" ]; then

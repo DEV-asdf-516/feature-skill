@@ -121,7 +121,7 @@ manage_select_for() { # script 그-인자... → 인자가 가리키는 피처�
       --feature|--branch|--worktree|--archive-dir) [ "$#" -lt 2 ] || { picked+=("$1" "$2"); shift; } ;;
       --dir) [ "$#" -lt 2 ] || { tree="$(_manage_tree_of "$2")"; [ -z "$tree" ] || picked+=(--worktree "$tree"); shift; } ;;   # native-continuation: 피처 상태가 있는 native 디렉터리. --launch-root 는 러너를 띄운 위치일 뿐 피처가 아니라 고르는 데 쓰지 않는다
       --finalize|--apply-unapproved|--finalize-diagnose|--cost-report) picked+=(--action "${1#--}") ;;
-      --archive-as|--accept-merge|--resolve-conflict|--review-resolution|--record-decision|--summary) [ "$#" -lt 2 ] || shift ;;   # 값이 옵션처럼 보여도 값이다
+      --archive-as|--accept-merge|--resolve-conflict|--review-resolution|--record-decision|--apply-decision|--summary) [ "$#" -lt 2 ] || shift ;;   # 값이 옵션처럼 보여도 값이다
     esac
     shift
   done

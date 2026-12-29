@@ -269,7 +269,7 @@ contract_draft_accept_in() { # feature-id design-accepted 임시-디렉터리 �
         frozen=(--request-frozen "$tmp/request-frozen.json")
       fi
       # DOC_GAP 대기·해결 중(design 4.6-c·4.11): gap 기록 때의 정본 스냅샷 대비 approach DEC 의 추가·수정(현재 gap key 결속)만 받는다
-      if doc_gap_pending; then gap=(--doc-gap-base "$(doc_gap_field '.contract_base')" --gap-keys "$(doc_gap_field '[.gaps[].key] | join(",")')"); fi
+      if doc_gap_pending; then gap=(--doc-gap-base "$(doc_gap_field '.contract_base')" --gap-keys "$(doc_gap_user_keys)"); fi
       feature_contract ownership --role ORCHESTRATOR --target "$target" ${frozen[@]+"${frozen[@]}"} ${gap[@]+"${gap[@]}"} --design-accepted "$accepted" "$before" "$tmp/candidate.json" >> "$tmp/diags"; rc=$?
       case "$rc" in 0|2) ;; *) return 2;; esac;;
     2) cat "$tmp/candidate.json" >> "$tmp/diags";;
@@ -291,6 +291,8 @@ contract_draft_accept_in() { # feature-id design-accepted 임시-디렉터리 �
     CONTRACT_GATE_DETAIL="$(printf '%s\n' "$blocking" | awk 'NR <= 20' | paste -sd' ' -)"
     return 1
   fi
+  # --apply-decision stages the ledger with the draft. Validate that pair before publishing either input.
+  [ "${4:-}" != validate ] || return 0
   new="$(sha256_stdin < "$tmp/candidate.json")"
   contract_state_update '.pending = {role:"ORCHESTRATOR", base_sha:(if $b == "" then null else $b end), new_sha:$n, input_path:$i, journal_lines_before:.journal.lines,
       request_txt_sha:(if $r == "" then null else $r end)}' \

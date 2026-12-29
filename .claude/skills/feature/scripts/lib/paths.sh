@@ -12,6 +12,17 @@ feature_runtime_layout() { # runtime-dir → stdout: shared | embedded
   if [ -e "$1/release-manifest.json" ] || [ -L "$1/release-manifest.json" ]; then echo shared; else echo embedded; fi
 }
 
+# Render a single argument without splitting UTF-8 bytes in Bash 3.2's %q.
+# Keep ordinary paths readable. Control characters use ASCII-only ANSI-C escapes.
+feature_shell_word() {
+  local LC_ALL=C
+  case "$1" in
+    *[[:cntrl:]]*) printf '%q' "$1";;
+    ''|*[!a-zA-Z0-9_./:@%+=,-]*) jq -nj --arg word "$1" '$word | @sh';;
+    *) printf '%s' "$1";;
+  esac
+}
+
 runtime_repair_hint() { # → stdout: 이 런타임의 파일이 없거나 손상됐을 때 사용자가 할 일(문장 하나)
   local version="${FEATURE_SKILL_DIR##*/}"
   if [ "${FEATURE_LAYOUT:-embedded}" = shared ]; then printf '이 버전을 다시 설치한다: feature-skill update %s' "${version%%-*}"

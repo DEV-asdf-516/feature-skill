@@ -8,6 +8,7 @@
 # ---------- 인자 ----------
 NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""; REPLACE_DRAFT=0; DRAFT_FROM_CANDIDATE=""; RECORD_DECISION_INPUT=""
 APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""; COST_REPORT=0; COST_REPORT_JSON=0; CONTRACT_CHANGE_APPLY=""; SUPERSEDE_DOC_GAP=0; SUPERSEDE_DOC_GAP_TARGET=""; CONTRACT_CHANGE_HOLD=0; CONTRACT_CHANGE_RESTORE=""
+APPLY_DECISION=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -49,8 +50,10 @@ while [ $# -gt 0 ]; do
       # worktree 로 옮겨 가기 전의 현재 디렉터리 기준 경로를 절대 경로로 고정한다
       [ -f "${2:-}" ] || { echo "[FAIL] --review-resolution 의 결정 파일이 없다: ${2:-}" >&2; exit 1; }
       REVIEW_RESOLUTION_INPUT="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift;;
-    --record-decision)
-      [ -f "${2:-}" ] || { echo "[FAIL] --record-decision 의 입력 파일이 없다: ${2:-}" >&2; exit 1; }
+    --record-decision|--apply-decision)
+      [ -z "$RECORD_DECISION_INPUT" ] || { echo "[FAIL] 답 입력 명령은 한 번만 지정한다" >&2; exit 1; }
+      [ -f "${2:-}" ] || { echo "[FAIL] $1 의 입력 파일이 없다: ${2:-}" >&2; exit 1; }
+      [ "$1" != --apply-decision ] || APPLY_DECISION=1
       RECORD_DECISION_INPUT="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift;;
     *) echo "[FAIL] 알 수 없는 인자: $1" >&2; exit 1;;
   esac
@@ -98,7 +101,7 @@ fi
 if [ -n "$RECORD_DECISION_INPUT" ]; then
   [ "$NEW$FINALIZE$CONTRACT_IMPACT$REAPPROVE$NEW_REVIEW_ATTEMPT$APPLY_UNAPPROVED$APPLY_PLAN$FINALIZE_DIAGNOSE$COST_REPORT$COST_REPORT_JSON" = 0000000000 ] \
     && [ -z "$ARCHIVE_AS$REVIEW_RESOLUTION_INPUT$CONTRACT_READONLY$ACCEPT_MERGE$RESOLVE_CONFLICTS$DIAGNOSE_ARCHIVE" ] \
-    || { echo "[FAIL] --record-decision 은 사용자 답만 기록하는 모드다 — 다른 동작 옵션과 함께 쓸 수 없다(--feature·--branch·--worktree 만 함께 쓴다)" >&2; exit 1; }
+    || { echo "[FAIL] --record-decision 및 --apply-decision 은 다른 동작 옵션과 함께 쓸 수 없다(--feature·--branch·--worktree 만 함께 쓴다)" >&2; exit 1; }
 fi
 
 # ---------- --contract-change-apply: 승인된 계약 변경 계획의 적용 — 인자 조합 검사 ----------
@@ -267,6 +270,7 @@ if [ "$CONTRACT_IMPACT" = 1 ]; then
   LOCATE_ONLY=--contract-impact
 elif [ -n "$RECORD_DECISION_INPUT" ]; then
   LOCATE_ONLY=--record-decision
+  [ "$APPLY_DECISION" = 0 ] || LOCATE_ONLY=--apply-decision
 elif [ -n "$CONTRACT_CHANGE_APPLY" ]; then
   LOCATE_ONLY=--contract-change-apply
 elif [ "$SUPERSEDE_DOC_GAP" = 1 ]; then
@@ -334,7 +338,13 @@ if [ -n "$WORKTREE" ]; then
     || [ "$wt_root" != "$ROOT" ] || { echo "[FAIL] --worktree 가 현재 main working tree 를 가리킴 — 분리된 디렉터리여야 한다" >&2; exit 1; }
   # gitignore 된 안전 게이트 설정(.codex, .claude/settings.json, .claude/hooks)은 --feature 모드와 같이 원본에서 복사한다(실패는 중단)
   # 미리 보기는 복사하지 않는다 — 누락은 contract_impact_report 가 보고만 한다
-  [ -n "$FEATURE_ID" ] || [ -n "$LOCATE_ONLY" ] || { source "$SKILL_DIR/scripts/feature-worktree.sh"; feature_worktree_copy_gates "$ROOT" "$wt_root" || exit 1; }
+  # An answer may resume model work. Locate an existing tree only, then require
+  # the same project gates as a normal resume before any worker can start.
+  if [ "$APPLY_DECISION" = 1 ] || { [ -z "$FEATURE_ID" ] && [ -z "$LOCATE_ONLY" ]; }; then
+    source "$SKILL_DIR/scripts/feature-worktree.sh"
+    feature_worktree_copy_gates "$ROOT" "$wt_root" || exit 1
+    [ "$APPLY_DECISION" = 0 ] || FEATURE_WORKTREE_MODE=reused
+  fi
   [ "$CONTRACT_IMPACT" = 0 ] || [ "$(cd "$wt_root" && pwd -P)" = "$(cd "$ROOT" && pwd -P)" ] || IMPACT_GATE_SOURCE="$ROOT"
   ROOT="$wt_root"
 fi
@@ -358,7 +368,7 @@ if [ "$(cd "$PROJECT_ROOT" && pwd -P)" != "$(pwd -P)" ]; then
   CORE_RULES_FILE="$PROJECT_ROOT/.claude/hooks/core_rules.md"
   CONVENTIONS_FILE="$PROJECT_ROOT/conventions.md"
   # 미리 보기는 워커 규칙을 읽지 않고 게이트 설정을 복사하지도 않는다 — 누락은 보고만 하고(contract_impact_report) 여기서 멈추지 않는다
-  [ -f "$CORE_RULES_FILE" ] || [ -n "$LOCATE_ONLY" ] || { echo "[FAIL] worktree 에 core_rules.md 없음: $CORE_RULES_FILE — .claude/hooks 를 커밋하거나 복사하라" >&2; exit 1; }
+  [ -f "$CORE_RULES_FILE" ] || { [ "$APPLY_DECISION" = 0 ] && [ -n "$LOCATE_ONLY" ]; } || { echo "[FAIL] worktree 에 core_rules.md 없음: $CORE_RULES_FILE — .claude/hooks 를 커밋하거나 복사하라" >&2; exit 1; }
   echo "[feature-run] 프로젝트 경로 재바인딩: $PROJECT_ROOT (규칙·conventions·워커 스킬을 이 worktree 에서 읽는다)"
 fi
 

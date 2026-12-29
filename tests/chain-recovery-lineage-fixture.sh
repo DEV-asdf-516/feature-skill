@@ -72,6 +72,12 @@ while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; --output-schema|-m
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
 unit="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"
 echo "worker $unit" >> "$MOCK_LOG"; printf '%s' "$prompt" > "$MOCK_STATE/prompt-$unit.txt"
+if [ -f "$MOCK_STATE/gap-$unit.json" ]; then
+  jq -c '{status:"UNDECIDED",undecided:.,delegated_choices:[],tests:[],context_updates:{upsert:[],remove:[]}}' "$MOCK_STATE/gap-$unit.json" > "$out" || exit 9
+  mv "$MOCK_STATE/gap-$unit.json" "$MOCK_STATE/gap-$unit.used" || exit 9
+  printf '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":1}}\n'
+  exit 0
+fi
 if [ -f "$MOCK_STATE/work-$unit.sh" ]; then bash "$MOCK_STATE/work-$unit.sh" || exit 9
 else
   file="$(printf '%s\n' "$prompt" | sed -n 's/^\[UNIT SCOPE\] \({.*}\).*$/\1/p' | head -1 | jq -r '.files[0]')"; echo "worker $unit" >> "$file"

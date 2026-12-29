@@ -38,7 +38,7 @@ _user_escalation_stage_docs_hash() { # target
   contract_fingerprint_hash "stage-docs-$1" 0
 }
 _user_escalation_journal_prefix_sha() { # n → 원장 앞 n 줄(각 줄 끝 개행 포함)의 sha256
-  if [ -f "$DECISIONS_JOURNAL" ]; then head -n "$1" "$DECISIONS_JOURNAL" | sha256_stdin; else printf '' | sha256_stdin; fi
+  if [ "$1" -gt 0 ] && [ -f "$DECISIONS_JOURNAL" ]; then head -n "$1" "$DECISIONS_JOURNAL" | sha256_stdin; else printf '' | sha256_stdin; fi
 }
 # 에스컬레이션 기록(WAITING_USER). 합의 루프가 consensus-<target>.json 을 초기화하기 **전에** 부른다 — DEADLOCK/MAX_ROUNDS 의 마지막 실제 리뷰가 사라지지 않게.
 user_escalation_record() { # target reason review round
@@ -168,4 +168,24 @@ consensus_next_action() { # design | impl [gap-closed]
   [ -f "$WORK_DIR/consensus-$t.json" ] || { echo NOT_STARTED; return 0; }
   step="$(jq -r '.next_step // ""' "$WORK_DIR/consensus-$t.json")" || return 1
   if [ "$step" = DESIGNER_PENDING ]; then echo RESUME_ROLE_UNDETERMINED; else echo VALIDATOR; fi
+}
+
+# ---------- 합의 단계 사용자 에스컬레이션 안내 ----------
+consensus_failure_note() { [ ! -s "$WORK_DIR/consensus-failure.txt" ] || printf ' — %s' "$(cat "$WORK_DIR/consensus-failure.txt")"; }   # 합의 루프가 이번 실행에 남긴 실패 사유
+# 합의 루프가 exit 2 로 돌아왔을 때의 NEED_USER detail. 사용자 에스컬레이션(WAITING_USER)이면 답 없는 blocker 를 채운 --record-decision 입력을 끝에 준다.
+# 그 외 exit 2(DESIGNER_SCOPE_VIOLATION 등)는 에스컬레이션 체크포인트가 없으므로 state.json 을 보라는 안내만 한다.
+escalation_detail() { # target docs
+  if [ "$(user_escalation_step "$1")" != WAITING_USER ]; then printf '%s' "$WORK_DIR/state.json 의 status 와 사유를 확인$(jq -r '.detail // empty | " — " + .' "$WORK_DIR/state.json")"; return 0; fi
+  local unanswered open_questions
+  unanswered="$(user_escalation_unanswered "$1" | paste -sd, -)"
+  open_questions="$(jq -r --arg ids "$unanswered" '
+    ($ids | split(",")) as $open |
+    [.issues[] | .id as $id | select($open | index($id)) |
+       "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)]
+      | join(" ; ")' "$(user_escalation_file "$1")")"
+  printf '%s' "사용자 결정이 최종이다. 모든 답이 반영되면 USER_RESOLVED로 재개한다(검증자 PASS 아님). 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 계약 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: ${open_questions:-없음}.$([ -z "$unanswered" ] || printf ' %s' "$(decision_record_guide ESCALATION "$1")")"
+}
+consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자 수리인지 로그에 남긴다(둘은 다른 provenance)
+  [ "$(jq -r '.status // ""' "$WORK_DIR/state.json" 2>/dev/null)" != USER_RESOLVED ] \
+    || log "$1 단계: 사용자 수리(USER_RESOLVED, $(user_escalation_field "$1" '.reason'), blocker $(user_escalation_field "$1" '[.issues[].id] | join(",")')) — 검증자 PASS 아님, $(user_escalation_file "$1")"
 }

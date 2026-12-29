@@ -22,11 +22,13 @@ if [ -n "${REBIND_BASELINE_DIR:-}" ]; then
   done
 fi
 STAGES="${RUN%/*}/run-stages.sh"
+GAP_STAGE="${RUN%/*}/run-doc-gap.sh"
+cp "$GAP_STAGE" "$TMP/gap-stage.original"
 cp "$RUN" "$TMP/runner.original"; cp "$STAGES" "$TMP/stages.original"
 sed -i.bak 's/^WORKER_SESSION_ROTATE_INPUT_TOKENS=.*/WORKER_SESSION_ROTATE_INPUT_TOKENS=0/; s/^MAX_TEST_RETRIES=.*/MAX_TEST_RETRIES=2/' "$CFG" && rm -f "$CFG.bak"
 # Instrument only the disposable runner at real call boundaries, never skip a gate.
 inject() { # literal line / line to append
-  python3 - "$1" "$2" "$RUN" "$STAGES" <<'PY'
+  python3 - "$1" "$2" "$RUN" "$STAGES" "$GAP_STAGE" <<'PY'
 import sys
 from pathlib import Path
 old=sys.argv[1]; hits=[p for p in map(Path,sys.argv[3:]) if old in p.read_text()]
@@ -36,7 +38,7 @@ assert s.count(old)==1,(old,s.count(old))
 p.write_text(s.replace(old,old+'\n'+sys.argv[2]))
 PY
 }
-restore_runner() { cp "$TMP/runner.original" "$RUN"; cp "$TMP/stages.original" "$STAGES"; }
+restore_runner() { cp "$TMP/runner.original" "$RUN"; cp "$TMP/stages.original" "$STAGES"; cp "$TMP/gap-stage.original" "$GAP_STAGE"; }
 rebind_fixture() {
   local old; old="$(jq -r '.contract_fingerprint' .agent-work/worker-session.json)"
   # Only the authorization lookup is fixed. The old accepted journal and native
@@ -108,7 +110,7 @@ if [ "$CASE" = review-gap ]; then
   CONTRACT_FIXTURE_QUESTION='Map 과 선형 탐색 중 무엇인가' CONTRACT_FIXTURE_ANSWER=Map contract_fixture_decision "$TMP/repo" "$(contract_fixture_next_ud "$TMP/repo")" impl REVIEW_ISSUE "$tag"
   contract_fixture_gap_dec "$TMP/repo" DEC-901 IMP-001 "$tag"
   quota=0; slot=review-gap
-  crash_after='          doc_gap_worker_run_start "$gap_identity" "$cur_tree" "$WORK_DIR/review-gap-result.json" || env_error "doc-gap-resume.json 갱신 실패(review-gap 워커 시작 기록)"'
+  crash_after='  doc_gap_worker_run_start "$gap_identity" "$cur_tree" "$WORK_DIR/review-gap-result.json" || env_error "doc-gap-resume.json 갱신 실패(review-gap 워커 시작 기록)"'
 else
   SIM_SIDE='echo "BAD worker" >> src/a.txt' sim_agent "$DONE_JSON" || fail worker
   run; expect_req WORKER 'check-fix|check-fix-01' RESUME first-fix

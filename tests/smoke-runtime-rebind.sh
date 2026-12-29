@@ -442,7 +442,7 @@ pass "TST-012: 미완료 unit 이 남은 피처는 옛 세션 기록을 그대�
 restore rebound; jq '.contract_fingerprint = "unexplained"' "$AW/worker-session.json" > "$TMP/altered" && cat "$TMP/altered" > "$AW/worker-session.json"; mismatched "TST-012 설명되지 않는 지문"
 manage "$LAUNCHER" update --source "$SOURCE" --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" new > "$TMP/out" 2>&1 || fail "기본 버전을 새 버전으로 바꾸지 못함"   # 옛 버전이 없어도 명령이 돌게
 restore rebound; mv "$A" "$A.away"; mismatched "TST-012 없는 옛 버전"; mv "$A.away" "$A"
-run; [ "$RC" = 0 ] && [ "$(models)" = 'worker 05-last|reviewer|full-test' ] || fail "TST-012: 옛 버전을 되돌린 뒤 이어지지 않음($RC·$(reason)): $(models)"
+run; [ "$RC" = 0 ] && [ "$(models)" = 'worker 05-last|reviewer|full-test' ] || fail "TST-012: 옛 버전을 되돌린 뒤 이어지지 않음(${RC}·$(reason)): $(models)"
 pass "TST-012: 재결속으로 설명되지 않는 지문과 설치에 없는 옛 버전은 워커 없이 WORKER_SESSION_MISMATCH 로 멈춘다"
 smoke_case_done worker; fi
 echo "smoke-runtime-rebind: 모두 통과"

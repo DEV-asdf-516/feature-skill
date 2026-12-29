@@ -560,6 +560,7 @@ run_unit() { # unit-id
     case "$np_tag" in
       worker)
         RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
+        [ "${UNIT_GAP_READY:-0}" = 0 ] || return 0
         [ ! -f "$unit_dir/worker-rerun-owed.json" ] || mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 워커 재실행 의무 해제 실패"
         pending+=("$unit_dir/worker-result.json")
         if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
@@ -579,6 +580,7 @@ run_unit() { # unit-id
         for ((fix_i=1; fix_i<fixes; fix_i++)); do pending+=("$unit_dir/test-fix-$(printf '%02d' "$fix_i")-result.json"); done
         test_retries=$fixes
         RUN_TAG="$np_tag" run_worker worker-unit-fix.md "$unit_dir"
+        [ "${UNIT_GAP_READY:-0}" = 0 ] || return 0
         pending+=("$unit_dir/$np_tag-result.json");;
       *) env_error "unit $id: 알 수 없는 native 워커 요청 태그 '$np_tag'";;
     esac
@@ -644,6 +646,7 @@ run_unit() { # unit-id
       stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $id: 승인된 계획의 워커 호출 한도를 모두 써서 워커를 부르지 않았습니다. $(chain_recovery_verdict_text)"
     CHAIN_DISPATCH_TREE="$dispatch_tree" CHAIN_DISPATCH_INPUTS="$dispatch_inputs" \
       RUN_TAG=worker run_worker worker-unit.md "$unit_dir"
+    [ "${UNIT_GAP_READY:-0}" = 0 ] || return 0
     [ -z "${chain_restart_units:-}" ] || return 0
     [ ! -f "$unit_dir/worker-rerun-owed.json" ] || mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 워커 재실행 의무 해제 실패"
     pending+=("$unit_dir/worker-result.json")
@@ -756,6 +759,7 @@ run_unit() { # unit-id
     # 수정은 unit 범위 안에서만(같은 fresh 세션 규칙, 같은 사후 검사) — 리뷰어를 부르지 않고 바로 재검증한다
     CHAIN_DISPATCH_TREE="$check_tree" CHAIN_DISPATCH_INPUTS="$check_inputs" \
       TEST_LOG="$fix_log" RUN_TAG="test-fix-$(printf '%02d' "$test_retries")" run_worker worker-unit-fix.md "$unit_dir"
+    [ "${UNIT_GAP_READY:-0}" = 0 ] || return 0
     [ -z "${chain_restart_units:-}" ] || return 0
     pending+=("$unit_dir/test-fix-$(printf '%02d' "$test_retries")-result.json")
   done

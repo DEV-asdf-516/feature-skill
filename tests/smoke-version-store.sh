@@ -137,12 +137,15 @@ pass "P1: 시작점은 링크를 지나도 자기 저장소의 기본 버전을 
 # ===== U2 =====
 PROGRAM="$STORE/bin/feature-skill"   # 이후에는 설치된 시작점으로 부른다
 : > "$CALLS"; before="$(digest "$STORE" "$CLAUDE_CONFIG_DIR" "$HOME/.local/bin" "$SOURCE")"; sleep 1.1
-for args in "update" "update main" "update --source $SOURCE $CA" "update --runtime-dir $FEATURE_SMOKE_RUNTIME_DIR A"; do
-  # shellcheck disable=SC2086
-  run $args
+repeat_update() {
+  run "$@"
   [ "$RC" = 0 ] && grep -q '이미 설치된 버전' "$TMP/out" && [ ! -s "$CALLS" ] && [ "$(digest "$STORE" "$CLAUDE_CONFIG_DIR" "$HOME/.local/bin" "$SOURCE")" = "$before" ] \
-    || fail "U2: 반복 '$args' 가 무언가를 빌드하거나 바꿈(rc $RC): $(cat "$CALLS")"
-done
+    || fail "U2: 반복 '$*' 가 무언가를 빌드하거나 바꿈(rc $RC): $(cat "$CALLS")"
+}
+repeat_update update
+repeat_update update main
+repeat_update update --source "$SOURCE" "$CA"
+repeat_update update --runtime-dir "$FEATURE_SMOKE_RUNTIME_DIR" A
 pass "U2: 같은 커밋의 반복 update 는 cargo 0회, 저장소·진입 문서의 내용·시각 불변"
 
 # ===== U3 =====

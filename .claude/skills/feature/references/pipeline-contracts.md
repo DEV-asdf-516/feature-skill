@@ -25,7 +25,7 @@
 
 - **정본과 수용.** 계약은 `.agent-work/feature-contract.json`(canonical JSON — key 를 UTF-16 code unit 순서로 정렬한 공백 없는 바이트, 정본 sha = 그 파일의 sha256) 하나다. 오케스트레이터는 TOON 초안 `contract-draft.toon` 만 쓰고, 러너가 시작 때(G1) decode → 스키마 → canonical → base(`contract-draft.base`) 대조 → 관계·구조 검사 → 소유권 → 프로젝트 preflight(설정했고 stage IMPL 일 때) → marker → 정본 교체 순으로 수용한다(`CONTRACT_DRAFT_INVALID` 면 정본·state·원장 불변).
   러너 checkpoint `contract-state.json`(canonical sha·request.txt sha·동결된 request 절·원장 줄 수와 prefix sha·수용 marker)이 정본·원장 무결성을 지킨다 — 손으로 고치지 않는다. 디자이너는 candidate 파일(`reviews/designer-candidate-<target>-round-NN.toon`)과 disposition 파일을 고치고 러너가 같은 경로로 수용한다(`DESIGNER_CANDIDATE_REJECTED`). 모든 계약 연산(TOON·canonical·스키마·검사·diff·소유권·projection·closure·payload·원장 검증)은 설치된 Rust 실행 파일 `bin/feature-contract` 한 곳이며 bash 는 `lib/contract/feature-contract.sh` 래퍼로만 부른다.
-- **원장.** `decisions.jsonl` 은 append-only 다. USER_DECISION(`id`·`scope` design|impl·`question`·`answer`·`source`·선택 `link{kind:ESCALATION|WORKER_GAP|REVIEW_ISSUE, key}`·`scope_extension`)은 열린 대기의 답이면 `--record-decision` 이 체크포인트의 질문으로 만들고(아래 "사용자 답 기록 입력"), 러너에 질문이 없는 새 결정이면 오케스트레이터가 직접 append 한다. 디자이너·수정자 disposition 은 러너가 DISPOSITION 으로 붙인다. 기록된 앞부분 변경은 `DECISION_JOURNAL_TAMPERED`, 잘못된 새 줄(스키마·id·link 형식, scope≠impl 인 gap 답, 꺾쇠 플레이스홀더)은 `DECISION_JOURNAL_INVALID`.
+- **원장.** `decisions.jsonl` 은 append-only 다. USER_DECISION(`id`·`scope` design|impl·`question`·`answer`·`source`·선택 `link{kind:ESCALATION|WORKER_GAP|REVIEW_ISSUE, key}`·`scope_extension`)은 열린 대기의 답이면 `--apply-decision` 또는 `--record-decision`이 체크포인트의 질문으로 만들고(아래 "사용자 답 기록 입력"), 러너에 질문이 없는 새 결정이면 오케스트레이터가 직접 append 한다. 디자이너·수정자 disposition 은 러너가 DISPOSITION 으로 붙인다. 기록된 앞부분 변경은 `DECISION_JOURNAL_TAMPERED`, 잘못된 새 줄(스키마·id·link 형식, scope≠impl 인 gap 답, 꺾쇠 플레이스홀더)은 `DECISION_JOURNAL_INVALID`.
 - **projection.** `feature-scope.json`(모든 IMP `changes` + 적용된 범위 확장)과 `implementation-units.json`(unit 별 scope·argv)은 러너가 워커 진입 때 `feature-contract project` 로 만든다. lock 이 없으면 다시 쓰고, lock 이 있는데 정본에서 만든 결과와 다르면 `SCOPE_MANIFEST_CHANGED`/`UNITS_MANIFEST_CHANGED` 로 멈춘다(손편집 금지).
 - **closure.** unit 계약은 unit 레코드에서 참조를 따라간 레코드·결속 USER_DECISION(`local.json`)과 전역 입력(어느 레코드도 참조하지 않는 결정·conventions·버전 묶음 — `global.json`)이다. 완료 판정·재개·영향 확정(`UNIT_CONTRACT_IMPACT_REQUIRED`)·`[CHANGED CONTRACT]`(ID/필드 diff compact JSON)가 이 지문을 쓴다. 문서 절 heading/slug 참조는 없다.
 - **targeted test argv.** `targeted_test` 는 `{argv, cwd:"WORKTREE_ROOT", env_policy:"PROJECT_ISOLATED", timeout_sec?}` 다 — 셸 해석 없이 실행하고 하네스 내부 변수(`TARGETED_TEST_UNSET_ENV`)를 테스트 환경에서 뺀다. `argv[0]` 은 unit 진입 때 한 번 검사한다(`UNIT_TEST_COMMAND_INVALID`, 워커 0회·retry 차감 없음). 이 실행과 Unit 정적 검사는 러너의 몫이다. 워커는 이 검사들을 먼저 돌리지 않고 결과를 돌려주는 것이 기본이다. 코드를 쓰거나 원인을 찾는 데 필요한 최소 사례만 직접 돌리고, 목록 전체는 진단에 필요할 때만 이유를 적고 돌린다. 워커의 `tests` 보고는 판정에 쓰지 않는다.
@@ -142,6 +142,8 @@ unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세�
   호출자가 판정한다). claude 워커 세션의 확정(`.session-feature-worker.new` → 확정 파일)은 CLI rc 가 아니라 호출자의 `role_session_accept` 가 `worker_result_valid` 통과 뒤에만 한다(codex 원장과 같은 2단계) — 첫 턴의 결과가 무효면 그 대화는 다음 실행에서 이어지지 않고 새 `--session-id` 로 시작한다.
   이미 확정된 세션의 후속 턴이 무효로 끝난 경우는 되돌릴 수 없으므로, 복구 뒤 재개 턴은 재개 프롬프트의 서열(합의 문서 → 현재 코드 → 세션 기억)로 그 턴의 기억을 덮는다. 디자이너·수정자(스키마 없는 편집 역할)의 세션 확정은 바뀌지 않는다. 레거시 단일 객체(`type` 없는 JSON 한 줄
   — 구형 json 출력·테스트 mock)만 별도 명시 경로로 읽는다. 판정은 셸/jq 뿐이다. 회귀: `tests/smoke-claude-result-events.sh`.
+- **승인 근거 재사용.** unit 워커의 `DOC_GAP` 중 선택지가 비어 있고 `basis_ref`가 직접 소유한 `IMP-<번호>.behavior`, `IMP-<번호>.responsibility` 또는 그 단일 IMP의 REQUIRED `DEC-<번호>.contract`인 경우만 검사한다. `decision_needed`가 해당 필드 전체와 정확히 같아야 한다. 모든 `paths`가 같은 단일 IMP의 EXACT_FILE이고 DEC 인용은 change_refs에도 있어야 한다. 불일치·생략·과거 같은 근거·다른 unit·권한 요청은 자동 해결하지 않는다.
+  확인된 원문과 출처를 `doc-gap-resume.json`의 해당 항목 `resolution`에 남긴다. 기록 당시 스냅샷과 현재 정본, 전달할 unit 레코드에서 다시 확인한다. `[RESOLVED GAPS]`의 `APPROVED_CONTRACT` 메모는 원장이나 정본 수정 없이 해당 unit으로 전달된다. 같은 묶음의 다른 질문은 실제 사용자 답과 연결된 DEC가 있어야 재개한다.
 - **해결된 unit 미결정은 재개 프롬프트에 ID 로 전달된다.** unit 워커가 `UNDECIDED` 로 멈추고 사용자가 원장에 `link{kind:"WORKER_GAP",key:"<unit-id>#<n>"}` 답을 append 해 체크포인트가 `WORKER_PENDING` 으로 수리되면, **그 unit 의 다음 워커 턴에만** `worker-unit.md` 의 `[RESOLVED GAPS]`(`${GAP_CONTEXT}`) 블록에 각 항목의 ID·원 질문·선택지·답 원문과
   그 gap key 를 `resolved_gap_refs` 로 가진 DEC id 를 넣는다(`doc-gap-resume.json` 의 `gaps[].key` 와 link key 로만 연결, 다른 unit 의 gap 은 넣지 않음, 정상 최초 호출은 빈 블록). 답이 없거나 일부만 있으면 해결로 추정하지 않는다(기존 WAITING_USER 계약). 전달 항목은 `units/<id>/resolved-gaps.json` 에 남고, 그 턴이 같은 ID·같은 질문·같은 위치를 다시 undecided 로 내면 세션 수용 전에 `RESOLVED_GAP_REPEATED` 로
   멈추고, 그 턴의 변경을 턴 이전 tree 로 되돌린 뒤에만 재개된다(`references/exit-states-resume.md` 의 `RESOLVED_GAP_REPEATED` 절). 회귀: `tests/smoke-resolved-gap-context.sh`.
@@ -338,6 +340,14 @@ RISK_VERIFY_CMD="scripts/risk-verify.sh"   # 리뷰 승인 뒤, TEST_CMD 앞.   
 
 기록은 `.agent-work/contract-preflight/`(`check-NNNN.log`·`last.json`)에 있고, 수용할 수 있다고 판정한 후보의 기록은 `accepted/<계약 sha>.json` 에도 남는다. unit 진입 재확인은 그 아래 `units/<id>/` 에 따로 남는다.
 
+## 답 적용 입력 (`--apply-decision`)
+
+입력 형식은 아래 기록 전용 명령과 같다. 러너가 만든 파일에 실제 답을 채운다. 이 명령에서만 답별 `record_ref`로 후보 하나를 지정할 수 있다. 모든 미답 key가 필요하다. 이전에 부분 기록한 답도 같은 이벤트의 원 질문과 대조한다. 앞선 답으로 이미 승인한 범위 확장 요청이 있으면 남은 답에 목록을 반복하지 않는다. 러너가 요청과 원장의 승인 답 한 건에서 같은 질문·unit·경로를 확인한다.
+
+- 워커·리뷰 gap은 구조화된 경로와 현재 unit, 승인된 확장 목록을 대조해 IMP 하나를 찾는다. 새 REQUIRED DEC에 해당 IMP, 사용자의 원 질문·답, `basis_refs`·`user_decision_refs`와 `resolved_gap_refs`를 연결한다. 확장 승인 목록으로 요청 파일을 생성한다. 범위 적용은 기존 엔진이 처리한다.
+- 합의 blocker는 근거·충돌 참조로 해당 단계 DES, IMP 또는 REQUIRED DEC 하나를 찾아 질문·답과 결정 ID를 연결한다. 대상이 불명확하거나 단계가 다르면 거부한다. 한 레코드에 추가할 수 없는 계약 변경은 수동으로 반영한다.
+- 원장 후보와 TOON 초안을 함께 검증한 뒤 일반 계약 변경 계획, 초안 수용과 후속 단계를 실행한다. 원장 append 이후의 중단은 기록된 답을 재사용한다. 기존 수용 게이트나 사용자 승인을 대체하지 않는다.
+
 ## 사용자 답 기록 입력 (`--record-decision`)
 
 절차는 `references/exit-states-resume.md` 의 "사용자 답 기록" 이다. 여기는 입력과 기록의 계약이다.
@@ -446,11 +456,11 @@ VERIFY_TIMEOUT_SEC=3600          # 최종 verify 한도(TEST_CMD + LINT_CMD 합�
   반대로 helper/local naming/intermediate/if·switch/for·stream/동등 overload/bounded collection 표현/반환 직전 alias 의 차이는 approach DEC 가 REQUIRED 로 적어 두었더라도 issue 가 아니다(명시 convention·사용자 결정이 요구한 경우만 예외)
   — 문서에 적혀 있다는 사실만으로 모든 문장이 동등한 강도의 contract 가 되는 것은 아니다. 리뷰어의 근거는 문서·project convention·인용된 reference 뿐이며 문서가 지정하지 않은 재사용 후보를 찾지 않는다. 워커가 material decision(책임 위치, shared component 확장 vs 병렬 책임, 호출 횟수가 달라지는 접근, transaction/lock/cache/retry, 외부 동작이 달라지는 분기, 새 standalone abstraction
   필요 여부)을 문서·reference·convention·직접 범위 precedent 어디서도 찾지 못하면 `DOC_GAP` 으로 돌려보내고, 골라 버렸으면 리뷰어가 `UNDECIDED_APPROACH` + `DOC_GAP` 으로 잡는다 — 어느 쪽이 나은지는 판단하지 않는다. local expression 으로는 DOC_GAP 을 만들지 않는다.
-  합의의 역할 경계: design consensus = 구현 전 요구·설계 계약 확정, impl consensus = **최초 워커 진입 전** implementation/approach/units 의 실행 가능성 검증(사전 게이트), 워커·리뷰어 DOC_GAP = 구현 중 발견된 미결정 material 사항 → 사용자에게 직접 escalation → 사용자 결정이 최종 → child validator/designer 재승인 없음.
+  합의의 역할 경계: design consensus = 구현 전 요구·설계 계약 확정, impl consensus = **최초 워커 진입 전** implementation/approach/units 의 실행 가능성 검증(사전 게이트), 승인 근거로 해결되지 않은 워커·리뷰어 DOC_GAP = 구현 중 발견된 미결정 material 사항 → 사용자에게 직접 escalation → 사용자 결정이 최종 → child validator/designer 재승인 없음.
   리뷰어·워커의 구체적 질문에 답해 approach 를 보강한 것은 새 implementation proposal 이 아니라 pending gap 의 resolution 이다.
-- 모호한 요구·갈리는 설계 판단은 추측 금지 — 사용자 질문 후 답을 원장 `decisions.jsonl` 에 기록하고(러너가 물은 질문이면 `--record-decision`, 아니면 USER_DECISION 직접 append) 계약 초안에 반영한다. scope 는 "그 질문이 어디서 발생했는가"가 아니라 **"그 결정이 처음 영향을 주는 단계"** 다:
+- 모호한 요구·갈리는 설계 판단은 추측 금지 — 사용자 질문 후 답을 원장 `decisions.jsonl` 에 기록하고(러너가 물은 질문이면 `--apply-decision` 또는 `--record-decision`, 아니면 USER_DECISION 직접 append) 계약 초안에 반영한다. scope 는 "그 질문이 어디서 발생했는가"가 아니라 **"그 결정이 처음 영향을 주는 단계"** 다:
   요구·외부 동작·설계(request·design 절)에 영향을 주는 결정은 질문이 impl 합의·워커·리뷰 중 어디서 나왔어도 `scope` `design`(design·impl 검증자가 모두 본다), 합의된 설계는 그대로이고 구현 수단(implementation·approach·units 절·범위)에만 영향을 주는 결정은 `impl`(impl 검증자만 본다
-  — design PASS 를 깨지 않는다). scope=impl 전부를 design 검증자에게 넘기지 않는다(단계 격리). 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS)의 답은 어느 blocker 에 대한 답인지 기계적으로 확인되도록 `link{kind:"ESCALATION",key:<blocker id>}` 를 갖는다(`--record-decision` 이 단다)
+  — design PASS 를 깨지 않는다). scope=impl 전부를 design 검증자에게 넘기지 않는다(단계 격리). 합의 에스컬레이션(ASK_USER/DEADLOCK/MAX_ROUNDS)의 답은 어느 blocker 에 대한 답인지 기계적으로 확인되도록 `link{kind:"ESCALATION",key:<blocker id>}` 를 갖는다(러너가 단다)
   (모든 blocker 에 답이 있어야 그 단계 검증자 재호출 없이 다음 단계로 간다. USER_DECISION 이 하나 늘었다는 사실만으로는 수리되지 않는다). 구현 후 gap 의 답도 같은 방식으로 어느 pending gap 에 대한 답인지 link 로 확인한다(ESCALATION 과 서로의 답으로 인정되지 않는다)
   — `link{kind:"REVIEW_ISSUE"}`(리뷰어) / `link{kind:"WORKER_GAP"}`(워커), key 는 detail 의 gap key 그대로. 모든 pending gap 에 비어 있지 않은 답이 있어야 워커가 재개되며, scope=impl 의미(impl 지문 포함, design PASS 무영향)는 그대로다.
   **link 를 단 답의 scope 는 그 체크포인트 계약이 정한 값 그대로 둔다**(ESCALATION 은 발생 단계, REVIEW_ISSUE/WORKER_GAP 은 `impl`) — link 는 "어느 pending 항목의 답인가"이고 scope 승격 수단이 아니다.

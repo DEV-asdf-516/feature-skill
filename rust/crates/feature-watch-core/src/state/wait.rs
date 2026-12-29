@@ -424,6 +424,7 @@ pub(super) fn wait_record(
     stage: Option<&str>,
     reason: Option<&str>,
     stop: &Value,
+    action: &Value,
     ledger_file: Result<Option<&[u8]>, &'static str>,
 ) -> Result<Option<Wait>, &'static str> {
     let Some(reason) = reason else {
@@ -586,6 +587,7 @@ pub(super) fn wait_record(
         }
         Ok(linked.iter().any(|(_, line, _)| fits(line)))
     };
+    let same_event = action["version"] == 1 && action["event_id"] == identity;
     let answered = match reason {
         "ASK_USER" | "DEADLOCK" | "MAX_ROUNDS" => {
             let target = stage.unwrap_or_default();
@@ -605,13 +607,33 @@ pub(super) fn wait_record(
             all
         }
         "UNDECIDED" | "REVIEW_DOC_GAP" => {
-            let tags = listed("gaps")?
-                .iter()
-                .map(|gap| field(gap, "tag"))
-                .collect::<Result<Vec<_>, &'static str>>()?;
             let mut all = true;
-            for tag in &tags {
-                all &= answer(&["WORKER_GAP", "REVIEW_ISSUE"], tag, &|line: &Value| {
+            for gap in listed("gaps")? {
+                let tag = field(gap, "tag")?;
+                // Only the runner resolves citations. Require its matching projection
+                // for this stop, even when other answers were recorded later.
+                if let Some(note) = gap.get("resolution").filter(|note| !note.is_null()) {
+                    if !same_event
+                        || reason != "UNDECIDED"
+                        || record["origin"] != "worker"
+                        || gap["kind"] != "DOC_GAP"
+                        || gap["link_kind"] != "WORKER_GAP"
+                        || note["source"] != "APPROVED_CONTRACT"
+                        || !is_text(gap.get("question"))
+                        || note["text"] != gap["question"]
+                        || !gap["options"].as_array().is_some_and(Vec::is_empty)
+                        || note["ref"] != field(gap, "basis_ref")?
+                        || !action["approved_notes"].as_array().is_some_and(|notes| {
+                            notes
+                                .iter()
+                                .any(|n| n["key"] == tag && n["ref"] == note["ref"])
+                        })
+                    {
+                        return Err("WAIT_RECORD_UNREADABLE");
+                    }
+                    continue;
+                }
+                all &= answer(&["WORKER_GAP", "REVIEW_ISSUE"], &tag, &|line: &Value| {
                     text(line, "scope").as_deref() == Some("impl")
                 })?;
             }
@@ -623,6 +645,9 @@ pub(super) fn wait_record(
     // schema, repeated id, link, placeholder), so no answer in it can be relied on, wherever it is.
     if !ledger_accepted(&lines, confirmed) {
         return Err("DECISION_LEDGER_UNREADABLE");
+    }
+    if reason == "REVIEW_ESCALATION" && same_event && action["code"] == "USER_PAUSED" {
+        return wait(Some("리뷰 보류 중"));
     }
     wait(answered.then_some(ANSWERED_LABEL))
 }

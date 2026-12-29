@@ -151,8 +151,11 @@ review_escalation_record() { # reason review attempt round tree
       issues:[$r[0].issues[] | {id, action, category, code_refs, basis_refs, why_blocks_now, required_outcome, allowed_actions:$actions}],
       snapshot:$snapshot, history:$history, next_step:"WAITING_USER", resolution:null, recorded_at:$now, updated_at:$now}' > "$REVIEW_ESCALATION.tmp" \
     && mv "$REVIEW_ESCALATION.tmp" "$REVIEW_ESCALATION" || return 1
+  review_resolution_template > "$REVIEW_RESOLUTION_TEMPLATE"
+}
+review_resolution_template() {
   jq --argjson v "$REVIEW_RESOLUTION_INPUT_VERSION" '{version:$v, feature_id, escalation_id, attempt, round, review_sha256,
-      resolutions:[.issues[] | {issue_id:.id, action:$hint}]}' --arg hint "$REVIEW_RESOLUTION_ACTION_HINT" "$REVIEW_ESCALATION" > "$REVIEW_RESOLUTION_TEMPLATE"
+      resolutions:[.issues[] | {issue_id:.id, action:$hint}]}' --arg hint "$REVIEW_RESOLUTION_ACTION_HINT" "$REVIEW_ESCALATION"
 }
 review_escalation_set() { # jq-filter [jq args...] — updated_at 갱신 포함
   local filter="$1"; shift
