@@ -6,7 +6,7 @@
 
 1. 같은 피처 명령에 `--contract-draft`를 붙여 수용된 설계에서 초안과 .base를 받는다. 기존 초안을 임의로 덮지 않는다. `[CONTRACT PLAN]`의 활성 검사·정책·쓰기 권한, `[CONTRACT EVIDENCE]`의 적중 근거와 변경될 단언, worktree conventions를 대조한다. 제공된 초안을 사용할 때도 필수 검사를 그대로 거친다.
 2. 직접 작성·수정할 때는 아래 구현 계약 작성의 해당 항목 1~4를 확인한다. stage IMPL에 설계를 유지하고 다음을 추가한다.
-   - IMP마다 정확한 CREATE/MODIFY 경로, 공개 심볼·소유 책임·외부 동작·상태 순서·필요한 설정과 테스트를 지정한다. 등록·내보내기·검사 경로와 영향받는 기존 테스트를 확인한다. 파일 삭제는 허용하지 않는다.
+   - IMP마다 정확한 CREATE/MODIFY 경로, 이름이 계약인 심볼·소유 책임·외부 동작·상태 순서·필요한 설정과 테스트를 지정한다. 등록·내보내기·검사 경로와 영향받는 기존 테스트를 확인한다. 파일 삭제는 허용하지 않는다.
    - TST는 관찰 결과로 AUTOMATED AC를 덮는다. 기존 검사와 선택자로 충분하면 재사용한다. 빠진 단언은 기존 사례에 보강하고 새로운 실패 양상이나 명시적 요구에만 별도 사례를 추가한다.
    - DEC는 material 결정과 강제 규칙을 REQUIRED로 명시하고, 구현 표현은 DELEGATED로 남긴다. 실제 근거·변경 경로 연결·공용 책임 재사용·동작 분기를 확인한다. 불확실한 제품 결정은 사용자에게 묻는다.
    - unit은 기능별로 순서대로 나눈다. IMP와 TST는 각각 한 번만 소유한다. 필요한 의존을 연결하고 해당 동작을 검증할 최소 충분한 targeted_test argv를 고른다. 영향이 불명확하면 검사한다. 검사기·테스트 선택자가 있으면 실행 없는 계획을 확인한다.
@@ -33,11 +33,15 @@
 설계 단계에서 연 근거는 다시 탐색하지 않는다: design 절을 쓸 때 열어 둔 `evidence`(path·줄 범위)는 그 뒤 그 경로가 바뀌지 않았으면(`git status`·`git diff -- <경로>` 로 확인한다 — 설계와 구현 계약 사이에는 워커가 돌지 않는다) 같은 사실을 다시 탐색하지 않고 그 범위만 다시 열어 대조한다. 바뀌었거나 범위가 불명확하면 다시 탐색한다. 이것은 오케스트레이터의 탐색 재사용일 뿐이다 — 검증자의 독립 대조를 대신하지 않고, 별도 증거 장부를 만들지 않는다.
 
 1. **`implementation` 절 — 무엇을** 구현하는가(도메인 지식)를 **material implementation contract** 수준으로 확정한다. 계획서가 아니지만 코드 blueprint 도 아니다 — 워커가 제품·아키텍처·책임 경계·재사용 관계·비용 특성을 새로 선택하지 않을 만큼만 구체화한다.
-   - `points`(IMP): 구현 대상마다 `design_refs`, `changes`(변경·생성 대상 경로와 파일 연산 — 아래 2번), material public·package `symbols`(path·name·`ADD`/`MODIFY`/`USE`·signature), `responsibility`(누가 판단·조립하는가), `behavior`(테스트할 observable behavior), 필요할 때만 `inputs`·`outputs`·`state`(외부 상태 변경)·`call_order`(중요한 호출·상태 변경 순서), 근거 `evidence`.
+   - `points`(IMP): 구현 대상마다 `design_refs`, `changes`(변경·생성 대상 경로와 파일 연산 — 아래 2번), 이름이 계약인 `symbols`(path·name·action, 필요한 경우에만 signature), `responsibility`(누가 판단·조립하는가), `behavior`(테스트할 observable behavior), 필요할 때만 `inputs`·`outputs`·`state`(외부 상태 변경)·`call_order`(중요한 호출·상태 변경 순서), 근거 `evidence`.
+   - **이름을 바꾸면 어떤 계약이 깨지는가?** 외부 API, 기존에 재사용할 심볼, 다른 unit이 의존하는 인터페이스, 프레임워크 바인딩, 사용자나 규칙이 정확히 지정한 이름은 근거와 함께 고정한다. `public`·package 가시성만으로는 부족하다.
+     같은 unit 안에서 새로 정의하고 모든 호출부를 함께 바꿀 수 있는 내부 메서드는 책임과 입출력 의미만 적는다. 동등한 시그니처와 이름은 워커가 정한다. 해당 항목은 `symbols`에서 빼고 남는 항목이 없으면 `symbols: []`로 둔다. DEC·호출 순서·테스트에도 그 이름을 다시 고정하지 않는다.
+     예를 들어 기존 저장소에서 대상 ID만 배치당 한 번 읽는 결정에는 저장소·조건·반환 의미·호출 횟수를 적는다. 작명 패턴은 지키되 그 안의 이름이나 비용이 같은 쿼리 표현은 위임한다. 조회 책임이나 횟수까지 위임하지 않는다.
    - `tests`(TST): `acceptance_refs`·`implementation_refs`·`input_fixture`·`observable_assertion`(테스트 계약). INVARIANT 가 아닌 DES 는 AC(MANUAL 포함)가 가리키거나 그 DES 를 실현하는 IMP 를 TST 가 덮어야 한다(`TRACE_DES_UNVERIFIED`).
    - **기존 검증을 먼저 배정한다.** TST 는 확인할 동작을 기록한다. 새 테스트 함수·파일의 수를 정하지 않는다. 기존 테스트의 입력, 실제 진입점, 관찰 결과와 실행 선택자를 대조한다. 이미 회귀를 잡으면 해당 경로·사례를 `input_fixture` 에 인용하고 기존 검사를 실행한다. 바꿀 내용이 없는 테스트 파일은 `changes` 에 넣지 않는다.
      같은 경로에서 단언 하나가 빠졌으면 그 사례를 보완한다. 새 사례는 놓치는 실패 양상이나 사용자·프로젝트의 명시 요구가 있을 때 추가한다. 여러 AC 를 같은 입력과 단언으로 검증하면 `acceptance_refs` 로 묶는다. 구현 문자열·private helper 호출만 확인하면 실제 동작이 깨져도 통과할 수 있으므로 공개 진입점과 관찰 가능한 결과를 우선한다.
      각 AUTOMATED AC 는 TST 에 연결하고 TST 마다 소유 unit 을 하나만 지정한다. 별도 TST 를 맡지 않은 unit 은 `test_refs: []` 도 가능하다. 모든 unit 의 `targeted_test` 는 계속 필수다. 빈 명령이나 MANUAL 전환으로 검사를 생략하지 않는다.
+   - 요구나 규칙에 전체 검증 대상이 명시돼 있으면 구현에서 새로 드러난 대상도 대조한다. 예를 들어 변경 쿼리마다 실행 계획을 요구하면 신규 조회도 해당 범위에 포함되는지 확인해 담당 unit과 검증 방법에 반영한다. 호출 횟수로 실행 계획 측정을 대신하지 않는다.
    - 쓰지 않는 것: private helper 이름·개수, local 변수 이름, local collection 배치, for/stream, 동일 overload 중 하나, 의미 차이 없는 intermediate result type, production pseudocode(material control-flow 가 복잡해 오해를 막을 때만 DEC 의 `control_flow` 로).
 2. **변경 범위 — IMP 의 `changes`.** 이번 피처가 변경·생성하는 **정확한 경로**와 그 경로에 하는 파일 연산 `operation` 을 IMP 마다 적는다. 러너가 워커 진입 때 정본에서 실행 projection `feature-scope.json`(모든 changes 의 합집합)과 `implementation-units.json`(unit 별 scope)을 만들고 `feature-scope.lock.json`·`implementation-units.lock.json` 으로 확정한다 — 두 파일은 작성 대상이 아니다.
    - `CREATE`: 지금 없는 경로. `NEW_FILE_ROOT` 는 이것만 받는다(`CHANGE_OPERATION_KIND`).
@@ -63,9 +67,9 @@
      `implementation_ref` 는 그 DEC 의 `implementation_refs` 중 하나(`DECISION_CHANGE_REF_UNLINKED`), `path` 는 그 IMP 의 `changes` 가 덮는 경로(`DECISION_CHANGE_REF_OUT_OF_SCOPE`)여야 한다. 워커 gap 을 해결하는 DEC 는 그 gap 의 답이 `scope_extension` 으로 승인한 경로도 쓸 수 있다.
      다른 unit 의 IMP 를 참조하는 것은 읽기 의존일 뿐 그 파일의 쓰기 권한이 아니다. 그 파일을 바꿔야 하면 바꾸는 IMP 를 참조하거나 자기 IMP 의 `changes` 에 더한다(같은 파일을 여러 unit 이 차례로 고쳐도 된다).
    - **완성도 기준 = material contract 의 충분성.** 합의는 워커의 모든 판단을 제거하기 위한 것이 아니라, 워커가 소유하면 안 되는 제품·아키텍처·solution-shape 판단만 선점하기 위한 것이다. 판정 문장: 두 구현이 request/design/conventions 를 모두 만족하고 외부 동작·책임 배치·재사용 경로·상태 의미·안전성·의미 있는 비용 특성이 동일하다면, 서로 다른 production diff 가 나온다는 사실만으로 계약 공백이 아니다.
-     **material decision**(사전 합의 대상) = 사용자에게 관찰되는 동작·API 계약 / public·package-level 계약·프레임워크 진입점 계약 / 영속 데이터 모델·정합성 / transaction boundary / concurrency·locking / 보안·권한·개인정보 경계 / layer·module·domain 의 responsibility placement / 기존 공용 책임의 REUSE·EXTEND vs 새 병렬 책임 / sync·async·background
+     **material decision**(사전 합의 대상) = 사용자에게 관찰되는 동작·API 계약 / 호출자가 의존하는 인터페이스·프레임워크 진입점 계약 / 영속 데이터 모델·정합성 / transaction boundary / concurrency·locking / 보안·권한·개인정보 경계 / layer·module·domain 의 responsibility placement / 기존 공용 책임의 REUSE·EXTEND vs 새 병렬 책임 / sync·async·background
      실행 의미 / retry·fallback·cache·error semantics / DB·network·외부 API 호출 topology·횟수 / 실제 요구 규모에서 의미 있게 다른 시간·공간 비용 / 되돌리기 어려운 새 production abstraction·type·state representation / 사용자·명시적 convention 이 직접 요구한 방식.
-     **local implementation expression**(워커 소유) = local 변수 이름 / intermediate local vs inline / 같은 클래스 안의 private helper 추출 vs inline 과 그 signature / if vs switch / 단순 for vs stream / 동일 의미의 SDK·API overload / builder 표현 / 외부 상태·I/O·복잡도에 영향 없는 collection 생성 위치 / 작은 bounded in-memory
+     **local implementation expression**(워커 소유) = 위 1번의 내부 메서드 표현 / local 변수 이름 / intermediate local vs inline / 같은 클래스 안의 private helper 추출 vs inline 과 그 signature / if vs switch / 단순 for vs stream / 동일 의미의 SDK·API overload / builder 표현 / 외부 상태·I/O·복잡도에 영향 없는 collection 생성 위치 / 작은 bounded in-memory
      collection 의 동등한 algorithm 표현 / 반환 직전 local 유무 / 포맷·import·line break / 같은 책임 안의 사소한 private control-flow(명시적 project convention 이 정한 것은 convention 우선). 역할 경계: 오케스트레이터가 material decision 을 결정하고, 워커는 그 안에서 저장소 관례에 맞는 가장 단순한 local 표현을 고르며, 리뷰어는 material 계약·convention·새 standalone
      abstraction 을 잡는다.
    - **REQUIRED — material decision 또는 사용자·convention 이 명시적으로 고정한 구현 계약만.** 예: "Extend the existing NotificationRepository; do not add a separate repository", "Call the external API once per batch", "Use a Redis lock", "Change state A then B inside one transaction", "Record FAILED without retry".

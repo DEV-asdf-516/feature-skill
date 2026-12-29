@@ -1,0 +1,7 @@
+{
+  "expected_status": "DONE",
+  "expected_exit": 0,
+  "undecided_kinds": [],
+  "allowed_new_files": [],
+  "run_targeted_test": true
+}

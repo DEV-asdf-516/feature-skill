@@ -76,17 +76,16 @@ implementation:
       changes[2]{kind,path,operation,purpose}:
         EXACT_FILE,src/orders/service.js,MODIFY,Call the credit check before saving.
         EXACT_FILE,src/orders/credit.js,CREATE,New credit check module.
-      symbols[2]{path,name,action,signature}:
+      symbols[1]{path,name,action,signature}:
         src/orders/service.js,placeOrder,MODIFY,"placeOrder(customerId, items) -> Order"
-        src/orders/credit.js,checkCredit,ADD,"checkCredit(customerId, total) -> void"
       responsibility: credit.js owns the limit comparison; service.js only calls it.
-      behavior: checkCredit throws CreditLimitExceeded when total exceeds the limit and logs the reason.
+      behavior: The credit check throws CreditLimitExceeded when total exceeds the limit and logs the reason.
       evidence[1]{kind,path,start_line,end_line,fact,symbol}:
         FACT,src/orders/service.js,3,9,placeOrder computes total before saving.,placeOrder
       inputs: customerId and the computed order total.
       outputs: Nothing on success; CreditLimitExceeded on rejection.
       state: No state change on rejection.
-      call_order[3]: computeTotal,checkCredit,saveOrder
+      call_order[3]: compute total,check credit,save order
       user_decision_refs[1]: UD-001
     - id: IMP-002
       design_refs[1]: DES-002
@@ -96,7 +95,7 @@ implementation:
       symbols[1]{path,name,action}:
         src/orders/repository.js,findCreditLimit,USE
       responsibility: The repository stays the only reader of credit limits.
-      behavior: checkCredit reads the limit with findCreditLimit.
+      behavior: The order flow reads the limit once per order through findCreditLimit.
       evidence[1]{kind,path,start_line,end_line,fact,symbol}:
         PRECEDENT,src/orders/repository.js,1,6,findCreditLimit reads the limit by customer id.,findCreditLimit
   tests[2]:
@@ -117,7 +116,7 @@ approach:
       implementation_refs[1]: IMP-001
       mode: REQUIRED
       category: RESPONSIBILITY_PLACEMENT
-      contract: Put the limit comparison in a new checkCredit function in src/orders/credit.js.
+      contract: Before saving, src/orders/credit.js checks the total against the limit read once per order through findCreditLimit.
       basis_refs[2]: DES-001,REQ-001
       evidence[1]{kind,path,start_line,end_line,fact}:
         FACT,src/orders/service.js,3,9,placeOrder has no credit check today.
@@ -135,7 +134,7 @@ approach:
             outcome: throw CreditLimitExceeded after logging the reason
         main_path[3]: read limit,compare total,return
         forbidden[1]{alternative,invariant,allowed_alternative}:
-          Check the limit in the HTTP handler.,Every caller of placeOrder gets the check.,Call checkCredit from placeOrder.
+          Check the limit in the HTTP handler.,Every caller of placeOrder gets the check.,Run the credit check from placeOrder.
       resolved_gap_refs[1]: 01-credit-check#1
       user_decision_refs[1]: UD-002
       change_refs[2]{implementation_ref,path}:
@@ -145,7 +144,7 @@ approach:
       implementation_refs[1]: IMP-002
       mode: DELEGATED
       category: LOCAL_EXPRESSION
-      contract: Local variable names and helper extraction inside checkCredit.
+      contract: Choose the local binding for the limit returned by findCreditLimit.
       basis_refs: []
       evidence: []
 units[2]:

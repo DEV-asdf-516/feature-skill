@@ -33,7 +33,8 @@
 # 26: impl 재합의가 최신 WORKER_GAP 결정의 unit·경로에 결속된 change_refs 예외를 인정한다. 결정론적 검사·사슬 지문 포맷은 그대로다.
 # 27: 탐색 범위를 고정된 한 단계(직접 호출부·피호출부)에서 '계약의 구체적 주장을 확인하는 데 필요한 만큼'으로 바꾸고 같은 호출 안의 중복 설명을 정리했다.
 #     impl 단계에는 contract-evidence.json(참고 검색 결과)의 경로를 알린다. 입장 조건·category·스키마 필드·라운드는 그대로(schema_version 만 27).
-VALIDATOR_CONTRACT_VERSION=27
+# 28: 신규 내부 메서드의 작명 재량과 명시적 검증 대상의 범위를 구현 합의에서 구분한다.
+VALIDATOR_CONTRACT_VERSION=28
 
 # --- 리뷰어 계약 버전 ---
 # 리뷰어 프롬프트·수정자 프롬프트·impl-review 스키마·impl-review-loop 의 연계 검사 중 하나라도 바뀌면 올린다.
@@ -54,7 +55,8 @@ VALIDATOR_CONTRACT_VERSION=27
 # 19: 계약 정본 전환 — 리뷰어·수정자는 [FEATURE CONTRACT] TOON 을 받고(Markdown 경로 지시 없음), basis_refs 는 contract:<ID>[/필드]·source:<경로>:La-Lb·decision:<UD> 문법이며
 #     러너가 실재를 검사한다(refs --stage review). 수정자 판정은 decisions.md 가 아니라 라운드별 disposition 파일(fixer-dispositions-round-NN.jsonl)이다.
 # 22: 리뷰어 읽기 범위도 같은 목적 기준으로 바꿨다(입장 조건은 그대로). [REFERENCE CODE] 블록이 상한을 넘으면 리뷰 diff 가 바꾼 파일과 직전 리뷰 issue 가 가리킨 파일의 블록에 본문 자리를 먼저 준다.
-REVIEWER_CONTRACT_VERSION=22
+# 23: 내부 메서드의 동등한 표현과 계약상 이름·작명 규칙 위반을 구분한다.
+REVIEWER_CONTRACT_VERSION=23
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을

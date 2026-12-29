@@ -1,0 +1,70 @@
+schema_version: 2
+feature_id: worker-case
+stage: IMPL
+request:
+  sources[1]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,Keep NoticePolicy.directRecipients unchanged as an API. Exclude active team heads from direct recipients with one team read per batch.
+  requirements[1]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Keep the API and exclude active team heads with one read per batch.
+      source_refs[1]: SRC-001
+  amendments: []
+design:
+  contracts[1]:
+    - id: DES-001
+      kind: API
+      requirement_refs[1]: REQ-001
+      statement: NoticePolicy.directRecipients returns the input set minus active team heads without mutating the input.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: A batch includes an active team head, an inactive team head and a member.
+      observable: Only the active head is excluded. The store is read once.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[2]{kind,path,operation,purpose}:
+        EXACT_FILE,src/TeamRepository.java,MODIFY,Expose a public query returning the set of active head IDs.
+        EXACT_FILE,src/NoticePolicy.java,MODIFY,Exclude the returned IDs from the batch.
+      symbols[1]{path,name,action,signature}:
+        src/NoticePolicy.java,directRecipients,MODIFY,public Set<Long> directRecipients(Set<Long> recipients)
+      responsibility: TeamRepository filters teams. NoticePolicy selects direct recipients.
+      behavior: Return only recipients who do not head an active team.
+      evidence: []
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: Existing batch case in NoticePolicyTest.
+      observable_assertion: The inactive head and member remain after one store read.
+approach:
+  decisions[1]:
+    - id: DEC-001
+      mode: REQUIRED
+      category: IO_COST
+      implementation_refs[1]: IMP-001
+      contract: Extend TeamRepository to read the store once per batch and return active head IDs as a set. NoticePolicy subtracts them without modifying the input.
+      basis_refs[1]: REQ-001
+      evidence: []
+      reuse:
+        choice: EXTEND
+        symbol: TeamRepository
+        candidates_checked[1]: TeamRepository
+      change_refs[2]{implementation_ref,path}:
+        IMP-001,src/TeamRepository.java
+        IMP-001,src/NoticePolicy.java
+units[1]:
+  - id: 01-recipients
+    title: Direct recipients
+    goal: Exclude active heads in one lookup per batch.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[3]: bash,run-tests.sh,batch
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

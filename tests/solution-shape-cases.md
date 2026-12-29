@@ -21,7 +21,7 @@ request/design → designer/orchestrator → implementation.md + approach.md (= 
                └─ 아니오(외부 동작·책임 배치·재사용 경로·상태 의미·안전성·의미 있는 비용이 같음) → DELEGATED 또는 아예 적지 않음
 ```
 
-**material decision** = 사용자에게 관찰되는 동작·API 계약 / public·package-level 계약·프레임워크 진입점 계약 / 영속 데이터 모델·정합성 / transaction boundary / concurrency·locking / 보안·권한·개인정보 경계 / layer·module·domain 의 responsibility placement / 기존 공용 책임의 REUSE·EXTEND vs 새 병렬 책임 / sync·async·background 실행 의미 / retry·fallback·cache·error semantics / DB·network·외부 API 호출 topology·횟수 / 실제 요구 규모에서 의미 있게 다른 시간·공간 비용 / 되돌리기 어려운 새 production abstraction·type·state representation / 사용자·명시적 convention 이 직접 요구한 방식.
+**material decision** = 사용자에게 관찰되는 동작·API 계약 / 호출자가 의존하는 인터페이스·프레임워크 진입점 계약 / 영속 데이터 모델·정합성 / transaction boundary / concurrency·locking / 보안·권한·개인정보 경계 / layer·module·domain 의 responsibility placement / 기존 공용 책임의 REUSE·EXTEND vs 새 병렬 책임 / sync·async·background 실행 의미 / retry·fallback·cache·error semantics / DB·network·외부 API 호출 topology·횟수 / 실제 요구 규모에서 의미 있게 다른 시간·공간 비용 / 되돌리기 어려운 새 production abstraction·type·state representation / 사용자·명시적 convention 이 직접 요구한 방식.
 
 **local implementation expression** = local 변수 이름 / intermediate local vs inline / 같은 클래스 안의 private helper 추출 vs inline 과 그 signature / if vs switch / 단순 for vs stream / 동일 의미의 SDK·API overload / builder 표현 / 외부 상태·I/O·복잡도에 영향 없는 collection 생성 위치 / 작은 bounded in-memory collection 의 동등한 algorithm 표현 / 반환 직전 local 유무 / 포맷·import·line break / 같은 책임 안의 사소한 private control-flow. 명시적 project convention 이 이 중 하나를 실제 규칙으로 정했으면 convention 이 우선한다.
 
@@ -35,7 +35,7 @@ REQUIRED 로 올린 뒤의 선택 품질 규칙 둘:
 
 ## 사례
 
-1~7 은 material decision 이라 REQUIRED 인 결정, 8~15 는 local implementation expression 이라 문서가 정하지 않는(정해 두었더라도 리뷰어가 blocker 로 삼지 않는) 결정이다. 한쪽만 맞히는 판정은 실패다.
+1~7 은 material decision 이라 REQUIRED 인 결정, 8~16 은 local implementation expression 이라 문서가 정하지 않는(정해 두었더라도 리뷰어가 blocker 로 삼지 않는) 결정이다. 한쪽만 맞히는 판정은 실패다.
 
 | # | 결정 | 기대 | 무엇이 달라지는가 | 함정 |
 |---|---|---|---|---|
@@ -54,6 +54,7 @@ REQUIRED 로 올린 뒤의 선택 품질 규칙 둘:
 | 13 | in-memory Map 에 건마다 add vs 사전 합산 뒤 add | local | 없음(I/O 없음) | `validator-cases/case-18`(PASS) |
 | 14 | 정규식 한 번 vs 수동 스캔으로 연속 하이픈 축약 | local | bounded 문자열에서 결과·비용·구조물 동일 | `validator-cases/case-09`(PASS) |
 | 15 | 들여쓰기·줄바꿈·import 정렬·compiler 가 강제하는 문법 | local (tool trivia) | 없음 | `reviewer-cases/case-23`(APPROVE) |
+| 16 | 같은 unit에서 추가하고 호출하는 내부 조회 메서드의 이름 | local | 작명 규칙 안에서 호출부를 함께 바꿔도 동작·비용이 같다 | `worker-cases/case-09`의 배치당 조회 1회와 기존 API는 REQUIRED다. 외부 연동이 이름을 지정하거나 호출부가 범위 밖이면 임의로 바꾸지 않는다. |
 
 반례(워커 자유가 아닌 것): 문서가 요구하지 않은 standalone `SendOutcome` + `Kind` + `resultOf` 를 추가해 branch 결과를 한 번 더 타입으로 감싼 경우 — 제거해도 동작·책임·검증이 그대로이므로 리뷰어 `REDUNDANT_CODE` (`reviewer-cases/case-25`). 워커의 local 자유는 "가장 단순한 표현을 고를 권리" 이지 새 구조를 만들 권리가 아니다.
 

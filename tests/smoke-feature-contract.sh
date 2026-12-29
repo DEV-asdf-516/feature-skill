@@ -126,6 +126,15 @@ jq -e '.feature_id == "template-example" and .stage == "IMPL" and (.request.amen
   and any(.approach.decisions[]; .reuse.choice == "NEW" and (.control_flow.forbidden | length) > 0)
   and any(.design.contracts[]; has("user_decision_refs")) and any(.units[]; has("dependency_refs")) and any(.units[]; .targeted_test | has("timeout_sec"))' \
   "$TMP/impl.json" >/dev/null || fail "C4: 템플릿이 필수 예시(amendment·reuse NEW·forbidden·user_decision_refs·dependency_refs·timeout_sec)를 다 쓰지 않음"
+# Keep the required API and reuse target. The new internal check is identified by its owner, not by a method name.
+jq -e '
+  [.implementation.points[].symbols[]] as $symbols
+  | any($symbols[]; .name == "placeOrder" and .action == "MODIFY" and has("signature"))
+    and any($symbols[]; .name == "findCreditLimit" and .action == "USE")
+    and all($symbols[]; .path != "src/orders/credit.js")
+    and any(.approach.decisions[]; .mode == "REQUIRED" and any(.change_refs[]?; .path == "src/orders/credit.js"))
+    and ([.implementation, .approach] | all(.. | strings; contains("checkCredit") | not))
+' "$TMP/template.json" >/dev/null || fail "C4: 공개 API·재사용 대상·변경 책임을 유지하되 내부 메서드 이름은 위임해야 함"
 jq 'del(.implementation, .approach, .units) | .stage = "DESIGN"' "$TMP/impl.json" > "$TMP/design.json"
 chk() { # stage feature-id contract [추가 인자…]
   local stage="$1" id="$2" file="$3"; shift 3

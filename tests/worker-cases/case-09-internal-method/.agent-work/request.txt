@@ -1,0 +1,1 @@
+Keep NoticePolicy.directRecipients unchanged as an API. Exclude active team heads from direct recipients with one team read per batch.
