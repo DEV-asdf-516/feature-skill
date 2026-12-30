@@ -2,11 +2,25 @@
 # A shared file or a neighbouring unit alone does not make a policy applicable.
 def references($ids): any(.[]?; . as $id | $ids | index($id) != null);
 
+# Follow explicit upstream record references transitively. Do not use a shared
+# source/file/requirement as an undirected edge to every other feature behavior.
+def record_refs:
+  [.requirement_refs[]?, .source_refs[]?, .basis_refs[]?, .design_refs[]?,
+   .implementation_refs[]?, .acceptance_refs[]?, .test_refs[]?, .dependency_refs[]?,
+   .control_flow.branches[]?.design_refs[]?, .control_flow.forbidden[]?.design_refs[]?,
+   .adds[]?, .supersedes[]?] | map(strings);
+def upstream($records; $seeds):
+  $seeds | unique | until(. as $ids | ([$records[] | select(.id as $id | $ids | index($id)!=null) | record_refs[]] - $ids) == [];
+    . as $ids | ($ids + [$records[] | select(.id as $id | $ids | index($id)!=null) | record_refs[]]) | unique);
 def linked_records($ref; $refs):
-  ([$ref] + $refs) as $direct
+  [(.design.contracts[]?, .implementation.points[]?,
+     (.approach.decisions[]? | select(.mode == "REQUIRED")), .request.requirements[]?,
+     .request.sources[]?, .request.amendments[]?, .design.acceptance[]?, .implementation.tests[]?, .units[]?)] as $records
+  | ([$ref] + $refs) as $explicit
+  | upstream($records; $explicit) as $direct
   | [.approach.decisions[]? | select(.id as $id | $direct | index($id) != null) | .implementation_refs[]] as $owners
   | [.implementation.points[]?
-     | select((.id as $id | $direct | index($id) != null) or (.design_refs | index($ref)) != null or
+     | select((.id as $id | $direct | index($id) != null) or (.design_refs | references($explicit)) or
               (.id as $p | $owners | index($p) != null))] as $points
   | [$points[].id] as $imp
   | [.approach.decisions[]? | select(.mode == "REQUIRED" and (.implementation_refs | references($imp)))] as $dec
@@ -20,6 +34,13 @@ def linked_records($ref; $refs):
      (.request.amendments[]? | select((.adds + .supersedes) | references($req))),
      (.design.acceptance[]? | select(.design_refs | references([$design[].id]))),
      (.implementation.tests[]? | select(.implementation_refs | references($imp)))]
+  as $linked
+  | [$direct[], $linked[].id] as $affected
+  | [(.units[]? | select((.implementation_refs | references($imp)) or
+      (.dependency_refs // [] | references($affected)) or
+      (.test_refs | references($affected))) | .id)] as $units
+  | upstream($records; $affected) as $closure
+  | [$records[] | select(.id as $id | ($closure + $units) | index($id) != null)]
   | sort_by(.id != $ref);
 
 def decision_constraints($target; $ledger):

@@ -79,6 +79,10 @@ _contract_change_stale() { # 사유 — 적용 전 거부(사본·보류를 되�
 # No write to authoritative state happens on a mismatched or missing flag.
 contract_change_take_approval() { # exact target
   local want="$1" flag="$LAUNCH_ROOT/.claude/ALLOW_CONTRACT_CHANGE" sink
+  # The exact staged parent candidate can resume a previously consumed
+  # approval receipt after interruption. The plan is recalculated below.
+  if [ ! -e "$flag" ] && declare -F parent_decision_approval_receipt >/dev/null &&
+      parent_decision_approval_receipt "$want"; then return 0; fi
   if [ ! -f "$flag" ] || [ -L "$flag" ] || ! cmp -s "$flag" <(printf '%s\n' "$want"); then
     CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_APPROVAL_REQUIRED
     CONTRACT_CHANGE_DETAIL="이 변경의 정확한 사용자 승인 표식이 없습니다: $flag. 사용자에게 계획을 보여 승인받은 후 ID 한 줄을 쓰고 --runner-approval 를 붙여 다시 실행하세요. 설치된 이전 훅이 이미 표식을 소모했다면 그 훅을 확인하세요."
@@ -103,6 +107,9 @@ contract_change_apply() { # plan-id
   [ ! -f "$CONTRACT_CHANGE_TXN" ] || { CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_INTERRUPTED; CONTRACT_CHANGE_DETAIL="다른 적용 트랜잭션 기록($CONTRACT_CHANGE_TXN)이 남아 있다"; return 1; }
   [ -f "$CONTRACT_CHANGE_DIR/plans/$want.json" ] || { CONTRACT_CHANGE_REASON=CONTRACT_CHANGE_PLAN_UNKNOWN; CONTRACT_CHANGE_DETAIL="계획 $want 이 없다 — 일반 실행이나 --contract-impact 가 보여 준 계획 ID 전체를 쓴다"; return 1; }
   contract_change_take_approval "$want" || return 1
+  if declare -F parent_decision_approval_receipt >/dev/null && parent_decision_approval_receipt "$want"; then
+    _contract_change_fault after-parent-approval
+  fi
   # 계획이 초안을 포함했는지(결정만의 계획 — 초안이 거부돼 결정만 판정한 경우)를 따라 같은 범위로 다시 계산한다
   mode="$(jq -r 'if .binding.draft == false then "exclude" else "include" end' "$CONTRACT_CHANGE_DIR/plans/$want.json" 2>/dev/null || echo include)"
   contract_change_plan "$mode" || rc=$?

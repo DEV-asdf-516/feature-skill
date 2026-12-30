@@ -100,6 +100,7 @@ require_role_bins() { # ROLE... [+ 공용 도구...] : 설정된 역할이 실�
 RUN_READONLY_INVOCATION_ID=""   # 마지막 run_readonly_json_role 의 invocation id — 호출자가 무효 출력 기록(invalid-review.json)에 남긴다
 run_readonly_json_role() { # ROLE session_name usage_label schema_file out_json prompt conventions
   local role="$1" session="$2" label="$3" schema="$4" out="$5" prompt="$6" conv="$7" model effort cli inv
+  ! declare -F parent_decision_guard >/dev/null || parent_decision_guard
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cli="$(role_cli "$role")" || return 1
   local USAGE_ROW_EXTRA_JSON; USAGE_ROW_EXTRA_JSON="$(usage_row_extra_json "$role" "$effort" "$prompt" "$conv")"   # 이 호출 트리의 usage 기록 함수만 본다(동적 범위)
   # native Agent backend: 요청 발행(exit 42) 또는 캡처된 결과의 검증·물질화. 반환했다면 $out 은 이번 요청의 결과다(스키마·계약 검사는 호출자 그대로).
@@ -167,6 +168,7 @@ run_edit_role() { # ROLE session_name usage_label raw_out prompt conventions sch
   local role="$1" session="$2" label="$3" raw="$4" prompt="$5" conv="$6" schema="$7" out="$8"; shift 8
   local model effort cli rc=0 inv rr_before
   RUN_EDIT_ROLE_CLI_RC=0; RUN_EDIT_ROLE_RESULT_DIAG=""; RUN_EDIT_ROLE_INVOCATION_ID=""
+  ! declare -F parent_decision_guard >/dev/null || parent_decision_guard
   model="$(role_model "$role")"; effort="$(role_effort "$role")"; cli="$(role_cli "$role")" || return 1
   local USAGE_ROW_EXTRA_JSON; USAGE_ROW_EXTRA_JSON="$(usage_row_extra_json "$role" "$effort" "$prompt" "$conv")"   # 이 호출 트리의 usage 기록 함수만 본다(동적 범위)
   # native Agent backend: 도구 제한은 agent 정의(tools allowlist — Agent·ScheduleWakeup 없음)가 강제하므로 claude 전용 추가 인자("$@")는 쓰지 않는다.

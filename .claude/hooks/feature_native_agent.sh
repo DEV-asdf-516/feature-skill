@@ -176,6 +176,12 @@ case "$event" in
       exit 0
     fi
     [ "$state" = PREPARED ] || deny "요청 state 가 $state 다 — 이미 dispatch 됐거나 끝난 요청은 다시 호출하지 않는다(같은 feature-run 명령을 재실행해 상태를 확인)" "$req"
+    parent_event="$(dirname "$(dirname "$(dirname "$req")")")/parent-decision/event.json"
+    if [ -e "$parent_event" ] || [ -L "$parent_event" ]; then
+      [ -f "$parent_event" ] && [ ! -L "$parent_event" ] &&
+        jq -se 'length==1 and (.[0] | .version==1 and (.state|IN("APPLIED","CANCELLED")))' "$parent_event" >/dev/null ||
+        deny "등록된 부모 사용자 결정이 해결되지 않았다. 미전송 요청은 PREPARED 상태로 보존하고 새로운 dispatch를 하지 않는다" "$req"
+    fi
     tool_use_id="$(printf '%s' "$payload" | jq -r '.tool_use_id // ""')"
     [ -n "$tool_use_id" ] || deny "훅 입력에 tool_use_id 가 없어 이 호출의 실행 확인(PostToolUse)을 결속할 수 없다" "$req"
     intent="$(jq -r '.session_intent' "$req")"; session_id="$(printf '%s' "$payload" | jq -r '.session_id // ""')"

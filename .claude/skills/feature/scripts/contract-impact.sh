@@ -249,6 +249,7 @@ contract_impact_report() {
         elif user_escalation_resolved_current "$t"; then note="유효(사용자 수리 USER_RESOLVED) — 검증자 재호출 없음"
         else note="유효(사용자가 해결한 gap 의 반영) — 검증자 재호출 없음"; fi;;
       RESOLVES_WITHOUT_VALIDATOR) note="사용자 결정 대기 에스컬레이션($(user_escalation_field "$t" '.reason'))의 모든 blocker 에 답이 있고 전제·문서 반영이 맞다 → 재실행하면 검증자·디자이너 없이 사용자 수리(USER_RESOLVED)로 넘어간다(검증자 재호출 없음)";;
+      TECHNICAL_STOP) note="$(consensus_technical_report "$t")";;
       WAITS_FOR_ANSWERS) note="사용자 결정 대기 에스컬레이션($(user_escalation_field "$t" '.reason')) — 답 없는 blocker($(user_escalation_unanswered "$t" | paste -sd, -))가 있거나 결정이 $t 절에 반영되지 않았다 → 재실행하면 모델 호출 없이 다시 멈춘다";;
       GAP_PATH) note="구현 후 gap 대기 중($(doc_gap_next_step)) — gap 경로가 먼저다(검증자 재호출 없음). gap 답·approach DEC 동기화 밖의 변경은 그 경로에서 거부된다";;
       NOT_STARTED) note="아직 합의 전";;

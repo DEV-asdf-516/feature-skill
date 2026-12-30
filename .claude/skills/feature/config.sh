@@ -83,6 +83,7 @@ CODEX_APP_GUARD_REVIEWED_SHA256="${CODEX_APP_GUARD_REVIEWED_SHA256:-}"
 
 # --- 수렴/안전 한도 ---
 MAX_SPEC_ROUNDS=1        # 명세 합의 최대 라운드
+MAX_SPEC_TECHNICAL_REPAIR_ROUNDS="${MAX_SPEC_TECHNICAL_REPAIR_ROUNDS:-1}" # 진전 있는 REVISE_DOC만 추가 수정+검증 (0/1, 독립 한도)
 MAX_IMPL_ROUNDS=1        # 구현 리뷰-수정 라운드 (리뷰는 +1회 — 마지막 수정도 종결 검토). 1 = Reviewer 2 + Fixer 1, 첫 수정으로 안 풀리면 사용자에게
 MAX_TEST_RETRIES=1       # 최종 테스트 실패 시 워커 재수정 허용 횟수
 # Feature Worker 세션 교체 임계치(claude CLI·codex·native Agent 워커 공통). 논리적 워커는 하나지만, unit 완료(targeted test PASS) 직후에

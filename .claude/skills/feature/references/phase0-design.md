@@ -30,7 +30,7 @@
 - `.agent-work/request.txt` — 사용자 요구 원문. 오케스트레이터가 최초 1회 쓴다. 이후 불변이다(바꾸면 `REQUEST_SOURCE_CHANGED`).
 - `.agent-work/contract-draft.toon` — 오케스트레이터가 쓰는 계약 초안(TOON). 형식·필드는 `<skill_dir>/templates/feature-contract.toon`(예시가 든 템플릿 — 그대로 내면 `ID_FEATURE_MISMATCH` 로 거부된다)을 따른다. 새 피처의 초안은 `schema_version: 2` 다(규칙: `references/pipeline-contracts.md` 의 "계약 문서 버전"). 러너가 다음 실행 시작 때 검사·수용해 정본으로 만든다. 거부되면 `CONTRACT_DRAFT_INVALID` 와 `contract-draft.rejection.json` 진단이 나오고 초안은 그대로 남는다.
 - `.agent-work/feature-contract.json` — 정본(canonical JSON). 러너만 쓴다. 고치려면 `feature-run.sh --feature <id> --contract-draft` 로 초안(+ 기준 sha `contract-draft.base`)을 받아 고친 뒤 재실행한다. 직접 고치면 `CONTRACT_TAMPERED`.
-- `.agent-work/decisions.jsonl` — 사용자 결정 원장(append-only). 러너가 멈추며 물은 질문의 답은 `--apply-decision` 또는 `--record-decision`으로 기록하고(`references/exit-states-resume.md` 의 "사용자 답 기록"), 러너에 질문이 없는 결정(이 단계의 질문·요구 변경)만 오케스트레이터가 USER_DECISION 줄로 직접 append 한다. DISPOSITION 줄(디자이너·수정자 처분)은 러너가 붙인다. 기존 줄을 바꾸면 `DECISION_JOURNAL_TAMPERED`.
+- `.agent-work/decisions.jsonl` — 사용자 결정 원장(append-only). 러너가 멈추며 물은 질문의 답은 `--apply-decision` 또는 `--record-decision`으로 기록하고(`references/exit-states-resume.md` 의 "사용자 답 기록"), 최초 정본 수용 전의 초기 요구 확인은 설계 원장에 원문으로 기록한다. 정본 수용 이후 새 제품 질문은 질문 전에 PARENT_QUESTION으로 등록하고 실제 답·후보·계획을 처리한다(직접 append 금지). DISPOSITION 줄(디자이너·수정자 처분)은 러너가 붙인다. 기존 줄을 바꾸면 `DECISION_JOURNAL_TAMPERED`.
 - 계약의 자연어 값(statement·contract·behavior 등)은 Concise English 로 쓴다. 사용자 원문(`verbatim`)·결정 질문/답·코드 인용은 원문 그대로 둔다.
 
 ## Phase 0 — 초기화 + 계약 작성 (오케스트레이터)
@@ -50,7 +50,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # 
 ```
 
 2. 사용자 요구 원문을 `<worktree>/.agent-work/request.txt` 에 그대로 기록한다. 초안의 `request` 절에서 원문 문장·스펙 문서를 `sources`(SRC — `verbatim` 은 원문 그대로)로, 해석한 범위를 `requirements`(REQ — `BEHAVIOR`·`CONSTRAINT`·`NON_GOAL`(명시적 제외), 각 `source_refs`)로 적는다. 스펙 폴더(`<저장소>/.claude/skills/feature/specs/feature_<번호>/` — 런타임이 아니라 프로젝트의 파일이다)에 문서·이미지가 있으면 전부 읽어 반영(SRC `SPEC_DOCUMENT`).
-   **모호하면 추측 대신 사용자에게 질문**하고 답을 원장에 USER_DECISION 한 줄로 append 한다 — `{"type":"USER_DECISION","id":"UD-001","scope":"design","question":"<질문>","answer":"<답>","source":{"kind":"ASK_USER_QUESTION"},"recorded_at":"<시각>"}`(Phase 0 의 요구·설계 질문은 항상 `scope` `design`). 결정에 기대는 레코드는 `user_decision_refs` 로 그 UD 를 참조한다.
+   **모호하면 추측 대신 사용자에게 질문**하고 최초 정본 수용 전의 초기 답만 원장에 USER_DECISION 원문으로 기록한다. 수용된 정본이 있는 경우 PARENT_QUESTION 등록부터 시작한다 — `{"type":"USER_DECISION","id":"UD-001","scope":"design","question":"<질문>","answer":"<답>","source":{"kind":"ASK_USER_QUESTION"},"recorded_at":"<시각>"}`(Phase 0 의 요구·설계 질문은 항상 `scope` `design`). 결정에 기대는 레코드는 `user_decision_refs` 로 그 UD 를 참조한다.
    **요구가 나중에 바뀌거나 추가되면**(impl 합의·워커·리뷰 도중 포함) `request.txt` 를 고치지 않는다 — 변경을 지시한 사용자 결정을 scope=design USER_DECISION 으로 append 하고, `--contract-draft` 초안의 `request.amendments` 에 AMD 레코드를 더한다: 날짜·`user_decision_ref`·`adds`/`supersedes`(무엇을 추가·대체하는가)·`affected_subjects`·`excluded_subjects` — **어느 옛 규칙을 어느 범위에서 대체하는가(명시적 예외 포함)** 를 적는다(예:
    "환불 승인·취소 승인 요청 Slack 에도 사유 표시. 원 요구 '접근 권한 요청만 사유 표시'를 이 두 유형에 한해 대체. 리마인드 알림은 제외"). 그 뒤 design(필요하면 implementation·approach) 절을 갱신한다. design 검증자는 이 두 근거(amendment + scope=design 결정)가 함께 있을 때만 뒤 요구를 그 범위의 기준으로 읽는다. request 절은 설계 합의 통과 때 동결된다 — 그 뒤 REQ 추가는 amendment 경로로만 받는다.
 3. 초안 `design` 절(stage `DESIGN`): `contracts`(DES — 목표·API/데이터 계약·에러·동시성·불변식, 각 `requirement_refs`·`basis_refs`·근거 `evidence`), `acceptance`(AC — 관찰 가능한 시나리오, `AUTOMATED`/`MANUAL`). 비범위는 REQ `NON_GOAL` 이다. 요구에 기존 파일의 실제 삭제가 필요하면 편집 역할이 할 수 없으므로 이 단계에서 수행 계획을 사용자와 정해 `MANUAL` AC 로 둔다(절차: `references/impl-docs.md` 의 "파일 삭제가 필요할 때"). 갈리는 설계 판단은 옵션을 제시해 사용자 결정을 받는다. 아래에서 `.agent-work/…` 는 항상 피처 worktree 안의 경로다. **계약 작성 직전 conventions 재대조.**
@@ -88,3 +88,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id> --new-review-attempt   # 
      열어 봐도 확정할 수 없는 사실은 확정된 것처럼 적지 않는다. 구현해 봐야 아는 라이브러리 문제는 워커의 DOC_GAP 과 테스트가 다루고, 프로젝트가 미리 검사할 수 있는 것은 `CONTRACT_PREFLIGHT_CMD`(선택 — `references/pipeline-contracts.md` 의 "프로젝트 계약 preflight")에 둔다.
 
      표를 채우는 것이 목적이 아니다 — 그 결정이 그 사실에 기댈 때만 남기고, 별도 조사 보고서·추가 검증 라운드를 만들지 않는다. 예: 새 컬럼의 코드 타입이 빌드 설정의 타입 변환 규칙(컬럼 이름 패턴)으로 정해지는 저장소에서 그 설정을 열지 않고 규칙에 맞지 않는 이름을 정하면, 워커는 구현 중에 범위 밖 설정 파일 때문에 멈춘다(DOC_GAP).
+
+
+### 정책 정합성과 사전 기술 확인
+질문을 만들기 전에 기존 REQ·DES·AC·IMP·필수 DEC·TST와 연결된 사용자 결정, 직접 영향 unit을 함께 대조한다. 하나의 정책은 일관된 한 선택으로 묶는다. 기존 외부 계약을 바꾸는 경우 충돌 문구와 영향받는 검사 전체를 밝혀 디자인/요구 변경 절차를 이용한다. 내부 방식만 정하는 것은 impl 결정이다. 제공자 설치 버전·옵션의 실제 기능, 대표 입출력 크기와 테스트 전제를 명세 확정 전에 가능한 범위에서 검증하고, 미검증 전제는 표시한다. 실제 로컬 앱 데이터·인증·서비스를 사용하는 실험은 하지 않는다. 환경 경로를 준수하는 비부작용 로컬 도구는 `scripts/feature-probe.sh -- <명령> ...`로 실행한다. 임시 HOME·XDG·cwd에서 실행하며 실제 계정 변수는 상속하지 않는다. 고정 절대 경로나 외부 부작용이 있는 프로그램에는 격리 보장이 없으므로 해당 프로브를 수행하지 않는다.

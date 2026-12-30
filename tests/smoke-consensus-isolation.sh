@@ -186,7 +186,7 @@ reset_case 2
 verdict 1 BLOCK "$(issue ROUND_1 "" "같은 불변식")"
 verdict 2 BLOCK "$(issue UNRESOLVED_PREVIOUS B-01 "같은 불변식")"
 rc="$(run_loop)"
-[ "$rc" -eq 2 ] && [ "$(status)" = DEADLOCK ] || { tail -30 "$TMP/loop.log"; fail "B: exit 2/DEADLOCK 기대, 실제 $rc/$(status)"; }
+[ "$rc" -eq 2 ] && [ "$(status)" = TECHNICAL_REPAIR_REQUIRED ] && [ "$(jq -r .technical_reason .agent-work/state.json)" = DEADLOCK ] || { tail -30 "$TMP/loop.log"; fail "B: exit 2/DEADLOCK 기대, 실제 $rc/$(status)"; }
 [ "$(grep -c '^designer ' "$MOCK_LOG")" -eq 1 ] || fail "B: DEADLOCK 인데 디자이너가 다시 호출됨"
 pass "B: 같은 내용 blocker 2라운드 연속 → DEADLOCK"
 
@@ -221,10 +221,22 @@ pass "C: ASK_USER → exit 2·디자이너 0회, link 없는 답은 대기, 원�
 reset_case 1
 verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1")"
 verdict 2 BLOCK "$(issue UNRESOLVED_PREVIOUS B-01 "불변식 v2")"
-rc="$(run_loop)"
-[ "$rc" -eq 2 ] && [ "$(status)" = MAX_ROUNDS_EXCEEDED ] || { tail -30 "$TMP/loop.log"; fail "D: exit 2/MAX_ROUNDS_EXCEEDED 기대, 실제 $rc/$(status)"; }
+rc="$(MAX_SPEC_TECHNICAL_REPAIR_ROUNDS=0 run_loop)"
+[ "$rc" -eq 2 ] && [ "$(status)" = TECHNICAL_REPAIR_REQUIRED ] && [ "$(jq -r .technical_reason .agent-work/state.json)" = MAX_ROUNDS_EXCEEDED ] || { tail -30 "$TMP/loop.log"; fail "D: exit 2/MAX_ROUNDS_EXCEEDED 기대, 실제 $rc/$(status)"; }
 [ "$(grep -c '^validator ' "$MOCK_LOG")" -eq 2 ] && [ "$(grep -c '^designer ' "$MOCK_LOG")" -eq 1 ] || fail "D: 호출 횟수 불일치: $(paste -sd'|' "$MOCK_LOG")"
 pass "D: MAX_SPEC_ROUNDS=1 수렴 실패 → MAX_ROUNDS_EXCEEDED"
+
+# One bounded extra revision for changed technical claims and real candidate progress.
+reset_case 1
+verdict 1 BLOCK "$(issue ROUND_1 "" "불변식 v1")"
+verdict 2 BLOCK "$(issue UNRESOLVED_PREVIOUS B-01 "불변식 v2")"
+verdict 3 PASS
+rc="$(run_loop)"
+[ "$rc" -eq 0 ] && [ "$(status)" = PASS ] &&
+  [ "$(grep -c '^validator ' "$MOCK_LOG")" -eq 3 ] &&
+  [ "$(grep -c '^designer ' "$MOCK_LOG")" -eq 2 ] ||
+  { tail -30 "$TMP/loop.log"; fail "D+: progressive technical recovery did not converge"; }
+pass "D+: independent bounded technical repair after real progress"
 
 # ===== 사례 E: revision_ref 가 라운드 diff 밖 =====
 reset_case 2

@@ -31,7 +31,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 
 - 초안을 쓰거나 수정할 때마다 직전에 worktree `conventions.md`가 있으면 **Read로 처음부터 끝까지 직접 읽고** 각 material decision과 인용 코드에 대조한다. 같은 줄의 `[CONTRACT PLAN]`과 근거 안내도 확인한다.
 - request.txt는 최초 기록 뒤 불변이다. 계약 자연어는 Concise English, 원문·질문·답·인용은 원문 그대로다. `contract-draft.toon`만 편집한다. 러너가 검사·수용하는 `feature-contract.json`, projection, `contract-state.json`, 합의·리뷰·완료 기록, lock·지문·세션·가드는 손대지 않는다. `--contract-impact`로 변경 영향을 미리 본다.
-- **원장 `decisions.jsonl` 은 append 만 한다.** 합의 blocker·gap의 답과 참조는 `--apply-decision`이 처리한다. 부분 기록·수동 반영에는 `--record-decision`을 쓴다. 러너 질문 밖의 새 USER_DECISION만 직접 추가한다. 요구·외부 동작·설계 변경은 design과 `request.amendments`로 처리하며 gap 답으로 우회하지 않는다. DISPOSITION은 러너만 쓴다.
+- **원장 `decisions.jsonl` 은 append 만 한다.** 합의 blocker·gap의 답과 참조는 `--apply-decision`이 처리한다. 부분 기록·수동 반영에는 `--record-decision`을 쓴다. 러너 밖의 새 제품 선택도 질문 전에 등록한다(`PARENT_DECISION_PENDING` 절의 `--record-decision` 등록·답·계획 경로). 정본 수용 뒤 직접 원장 append 금지. 최초 정본 전 초기 요구 확인은 phase0 설계 기록 절차를 따른다. 요구·외부 동작·설계 변경은 design과 `request.amendments`로 처리하며 gap 답으로 우회하지 않는다. DISPOSITION은 러너만 쓴다.
 - USER_RESOLVED는 사용자 해결이다. 기존 BLOCK과 이후 게이트를 보존한다. `DOC_GAP` 중 러너가 같은 unit의 승인 계약과 대조한 원문은 `APPROVED_CONTRACT` 근거로 전달된다. 사용자 답으로 기록하지 않는다. 미확정 선택과 `USER_DECISION`은 사용자에게 묻는다. 워커 진입 뒤 일반 계약 변경은 계획 원문을 보여 승인받은 뒤에만 적용한다.
 - 파일 삭제(CHANGE_DELETE_DENIED), 무단 원복, 임의 체크포인트 복구·승인·세션 초기화 금지. 범위 밖 변경·불확실한 결과는 보존한다. 승인 뒤 코드가 달라지면 재리뷰 없이 완료하지 않는다. 승인 없이 .claude/ALLOW_* 플래그를 만들지 않는다.
 
@@ -41,9 +41,9 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 - **자동 반영 전** 정본의 요구·설계·구현·필수 결정과 연결된 원장, 이번 답 전체를 읽고 동시에 지킬 수 있는지 확인한다. 선택지도 같은 기준으로 본다. 기존 규칙을 대체하거나 양립이 불분명하면 자동 반영을 보류한다. `DECISION_CONTRACT_CONFLICT`는 `references/exit-states-resume.md`의 같은 이름 절을 따른다. 통과를 위해 답을 고쳐 쓰지 않는다.
 - `REVIEW_DECISION`은 별도의 리뷰 결정이다. `APPROVE_PLAN`은 해당 계획 전체를 먼저 보여 준 뒤 사용자 승인을 받아야 한다. `read_only`는 조회 한 번만 허용한다. `stop`이나 `NO_PROGRESS`면 원인과 필요한 변경을 보고하고 멈춘다. 입력·근거가 그대로면 명령을 반복하지 않는다. 답이 여러 레코드를 바꾸거나 기존 결정을 대체하면 수동 절차를 쓴다.
 
-- exit 3 `CONTRACT_DRAFT_INVALID`, `CONTRACT_INVALID`, `DECISION_JOURNAL_INVALID`는 위 구현 문서에 따라 초안·자신의 새 원장 줄만 진단대로 고친다. `DECISION_INPUT_INVALID`는 원장을 보존하고 입력만 고친다.
+- exit 3 `TECHNICAL_REPAIR_REQUIRED`는 기술 진단에 맞는 초안을 수정하거나 필요한 추가 검증 예산을 별도로 판단한다. 같은 입력의 재호출이나 사용자 답 위조는 하지 않는다. exit 3 `CONTRACT_DRAFT_INVALID`, `CONTRACT_INVALID`, `DECISION_JOURNAL_INVALID`는 위 구현 문서에 따라 초안·자신의 새 원장 줄만 진단대로 고친다. `DECISION_INPUT_INVALID`는 원장을 보존하고 입력만 고친다.
 - exit 2 NEED_USER 또는 exit 1 ENV_ERROR의 상세 진단·수동 절차가 필요하면 `references/exit-states-resume.md`에서 reason을 제목에 포함하는 절을 읽는다. 통합 절은 `DEADLOCK`/`MAX_ROUNDS`, `TEST_RETRIES_EXHAUSTED`/`APPROVAL_STALE_REPEATED`다.
-- `ASK_USER`·합의 교착의 모든 blocker, `UNDECIDED`·`REVIEW_DOC_GAP`의 미결정 중 러너가 표시한 항목만 전달한다. REVIEW_ESCALATION은 이슈별 결정과 `--review-resolution`을 사용한다.
+- `ASK_USER`의 실제 정책 질문만, `UNDECIDED`·`REVIEW_DOC_GAP`의 미결정 중 러너가 표시한 항목만 전달한다. REVIEW_ESCALATION은 이슈별 결정과 `--review-resolution`을 사용한다.
 - `CONTRACT_TAMPERED`, `DECISION_JOURNAL_TAMPERED`, `REQUEST_SOURCE_CHANGED`, `LEGACY_FEATURE_CONTRACT`, `DESIGNER_CANDIDATE_REJECTED`, `CONTRACT_PREFLIGHT_ERROR`, `UNIT_TEST_COMMAND_INVALID` 및 그 밖의 중단은 detail을 보고하고 사용자 결정을 기다린다. `PROJECT_PATH_INVALID`, `RUNTIME_*`(`RUNTIME_ARTIFACT_INVALID` 포함), `MIGRATION_*`은 해소 전에 진행하지 않는다.
 - `WORKER_SESSION_*`의 상세 진단에는 `references/pipeline-contracts.md`의 worker stage 절도 읽는다. 역할·원장·범위·계약 버전·비용의 세부 규칙은 같은 문서, `CODEX_TURN_*`·`CODEX_APP_SERVER_*`는 `references/codex-app-server.md`, 함정은 `references/pitfalls.md`에 있다.
 - 세션 요약 요청 시 `<저장소>/.claude/skills/feature/specs/feature_<번호>/session/SESSION-<YYYY-MM-DD>-<피처>.md`에 결정·미해결 쟁점·다음 단계를 적는다.

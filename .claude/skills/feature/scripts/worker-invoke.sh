@@ -142,6 +142,7 @@ run_worker() { # prompt-file [unit-dir]
   local resolved_gaps="" delivery="" status n recovery_gap_published=0
   if native_resume_active WORKER "$tag"; then native_resume=1; fi
   if [ "$native_resume" -eq 0 ]; then
+    ! declare -F parent_decision_guard >/dev/null || parent_decision_guard
     # Classify the active question before validation; failed validation cannot
     # downgrade this continuation to a fresh worker or reset its result slot.
     if [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && [ -n "$unit_id" ] &&

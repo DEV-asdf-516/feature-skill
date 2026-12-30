@@ -80,6 +80,14 @@ case "${MOCK_DESIGNER_MODE:-normal}" in
   normal)  sed -i.bak 's/\(statement: Unit 01-core.*\)$/\1 Revised./' "$cand";;
   request) sed -i.bak 's/\(statement: The widget answers within one second\.\)$/\1 Changed by designer./' "$cand";;
   scope)   sed -i.bak 's#src/widget.sh#src/other.sh#' "$cand";;
+  shape-once|shape-always)
+    if [ "$MOCK_DESIGNER_MODE" = shape-always ] || [ "$(grep -c '^designer ' "$MOCK_LOG")" = 1 ]; then
+      sed -i.bak '/^request:$/d' "$cand"
+    else sed -i.bak 's/\(statement: Unit 01-core.*\)$/\1 Revised./' "$cand"; fi;;
+  evidence-once)
+    if [ "$(grep -c '^designer ' "$MOCK_LOG")" = 1 ]; then
+      awk '!done && /evidence: \[\]/ {sub(/evidence: \[\]/,"evidence[1]:"); print; print "        - kind: FACT\n          path: ignored-spec.md\n          start_line: 1\n          end_line: 1\n          fact: User spec."; done=1; next} {print}' "$cand" > "$cand.bad" && mv "$cand.bad" "$cand"
+    else sed -i.bak 's/\(statement: Unit 01-core.*\)$/\1 Revised./' "$cand"; fi;;
   tamper)  sed -i.bak 's/Unit 01-core makes/Unit 01-core directly makes/' .agent-work/feature-contract.json; rm -f .agent-work/feature-contract.json.bak;;
 esac
 rm -f "$cand.bak"
@@ -136,8 +144,33 @@ rc=0; MOCK_DESIGNER_MODE=scope bash "$LOOP" impl > "$TMP/e.log" 2>&1 || rc=$?
 same || fail "E. 거부 뒤 정본·state·원장이 바뀜"
 jq -e 'any(.diagnostics[]; .rule == "OWNERSHIP_SCOPE_CHANGED")' .agent-work/reviews/designer-candidate-impl-round-01.rejection.json >/dev/null || fail "E. 진단 파일에 OWNERSHIP_SCOPE_CHANGED 가 없음"
 grep -q '^\[STOP\] DESIGNER_CANDIDATE_REJECTED: .*그대로 재실행해도 풀리지 않는다.*src/other.sh.*--contract-draft --from-candidate .*designer-candidate-impl-round-01.toon' "$TMP/e.log" || { tail -5 "$TMP/e.log"; fail "E. 범위 변경 거부가 재실행으로 풀리지 않는다는 안내·바뀐 경로·쓸 명령이 없음"; }
-grep -q '재실행하면 디자이너가 이 진단을 받아 다시 고친다' "$TMP/d.log" && ! grep -q -- '--from-candidate' "$TMP/d.log" || fail "E. 디자이너가 고칠 수 있는 거부(D)의 안내가 바뀜"
+grep -q '기존 진단을 보존했다' "$TMP/d.log" && ! grep -q -- '--from-candidate' "$TMP/d.log" || fail "E. 디자이너가 고칠 수 있는 거부(D)의 안내가 바뀜"
 pass "E. impl 디자이너의 파생 feature scope 변경 → DESIGNER_CANDIDATE_REJECTED, 재실행 대신 candidate 를 초안으로 쓰는 명령 안내"
+
+# --- E2: candidates recover once using the same review, not a new policy event ---
+echo ignored-spec.md >> .gitignore
+git add .gitignore && git -c user.email=smoke@test -c user.name=smoke commit -qm ignore-spec
+printf 'untracked specification\n' > ignored-spec.md
+for mode in shape-once evidence-once; do
+  reset_case design; echo BLOCK > "$MOCK_VERDICT_FILE"; snap
+  rc=0; MOCK_DESIGNER_MODE="$mode" bash "$LOOP" design > "$TMP/recover.log" 2>&1 || rc=$?
+  [ "$rc" = 0 ] && [ "$(grep -c '^designer' "$MOCK_LOG")" = 2 ] &&
+    [ "$(grep -c '^validator' "$MOCK_LOG")" = 2 ] &&
+    [ "$(jq -r .status .agent-work/state.json)" = PASS ] ||
+    { tail -25 "$TMP/recover.log"; fail "$mode did not recover once and independently revalidate ($rc)"; }
+  [ "$(find .agent-work/reviews -name rejection.json | wc -l | tr -d ' ')" = 1 ] ||
+    fail "$mode original rejection not archived"
+  grep -q 'Revised' .agent-work/feature-contract.json || fail "$mode: fixed candidate not accepted"
+  [ ! -f .agent-work/user-escalation-resume-design.json ] || fail "$mode was turned into user question"
+done
+reset_case design; echo BLOCK > "$MOCK_VERDICT_FILE"; snap
+rc=0; MOCK_DESIGNER_MODE=shape-always bash "$LOOP" design > "$TMP/exhaust.log" 2>&1 || rc=$?
+[ "$rc" = 2 ] && [ "$(jq -r .status .agent-work/state.json)" = TECHNICAL_REPAIR_REQUIRED ] &&
+  [ "$(grep -c '^designer' "$MOCK_LOG")" = 2 ] && same ||
+  { tail -25 "$TMP/exhaust.log"; fail "shape budget exhaustion did not preserve authority"; }
+: > "$MOCK_LOG"; rc=0; MOCK_DESIGNER_MODE=shape-always bash "$LOOP" design > "$TMP/exhaust2.log" 2>&1 || rc=$?
+[ "$rc" = 2 ] && [ ! -s "$MOCK_LOG" ] && same || fail "same exhausted candidate invoked a model again"
+pass "E2: faulty shape and ignored evidence each recover once; repeated same rejection stops with canonical/journal intact"
 
 # --- F. 디자이너가 정본을 직접 고침 → CONTRACT_TAMPERED ---
 reset_case design; echo BLOCK > "$MOCK_VERDICT_FILE"

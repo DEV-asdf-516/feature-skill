@@ -396,11 +396,36 @@ if [ "$SUPERSEDE_DOC_GAP" = 1 ]; then
     *) env_error "DOC_GAP 체크포인트 갱신 실패($DOC_GAP_RESUME)";;
   esac
 fi
+# Recover an interrupted parent approval only through the existing exact plan.
+# A regular status/record action must not start a different protected mutation.
+parent_decision_finish_if_current || env_error "부모 결정 적용 근거 확인 실패"
+if [ -z "$CONTRACT_CHANGE_APPLY$RECORD_DECISION_INPUT$CONTRACT_CHANGE_RESTORE" ] &&
+    [ "$CONTRACT_CHANGE_HOLD$SUPERSEDE_DOC_GAP$FINALIZE" = 000 ] &&
+    parent_decision_valid && [ "$(parent_decision_field .state)" = PUBLISHING ] &&
+    [ "$(parent_decision_field .publish_mode)" = approved ]; then
+  parent_pid="$(parent_decision_field .plan_id)"
+  if parent_decision_approval_receipt "$parent_pid" ||
+      { [ -f "$LAUNCH_ROOT/.claude/ALLOW_CONTRACT_CHANGE" ] && [ ! -L "$LAUNCH_ROOT/.claude/ALLOW_CONTRACT_CHANGE" ] &&
+        cmp -s "$LAUNCH_ROOT/.claude/ALLOW_CONTRACT_CHANGE" <(printf '%s\n' "$parent_pid"); }; then
+    CONTRACT_CHANGE_APPLY="$parent_pid"
+  else
+    stop_need_user PARENT_DECISION_PENDING "보류 중인 부모 결정의 정확한 승인 근거가 없어 기존 원장 동기화를 시작하지 않는다."
+  fi
+fi
 if [ -n "$CONTRACT_CHANGE_APPLY" ]; then
   contract_feature_id_required
+  if parent_decision_open && [ "$(parent_decision_field .plan_id 2>/dev/null || true)" = "$CONTRACT_CHANGE_APPLY" ]; then
+    contract_rc=0; parent_decision_publish "$CONTRACT_CHANGE_APPLY" approved || contract_rc=$?
+    case "$contract_rc" in
+       0) ;;
+       1) stop_need_user "${CONTRACT_CHANGE_REASON:-CONTRACT_CHANGE_PLAN_STALE}" "$CONTRACT_CHANGE_DETAIL";;
+       *) env_error "부모 결정 계획 입력 준비 실패";;
+    esac
+  fi
   contract_rc=0; contract_change_apply "$CONTRACT_CHANGE_APPLY" || contract_rc=$?
   case "$contract_rc" in
-    0) log "CONTRACT_CHANGE_APPLIED: 계획 $CONTRACT_CHANGE_APPLY — 정본 sha $(contract_file_sha "$CONTRACT_FILE" | cut -c1-12), 기록 $ROOT/$CONTRACT_CHANGE_DIR/applied/$CONTRACT_CHANGE_APPLY/ (모델 호출 0회)"
+    0) parent_decision_finish_if_current || env_error "부모 결정 적용 근거 확인 실패"
+       log "CONTRACT_CHANGE_APPLIED: 계획 $CONTRACT_CHANGE_APPLY — 정본 sha $(contract_file_sha "$CONTRACT_FILE" | cut -c1-12), 기록 $ROOT/$CONTRACT_CHANGE_DIR/applied/$CONTRACT_CHANGE_APPLY/ (모델 호출 0회)"
        # 문구 필드만 바뀐 재실행 unit(DEC-011)은 일반 실행 전에 사용자가 영향 없음으로 확정하면 워커 없이 재검증으로 유지할 수 있다 — 승인 계획에 적힌 판정을 그대로 알린다
        cc_text_only="$(jq -r '[.effects.units_rerun_fields[]? | select(.text_only) | .id] | join(", ")' "$CONTRACT_CHANGE_DIR/applied/$CONTRACT_CHANGE_APPLY/plan.json" 2>/dev/null || true)"
        cc_next="승인된 계획 $CONTRACT_CHANGE_APPLY 를 적용했다. 다음: 옵션 없는 일반 실행이 계획에 적힌 재합의·unit 재실행·리뷰를 기존 게이트로 진행한다"
@@ -411,6 +436,20 @@ if [ -n "$CONTRACT_CHANGE_APPLY" ]; then
     3) stop_need_user CONTRACT_PREFLIGHT_ERROR "프로젝트 계약 preflight 를 끝까지 실행하지 못해 계획 $CONTRACT_CHANGE_APPLY 를 적용하지 않았다(정본·원장·요청 불변, 자동 원복 없음): $CONTRACT_CHANGE_DETAIL. 원인을 고친 뒤 같은 명령을 다시 실행";;
     *) env_error "계약 변경 적용 실패(계획 $CONTRACT_CHANGE_APPLY) — 기록 $ROOT/$CONTRACT_CHANGE_TXN 이 남았으면 다음 실행이 복구한다";;
   esac
+fi
+# A published candidate may have been interrupted between atomic file installs.
+# Before syncing any provisional journal bytes, complete only the exact safe
+# candidate or stop. Protected candidates stay behind the existing approval gate.
+parent_decision_finish_if_current || env_error "부모 결정 적용 근거 확인 실패"
+if parent_decision_valid && [ "$(parent_decision_field .state)" = PUBLISHING ] &&
+    [ "$(parent_decision_field .publish_mode)" = safe ]; then
+  parent_d="$(parent_decision_dir)"
+  if ! { cmp -s "$parent_d/journal.jsonl" "$DECISIONS_JOURNAL" &&
+         cmp -s "$parent_d/draft.toon" "$CONTRACT_DRAFT" &&
+         cmp -s "$parent_d/draft.base" "$CONTRACT_DRAFT_BASE"; }; then
+    parent_decision_publish "$(parent_decision_field .plan_id)" safe ||
+      stop_need_user PARENT_DECISION_PENDING "중단된 안전 후보의 지문을 다시 확인할 수 없다. 원장 동기화와 신규 모델 호출을 보류한다."
+  fi
 fi
 runner_contract_inputs() {
   local contract_rc

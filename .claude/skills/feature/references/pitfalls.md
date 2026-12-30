@@ -13,7 +13,7 @@
 - 커밋·푸시 플래그는 이 프로젝트 저장소(같은 git common dir — 피처 worktree 포함) 것이다. 커밋·푸시가 든 명령은 `[cd 경로 &&] git … [&& git …]` 형태만 받는다(메시지는 따옴표나 `"$(cat <<'EOF' … EOF)"`). 가드는 작업 경로·맨 앞 `cd`·`git -C` 로 대상 저장소를 정해 다르면 플래그를 남긴 채 막고, 형태 밖(`;`·`||`·`if`·서브셸·`pushd`·`bash -c`·다른 명령 연결)이나 변수·명령 치환이 든 경로·`--git-dir`·`GIT_DIR` 는 대상을 확정할 수 없다며 막는다. 셸 문법 해석을 넓히지 않는다. 다른 저장소의 커밋·푸시는 사용자에게 그 저장소에서 직접 실행할 명령을 주고, 이 저장소가 대상이면 경로를 그대로 적은 단독 명령으로 다시 실행한다. 막힌 뒤 남은 플래그는 지우는 명령을 사용자에게 준다.
 - linked worktree(`.claude/worktrees/<이름>`)에서 커밋할 때도 플래그는 메인 체크아웃의 `.claude/` 에 만든다. worktree 의 `.claude/` 에 만든 플래그는 가드가 읽지도 소모하지도 않고 남으니, 잘못 만들었으면 지우는 명령을 사용자에게 준다. 계약 변경 승인(`ALLOW_CONTRACT_CHANGE`)만 두 곳에서 읽는다: 가드는 메인 체크아웃의 `.claude/`, 러너는 자기가 시작된 트리의 `.claude/`. worktree 세션에서 적용하거나 gap 을 닫을 때는 승인받은 같은 대상을 두 곳에 모두 쓴다.
 - 수정자가 범위 밖에 scratch 파일이나 `sed -i -E` 백업(`<파일>-E`)을 남기면 `SCOPE_VIOLATION` 이다. 본 파일과 diff 로 부산물인지 확인하고 삭제는 사용자에게 맡긴다.
-- 새 결정을 `decisions.jsonl` 에 직접 append 할 때(`exit-states-resume.md` 의 "사용자 답 기록")는 먼저 원장을 다시 읽는다(러너가 DISPOSITION 을 추가할 수 있다).
+- 확정 계약의 새 결정은 `PARENT_QUESTION` 등록·답 후보·영향 계획으로 처리한다. 원장을 직접 append하지 않는다.
 - 가드 동작을 바꾸면 `tests/smoke-bash-guard.sh`(커밋·푸시·저장소 결속·삭제·원복·플래그 소모)와 `tests/install-smoke.sh` 의 훅 항목(프로젝트에 둔 삭제·대기 가드, codex `worker_guard.sh`)으로 회귀를 확인한다.
 - 파일 삭제가 필요하면 `impl-docs.md` 의 "파일 삭제가 필요할 때", 계약 변경 승인·gap 닫기·답 기록·끝난 피처는 `exit-states-resume.md` 의 `CONTRACT_CHANGE_*`·`CHECKPOINT_MISSING`·`UNDECIDED` 절을 본다.
 - `pre_bash_guard.sh` 의 계약 변경 승인 가드도 명령 문자열을 그대로 본다. `rg -- '--contract-change-apply' README.md` 처럼 옵션 이름을 찾기만 하는 명령도 대상 없는 적용으로 막힌다. 실행 경로(러너·launcher·`feature-skill exec`)로 좁히면 우회로가 생기므로 넓게 막는다 — 옵션 이름 검색은 `rg -- 'contract-change-apply'` 처럼 앞의 `--` 를 빼고 한다.
@@ -73,7 +73,7 @@
 - 초안의 수용 여부와 영향은 `feature-run.sh --feature <id> --contract-impact` 의 마지막 "미수용 초안 기준" 절에서 확인한다. `feature-contract check`·`ownership` 을 따로 부르면 러너가 사용하는 기준선·gap 입력이 빠져 판정이 달라질 수 있다.
 - 계약 버전 규칙은 `pipeline-contracts.md`, 결정의 참조 확산은 `impl-docs.md` 4번, 답을 기다리는 동안 바뀐 소스는 `exit-states-resume.md` 의 `DOC_GAP_SOURCE_CHANGED` 절을 본다.
 - DOC_GAP 재시작: gap 체크포인트가 `WORKER_PENDING` 으로 고정된 뒤 계약을 더 고치면 `DOC_GAP_SCOPE_EXCEEDED` 다. 다시 시작하려면 사용자 승인 뒤 `--supersede-doc-gap` 으로 닫는다. 확장이 적용된 체크포인트 파일을 옮겼다면 먼저 `CHECKPOINT_MISSING` 으로 멈추니 그 파일을 되돌린다. `SCOPE_MANIFEST_CHANGED` 의 `[원인 후보]` 가 빠진 확장 경로를 보이면 그 경로를 남은 unit 전용 IMP 의 changes 로 정본에 옮긴다.
-- 합의 에스컬레이션(`DEADLOCK`·`MAX_ROUNDS`)의 답이 일부 unit 에만 걸리면, 일반 실행 전에 그 unit 을 사용자에게 확인받아 그 unit 레코드의 `user_decision_refs` 로 묶는다. 검증자 요구를 기각한 답도 같다.
+- 합의 정책 에스컬레이션(`ASK_USER`)의 답이 일부 unit 에만 걸리면, 일반 실행 전에 그 unit 을 사용자에게 확인받아 그 unit 레코드의 `user_decision_refs` 로 묶는다. 검증자 요구를 기각한 답도 같다.
   완료된 unit 이 있으면 `--record-decision` 이 출력하는 다음 단계에도 이 절차가 나온다. 묶지 않고 돌리면 그 결정이 전역 입력이 되어 완료 unit 전부가 `UNIT_CONTRACT_IMPACT_REQUIRED` 로 멈춘다. 이미 멈췄으면 계약을 다시 고치지 말고(Round 1 부터 재합의한다) 영향 확정을 받는다.
 - 모든 unit 이 끝나고 리뷰 수정이나 손 수정이 들어간 뒤에 계약 변경으로 새 unit 을 붙이기 전에, 마지막 unit 의 워커 컨텍스트(`usage.jsonl` 의 `context_peak`)가 세션 교체 기준을 넘었는지 본다.
   넘었으면 새 unit 을 시작할 때 세션을 교체하는데, 이관 기준 tree 가 마지막 unit 의 완료 시점이라 지금 작업 트리와 달라 `WORKER_SESSION_MISMATCH` 로 멈춘다. `--new` 로 처음부터 하지 않는다. detail 이 보여 주는 바뀐 경로를 사용자가 승인하면 승인 값으로 완료 unit 을 유지한 채 이어 간다(`exit-states-resume.md` 의 그 절).

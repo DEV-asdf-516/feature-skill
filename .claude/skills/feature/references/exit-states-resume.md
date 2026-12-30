@@ -29,7 +29,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 
 ## 사용자 답 기록 — `--record-decision` (부분 기록·수동 반영)
 
-일부 답만 먼저 받았거나 복합 변경을 직접 작성할 때는 합의 blocker(`ASK_USER`·`DEADLOCK`·`MAX_ROUNDS`)와 gap(`UNDECIDED`·`REVIEW_DOC_GAP`) 답을 다음 순서로 기록한다.
+일부 답만 먼저 받았거나 복합 변경을 직접 작성할 때는 합의 정책 blocker(`ASK_USER`)와 gap(`UNDECIDED`·`REVIEW_DOC_GAP`) 답을 다음 순서로 기록한다.
 
 1. `next_action.input`이 가리키는 파일을 복사한다. 이전 기록에는 `run-state.json`의 `detail` 끝에 `입력:` 뒤 JSON이 있다. event의 kind·target·지문(`fingerprint`)과 미답 key를 보존한다.
 2. `<답>` 을 사용자가 실제로 정한 답으로 바꿔 `.agent-work/` 아래 파일로 저장한다(작업 트리에 두면 source 가 바뀐 것으로 보아 gap 의 답을 받지 않는다). 사용자가 답하지 않은 항목은 `answers` 에서 뺀다(나중에 같은 명령으로 기록한다). 러너도 오케스트레이터도 사용자 대신 답하지 않는다.
@@ -45,13 +45,13 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 결과는 exit 0 `DECISION_RECORDED`(새 줄 기록) 또는 `DECISION_UNCHANGED`(같은 답이 이미 있어 추가 없음), 거부는 exit 3 `DECISION_INPUT_INVALID` 다. 한 입력의 답은 모두 기록되거나 하나도 기록되지 않는다.
 이 명령은 기록만 한다 — 모델을 부르지 않고, `run-state.json`·`last-result.json`·체크포인트·정본을 바꾸지 않으며, 합의 통과·gap 해결·범위 확장 적용은 다음 일반 실행이 종전 규칙으로 판정한다.
 
-이 명령을 쓰지 않는 것: 체크포인트에 질문이 없는 새 사용자 결정(Phase 0 질문, 요구 변경)은 그 질문과 함께 USER_DECISION 한 줄을 원장에 직접 append 한다. 구현 리뷰 교착(`REVIEW_ESCALATION`)은 `--review-resolution` 이다.
-올바른 답 줄을 원장에 직접 append 해도 종전대로 인정되지만, 질문 문구·`link.key` 를 옮겨 적다 어긋나기 쉬우므로 위 명령을 쓴다.
+체크포인트에 질문이 없는 새 사용자 결정은 정본 수용 뒤 PARENT_QUESTION으로 먼저 등록하고 실제 답과 영향 계획을 처리한다. 최초 정본 수용 전 초기 요구 확인만 Phase 0 기록 절차를 따른다. 구현 리뷰 교착(`REVIEW_ESCALATION`)은 `--review-resolution` 이다.
+원장에 질문 답을 직접 append 하지 않는다. 원래 질문·link.key와 이벤트 지문을 러너가 결속한다.
 
 ## 종료 상태별 행동 (reason 마다 절 하나)
 
 **다음 단계의 근거.** 사용자에게 알리는 다음 단계는 가장 최근 러너 결과(`[FEATURE-RESULT]`)와 그 `다음(지금 상태 기준): …` 줄, run-state 에서만 정한다. 계약 변경 계획의 일부 줄(예: '재합의: 이 변경으로 없음')이나 이전 출력으로 정하지 않는다. 이 셋이 서로 어긋나거나 없으면 읽기 전용 `--contract-impact` 를 실행해 그 결과를 따르거나, 다음 단계를 '미정 — 다음 일반 실행이 정한다'로 보고한다.
-`--supersede-doc-gap` 의 결과(`DOC_GAP_SUPERSEDED`)와 `--contract-change-apply` 의 결과(`CONTRACT_CHANGE_APPLIED`)는 진행하지 않고 상태만 바꾸므로 detail 끝에 그 다음 줄을 붙인다. `--contract-impact` 의 합의 줄도 같은 판정이다: 모든 blocker 에 답이 있고 전제·문서 반영이 맞는 대기 에스컬레이션은 검증자 재실행이 아니라 검증자 없는 수리로, 디자이너 차례의 합의는 첫 역할 미정으로 보인다.
+`--supersede-doc-gap` 의 결과(`DOC_GAP_SUPERSEDED`)와 `--contract-change-apply` 의 결과(`CONTRACT_CHANGE_APPLIED`)는 진행하지 않고 상태만 바꾸므로 detail 끝에 그 다음 줄을 붙인다. `--contract-impact` 의 합의 줄도 같은 판정이다: 순수 ASK_USER의 모든 정책 답과 전제·문서 반영이 맞는 대기는 검증자 없는 수리로, 혼합 리뷰는 독립 기술 재검증으로, 디자이너 차례의 합의는 첫 역할 미정으로 보인다.
 
 구현 계약을 쓰거나 고치는 반환이면 `[SKILL REFERENCE]` 줄 끝에 `[CONTRACT PLAN]` 경로가 붙는다. 초안을 고치기 전에 그 파일을 읽는다(형식과 붙는 반환: `references/pipeline-contracts.md` 의 "계약 작성 계획"). `unavailable` 이면 사유를 고치거나, `config.sh` 의 검사 설정을 직접 열어 확인한다.
 
@@ -71,21 +71,31 @@ Phase 2 보고
 ### `ASK_USER` — exit 2 `NEED_USER`
 
 검증자가 문서 재작성으로 풀 수 없다고 판정(허용 범위 밖 공용 컴포넌트 수정 필요, 또는 제품 정책 선택). `state.json.review`의 해당 이슈 `user_question`과 `options`를 **그대로** 사용자에게 전달. 러너는 `user-escalation-resume-<stage>.json`(WAITING_USER
-— 마지막 리뷰 경로·내용 해시·blocker 사본·발생 시점 지문)을 남긴다. **사용자 결정이 최종이다**: 그 리뷰의 **모든 blocker**(같은 리뷰에 섞인 `REVISE_DOC` 포함 — 묵시적으로 승인되지 않는다)의 답을 `--apply-decision`으로 적용한다. 수동 반영은 `--record-decision`으로 기록한다(위 "사용자 답 기록" — `event.kind` `ESCALATION`, `target` 은 그 단계, key 는 blocker id. 빈 답·`<답>` 같은 꺾쇠 플레이스홀더·다른 key 는 거부된다)
-수동 반영 시 결정 내용을 `--contract-draft` 초안으로 그 단계 절(design: design 절 / impl: implementation·approach 절)에 반영하고 결정을 참조하는 레코드에 `user_decision_refs` 를 단다
-(**`ASK_USER` 는 필수** — 그 절이 발생 시점과 같으면 답이 다 있어도 수리되지 않고 모델 0회로 다시 멈춘다. 러너는 변경 여부만 보며 내용이 결정과 일치하는지는 오케스트레이터 책임이다) → 재실행.
-그러면 **그 단계의 검증자·디자이너를 다시 부르지 않고**(호출 0회) 다음 단계로 간다: design → impl(impl 합의는 정상 수행), impl → worker. 답이 없거나 일부만 있으면 모델 호출 0회로 같은 사유로 다시 멈춘다(detail 에 답 없는 blocker 목록). 이 상태는 `USER_RESOLVED` 이며 **검증자 PASS 가 아니다**
-— `consensus-<stage>.json` 은 PASS 가 되지 않고 리뷰 JSON 의 BLOCK 도 그대로 남는다. review/verify/DONE 게이트는 그대로다
+— 마지막 리뷰 경로·내용 해시·질문/기술 blocker 분리·발생 시점 지문)을 남긴다. 실제 `ASK_USER` 항목만 사용자에게 전달한다. 동일 리뷰의 `REVISE_DOC`는 원본 리뷰에 그대로 보존하고 답으로 만들지 않는다. 모두 답하면 `--apply-decision`으로 적용한다. 입력의 `event.kind` `ESCALATION`, target과 fingerprint는 러너 출력 그대로다. 일부 답·복합 변경은 `--record-decision`과 계약 초안을 쓴다. 단일 정책만 있던 이벤트는 기존 `USER_RESOLVED`(검증자 PASS 가 아니다)로 진행한다. 혼합 이벤트는 `POLICY_RESOLVED`에 정책 답을 보존하고 기술 주장에 대한 독립 검증을 한다. 답이 없으면 모델 호출 0회로 대기한다.
 
-### `DEADLOCK` / `MAX_ROUNDS` — exit 2 `NEED_USER`
+수동 반영 시 결정 내용을 해당 단계의 절에 반영하고 `user_decision_refs`로 현재 정책과 결속한다. 새 선택이 요구나 외부 계약을 변경하면 기존 request.amendments 경로를 쓴다. 대기 중 동결 입력·원장 앞부분·원본 리뷰·검증 계약이 달라진 경우 기존 질문을 다른 입력으로 옮기지 않고 정상 재합의한다.
 
-**합의 단계(설계·구현 계약 검증자) 전용이다.** 구현 리뷰의 교착·한도는 `REVIEW_ESCALATION` 이다 — 그때 이 절의 `link.kind=ESCALATION` 답 절차를 쓰지 않는다.
-마지막 리뷰 JSON(`state.json.review`)의 쟁점만 사용자에게 보고하고 멈춘다(마지막 실제 리뷰와 blocker 는 `user-escalation-resume-<stage>.json` 에 보존된다). `ASK_USER` 와 같은 규칙이다: 기본은 `--apply-decision`이다. 수동 반영 시 마지막 리뷰의 모든 blocker 답을 `--record-decision`으로 기록하고(위 "사용자 답 기록"
-— `next_action.input`에 채울 입력이 있다), 수용한 요구는 초안으로 그 단계 절에 반영한 뒤 재실행. 사용자가 검증자 요구를 **기각**한 경우 수동 경로로는 계약 변경 없이 답만 기록할 수 있다. 자동 적용은 기각 답도 원문과 참조를 함께 반영한다. 재실행은 그 단계의 검증자·디자이너를 다시 부르지 않고 다음 단계로 간다(`USER_RESOLVED`
-— 검증자가 사용자 결정을 다시 심판하지 않는다. impl 의 `scope=impl` 결정은 design PASS 를 깨지 않는다). `consensus-*.json`·`user-escalation-resume-*.json` 지문 재계산·리뷰 JSON 수정 같은 수동 복구는 없다. **이 우회가 성립하지 않는 경우**(종전 규칙대로 Round 1 부터 재합의):
-대기 중 정본의 request 절·`conventions.md`·(impl) design 절·범위(implementation 의 changes·units)·`scope=design` 결정·원장 기존 줄을 바꿨거나, 검증 계약·체크포인트 버전이 바뀌었거나, 수리 뒤 계약·결정을 **또** 바꾼 경우
-— 에스컬레이션 체크포인트는 `SUPERSEDED` 로 남고 정상 재합의한다. 사용자 결정 없이 계약을 다시 써서 재검증받고 싶으면 `user-escalation-resume-<stage>.json` 을 치우고 재실행한다
-(`ASK_USER`·`DEADLOCK`·`MAX_ROUNDS` 공통) 수동 반영에서 impl 단계 결정이 특정 구현 단위에만 영향을 주면 **사용자에게 그 unit 을 확인받은 뒤** 그 unit 의 레코드(IMP·DEC 등)의 `user_decision_refs` 에 그 UD id 를 넣는다. 그 결정은 참조한 레코드를 closure 로 가진 unit 의 계약에만 들어가 다른 완료 unit 의 영향 확정(`UNIT_CONTRACT_IMPACT_REQUIRED`)을 부르지 않는다. 어느 레코드도 참조하지 않는 scope=impl 결정은 모든 unit 의 전역 입력이다(범위를 확정할 수 없으면 참조를 달지 않는다)
+### `TECHNICAL_REPAIR_REQUIRED` — exit 3 `NEED_DOCS`
+
+설계/구현 계약의 실제 기술 blocker가 한도 또는 교착(`DEADLOCK` / `MAX_ROUNDS_EXCEEDED`)에서 해결되지 않았거나 복구 가능한 candidate 거부의 재시도가 소진되었다. `state.json.review`와 `consensus-technical-<stage>.json`의 실제 진단·지문을 확인한다. 사용자 정책 질문이나 USER_RESOLVED가 아니다. 입력·예산이 동일하면 모델 호출 0회로 다시 멈춘다. 허용된 초안에 기술 근거에 맞게 수정하거나 별도 비용 판단이 필요한 경우 사용자에게 추가 검증 예산을 구체적으로 제시한다. `MAX_SPEC_TECHNICAL_REPAIR_ROUNDS=1`은 독립 복구 예산이며 실제 candidate 변경과 blocker 내용 진전이 있는 경우에만 추가 수정·검증 한 번을 허용한다. 0이면 자동 추가 복구를 하지 않는다.
+
+### `DEADLOCK` / `MAX_ROUNDS` — 기존 합의 상태(이전 런타임)
+
+새 러너는 순수 기술 blocker를 `TECHNICAL_REPAIR_REQUIRED`로 처리한다. 이미 확정된 사용자 정책·실제 BLOCK 리뷰를 임의로 변경하지 않는다. 이전 런타임의 미결 기술/혼합 질문을 그대로 사용자 승인으로 바꾸지 않는다. 구현 리뷰의 교착과 한도는 기존 `REVIEW_ESCALATION` 절을 따른다.
+
+### `PARENT_DECISION_PENDING` — exit 2 `NEED_USER`
+
+러너 질문 밖에서 부모가 새 제품 결정을 물어야 한다면 **질문 전** 기존 worktree에 `--record-decision <입력 JSON>`으로 등록한다. 다음 형식의 action만 사용한다.
+
+```json
+{"version":1,"feature_id":"example","event":{"kind":"PARENT_QUESTION"},"operation":"register","scope":"impl","question":"실제 질문 원문","options":["선택지 A","선택지 B"]}
+```
+
+출력 fingerprint와 동일 질문을 사용자에게 전달한다. 받은 답은 `operation:"answer"`, `event:{"kind":"PARENT_QUESTION","fingerprint":"실제 출력 지문"}`, `answer:"실제 답 원문"`으로 제출한다. 기존 version/feature_id는 그대로 유지하고 question/options/scope는 반복하지 않는다. 답은 별도 후보에 보존하고 원장에 직접 추가하지 않는다.
+
+`operation:"plan"`(답 필드 제외)을 제출하면 후보 원장과 editable `.agent-work/parent-decision/draft.toon`의 경로 및 새 UD id를 알려 준다. 관련 정책과 일관되게 수정한 뒤 같은 명령으로 검증·영향 계획을 산출한다. 외부 계약 변경은 request.amendments와 기존 범위 승인을 따른다. 안전한 pre-worker 후보는 일반 수용 게이트로 진행한다. 보호 상태는 정확한 계획 ID를 사용자에게 보이고 기존 `--contract-change-apply` 승인을 사용한다. 다른 계획에 승인을 재사용하지 않는다.
+
+기존 native 요청의 DISPATCHING/DISPATCHED/RESULT_READY는 옛 계약으로 기존 결속 검사와 함께 결과를 수용한다. PREPARED는 질문 대기 중 새로 dispatch하지 않는다. 미전송 요청의 변경이 필요하면 기존 명시적 계획의 discard 절차를 적용한다. 원장·정본·요청을 직접 고치거나 원복하지 않는다. 계약이 달라졌으나 사용자 질문의 의미와 답이 동일함을 근거로 확인하면 fingerprint 그대로 `operation:"rebase"`로 이전 후보·승인을 보관하고 새 영향 계획을 만든다. 질문을 철회하려면 fingerprint 그대로 `operation:"cancel"`을 제출한다. 적용을 시작한 뒤에는 기존 계약 변경 복구 절차를 따른다.
 
 ### `UNDECIDED` — exit 2 `NEED_USER`
 
@@ -838,7 +848,7 @@ detail 을 보고하고 사용자가 고른다: 원인(가격표에 없는 모�
 — downstream 은 upstream 결정을 상속하지만 upstream 은 downstream 결정을 보지 않는다. 지문은 canonical 레코드에서 계산하므로 TOON 표현·key 순서는 영향이 없다)에 대해 유효해야 하며, 계약을 고쳐 수용하고 재실행하면 해당 합의부터 다시 돈다. 두 지문 모두 그 worktree 의 `conventions.md` 내용을 포함한다(없으면 고정 부재 표지)
 — conventions 가 바뀌면 이전 design·impl PASS 는 재사용되지 않고 design 부터 다시 검증된다. 예외는 하나다: `conventions.md` 가 피처 범위(`feature-scope` 의 `files` — lock 이 있으면 lock)에 정확히 들어 있으면 이 피처의 산출물이므로, 워커 기준선(`worker-baseline.tree`)이 생긴 뒤에는 합의·unit 전역 계약·승인 계약 문서·워커 세션 지문이 작업 트리 파일 대신 **기준선의 내용**을
 쓴다(`conventions_contract_content`) — 워커가 고친 규칙으로 피처가 자기 입력을 무효로 만들지 않는다. 범위 밖이거나 기준선이 없으면 예외가 없다(종전대로 무효). 역할 프롬프트에는 항상 작업 트리의 현재 파일이 들어간다: 리뷰어·수정자·새 세대 워커는 본문 그대로, 같은 세션을 잇는 워커 재개 턴은 파일이 기준선과 달라졌을 때 `[PROJECT CONVENTIONS — 현재 파일 전문]` 블록으로 받는다(`[round N]` 같은 합의 이력 줄은 여전히 어느 지문에도
-들어가지 않는다). **계약이 바뀌어도 재합의하지 않는 경우는 두 가지 사용자 결정 경로뿐이다.** ① **합의 단계 에스컬레이션 수리**: `ASK_USER`/`DEADLOCK`/`MAX_ROUNDS` 로 멈춘 뒤 사용자가 모든 blocker 에 답하면(`--apply-decision` 또는 수동 반영) 합의 루프가 `user-escalation-resume-<target>.json` 을 `WAITING_USER → USER_RESOLVED` 로 수리하고 그 시점의 입력
+들어가지 않는다). **계약이 바뀌어도 재합의하지 않는 경우는 두 가지 사용자 결정 경로뿐이다.** ① **합의 단계 에스컬레이션 수리**: 순수 `ASK_USER` 로 멈춘 뒤 사용자가 모든 정책 질문에 답하면(`--apply-decision` 또는 수동 반영) 합의 루프가 `user-escalation-resume-<target>.json` 을 `WAITING_USER → USER_RESOLVED` 로 수리하고 그 시점의 입력
 지문(`resolved_input_fingerprint`)을 고정한다 — 이후 재실행·중간 종료 뒤 재개·`consensus-loop.sh` 단독 실행 모두 지문이 같으면 그 단계 검증자·디자이너 0회다. `USER_RESOLVED` 는 검증자 PASS 와 다른 provenance 다(합의 체크포인트·리뷰 JSON 을 위조하지 않는다).
 수리 뒤 계약·결정·범위·conventions·계약 버전이 달라지면 무효(`SUPERSEDED`)이고 정상 재합의다. ② **구현 후 DOC_GAP 해결**: `doc-gap-resume.json` 이 pending(WAITING_USER/WORKER_PENDING/REVIEW_PENDING)이면 impl 지문 추론보다 먼저 `doc-gap` 경로로 간다
 — 러너가 승인 근거 또는 사용자 답과 DEC 동기화를 확인하면 러너가 그 시점의 impl 입력 지문을 `resolved_impl_fingerprint` 로 고정하고(기존 validator PASS 는 위조·덮어쓰기하지 않는다, `base_consensus_review` 가 그 PASS 를 가리킨다 — impl 이 사용자 수리로 워커에 들어온 경우에는 `base_kind=USER_RESOLVED` 로 그 수리 체크포인트의 리뷰·수리 지문을 밑바탕으로 든다), 이후 impl PASS 가 stale 이어도 그
@@ -850,8 +860,8 @@ WAITING_USER 동안은 모델을 부르지 않으며, 프로세스가 워커 직
 — 검증자가 끝난 뒤 디자이너 호출이 실패(모델 ID 오류 등)하면 재실행은 같은 리뷰 JSON 으로 디자이너만 다시 부르고, 디자이너 candidate 가 수용된 뒤 죽었으면(입력 지문 불일치) 같은 수정을 반복하지 않고 다음 검증 라운드로 간다. PASS 도 입력 지문과 함께 캐시되어 입력이 그대로이고 참조 리뷰가 실제 현재 계약의 PASS 이면 검증자를 다시 부르지 않는다.
 지문은 세 종류다: editable(대상 계약 절 + 원장 — 스냅샷·diff 와 같은 집합, 디자이너 부분 실행 감지), upstream(design 은 request 절, impl 은 request·design 절, + 사용자 결정
 — 바뀌면 저장된 리뷰가 무효라 Round 1 부터), PASS(입력 절 전체 + 사용자 결정 — 이후 DISPOSITION 이 쌓이거나 stage 가 올라도 PASS 가 무효화되지 않음). 체크포인트 포맷은 `scripts/lib/runtime.sh`의 `CONSENSUS_CHECKPOINT_VERSION`/`REVIEW_CHECKPOINT_VERSION`으로 따로 버전을 매기며, 지문 의미가 바뀌면 올린다
-— 다른 버전의 체크포인트는 지문을 비교하지 않고 처음(Round 1 / 새 attempt)으로 돌아간다. `ASK_USER`/`DEADLOCK`/`MAX_ROUNDS` 로 멈추면 마지막 리뷰·blocker 를 `user-escalation-resume-<target>.json` 에 먼저 남긴 뒤 합의 체크포인트를 Round 1 로 초기화한다
-— 이 초기화는 재검증 예약이 아니다: 사용자가 모든 blocker 를 결정하면 재검증 없이 다음 단계로 가고, 위 우회 조건이 깨졌을 때만 Round 1 부터 재검증한다. 구현 리뷰 루프도 같은 구조로 `review-impl.json` 에 attempt·round·다음 단계(`REVIEWER_PENDING` / `FIXER_PENDING` / `APPROVE`)와 작업 트리 지문을 기록한다
+— 다른 버전의 체크포인트는 지문을 비교하지 않고 처음(Round 1 / 새 attempt)으로 돌아간다. `ASK_USER` 로 멈추면 마지막 리뷰·정책/기술 blocker를 `user-escalation-resume-<target>.json`에 남긴다. 순수 기술 한도/교착은 `consensus-technical-<target>.json`을 남긴다
+— 이 초기화는 재검증 예약이 아니다: 순수 정책 질문만 답해 해결한 경우 검증자 호출 없이 진행하고, 기술 주장을 포함하면 독립적으로 재검증한다. 구현 리뷰 루프도 같은 구조로 `review-impl.json` 에 attempt·round·다음 단계(`REVIEWER_PENDING` / `FIXER_PENDING` / `APPROVE`)와 작업 트리 지문을 기록한다
 — 리뷰어가 `REQUEST_CHANGES` 를 낸 뒤 수정자 호출이 실패하면 재실행은 같은 attempt 에서 기존 리뷰 JSON 으로 수정자만 다시 부르고, 수정자가 코드를 일부 고친 뒤 죽었거나 러너가 수정자 disposition 을 원장에 붙였으면(작업 트리 + 정본·원장 지문 불일치) 다음 리뷰 라운드로 간다.
 수정자가 완료된 뒤(`REVIEWER_PENDING`) 외부 변경이 들어왔으면 종결 검토에 섞이지 않도록 새 attempt 의 Round 1 로 간다. `APPROVE` 는 작업 트리만의 지문이 그대로이고 참조 리뷰가 실제 현재 계약의 APPROVE 이면 재사용하고, 바뀌었으면 새 attempt 를 시작한다.
 러너도 verify 로 바로 들어가기 전에 같은 조건(`impl_approval_current`: 체크포인트 APPROVE + 계약·포맷 버전 + 트리 지문 + `approved.fingerprint` 일치 + 실제 APPROVE 리뷰)을 확인하고, 아니면 review 부터 다시 간다. `DEADLOCK`/`MAX_ROUNDS`/`DOC_GAP` 종료 시 체크포인트는 초기화된다(리뷰어 DOC_GAP 은 `doc-gap-resume.json` 에 리뷰 경로·attempt/round·source tree 를 따로 남긴다).

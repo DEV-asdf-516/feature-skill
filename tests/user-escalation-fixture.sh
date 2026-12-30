@@ -92,6 +92,18 @@ case "$mode" in
     emit "$(cat "$MOCK_STATE/charts.json")";;
   ASK) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[$ask]}";;
   ASK2) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[$ask,$(revise B-02 "오류 응답 계약을 명시한다" ROUND_1 "")]}";;
+  ASK5)
+    emit "$(jq -nc --argjson v "$MOCK_VALIDATOR_CONTRACT" --argjson a "$ask"       --argjson b "$(revise B-02 '오류 응답 계약을 명시한다' ROUND_1 '')"       --argjson c "$(revise B-03 '정적 전제 검증' ROUND_1 '')"       --argjson d "$(revise B-04 '인수 테스트 정합' ROUND_1 '')"       --argjson e "$(revise B-05 '의존 구현 근거' ROUND_1 '')"       '{schema_version:$v,verdict:"BLOCK",blocking_issues:[$a,$b,$c,$d,$e]}')";;
+  ASK_POLICIES2)
+    second="$(jq -c '.id="B-02" | .user_question="오류 응답 계약을 명시한다" | .options=["수용","기각 — 기존 공통 오류 응답을 그대로 쓴다"]' <<< "$ask")"
+    emit "$(jq -nc --argjson v "$MOCK_VALIDATOR_CONTRACT" --argjson a "$ask" --argjson b "$second" '{schema_version:$v,verdict:"BLOCK",blocking_issues:[$a,$b]}')";;
+  MIXED_PASS)
+    printf '%s' "$prompt" | grep -q 'UNRESOLVED TECHNICAL CLAIMS AFTER USER POLICY ANSWER' &&
+      printf '%s' "$prompt" | grep -q '오류 응답 계약을 명시한다' &&
+      printf '%s' "$prompt" | grep -q '정적 전제 검증' &&
+      printf '%s' "$prompt" | grep -q '인수 테스트 정합' &&
+      printf '%s' "$prompt" | grep -q '의존 구현 근거' || exit 1
+    emit "$(jq -nc --argjson v "$MOCK_VALIDATOR_CONTRACT" '{schema_version:$v,verdict:"PASS",blocking_issues:[]}')";;
   BLOCK*) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[$(revise B-01 "${mode#BLOCK }" "$origin" "$prev")]}";;
   CRASH) exit 1;;
 esac

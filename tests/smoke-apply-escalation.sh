@@ -62,7 +62,7 @@ pass "C1: conflicting guest permissions stop before publication, manual replacem
 
 for target in design impl; do
   fresh
-  verdicts "$target" ASK2
+  verdicts "$target" ASK_POLICIES2
   rc="$(run_runner)"
   [ "$rc" = 2 ] && [ "$(esc "$target" .next_step)" = WAITING_USER ] || { tail -10 "$TMP/run.log"; fail "12 $target: no escalation"; }
   cfg decision_record_template ESCALATION "$target" | jq '.answers[0].answer="b" | .answers[1].answer="기각"' > "$TMP/both.json"

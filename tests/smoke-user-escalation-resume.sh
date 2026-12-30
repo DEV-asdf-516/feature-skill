@@ -67,58 +67,57 @@ rc="$(run_runner)"
 [ "$(calls)" = "validator impl" ] || { tail -20 "$TMP/run.log"; fail "1: 러너가 design 검증자 없이 impl 합의로 가지 않음 (rc $rc / $(calls))"; }
 pass "1: 답 + design 절 반영 → design 검증자·디자이너 0회 USER_RESOLVED(PASS 아님), 루프 재실행 0회, 러너는 impl 합의로 진행"
 
-# ===== 사례 2: impl ASK_USER (blocker 2개) =====
-fresh; verdicts impl ASK2
+# ===== 사례 2: mixed ASK_USER + REVISE_DOC =====
+fresh; verdicts impl ASK5
 rc="$(run_loop impl)"
-[ "$rc" -eq 2 ] && [ "$(lstatus)" = ASK_USER ] && [ "$(esc impl '[.issues[].id]|join(",")')" = "B-01,B-02" ] || { tail -20 "$TMP/loop.log"; fail "2: impl ASK_USER(B-01,B-02) 기대, 실제 $rc/$(lstatus)"; }
+[ "$rc" -eq 2 ] && [ "$(lstatus)" = ASK_USER ] &&
+  [ "$(esc impl '[.issues[].id]|join(",")')" = B-01 ] &&
+  [ "$(esc impl '[.technical_issues[].id]|join(",")')" = "B-02,B-03,B-04,B-05" ] || { tail -20 "$TMP/loop.log"; fail "2: mixed blocker partition"; }
+guided 2 "$TMP/loop.log" impl B-01
+waiting "2(no answer)" impl ASK_USER
 answer impl B-01 "어느 정책?" b
 redraft '.approach.decisions[0].contract += " Policy b."'
-waiting "2(일부 답)" impl ASK_USER
-guided '2(일부 답)' "$TMP/loop.log" impl B-02
-jq -e '.unanswered=="B-02"' .agent-work/state.json >/dev/null || fail "2(일부 답): 미답 blocker 가 B-02 가 아님"
-answer impl B-02 "오류 응답 계약을 명시한다" "기각 — 기존 공통 오류 응답을 그대로 쓴다"
+verdicts impl MIXED_PASS
 rc="$(run_loop impl)"
-[ "$rc" -eq 0 ] && [ "$(lstatus)" = USER_RESOLVED ] && [ "$(esc impl '.answers|length')" -eq 2 ] || { tail -10 "$TMP/loop.log"; fail "2: 전부 답한 뒤 USER_RESOLVED 가 아님 ($rc)"; }
-no_models "2(수리)"
-[ "$(jq -r .next_step .agent-work/consensus-impl.json)" != PASS ] || fail "2: consensus-impl.json 이 PASS 로 위조됨"
-pass "2: impl ASK_USER — 일부 답은 모델 0회 대기, 전부 답하면 impl 검증자·디자이너 0회 USER_RESOLVED"
+[ "$rc" -eq 0 ] && [ "$(lstatus)" = PASS ] && [ "$(calls)" = "validator impl" ] &&
+  [ "$(esc impl .next_step)" = POLICY_RESOLVED ] && [ "$(esc impl '.answers|length')" -eq 1 ] ||
+  { tail -20 "$TMP/loop.log"; fail "2: policy answer must be followed by independent technical review"; }
+jq -e '.verdict=="BLOCK" and (.blocking_issues|length)==5' "$(esc impl .review)" >/dev/null || fail "2: original mixed review lost"
+pass "2: only policy question asked; technical claim preserved for actual fresh PASS"
 
-# ===== 사례 3: DEADLOCK · MAX_ROUNDS_EXCEEDED × design · impl =====
+# ===== 사례 3: technical convergence stops, no artificial USER_DECISION =====
 for target in design impl; do
   for kind in DEADLOCK MAX_ROUNDS_EXCEEDED; do
     if [ "$kind" = DEADLOCK ]; then fresh 2; verdicts "$target" "BLOCK 같은 불변식" "BLOCK 같은 불변식"
     else fresh 1; verdicts "$target" "BLOCK 불변식 v1" "BLOCK 불변식 v2"; fi
     rc="$(run_loop "$target")"
-    [ "$rc" -eq 2 ] && [ "$(lstatus)" = "$kind" ] || { tail -20 "$TMP/loop.log"; fail "3($target/$kind): exit 2/$kind 기대, 실제 $rc/$(lstatus)"; }
-    [ "$(calls)" = "validator $target|editor|validator $target" ] || fail "3($target/$kind): 호출 불일치: $(calls)"
-    review="$(esc "$target" .review)"
-    [ "$review" = ".agent-work/reviews/validator-$target-round-02.json" ] && [ "$(jq -r .review .agent-work/state.json)" = "$review" ] && [ "$(esc "$target" .reason)" = "$kind" ] \
-      && [ "$(esc "$target" '.issues[0].id')" = B-01 ] && [ "$(esc "$target" .round)" -eq 2 ] || fail "3($target/$kind): 마지막 실제 리뷰가 보존되지 않음"
-    [ "$(jq -r .next_step ".agent-work/consensus-$target.json")" = VALIDATOR_PENDING ] || fail "3($target/$kind): 합의 체크포인트 상태가 예상과 다름"
-    waiting "3($target/$kind, 답 없음)" "$target" "$kind"
-    answer "$target" B-01 "$(esc "$target" '.issues[0].question')" "기각 — 요구 범위 밖"
+    [ "$rc" -eq 2 ] && [ "$(lstatus)" = TECHNICAL_REPAIR_REQUIRED ] &&
+      [ "$(jq -r .technical_reason .agent-work/state.json)" = "$kind" ] ||
+      { tail -20 "$TMP/loop.log"; fail "3($target/$kind): technical stop expected"; }
+    [ "$(calls)" = "validator $target|editor|validator $target" ] || fail "3: wrong calls $(calls)"
+    marker=".agent-work/consensus-technical-$target.json"
+    review="$(jq -r .review "$marker")"
+    [ ! -e ".agent-work/user-escalation-resume-$target.json" ] &&
+      [ "$review" = ".agent-work/reviews/validator-$target-round-02.json" ] &&
+      jq -e '.verdict=="BLOCK"' "$review" >/dev/null || fail "3: technical review was lost or turned into a question"
     rc="$(run_loop "$target")"
-    [ "$rc" -eq 0 ] && [ "$(lstatus)" = USER_RESOLVED ] || { tail -10 "$TMP/loop.log"; fail "3($target/$kind): 답 뒤 USER_RESOLVED exit 0 이 아님 ($rc)"; }
-    no_models "3($target/$kind, 수리)"
-    jq -e '.verdict=="BLOCK"' "$review" >/dev/null || fail "3($target/$kind): 리뷰 BLOCK 이 덮어써짐"
+    [ "$rc" -eq 2 ] && [ "$(lstatus)" = TECHNICAL_REPAIR_REQUIRED ] || fail "3: unchanged retry not stopped"
+    no_models "3 unchanged retry"
+    [ "$(cfg consensus_next_action "$target")" = TECHNICAL_STOP ] || fail "3: preview differs from actual"
   done
 done
-pass "3: design/impl × DEADLOCK/MAX_ROUNDS_EXCEEDED — 마지막 리뷰 보존, 답 전 모델 0회, 답 뒤(계약 변경 없이 기각) 검증자·디자이너 0회 USER_RESOLVED"
+pass "3: technical deadlock/exhaustion preserves review, no user question or repeated model call"
 
-# ===== 사례 3b: 답이 다 있는 대기 에스컬레이션의 미리 보기(--contract-impact) — 다음 실행처럼 검증자 없이 수리된다고 보고한다 =====
+# ===== 사례 3b: contract-impact preview matches unchanged technical stop =====
 fresh 1; verdicts design "BLOCK 불변식 v1" "BLOCK 불변식 v2"
-rc="$(run_loop design)"; [ "$rc" -eq 2 ] && [ "$(lstatus)" = MAX_ROUNDS_EXCEEDED ] || { tail -20 "$TMP/loop.log"; fail "3b: design MAX_ROUNDS_EXCEEDED 기대, 실제 $rc/$(lstatus)"; }
-answer design B-01 "$(esc design '.issues[0].question')" "수용 — 불변식을 design 절에 적는다"
-redraft '.design.contracts[0].statement += " Invariant stated (user decision B-01)."'
-[ "$(esc design .next_step)" = WAITING_USER ] && [ "$(cfg consensus_next_action design)" = RESOLVES_WITHOUT_VALIDATOR ] || fail "3b: 답·반영 뒤 design 다음 동작이 RESOLVES_WITHOUT_VALIDATOR 가 아님: $(cfg consensus_next_action design)"
-: > "$MOCK_LOG"; bash "$RUN" --contract-impact > "$TMP/impact3b.log" 2>&1 || { cat "$TMP/impact3b.log"; fail "3b: --contract-impact 실패"; }
-no_models "3b(미리 보기)"
-grep -q '^  design: .*검증자·디자이너 없이 사용자 수리(USER_RESOLVED)로 넘어간다' "$TMP/impact3b.log" && ! grep -q 'design 검증자부터 다시 돈다' "$TMP/impact3b.log" \
-  && ! grep -qE '요약: 검증자 재합의 [^/]*design' "$TMP/impact3b.log" || { cat "$TMP/impact3b.log"; fail "3b: 미리 보기가 답이 다 있는 design 에스컬레이션을 검증자 재실행으로 보고함"; }
-verdicts impl CRASH
+rc="$(run_loop design)"; [ "$rc" -eq 2 ] && [ "$(lstatus)" = TECHNICAL_REPAIR_REQUIRED ] || fail "3b: expected technical stop"
+: > "$MOCK_LOG"; bash "$RUN" --contract-impact > "$TMP/impact3b.log" 2>&1 || { cat "$TMP/impact3b.log"; fail "3b: --contract-impact"; }
+no_models "3b preview"
+grep -q '기술' "$TMP/impact3b.log" || { cat "$TMP/impact3b.log"; fail "3b: technical stop not shown"; }
 rc="$(run_runner)"
-[ "$(count 'validator design')" = 0 ] && [ "$(count editor)" = 0 ] && [ "$(esc design .next_step)" = USER_RESOLVED ] || { tail -20 "$TMP/run.log"; fail "3b: 다음 일반 실행이 design 검증자·디자이너를 불렀거나 수리되지 않음 (rc $rc / $(calls))"; }
-pass "3b: 답·반영이 끝난 design MAX_ROUNDS 대기 — 미리 보기는 검증자 재실행이 아니라 검증자 없는 수리로 보고하고(재합의 요약에 없음), 다음 일반 실행도 design 검증자·디자이너 0회로 수리"
+[ "$rc" -eq 3 ] && [ "$(jq -r .reason .agent-work/run-state.json)" = TECHNICAL_REPAIR_REQUIRED ] || { tail -20 "$TMP/run.log"; fail "3b: runner did not expose technical stop"; }
+no_models "3b retry"
+pass "3b: preview and runner agree on technical stop"
 
 # ===== 사례 7: 잘못된 우회 차단 =====
 fresh; verdicts design ASK; rc="$(run_loop design)"; [ "$rc" -eq 2 ] || fail "7-a: 전제 실패"
@@ -164,11 +163,10 @@ pass "7: request·conventions·units·원장 기존 줄 변경·수리 뒤 추�
 # ===== 사례 8: impl 사용자 수리 뒤 워커 DOC_GAP → 기존 doc-gap 직접 재개 =====
 mkdir -p tests && printf '%s\n' '#!/usr/bin/env bash' 'echo test-01 >> "$MOCK_LOG"' > tests/u01.sh   # fixture targeted test(argv bash tests/u01.sh) — 워커 기준선 전부터 있는 파일
 DONE_TAIL="worker 01-intake|test-01|reviewer"
-fresh; verdicts impl ASK2
+fresh; verdicts impl ASK
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(jq -r .reason .agent-work/run-state.json)" = ASK_USER ] && [ "$(calls)" = "validator design|validator impl" ] || { tail -20 "$TMP/run.log"; fail "8: 전제(impl ASK_USER) 실패 — $rc / $(calls)"; }
 answer impl B-01 "어느 정책?" b; redraft '.approach.decisions[0].contract += " Policy b."'
-answer impl B-02 "오류 응답 계약을 명시한다" "기각 — 기존 공통 오류 응답을 그대로 쓴다"
 touch "$MOCK_STATE/undecided-01"
 rc="$(run_runner)"
 [ "$rc" -eq 2 ] && [ "$(jq -r .reason .agent-work/run-state.json)" = UNDECIDED ] && [ "$(calls)" = "worker 01-intake" ] || { tail -20 "$TMP/run.log"; fail "8: 수리 뒤 impl 검증자 0회·워커 DOC_GAP 기대, 실제 $rc / $(calls)"; }
@@ -216,7 +214,7 @@ pass "10: impl USER_RESOLVED 밑바탕 위 unit 워커 gap 범위 확장(scope_e
 # ===== 사례 11: --record-decision 으로 에스컬레이션 답 기록 =====
 record() { : > "$MOCK_LOG"; bash "$RUN" --record-decision "$1" > "$TMP/rec.log" 2>&1; echo $?; }
 frozen_state() { local f; for f in decisions.jsonl feature-contract.json contract-state.json run-state.json last-result.json user-escalation-resume-impl.json; do if [ -f ".agent-work/$f" ]; then shasum -a 256 < ".agent-work/$f"; else echo MISSING; fi; done | paste -sd, -; }
-fresh; verdicts impl ASK2
+fresh; verdicts impl ASK_POLICIES2
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(jq -r .reason .agent-work/run-state.json)" = ASK_USER ] || fail "11: 전제(impl ASK_USER) 실패"
 grep -q '"type":"USER_DECISION"' .agent-work/run-state.json "$TMP/run.log" && fail "11: 안내가 손으로 채울 원장 줄을 출력함"
 jq -r .detail .agent-work/run-state.json > "$TMP/detail.txt"; guided 11 "$TMP/detail.txt" impl B-01 B-02; cp "$TMP/guided.json" "$TMP/tpl.json"
@@ -243,7 +241,7 @@ rc="$(record "$TMP/both.json")"
 [ "$rc" -eq 0 ] && grep -q 'status=DECISION_RECORDED' "$TMP/rec.log" || { cat "$TMP/rec.log"; fail "11: 두 blocker 기록 실패 (rc $rc)"; }
 no_models "11(기록)"
 jq -se '[.[] | [.id, .scope, .question, .answer, .link.kind, .link.key, .source.kind]] == [["UD-001","impl","어느 정책?","b","ESCALATION","B-01","ASK_USER_QUESTION"],
-  ["UD-002","impl","오류 응답 계약을 명시한다","기각 — 기존 공통 오류 응답을 그대로 쓴다","ESCALATION","B-02","USER_MESSAGE"]] and .[0].options == ["a","b"] and (.[1] | has("options") | not)' .agent-work/decisions.jsonl >/dev/null \
+  ["UD-002","impl","오류 응답 계약을 명시한다","기각 — 기존 공통 오류 응답을 그대로 쓴다","ESCALATION","B-02","USER_MESSAGE"]] and .[0].options == ["a","b"] and .[1].options == ["수용","기각 — 기존 공통 오류 응답을 그대로 쓴다"]' .agent-work/decisions.jsonl >/dev/null \
   || fail "11: 기록된 줄 불일치: $(cat .agent-work/decisions.jsonl)"
 [ "$(esc impl .next_step)" = WAITING_USER ] || fail "11: 기록만으로 에스컬레이션이 수리됨"
 rc="$(record "$TMP/both.json")"; [ "$rc" -eq 0 ] && grep -q 'status=DECISION_UNCHANGED' "$TMP/rec.log" && [ "$(awk 'END { print NR }' .agent-work/decisions.jsonl)" -eq 2 ] || fail "11: 재전송이 중복 기록됨 (rc $rc)"
@@ -257,7 +255,7 @@ no_models "11(수리)"
 refuse resolved . '단계 USER_RESOLVED'
 # 같은 계약·같은 질문으로 처음부터 다시 시작하면 입력 지문은 같지만 다른 대기다 — 이전 실행의 답은 붙지 않고, 새로 출력된 입력만 받는다
 old_input_fp="$(esc impl .escalated.input_fingerprint)"; old_at="$(esc impl .recorded_at)"; cp .agent-work/user-escalation-resume-impl.json "$TMP/old-esc.json"
-fresh; verdicts impl ASK2
+fresh; verdicts impl ASK_POLICIES2
 rc="$(run_runner)"; [ "$rc" -eq 2 ] && [ "$(esc impl .escalated.input_fingerprint)" = "$old_input_fp" ] && [ "$(esc impl .recorded_at)" != "$old_at" ] || fail "11(새 실행): 전제(입력 지문은 같고 기록 시각은 다른 대기) 실패"
 # 기록 시각까지 같아도(같은 초) event_id 로 구분한다
 jq --arg at "$old_at" '.recorded_at = $at' .agent-work/user-escalation-resume-impl.json > "$TMP/same-sec.json" && cp "$TMP/same-sec.json" .agent-work/user-escalation-resume-impl.json

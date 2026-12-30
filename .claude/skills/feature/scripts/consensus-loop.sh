@@ -32,6 +32,7 @@ if [ "${FEATURE_RELEASE_VERIFIED_BY:-}" != "$PPID" ] && { [ -e "$SKILL_DIR/relea
 fi
 unset FEATURE_RELEASE_VERIFIED_BY
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
+source "$SKILL_DIR/scripts/lib/state/decision/parent.sh"
 # 직접 시작한 루프도 피처의 결속 버전인지 상태를 쓰거나 모델을 부르기 전에 확인한다(다른 버전의 루프·프롬프트·backend 를 섞지 않는다)
 binding_require "$PROJECT_ROOT" || exit 1
 # 디자이너 candidate 수용 직전의 프로젝트 계약 preflight 가 공용 검사 엔진을 쓴다
@@ -147,14 +148,53 @@ restart_from_round_1() { round=1; next_step="VALIDATOR_PENDING"; prev_review="";
 # 사용자 에스컬레이션 종료: 마지막 실제 리뷰·blocker·발생 시점 지문을 user-escalation-resume-<target>.json(WAITING_USER)에 **먼저** 남기고, 그 뒤에 합의 체크포인트를 초기화한다.
 # (DEADLOCK/MAX_ROUNDS 는 리뷰 경로가 체크포인트에만 있었으므로 순서가 바뀌면 근거가 사라진다.) 기록 뒤 초기화 전에 죽어도 재실행은 WAITING_USER 를 먼저 본다.
 escalate_to_user() { # reason review
-  local ids; ids="$(jq -r '[.blocking_issues[].id] | join(",")' "$2")"
+  local ids; ids="$(jq -r '[.blocking_issues[] | select(.action=="ASK_USER") | .id] | join(",")' "$2")"
   user_escalation_record "$TARGET" "$1" "$2" "$round" || { echo "[FAIL] 사용자 에스컬레이션 체크포인트 기록 실패: $(user_escalation_file "$TARGET")" >&2; exit 1; }
   jq -n --arg t "$TARGET" --arg s "$1" --arg i "$ids" --arg r "$2" '{phase:$t, status:$s, issues:$i, review:$r}' > "$WORK_DIR/state.json"
   reset_consensus_checkpoint
-  echo "[STOP] 사용자 결정 필요($1) — 아래 blocker **전부**에 답이 있어야 재개된다(일부만 답하면 모델 호출 0회로 다시 멈춘다). 사용자 결정이 최종이며 $TARGET 검증자·디자이너를 다시 부르지 않는다. 결정 내용은 $TARGET 문서에 반영한다:" >&2
+  echo "[STOP] 사용자 결정 필요($1) — 아래 ASK_USER 항목에만 답한다. REVISE_DOC은 러너의 기술 검증 경로에 남긴다. 일부만 답하면 모델 호출 0회로 다시 멈춘다. 결정 내용은 $TARGET 문서에 반영한다:" >&2
   user_escalation_report "$TARGET" >&2
   exit 2
 }
+
+# A technical stop holds exact input and budget; repeated invocations cannot
+# convert the stop into an approval or spend another invocation.
+MAX_SPEC_TECHNICAL_REPAIR_ROUNDS="${MAX_SPEC_TECHNICAL_REPAIR_ROUNDS:-1}"
+[[ "$MAX_SPEC_TECHNICAL_REPAIR_ROUNDS" =~ ^[01]$ ]] || { echo "[FAIL] MAX_SPEC_TECHNICAL_REPAIR_ROUNDS 는 0 또는 1이어야 한다" >&2; exit 1; }
+stop_technical_consensus() {
+  consensus_technical_stop "$TARGET" "$1" "$2" "$round" || exit 1
+  reset_consensus_checkpoint
+  write_technical_consensus_state
+}
+write_technical_consensus_state() {
+  local f detail
+  f="$(consensus_technical_file "$TARGET")"
+  detail="$(consensus_technical_report "$TARGET")" || { echo "[FAIL] 기술 중단 근거 변조 또는 분실" >&2; exit 1; }
+  jq -n --arg t "$TARGET" --arg detail "$detail" --slurpfile f "$f" \
+    '{phase:$t,status:"TECHNICAL_REPAIR_REQUIRED",detail:$detail,review:$f[0].review,technical_reason:$f[0].reason}' > "$WORK_DIR/state.json"
+  echo "[STOP] $detail" >&2
+  exit 2
+}
+# One candidate repair against the exact same reviewer/base, independent
+# of normal consensus rounds. Never retry scope changes or preflight failures.
+candidate_recovery_eligible() { # rejection
+  jq -e '[.diagnostics[] | select(.stale != true)] as $ds |
+    ($ds | length)>0 and
+    (any($ds[]; .rule=="SHAPE_SCHEMA" or (.rule|startswith("TOON_")))) as $shape |
+    all($ds[];
+      .rule=="SHAPE_SCHEMA" or (.rule|startswith("TOON_")) or .rule=="EVIDENCE_MISSING_FILE" or
+      ($shape and .rule=="OWNERSHIP_ROLE" and (.pointer|startswith("/request"))))' "$1" >/dev/null
+}
+candidate_recovery_once() { # rejection, candidate, dispositions, review, base
+  local rejection="$1" candidate="$2" disp="$3" review="$4" base="$5" key archive
+  [ "$MAX_SPEC_TECHNICAL_REPAIR_ROUNDS" = 1 ] && candidate_recovery_eligible "$rejection" || return 1
+  key="$(printf '%s\n%s\n' "$base" "$(sha256_stdin < "$review")" | sha256_stdin)" || return 2
+  archive="$WORK_DIR/reviews/candidate-recovery-$TARGET-$key"
+  [ ! -e "$archive" ] || return 1
+  mkdir "$archive" && cp "$rejection" "$archive/rejection.json" && cp "$candidate" "$archive/candidate.toon" && cp "$disp" "$archive/dispositions.jsonl" || return 2
+  printf '%s\n' "$key" > "$archive/binding" || return 2
+}
+if consensus_technical_current "$TARGET"; then write_technical_consensus_state; fi
 
 # ---------- 사용자 에스컬레이션 재개 판정 (모델 호출 전) ----------
 # WAITING_USER: 전제가 그대로면 답을 기계적으로 확인한다 — 모든 blocker 에 답이 있으면 USER_RESOLVED 로 수리하고 exit 0(검증자·디자이너 0회), 아니면 exit 2(모델 0회).
@@ -192,14 +232,21 @@ case "$(user_escalation_step "$TARGET")" in
         exit 2
       fi
       user_escalation_accept "$TARGET" || { echo "[FAIL] 사용자 에스컬레이션 수리 기록 실패: $(user_escalation_file "$TARGET")" >&2; exit 1; }
-      echo "=== [$TARGET] 사용자 결정 수리(USER_RESOLVED, $esc_reason): blocker $(user_escalation_field "$TARGET" '[.issues[].id] | join(",")') 전부에 사용자 답 — 검증자·디자이너를 다시 부르지 않고 다음 단계로 (검증자 PASS 아님) ==="
-      user_escalation_field "$TARGET" '.answers[] | "\(.id) → \(.decision)"' | sed 's/^/  /'
-      jq -n --arg t "$TARGET" --arg r "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg rv "$(user_escalation_field "$TARGET" '.review')" \
-        '{phase:$t, status:"USER_RESOLVED", escalation:$r, issues:$i, review:$rv}' > "$WORK_DIR/state.json"
-      exit 0
+      if [ "$(user_escalation_step "$TARGET")" = POLICY_RESOLVED ]; then
+        echo "=== [$TARGET] 정책 답 수리(POLICY_RESOLVED) — 남은 REVISE_DOC은 독립 재검증한다 ==="
+      else
+        echo "=== [$TARGET] 사용자 결정 수리(USER_RESOLVED, $esc_reason): blocker $(user_escalation_field "$TARGET" '[.issues[].id] | join(",")') 전부에 사용자 답 — 검증자·디자이너를 다시 부르지 않고 다음 단계로 (검증자 PASS 아님) ==="
+        user_escalation_field "$TARGET" '.answers[] | "\(.id) → \(.decision)"' | sed 's/^/  /'
+        jq -n --arg t "$TARGET" --arg r "$esc_reason" --arg i "$(user_escalation_field "$TARGET" '[.issues[].id] | join(",")')" --arg rv "$(user_escalation_field "$TARGET" '.review')" \
+          '{phase:$t, status:"USER_RESOLVED", escalation:$r, issues:$i, review:$rv}' > "$WORK_DIR/state.json"
+        exit 0
+      fi
     fi;;
 esac
 
+# POLICY_RESOLVED is not an accepted consensus. The fresh review must
+# explicitly reconsider the technical claims preserved from the original review.
+mixed_technical="$(user_escalation_technical_context "$TARGET")" || { echo "[FAIL] 정책 답 이후 기술 blocker 근거를 확인할 수 없다" >&2; exit 1; }
 round=1
 next_step="VALIDATOR_PENDING"
 prev_fingerprint=""   # 직전 라운드 blocker 내용 지문 (교착 감지용)
@@ -258,7 +305,7 @@ if [ -f "$RESUME_STATE" ]; then
         fi;;
       *) echo "[WARN] 알 수 없는 next_step '$next_step' — Round 1 부터 다시 검증"; restart_from_round_1;;
     esac
-    [ -z "$prev_review" ] || prev_fingerprint=$(jq -Sc '[.blocking_issues[] | {id, evidence_type, basis_refs, minimum_contract_needed, user_question}] | sort_by(.id)' "$prev_review")
+    [ -z "$prev_review" ] || prev_fingerprint=$(jq -Sc '[.blocking_issues[] | {id, action, category, change_relation, evidence_type, basis_refs, conflict_refs, code_refs, reachable_scenario, impact, minimum_contract_needed, user_question, options}] | sort_by(.id)' "$prev_review")
     echo "[$(date '+%F %T')] consensus-loop 재개: $TARGET round $round / $next_step"
   else
     echo "[WARN] 합의 체크포인트 계약 버전 불일치 — 현재 계약으로 Round 1 부터 다시 검증"
@@ -283,15 +330,19 @@ validator_response_reject() { # 위반 내용
   exit 1
 }
 
-while [ "$round" -le $((MAX_SPEC_ROUNDS + 1)) ]; do
+while [ "$round" -le $((MAX_SPEC_ROUNDS + MAX_SPEC_TECHNICAL_REPAIR_ROUNDS + 1)) ]; do
   tag=$(printf '%02d' "$round")
   review="$WORK_DIR/reviews/validator-$TARGET-round-$tag.json"
 
   if [ "$next_step" = "VALIDATOR_PENDING" ]; then
-  echo "=== [$TARGET] Round $round/$((MAX_SPEC_ROUNDS + 1)) : 검증자 검토 ==="
+  echo "=== [$TARGET] Round $round/$((MAX_SPEC_ROUNDS + 1)) : 검증자 검토 (기술 복구 한도 $MAX_SPEC_TECHNICAL_REPAIR_ROUNDS) ==="
 
   # Round 1 은 입장 조건을 만족하는 문제를 전부 낸다. Round 2+ 는 재감사가 아니라 종결 검토다.
   prev_context="This is Round 1. Emit every problem that meets the admission conditions in this round — do not defer any to a later round. Every issue has origin ROUND_1, with previous_issue_id and revision_ref as empty strings."
+  if [ -z "$prev_review" ] && [ -n "$mixed_technical" ]; then
+    prev_context="$prev_context
+[UNRESOLVED TECHNICAL CLAIMS AFTER USER POLICY ANSWER] The user answered only the product-policy question. Recheck each preserved technical claim against the current contract and repository; if it still meets admission criteria, report it as a Round 1 REVISE_DOC issue. The policy answer does not approve or resolve these claims: $mixed_technical"
+  fi
   contract_diff=""
   if [ -n "$prev_review" ]; then
     contract_diff="$WORK_DIR/reviews/contract-diff-$TARGET-round-$tag.json"
@@ -397,7 +448,7 @@ $evidence_block}"
     *) echo "[FAIL] 검증자 ref 검사 실행 실패: $review" >&2; exit 1;;
   esac
   ids=$(jq -r '[.blocking_issues[].id] | sort | join(",")' "$review")
-  fingerprint=$(jq -Sc '[.blocking_issues[] | {id, evidence_type, basis_refs, minimum_contract_needed, user_question}] | sort_by(.id)' "$review")
+  fingerprint=$(jq -Sc '[.blocking_issues[] | {id, action, category, change_relation, evidence_type, basis_refs, conflict_refs, code_refs, reachable_scenario, impact, minimum_contract_needed, user_question, options}] | sort_by(.id)' "$review")
   echo "검증자 verdict: $verdict / blocking: ${ids:-없음}"
   jq -r '.blocking_issues[]? | "  [\(.id)] \(.category) / \(.change_relation) / \(.evidence_type) / \(.action) / origin=\(.origin)\n      근거: \(.basis_refs | join(", "))\n      충돌·코드: \((.conflict_refs + .code_refs) | join(", "))" + (if .reachable_scenario != "" then "\n      경로: \(.reachable_scenario)\n      영향: \(.impact)" else "" end) + "\n      지금 막는 이유: \(.why_blocks_now)" + (if .action=="ASK_USER" then "\n      → 질문: \(.user_question)\n        선택지: \(.options | join(" | "))" else "\n      → 최소 계약: \(.minimum_contract_needed)" end)' "$review"
 
@@ -412,6 +463,7 @@ $evidence_block}"
     echo "=== [$TARGET] 문서 합의 완료 (round $round) ==="
     # PASS 도 체크포인트로 남긴다 — 러너가 다음 stage 를 기록하기 전에 죽어도 재진입 시 검증자를 다시 부르지 않는다
     save_consensus_checkpoint "$round" "PASS" "$review" ""
+    user_escalation_mark_technical_verified "$TARGET" "$review" || exit 1
     jq -n --arg t "$TARGET" --arg r "$round" '{phase:$t, status:"PASS", rounds:($r|tonumber)}' > "$WORK_DIR/state.json"
     exit 0
   fi
@@ -419,22 +471,27 @@ $evidence_block}"
   # ASK_USER: 문서 재작성으로 풀리지 않는 문제(범위 밖 공용 컴포넌트 수정·제품 정책 선택)는 디자이너를 거치지 않고 즉시 사용자에게
   ask_ids=$(jq -r '[.blocking_issues[] | select(.action=="ASK_USER") | .id] | join(",")' "$review")
   if [ -n "$ask_ids" ]; then
-    # 같은 리뷰에 REVISE_DOC blocker 가 섞여 있어도 묵시적으로 승인하지 않는다 — 에스컬레이션은 리뷰의 모든 blocker 를 들고 가고 각각 사용자 답이 필요하다.
+    # 같은 리뷰의 REVISE_DOC은 원본 리뷰에 보존하고 정책 답 뒤 독립 검증한다. 사용자 답 대상이 아니다.
     echo "[STOP] 검증자가 사용자 결정을 요구함($ask_ids). user_question / options 를 사용자에게 그대로 전달." >&2
     escalate_to_user ASK_USER "$review"
   fi
 
-  # 교착 감지: 이슈 '내용'까지 동일한 집합이 2라운드 연속이면 사람에게 에스컬레이션
-  # (같은 id라도 reachable_scenario/minimum_contract_needed 가 달라지면 진전 중으로 본다)
+  # No ASK_USER is left: these are technical claims, not a policy vote.
+  # The extra budget is independent and only applies after a real revision
+  # with a changed blocker set (never on a validator-only run or a deadlock).
   if [ -n "$ids" ] && [ "$fingerprint" = "$prev_fingerprint" ]; then
-    echo "[STOP] 동일 이슈($ids)가 내용 변화 없이 2라운드 연속 반복됨. 사용자 판단 필요(검증자 요구의 수용/기각)." >&2
-    escalate_to_user DEADLOCK "$review"
+    stop_technical_consensus DEADLOCK "$review"
+  fi
+  if [ "$round" -gt "$MAX_SPEC_ROUNDS" ]; then
+    if [ "$MAX_SPEC_ROUNDS" -gt 0 ] && [ "$round" -le "$((MAX_SPEC_ROUNDS + MAX_SPEC_TECHNICAL_REPAIR_ROUNDS))" ] && \
+       [ -n "$prev_snapshot" ] && [ -f "$prev_snapshot" ] && ! cmp -s "$prev_snapshot" "$CONTRACT_FILE"; then
+      echo "[TECHNICAL_REPAIR] 진전 있는 REVISE_DOC에 독립 복구 예산 1회 사용 — 다음 검증은 필수"
+    else
+      stop_technical_consensus MAX_ROUNDS_EXCEEDED "$review"
+    fi
   fi
   prev_fingerprint="$fingerprint"
   prev_review="$review"
-
-  # 마지막 검증 라운드였다면 수정 없이 종료 (수정은 항상 재검증 대상이어야 함)
-  [ "$round" -le "$MAX_SPEC_ROUNDS" ] || break
 
   # 검증 완료 → 디자이너 호출 '전에' 체크포인트. 디자이너가 실패하면 이 상태가 그대로 남아
   # 재실행이 같은 리뷰 JSON 으로 디자이너만 다시 부른다.
@@ -562,7 +619,20 @@ $evidence_block}"
   [ "$accept_rc" -gt 1 ] || candidate_preflight_retire "$candidate_preflight"
   case "$accept_rc" in
     0) ;;
-    1) reject_next="재실행하면 디자이너가 이 진단을 받아 다시 고친다(자동 재호출 없음)"
+    1) recovery_rc=0
+       candidate_recovery_once "$candidate_rejection" "$candidate_file" "$dispositions_file" "$prev_review" "$candidate_base" || recovery_rc=$?
+       case "$recovery_rc" in
+         0) echo "[TECHNICAL_REPAIR] 후보 형식·근거 오류를 같은 리뷰/정본으로 1회 복구한다 — 원본 후보 보존, 정본·원장 불변"
+            continue;;
+         2) echo "[FAIL] 후보 복구 근거 기록 실패 — 모델 재호출 없음" >&2; exit 1;;
+       esac
+       recovery_key="$(printf '%s\n%s\n' "$candidate_base" "$(sha256_stdin < "$prev_review")" | sha256_stdin)"
+       # Repeated candidate shape/evidence failure: do not erase the current
+       # diagnostic or re-enter paid designer on the same inputs.
+       if candidate_recovery_eligible "$candidate_rejection" && [ -d "$WORK_DIR/reviews/candidate-recovery-$TARGET-$recovery_key" ]; then
+         stop_technical_consensus DESIGNER_REPAIR_EXHAUSTED "$prev_review"
+       fi
+       reject_next="기존 진단을 보존했다. 범위나 보호 상태를 바꾸지 않는 기술 수정이 필요한 경우 같은 입력의 무한 재호출 없이 원인을 고친다"
        if jq -e '[.diagnostics[] | select(.stale != true) | .rule] | length > 0 and all(. == "OWNERSHIP_SCOPE_CHANGED")' "$candidate_rejection" > /dev/null; then
          # 디자이너에게는 범위를 바꿀 권한이 없다 — 검증자가 요구한 파일이 범위 밖이면 몇 번을 다시 불러도 같은 거부다. 범위는 오케스트레이터 초안이 정한다
          scope_delta="$(feature_contract decode "$candidate_file" | jq -r --slurpfile b "$CONTRACT_FILE" '
@@ -595,5 +665,4 @@ $evidence_block}"
   fi # DESIGNER_PENDING
 done
 
-echo "[STOP] $MAX_SPEC_ROUNDS 라운드 내 수렴 실패. 마지막 리뷰($prev_review)의 쟁점을 사용자에게 보고하고 중단(검증자 요구를 기각한 경우도 같은 답 형식, 체크포인트·리뷰 JSON 수동 편집 없음)." >&2
-escalate_to_user MAX_ROUNDS_EXCEEDED "$prev_review"
+stop_technical_consensus MAX_ROUNDS_EXCEEDED "$prev_review"

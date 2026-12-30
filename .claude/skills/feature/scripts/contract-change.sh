@@ -421,7 +421,7 @@ contract_change_plan_text() { # plan-file
       elif .action == "RELOCK_PROJECTION" then " — implementation-units·feature-scope lock 을 contract-change/applied/ 에 보존하고 다음 워커 진입이 새로 확정한다"
       elif .action == "SUPERSEDE_DOC_GAP" then " — 대기 중인 DOC_GAP 체크포인트(\(.step), gap \(.keys))는 이 변경으로 밑바탕 계약이 바뀌어 재개할 수 없다. 적용과 함께 SUPERSEDED 로 닫는다(파일·답·적용된 범위 확장 기록 보존). 닫은 뒤 impl 합의: \(
         {ACCEPTED:"유효하다(재합의 없음)", VALIDATOR:"재합의 — 다음 실행은 impl 검증자부터다", RESUME_ROLE_UNDETERMINED:"진행 중인 합의를 이어 간다(첫 역할은 다음 실행이 정한다)",
-         WAITS_FOR_ANSWERS:"에스컬레이션이 사용자 답을 기다린다", RESOLVES_WITHOUT_VALIDATOR:"에스컬레이션이 사용자 답으로 검증자 없이 수리된다", NOT_STARTED:"아직 합의 전이다"}[.impl_next // ""]
+         TECHNICAL_STOP:"기술 합의 중단 — 동일 입력 모델 호출 없음", WAITS_FOR_ANSWERS:"에스컬레이션이 사용자 답을 기다린다", RESOLVES_WITHOUT_VALIDATOR:"에스컬레이션이 사용자 답으로 검증자 없이 수리된다", NOT_STARTED:"아직 합의 전이다"}[.impl_next // ""]
         // "다음 실행이 정한다"). gap unit 은 새 계약으로 다시 돈다(대상 \(.target))"
       else "" end)),
     "  예정 모델 호출\(if .effects.unit_checkpoint_chain_stop != null then "(워커·리뷰어는 사슬 문제를 해소한 경우)" else "" end): \(l(.cost.model_calls)) (재실행 unit \(.cost.rerun_unit_count)개, 토큰·시간 \(.cost.tokens))",

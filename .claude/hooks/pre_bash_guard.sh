@@ -17,7 +17,13 @@ case "$(echo "$INPUT" | jq -r '.tool_name // empty')" in
     FP="$(echo "$INPUT" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty')"
     REL="/$FP"; case "$REL" in */.agent-work/*) REL="${REL##*/.agent-work/}";; *) exit 0;; esac   # 절대·상대(.agent-work/…, ./.agent-work/…) 경로를 같은 값으로
     case "$REL" in
-      feature-contract.json|contract-state.json|consensus-*.json|user-escalation-resume-*.json|doc-gap-resume.json|review-impl.json|approved.fingerprint|\
+      parent-decision/draft.toon) exit 0;;
+      decisions.jsonl)
+        # Initial intake without a canonical contract is not a late answer.
+        [ ! -f "$(dirname "$FP")/feature-contract.json" ] || {
+          echo "차단: 확정 계약 뒤의 사용자 결정 원장은 --record-decision의 전용 경로를 사용한다." >&2; exit 2; }
+        exit 0;;
+      parent-decision/*|parent-decision-history/*|feature-contract.json|contract-state.json|consensus-*.json|user-escalation-resume-*.json|doc-gap-resume.json|review-impl.json|approved.fingerprint|\
       implementation-units.json|implementation-units.lock.json|feature-scope.json|feature-scope.lock.json|worker-baseline.tree|feature.json|run-state.json|\
       units/*|native-agent/*|contract-change/*|recovery/*)
         echo "차단: $FP 는 러너가 소유한 권위 파일입니다. Edit/Write 로 직접 고치지 않습니다 — 계약은 초안(.agent-work/contract-draft.toon)을 쓰고 일반 실행으로 수용하고, 사용자 답은 --record-decision 으로 기록하며, 워커 진입 뒤 계약 변경은 사용자가 승인한 계획을 --contract-change-apply 로 적용합니다(references/exit-states-resume.md). 상태가 이상하면 고치지 말고 그대로 사용자에게 보고하세요." >&2

@@ -22,6 +22,7 @@ feature_config_defaults_apply() { # 정의되지 않은 이름에만 값을 준�
   [ -n "${REVIEWER_SERVICE_TIER+x}" ] || REVIEWER_SERVICE_TIER=""
   [ -n "${FIXER_SERVICE_TIER+x}" ] || FIXER_SERVICE_TIER=""
   [ -n "${MAX_SPEC_ROUNDS+x}" ] || MAX_SPEC_ROUNDS=1
+  [ -n "${MAX_SPEC_TECHNICAL_REPAIR_ROUNDS+x}" ] || MAX_SPEC_TECHNICAL_REPAIR_ROUNDS=1
   [ -n "${MAX_IMPL_ROUNDS+x}" ] || MAX_IMPL_ROUNDS=1
   [ -n "${MAX_TEST_RETRIES+x}" ] || MAX_TEST_RETRIES=1
   [ -n "${WORK_DIR+x}" ] || WORK_DIR=".agent-work"

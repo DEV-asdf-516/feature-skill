@@ -89,8 +89,7 @@ decision_apply_prepare() { # input-file stage-dir
       { DECISION_RECORD_DETAIL="대기 중 해당 단계의 계약이 이미 변경됐다. 기존 반영을 확인한다"; return 2; }
     # An old event fingerprint binds the question but omits the references
     # that choose the destination. Rebuild them from the hash-checked review.
-    user_escalation_review_items "$(user_escalation_field "$target" .review)" |
-      jq -es --slurpfile c "$ck" 'length == 1 and .[0] == $c[0].issues' >/dev/null ||
+    user_escalation_partition_matches "$target" ||
       { DECISION_RECORD_DETAIL="원본 리뷰와 대기 중인 blocker의 질문·계약 근거가 일치하지 않는다"; return 2; }
   fi
   decision_apply_draft "$tmp" "$ck" "$kind" "$target"

@@ -44,7 +44,7 @@ _decision_record_shape() { # canonical-input feature-id request-unit_files(표�
           else extra(["kind","target","fingerprint"]; "event 에 "),
             (if .kind == "ESCALATION" then (if .target | IN("design", "impl") then empty else "ESCALATION 의 event.target 은 design 또는 impl 이다" end)
              elif .kind == "DOC_GAP" then (if has("target") then "event.target 은 ESCALATION 에만 쓴다" else empty end)
-             else "event.kind(\(.kind | tojson))는 DOC_GAP 또는 ESCALATION 이다 — 구현 리뷰 교착(REVIEW_ESCALATION)의 결정은 --review-resolution <결정 JSON> 으로 내고, 체크포인트에 질문이 없는 새 사용자 결정은 그 질문과 함께 원장(decisions.jsonl)에 USER_DECISION 으로 직접 append 한다" end)
+             else "event.kind(\(.kind | tojson))는 DOC_GAP 또는 ESCALATION 이다 — 구현 리뷰 교착(REVIEW_ESCALATION)의 결정은 --review-resolution <결정 JSON> 으로 내고, 체크포인트에 질문이 없는 새 사용자 결정은 PARENT_QUESTION 등록·답·계획으로 처리한다" end)
           end),
         (.answers | if type != "array" or length == 0 then "answers 는 비어 있지 않은 배열이어야 한다"
           else (map(objects | .key | strings) | group_by(.)[] | select(length > 1) | "key \(.[0]) 가 둘 이상이다"),

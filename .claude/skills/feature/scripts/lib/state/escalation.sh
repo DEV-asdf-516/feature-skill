@@ -41,29 +41,76 @@ _user_escalation_journal_prefix_sha() { # n → 원장 앞 n 줄(각 줄 끝 개
   if [ "$1" -gt 0 ] && [ -f "$DECISIONS_JOURNAL" ]; then head -n "$1" "$DECISIONS_JOURNAL" | sha256_stdin; else printf '' | sha256_stdin; fi
 }
 # 생성과 자동 반영이 동일한 원본 blocker 투영을 사용한다.
-user_escalation_review_items() { # review
-  jq -ce '[.blocking_issues[] | {id, tag:("escalation=" + .id), action, category, evidence_type,
+user_escalation_review_items() { # review [action filter; empty means all]
+  jq -ce --arg action "${2:-}" '[.blocking_issues[] | select($action=="" or .action==$action) | {id, tag:("escalation=" + .id), action, category, evidence_type,
     question:(if .user_question != "" then .user_question else .minimum_contract_needed end), options, basis_refs, conflict_refs, code_refs,
     reachable_scenario, impact, minimum_contract_needed, user_question}]' "$1"
 }
 # 에스컬레이션 기록(WAITING_USER). 합의 루프가 consensus-<target>.json 을 초기화하기 **전에** 부른다 — DEADLOCK/MAX_ROUNDS 의 마지막 실제 리뷰가 사라지지 않게.
 user_escalation_record() { # target reason review round
-  local f n; f="$(user_escalation_file "$1")"; n="$(contract_journal_lines)"
+  local f n review="$3" technical='[]' filter=""
+  f="$(user_escalation_file "$1")"; n="$(contract_journal_lines)"
   [ -f "$3" ] && jq -e '(.blocking_issues|length)>0' "$3" >/dev/null 2>&1 || return 1
   local fp_editable fp_upstream fp_input fp_frozen fp_stage event_id
   event_id="$(new_invocation_id)" && [ -n "$event_id" ] || return 1
+  if [ "$2" = ASK_USER ]; then
+    filter=ASK_USER
+    technical="$(user_escalation_review_items "$review" REVISE_DOC)" || return 1
+    if [ "$(jq 'length' <<< "$technical")" -gt 0 ]; then
+      # Fresh validation after the policy answer may overwrite the round file.
+      # Preserve the actual, complete review, not a fabricated validator verdict.
+      review="$WORK_DIR/reviews/user-escalation-$1-$event_id.json"
+      cp "$3" "$review" || return 1
+    fi
+  fi
   fp_editable="$(consensus_editable_fingerprint "$1")" && fp_upstream="$(consensus_upstream_fingerprint "$1")" && fp_input="$(consensus_pass_fingerprint "$1")" \
     && fp_frozen="$(_user_escalation_frozen_hash "$1")" && fp_stage="$(_user_escalation_stage_docs_hash "$1")" || return 1
-  user_escalation_review_items "$3" | jq -e --argjson v "$USER_ESCALATION_VERSION" --arg target "$1" --arg reason "$2" --arg review "$3" --arg round "$4" \
-    --arg sha "$(sha256_stdin < "$3")" --argjson cv "$VALIDATOR_CONTRACT_VERSION" --argjson ckv "$CONSENSUS_CHECKPOINT_VERSION" \
+  user_escalation_review_items "$review" "$filter" | jq -e --argjson technical "$technical" --argjson v "$USER_ESCALATION_VERSION" --arg target "$1" --arg reason "$2" --arg review "$review" --arg round "$4" \
+    --arg sha "$(sha256_stdin < "$review")" --argjson cv "$VALIDATOR_CONTRACT_VERSION" --argjson ckv "$CONSENSUS_CHECKPOINT_VERSION" \
     --arg editable "$fp_editable" --arg upstream "$fp_upstream" --arg input "$fp_input" \
     --arg eid "$event_id" --arg frozen "$fp_frozen" --arg stage "$fp_stage" --arg dl "$n" --arg dh "$(_user_escalation_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" \
     '{version:$v, event_id:$eid, target:$target, reason:$reason, next_step:"WAITING_USER", review:$review, review_sha256:$sha, round:($round|tonumber),
       contract_version:$cv, checkpoint_version:$ckv,
-      issues:.,
+      issues:., technical_issues:$technical,
       escalated:{editable_fingerprint:$editable, upstream_fingerprint:$upstream, input_fingerprint:$input},
       frozen_inputs_hash:$frozen, stage_docs_hash:$stage, journal_lines:($dl|tonumber), journal_prefix_sha256:$dh,
       answers:[], resolved_input_fingerprint:"", resolved_editable_fingerprint:"", recorded_at:$now, updated_at:$now}' > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# The original review digest and exact partition are checked before using either
+# the policy reply or the remaining technical claims. Older checkpoints used
+# the entire review as the question set; never silently reinterpret that event.
+user_escalation_partition_matches() { # target
+  local f review filter=""
+  f="$(user_escalation_file "$1")"; review="$(user_escalation_field "$1" .review)"
+  if jq -e 'has("technical_issues") and .reason=="ASK_USER"' "$f" >/dev/null; then
+    filter=ASK_USER
+    user_escalation_review_items "$review" REVISE_DOC |
+      jq -es --slurpfile c "$f" 'length==1 and .[0]==$c[0].technical_issues' >/dev/null || return 1
+  elif jq -e '.next_step=="WAITING_USER" and (.reason!="ASK_USER" or any(.issues[]; .action!="ASK_USER"))' "$f" >/dev/null; then
+    # Do not reinterpret a previous open mixed/technical event as policy.
+    return 1
+  fi
+  user_escalation_review_items "$review" "$filter" |
+    jq -es --slurpfile c "$f" 'length==1 and .[0]==$c[0].issues' >/dev/null
+}
+user_escalation_has_technical() { # target
+  jq -e '(.technical_issues // [] | length)>0' "$(user_escalation_file "$1")" >/dev/null 2>&1
+}
+user_escalation_technical_context() { # target
+  [ "$(user_escalation_step "$1")" = POLICY_RESOLVED ] || return 0
+  # Once an independent PASS closed the technical part, future unrelated
+  # revisions are fresh consensus, not a resurrection of the old blocker.
+  if jq -e '.technical_verified != null' "$(user_escalation_file "$1")" >/dev/null; then return 0; fi
+  [ -z "$(_user_escalation_evidence_violation "$1")" ] || return 1
+  jq -c '[.technical_issues[] | {id,category,evidence_type,basis_refs,conflict_refs,code_refs,reachable_scenario,impact,minimum_contract_needed}]' "$(user_escalation_file "$1")"
+}
+user_escalation_mark_technical_verified() { # target, actual accepted review
+  [ "$(user_escalation_step "$1")" = POLICY_RESOLVED ] || return 0
+  local f sha fp
+  f="$(user_escalation_file "$1")"
+  sha="$(sha256_stdin < "$2")" && fp="$(consensus_pass_fingerprint "$1")" || return 1
+  jq -e --arg review "$2" --arg sha "$sha" --arg fp "$fp" '.technical_verified={review:$review,review_sha256:$sha,input_fingerprint:$fp}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 }
 # 근거 자체가 온전한가(WAITING_USER·USER_RESOLVED 공통): 계약·체크포인트 버전이 현재와 같고, blocker 가 있고, 가리키는 리뷰 JSON 내용이 기록 당시 그대로다.
 _user_escalation_evidence_violation() { # target → 깨진 전제 한 줄(없으면 빈 출력)
@@ -73,6 +120,7 @@ _user_escalation_evidence_violation() { # target → 깨진 전제 한 줄(없�
   jq -e '(.issues|length)>0 and (.reason=="ASK_USER" or .reason=="DEADLOCK" or .reason=="MAX_ROUNDS_EXCEEDED")' "$f" >/dev/null 2>&1 || { echo "blocker 목록 또는 발생 사유가 유효하지 않음"; return 0; }
   review="$(user_escalation_field "$1" '.review')"
   { [ -f "$review" ] && [ "$(sha256_stdin < "$review")" = "$(user_escalation_field "$1" '.review_sha256')" ]; } || { echo "원본 리뷰 JSON($review)이 없거나 내용이 발생 당시와 다름"; return 0; }
+  user_escalation_partition_matches "$1" || { echo "원본 리뷰와 질문/기술 blocker 분리가 일치하지 않는다"; return 0; }
 }
 # 대기 중 전제: 근거 온전 + frozen 입력 불변 + 원장은 발생 시점 내용을 prefix 로 유지(append-only).
 user_escalation_premise_violation() { # target → 깨진 전제 한 줄(없으면 빈 출력)
@@ -125,7 +173,7 @@ user_escalation_accept() { # target
   local fp_input fp_editable
   fp_input="$(consensus_pass_fingerprint "$1")" && fp_editable="$(consensus_editable_fingerprint "$1")" || return 1
   jq --argjson answers "$answers" --arg fp "$fp_input" --arg editable "$fp_editable" --arg now "$(date '+%FT%T%z')" \
-    '.next_step="USER_RESOLVED" | .answers=$answers | .resolved_input_fingerprint=$fp | .resolved_editable_fingerprint=$editable | .resolved_at=$now | .updated_at=$now' \
+    '(.technical_issues // []) as $tech | .next_step=(if ($tech | length)>0 then "POLICY_RESOLVED" else "USER_RESOLVED" end) | .answers=$answers | .resolved_input_fingerprint=$fp | .resolved_editable_fingerprint=$editable | .resolved_at=$now | .updated_at=$now' \
     "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 }
 # 수리된 근거가 변조 없이 남아 있는가(현재 입력과 같은지는 보지 않는다 — 구현 후 DOC_GAP 체인의 밑바탕 검사용. doc_gap_base_consensus_valid 의 PASS 검사와 같은 수준).
@@ -152,6 +200,33 @@ user_escalation_report() { # target
     + "\n      근거: \((.basis_refs + .conflict_refs + .code_refs) | join(", "))"' "$(user_escalation_file "$1")"
   printf '  %s\n' "$(decision_record_guide ESCALATION "$1")"
 }
+# A technical budget/logic stop is not a question event and cannot be
+# satisfied by inventing USER_DECISION rows. An unchanged retry costs zero.
+consensus_technical_file() { printf '%s/consensus-technical-%s.json' "$WORK_DIR" "$1"; }
+consensus_technical_current() { # target
+  local f fp
+  f="$(consensus_technical_file "$1")"
+  [ -f "$f" ] || return 1
+  fp="$(consensus_pass_fingerprint "$1")" || return 1
+  jq -e --arg fp "$fp" --argjson rounds "${MAX_SPEC_ROUNDS:-1}" --argjson repair "${MAX_SPEC_TECHNICAL_REPAIR_ROUNDS:-1}" '
+    .input_fingerprint==$fp and .round_budget==$rounds and .repair_budget==$repair' "$f" >/dev/null
+}
+consensus_technical_stop() { # target reason review round
+  local f fp sha
+  f="$(consensus_technical_file "$1")"
+  fp="$(consensus_pass_fingerprint "$1")" && sha="$(sha256_stdin < "$3")" || return 1
+  jq -n --arg t "$1" --arg reason "$2" --arg review "$3" --arg sha "$sha" --arg fp "$fp" \
+    --argjson round "$4" --argjson rounds "${MAX_SPEC_ROUNDS:-1}" --argjson repair "${MAX_SPEC_TECHNICAL_REPAIR_ROUNDS:-1}" \
+    '{version:1,target:$t,reason:$reason,review:$review,review_sha256:$sha,input_fingerprint:$fp,round:$round,round_budget:$rounds,repair_budget:$repair}' \
+    > "$f.tmp" && mv "$f.tmp" "$f"
+}
+consensus_technical_report() { # target
+  local f review sha
+  f="$(consensus_technical_file "$1")"
+  review="$(jq -r '.review' "$f")" && sha="$(jq -r '.review_sha256' "$f")" || return 1
+  [ -f "$review" ] && [ "$(sha256_stdin < "$review")" = "$sha" ] || return 1
+  jq -r '"기술 합의 중단 (" + .reason + "): " + .review + " — 실제 정책 선택이 아닌 기술 blocker. 정본에 맞는 수정 또는 명시적인 추가 검증 예산이 필요하며, 같은 입력의 자동 재호출/사용자 답 위조 없음."' "$f"
+}
 # 다음 단계로 가도 되는 합의 단계 상태: 검증자 PASS 가 현재 입력에 유효하거나, 사용자가 에스컬레이션의 모든 blocker 를 결정한 수리 지문이 현재 입력과 같다.
 consensus_stage_accepted() { consensus_pass_current "$1" || user_escalation_resolved_current "$1"; } # design | impl
 # 그 단계의 다음 합의 동작(합의 루프가 쓰는 판정 함수를 같은 순서로 조합한다 — 계획·미리 보기·결과의 다음 줄이 실제 실행과 어긋나지 않게):
@@ -163,9 +238,11 @@ consensus_next_action() { # design | impl [gap-closed]
   [ "${2:-}" != gap-closed ] || gap=0
   if [ "$t" = impl ] && [ "$gap" = 1 ] && doc_gap_pending; then echo GAP_PATH; return 0; fi
   if consensus_stage_accepted "$t" || { [ "$t" = impl ] && [ "$gap" = 1 ] && doc_gap_resolved_current; }; then echo ACCEPTED; return 0; fi
+  if consensus_technical_current "$t"; then echo TECHNICAL_STOP; return 0; fi
   if [ "$(user_escalation_step "$t")" = WAITING_USER ]; then
     if [ -n "$(user_escalation_premise_violation "$t")" ]; then echo VALIDATOR
     elif [ -n "$(user_escalation_unanswered "$t")" ] || ! user_escalation_docs_synced "$t"; then echo WAITS_FOR_ANSWERS
+    elif user_escalation_has_technical "$t"; then echo VALIDATOR
     else echo RESOLVES_WITHOUT_VALIDATOR; fi
     return 0
   fi
@@ -187,7 +264,9 @@ escalation_detail() { # target docs
     [.issues[] | .id as $id | select($open | index($id)) |
        "[\(.id)] (\(.action)) \(.question)" + (if (.options|length)>0 then " (options: \(.options|join(" | ")))" else "" end)]
       | join(" ; ")' "$(user_escalation_file "$1")")"
-  printf '%s' "사용자 결정이 최종이다. 모든 답이 반영되면 USER_RESOLVED로 재개한다(검증자 PASS 아님). 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 계약 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: ${open_questions:-없음}.$([ -z "$unanswered" ] || printf ' %s' "$(decision_record_guide ESCALATION "$1")")"
+  local resume_note="모든 답이 반영되면 USER_RESOLVED로 재개한다(검증자 PASS 아님)."
+  ! user_escalation_has_technical "$1" || resume_note="정책 답 반영 후 남은 REVISE_DOC을 독립 재검증한다(사용자 답으로 기술 검증을 대체하지 않는다)."
+  printf '%s' "사용자 결정이 최종이다. $resume_note 답 없는 blocker: ${unanswered:-없음}.$(user_escalation_docs_synced "$1" || printf ' 계약 미반영: %s 가 발생 시점과 같다 — ASK_USER 의 선택을 반영해야 한다.' "$2") 항목: ${open_questions:-없음}.$([ -z "$unanswered" ] || printf ' %s' "$(decision_record_guide ESCALATION "$1")")"
 }
 consensus_exit0_note() { # target — exit 0 이 검증자 PASS 인지 사용자 수리인지 로그에 남긴다(둘은 다른 provenance)
   [ "$(jq -r '.status // ""' "$WORK_DIR/state.json" 2>/dev/null)" != USER_RESOLVED ] \

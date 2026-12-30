@@ -57,6 +57,12 @@ runner_next_action() { # status reason
       code=NEW_REVIEW; when=after_user_approval
       msg="무효 판정 근거를 제시하고 새 리뷰 시도를 승인받은 뒤에만 실행한다."
       cmd="$(runner_command --new-review-attempt)";;
+    NEED_USER:PARENT_DECISION_PENDING)
+      code="WAIT_FOR_ANSWER"; when="stop"; cmd=""; msg="등록된 부모 질문의 fingerprint를 확인한다. 중복 질문·새로운 dispatch 없이 실제 답을 저장하고 영향 계획을 준비한다.";;
+    NEED_DOCS:TECHNICAL_REPAIR_REQUIRED)
+      code=REPAIR_CONSENSUS; when=after_repair
+      msg="기술 blocker의 기존 계약 근거와 진단을 대조해 허용된 초안을 수정한다. 사용자 결정으로 만들어내지 않는다. 같은 입력을 반복 실행하지 않는다."
+      cmd="$(runner_command --contract-draft)";;
     NEED_DOCS:DECISION_CONTRACT_CONFLICT)
       code=RECONCILE_CONTRACT
       msg="원문 답과 지목된 기존 규칙을 대조한다. 기존 규칙을 대체할 때는 --record-decision과 수동 초안으로 처리한다. 요구 변경은 design 결정과 request.amendments를 거친다. 같은 답을 자동 재제출하지 않는다.";;

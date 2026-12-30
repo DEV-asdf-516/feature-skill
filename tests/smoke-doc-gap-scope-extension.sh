@@ -709,7 +709,8 @@ refuse dup-unit '.answers[0].scope_extension += .answers[0].scope_extension' '�
 refuse replaces-none '.answers[0].replaces = "UD-001"' '현재 답이 없다'
 refuse replaces-empty '.answers[0].replaces = ""' '현재 답이 없다'
 refuse empty-answers '.answers = []' 'answers 는 비어 있지 않은'
-refuse review-escalation '.event.kind = "REVIEW_ESCALATION"' '--review-resolution' 'USER_DECISION 으로 직접 append'
+refuse review-escalation '.event.kind = "REVIEW_ESCALATION"' '--review-resolution' 'PARENT_QUESTION 등록·답·계획으로 처리한다'
+! grep -qF 'USER_DECISION 으로 직접 append' "$TMP/rec.log" || fail "S12: 새 부모 결정 등록 대신 낡은 직접 append 안내를 제공함"
 refuse no-escalation '.event = {kind:"ESCALATION", target:"impl", fingerprint:"x"}' 'ESCALATION(impl) 이벤트가 없다'
 write_request '{"02-drop":["cfg/build.conf"]}' "" deadbeef; refuse request-fingerprint . '이 대기의 것이 아니다'
 mv .agent-work/doc-gap-scope-extension.json "$TMP/s12-req.json"; refuse no-request . '요청(.agent-work/doc-gap-scope-extension.json)이 없다' '요청 없음'

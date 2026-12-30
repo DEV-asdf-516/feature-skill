@@ -222,6 +222,7 @@ source "$SKILL_DIR/scripts/contract-impact.sh"
 # 실행 중 계약 변경의 수용 전 게이트·승인 결속 적용·중단 복구(scripts/contract-change.sh)
 [ -f "$SKILL_DIR/scripts/contract-change.sh" ] || env_error "스크립트 없음: contract-change.sh (계약 변경 수용 전 게이트) — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 source "$SKILL_DIR/scripts/contract-change.sh"
+source "$SKILL_DIR/scripts/lib/state/decision/parent.sh"
 # Recovery is dormant unless a previously sealed transaction exists or the
 # ordinary serial unit guard detects a stale completed chain.
 CHAIN_RECOVERY_PLAN=""; CHAIN_RECOVERY_ID=""; CHAIN_RECOVERY_GAP_VALIDATED=""

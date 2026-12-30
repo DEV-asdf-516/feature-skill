@@ -7,6 +7,7 @@
 
 # ---------- 상태 기계 ----------
 while :; do
+  parent_decision_guard
   write_state "$STAGE" RUNNING "" ""
   case "$STAGE" in
 
@@ -19,7 +20,9 @@ while :; do
            # design 이 처음 accepted 되는 순간(PASS·USER_RESOLVED 모두 이 분기) request 절을 동결한다 — 이미 있으면 바꾸지 않는다
            contract_request_freeze || env_error "request 동결 기록 실패($CONTRACT_STATE)"
            STAGE=impl;;
-        2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "설계 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail design '정본의 design 절')";;
+        2) [ "$(jq -r .status "$WORK_DIR/state.json")" != PARENT_DECISION_PENDING ] || parent_decision_guard
+           [ "$(jq -r .status "$WORK_DIR/state.json")" != TECHNICAL_REPAIR_REQUIRED ] || stop_need_docs TECHNICAL_REPAIR_REQUIRED "$(escalation_detail design '정본의 design 절')"
+           stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "설계 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail design '정본의 design 절')";;
         *) env_error "consensus-loop design 실패 (exit $rc)$(consensus_failure_note)";;
       esac;;
 
@@ -46,7 +49,9 @@ while :; do
              doc_gap_supersede "impl 재합의로 밑바탕 문서가 다시 확정됨" || env_error "doc-gap-resume.json 갱신 실패"
            fi
            STAGE=worker;;
-        2) stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "구현 문서 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail impl '정본의 implementation·approach 절')";;
+        2) [ "$(jq -r .status "$WORK_DIR/state.json")" != PARENT_DECISION_PENDING ] || parent_decision_guard
+           [ "$(jq -r .status "$WORK_DIR/state.json")" != TECHNICAL_REPAIR_REQUIRED ] || stop_need_docs TECHNICAL_REPAIR_REQUIRED "$(escalation_detail impl '정본의 implementation·approach 절')"
+           stop_need_user "$(jq -r '.status' "$WORK_DIR/state.json" | sed 's/MAX_ROUNDS_EXCEEDED/MAX_ROUNDS/')" "구현 문서 합의 중단 — ASK_USER 면 해당 이슈의 user_question·options 를, 그 외엔 state.json.review 의 쟁점을 사용자에게 보고. $(escalation_detail impl '정본의 implementation·approach 절')";;
         *) env_error "consensus-loop impl 실패 (exit $rc)$(consensus_failure_note)";;
       esac;;
 
@@ -157,6 +162,7 @@ while :; do
               chain_unit_work_started=1
             fi
           fi
+          parent_decision_guard
           UNIT_GAP_READY=0
           run_unit "$unit_id"
           if [ "$UNIT_GAP_READY" = 1 ]; then STAGE=doc-gap; continue 3; fi
@@ -209,6 +215,7 @@ while :; do
           case "$(jq -r '.status' "$WORK_DIR/state.json")" in
             # 교착·한도는 합의 단계 에스컬레이션이 아니다 — 리뷰 루프가 남긴 review-escalation-resume.json 에 --review-resolution 으로 답한다
             DEADLOCK|MAX_ROUNDS_EXCEEDED|REVIEW_ESCALATION) stop_need_user REVIEW_ESCALATION "$(review_escalation_detail)";;
+            PARENT_DECISION_PENDING) parent_decision_guard;;
             REVIEW_RESOLUTION_STALE) stop_need_user REVIEW_RESOLUTION_STALE "수용한 리뷰 결정의 전제가 새 attempt 연결 전에 바뀌었다: $(review_escalation_drift | paste -sd, -) — 되돌리고 재실행하거나 --new-review-attempt. 모델 0회";;
             REVIEW_CONTRACT_CHANGE_PENDING) stop_need_user REVIEW_CONTRACT_CHANGE_PENDING "CONTRACT_CHANGE 로 답했지만 계약 입력이 그대로다 — 기존 계약 변경 절차로 바꾼 뒤 재실행. 모델 0회";;
             REVIEW_ESCALATION_CORRUPT) stop_need_user REVIEW_ESCALATION_CORRUPT "$(review_escalation_corrupt_detail)";;

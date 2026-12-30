@@ -125,3 +125,14 @@ design "Yes" '.checkpoint.issues += [(.checkpoint.issues[0] | .id="R-002")]'
 gap $'도메인에서\n처리' '.answers[0].options=["서비스","도메인"] | .base.schema_version=1'
 accept '(.approach.decisions[-1]|has("change_refs")|not) and .approach.decisions[-1].user_decision_refs==["UD-002"]'
 echo "[SMOKE PASS] incompatible choices, active user decisions, same-batch replies, v1 rendering"
+
+# A test's explicit acceptance reference may lead to an upstream policy record
+# outside the directly selected IMP's design refs. It is not just file overlap.
+gap "Guests must not print charts." '.base.design.contracts[1].statement="Guests may print charts." |
+  .base.implementation.tests[0].acceptance_refs += [.base.design.acceptance[1].id]'
+reject INCOMPATIBLE_CLAUSE DES-002
+gap "Guests must not print charts." '.base.design.acceptance[0].observable="Guests may print charts."'
+reject INCOMPATIBLE_CLAUSE AC-001
+gap "Guests must not print charts." '.base.implementation.tests[0].observable_assertion="Guests may print charts."'
+reject INCOMPATIBLE_CLAUSE TST-001
+echo "[SMOKE PASS] linked acceptance and test clauses are checked across explicit dependencies"

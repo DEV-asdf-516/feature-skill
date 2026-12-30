@@ -58,6 +58,7 @@ if [ "${FEATURE_RELEASE_VERIFIED_BY:-}" != "$PPID" ] && { [ -e "$SKILL_DIR/relea
 fi
 unset FEATURE_RELEASE_VERIFIED_BY
 source "$SKILL_DIR/scripts/lib/bootstrap.sh"
+source "$SKILL_DIR/scripts/lib/state/decision/parent.sh"
 # 직접 시작한 루프도 피처의 결속 버전인지 상태를 쓰거나 모델을 부르기 전에 확인한다(다른 버전의 루프·프롬프트·backend 를 섞지 않는다)
 binding_require "$PROJECT_ROOT" || exit 1
 PROJECT_CONVENTIONS="$(load_project_conventions)"

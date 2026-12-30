@@ -492,10 +492,22 @@ for c in 'ASK_USER|ASK|validator' 'DEADLOCK|\nAGAIN z|validator|designer|validat
   design_pass "$id"
   contract_fixture_json "$id" IMPL "${UNITS2[@]}" | jq "$TRUE_TESTS"' | .implementation.points[].changes[].operation = "MODIFY"' > "$TMP/case.json"; put2 "$TMP/case.json"
   printf "${c%%|*}\n" > "$MOCK_STATE/block"; : > "$MOCK_LOG"
-  expect2 "B6 impl $why" 2 "$why"
-  [ "$(calls)" = "${c#*|}" ] || fail "B6 impl $why: 호출이 다름: $(calls)"
-  plan_line "B6 impl $why" IMPL; esc_guide "B6 impl $why" impl
-  : > "$MOCK_LOG"; expect2 "B6 impl $why 대기" 2 "$why"; [ ! -s "$MOCK_LOG" ] || fail "B6 impl $why: 대기 재실행이 모델을 부름: $(calls)"
+  if [ "$why" = ASK_USER ]; then
+    expect2 "B6 impl $why" 2 "$why"
+  else
+    MAX_SPEC_TECHNICAL_REPAIR_ROUNDS=0 expect2 "B6 impl $why" 3 TECHNICAL_REPAIR_REQUIRED
+  fi
+  [ "$(calls)" = "${c#*|}" ] || fail "B6 impl $why: calls differ: $(calls)"
+  plan_line "B6 impl $why" IMPL
+  if [ "$why" = ASK_USER ]; then esc_guide "B6 impl $why" impl
+  else
+    [ ! -e "$AW/user-escalation-resume-impl.json" ] || fail "B6: technical blocker became a policy event"
+    ! grep -q -- '--record-decision <입력 파일>' "$TMP/run.log" || fail "B6: technical blocker requested a user answer"
+  fi
+  : > "$MOCK_LOG"
+  if [ "$why" = ASK_USER ]; then expect2 "B6 impl $why 대기" 2 "$why"
+  else MAX_SPEC_TECHNICAL_REPAIR_ROUNDS=0 expect2 "B6 impl $why 대기" 3 TECHNICAL_REPAIR_REQUIRED; fi
+  [ ! -s "$MOCK_LOG" ] || fail "B6: unchanged retry invoked model: $(calls)"
   plan_line "B6 impl $why 대기" IMPL
 done
 new_feature esc-design; contract_fixture_design "$WT" esc-design "${UNITS2[@]}" || fail "B6: 설계 fixture 실패"

@@ -8,6 +8,16 @@ runner_submit_decision() {
     chain_recovery_stop_verdict "" 1 GAP_BINDING_MISMATCH "$DOC_GAP_RESUME"
     stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "사슬 복구 중에는 현재 확인된 DOC_GAP에 대한 답만 기록할 수 있습니다."
   fi
+  if jq -e '.event.kind=="PARENT_QUESTION"' "$RECORD_DECISION_INPUT" >/dev/null 2>&1; then
+    [ "$APPLY_DECISION" = 0 ] || stop_need_docs DECISION_INPUT_INVALID "부모 질문은 --record-decision으로 등록·답 후보·계획을 처리한다"
+    contract_feature_id_required
+    contract_rc=0; parent_decision_submit "$RECORD_DECISION_INPUT" || contract_rc=$?
+    case "$contract_rc" in
+      0) feature_result_block 0 PARENT_DECISION_STAGED "" "$DECISION_RECORD_DETAIL"; exit 0;;
+      2) stop_need_docs DECISION_INPUT_INVALID "$DECISION_RECORD_DETAIL";;
+      *) env_error "부모 결정 후보 준비 실패: $DECISION_RECORD_DETAIL";;
+    esac
+  fi
   if [ "$APPLY_DECISION" = 1 ]; then
     source "$SKILL_DIR/scripts/lib/state/decision/apply.sh" || env_error "답 적용 모듈을 읽지 못했다"
     contract_feature_id_required

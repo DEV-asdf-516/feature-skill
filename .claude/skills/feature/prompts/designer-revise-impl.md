@@ -33,3 +33,9 @@ ${USER_DECISIONS}
 
 Diagnostics from the previous candidate rejection (none if absent — if present, fix the violations those diagnostics point at first):
 ${CANDIDATE_DIAGNOSTICS}
+
+
+Candidate structure: retain the runner-encoded root, stage and all protected sections exactly; edit only the role-owned records. Prefer editing existing record/field blocks rather than rewriting the whole TOON or moving root headings. A specification source may establish a requirement via SRC/REQ refs, but do not invent a tracked code-evidence path for an ignored/untracked specification. For a missing code evidence file, identify actual tracked code if needed, or state the source fact in the contract rationale; never remove a required evidence constraint to pass the gate. On a candidate rejection, address the specific diagnostic and preserve every unaffected section.
+
+
+Before requesting a product decision or fixing a policy, read the relevant REQ, DES, AC, IMP, required DEC, TST, active user decisions and directly affected units together. Present one coherent choice for a single shared policy; identify conflicting existing clauses and dependent observations. Do not ask for decisions that the accepted contract already determines. Check installed adapter versions/options, representative input/output sizes and test preconditions before fixing a feasibility assumption. Mark unverified premises. Use read-only documentation or an isolated local probe (`scripts/feature-probe.sh -- <command> ...`) for programs known to honor HOME/XDG paths; supply supported explicit temporary data/config paths where necessary. Never run against a real account, user data, active worker state or actual service just to test a premise. The helper is environment isolation, not a sandbox; do not run a program known or suspected to use fixed real paths or external side effects.
