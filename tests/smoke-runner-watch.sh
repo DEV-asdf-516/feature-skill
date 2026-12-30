@@ -14,7 +14,8 @@
 # =============================================================
 set -u
 WATCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.claude/skills/feature/scripts/runner-watch.sh"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-runner-watch-XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-runner-watch-XXXXXX")" || exit 1
+WORK="$(cd "$WORK" && pwd)" || exit 1
 fails=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 ok() { echo "ok: $*"; }
@@ -89,7 +90,17 @@ cat > "$WORK/bin/sleep" <<'SH'
 if [ -d "$WATCH_ROOT/.agent-work/.runner.lock" ]; then echo poll-lock; else echo poll-start; fi
 exec /bin/sleep 0.1
 SH
-chmod +x "$WORK/bin/sleep"
+# 상태 파일을 조회하는 순간 러너가 락을 만들고 RUNNING을 쓰는 순서를 고정한다.
+cat > "$WORK/bin/stat" <<'SH'
+#!/bin/sh
+state="$WATCH_ROOT/.agent-work/run-state.json"
+if [ "${3:-}" = "$state" ] && [ -f "$WATCH_ROOT/start-on-stat" ] && [ ! -e "$state" ]; then
+  mkdir -p "$WATCH_ROOT/.agent-work/.runner.lock" || exit 1
+  printf '{"stage":"design","status":"RUNNING"}\n' > "$state" || exit 1
+fi
+command -p stat "$@"
+SH
+chmod +x "$WORK/bin/sleep" "$WORK/bin/stat"
 wait_for_line() {
   local n=0
   until grep -qF "$2" "$1" 2>/dev/null; do
@@ -101,7 +112,7 @@ wait_for_line() {
 SR="$WORK/startrace"; mkdir -p "$SR"; OUT2="$WORK/out2.txt"
 PATH="$WORK/bin:$PATH" WATCH_ROOT="$SR" bash "$WATCH" "$SR" --interval 1 --startup-sec 20 > "$OUT2" 2>&1 & W2=$!
 wait_for_line "$OUT2" poll-start
-mkdir -p "$SR/.agent-work/.runner.lock"; printf '{"stage":"design","status":"RUNNING"}\n' > "$SR/.agent-work/run-state.json"
+: > "$SR/start-on-stat"
 wait_for_line "$OUT2" poll-lock
 alive "$W2" && ! grep -q '^\[RUNNER-WATCH\] END' "$OUT2" && ok "pid 없는 락(시작 중)에서 END 없음" || fail "pid 기록 전에 감시자가 끝남: $(cat "$OUT2")"
 sleep 300 & R2=$!; printf '%s\n' "$R2" > "$SR/.agent-work/.runner.lock/pid"

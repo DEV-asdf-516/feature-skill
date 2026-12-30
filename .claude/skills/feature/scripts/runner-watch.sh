@@ -93,7 +93,9 @@ while :; do
       exit 0
     fi
     # 러너를 아직 못 봤다: .agent-work·락 미생성, 또는 pid 를 쓰기 전(mkdir 직후)은 시작 중이다.
-    if [ ! -d "$WORK_DIR/.runner.lock" ] && [ "$(runstate_mtime)" -gt "$RUNSTATE_AT_START" ] && [ "$(runstate_mtime)" -ge "$WATCH_START" ]; then
+    # 조회 도중 러너가 락과 상태 파일을 만들 수 있어 같은 시각을 두 기준에 대조한 뒤 락을 확인한다.
+    state_mtime="$(runstate_mtime)"
+    if [ "$state_mtime" -gt "$RUNSTATE_AT_START" ] && [ "$state_mtime" -ge "$WATCH_START" ] && [ ! -d "$WORK_DIR/.runner.lock" ]; then
       echo "[RUNNER-WATCH] END feature=$(feature_name) — 감시가 러너 pid 를 보기 전에 러너가 끝났다(run-state 갱신, 락 없음). $(end_report). 감시를 마친다"
       exit 0
     fi
