@@ -8,6 +8,7 @@
 # =============================================================
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run-smokes.sh"
 source "$(dirname "$SRC")/runtime-fixture.sh"
+source "$(dirname "$SRC")/runner-copy-fixture.sh"
 source "$(dirname "$SRC")/config-fixture.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-run-smokes-XXXXXX")"
 unset SMOKE_TIMEOUT_SEC
@@ -20,7 +21,7 @@ group_alive() { kill -0 -- "-$1" 2>/dev/null; }
 # 사례 디렉터리를 만들고 run-smokes 사본을 둔다. 가짜 스모크는 PIDS 디렉터리에 자기 pid·자식 pid 를 적는다.
 new_case() { # name
   CASE="$WORK/$1"; mkdir -p "$CASE/tests" "$CASE/pids"
-  cp "$SRC" "$CASE/tests/run-smokes.sh"
+  copy_smoke_runner "${SRC%/*}" "$CASE/tests" || exit 1
 }
 smoke() { # file-name body
   printf '#!/usr/bin/env bash\nPIDS=%q\n%s\n' "$CASE/pids" "$2" > "$CASE/tests/$1"

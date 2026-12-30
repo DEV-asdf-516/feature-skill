@@ -33,6 +33,7 @@ PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_SRC/tests/config-fixture.sh"
 # 중첩 run-smokes 사본(T2·T6)은 런타임을 빌드하지 않고 물려받는다 — 단독 실행도 run-smokes 아래와 같은 런타임을 쓴다
 source "$PROJECT_SRC/tests/runtime-fixture.sh"
+source "$PROJECT_SRC/tests/runner-copy-fixture.sh"
 SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
 TMP="${TMPDIR:-/tmp}/feature-smoke-test-timeouts-$$"
 mkdir -p "$TMP/bin" "$TMP/repo/.claude/hooks"
@@ -69,7 +70,7 @@ mkdir -p "$MOCK_STATE"
 # --- 중첩 run-smokes(바깥 targeted test 가 무과금 스모크 실행기를 부르는 경우 — 러너 사본의 test-cmd.sh 처럼 exec 해 실행기가 그룹 리더가 된다) ---
 #   nested-hang: 멈추는 스모크 하나(SMOKE_TIMEOUT_SEC=1 이면 실행기가 exit 124)
 #   nested-ignore: TERM 을 무시하는 자식을 남기고 멈추는 스모크 하나(바깥 한도가 먼저 끝난다)
-for d in nested-hang nested-ignore; do mkdir -p "$TMP/$d/tests" && cp "$PROJECT_SRC/tests/run-smokes.sh" "$TMP/$d/tests/run-smokes.sh" || fail "픽스처: run-smokes 사본 실패"; done
+for d in nested-hang nested-ignore; do copy_smoke_runner "$PROJECT_SRC/tests" "$TMP/$d/tests" || fail "픽스처: run-smokes 사본 실패"; done
 printf '%s\n' '#!/usr/bin/env bash' 'sleep 600' > "$TMP/nested-hang/tests/smoke-hang.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'trap "" TERM' '( trap "" TERM; exec sleep 600 ) & echo $! > "$MOCK_STATE/nested-child.pid"' 'sleep 600' > "$TMP/nested-ignore/tests/smoke-ignore.sh"
 
@@ -186,7 +187,7 @@ cp "$TMP/bin/mock-cli" "$TMP/bin/claude"; cp "$TMP/bin/mock-cli" "$TMP/bin/codex
 
 fake_pass() { bash .claude/skills/feature/scripts/consensus-loop.sh "$1" > "$TMP/consensus-$1.log" 2>&1 || { cat "$TMP/consensus-$1.log"; fail "픽스처: $1 합의 PASS 체크포인트 생성 실패"; }; }
 fake_pass design; fake_pass impl
-run_runner() { : > "$MOCK_LOG"; bash "$RUN" "$@" > "$TMP/run.log" 2>&1; echo $?; }
+run_runner() { : > "$MOCK_LOG"; bash "$RUN" > "$TMP/run.log" 2>&1; echo $?; }
 reason() { jq -r '.reason' .agent-work/run-state.json; }
 status() { jq -r '.status' .agent-work/run-state.json; }
 calls() { grep -c "^$1\$" "$MOCK_LOG" || true; }

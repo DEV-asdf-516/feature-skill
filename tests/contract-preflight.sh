@@ -38,7 +38,7 @@ selection_changes_before() { # 성공한 계획의 파일·실행기가 앞 unit
     [.units[:$to][].implementation_refs[]] as $refs
     | ([$plan[0].jobs[].file] + [$runner] | unique) as $paths
     | any(.implementation.points[] | select(.id | IN($refs[])) | .changes[];
-        . as $change | any($paths[]; . == $change.path or ($change.kind == "NEW_FILE_ROOT" and startswith($change.path))))' "$contract" > /dev/null 2> "$work/planned.err" || rc=$?
+        . as $change | (.path | startswith("tests/run-smokes/")) or any($paths[]; . == $change.path or ($change.kind == "NEW_FILE_ROOT" and startswith($change.path))))' "$contract" > /dev/null 2> "$work/planned.err" || rc=$?
   case "$rc" in 0|1) return "$rc";; *) die "선택 파일의 선행 변경을 읽지 못했다: $(cat "$work/planned.err")";; esac
 }
 
@@ -81,7 +81,7 @@ while IFS= read -r unit; do
   fi
 
   plan() { rc=0; bash "$RUNNER" "$@" ${args[@]+"${args[@]}"} > "$work/plan.json" 2> "$work/plan.err" || rc=$?; }
-  plan --plan --json $([ "$strict" = 1 ] || echo --strict-selectors)
+  if [ "$strict" = 1 ]; then plan --plan --json; else plan --plan --json --strict-selectors; fi
   if [ "$strict" = 0 ] && jq -e 'any(.errors[]; .code == "NO_SELECTORS")' "$work/plan.json" > /dev/null 2>&1; then plan --plan --json; strict=1; fi
   jq -e '.version == 1 and (.jobs | type) == "array" and (.errors | type) == "array"' "$work/plan.json" > /dev/null 2>&1 \
     || die "unit $id: $RUNNER 가 계획을 내지 못했다(exit $rc): $(tail -3 "$work/plan.err" | paste -sd' ' -)"

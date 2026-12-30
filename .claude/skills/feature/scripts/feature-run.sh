@@ -32,7 +32,7 @@
 #     --review-resolution : 구현 리뷰 DEADLOCK/MAX_ROUNDS(REVIEW_ESCALATION) 대기에 대한 사용자 결정(FIX/DISPUTE/CONTRACT_CHANGE/STOP/ACCEPT_CURRENT)을 러너가 검증해 원장에 수용하고
 #                 이어서 진행한다(scripts/lib/state/review-resolution.sh). 검증 실패·STOP 은 모델 0회로 대기 상태 그대로 멈춘다. --new / --finalize / --contract-impact /
 #                 --reapprove / --new-review-attempt 와 함께 쓸 수 없다.
-#     --apply-decision : 실제 답으로 원장·TOON 초안·선택적 범위 확장 요청을 준비한 뒤 일반 게이트로 재개한다.
+#     --apply-decision : 기존 계약과 답을 대조한 뒤 원장·TOON 초안·선택적 범위 확장 요청을 준비하고 일반 게이트로 재개한다.
 #     --record-decision : 열린 대기(워커·리뷰 DOC_GAP, 합의 ASK_USER/DEADLOCK/MAX_ROUNDS)의 사용자 답을 원장에 기록하고 끝낸다(scripts/lib/state/decision-record.sh, 모델 0회).
 #                 질문·scope·link·id·시각은 체크포인트에서 채운다. 기존 worktree 만 찾고 러너 락·무결성 게이트는 일반 실행과 같다. run-state·last-result.json·체크포인트·정본은
 #                 바꾸지 않고, 합의 통과·gap 해결·범위 확장 적용은 다음 일반 실행이 판정한다. 다른 모드와 함께 쓸 수 없다.
@@ -131,7 +131,7 @@
 #                 CONTRACT_CHANGE_PLAN_STALE | CONTRACT_CHANGE_NOT_APPLICABLE | CONTRACT_CHANGE_PLAN_UNKNOWN(--contract-change-apply 거부 — 아무것도 바꾸지 않음) |
 #                 CONTRACT_CHANGE_INTERRUPTED(적용 기록이 남았는데 정본이 적용 전·후 어느 쪽도 아니거나 기록이 승인 계획과 다름 · 적용 이력이 온전하지 않아 적용을 시작하지 않음) | CHECKPOINT_MISSING(완료 작업이 기대는 체크포인트 근거 유실))
 #   3 NEED_DOCS   오케스트레이터가 계약 초안을 써야 함 (reason: DESIGN_MISSING | IMPL_DOCS_MISSING | CONTRACT_DRAFT_INVALID | CONTRACT_INVALID | DECISION_JOURNAL_INVALID |
-#                 DECISION_INPUT_INVALID(--record-decision 입력 거부 — 원장 불변))
+#                 DECISION_INPUT_INVALID(답 입력 거부), DECISION_CONTRACT_CONFLICT(기존 계약과 충돌 가능성 — 자동 반영 보류))
 #   1 ENV_ERROR   환경·CLI 오류(RUNTIME_ARTIFACT_INVALID 포함)
 #   1 (state 없음) 공용 배치의 시작 거부 — RUNTIME_VERSION_INVALID(버전이 release-manifest.json 과 다름) · PROJECT_PATH_INVALID(원본·실행 루트·설정 파일을 확정할 수 없음) ·
 #                 RUNTIME_BINDING_INVALID · RUNTIME_BINDING_MISSING · RUNTIME_BINDING_MISMATCH(피처가 결속된 버전이 아니거나 그 기록을 믿을 수 없음 — lib/binding.sh. 프로젝트 사본도 결속된 피처는 거부한다).

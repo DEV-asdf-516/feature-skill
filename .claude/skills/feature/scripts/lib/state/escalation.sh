@@ -40,6 +40,12 @@ _user_escalation_stage_docs_hash() { # target
 _user_escalation_journal_prefix_sha() { # n → 원장 앞 n 줄(각 줄 끝 개행 포함)의 sha256
   if [ "$1" -gt 0 ] && [ -f "$DECISIONS_JOURNAL" ]; then head -n "$1" "$DECISIONS_JOURNAL" | sha256_stdin; else printf '' | sha256_stdin; fi
 }
+# 생성과 자동 반영이 동일한 원본 blocker 투영을 사용한다.
+user_escalation_review_items() { # review
+  jq -ce '[.blocking_issues[] | {id, tag:("escalation=" + .id), action, category, evidence_type,
+    question:(if .user_question != "" then .user_question else .minimum_contract_needed end), options, basis_refs, conflict_refs, code_refs,
+    reachable_scenario, impact, minimum_contract_needed, user_question}]' "$1"
+}
 # 에스컬레이션 기록(WAITING_USER). 합의 루프가 consensus-<target>.json 을 초기화하기 **전에** 부른다 — DEADLOCK/MAX_ROUNDS 의 마지막 실제 리뷰가 사라지지 않게.
 user_escalation_record() { # target reason review round
   local f n; f="$(user_escalation_file "$1")"; n="$(contract_journal_lines)"
@@ -48,15 +54,13 @@ user_escalation_record() { # target reason review round
   event_id="$(new_invocation_id)" && [ -n "$event_id" ] || return 1
   fp_editable="$(consensus_editable_fingerprint "$1")" && fp_upstream="$(consensus_upstream_fingerprint "$1")" && fp_input="$(consensus_pass_fingerprint "$1")" \
     && fp_frozen="$(_user_escalation_frozen_hash "$1")" && fp_stage="$(_user_escalation_stage_docs_hash "$1")" || return 1
-  jq -n --argjson v "$USER_ESCALATION_VERSION" --arg target "$1" --arg reason "$2" --arg review "$3" --arg round "$4" --slurpfile r "$3" \
+  user_escalation_review_items "$3" | jq -e --argjson v "$USER_ESCALATION_VERSION" --arg target "$1" --arg reason "$2" --arg review "$3" --arg round "$4" \
     --arg sha "$(sha256_stdin < "$3")" --argjson cv "$VALIDATOR_CONTRACT_VERSION" --argjson ckv "$CONSENSUS_CHECKPOINT_VERSION" \
     --arg editable "$fp_editable" --arg upstream "$fp_upstream" --arg input "$fp_input" \
     --arg eid "$event_id" --arg frozen "$fp_frozen" --arg stage "$fp_stage" --arg dl "$n" --arg dh "$(_user_escalation_journal_prefix_sha "$n")" --arg now "$(date '+%FT%T%z')" \
     '{version:$v, event_id:$eid, target:$target, reason:$reason, next_step:"WAITING_USER", review:$review, review_sha256:$sha, round:($round|tonumber),
       contract_version:$cv, checkpoint_version:$ckv,
-      issues:[$r[0].blocking_issues[] | {id, tag:("escalation=" + .id), action, category, evidence_type,
-        question:(if .user_question != "" then .user_question else .minimum_contract_needed end), options, basis_refs, conflict_refs, code_refs,
-        reachable_scenario, impact, minimum_contract_needed, user_question}],
+      issues:.,
       escalated:{editable_fingerprint:$editable, upstream_fingerprint:$upstream, input_fingerprint:$input},
       frozen_inputs_hash:$frozen, stage_docs_hash:$stage, journal_lines:($dl|tonumber), journal_prefix_sha256:$dh,
       answers:[], resolved_input_fingerprint:"", resolved_editable_fingerprint:"", recorded_at:$now, updated_at:$now}' > "$f.tmp" && mv "$f.tmp" "$f"

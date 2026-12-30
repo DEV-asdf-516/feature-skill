@@ -57,9 +57,12 @@ runner_next_action() { # status reason
       code=NEW_REVIEW; when=after_user_approval
       msg="무효 판정 근거를 제시하고 새 리뷰 시도를 승인받은 뒤에만 실행한다."
       cmd="$(runner_command --new-review-attempt)";;
+    NEED_DOCS:DECISION_CONTRACT_CONFLICT)
+      code=RECONCILE_CONTRACT
+      msg="원문 답과 지목된 기존 규칙을 대조한다. 기존 규칙을 대체할 때는 --record-decision과 수동 초안으로 처리한다. 요구 변경은 design 결정과 request.amendments를 거친다. 같은 답을 자동 재제출하지 않는다.";;
     NEED_DOCS:DECISION_INPUT_INVALID|NEED_USER:REVIEW_RESOLUTION_INVALID)
       code=CORRECT_INPUT
-      msg="답 입력의 오류를 고치기 전에는 재제출하지 않는다. 늦은 답을 새 이벤트에 옮기지 않는다.";;
+      msg="입력과 대기 근거를 대조한다. 원본 리뷰와 다르면 기록을 보존하고 멈춘다. 늦은 답을 새 이벤트에 옮기지 않는다.";;
     NEED_DOCS:IMPL_DOCS_MISSING)
       code=PREPARE_DRAFT; when=after_reading_references
       msg="구현 작성 지침과 conventions를 확인하고 정본에서 구현 초안을 받는다."

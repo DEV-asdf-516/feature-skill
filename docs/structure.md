@@ -74,14 +74,14 @@
         ├── run-stages.sh        # 상태 기계(단계의 실행과 전이) — feature-run.sh 가 source
         ├── run-doc-gap.sh       # 대기 중인 gap의 수용, 워커 재개, 리뷰 재진입 전이
         ├── contract-impact.sh   # unit 계약 영향 확정·완료 체크포인트 현재성 게이트·--contract-impact 미리 보기 — feature-run.sh 가 source
-        ├── contract-change.sh   # 실행 중 계약 변경의 수용 전 게이트 — 변경 계획 계산·후보 판정·보관과 복원. feature-run.sh·consensus-loop.sh 가 source
+        ├── contract-change.sh   # 실행 중 계약 변경 계획의 수용 전 판정
         ├── contract-change-txn.sh # 승인된 계약 변경의 적용 트랜잭션(적용·마무리·롤백·중단 복구) — contract-change.sh 가 source
         ├── check-fix-resume.sh  # 빠른 검사 수정 턴(check-fix) 재개 판정·수용 — feature-run.sh 가 source
-        ├── unit-run.sh          # unit 실행·검증(run_unit — 워커 턴·Unit 정적 검사·targeted test·done.json) — feature-run.sh 가 source
-        ├── feature-worktree.sh  # 피처 전용 worktree 부트스트랩(dirty 원본을 snapshot tree 로 materialize, 재실행 재사용) + finalize(B/O/F 3-way 무커밋 반영·archive·정리)
+        ├── unit-run.sh          # run_unit의 실행 순서와 재개 지점 연결
+        ├── feature-worktree.sh  # 피처 전용 worktree 준비 및 기존 호출자의 공통 진입점
         ├── feature-patch.sh     # /feature-patch 페이지 빌드(finalize 전 worktree B→F 또는 finalize archive 의 feature.patch → .agent-work/feature-patch/<id>/) — 게시는 스킬이 한다
         ├── consensus-loop.sh    # 문서 합의 루프 — `design` | `impl` 인자 겸용, blocker 근거·Round 2 연계 검사
-        ├── impl-review-loop.sh  # 구현 리뷰 수렴 루프 — 리뷰어 게이트, issue 근거·Round 2 연계 검사, 교착 감지 (리뷰어 호출 직전 프로젝트 빠른 검사 게이트)
+        ├── impl-review-loop.sh  # 구현 리뷰 라운드 전환과 종료 판정
         ├── fixer-acceptance.sh  # 수정자 결과의 수용 판정(disposition 검증·원장 반영, 불수용 표식) — impl-review-loop.sh 가 source
         ├── review-output.sh     # 리뷰어 출력 계약 검사·무효 출력(REVIEW_OUTPUT_INVALID) 기록 — impl-review-loop.sh 가 source
         ├── fast-check.sh        # 프로젝트 빠른 검사 연결(선택, FAST_CHECK_CMD) — worktree 루트 실행·타임아웃·결과 구분(통과/위반/실행 오류)·읽기 전용 확인·실행 기록. 같은 엔진으로 Unit 정적 검사(UNIT_CHECK_CMD)·위험도별 추가 검증(RISK_VERIFY_CMD)도 실행한다
@@ -126,7 +126,12 @@
             │   └── legacy/      # 명시했을 때만 쓰는 레거시 backend(기본값은 native·app_server) — 로더가 항상 source 한다
             │       ├── claude-cli.sh # claude_cli backend(CLAUDE_BACKEND=legacy_cli) — claude -p 실행 본문·워커 CLI 도구 제한
             │       └── codex-cli.sh  # codex_cli backend(CODEX_BACKEND=legacy_exec) — codex exec/exec resume 실행 본문·원장 확정
+            ├── worktree/        # archive(반영 기록) · merge(병합 후보) · verify(격리 검사) · apply(중단 복구 포함 반영) · finalize(순서)
+            ├── review/          # checkpoint(재개) · resolution(사용자 결정 연결) · gates(진입 검사) · reviewer(읽기 전용 턴) · fixer(수정 턴)
+            ├── worker/          # context(구현 문맥) · prompt(렌더링) · delivery(전달 기록) · changes(쓰기 범위) · result(결과 판정) · accept(수용)
+            ├── unit/            # check(정적 검사) · reverify(확정 재검증) · resume(결과 재사용) · verify(검사와 재시도) · complete(완료 기록)
             ├── contract/
+            │   ├── change/      # checkpoint(기존 근거 보호) · hold(후보 보관) · restore(보관본 복원)
             │   ├── scope.sh     # feature-scope manifest·기준선 가드·CLI 종료 코드≠의미적 완료·결과/경로/범위 가드
             │   ├── unit.sh      # 구현 단위 manifest·unit 유효 계약 스냅샷·rolling implementation context
             │   ├── consensus.sh # 문서 합의 체크포인트 공용 정의
@@ -139,6 +144,10 @@
             │   ├── review-resolution.sh # 구현 리뷰 교착의 사용자 결정 — 검증·원장·새 attempt 승계·손상 판정
             │   ├── doc-gap.sh   # 구현 후 DOC_GAP 재개 체크포인트
             │   ├── doc-gap/
+            │   │   ├── record.sh                 # 질문과 근거의 체크포인트 생성
+            │   │   ├── paths.sh                  # gap을 일으킨 경로 식별
+            │   │   ├── diagnosis.sh              # 완료 unit의 영향 판정
+            │   │   ├── review.sh                 # 리뷰 gap 워커 결과의 재사용 근거
             │   │   ├── evidence.sh · evidence.jq # 승인된 원문 인용 검증
             │   │   ├── worker.sh                 # unit별 해결 근거 전달과 반복 질문 판정
             │   │   └── scope-extension.sh        # 범위 확장 요청의 검증·적용·승계
@@ -147,7 +156,12 @@
             │       ├── event.sh   # 대기 이벤트 지문과 입력 템플릿
             │       ├── submit.sh  # 기록 전용·적용 명령 분기
             │       ├── prepare.sh # 원장·초안·확장 요청 후보의 사전 검증
-            │       ├── draft.jq   # 확정된 답을 계약 레코드에 연결
+            │       ├── scope.sh   # 부분 기록을 포함한 범위 확장 승인 대조
+            │       ├── targets.jq # 답별 대상 레코드 선택
+            │       ├── constraints.jq # 대상에 연결된 기존 규칙 조회
+            │       ├── claims.jq  # 명시적 문장·선택지·시간 한도 비교
+            │       ├── draft.jq   # 답 묶음 전체의 충돌 판정
+            │       ├── render.jq  # 검사를 통과한 답의 계약 후보 생성
             │       └── apply.sh   # 검증된 입력을 일반 수용 게이트에 게시
             ├── handoff.sh       # 부모 세션 인계 모듈 진입점
             ├── handoff/
@@ -168,6 +182,7 @@ install.sh                       # 첫 설치 — 소스 저장소 기록 → fe
 rust/                            # Rust 런타임 소스(feature-skill update 가 빌드)
 └── crates/                      # feature-contract · feature-codex-app-server · feature-runtime-core
     ├── feature-watch-core/      # Feature Watch 관찰 로직(등록부, worktree 찾기, 상태·시간·진행률, 비용, 로그 꼬리, 알림 대상). GUI 의존성 없음
+    │   └── src/state/           # ledger(원장) · wait(대기) · applied(원본 반영) · native(요청) · process(생존 확인) · units(진행률)
     └── feature-watch/           # 세 번째 런타임 실행 파일 — feature-skill watch --json, 러너·init 의 자동 등록
 
 apps/feature-watch/              # Feature Watch 메뉴 막대 앱(Tauri 2, 자체 Cargo 작업 공간 — 설치·스모크는 빌드하지 않는다)

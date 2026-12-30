@@ -38,6 +38,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 ## 예외 처리
 
 - `ANSWER_ONCE`면 `[QUESTION]`의 미답 항목과 선택지·영향만 원문대로 한 번 묻는다. 같은 이벤트의 `WAIT_FOR_ANSWER`는 기존 질문에 연결한다. 실제 답을 받은 뒤 명령에 표시된 파일의 `answer`를 채운다. unit 범위 확장은 승인받은 정확한 목록만 해당 답에 `"scope_extension":[{"unit":"…","paths":["…"]}]`로 한 번 넣는다. `[COMMAND after_user_answer]`를 원본 루트에서 한 번 실행한다. 러너가 원장·초안·참조·확장 요청을 검증하고 재개한다. `APPLY_RECORDED`면 기존 답을 대조하며 재질문하지 않는다.
+- **자동 반영 전** 정본의 요구·설계·구현·필수 결정과 연결된 원장, 이번 답 전체를 읽고 동시에 지킬 수 있는지 확인한다. 선택지도 같은 기준으로 본다. 기존 규칙을 대체하거나 양립이 불분명하면 자동 반영을 보류한다. `DECISION_CONTRACT_CONFLICT`는 `references/exit-states-resume.md`의 같은 이름 절을 따른다. 통과를 위해 답을 고쳐 쓰지 않는다.
 - `REVIEW_DECISION`은 별도의 리뷰 결정이다. `APPROVE_PLAN`은 해당 계획 전체를 먼저 보여 준 뒤 사용자 승인을 받아야 한다. `read_only`는 조회 한 번만 허용한다. `stop`이나 `NO_PROGRESS`면 원인과 필요한 변경을 보고하고 멈춘다. 입력·근거가 그대로면 명령을 반복하지 않는다. 답이 여러 레코드를 바꾸거나 기존 결정을 대체하면 수동 절차를 쓴다.
 
 - exit 3 `CONTRACT_DRAFT_INVALID`, `CONTRACT_INVALID`, `DECISION_JOURNAL_INVALID`는 위 구현 문서에 따라 초안·자신의 새 원장 줄만 진단대로 고친다. `DECISION_INPUT_INVALID`는 원장을 보존하고 입력만 고친다.

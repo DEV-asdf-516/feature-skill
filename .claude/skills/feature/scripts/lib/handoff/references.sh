@@ -5,7 +5,7 @@
 skill_reference_for() { # status reason
   case "$1:$2" in
     NEED_DOCS:DESIGN_MISSING) echo phase0-design.md;;
-    NEED_DOCS:DECISION_INPUT_INVALID) echo exit-states-resume.md;;
+    NEED_DOCS:DECISION_INPUT_INVALID|NEED_DOCS:DECISION_CONTRACT_CONFLICT) echo exit-states-resume.md;;
     # 구현 문서 분기는 impl-docs.md 가 "Phase 0 3번(conventions 재대조)·4번(material decision 확인 세 가지)" 을 절차로 참조한다 —
     # 그 원문은 phase0-design.md 에만 있으므로 함께 안내한다(impl-docs.md 만 읽으면 컨벤션 대조 절차 없이 문서를 쓰게 된다).
     NEED_DOCS:*) echo "impl-docs.md phase0-design.md";;

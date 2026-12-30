@@ -188,7 +188,7 @@ Claude Code 세션에서 "feature" 또는 "피처"를 명시해 요청한다. �
 | `--contract-change-hold` | 차단된 변경 후보(초안과 ledger 뒤 원장 줄)를 `contract-change/held/` 로 보관 |
 | `--contract-change-restore <보관본>` | 보관 뒤 원장·ledger·초안·기준 sha 가 그대로이고 보관본 파일이 보관 기록과 같을 때만 보관본을 되돌림(충돌하면 아무것도 바꾸지 않음, 한 보관본은 한 번만) |
 | `--supersede-doc-gap <피처:gap event_id:체크포인트 sha>` | 대기 중인 DOC_GAP 체크포인트 하나를 옮기지 않고 SUPERSEDED 로 닫기 (기록 보존, `.claude/ALLOW_CONTRACT_CHANGE` 에 그 대상 — 사용자 승인 뒤) |
-| `--apply-decision <파일>` | 답을 원장에 연결하고 TOON 초안과 선택적 범위 확장 요청을 생성해 기존 게이트로 재개한다. 후속 모델 호출 가능 |
+| `--apply-decision <파일>` | [계약과의 양립 여부](.claude/skills/feature/references/pipeline-contracts.md#답-적용-입력---apply-decision)를 확인하고 원장·TOON·선택적 범위 확장 요청을 준비한다. 충돌 시 `DECISION_CONTRACT_CONFLICT`로 보류한다. 수용 후 모델 호출 가능 |
 | `--record-decision <파일>` | 러너가 물은 질문(합의 쟁점, 구현 중 미결정)에 대한 사용자 답을 원장에 기록 (모델 호출 없음). 채울 입력은 멈출 때 출력된다 |
 | `--cost-report [--json]` | 피처 비용 조회 (읽기 전용) |
 | `--review-resolution <파일>` | 구현 리뷰 교착에 대한 사용자 결정 제출 |

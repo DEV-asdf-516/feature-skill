@@ -3,6 +3,26 @@
 use super::*;
 
 #[test]
+fn a_conflicting_reply_needs_contract_work_without_repeating_the_question() {
+    let dir = scratch("decision-conflict");
+    escalation(&dir, json!({}));
+    run_state(
+        &dir,
+        &[(
+            "design",
+            "NEED_DOCS",
+            Some("DECISION_CONTRACT_CONFLICT"),
+            "2026-12-17 10:00:05",
+        )],
+    );
+    assert_eq!(
+        shown(&dir),
+        ("DOCS_WAIT", "계약과 답변 대조 필요".to_string(), false)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_ledger_the_runner_checkpoints_reject_never_settles_a_wait() {
     let dir = scratch("ledger-checkpoints");
     run_state(

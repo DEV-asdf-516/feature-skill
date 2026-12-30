@@ -7,8 +7,9 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/feature-selector-preflight-XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
 pass() { echo "[SMOKE PASS] $*"; }
-mkdir -p "$TMP/repo/tests"
-cp "$PROJECT_SRC/tests/"{contract-preflight,run-smokes}.sh "$TMP/repo/tests/"
+source "$PROJECT_SRC/tests/runner-copy-fixture.sh"
+copy_smoke_runner "$PROJECT_SRC/tests" "$TMP/repo/tests"
+cp "$PROJECT_SRC/tests/contract-preflight.sh" "$TMP/repo/tests/"
 cd "$TMP/repo"
 printf '#!/usr/bin/env bash\n# smoke-shards: restore | safety\nexit 89\n' > tests/smoke-a.sh
 contract="$TMP/contract.json"; result="$TMP/result.json"
@@ -79,7 +80,7 @@ base; run
 expect 0 'all(.items[]; .status == "PASS")' 'unaffected admission'
 accepted; entry
 [ "$entry_rc" = 0 ] && [ ! -s "$TMP/entry-calls" ] || fail 'unaffected PASS was rechecked'
-for path in tests/smoke-a.sh tests/run-smokes.sh; do
+for path in tests/smoke-a.sh tests/run-smokes.sh tests/run-smokes/plan.sh; do
   base; change ".implementation.points[0].changes=[{kind:\"EXACT_FILE\",path:\"$path\",operation:\"MODIFY\"}]"; run
   expect 0 '.items[0].status == "UNKNOWN" and .items[0].code == "SMOKE_PLAN_MAY_CHANGE"' 'preceding selector change'
   accepted; entry

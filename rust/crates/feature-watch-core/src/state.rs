@@ -3,26 +3,29 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::time::{parse_local, parse_lstart, parse_rfc3339};
+use crate::time::{parse_local, parse_rfc3339};
 
+mod applied;
+mod ledger;
+mod native;
+mod process;
+mod units;
 mod wait;
-use wait::{decisions, ledger, read_ledger, source_applied, wait_record};
+
+use applied::source_applied;
+use ledger::{decisions, ledger, read_ledger};
+use native::{native, pending_resuming};
+use process::runner_live;
+use units::progress;
+pub use units::unit_spec_hash;
+use wait::wait_record;
 
 const RUN_STATE_VERSION: u64 = 1;
-const WAIT_RECORD_VERSION: u64 = 2;
-const NATIVE_PENDING_VERSION: u64 = 1;
-const NATIVE_REQUEST_VERSION: u64 = 1;
-const CONTINUATION_VERSION: u64 = 2;
-const UNIT_DONE_VERSION: u64 = 2;
-const UNIT_CONTRACT_VERSION: u64 = 2;
-const USER_ACCEPTANCE_VERSION: u64 = 1;
-const FINALIZE_VERSION: u64 = 2;
 pub const UNREADABLE_LABEL: &str = "상태 기록을 읽을 수 없어요";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,116 +128,6 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn proc_start(pid: i32) -> Option<String> {
-    let out = Command::new("ps")
-        .env("LC_ALL", "C")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let start = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!start.is_empty()).then_some(start)
-}
-
-fn pid_alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
-}
-
-fn pid_of(value: Option<&Value>) -> Option<i32> {
-    match value? {
-        Value::Number(n) => n.as_i64().and_then(|n| i32::try_from(n).ok()),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-/// Continuation supervisor of the record's own generation is live: kill(pid, 0) succeeds and its
-/// lstart equals the recorded one.
-fn supervisor_live(record: &Value) -> bool {
-    let Some(supervisor) = record.get("supervisor") else {
-        return false;
-    };
-    let generation = text(record, "generation");
-    let (Some(pid), Some(lstart), true) = (
-        pid_of(supervisor.get("pid")),
-        supervisor.get("lstart").and_then(Value::as_str),
-        generation.is_some() && text(supervisor, "generation") == generation,
-    ) else {
-        return false;
-    };
-    pid_alive(pid) && proc_start(pid).as_deref() == Some(lstart)
-}
-
-/// The generation of continuation/<request_id> was cancelled (<request_id>.cancel names it).
-fn cancelled(continuation: &Path, request_id: &str, generation: Option<&str>) -> bool {
-    generation.is_some_and(|g| {
-        fs::read_to_string(continuation.join(format!("{request_id}.cancel")))
-            .is_ok_and(|c| c.trim() == g)
-    })
-}
-
-/// A continuation record of `request_id`: RESUMING, not cancelled, under a live supervisor of its generation.
-fn resuming(continuation: &Path, record: &Value, request_id: &str) -> bool {
-    record.get("version").and_then(Value::as_u64) == Some(CONTINUATION_VERSION)
-        && text(record, "request_id").as_deref() == Some(request_id)
-        && text(record, "phase").as_deref() == Some("RESUMING")
-        && !cancelled(
-            continuation,
-            request_id,
-            text(record, "generation").as_deref(),
-        )
-        && supervisor_live(record)
-}
-
-/// The request pending.json names is being resumed by its live supervisor (before the resumed runner
-/// takes the lock and consumes it).
-fn pending_resuming(state_dir: &Path) -> bool {
-    let dir = state_dir.join("native-agent");
-    let Some(Ok(pending)) = read_json(&dir.join("pending.json")) else {
-        return false;
-    };
-    let Some(request_id) = text(&pending, "request_id")
-        .filter(|_| pending.get("version").and_then(Value::as_u64) == Some(NATIVE_PENDING_VERSION))
-    else {
-        return false;
-    };
-    let Some(Ok(request)) = text(&pending, "request_path").and_then(|p| read_json(Path::new(&p)))
-    else {
-        return false;
-    };
-    if request.get("version").and_then(Value::as_u64) != Some(NATIVE_REQUEST_VERSION)
-        || text(&request, "request_id").as_deref() != Some(request_id.as_str())
-    {
-        return false;
-    }
-    let continuation = dir.join("continuation");
-    let Some(Ok(record)) = read_json(&continuation.join(format!("{request_id}.json"))) else {
-        return false;
-    };
-    resuming(&continuation, &record, &request_id)
-}
-
-/// Runner lock is live: kill(pid, 0) succeeds and the process started no later than the pid file mtime.
-fn runner_live(state_dir: &Path) -> bool {
-    let pid_file = state_dir.join(".runner.lock").join("pid");
-    let Ok(text) = fs::read_to_string(&pid_file) else {
-        return false;
-    };
-    let Some(pid) = text
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse::<i32>().ok())
-    else {
-        return false;
-    };
-    let (Some(written), true) = (mtime(&pid_file), pid_alive(pid)) else {
-        return false;
-    };
-    proc_start(pid)
-        .and_then(|s| parse_lstart(&s))
-        .is_some_and(|started| started <= written)
-}
-
 /// Keys sorted, no whitespace: the same bytes as jq -Sc for integer and string values.
 pub fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
@@ -277,283 +170,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-/// unit_spec_hash: SHA-256 of jq -Sc output of the unit record (with its newline).
-pub fn unit_spec_hash(unit: &Value) -> String {
-    let mut text = canonical_json(unit);
-    text.push('\n');
-    sha256_hex(text.as_bytes())
-}
-
-/// unit_done_valid of the runner, read-only: Some(true) counts, Some(false) does not, None when the
-/// unit's contract is not CURRENT in the runner's last rendering, where only the runner can decide.
-fn unit_done(state_dir: &Path, unit: &Value) -> Option<bool> {
-    let Some(id) = unit.get("id").and_then(Value::as_str) else {
-        return Some(false);
-    };
-    let dir = state_dir.join("units").join(id);
-    let record = match read_json(&dir.join("done.json")) {
-        None => return Some(false),
-        Some(Err(())) => return None,
-        Some(Ok(record)) => record,
-    };
-    let contract = read_json(&dir.join("contract").join("contract.json")).and_then(Result::ok);
-    let fingerprint = contract.as_ref().and_then(|c| text(c, "fingerprint"));
-    let recorded = record.get("version").and_then(Value::as_u64) == Some(UNIT_DONE_VERSION)
-        && text(&record, "unit_id").as_deref() == Some(id)
-        && text(&record, "worker_status").as_deref() == Some("DONE")
-        && text(&record, "targeted_test_status").as_deref() == Some("PASS")
-        && text(&record, "spec_hash") == Some(unit_spec_hash(unit))
-        && text(&record, "unit_contract_fingerprint")
-            .is_some_and(|f| !f.is_empty() && Some(&f) == fingerprint.as_ref());
-    if !recorded || dir.join("worker-rerun-owed.json").exists() {
-        return Some(false);
-    }
-    let contract = contract?;
-    if contract.get("version").and_then(Value::as_u64) != Some(UNIT_CONTRACT_VERSION) {
-        return Some(false);
-    }
-    // The rendering is the runner's view of the contract only if no input changed after it was written.
-    let rendered = state_dir.join(".unit-contract").join(id);
-    let (local_file, global_file) = (rendered.join("local.json"), rendered.join("global.json"));
-    let rendered_at = mtime(&local_file).min(mtime(&global_file))?;
-    let canonical = mtime(&state_dir.join("feature-contract.json"))?;
-    let ledger = state_dir.join("decisions.jsonl");
-    if canonical > rendered_at || (ledger.exists() && mtime(&ledger)? > rendered_at) {
-        return None;
-    }
-    let global_bytes = fs::read(&global_file).ok()?;
-    if !conventions_rendered(state_dir, &global_bytes)? {
-        return None;
-    }
-    let local = fs::read(local_file).ok().map(|b| sha256_hex(&b));
-    let global = Some(sha256_hex(&global_bytes));
-    let current = local.is_some()
-        && local == text(&contract, "local_fingerprint")
-        && global.is_some()
-        && global == text(&contract, "global_fingerprint");
-    current.then_some(true)
-}
-
-/// The conventions text in a rendered global.json is what the runner would render now: the
-/// worktree's conventions.md, or "(absent)". A conventions.md in the feature scope with a worker
-/// baseline is read from that baseline, which does not change. None when it cannot be told.
-fn conventions_rendered(state_dir: &Path, global: &[u8]) -> Option<bool> {
-    let scope = ["feature-scope.lock.json", "feature-scope.json"]
-        .iter()
-        .map(|name| state_dir.join(name))
-        .find(|path| path.is_file());
-    let in_scope = scope
-        .and_then(|path| read_json(&path)?.ok())
-        .and_then(|scope| scope.get("files").and_then(Value::as_array).cloned())
-        .is_some_and(|files| files.iter().any(|f| f.as_str() == Some("conventions.md")));
-    let root = match read_json(&state_dir.join("feature.json")) {
-        Some(Ok(meta)) => fs::canonicalize(text(&meta, "worktree")?).ok()?,
-        _ => state_dir.parent()?.to_path_buf(),
-    };
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-    };
-    let baseline = state_dir.join("worker-baseline.tree");
-    // consensus.sh conventions_contract_content: in scope with a baseline and not ignored by git
-    // (any check-ignore result but 0), the baseline tree's blob, "(absent)" when it has none or the
-    // tree is not valid; otherwise the worktree file.
-    let from_baseline = in_scope
-        && baseline.is_file()
-        && git(&["check-ignore", "-q", "--", "conventions.md"])?
-            .status
-            .code()
-            != Some(0);
-    let current = if from_baseline {
-        let tree = fs::read_to_string(&baseline).ok()?;
-        let object = format!("{}:conventions.md", tree.trim_end_matches('\n'));
-        let blob = git(&["cat-file", "-e", &object])?
-            .status
-            .success()
-            .then(|| git(&["cat-file", "blob", &object]))
-            .flatten();
-        match blob {
-            None => "(absent)".to_string(),
-            Some(out) if out.status.success() => String::from_utf8(out.stdout).ok()?,
-            Some(_) => return None,
-        }
-    } else {
-        match fs::read_to_string(root.join("conventions.md")) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "(absent)".to_string(),
-            Err(_) => return None,
-        }
-    };
-    let rendered: Value = serde_json::from_slice(global).ok()?;
-    Some(rendered.get("conventions").and_then(Value::as_str) == Some(current.as_str()))
-}
-
-/// M of N under the runner's unit_done_valid, with the done.json files that count; no progress when
-/// the unit list is missing or unreadable or a unit cannot be confirmed.
-fn progress(state_dir: &Path) -> (Option<Progress>, Vec<PathBuf>) {
-    let lock = state_dir.join("implementation-units.lock.json");
-    let manifest = if lock.is_file() {
-        lock
-    } else {
-        state_dir.join("implementation-units.json")
-    };
-    let Some(Ok(manifest)) = read_json(&manifest) else {
-        return (None, Vec::new());
-    };
-    let Some(units) = manifest.get("units").and_then(Value::as_array) else {
-        return (None, Vec::new());
-    };
-    let mut done = Vec::new();
-    for unit in units {
-        match unit_done(state_dir, unit) {
-            None => return (None, Vec::new()),
-            Some(false) => {}
-            Some(true) => {
-                let id = unit.get("id").and_then(Value::as_str).unwrap_or_default();
-                done.push(state_dir.join("units").join(id).join("done.json"));
-            }
-        }
-    }
-    let progress = Progress {
-        done: done.len(),
-        total: units.len(),
-    };
-    (Some(progress), done)
-}
-
-struct Native {
-    reference: Option<NativeRef>,
-    category: &'static str,
-    label: String,
-    created_at: Option<SystemTime>,
-    files: Vec<PathBuf>,
-}
-
-fn role_name(role: Option<&str>) -> &'static str {
-    match role {
-        Some("designer") => "디자이너",
-        Some("validator") => "검증자",
-        Some("worker") => "워커",
-        Some("reviewer") => "리뷰어",
-        Some("fixer") => "수정자",
-        _ => "에이전트",
-    }
-}
-
-/// NATIVE_AGENT_REQUIRED in the feature-recovery.sh order. Err for a record that exists but cannot be read.
-fn native(state_dir: &Path) -> Result<Native, &'static str> {
-    let dir = state_dir.join("native-agent");
-    let check = |files: Vec<PathBuf>, reference: Option<NativeRef>| Native {
-        reference,
-        category: "CHECK_NEEDED",
-        label: "실행 확인 필요".into(),
-        created_at: None,
-        files,
-    };
-    let pending = match read_json(&dir.join("pending.json")) {
-        None => return Ok(check(Vec::new(), None)),
-        Some(Err(())) => return Err("NATIVE_RECORD_UNREADABLE"),
-        Some(Ok(p)) => p,
-    };
-    if pending.get("version").and_then(Value::as_u64) != Some(NATIVE_PENDING_VERSION) {
-        return Err("NATIVE_RECORD_UNKNOWN_VERSION");
-    }
-    let Some(request_path) = text(&pending, "request_path").map(PathBuf::from) else {
-        return Err("NATIVE_RECORD_UNREADABLE");
-    };
-    let request = match read_json(&request_path) {
-        None => return Ok(check(Vec::new(), None)),
-        Some(Err(())) => return Err("NATIVE_RECORD_UNREADABLE"),
-        Some(Ok(r)) => r,
-    };
-    if request.get("version").and_then(Value::as_u64) != Some(NATIVE_REQUEST_VERSION) {
-        return Err("NATIVE_RECORD_UNKNOWN_VERSION");
-    }
-    let request_id = text(&request, "request_id").ok_or("NATIVE_RECORD_UNREADABLE")?;
-    if text(&pending, "request_id").as_deref() != Some(request_id.as_str()) {
-        return Err("NATIVE_RECORD_CONTRADICTORY");
-    }
-    let role = text(&request, "role");
-    let rstate = text(&request, "state").unwrap_or_default();
-    let created_at = text(&request, "created_at").and_then(|t| parse_rfc3339(&t));
-    let record_path = dir.join("continuation").join(format!("{request_id}.json"));
-    let record = match read_json(&record_path) {
-        None => None,
-        Some(Err(())) => return Err("NATIVE_RECORD_UNREADABLE"),
-        Some(Ok(r)) if r.get("version").and_then(Value::as_u64) != Some(CONTINUATION_VERSION) => {
-            return Err("NATIVE_RECORD_UNKNOWN_VERSION");
-        }
-        Some(Ok(r))
-            if text(&r, "request_id").as_deref() != Some(request_id.as_str())
-                || text(&r, "generation").is_none() =>
-        {
-            return Err("NATIVE_RECORD_CONTRADICTORY");
-        }
-        Some(Ok(r)) => Some(r),
-    };
-    let mut files = vec![request_path.clone()];
-    if record.is_some() {
-        files.push(record_path.clone());
-    }
-    let phase = record
-        .as_ref()
-        .and_then(|r| text(r, "phase"))
-        .unwrap_or_default();
-    let outcome = record
-        .as_ref()
-        .and_then(|r| r.get("outcome"))
-        .and_then(|o| text(o, "code"))
-        .unwrap_or_default();
-    let generation = record.as_ref().and_then(|r| text(r, "generation"));
-    let continuation = dir.join("continuation");
-    let cancelled = cancelled(&continuation, &request_id, generation.as_deref());
-    let reference = |state: &'static str| {
-        Some(NativeRef {
-            request_id: request_id.clone(),
-            role: role.clone(),
-            state,
-        })
-    };
-    let who = role_name(role.as_deref());
-    let (category, state, label) = if cancelled || (phase == "STOPPED" && outcome == "CANCELLED") {
-        ("STOPPED", "CANCELLED", "자동 재개 취소됨".to_string())
-    } else if phase == "STOPPED" && outcome == "OWNER_SESSION_GONE" {
-        (
-            "STOPPED",
-            "OWNER_SESSION_GONE",
-            "세션 종료로 멈춤".to_string(),
-        )
-    } else if rstate == "PREPARED" {
-        ("NATIVE", "PREPARED", format!("{who} 호출 준비"))
-    } else if record
-        .as_ref()
-        .is_some_and(|r| resuming(&continuation, r, &request_id))
-    {
-        ("NATIVE", "RESUMING", "결과 반영 후 재개 중".to_string())
-    } else if rstate == "RESULT_READY" {
-        ("NATIVE", "RESULT_READY", format!("{who} 결과 도착"))
-    } else if rstate == "DISPATCHED" {
-        ("NATIVE", "DISPATCHED", format!("{who} 결과 대기"))
-    } else if rstate == "DISPATCHING" {
-        ("NATIVE", "DISPATCHING", format!("{who} 결과 대기"))
-    } else {
-        return Ok(check(files, reference("UNKNOWN")));
-    };
-    Ok(Native {
-        reference: reference(state),
-        category,
-        label,
-        created_at,
-        files,
-    })
 }
 
 fn answer_label(stage: Option<&str>, reason: Option<&str>) -> &'static str {
@@ -813,7 +429,11 @@ pub fn classify(state_dir: &Path, now: SystemTime) -> Result<FeatureState, &'sta
         Some("ENV_ERROR") => ("ERROR", "실행 환경 오류".to_string(), true),
         Some("NEED_DOCS") => {
             state_since = trailing_start(true).and_then(|e| e.at);
-            ("DOCS_WAIT", "문서 작업 대기".to_string(), false)
+            let label = match reason.as_deref() {
+                Some("DECISION_CONTRACT_CONFLICT") => "계약과 답변 대조 필요",
+                _ => "문서 작업 대기",
+            };
+            ("DOCS_WAIT", label.to_string(), false)
         }
         Some(result @ ("DONE" | "USER_ACCEPTED_UNAPPROVED")) => {
             let applied = source_applied(state_dir, result, run_started_at);

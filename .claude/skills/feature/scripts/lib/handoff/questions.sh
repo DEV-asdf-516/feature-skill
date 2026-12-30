@@ -48,6 +48,7 @@ runner_decision_action() { # DOC_GAP|ESCALATION, target
          ({key,answer:$a.answer,source_kind:$a.source.kind} + ($a | if has("scope_extension") then {scope_extension} else {} end))' <<< "$template")" || return 1
     done < <(jq -r '.items[].key' <<< "$event")
   fi
+  msg="$msg 정본·원장과 이번 답 전체가 양립할 때만 자동 반영한다. 충돌이나 불확실성이 있으면 DECISION_CONTRACT_CONFLICT 절을 따른다."
   path="$(runner_input_path decision-input "$template")" || return 1
   jq -c --argjson event "$event" --argjson questions "$questions" --arg path "$path" --arg code "$code" --arg when "$when" \
     --arg text "$msg" --arg cmd "$(runner_command --apply-decision "$path")" \

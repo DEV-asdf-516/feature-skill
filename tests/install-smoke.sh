@@ -470,11 +470,11 @@ bash -c 'source "$1"; VALIDATOR_PROFILE=no-such-profile; load_validator_overlay'
 grep -Fq 'VALIDATOR_OVERLAY="$(load_validator_overlay)" || exit 1' "$TARGET_SKILL/scripts/consensus-loop.sh" || fail "검증자 프로필: consensus-loop 오버레이 로딩 누락"
 grep -Fq '"$VALIDATOR_OVERLAY"' "$TARGET_SKILL/scripts/consensus-loop.sh" || fail "검증자 프로필: 오버레이가 검증자 프롬프트에 붙지 않음"
 # conventions 는 역할 호출 헬퍼(config.sh)로 전달된다 — claude 는 --append-system-prompt, codex 는 프롬프트 앞 블록. 리뷰어는 PROJECT_CONVENTIONS 로 만든 CONVENTIONS 블록을 전달 기록대로(전문·대체·생략 안내) 넘긴다.
-grep -Fq 'run_readonly_json_role REVIEWER "reviewer-a$attempt_tag"' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
-  && grep -Eq 'run_readonly_json_role REVIEWER .*"\$review_conv"' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
-  && grep -Fq '[ -z "$PROJECT_CONVENTIONS" ] || printf '"'"'%s'"'"' "$PROJECT_CONVENTIONS" | jq -Rsc' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
-  && grep -Fq 'run_edit_role FIXER "fixer-a$attempt_tag"' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
-  && grep -Eq 'run_edit_role FIXER .*"\$PROJECT_CONVENTIONS"' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
+grep -Fq 'run_readonly_json_role REVIEWER "reviewer-a$attempt_tag"' "$TARGET_SKILL/scripts/lib/review/reviewer.sh" \
+  && grep -Eq 'run_readonly_json_role REVIEWER .*"\$review_conv"' "$TARGET_SKILL/scripts/lib/review/reviewer.sh" \
+  && grep -Fq '[ -z "$PROJECT_CONVENTIONS" ] || printf '"'"'%s'"'"' "$PROJECT_CONVENTIONS" | jq -Rsc' "$TARGET_SKILL/scripts/lib/review/reviewer.sh" \
+  && grep -Fq 'run_edit_role FIXER "fixer-a$attempt_tag"' "$TARGET_SKILL/scripts/lib/review/fixer.sh" \
+  && grep -Eq 'run_edit_role FIXER .*"\$PROJECT_CONVENTIONS"' "$TARGET_SKILL/scripts/lib/review/fixer.sh" \
   && grep -Fq 'run_readonly_json_role VALIDATOR "validator-$TARGET-round-$tag-$(new_invocation_id)"' "$TARGET_SKILL/scripts/consensus-loop.sh" \
   && grep -Fq 'run_edit_role DESIGNER "designer-$TARGET"' "$TARGET_SKILL/scripts/consensus-loop.sh" \
   && grep -Fq -- '--append-system-prompt "$conv"' "$TARGET_SKILL/scripts/lib/backend/legacy/claude-cli.sh" \
@@ -482,8 +482,9 @@ grep -Fq 'run_readonly_json_role REVIEWER "reviewer-a$attempt_tag"' "$TARGET_SKI
 # 컨벤션 파일 경로는 본문과 별개로 리뷰어·수정자 프롬프트에 치환된다(basis_refs 인용용). 본문은 여전히 PROJECT_CONVENTIONS 한 번만.
 grep -Fq '${CONVENTIONS_FILE}' "$TARGET_SKILL/prompts/reviewer.md" || fail "컨벤션 경로: reviewer.md 에 \${CONVENTIONS_FILE} 없음"
 grep -Fq '${CONVENTIONS_FILE}' "$TARGET_SKILL/prompts/fixer.md" || fail "컨벤션 경로: fixer.md 에 \${CONVENTIONS_FILE} 없음"
-grep -Fq 'CONVENTIONS_FILE="$CONVENTIONS_REF"' "$TARGET_SKILL/scripts/impl-review-loop.sh" \
-  && [ "$(grep -c 'CONVENTIONS_FILE="$CONVENTIONS_REF"' "$TARGET_SKILL/scripts/impl-review-loop.sh")" = 3 ] \
+grep -Fq 'CONVENTIONS_FILE="$CONVENTIONS_REF"' "$TARGET_SKILL/scripts/lib/review/reviewer.sh" \
+  && [ "$(grep -c 'CONVENTIONS_FILE="$CONVENTIONS_REF"' "$TARGET_SKILL/scripts/lib/review/reviewer.sh")" = 2 ] \
+  && [ "$(grep -c 'CONVENTIONS_FILE="$CONVENTIONS_REF"' "$TARGET_SKILL/scripts/lib/review/fixer.sh")" = 1 ] \
   || fail "컨벤션 경로: impl-review-loop 가 리뷰어·리뷰어 고정 지시·수정자 render_prompt 에 CONVENTIONS_FILE 을 넘기지 않음"
 grep -Fq '${PROJECT_CONVENTIONS}' "$TARGET_SKILL/prompts/reviewer.md" && fail "컨벤션 중복 주입: reviewer.md 가 본문을 다시 치환함"
 grep -Fq '${PROJECT_CONVENTIONS}' "$TARGET_SKILL/prompts/fixer.md" && fail "컨벤션 중복 주입: fixer.md 가 본문을 다시 치환함"

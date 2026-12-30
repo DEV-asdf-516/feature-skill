@@ -4,6 +4,10 @@
 
 `tests/run-smokes.sh` 가 무과금 스모크를 고르고, 같은 동시 실행 예산(`-j N`, 기본은 코어 수와 8 중 작은 값)으로 돌린다. 유료 회귀(`*-regression.sh`)는 어떤 프로파일도 고르지 않는다.
 
+`tests/run-smokes/`의 `affected.sh`는 변경 영향, `plan.sh`는 선택할 작업, `order.sh`는 배정 순서, `job.sh`는 단일 작업의 실행 한도, `report.sh`는 결과 집계를 맡는다. 임시 프로젝트에 실행기를 복사할 때는 `runner-copy-fixture.sh`의 `copy_smoke_runner`를 사용한다.
+
+계약 작성 검사에서는 `contract-authoring-fixture.sh`가 기본 프로젝트를 준비하고, `contract-authoring-v2-fixture.sh`가 버전 경계 검사용 두 번째 프로젝트를 준비한다. 범위 확장 검사의 여섯 묶음은 `doc-gap-scope-fixture.sh`의 세 unit 프로젝트를 사용한다.
+
 | 명령 | 고르는 것 | Rust 단계 |
 |---|---|---|
 | `bash tests/run-smokes.sh` 또는 `--full` | 무과금 스모크 전부(`tests/smoke-*.sh`, `install-smoke.sh`, `validator-fixture-smoke.py`) | fmt·clippy·test·release 빌드·스테이징 |
@@ -92,12 +96,13 @@ install-migration 의 M4 행렬은 정상 이관의 `migration.json` 단계 수 
 실제 모델을 호출하지 않고 임시 Git 저장소에서 실행한다. 아래 명령은 전체 검사와 같은 실행기를 사용한다.
 
 ```bash
-bash tests/run-smokes.sh --strict-selectors tests/smoke-doc-gap-evidence.sh tests/smoke-apply-decision.sh tests/smoke-apply-escalation.sh
+bash tests/run-smokes.sh --strict-selectors tests/smoke-decision-consistency.sh tests/smoke-doc-gap-evidence.sh tests/smoke-apply-decision.sh tests/smoke-apply-escalation.sh
 bash tests/run-smokes.sh --strict-selectors tests/smoke-next-action.sh tests/smoke-compaction-recovery.sh tests/smoke-native-continuation-delivery.sh:C17
 bash tests/run-smokes.sh --strict-selectors tests/smoke-chain-recovery-decisions.sh tests/smoke-chain-recovery-lineage-outcomes.sh:outcomes-stops tests/smoke-implementation-units.sh:session
 ```
 
 - `doc-gap-fixture.sh`는 워커·리뷰 gap의 원본과 모의 CLI를 준비한다. 인용 판정, 답 적용, 기존 재개 검사가 같은 입력을 사용한다.
+- `smoke-decision-consistency.sh`는 연결된 계약·기존 답·동시 제출한 답과의 충돌 판정을 독립적으로 검사한다. `smoke-apply-escalation.sh`는 게스트 권한이 뒤집히는 실제 러너 입력에서 게시 전 중단과 수동 수정 후 재개를 검증한다.
 - `user-escalation-fixture.sh`는 설계·구현 합의 중단을 재현한다. 기록 전용과 한 번에 적용하는 경로에서 원래 BLOCK 보존을 확인한다.
 - `smoke-apply-decision.sh`의 `gap`은 권한·범위·입력 거부, `resume`은 기록 직후 중단과 부분 답변의 범위 승인 대조, `routed`는 공백과 작은따옴표를 포함한 worktree에서 명령 재현을 맡는다.
 - `smoke-chain-recovery-decisions.sh`는 승인된 복구 중 발생한 인용·새 질문·범위 확장의 결속을 검사한다. 같은 입력과 달라진 입력은 별도로 검증한다.

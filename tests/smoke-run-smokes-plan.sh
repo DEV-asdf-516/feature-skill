@@ -46,7 +46,12 @@ grep -q '작업 tests/smoke-one.sh' <<< "$OUT" && grep -q '작업 tests/smoke-th
   && ok "22: 기본 브랜치에 커밋한 변경 + untracked 새 스모크"|| fail "22: 커밋·untracked — $OUT"
 echo '# runner' >> "$CASE/tests/run-smokes.sh"; affected_plan
 grep -q '전체로 전환: 실행기·공용 런타임 픽스처 변경: tests/run-smokes.sh' <<< "$OUT" && grep -q '작업 tests/smoke-two.sh' <<< "$OUT" && ok "22: 실행기 변경 → 전체" || fail "22: 실행기 — $OUT"
-git -C "$CASE" checkout -q -- tests/run-smokes.sh; git -C "$CASE" mv tests/smoke-two.sh tests/smoke-2.sh; affected_plan
+git -C "$CASE" checkout -q -- tests/run-smokes.sh
+echo '# changed' >> "$CASE/tests/run-smokes/order.sh"; affected_plan
+[ "$RC" = 0 ] && grep -qF '전체로 전환: 실행기·공용 런타임 픽스처 변경: tests/run-smokes/order.sh' <<< "$OUT" &&
+  grep -q '작업 tests/smoke-two.sh' <<< "$OUT" && ok "22: 실행기 모듈 변경 → 전체" || fail "22: 실행기 모듈 — $OUT"
+git -C "$CASE" checkout -q -- tests/run-smokes/order.sh
+git -C "$CASE" mv tests/smoke-two.sh tests/smoke-2.sh; affected_plan
 grep -q '전체로 전환: 삭제·이름 변경' <<< "$OUT" && ok "22: 이름 변경 → 전체" || fail "22: 이름 변경 — $OUT"
 git -C "$CASE" mv tests/smoke-2.sh tests/smoke-two.sh
 printf '#!/usr/bin/env bash\nfor f in "$ROOT"/docs/*.md; do :; done\n' > "$CASE/tests/smoke-docs.sh"

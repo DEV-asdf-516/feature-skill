@@ -42,6 +42,12 @@ printf '%s\n' 'independent draft' > .agent-work/contract-draft.toon
   { tail -12 "$TMP/run.log"; fail "Q1: clobbered an unrelated draft"; }
 mv .agent-work/contract-draft.toon "$TMP/independent"
 pass "Q1: invalid or stale answer, protected path, wrong target and existing draft are non-mutating"
+jq '.answers[0].answer="Wait at least 10 seconds before answering."' "$TMP/reply with space.json" > "$TMP/conflict.json"
+[ "$(apply_answers "$TMP/conflict.json")" = 3 ] && [ "$(reason)" = DECISION_CONTRACT_CONFLICT ] &&
+  unchanged && [ ! -e .agent-work/contract-draft.toon ] &&
+  jq -e '.next_action.code=="RECONCILE_CONTRACT" and (.detail|contains("IMP-002"))' .agent-work/last-result.json >/dev/null ||
+  { tail -12 "$TMP/run.log"; fail "Q1: incompatible worker answer or scope request was published"; }
+pass "Q1: mixed citation and incompatible answer cannot publish an extension or a draft"
 rc="$(apply_answers "$TMP/reply with space.json")"
 [ "$rc" = 0 ] && [ "$(status)" = DONE ] &&
   [ "$(paste -sd'|' "$MOCK_LOG")" = "worker 02-drop|test-02|reviewer APPROVE|full-test|full-lint" ] &&
@@ -59,6 +65,17 @@ pass "Q2: one command binds exact text, one scope list and one DEC, then runs th
 reset_tree; printf 'MIXED' > "$MOCK_STATE/review-next"
 [ "$(run_runner)" = 2 ] && [ "$(reason)" = REVIEW_DOC_GAP ] || fail "Q3: review gap missing"
 ( source "$LOADER"; decision_record_template DOC_GAP ) | jq '.answers[0].answer="Map 사전 인덱스"' > "$TMP/review.json"
+cp .agent-work/doc-gap-resume.json "$TMP/original-gap"
+jq '.gaps[0].paths=["src/u02.txt"]' "$TMP/original-gap" > .agent-work/doc-gap-resume.json
+[ "$(apply_answers "$TMP/review.json")" = 3 ] && [ "$(reason)" = DECISION_INPUT_INVALID ] &&
+  unchanged && [ ! -e .agent-work/contract-draft.toon ] &&
+  jq -e '.detail | contains("원본 리뷰")' .agent-work/last-result.json >/dev/null ||
+  { tail -12 "$TMP/run.log"; fail "Q3: altered review paths redirected a decision"; }
+cp "$TMP/original-gap" .agent-work/doc-gap-resume.json
+jq '.answers[0].answer="Wait at least ten seconds before answering."' "$TMP/review.json" > "$TMP/conflict.json"
+[ "$(apply_answers "$TMP/conflict.json")" = 3 ] && [ "$(reason)" = DECISION_CONTRACT_CONFLICT ] &&
+  unchanged && [ ! -e .agent-work/contract-draft.toon ] ||
+  { tail -12 "$TMP/run.log"; fail "Q3: review gap published a conflicting answer"; }
 rc="$(apply_answers "$TMP/review.json")"
 [ "$rc" = 0 ] && [ "$(status)" = DONE ] && [ "$(calls review-gap-worker)" = 1 ] && [ "$(calls editor)" = 0 ] &&
   [ "$(calls validator)" = 0 ] && [ "$(calls reviewer)" = 1 ] && [ "$(gap .next_step)" = RESOLVED ] &&

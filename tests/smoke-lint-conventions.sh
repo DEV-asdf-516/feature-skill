@@ -17,6 +17,7 @@
 set -u
 TESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$TESTS/runtime-fixture.sh"
+source "$TESTS/runner-copy-fixture.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/smoke-lint-conventions-XXXXXX")"
 unset SMOKE_TIMEOUT_SEC
 fails=0
@@ -131,7 +132,7 @@ lint --times "$WORK/absent.json"; [ "$RC" = 125 ] && [ -z "$OUT" ] && ok "T5: �
 
 # ---- W. 실행기 연결 ----
 new_runner() { # name — 린트·실행기 사본과 통과하는 스모크 하나
-  new_repo "$1"; cp "$TESTS/run-smokes.sh" "$REPO/tests/"
+  new_repo "$1"; copy_smoke_runner "$TESTS" "$REPO/tests" || exit 1
   printf '#!/usr/bin/env bash\n: > %q\n' "$REPO/ran" > "$REPO/tests/smoke-a.sh"
 }
 run_runner() { # env-assignments... — 결과: RC, OUT

@@ -21,7 +21,7 @@ runner_progress_inputs() { # reason
   case "$reason" in
     UNDECIDED|REVIEW_DOC_GAP|ASK_USER|DEADLOCK|MAX_ROUNDS|REVIEW_ESCALATION|REVIEW_RESOLUTION_INVALID) ;;
     DOC_GAP_SCOPE_EXCEEDED|DOC_GAP_SOURCE_CHANGED|DOC_GAP_LOCATION_UNRESOLVED|RESOLVED_GAP_REPEATED) ;;
-    WORKER_SESSION_MISSING|WORKER_SESSION_MISMATCH|UNIT_CHECKPOINT_CHAIN_STALE|UNIT_CONTRACT_IMPACT_REQUIRED|DECISION_INPUT_INVALID) ;;
+    WORKER_SESSION_MISSING|WORKER_SESSION_MISMATCH|UNIT_CHECKPOINT_CHAIN_STALE|UNIT_CONTRACT_IMPACT_REQUIRED|DECISION_INPUT_INVALID|DECISION_CONTRACT_CONFLICT) ;;
     CONTRACT_DRAFT_INVALID)
       # Only deterministic gap ownership failures. A preflight error may be external.
       doc_gap_pending && jq -e 'any(.diagnostics[]; .rule=="OWNERSHIP_DOC_GAP")' "$CONTRACT_DRAFT_REJECTION" >/dev/null || return 1;;
@@ -43,7 +43,7 @@ runner_progress_inputs() { # reason
         "$WORK_DIR"/reviews/{validator-*,impl-attempt-*/review-*}.json \
         "$LAUNCH_ROOT"/.claude/ALLOW_{CHAIN_RECOVERY,CHAIN_RECOVERY_CANCEL,CHAIN_RECOVERY_REPLAN,CONTRACT_CHANGE} || exit 1
       case "$reason" in
-        DECISION_INPUT_INVALID)
+        DECISION_INPUT_INVALID|DECISION_CONTRACT_CONFLICT)
           [ "$APPLY_DECISION" = 1 ] && [ -n "$RECORD_DECISION_INPUT" ] || exit 1
           contract_file_sha "$RECORD_DECISION_INPUT" || exit 1;;
         REVIEW_RESOLUTION_INVALID)
@@ -82,7 +82,7 @@ runner_progress_mark() { # status reason
     NEED_USER:UNIT_CHECKPOINT_CHAIN_STALE)
       # Transient recheck failures must stay retryable, including ignored inputs.
       jq -e '.verdict=="BLOCKED_UNSAFE" or .verdict=="REPLAN_REQUIRED"' <<< "${FEATURE_RESULT_RECOVERY:-null}" >/dev/null || return 0;;
-    NEED_USER:*|NEED_DOCS:DECISION_INPUT_INVALID|NEED_DOCS:CONTRACT_DRAFT_INVALID) ;;
+    NEED_USER:*|NEED_DOCS:DECISION_INPUT_INVALID|NEED_DOCS:DECISION_CONTRACT_CONFLICT|NEED_DOCS:CONTRACT_DRAFT_INVALID) ;;
     *) return 0;;
   esac
   inputs="$(runner_progress_inputs "$2" 2>/dev/null)" && [[ "$inputs" =~ ^[a-f0-9]{64}$ ]] || return 0
@@ -107,7 +107,7 @@ runner_replay_stop() {
     [ -z "$CONTRACT_CHANGE_APPLY$CONTRACT_CHANGE_RESTORE${FEATURE_CONTINUATION_PARENT:-}" ] || return 0
   reason="$(jq -r .reason <<< "$RUNNER_PREVIOUS_STOP")"
   case "$reason" in
-    DECISION_INPUT_INVALID) [ "$APPLY_DECISION" = 1 ] || return 0;;
+    DECISION_INPUT_INVALID|DECISION_CONTRACT_CONFLICT) [ "$APPLY_DECISION" = 1 ] || return 0;;
     REVIEW_RESOLUTION_INVALID) [ -n "$REVIEW_RESOLUTION_INPUT" ] || return 0;;
     *) [ -z "$RECORD_DECISION_INPUT$REVIEW_RESOLUTION_INPUT" ] || return 0;;
   esac

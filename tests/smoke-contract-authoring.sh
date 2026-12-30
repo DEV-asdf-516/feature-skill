@@ -35,54 +35,13 @@
 # smoke-shards: chain | draft | late | preflight | preflight-late
 # =============================================================
 set -u
-unset NTFY_TOPIC NTFY_TOKEN FEATURE_PROJECT_ROOT FEATURE_ORIGIN_ROOT FEATURE_LIVE_TEE CLAUDE_PID
-PROJECT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$PROJECT_SRC/tests/config-fixture.sh"
-SKILL_SRC="$PROJECT_SRC/.claude/skills/feature"
-TMP="${TMPDIR:-/tmp}/feature-smoke-contract-authoring-$$"
-mkdir -p "$TMP/work/proj/.claude/hooks" "$TMP/work/proj/.claude/skills"
-TMP="$(cd "$TMP" && pwd -P)"; WORK="$TMP/work"; SRC="$WORK/proj"
-fail() { echo "[SMOKE FAIL] $*" >&2; exit 1; }
-pass() { echo "[SMOKE PASS] $*"; }
-source "$PROJECT_SRC/tests/contract-fixture.sh"
-source "$PROJECT_SRC/tests/case-select.sh"
-FC_BIN="$SKILL_SRC/bin/feature-contract"
-fc() { "$FC_BIN" "$@"; }
-sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | awk '{print $1}'; }
+source "$(dirname "${BASH_SOURCE[0]}")/contract-authoring-fixture.sh" || exit 1
 
-cp -R "$SKILL_SRC" "$SRC/.claude/skills/feature" && config_fixture_reset "$SRC/.claude/skills/feature/config.sh" || fail "스킬 복사 실패"
-cp "$PROJECT_SRC/.claude/hooks/core_rules.md" "$SRC/.claude/hooks/" 2>/dev/null || echo "core rules" > "$SRC/.claude/hooks/core_rules.md"
-printf '{"hooks":{}}\n' > "$SRC/.claude/settings.json"
-mkdir -p "$SRC/.codex/hooks" && printf '#!/bin/sh\nexit 0\n' > "$SRC/.codex/hooks/worker_guard.sh"
-CFG="$SRC/.claude/skills/feature/config.sh"
-sed -i.bak 's|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND="legacy_cli"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN="true"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND="legacy_exec"|; s|^CODEX_BIN=.*|CODEX_BIN="true"|; s/^TEST_CMD=.*/TEST_CMD="true"/; s/^LINT_CMD=.*/LINT_CMD="true"/' "$CFG" && rm -f "$CFG.bak"
-RUN="$SRC/.claude/skills/feature/scripts/feature-run.sh"
-cd "$SRC" || exit 1
-git init -q -b main
-printf '.agent-work/\n.claude/\n.codex/\n' > .gitignore
-mkdir -p src && echo base > src/a.txt
-git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline
-
-WT="$WORK/proj-feature-f1"; AW="$WT/.agent-work"
-run() { # [feature-id] [인자…] → exit, 로그 $TMP/run.log
-  local id="${1:-f1}"; [ "$#" -eq 0 ] || shift
-  (cd "$SRC" && bash "$RUN" --feature "$id" "$@") > "$TMP/run.log" 2>&1; echo $?
-}
-reason() { jq -r .reason "${1:-$AW}/run-state.json"; }
 expect_stop() { # 이름 기대-exit 기대-reason
   local rc; rc="$(run)"
   [ "$rc" = "$2" ] && [ "$(reason)" = "$3" ] || { tail -20 "$TMP/run.log" >&2; fail "$1: exit $2·$3 기대, 실제 exit $rc·$(reason)"; }
 }
-put_draft() { # contract-json — 현재 정본 sha 를 base 로 하는 초안
-  fc encode "$1" > "$AW/contract-draft.toon" || fail "초안 encode 실패: $1"
-  sha < "$AW/feature-contract.json" > "$AW/contract-draft.base"
-}
-park_draft() { # 남은 초안을 다음 사례에 넘기지 않게 치운다(삭제 없이 이동)
-  mkdir -p "$TMP/parked"; local n; n="$(date +%s%N 2>/dev/null || date +%s)-$RANDOM"
-  [ ! -f "$AW/contract-draft.toon" ] || mv "$AW/contract-draft.toon" "$TMP/parked/$n.toon"
-  [ ! -f "$AW/contract-draft.base" ] || mv "$AW/contract-draft.base" "$TMP/parked/$n.base"
-}
-snapshot() { for f in feature-contract.json contract-state.json decisions.jsonl; do [ ! -f "$AW/$f" ] || cp "$AW/$f" "$TMP/snap-$f"; done; }
+
 unchanged() { # 이름
   local f
   for f in feature-contract.json contract-state.json decisions.jsonl; do
@@ -279,7 +238,9 @@ printf '{"type":"thread.started","thread_id":"mock-thread-%s"}\n' "$$"
 printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}\n' "$MOCK_CONTRACT" > "$out"
 EOF
 chmod +x "$TMP/codex-pass"
-export MOCK_CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$SRC/.claude/skills/feature/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
+MOCK_CONTRACT="$(grep -E '^VALIDATOR_CONTRACT_VERSION=' "$SRC/.claude/skills/feature/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
+[[ "$MOCK_CONTRACT" =~ ^[0-9]+$ ]] || fail "픽스처 계약 버전이 없다: MOCK_CONTRACT"
+export MOCK_CONTRACT
 sed -i.bak "s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/codex-pass\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|" "$CFG" && mv "$CFG.bak" "$TMP/config.before-a11"
 WT3="$WORK/proj-feature-f3"; AW3="$WT3/.agent-work"
 rc="$(run f3)"; [ "$rc" = 3 ] || fail "A11: 새 피처 준비 실패(rc $rc)"
@@ -295,93 +256,18 @@ rc="$(run f3)"
   || { tail -20 "$TMP/run.log" >&2; fail "A11: 동결 뒤 REQ 수정 초안이 OWNERSHIP_REQUEST_FROZEN 으로 거부되지 않음(rc $rc)"; }
 pass "A11: 가짜 검증자 PASS 로 design 합의 exit 0(impl 진입), request_frozen 기록, 이후 REQ 수정 초안 거부"
 
-# =============================================================
-# 계약 버전 2 — 구조 규칙(B)과 버전 경계(V). 거부 사례의 초안은 contract_fixture_write 의 정규화를 거치지 않고 직접 쓴다(put2)
-# =============================================================
-P2="$WORK/p2"; mkdir -p "$P2/.claude/hooks" "$P2/.claude/skills" "$P2/src/gen" "$TMP/bin" "$TMP/mock"
-cp -R "$SKILL_SRC" "$P2/.claude/skills/feature" && config_fixture_reset "$P2/.claude/skills/feature/config.sh" && cp "$SRC/.claude/hooks/core_rules.md" "$P2/.claude/hooks/" || fail "B: 스킬 복사 실패"
-printf '{"hooks":{}}\n' > "$P2/.claude/settings.json"
-mkdir -p "$P2/.codex/hooks" && cp "$SRC/.codex/hooks/worker_guard.sh" "$P2/.codex/hooks/"
-CFG2="$P2/.claude/skills/feature/config.sh"; LOADER2="$P2/.claude/skills/feature/scripts/lib/bootstrap.sh"
-sed -i.bak "s|^CLAUDE_BACKEND=.*|CLAUDE_BACKEND=\"legacy_cli\"|; s|^CLAUDE_BIN=.*|CLAUDE_BIN=\"$TMP/bin/claude\"|; s|^CODEX_BACKEND=.*|CODEX_BACKEND=\"legacy_exec\"|; s|^CODEX_BIN=.*|CODEX_BIN=\"$TMP/bin/codex\"|; s/^TEST_CMD=.*/TEST_CMD=\"true\"/; s/^LINT_CMD=.*/LINT_CMD=\"true\"/; \
-  s|^DESIGNER_CLI=.*|DESIGNER_CLI=\"claude\"|; s|^VALIDATOR_CLI=.*|VALIDATOR_CLI=\"codex\"|; s|^WORKER_CLI=.*|WORKER_CLI=\"codex\"|; s|^REVIEWER_CLI=.*|REVIEWER_CLI=\"codex\"|; s|^FIXER_CLI=.*|FIXER_CLI=\"claude\"|" "$CFG2" && rm -f "$CFG2.bak"
-printf '.agent-work/\n.claude/\n.codex/\nlocal/\n' > "$P2/.gitignore"
-echo "base a" > "$P2/src/a.txt"; echo "base b" > "$P2/src/b.txt"; echo "old" > "$P2/src/gen/old.txt"
-( cd "$P2" && git init -q -b main && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm baseline ) || fail "B: 저장소 준비 실패"
-export MOCK_LOG="$TMP/mock/calls.log" MOCK_STATE="$TMP/mock" MOCK_FC="$FC_BIN"; : > "$MOCK_LOG"
-export MOCK_REVIEW_CONTRACT="$(grep -E '^REVIEWER_CONTRACT_VERSION=' "$P2/.claude/skills/feature/scripts/lib/runtime.sh" | cut -d= -f2 | cut -d' ' -f1)"
-# codex: 검증자($MOCK_STATE/block 의 줄마다 1회 BLOCK — 빈 줄·빈 파일 = 새 blocker, ASK = 사용자 질문, AGAIN <불변식> = 같은 blocker 반복)·워커(범위의 첫 파일에 한 줄, undecided-NN 이 있으면 1회 DOC_GAP)·리뷰어(APPROVE)
-cat > "$TMP/bin/codex" <<'EOM'
-#!/usr/bin/env bash
-out=""; schema=""; prompt=""; thread="mock-thread-$$"
-case " $* " in *" --help "*) echo "usage: codex exec resume [--json] [--output-schema] [--output-last-message] [--sandbox]"; exit 0;; esac
-while [ "$#" -gt 0 ]; do case "$1" in
-  -o) out="$2"; shift 2;; --output-schema) schema="$(cat "$2")"; shift 2;; -m|-c|--sandbox) shift 2;; mock-thread-*) thread="$1"; shift;; *) prompt="$1"; shift;;
-esac; done
-printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
-case "$schema" in
-  *'"blocking_issues"'*)
-    echo validator >> "$MOCK_LOG"
-    if [ -f "$MOCK_STATE/block" ]; then
-      how="$(head -1 "$MOCK_STATE/block")"; tail -n +2 "$MOCK_STATE/block" > "$MOCK_STATE/block.rest"; mv "$MOCK_STATE/block" "$MOCK_STATE/block.used"
-      [ ! -s "$MOCK_STATE/block.rest" ] || mv "$MOCK_STATE/block.rest" "$MOCK_STATE/block"
-      printf '{"schema_version":%s,"verdict":"BLOCK","blocking_issues":[{"id":"B-01","action":"REVISE_DOC","category":"REQUIREMENT_MISSING","change_relation":"INTRODUCED_BY_FEATURE","evidence_type":"DIRECT_MISMATCH","basis_refs":["contract:REQ-001"],"conflict_refs":["contract:DES-001"],"code_refs":[],"reachable_scenario":"","impact":"x","why_blocks_now":"y","minimum_contract_needed":"z","user_question":"","options":[],"origin":"ROUND_1","previous_issue_id":"","revision_ref":""}]}\n' "$MOCK_CONTRACT" | jq -c --arg how "$how" '
-        if $how == "ASK" then .blocking_issues[0] += {action:"ASK_USER", category:"POLICY_UNDECIDED", evidence_type:"UNDECIDED_CHOICE", conflict_refs:[], minimum_contract_needed:"", user_question:"Which policy?", options:["a","b"]}
-        elif $how | startswith("AGAIN ") then .blocking_issues[0] += {origin:"UNRESOLVED_PREVIOUS", previous_issue_id:"B-01", minimum_contract_needed:($how | ltrimstr("AGAIN "))} else . end' > "$out"
-    else printf '{"schema_version":%s,"verdict":"PASS","blocking_issues":[]}\n' "$MOCK_CONTRACT" > "$out"; fi;;
-  *'"context_updates"'*)
-    unit="$(printf '%s' "$prompt" | sed -n '/^\[UNIT CONTRACT\]$/,/^\[\/UNIT CONTRACT\]$/p' | grep -m1 -oE '^  id: [0-9]+-[a-z0-9-]+' | sed 's/^  id: //')"; n="${unit%%-*}"
-    file="$(printf '%s\n' "$prompt" | sed -n 's/^\[UNIT SCOPE\] \({.*}\).*$/\1/p' | head -1 | jq -r '.files[0]')"
-    echo "worker $unit" >> "$MOCK_LOG"; echo "worker $unit" >> "$file"; printf '%s' "$prompt" > "$MOCK_STATE/worker-$n.prompt"
-    if [ -f "$MOCK_STATE/undecided-$n" ]; then
-      mv "$MOCK_STATE/undecided-$n" "$MOCK_STATE/undecided-$n.used"
-      printf '{"status":"UNDECIDED","undecided":[{"kind":"DOC_GAP","location":"%s","paths":["%s"],"decision_needed":"Which state?","options":["A","B"]}],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' "$file" "$file" > "$out"
-    else printf '{"status":"DONE","undecided":[],"delegated_choices":[],"tests":[],"context_updates":{"upsert":[],"remove":[]}}\n' > "$out"; fi;;
-  *'"issues"'*) echo reviewer >> "$MOCK_LOG"; printf '{"schema_version":%s,"verdict":"APPROVE","issues":[]}\n' "$MOCK_REVIEW_CONTRACT" > "$out";;
-  *) echo unknown >> "$MOCK_LOG"; exit 1;;
-esac
-EOM
-# claude: 디자이너 — 최신 candidate 에 $MOCK_STATE/designer.jq 를 적용한다
-cat > "$TMP/bin/claude" <<'EOM'
-#!/usr/bin/env bash
-echo designer >> "$MOCK_LOG"; printf '%s\n' "$@" > "$MOCK_STATE/designer.prompt"
-cand="$(ls -t .agent-work/reviews/designer-candidate-*.toon | head -1)"
-"$MOCK_FC" decode "$cand" | jq -f "$MOCK_STATE/designer.jq" > "$MOCK_STATE/cand.json" && "$MOCK_FC" encode "$MOCK_STATE/cand.json" > "$cand"
-printf '{"issue_id":"B-01","disposition":"ACCEPT","reason":"fixed"}\n' > "$(dirname "$cand")/$(basename "$cand" .toon | sed 's/designer-candidate-/designer-dispositions-/').jsonl"
-printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"smoke","usage":{}}\n'
-EOM
-chmod +x "$TMP/bin/codex" "$TMP/bin/claude"
+source "$PROJECT_SRC/tests/contract-authoring-v2-fixture.sh" || exit 1
 
-use() { ID="$1"; WT="$WORK/p2-feature-$1"; AW="$WT/.agent-work"; : > "$MOCK_LOG"; } # feature-id — 이후 run2·put2 의 대상
-run2() { (cd "$P2" && bash "$P2/.claude/skills/feature/scripts/feature-run.sh" --feature "$ID" "$@") > "$TMP/run.log" 2>&1; echo $?; }
-calls() { paste -sd'|' "$MOCK_LOG"; }
-put2() { # contract-json — 쓴 그대로의 초안(정규화 없음)
-  fc encode "$1" > "$AW/contract-draft.toon" || fail "초안 encode 실패: $1"
-  [ ! -f "$AW/feature-contract.json" ] || sha < "$AW/feature-contract.json" > "$AW/contract-draft.base"
-}
 expect2() { # 이름 기대-exit 기대-reason
   local rc; rc="$(run2)"
   [ "$rc" = "$2" ] && [ "$(reason)" = "$3" ] || { tail -20 "$TMP/run.log" >&2; fail "$1: exit $2·$3 기대, 실제 ${rc}·$(reason)"; }
 }
-new_feature() { use "$1"; expect2 "$1 준비" 3 DESIGN_MISSING; printf '%s\n' "$CONTRACT_FIXTURE_REQUEST" > "$AW/request.txt"; }
-design_pass() { # feature-id — 버전 2 설계 초안을 수용하고 design PASS 까지(검증자 1회)
-  new_feature "$1"
-  contract_fixture_design "$WT" "$1" "${UNITS2[@]}" || fail "$1: 설계 fixture 실패"
-  expect2 "$1 design" 3 IMPL_DOCS_MISSING
-  [ "$(calls)" = validator ] || fail "$1: design 합의의 호출이 검증자 1회가 아님: $(calls)"
-  plan_line "$1 IMPL_DOCS_MISSING" DESIGN
-}
-seed_v1() { # 버전 1 초안을 이전 런타임이 수용한 계약으로 심는다(피처 worktree 에는 스킬이 없어 프로젝트의 로더를 쓴다)
-  ( cd "$WT" && source "$LOADER2" && contract_fixture_seed "$ID" ) > "$TMP/seed.log" 2>&1 || { cat "$TMP/seed.log" >&2; fail "$ID: 버전 1 계약 심기 실패"; }
-}
+
 plan_line() { # 이름 계약-단계 — 마지막 반환의 [SKILL REFERENCE] 줄(출력·last-result.json)에 계획 경로·요약이 있고 본문은 출력되지 않는다
   local ref; ref="$(jq -r '.skill_reference[0]' "$AW/last-result.json")"
   grep -qF " || [CONTRACT PLAN] $AW/contract-plan.json — 계약 단계 $2 · 설정된 검사 TEST_CMD, LINT_CMD · 규칙 출처 unknown TEST_CMD, LINT_CMD · 파일 삭제는 모든 역할에 금지" <<< "$ref" && grep -qxF -- "$ref" "$TMP/run.log" \
     && [ "$(jq -r .binding.contract_stage "$AW/contract-plan.json")" = "$2" ] && ! grep -q 'contract-scope' "$TMP/run.log" || { tail -20 "$TMP/run.log" >&2; fail "$1: 계약 작성 계획 안내가 다름: $ref"; }
 }
-tree_sum() { (cd "$WT" && git status --porcelain && find src -type f -exec shasum -a 256 {} + | LC_ALL=C sort); }
-UNITS2=("01-core:src/a.txt:tests/a.sh" "02-more:src/b.txt:tests/b.sh")
-TRUE_TESTS='.units[].targeted_test.argv = ["true"]'
 fi
 
 if smoke_case draft; then
@@ -835,7 +721,8 @@ expect2 "F8 응답 오류" 1 ENV_ERROR
 pass "F8: 검증자 응답 오류 → ENV_ERROR 의 detail 에 위반과 다음 행동, 같은 명령의 재실행으로 완료"
 
 # F7. 이 저장소의 어댑터 — 실제 실행기의 계획으로 스모크 선택을 확인한다
-( cd "$P2" && mkdir -p tests && cp "$PROJECT_SRC/tests/run-smokes.sh" "$PROJECT_SRC/tests/contract-preflight.sh" tests/ \
+source "$PROJECT_SRC/tests/runner-copy-fixture.sh"
+( cd "$P2" && copy_smoke_runner "$PROJECT_SRC/tests" tests && cp "$PROJECT_SRC/tests/contract-preflight.sh" tests/ \
   && for n in smoke-change smoke-change-txn; do printf '#!/usr/bin/env bash\nexit 0\n' > "tests/$n.sh"; done \
   && git add -A && git -c user.email=smoke@test -c user.name=smoke commit -qm smokes ) || fail "F7: 픽스처 준비 실패"
 smoke_argv() { jq -c --argjson a "$1" "${2:-.} | .units[0].targeted_test.argv = \$a" "$TMP/pf.json"; }

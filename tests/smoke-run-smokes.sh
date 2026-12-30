@@ -222,7 +222,7 @@ pid_gone() { # pid — 최대 2초 안에 없어지면 0
 }
 nest_case() { # name wrap|exec
   local inner
-  new_case "$1"; inner="$CASE/inner/tests/run-smokes.sh"; mkdir -p "$CASE/inner/tests"; cp "$SRC" "$inner"
+  new_case "$1"; inner="$CASE/inner/tests/run-smokes.sh"; copy_smoke_runner "${SRC%/*}" "$CASE/inner/tests" || exit 1
   printf '#!/usr/bin/env bash\nPIDS=%q\n%s\n' "$CASE/pids" "$IGNORE_BODY" > "$CASE/inner/tests/smoke-ignore.sh"
   if [ "$2" = exec ]; then smoke smoke-nest.sh "SMOKE_TIMEOUT_SEC=600 exec bash $(printf %q "$inner")"
   else smoke smoke-nest.sh "SMOKE_TIMEOUT_SEC=600 bash $(printf %q "$inner"); exit \$?"; fi
@@ -275,7 +275,7 @@ chmod +x "$quick_bin/sleep"
 "$real_sleep" 6203 & quick_control=$!
 ( d="$(mktemp -d "$WORK/quick-XXXXXX")"; WORK_DIR="$d"; FEATURE_SKILL_DIR="$SKILL_DIR"; source "$FAST_CHECK"
   export QUICK_SLEEP_PIDS="$quick_pids"; PATH="$quick_bin:$PATH"
-  for ((q = 0; q < 200; q++)); do bounded_group_run quick 6203 1 "$d/t.timeout" "$d/t.log" "$d" true; [ "$BOUNDED_TIMED_OUT:$BOUNDED_EXIT_CODE" = 0:0 ] || exit 1; done; echo done > "$CASE/pids/quick" ) > /dev/null 2>&1 &
+  for ((q = 0; q < 200; q++)); do bounded_group_run quick 6203 1 "$d/t.timeout" "$d/t.log" "$d" true; [ "$BOUNDED_TIMED_OUT:$BOUNDED_EXIT_CODE" = 0:0 ] || exit 1; done; echo "done" > "$CASE/pids/quick" ) > /dev/null 2>&1 &
 quick=$!; n=0; while [ ! -e "$CASE/pids/quick" ] && kill -0 "$quick" 2>/dev/null && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
 [ -e "$CASE/pids/quick" ] && ok "13c: 바로 끝나는 명령 200회 — 멈춤·잘못된 시간 초과 없음" || { kill -KILL "$quick" 2>/dev/null; fail "13c: 바로 끝나는 명령에서 감시자가 끝나지 않음(${n}틱)"; }
 wait "$quick" 2>/dev/null || :
@@ -326,7 +326,7 @@ RT_BODY='name="$(basename "$0")"; printf "%s\n" "$FEATURE_SMOKE_RUNTIME_DIR" > "
 printf "%s\n" "$HOME" > "$PIDS/$name.home"; [ -x "$FEATURE_SMOKE_RUNTIME_DIR/feature-contract" ]'
 build_case build-once
 smoke smoke-a.sh "$RT_BODY"; smoke smoke-b.sh "$RT_BODY"
-mkdir -p "$CASE/inner/tests"; cp "$SRC" "$CASE/inner/tests/run-smokes.sh"
+copy_smoke_runner "${SRC%/*}" "$CASE/inner/tests" || exit 1
 printf '#!/usr/bin/env bash\nPIDS=%q\n%s\n' "$CASE/pids" "$RT_BODY" > "$CASE/inner/tests/smoke-inner.sh"
 smoke smoke-nest.sh "bash $(printf %q "$CASE/inner/tests/run-smokes.sh")"
 caller_store="$CASE/caller-store"
@@ -376,7 +376,7 @@ run_case WORKER_MODEL=claude-override TEST_CMD=false REVIEWER_MODEL=leak WORKER_
   && ok "15: config.sh 가 PATH·HOME 을 대입해도 PATH 와 격리 HOME 유지" || fail "15: 일반 환경 변수가 바뀜 — $(tr '\n' ' ' < "$CASE/pids/general.txt" 2>/dev/null)"
 # 격리 목록과 배포 설정 템플릿의 어긋남 — 로더와 같은 줄 모양(앞 공백·export 허용)으로 읽은 설정 이름이 모두 격리 목록(또는 NTFY_·CODEX_APP_SERVER_ 접두어)에 있어야 한다.
 # 템플릿은 작업 트리의 config.sh 가 아니라 배포본과 같은 HEAD 의 것이다 — 사용자가 그 파일에 둔 줄(PATH·HOME 등)은 설정이 아니다
-isolated_settings="$(sed -n '/local harness_settings="/,/"$/p' "$SRC" | sed 's/local harness_settings=//' | tr -d '"\\')"
+isolated_settings="$(sed -n '/local harness_settings="/,/"$/p' "${SRC%/*}/run-smokes/job.sh" | sed 's/local harness_settings=//' | tr -d '"\\')"
 unlisted_settings() { # config-file → 격리 목록에 없는 설정 이름
   local name
   for name in $(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$1"); do

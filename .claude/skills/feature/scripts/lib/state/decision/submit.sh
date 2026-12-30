@@ -17,6 +17,7 @@ runner_submit_decision() {
          return 0;;
       2) [ "$STATE_WRITES_FROZEN" = 0 ] || FEATURE_RESULT_NO_PERSIST=1
          stop_need_docs DECISION_INPUT_INVALID "$DECISION_RECORD_DETAIL";;
+      3) stop_need_docs DECISION_CONTRACT_CONFLICT "$DECISION_RECORD_DETAIL";;
       *) env_error "사용자 답 적용 실패: $DECISION_RECORD_DETAIL";;
     esac
   else

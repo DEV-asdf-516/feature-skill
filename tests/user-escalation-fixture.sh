@@ -86,6 +86,10 @@ revise() { # id minimum_contract origin previous_issue_id
 }
 case "$mode" in
   PASS) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"PASS\",\"blocking_issues\":[]}";;
+  CHARTS) jq -nc --argjson v "$MOCK_VALIDATOR_CONTRACT" --argjson ask "$ask" '
+    {schema_version:$v,verdict:"BLOCK",blocking_issues:[$ask + {id:"R-001",basis_refs:["contract:DES-001"],
+      user_question:"Should guests be able to edit charts?",options:["Yes","No, guests must never edit charts."]}]}' > "$MOCK_STATE/charts.json"
+    emit "$(cat "$MOCK_STATE/charts.json")";;
   ASK) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[$ask]}";;
   ASK2) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[$ask,$(revise B-02 "오류 응답 계약을 명시한다" ROUND_1 "")]}";;
   BLOCK*) emit "{\"schema_version\":$MOCK_VALIDATOR_CONTRACT,\"verdict\":\"BLOCK\",\"blocking_issues\":[$(revise B-01 "${mode#BLOCK }" "$origin" "$prev")]}";;
