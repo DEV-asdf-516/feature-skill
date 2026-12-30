@@ -8,7 +8,7 @@
 #   바꾼 것을 되돌린 뒤 다시 복구하면 끝나야 한다. 보관은 끝난 직후 복원이 보관 전 바이트를 그대로 돌려줘야 한다.
 #   판정은 구현의 대조 방식을 따라 하지 않는다: 기록 파일은 줄·객체 단위로 온전한지 보고(grep 으로 ID 만 찾지 않는다), 기록의 MISSING 은 그 경로에 파일이 없다는 뜻으로 본다.
 #   러너가 각 트랜잭션을 별도 묶음으로 돌린다. 직접 호출의 ONLY 필터도 유지한다.
-#   행렬은 픽스처 목록(적용 완료는 중단 지점까지)을 나눠 묶음 둘이나 셋으로 돈다(-a·-b·-c) — 한 묶음의 CPU 시간을 한도 안에 두려는 것이고 칸의 합집합은 그대로다.
+#   묶음별 CPU 한도를 지키도록 보관·되돌림은 픽스처, 복원은 변조, 적용 완료는 픽스처와 중단 지점으로 나눈다.
 # smoke-shards: hold-a | hold-b | restore-a | restore-b | restore-c | apply-a | apply-b | apply-c | rollback-a | rollback-b | rollback-c | ledger-lf
 # =============================================================
 set -u
@@ -281,7 +281,7 @@ HOLD_MUTS="none journal:del journal:tamper journal:append draft:del draft:tamper
 if parts_wanted hold; then
   for s in draft decisions both nojournal nobase; do mk_hold "$s"; done
   START=contract_change_hold; RECOVER=contract_change_hold_recover; TARGET=target_hold
-  matrix hold "$(parts hold "hold-draft hold-decisions hold-both" "hold-nojournal hold-nobase")" "after-hold-record after-hold-truncate after-hold-draft after-hold-base" "$HOLD_MUTS"
+  matrix hold "$(parts hold "hold-draft hold-both" "hold-decisions hold-nojournal hold-nobase")" "after-hold-record after-hold-truncate after-hold-draft after-hold-base" "$HOLD_MUTS"
   pass "보관: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 바로 복원이 보관 전 바이트 그대로, 남겼으면 멈춤이고 되돌리면 마친다"
   # 초안 없이 남은 기준 sha 는 옮길 단위가 아니다 — 보관을 시작하면 끝낼 수 없으니 아무것도 바꾸지 않고 거부한다
   use hold-decisions; printf '%s\n' "$C0SHA" > "$AW/contract-draft.base"; PRE="$(pre_bytes)"
@@ -313,14 +313,16 @@ done_restore() {
     || BAD="$BAD 완료 표시(restored.json)"
   [ "$(pre_bytes)" = "$PRE" ] || BAD="$BAD 원장·초안·기준 sha·ledger 가 보관 전과 다르다(보관 때 없던 파일이 생긴 것 포함)"
 }
-RESTORE_MUTS="none journal:del journal:tamper journal:append draft:del draft:tamper draft:new base:del base:tamper base:new state:ledger held-tail:del held-tail:tamper
-  held-draft:del held-draft:tamper held-base:del held-base:tamper refault:after-restore-base refault:after-restore-marked
-  rec:trail held-rec:trail marked:trail io:cat:decisions.jsonl io:cp:decisions.jsonl io:cat:decisions.tail.jsonl io:mv:contract-draft io:final"
+# 픽스처별로 적용 가능한 변조 수가 달라서 다섯 모양에 같은 변조 묶음을 적용한다.
+RESTORE_MUTS="$(parts restore \
+  "none journal:del draft:del base:del held-tail:del held-draft:del rec:trail refault:after-restore-base io:cat:decisions.jsonl" \
+  "state:ledger journal:tamper draft:tamper base:tamper held-tail:tamper held-base:del held-rec:trail refault:after-restore-marked io:cp:decisions.jsonl" \
+  "journal:append draft:new base:new held-draft:tamper held-base:tamper marked:trail io:cat:decisions.tail.jsonl io:mv:contract-draft io:final")"
 if parts_wanted restore 3; then
   CELLS=0; STOPS=0
   for s in draft decisions both nojournal nobase; do [ -d "$FIX/hold-$s" ] || mk_hold "$s"; done
   START="contract_change_restore @HELD"; RECOVER=contract_change_restore_recover; TARGET=target_restore
-  matrix restore "$(parts restore "hold-draft hold-decisions" "hold-both hold-nojournal" "hold-nobase")" "after-restore-record after-restore-journal after-restore-draft after-restore-base after-restore-marked" "$RESTORE_MUTS"
+  matrix restore "hold-draft hold-decisions hold-both hold-nojournal hold-nobase" "after-restore-record after-restore-journal after-restore-draft after-restore-base after-restore-marked" "$RESTORE_MUTS"
   pass "복원: ${CELLS}칸(멈춤 $STOPS) — 마커를 치웠으면 원장·초안·기준 sha 가 보관 전 그대로, 남겼으면 멈춤이고 되돌리면 마친다"
   parts_done restore
 fi

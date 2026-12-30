@@ -35,10 +35,19 @@ copy_ok() { # prompt kind — 생략 안내 줄의 사본이 있고 그 내용�
   [ -f "$path" ] && [ "$(shasum -a 256 < "$path" | cut -c1-12)" = "$sha" ]
 }
 
+# 역할 지시가 생략되는 후속 unit에서도 쓰기 경계와 재사용 확인을 함께 전달한다.
+check_unit_reuse() { # prompt case
+  grep -Fq '[UNIT SCOPE] limits writes' "$1" || fail "$2: 읽기와 쓰기 경계를 구분하지 않음"
+  [ "$(grep -Fxc "$(cat .claude/skills/feature/prompts/role-rules/worker-reuse.md)" "$1")" = 1 ] \
+    || fail "$2: 구현 전 검색과 범위 밖 변경 처리 지시가 정확히 한 번 전달되지 않음"
+  ! grep -Fq 'do not search the whole repository' "$1" || fail "$2: 저장소 검색 금지 지시가 남음"
+}
+
 # ---- W1 ----
 touch "$MOCK_STATE/fail-test-01" "$MOCK_STATE/fail-test-02"
 run; expect_req 01-intake worker NEW "W1"
 p="$(req_get '.prompt_path')"
+check_unit_reuse "$p" W1
 grep -qx '\[PROJECT CONVENTIONS\]' "$p" && grep -q 'CONV-V1 rule' "$p" && grep -qx '\[WORKER SKILL: sk\]' "$p" && grep -q 'SKILL-SENTINEL' "$p" \
   && ! grep -q 'Mandatory constraints restated' "$p" && ! grep -qF '[BLOCKS ALREADY DELIVERED' "$p" || fail "W1: fresh 첫 턴이 규칙 블록 전문이 아님"
 grep -qF 'local implementation expression (you decide)' "$p" && grep -q '^\*\*Reading\.\*\* ' "$p" && grep -q '^You are the implementation worker for this feature' "$p" \
@@ -55,6 +64,7 @@ pass "W1. fresh unit 01 → 규칙 전문, 수용 기록이 실제 Agent·수용
 
 # ---- W2 ----
 p="$(req_get '.prompt_path')"
+check_unit_reuse "$p" W2
 grep -qx '\[CONVENTIONS conventions.md — replaces the version delivered earlier in this session\]' "$p" && grep -q 'CONV-V2 rule' "$p" && ! grep -q 'CONV-V1 rule' "$p" \
   || fail "W2: 바뀐 conventions 가 대체 머리말과 전문으로 오지 않음"
 grep -qxF "$NOTICE" "$p" && copy_ok "$p" CORE_RULES && copy_ok "$p" WORKER_SKILL && ! grep -q 'SKILL-SENTINEL' "$p" \
@@ -75,6 +85,7 @@ pass "W2. 같은 Agent test-fix — 바뀐 conventions 만 대체 머리말로 �
 SIM_SIDE='echo "fix 01" >> src/u01.txt; rm -f conventions.md' sim_agent "$DONE_JSON" || fail "W3: dispatch 실패"
 run; expect_req 02-drop worker RESUME "W3"
 p="$(req_get '.prompt_path')"
+check_unit_reuse "$p" W3
 [ "$(grep -cxF '[WITHDRAWN — CONVENTIONS conventions.md delivered earlier in this session no longer applies]' "$p")" = 1 ] && ! grep -qx '\[PROJECT CONVENTIONS\]' "$p" \
   && grep -qxF "$NOTICE" "$p" && copy_ok "$p" CORE_RULES && copy_ok "$p" WORKER_SKILL || fail "W3: 삭제된 conventions 의 철회 줄·나머지 생략이 아님"
 [ "$(req_get '.pre_state.delivery' | jq -c '[.rules.mode, [.rules.blocks[] | select(.mode == "removed") | [.kind, .mode, .bytes]]]')" = '["omitted",[["CONVENTIONS","removed",null]]]' ] \
@@ -85,9 +96,12 @@ copy_ok "$p" ROLE_RULES && ! grep -q '^\*\*Reading\.\*\* ' "$p" && grep -q '^You
 pass "W3. 새 unit(새 러너 프로세스) — 지운 conventions 는 철회 줄 1회, 나머지는 생략"
 
 # ---- W4 ----
-SIM_SIDE='echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "W4: dispatch 실패"
+jq -e '.units[1].scope.files | index("src/u01.txt")==null' .agent-work/implementation-units.lock.json >/dev/null || fail "W4: 이전 unit 파일에 쓰기 권한이 생김"
+SIM_SIDE='grep -qx "worker 01" src/u01.txt && echo "worker 02" >> src/u02.txt' sim_agent "$DONE_JSON" || fail "W4: dispatch 실패"
 run; expect_req 02-drop test-fix-01 RESUME "W4"
+grep -qx "worker 02" src/u02.txt || fail "W4: 앞 unit을 읽고 현재 unit만 수정하지 못함"
 p="$(req_get '.prompt_path')"
+check_unit_reuse "$p" W4
 ! grep -q 'WITHDRAWN\|replaces the version delivered' "$p" && grep -qxF "$NOTICE" "$p" && [ "$(grep -c '^- \(CORE_RULES\|WORKER_SKILL\) ' "$p")" = 2 ] \
   || fail "W4: 철회 뒤 다음 호출이 생략만이 아님"
 copy_ok "$p" ROLE_RULES && ! grep -q '^Fix the cause of the failure' "$p" && grep -q '^\[CHECK PLAN\] Same check plan already delivered' "$p" \

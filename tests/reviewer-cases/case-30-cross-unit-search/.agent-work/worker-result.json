@@ -1,0 +1,10 @@
+{
+  "status": "DONE",
+  "undecided": [],
+  "delegated_choices": [],
+  "tests": [
+    {"name": "seek", "result": "PASS"},
+    {"name": "window", "result": "PASS"}
+  ],
+  "context_updates": {"upsert": [], "remove": []}
+}

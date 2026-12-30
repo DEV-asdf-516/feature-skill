@@ -317,16 +317,19 @@ run; cp "$TMP/worker-unit.md.orig" "$N_PROMPT"
   || fail "N-재평가-계약: 계약 변경으로 멈추지 않음 (rc $RC, $(reason))"
 n_untouched "N-재평가-계약"
 pass "N-재평가-계약. 세션 계약 변경 + 교체 조건 충족 → 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음"
-# 고정 역할 지시(prompts/role-rules/)도 세션 계약이다 — 역할 지시 파일만 바뀌어도 같은 사유로 멈춘다
-n_recheck_setup "N-재평가-역할지시"
-n_snapshot
-N_ROLE="$TMP/repo/.claude/skills/feature/prompts/role-rules/worker-unit-fix.md"; cp "$N_ROLE" "$TMP/role-unit-fix.md.orig"
-printf '\n(changed role rules)\n' >> "$N_ROLE"
-run; cp "$TMP/role-unit-fix.md.orig" "$N_ROLE"
-[ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && grep -qF '워커 규칙·프롬프트 계약 지문' "$TMP/run.log" \
-  || fail "N-재평가-역할지시: 역할 지시 변경으로 멈추지 않음 (rc $RC, $(reason))"
-n_untouched "N-재평가-역할지시"
-pass "N-재평가-역할지시. 역할 지시 파일 변경 → 세션 계약 지문이 바뀌어 WORKER_SESSION_MISMATCH"
+# 공통 재사용 지시와 턴별 역할 지시 모두 워커 세션 계약에 속한다.
+for n_role in worker-unit-fix.md worker-reuse.md; do
+  n_recheck_setup "N-재평가-$n_role"
+  n_snapshot
+  N_ROLE="$TMP/repo/.claude/skills/feature/prompts/role-rules/$n_role"
+  cp "$N_ROLE" "$TMP/$n_role.orig"
+  printf '\n(changed role rules)\n' >> "$N_ROLE"
+  run; cp "$TMP/$n_role.orig" "$N_ROLE"
+  [ "$RC" = 2 ] && [ "$(reason)" = WORKER_SESSION_MISMATCH ] && grep -qF '워커 규칙·프롬프트 계약 지문' "$TMP/run.log" \
+    || fail "N-재평가-$n_role: 지시 변경으로 멈추지 않음 (rc $RC, $(reason))"
+  n_untouched "N-재평가-$n_role"
+done
+pass "N-재평가-역할지시. 공통 또는 턴별 지시 변경 → 세션 계약 지문이 바뀌어 WORKER_SESSION_MISMATCH"
 
 # (경계 재평가 — 원장 상세 불일치) 부모 세션은 같고 원장의 project_root·agent 정의 해시·형식 버전 중 하나가 현재 전제와 다름 + 교체 조건 충족
 # → 요청 발행과 같은 원장 검사로 교체 전에 WORKER_SESSION_MISMATCH, 원장·저널 불변·새 요청 없음

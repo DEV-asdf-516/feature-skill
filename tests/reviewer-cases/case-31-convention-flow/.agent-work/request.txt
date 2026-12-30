@@ -1,0 +1,1 @@
+Show the report title and miss count, or Unavailable if the title is missing.

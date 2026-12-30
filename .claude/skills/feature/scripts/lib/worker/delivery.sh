@@ -80,7 +80,7 @@ worker_prepare_delivery() {
   done
   rule_blocks="$(jq -c --argjson s "$rule_shas" '[to_entries[] | .value + {sha:$s[.key]}]' <<< "$rule_texts")" || env_error "워커 규칙 블록 구성 실패"
   # 고정 역할 지시(prompts/role-rules/<템플릿 이름>) — 템플릿과 같은 변수 목록으로 렌더링한 블록(kind ROLE_RULES, key = 템플릿 이름)
-  local prompt_vars='${WORKER_RULES} ${REFERENCE_CODE} ${ROLE_RULES} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN} ${RECOVERY_LATER_CHANGES}'
+  local prompt_vars='${WORKER_RULES} ${REFERENCE_CODE} ${ROLE_RULES} ${REUSE_RULES} ${WORK_DIR} ${TEST_CMD} ${TEST_LOG} ${UNIT_CONTRACT} ${UNIT_SCOPE} ${FEATURE_CONTRACT} ${UNIT_ID} ${IMPL_CONTEXT} ${REVIEW_FILE} ${GAP_CONTEXT} ${UNIT_TURN} ${CHANGED_CONTRACT} ${CHECK_PLAN} ${RECOVERY_LATER_CHANGES}'
   local role_text role_block role_rules role_mode
   role_text="$(WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" render_prompt "$SKILL_DIR/prompts/role-rules/$prompt_file" "$prompt_vars")" \
     || env_error "워커 고정 역할 지시 렌더링 실패: $SKILL_DIR/prompts/role-rules/$prompt_file"

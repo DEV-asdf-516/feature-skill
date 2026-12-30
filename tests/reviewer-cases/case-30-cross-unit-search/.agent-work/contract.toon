@@ -1,0 +1,93 @@
+schema_version: 2
+feature_id: reviewer-case
+stage: IMPL
+request:
+  sources[1]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,Expose a timeline seek index and speed up closed cue windows. Both lookups must be logarithmic.
+  requirements[1]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Provide seek and closed window indexes for sorted cue times in logarithmic time.
+      source_refs[1]: SRC-001
+  amendments: []
+design:
+  contracts[1]:
+    - id: DES-001
+      kind: API
+      requirement_refs[1]: REQ-001
+      statement: On dense sorted arrays of finite timestamps, seek skips strictly earlier cues and a closed window includes ties at both ends. A missing successor has index length.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[2]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: Seek to a repeated time or beyond the last cue.
+      observable: Return the first equal index or the length.
+    - id: AC-002
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: Select a window whose endpoints are the same repeated time.
+      observable: Include every matching cue and no others.
+implementation:
+  points[2]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,operation,purpose}:
+        EXACT_FILE,src/timeline.mjs,CREATE,Expose seek to timeline consumers.
+      symbols[1]{path,name,action}:
+        src/timeline.mjs,firstAtOrAfter,ADD
+      responsibility: The timeline provides a pure seek operation.
+      behavior: Return the number of timestamps strictly before the requested time.
+      evidence: []
+    - id: IMP-002
+      design_refs[1]: DES-001
+      changes[1]{kind,path,operation,purpose}:
+        EXACT_FILE,src/cues.mjs,MODIFY,Speed up closed window selection.
+      symbols[1]{path,name,action}:
+        src/cues.mjs,cueWindow,MODIFY
+      responsibility: The cue selector returns the slice bounds for a closed window.
+      behavior: Return the first included index and the exclusive end index for ordered endpoints.
+      evidence: []
+  tests[2]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: Seek cases in test.mjs.
+      observable_assertion: Ties return the first matching index and an empty array returns zero.
+    - id: TST-002
+      acceptance_refs[1]: AC-002
+      implementation_refs[1]: IMP-002
+      input_fixture: Window cases in test.mjs.
+      observable_assertion: The slice contains all matching cues.
+approach:
+  decisions[1]:
+    - id: DEC-001
+      mode: REQUIRED
+      category: IO_COST
+      implementation_refs[2]: IMP-001,IMP-002
+      contract: Locate the boundaries by binary search without copying or mutating the sorted input.
+      basis_refs[1]: REQ-001
+      evidence: []
+      change_refs[2]{implementation_ref,path}:
+        IMP-001,src/timeline.mjs
+        IMP-002,src/cues.mjs
+units[2]:
+  - id: 01-seek
+    title: Timeline seek
+    goal: Expose the seek index.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[3]: node,test.mjs,seek
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED
+  - id: 02-window
+    title: Closed cue window
+    goal: Locate a closed cue window in logarithmic time.
+    implementation_refs[1]: IMP-002
+    test_refs[1]: TST-002
+    targeted_test:
+      argv[3]: node,test.mjs,window
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

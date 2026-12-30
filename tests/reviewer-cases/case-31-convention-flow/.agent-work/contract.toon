@@ -1,0 +1,68 @@
+schema_version: 2
+feature_id: reviewer-case
+stage: IMPL
+request:
+  sources[1]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"Show the report title and miss count, or Unavailable if the title is missing."
+  requirements[1]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Show the title with the miss count or Unavailable when the title is absent.
+      source_refs[1]: SRC-001
+  amendments: []
+design:
+  contracts[1]:
+    - id: DES-001
+      kind: BEHAVIOR
+      requirement_refs[1]: REQ-001
+      statement: The report summary displays title and total misses. Only an absent title means unavailable.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: Load reports with two misses, no events and no title.
+      observable: Show the title followed by the count in parentheses or Unavailable.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[3]{kind,path,operation,purpose}:
+        EXACT_FILE,src/state.mts,MODIFY,Classify availability and prepare the report summary.
+        EXACT_FILE,src/controller.mts,MODIFY,Handle both report outcomes.
+        EXACT_FILE,src/view.mts,MODIFY,Display the summary.
+      symbols[1]{path,name,action}:
+        src/controller.mts,show,MODIFY
+      responsibility: The report feature converts an immutable response snapshot into one summary string.
+      behavior: Show title and miss count if available. Missing titles produce Unavailable.
+      evidence: []
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: Report responses in test.mjs.
+      observable_assertion: show renders the specified string for each response.
+approach:
+  decisions[1]:
+    - id: DEC-001
+      mode: REQUIRED
+      category: EXTERNAL_BEHAVIOR
+      implementation_refs[1]: IMP-001
+      contract: Include only miss events in the total. A present empty title is valid.
+      basis_refs[1]: DES-001
+      evidence: []
+      change_refs[3]{implementation_ref,path}:
+        IMP-001,src/state.mts
+        IMP-001,src/controller.mts
+        IMP-001,src/view.mts
+units[1]:
+  - id: 01-summary
+    title: Report summary
+    goal: Display a report with misses.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[2]: node,test.mjs
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

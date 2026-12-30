@@ -54,7 +54,11 @@ $feature_contract
       stop_need_user UNIT_CHECKPOINT_CHAIN_STALE "unit $unit_id: 재실행 워커에게 알릴 뒤 unit 의 변경을 봉인된 기록에서 읽을 수 없습니다. 워커를 부르지 않았습니다."
     fi
   fi
-  prompt="$(WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" ROLE_RULES="$role_rules" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
+  # 역할 지시가 앞 턴에 전달됐어도 새 구현마다 확인할 재사용 원칙은 함께 보낸다.
+  local reuse_rules
+  reuse_rules="$(< "$SKILL_DIR/prompts/role-rules/worker-reuse.md")" && [ -n "${reuse_rules//[[:space:]]/}" ] \
+    || env_error "워커 재사용 지시를 읽을 수 없음: $SKILL_DIR/prompts/role-rules/worker-reuse.md"
+  prompt="$(REUSE_RULES="$reuse_rules" WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" ROLE_RULES="$role_rules" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
     UNIT_CONTRACT="$unit_contract" UNIT_SCOPE="$unit_scope_block" FEATURE_CONTRACT="$feature_contract" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
     UNIT_TURN="$unit_turn" CHANGED_CONTRACT="$changed_contract" CHECK_PLAN="$check_plan" RECOVERY_LATER_CHANGES="$later_changes" \
     render_prompt "$SKILL_DIR/prompts/$prompt_file" "$prompt_vars")" \

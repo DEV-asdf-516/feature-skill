@@ -9,7 +9,7 @@
    - IMP마다 정확한 CREATE/MODIFY 경로, 이름이 계약인 심볼·소유 책임·외부 동작·상태 순서·필요한 설정과 테스트를 지정한다. 등록·내보내기·검사 경로와 영향받는 기존 테스트를 확인한다. 파일 삭제는 허용하지 않는다.
    - TST는 관찰 결과로 AUTOMATED AC를 덮는다. 기존 검사와 선택자로 충분하면 재사용한다. 빠진 단언은 기존 사례에 보강하고 새로운 실패 양상이나 명시적 요구에만 별도 사례를 추가한다.
    - DEC는 material 결정과 강제 규칙을 REQUIRED로 명시하고, 구현 표현은 DELEGATED로 남긴다. 실제 근거·변경 경로 연결·공용 책임 재사용·동작 분기를 확인한다. 불확실한 제품 결정은 사용자에게 묻는다.
-   - unit은 기능별로 순서대로 나눈다. IMP와 TST는 각각 한 번만 소유한다. 필요한 의존을 연결하고 해당 동작을 검증할 최소 충분한 targeted_test argv를 고른다. 영향이 불명확하면 검사한다. 검사기·테스트 선택자가 있으면 실행 없는 계획을 확인한다.
+   - unit 분할 전에 worktree에서 같은 규칙을 찾아 소유자를 정한다. 기능별로 나누고 읽기만 하는 경로는 쓰기 범위에서 뺀다. IMP와 TST는 각각 한 번만 소유한다. 필요한 의존을 연결하고 해당 동작을 검증할 최소 충분한 targeted_test argv를 고른다. 영향이 불명확하면 검사한다. 검사기·테스트 선택자가 있으면 실행 없는 계획을 확인한다.
 3. 초안을 준비한 뒤 원래 러너 명령으로 검사를 받는다. 충돌·필수 경로·프로젝트 전제·검증 누락·새 권한 문제는 아래 해당 항목을 먼저 확인한다. 워커 진입 후 범위나 계약을 고치기 전에 러너의 변경 계획과 사용자 승인을 거친다.
 
 
@@ -44,6 +44,8 @@
    - 요구나 규칙에 전체 검증 대상이 명시돼 있으면 구현에서 새로 드러난 대상도 대조한다. 예를 들어 변경 쿼리마다 실행 계획을 요구하면 신규 조회도 해당 범위에 포함되는지 확인해 담당 unit과 검증 방법에 반영한다. 호출 횟수로 실행 계획 측정을 대신하지 않는다.
    - 쓰지 않는 것: private helper 이름·개수, local 변수 이름, local collection 배치, for/stream, 동일 overload 중 하나, 의미 차이 없는 intermediate result type, production pseudocode(material control-flow 가 복잡해 오해를 막을 때만 DEC 의 `control_flow` 로).
 2. **변경 범위 — IMP 의 `changes`.** 이번 피처가 변경·생성하는 **정확한 경로**와 그 경로에 하는 파일 연산 `operation` 을 IMP 마다 적는다. 러너가 워커 진입 때 정본에서 실행 projection `feature-scope.json`(모든 changes 의 합집합)과 `implementation-units.json`(unit 별 scope)을 만들고 `feature-scope.lock.json`·`implementation-units.lock.json` 으로 확정한다 — 두 파일은 작성 대상이 아니다.
+   - **읽기와 쓰기를 구분한다.** 분할 전에 같은 규칙을 쓰는 호출부를 unit 후보 전체에서 대조한다. 함수·상수·유틸을 새로 계획할 때는 이름과 도메인 용어, 값이 쓰이는 맥락으로 worktree 전체를 검색한다. 같은 의미와 변경 이유가 확인되면 기존 소유자를 재사용한다. 이름·값·구현 모양만 같거나 공통화가 의존 방향·비용·오류 처리를 바꾸면 합치지 않는다.
+   - 공유 규칙을 처음 제공하는 IMP에 소유 위치와 실제 바뀌는 파일만 적는다. 소비 unit은 필요하면 공유 규칙의 DES·DEC를 `dependency_refs`로 연결한다. 읽거나 호출하기만 하는 파일은 `changes`에 넣지 않는다. 공용 파일·내보내기·호출부가 함께 바뀌면 해당 경로만 수정할 unit에 배정한다. 집계 책임과 검증한 값을 전달하는 타입도 프로젝트 규칙이 정한 위치에서 수정할 수 있는지 확인한다.
    - `CREATE`: 지금 없는 경로. `NEW_FILE_ROOT` 는 이것만 받는다(`CHANGE_OPERATION_KIND`).
    - `MODIFY`: 지금 있는 파일, 또는 같은 unit·앞 unit 의 `CREATE` 가 만드는 파일. 함수·분기를 없애는 것은 그 파일의 `MODIFY` 이고 symbol 의 `REMOVE` 로 적는다.
    - **바뀌는 동작을 단언하는 기존 테스트도 범위다.** `contract-evidence.json` 의 적중(특히 `in_changes: false`)에서 시작해 바꾸는 symbol·문구·상수·목록·개수를 확인하고, 결과가 달라질 테스트와 고정값 파일을 그 동작을 바꾸는 unit 의 `changes` 에 `MODIFY` 로 적는다. 등록·export·문서 목록처럼 개수를 세는 검사도 같다. 빠지면 워커는 범위 밖 테스트를 고칠 수 없어 `DOC_GAP` 으로 멈추고, 답·범위 확장·재개를 한 번씩 더 거친다.
@@ -82,11 +84,11 @@
    - **단순성 의무.** 계약이 새 production structure(type·record·enum·context·result·helper layer·interface)를 직접 요구하려 할 때는 먼저 묻는다 — 이 구조가 요구사항·책임 경계·상태 모델 때문에 필요한가, 아니면 워커 선택을 제거하기 위해 만든 구조인가? 후자라면 만들지 않는다. `SendOutcome`/`Kind`/`ResultContext`/`private resultOf(...)` 같은 것을 branch 결과를 사전에 타입으로 고정하려고 발명하지 않는다 — 직접 값·기존 타입·local 변수로 충분하면 더 직접적인 쪽을 택한다.
    - **REQUIRED 의 선택 품질.** material 접근법을 REQUIRED 로 확정할 때는 요구와 기존 계약을 만족하는 후보 중 **가장 단순한 통상 해법**을 고른다. 우선순위: 사용자가 지목한 선례가 같은 문제를 푸는 방식(Phase 0 4번 A-2 — 먼저 확인하는 후보이지 복제 의무는 아니다) → 직접 범위의 명백한 precedent → 언어·플랫폼·표준 라이브러리의 표준 기능 → 직접적인 최소 구현. 새 추상화·새 의존성·별도 상태 구조는 앞선 방법보다 요구·기존 계약·필요한 비용 특성을 더 직접적이고 단순하게 만족한다는 구체적 이유가 있을 때만 고르고 그 이유를 `reason` 에 적는다.
    - **재사용 탐색(REUSE / EXTEND / NEW — DEC 의 `reuse`).** **새 responsibility boundary** 를 만드는 결정 — 같은 책임의 repository/service/helper 신설, 기존 공용 converter·query path 와 경쟁하는 새 경로, 공유 abstraction/interface, infrastructure component, 새 cross-domain/shared responsibility
-     — 는 같은 모듈·직접 의존 코드에서 같은 책임의 기존 구현을 먼저 찾고 `choice` 를 `REUSE`(기존 symbol 호출) / `EXTEND`(기존 symbol 에 메서드·분기 추가) / `NEW` 중 하나로 명시한다. `NEW` 에는 `candidates_checked`(확인한 기존 symbol/path)·`closest_candidate`(가장 가까운 기존 후보)·`reason`(REUSE/EXTEND 가 요구를 만족하지 못하는 이유)이 있어야 하며, 없는 NEW 는 수용 검사기와 검증자가 막는다(검증자 `REUSE_DISCOVERY_GAP` — 어느 구현이 나은지는 정하지 않는다).
+     — 는 위 2번에서 찾은 같은 책임의 기존 구현을 대조하고 `choice` 를 `REUSE`(기존 symbol 호출) / `EXTEND`(기존 symbol 에 메서드·분기 추가) / `NEW` 중 하나로 명시한다. `NEW` 에는 `candidates_checked`(확인한 기존 symbol/path)·`closest_candidate`(가장 가까운 기존 후보)·`reason`(REUSE/EXTEND 가 요구를 만족하지 못하는 이유)이 있어야 하며, 없는 NEW 는 수용 검사기와 검증자가 막는다(검증자 `REUSE_DISCOVERY_GAP` — 어느 구현이 나은지는 정하지 않는다).
      요구에서 거의 자명하게 파생되는 feature-local 구조 — 새 DB table 에 대응하는 entity/row model, 새 API 계약에 대응하는 DTO/command, design 이 존재를 확정한 feature-local value carrier, 기존 책임과 경쟁하지 않는 단순 feature-local model
      — 와 같은 클래스 안의 단순 private helper 는 이 근거의 대상이 아니다. 워커는 REUSE/EXTEND 로 정해진 symbol 옆에 병렬 구현을 만들지 못하고(리뷰어 `CONTRACT_VIOLATION`), 명시적 NEW 가 없는 새 standalone 구조물은 `DOC_GAP` 으로 돌려보낸다.
    - **금지 문구(`control_flow.forbidden`).** 금지는 기본적으로 쓰지 않는다. 특정 대안이 요구 불변식이나 선택한 접근법을 깨뜨릴 때만 적고, 그때는 `invariant`(지켜야 할 불변식)와 `allowed_alternative`(허용 대안)를 함께 적는다. 수단 이름만 단독으로 금지하지 않는다(잘못된 형태: "No regex replace". 바람직한 형태: alternative "Replace each token in its own pass", invariant "Scan the input once left to right").
-   - **탐색 범위와 근거.** 기본 범위는 변경 파일 · 같은 모듈 · 직접 의존 코드 · 동일 책임의 인접 symbol · 기존 근거가 가리키는 코드이며, 무제한 repo-wide 탐색이 아니다. 그 범위에서 기존 utility, 책임 배치, 재사용 경로, 상태 처리 invariant, 같은 유형의 호출부, 그리고 변경 대상 symbol 의 직접 호출부·피호출부(Phase 0 4번 C)를 확인해 implementation·approach 절에 반영한다. 저장소는 **오케스트레이터가 material contract 를 작성하기 위한 근거**다.
+   - **탐색 범위와 근거.** 변경 파일·같은 모듈·직접 의존 코드·명시된 공용 위치·위 2번의 검색 결과에서 관련 코드만 연다. 여기서 기존 utility, 책임 배치, 재사용 경로, 상태 처리 invariant, 같은 유형의 호출부, 그리고 변경 대상 symbol 의 직접 호출부·피호출부(Phase 0 4번 C)를 확인해 implementation·approach 절에 반영한다. 저장소는 **오케스트레이터가 material contract 를 작성하기 위한 근거**다.
    - **reference code.** 따라야 할 precedent 는 그 DEC 의 `evidence` 로 **줄 범위**를 인용한다. 러너가 그 범위만 워커 프롬프트에 `[REFERENCE CODE]`로 직접 붙인다 — unit 호출은 그 unit closure 의 DEC evidence 만(unit 없는 호출·리뷰어는 모든 DEC), 겹치는 범위는 한 블록으로 합쳐지며, 참조당 100줄·블록 8개를 넘는 부분과 없는 파일은 표시되고(8개를 넘으면 그 unit 의 변경 경로와 이번 실패가 가리키는 파일의 블록이 먼저고, 그다음이 `contract-evidence.json` 에서 그 unit 의 경로·이름에 걸린 파일 중 지금도 그 경로·이름이 글자 그대로 있는 파일이다 — 근거를 만든 뒤 새로 언급한 파일은 이 차례에 들지 않는다) 원문 전체는 `.agent-work/reference-code/` 보관 파일에 있다.
      reference 가 고정하는 것은 책임 배치·재사용 symbol·material control-flow·상태 처리 invariant·project-specific API idiom 중 의미 있는 부분이다. incidental expression(local 이름·helper 개수·줄 구조·같은 의미의 overload·private extraction 여부)은 자동으로 contract 가 되지 않는다
      — 정확히 복제해야 하는 이유가 user decision·project convention·material contract 에 있으면 DEC 가 그 이유를 명시한다.

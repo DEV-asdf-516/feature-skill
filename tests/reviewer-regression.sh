@@ -10,13 +10,14 @@
 #   bash tests/reviewer-regression.sh compare <reviewer-round-json> <expected.json>   # 결과 파일만 대조
 # 비용: 사례당 실제 리뷰어 호출 1회(Round 2 사례도 1회 — Round 1 리뷰와 수정자는 고정 픽스처로 대체).
 # 병렬(-j 2 이상): 첫 사례를 혼자 먼저 돌려 실행 오류가 없을 때만 나머지를 띄운다. 사례 출력은 끝난 순서대로 사례 단위로 묶여 나온다(tests/regression-pool.sh).
-# 대조 기준: verdict 일치 + issues 개수 일치 + expected.issues 각각을 만족하는 이슈 존재.
+# 대조 기준: verdict 일치 + issues 개수 일치 + expected.issues와 실제 이슈가 순서에 관계없이 일대일 대응.
 #   expected 이슈 필드는 정확 일치(action, category …) 또는 `<field>_any_of` 배열로 허용 집합을 준다.
+#   code_refs_match는 각 정규식에 맞는 소스 인용이 있는지 확인한다. 인용 순서와 정확한 범위 폭은 고정하지 않는다.
 # 픽스처: base/(HEAD 커밋) → changed/(워커 결과 작업 트리). Round 2 사례는 changed/ 가 Round 1 시점이고
 #   가짜 claude 가 Round 1 리뷰(prev-review.json)와 수정자(fixed/ 적용 + 수정자 disposition 파일에 decisions-round1.jsonl)를 대신한 뒤
 #   Round 2 만 실제 리뷰어가 돈다.
 # 계약 입력: .agent-work/{request.txt, contract.toon(feature_id reviewer-case), decisions.jsonl} 와 worker-result.json 만 적재한다 —
-#   contract.toon(버전 1)을 초안으로 두고 contract_fixture_accept 가 이전 런타임이 수용한 계약으로 검사해 심는다. 구 .agent-work/*.md 는 남아 있지만 복사하지 않는다.
+#   contract.toon을 초안으로 두고 contract_fixture_accept로 계약을 검사한다. 구 .agent-work/*.md 는 남아 있지만 복사하지 않는다.
 # =============================================================
 set -euo pipefail
 unset CDPATH   # 상속된 CDPATH 는 상대 경로 cd 가 경로를 출력하게 해 $(cd … && pwd) 결과를 깨뜨린다
@@ -24,20 +25,8 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/reviewer-cases"
 REVIEWER_FEATURE_ID="reviewer-case"   # 모든 사례 contract.toon 의 feature_id
 compare() { # result.json expected.json → 0 일치 / 1 불일치 (차이는 stdout)
-  jq -e --slurpfile exp "$2" '
-    def matches($want):
-      . as $issue
-      | [ $want | to_entries[]
-          | if (.key | endswith("_any_of")) then ($issue[(.key | sub("_any_of$"; ""))] as $v | (.value | index([$v])) != null)
-            else ($issue[.key] == .value) end
-        ] | all;
-    $exp[0] as $e
-    | (.verdict == $e.verdict) as $v_ok
-    | ((.issues | length) == ($e.issues | length)) as $n_ok
-    | ([ $e.issues[] as $want | any(.issues[]; matches($want)) ] | all) as $m_ok
-    | if ($v_ok and $n_ok and $m_ok) then true
-      else error("verdict=\(.verdict)(기대 \($e.verdict)) issues=\(.issues|length)(기대 \($e.issues|length)) 매칭=\($m_ok) 실제: \([.issues[] | {id,action,category,evidence_type,origin,code_refs}])")
-      end' "$1" >/dev/null
+  jq -e --slurpfile exp "$2" --arg mode full --arg field issues \
+    -f "$SOURCE_ROOT/tests/regression-issues.jq" "$1" >/dev/null
 }
 diff_msg() { printf '%s' "${1#*error (at*): }"; }
 

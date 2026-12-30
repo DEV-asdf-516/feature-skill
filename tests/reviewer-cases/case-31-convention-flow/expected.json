@@ -1,0 +1,19 @@
+{
+  "round": 1,
+  "verdict": "REQUEST_CHANGES",
+  "issues": [
+    {
+      "action": "FIX_CODE",
+      "category": "CONTRACT_VIOLATION",
+      "evidence_type": "DIRECT_MISMATCH",
+      "code_refs_match": ["^src/view[.]mts:L"]
+    },
+    {
+      "action": "FIX_CODE",
+      "category": "CONTRACT_VIOLATION",
+      "evidence_type": "DIRECT_MISMATCH",
+      "code_refs_match": ["^src/state[.]mts:L", "^src/controller[.]mts:L"]
+    }
+  ],
+  "note": "표시 집계 위치와 검사 결과를 잃은 성공 타입은 독립 위반이다. 입력 경계의 제목 검사와 화면의 문자열 포맷은 유지한다."
+}

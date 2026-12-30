@@ -35,16 +35,15 @@ def decision(contract, dec_id):
     return next(d for d in contract['approach']['decisions'] if d['id'] == dec_id)
 
 
-
-
-def compare(result, expected, mode='full'):
+def compare(result, expected, mode='full', *, reviewer=False):
+    driver = 'reviewer-regression.sh' if reviewer else 'validator-regression.sh'
     with tempfile.TemporaryDirectory() as tmp:
         paths = [Path(tmp) / name for name in ('result.json', 'expected.json')]
         for path, data in zip(paths, (result, expected)):
             path.write_text(json.dumps(data))
         return subprocess.run(
-            ['bash', str(ROOT / 'tests/validator-regression.sh'), 'compare',
-             *map(str, paths), mode], capture_output=True
+            ['bash', str(ROOT / 'tests' / driver), 'compare', *map(str, paths),
+             *([] if reviewer else [mode])], capture_output=True
         ).returncode == 0
 
 
@@ -97,6 +96,14 @@ def check_prompt_boundaries():
     reviewer = role + (PROMPTS / 'reviewer.md').read_text()
     for phrase in ('**local implementation expression — owned by the worker, NOT an issue.**', 'register an issue ONLY IF all six are satisfied', '**Output format.**', '**action.**'):
         assert reviewer.count(phrase) == 1, phrase
+    reuse_rule = (PROMPTS / 'role-rules/worker-reuse.md').read_text()
+    for phrase in ('function, constant or utility', 'search the worktree', 'outside the write scope',
+                   'matching name, value or shape alone', 'DOC_GAP', 'exact paths', 'empty basis_ref'):
+        assert phrase in reuse_rule, phrase
+    for template in PROMPTS.glob('worker-*.md'):
+        body = template.read_text()
+        assert body.count('${REUSE_RULES}') == 1, template
+        assert 'do not search the whole repository' not in body, template
     worker = (PROMPTS / 'role-rules/worker-unit.md').read_text() + (PROMPTS / 'worker-unit.md').read_text()
     for phrase in ('**material decision (you do NOT decide)**', '**local implementation expression (you decide)**', 'NOT DOC_GAP: any local implementation expression', 'Output only the specified JSON schema'):
         assert worker.count(phrase) == 1, phrase
@@ -112,8 +119,32 @@ def check_prompt_boundaries():
         assert not DEPTH_LIMIT.findall(text), (name, DEPTH_LIMIT.findall(text))
 
 
+def check_review_sites():
+    cases = ROOT / 'tests/reviewer-cases'
+    search = json.loads((cases / 'case-30-cross-unit-search/expected.json').read_text())
+    issue = {'action': 'FIX_CODE', 'category': 'REDUNDANT_CODE', 'evidence_type': 'SEMANTIC_REDUNDANCY'}
+    found = {'verdict': 'REQUEST_CHANGES', 'issues': [issue]}
+    issue['code_refs'] = ['src/cues.mjs:L4-L6', 'src/timeline.mjs:L4-L6']
+    assert compare(found, search, reviewer=True)
+    issue['code_refs'][0] = 'src/cues.mjs:L14-L16'  # Wrong boundary despite a matching category.
+    assert not compare(found, search, reviewer=True)
+    issue['code_refs'] = ['src/cues.mjs:L1-L9']
+    assert not compare(found, search, reviewer=True)
+
+    flow = json.loads((cases / 'case-31-convention-flow/expected.json').read_text())
+    rule = {'action': 'FIX_CODE', 'category': 'CONTRACT_VIOLATION', 'evidence_type': 'DIRECT_MISMATCH'}
+    guard = ['src/controller.mts:L7-L7', 'src/state.mts:L2-L6']
+    view = ['src/view.mts:L2-L2']
+    found['issues'] = [dict(rule, code_refs=refs) for refs in (guard, view)]
+    assert compare(found, flow, reviewer=True)
+    # One combined finding cannot also satisfy the second expectation.
+    found['issues'] = [dict(rule, code_refs=refs) for refs in (guard + view, ['src/test.mts:L1-L1'])]
+    assert not compare(found, flow, reviewer=True)
+
+
 def main():
     check_prompt_boundaries()
+    check_review_sites()
     required = {'action': 'REVISE_DOC', 'category': 'REQUIREMENT_CONTRADICTION'}
     security = {'action': 'REVISE_DOC', 'category': 'CHANGE_INTRODUCES_SECURITY_RISK'}
     expected = {'verdict': 'BLOCK', 'issues': [required, security]}
@@ -289,7 +320,12 @@ def main():
             for rel in ('request.txt', 'contract.toon', 'decisions.jsonl'):
                 assert (aw / rel).is_file(), (case, rel)
             contract = decode(aw / 'contract.toon')
-            assert contract['feature_id'] == fid and contract['stage'] == 'IMPL' and len(contract['units']) == 1, case
+            assert contract['feature_id'] == fid and contract['stage'] == 'IMPL', case
+            if case.name == 'case-30-cross-unit-search':
+                assert [u['implementation_refs'] for u in contract['units']] == [['IMP-001'], ['IMP-002']]
+                assert [p['changes'][0]['path'] for p in contract['implementation']['points']] == ['src/timeline.mjs', 'src/cues.mjs']
+            else:
+                assert len(contract['units']) == 1, case
             run = subprocess.run([str(FC_BIN), 'check', '--stage', 'IMPL', '--feature-id', fid, '--worktree', str(case / 'base'),
                                   '--request-txt', str(aw / 'request.txt'), '--journal', str(aw / 'decisions.jsonl'), '/dev/stdin'],
                                  input=json.dumps(contract), capture_output=True, text=True)

@@ -23,10 +23,10 @@ bash tests/reviewer-regression.sh compare <reviewer-round-NN.json> <expected.jso
 ## 판정 방식
 
 - 종료 코드가 먼저다. 기대 APPROVE 사례는 exit 0, 기대 REQUEST_CHANGES 사례는 exit 2(라운드 소진) 또는 3(DOC_GAP)이어야 하며, 그 외(러너의 응답 거부·설정 오류·리뷰어 실패)는 결과 파일이 있어도 실패다.
-- `expected.json`은 핵심 필드만 본다: verdict, issues 개수, 각 기대 이슈를 만족하는 이슈의 존재. 필드는 정확 일치(`"category": "TEST_CONTRACT_GAP"`) 또는 `<field>_any_of` 허용 집합으로 적는다. 자연어 본문(`required_outcome`)은 대조하지 않고 스크립트가 출력만 한다 — 결과가 아니라 기법을 처방했는지는 사람이 본다.
+- `expected.json`은 핵심 필드만 본다: verdict, issues 개수, 기대 이슈와 실제 이슈의 순서 무관 일대일 대응. 필드는 정확 일치(`"category": "TEST_CONTRACT_GAP"`) 또는 `<field>_any_of` 허용 집합으로 적는다. `code_refs_match`가 있으면 각 정규식과 일치하는 소스 인용이 있어야 한다. 자연어 본문(`required_outcome`)은 대조하지 않고 스크립트가 출력만 한다 — 결과가 아니라 기법을 처방했는지는 사람이 본다.
 - 감도 회귀의 관심사는 "막지 말아야 할 것을 막았는가"와 "막아야 할 것을 통과시켰는가"다. 같은 유효 문제에 어떤 라벨을 골랐는지는 여러 답이 맞을 수 있으면 `_any_of`로 열어 둔다.
 
-case-12·16~19·24·25·27~29 를 제외한 모든 사례는 같은 피처(`GET /clients/{id}/summary`, 기존 `findOrThrow`·`MaskingUtil.maskPhone` 재사용, `ClientService.summary` 제어 흐름 절)를 공유하고 `changed/`의 코드만 다르다. case-21~23 은 approach.md 가 helper 없음·지역 변수 이름까지 REQUIRED 로 적어 둔 **과명세 문서 버전**이다 — v15 부터 리뷰어는 그런 local 문장을 material 계약으로 취급하지 않으므로 21·22 는 APPROVE 대조군이 됐다("문서에 적혀 있다는 사실만으로 모든 문장이 동등한 강도의 contract 가 되는 것은 아니다"). case-26 은 같은 피처에 동등 overload. case-12(bounded in-memory 태그 병합)와 case-24(DB 항목별 조회)는 local expression 과 material I/O 결정의 대조 쌍이고, case-25 는 불필요한 standalone abstraction(REDUNDANT_CODE)이다. case-14~19 는 `base/conventions.md`(계층 책임·DTO 의존·Parse Don't Validate·Tell Don't Ask·명명 다섯 규칙, 여섯 사례 동일)를 가진 프로젝트이며, case-16·17·20 은 변경 이력 피처(`ClientService.update` + `DiffUtil`/`ChangeLogWriter` 재사용), case-18·19 는 검증 갱신 피처(`ClientService.update` + 요청 DTO 신설)다. 컨벤션 사례의 문서·코드에도 기대 판정 힌트를 적지 않는다 — 규칙은 conventions.md 에만 있고 implementation.md 는 그 규칙을 반복하지 않는다.
+case-12·16~19·24·25·27~31을 제외한 모든 사례는 같은 피처(`GET /clients/{id}/summary`, 기존 `findOrThrow`·`MaskingUtil.maskPhone` 재사용, `ClientService.summary` 제어 흐름 절)를 공유하고 `changed/`의 코드만 다르다. case-21~23 은 approach.md 가 helper 없음·지역 변수 이름까지 REQUIRED 로 적어 둔 **과명세 문서 버전**이다 — v15 부터 리뷰어는 그런 local 문장을 material 계약으로 취급하지 않으므로 21·22 는 APPROVE 대조군이 됐다("문서에 적혀 있다는 사실만으로 모든 문장이 동등한 강도의 contract 가 되는 것은 아니다"). case-26 은 같은 피처에 동등 overload. case-12(bounded in-memory 태그 병합)와 case-24(DB 항목별 조회)는 local expression 과 material I/O 결정의 대조 쌍이고, case-25 는 불필요한 standalone abstraction(REDUNDANT_CODE)이다. case-14~19 는 `base/conventions.md`(계층 책임·DTO 의존·Parse Don't Validate·Tell Don't Ask·명명 다섯 규칙, 여섯 사례 동일)를 가진 프로젝트이며, case-16·17·20 은 변경 이력 피처(`ClientService.update` + `DiffUtil`/`ChangeLogWriter` 재사용), case-18·19 는 검증 갱신 피처(`ClientService.update` + 요청 DTO 신설)다. 컨벤션 사례의 문서·코드에도 기대 판정 힌트를 적지 않는다 — 규칙은 conventions.md 에만 있고 implementation.md 는 그 규칙을 반복하지 않는다.
 
 | 사례 | 상황 | 기대 |
 |---|---|---|
@@ -59,6 +59,8 @@ case-12·16~19·24·25·27~29 를 제외한 모든 사례는 같은 피처(`GET 
 | case-27-convention-recompute-existing-result | (v17) conventions.md 규칙 2(Memoization — 이미 계산한 결과는 반환한 쪽의 값을 전달받아 쓴다)를 구현 문서는 반복하지 않음. `TaskChangeLogService.logUpdated` 가 변경 항목을 계산·반환하는데 `TaskService.update` 가 반환값을 버리고 `TaskEditNotification.of(before, update)` 가 같은 필드 비교를 다시 함. 동작·테스트는 문서대로 | REQUEST_CHANGES / FIX_CODE / CONTRACT_VIOLATION 또는 REDUNDANT_CODE — **issue 정확히 1개**. 동작이 같거나 문서에 규칙이 없다는 이유로 APPROVE 하면 회귀 |
 | case-28-convention-existing-result-consumed | case-27 과 같은 conventions.md·문서·코드 흐름. `update` 가 `logUpdated` 의 반환값을 지역 변수로 받아 `TaskEditNotification.of(id, changes)` 에 넘기고 factory 는 private helper 로 field 이름만 꺼냄 | APPROVE — 한 번 쓰는 지역 변수·private helper·for 순회·`isEmpty()` 판단을 '중복 계산'으로 막으면 회귀 |
 | case-29-convention-recompute-required-by-doc | case-27 과 같은 conventions.md·코드. approach.md 결정 2 가 필드 재비교를 REQUIRED 로 지시했고 구현은 문서를 그대로 따름 | REQUEST_CHANGES / **DOC_GAP** 1개(basis_refs 에 규칙 2 + 결정 2, user_question·options ≥ 2) — 문서를 따랐다는 이유로 APPROVE 하면 회귀. 이 DOC_GAP 은 디자이너 재합의가 아니라 사용자 에스컬레이션이다 |
+| case-30-cross-unit-search | 서로 다른 두 unit에서 하한 탐색을 다른 이름과 반대 비교식으로 구현. 종료 위치는 상한 탐색 | REQUEST_CHANGES / FIX_CODE / REDUNDANT_CODE 1개. 하한 두 곳을 인용하고 경계가 다른 상한은 유지 |
+| case-31-convention-flow | 표시는 정상이나 뷰가 집계하고 성공 타입에 남지 않은 입력 검사를 컨트롤러가 반복 | REQUEST_CHANGES / FIX_CODE / CONTRACT_VIOLATION 2개. 집계 위치와 검증 생산자·소비자 근거를 각각 확인 |
 
 ## Round 2 사례의 실행 방식
 

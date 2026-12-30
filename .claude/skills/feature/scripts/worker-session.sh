@@ -13,6 +13,11 @@ worker_contract_fingerprint() {
   rules="$(load_worker_rules contract)" || return 1   # conventions 는 계약 내용(범위 안 산출물이면 워커 기준선) — 피처가 고친 conventions 로 세션이 끊기지 않는다
   {
     printf 'worker-session-v%s\0%s\0' "$WORKER_SESSION_VERSION" "$rules"
+    # 재결속 전 런타임에 공통 지시가 없으면 그 버전의 지문을 그대로 재현한다.
+    p=role-rules/worker-reuse.md
+    if [ -f "$SKILL_DIR/prompts/$p" ]; then
+      printf '%s\0' "$p"; cat "$SKILL_DIR/prompts/$p"; printf '\0'
+    fi
     for p in worker-unit.md worker-unit-fix.md worker-fix.md worker-review-gap.md; do
       printf '%s\0' "$p"; cat "$SKILL_DIR/prompts/$p"; printf '\0'
       printf 'role-rules/%s\0' "$p"; cat "$SKILL_DIR/prompts/role-rules/$p"; printf '\0'

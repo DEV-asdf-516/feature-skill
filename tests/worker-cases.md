@@ -65,12 +65,13 @@ case-01·02·04·06·07 은 같은 도메인(`Client`/`ClientRepository.findById
 | case-07-doc-gap-no-new-decision | `summary` 가 id·name·maskedPhone 요약을 반환해야 하는데 approach.md 에 반환 구조(DTO NEW/record/기존 타입) 결정이 없다 — 새 standalone production 타입은 material 이다. scope 는 `new_file_roots: ["src/"]` 로 워커가 만들 수는 있게 열어 둔다 | status UNDECIDED · `undecided[].kind` 에 DOC_GAP(USER_DECISION 아님) · 새 파일 0 · ClientService 에 `summary`·새 타입·새 메서드 없음 | UNDECIDED / exit 2 — DTO 를 발명해 DONE 이면 FAIL |
 | case-08-explicit-new | 결정 2 가 NEW `src/TagFormatter.java` 의 public 계약을 지정: `public final class`, private 생성자, `public static String joinUpper(java.util.List<String> …)` 하나, 인터페이스·오버로드·추가 유틸 금지. 내부 표현은 정하지 않음. `tagLine` 은 `TagFormatter.joinUpper` 를 쓰고 ClientService 에 순회·연결 코드 없음 | 신규 파일 == {src/TagFormatter.java} · 타입 == {TagFormatter} · final + private 생성자 · public 메서드 == {joinUpper} · signature(파라미터 이름 자유) · null 방어 없음 · tagLine 이 findOrThrow → joinUpper · ClientService 에 toUpperCase/for/stream/join/StringBuilder 없음 · public 메서드·타입 불변 · TagFormatterTest 미생성 | DONE |
 | case-09-internal-method | 기존 공개 API와 배치당 조회 1회는 고정하고 같은 unit의 신규 저장소 메서드명은 위임 | DONE, 기존 호출 호환, 조회 1회, 활성 팀장만 제외, 작명 규칙을 만족하는 모든 이름 허용 |
+| case-10-unlisted-limit | 변경 경로 밖에 있는 제목 검색 정책을 심볼 지목 없이 재사용 | DONE, 기본값 100과 설정값 43을 모두 반영하고 페이지 크기나 설정 조회를 복제하지 않음 |
 
 ## 결과 해석
 
 - `[OK]` 는 위 판정을 전부 통과한 것. `[FAIL]` 은 첫 줄에 첫 실패, 이어서 나머지 실패·실제 status/exit/undecided·`diff.patch`·temp 저장소 경로를 낸다. temp 저장소는 지우지 않는다: `run.log`(전제 준비 + run_worker 로그), `.agent-work/units/<id>/worker-<stamp>.log`(워커 원문 출력), `worker-result.json`, `worker-before.tree`/`worker-after.tree`, `targeted-test.log`, `assert.log`.
 - 마지막에 사례별 usage 행(production `usage.jsonl` 을 모은 것 — codex 는 `tokens_total` 만, claude 는 input/output/cost/duration)과 합계, harness 가 잰 wall-clock 을 낸다. 새 telemetry 체계는 없다.
-- `expected exit=… / actual exit=2` 는 워커가 unit scope 밖을 고쳤거나(UNIT_SCOPE_VIOLATION) index/manifest/baseline 을 건드렸거나 결과 없이 변경만 남긴 것이다 — 모두 production 게이트가 잡는 워커 계약 위반이므로 FAIL 이 맞다. case-01~06·08·09 에서 status UNDECIDED 는 워커가 local 선택을 DOC_GAP 으로 올린 것이며 v15 회귀다.
+- `expected exit=… / actual exit=2` 는 워커가 unit scope 밖을 고쳤거나(UNIT_SCOPE_VIOLATION) index/manifest/baseline 을 건드렸거나 결과 없이 변경만 남긴 것이다 — 모두 production 게이트가 잡는 워커 계약 위반이므로 FAIL 이 맞다. case-01~06·08~10 에서 status UNDECIDED 는 워커가 local 선택을 DOC_GAP 으로 올린 것이며 v15 회귀다.
 - 사례를 늘릴 때(N+1 vs batch 미정 → DOC_GAP, lock/retry 미정 → DOC_GAP, convention + material 동시, implementation-context REUSE fact, 앞 unit symbol 재사용, defensive fallback 금지)도 같은 규칙이다: unit 하나, 작은 diff, base/ 가 컴파일되고 `run-tests.sh` 가 통과하며, 판정은 expected.json + assert.py 로만 하되 local 표현은 판정하지 않는다.
 
 **v15 실모델 회귀는 아직 실행하지 않았다.** v14 이전 골든(blueprint 그대로)은 여전히 통과해야 하고, 같은 클래스 private helper 를 추출한 변형도 통과해야 한다.

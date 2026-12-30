@@ -19,7 +19,7 @@
 
 그래서 합의 문서는 코드 diff 를 사전에 고정하지 않고 material implementation contract 를 고정한다. 판정 문장: 두 구현이 request/design/conventions 를 모두 만족하고 외부 동작, 책임 배치, 재사용 경로, 상태 의미, 안전성, 의미 있는 비용 특성이 동일하다면, 서로 다른 diff 가 나온다는 사실만으로 문서 공백이 아니다(검증자 `CODE_SPEC_GAP` 은 material 구현 계약 하나가 열린 경우만).
 
-워커는 그 계약 안에서 저장소 관례에 맞는 가장 단순한 local 표현을 선택하되 새 responsibility/abstraction(standalone class, interface, repository, service, converter, shared helper, state/result/context 타입)을 임의로 만들지 않는다. material decision 이 비어 있을 때만 `DOC_GAP` 을 낸다. 리뷰어는 material 계약·명시 convention 위반을 동작이 같아도 `CONTRACT_VIOLATION` 으로, 단순 직접 구현으로 대체 가능한 새 standalone abstraction 을 `REDUNDANT_CODE` 로 잡는다. local 표현 차이는 문서에 적혀 있더라도 issue 로 만들지 않는다.
+워커는 그 계약 안에서 저장소 관례에 맞는 가장 단순한 local 표현을 선택하되 새 responsibility/abstraction(standalone class, interface, repository, service, converter, shared helper, state/result/context 타입)을 임의로 만들지 않는다. 공유 규칙을 찾는 읽기 범위와 그 규칙을 바꿀 수 있는 쓰기 범위는 독립적이다. 필수 결정이나 수정 경로가 빠지면 중복 구현으로 우회하지 않고 `DOC_GAP`으로 조정을 요청한다. 리뷰어는 material 계약·명시 convention 위반을 동작이 같아도 `CONTRACT_VIOLATION` 으로, 안전하게 제거할 수 있는 중복 구현이나 불필요한 새 standalone abstraction을 `REDUNDANT_CODE`로 잡는다. local 표현 차이는 문서에 적혀 있더라도 issue 로 만들지 않는다.
 
 성공 기준은 "같은 문서 → 같은 제품/아키텍처/material contract → 각 워커가 저장소 관례 안에서 단순한 local 표현을 선택" 이다. "같은 문서 → 같은 AST" 는 기준으로 삼지 않는다. 모델별 profile·capability score 는 없다.
 

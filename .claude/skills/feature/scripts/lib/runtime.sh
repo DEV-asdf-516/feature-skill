@@ -56,7 +56,8 @@ VALIDATOR_CONTRACT_VERSION=28
 #     러너가 실재를 검사한다(refs --stage review). 수정자 판정은 decisions.md 가 아니라 라운드별 disposition 파일(fixer-dispositions-round-NN.jsonl)이다.
 # 22: 리뷰어 읽기 범위도 같은 목적 기준으로 바꿨다(입장 조건은 그대로). [REFERENCE CODE] 블록이 상한을 넘으면 리뷰 diff 가 바꾼 파일과 직전 리뷰 issue 가 가리킨 파일의 블록에 본문 자리를 먼저 준다.
 # 23: 내부 메서드의 동등한 표현과 계약상 이름·작명 규칙 위반을 구분한다.
-REVIEWER_CONTRACT_VERSION=23
+# 24: 첫 전체 리뷰에서 unit 경계를 넘어 같은 규칙의 중복, 집계 책임, 검증 결과의 전달을 대조한다.
+REVIEWER_CONTRACT_VERSION=24
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을

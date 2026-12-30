@@ -1,0 +1,1 @@
+Expose a timeline seek index and speed up closed cue windows. Both lookups must be logarithmic.

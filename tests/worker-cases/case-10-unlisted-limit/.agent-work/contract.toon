@@ -1,0 +1,64 @@
+schema_version: 2
+feature_id: worker-case
+stage: IMPL
+request:
+  sources[1]{id,kind,verbatim}:
+    SRC-001,USER_REQUEST,"The picker title field must use the catalog title search limit, including site overrides."
+  requirements[1]:
+    - id: REQ-001
+      kind: BEHAVIOR
+      statement: Use the catalog title limit in the picker.
+      source_refs[1]: SRC-001
+  amendments: []
+design:
+  contracts[1]:
+    - id: DES-001
+      kind: API
+      requirement_refs[1]: REQ-001
+      statement: The picker exposes the same maximum title length as the catalog.
+      basis_refs[1]: REQ-001
+      evidence: []
+  acceptance[1]:
+    - id: AC-001
+      design_refs[1]: DES-001
+      mode: AUTOMATED
+      scenario: Open the picker with default and overridden limits.
+      observable: The field allows exactly the configured number of characters.
+implementation:
+  points[1]:
+    - id: IMP-001
+      design_refs[1]: DES-001
+      changes[1]{kind,path,operation,purpose}:
+        EXACT_FILE,src/picker/TitleField.java,MODIFY,Expose the catalog limit.
+      symbols[1]{path,name,action,signature}:
+        src/picker/TitleField.java,maxLength,MODIFY,public int maxLength()
+      responsibility: The picker consumes the catalog title policy.
+      behavior: Return the active maximum length for a title query.
+      evidence: []
+  tests[1]:
+    - id: TST-001
+      acceptance_refs[1]: AC-001
+      implementation_refs[1]: IMP-001
+      input_fixture: TitleFieldTest in catalog mode.
+      observable_assertion: The default and the site limit both reach the picker.
+approach:
+  decisions[1]:
+    - id: DEC-001
+      mode: REQUIRED
+      category: RESPONSIBILITY_PLACEMENT
+      implementation_refs[1]: IMP-001
+      contract: Keep configuration in the policy owner. The field only exposes its result.
+      basis_refs[1]: DES-001
+      evidence: []
+      change_refs[1]{implementation_ref,path}:
+        IMP-001,src/picker/TitleField.java
+units[1]:
+  - id: 01-picker
+    title: Title input
+    goal: Apply the catalog title limit to the picker.
+    implementation_refs[1]: IMP-001
+    test_refs[1]: TST-001
+    targeted_test:
+      argv[3]: bash,run-tests.sh,catalog
+      cwd: WORKTREE_ROOT
+      env_policy: PROJECT_ISOLATED

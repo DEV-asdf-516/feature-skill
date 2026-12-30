@@ -150,6 +150,12 @@ rc="$(run_round2 "$(review_of "$(reg R-02 'src/u01.txt:L8-L8')")")"
 [ ! -f .agent-work/reviews/invalid-review.json ] || fail "R2: 유효한 출력인데 invalid-review.json 이 생김"
 [ ! -f "$MARKER" ] && jq -e '.last_accepted_label=="impl-review-a01-round-02"' "$LEDGER" >/dev/null || fail "R2: 유효한 Round 2 의 세션이 수용되지 않음"
 grep -qx 'src/u01.txt' .agent-work/reviews/impl-attempt-01/fix-files-round-02.txt || fail "R2: 수정으로 바뀐 소스 파일 목록(fix-files-round-02.txt)이 없음"
+# 전체 대조는 첫 라운드에서만 요구한다. 후속 라운드는 기존 종결 검토를 유지한다.
+grep -Fq 'within and across units' "$MOCK_STATE/codex-prompt-1.txt" \
+  && ! grep -Fq 'Finding reuse candidates the documents did not designate is not' "$MOCK_STATE/codex-prompt-1.txt" \
+  || fail "R2: 첫 구현 리뷰의 unit 간 중복 대조 지시가 없거나 과거 금지 지시와 충돌함"
+grep -Fq 'Do NOT raise separate problems that were already visible' "$MOCK_STATE/codex-prompt-2.txt" \
+  || fail "R2: 종결 검토의 신규 이슈 제한 누락"
 # R13: 수정자 판정은 라운드별 파일 → 러너 검증 → 원장 DISPOSITION, Round 2 리뷰어 입력이 그 파일을 가리킨다
 DISP1=.agent-work/reviews/impl-attempt-01/fixer-dispositions-round-01.jsonl
 [ -f "$DISP1" ] && jq -e '.issue_id=="R-01" and .disposition=="ACCEPT"' "$DISP1" >/dev/null || fail "R13: 수정자 disposition 파일이 없음"

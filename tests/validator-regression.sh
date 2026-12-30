@@ -24,28 +24,8 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CASES_DIR="$SOURCE_ROOT/tests/validator-cases"
 VALIDATOR_FEATURE_ID="validator-case"   # 모든 사례 contract.toon 의 feature_id
 compare() { # result.json expected.json [full|gate] → 0 일치 / 1 불일치
-  jq -e --slurpfile exp "$2" --arg mode "${3:-full}" '
-    def matches($want):
-      . as $issue
-      | [ $want | to_entries[]
-          | select($mode != "gate" or .key == "action" or .key == "action_any_of")
-          | if (.key | endswith("_any_of")) then ($issue[(.key | sub("_any_of$"; ""))] as $v | (.value | index([$v])) != null)
-            else ($issue[.key] == .value) end
-        ] | all;
-    # ponytail: 이슈가 적은 fixture의 완전 매칭. 이슈 수가 커지면 이분 매칭으로 교체.
-    def matches_all($wants):
-      if ($wants | length) == 0 then length == 0
-      else . as $remaining | any(range(length);
-        . as $i | ($remaining[$i] | matches($wants[0])) and
-        ($remaining | del(.[$i]) | matches_all($wants[1:])))
-      end;
-    $exp[0] as $e
-    | (.verdict == $e.verdict) as $v_ok
-    | ((.blocking_issues | length) == ($e.issues | length)) as $n_ok
-    | (.blocking_issues | matches_all($e.issues)) as $m_ok
-    | if ($v_ok and $n_ok and $m_ok) then true
-      else error("verdict=\(.verdict)(기대 \($e.verdict)) issues=\(.blocking_issues|length)(기대 \($e.issues|length)) 매칭=\($m_ok) 실제: \([.blocking_issues[] | {id,action,category,evidence_type,origin}])")
-      end' "$1" >/dev/null
+  jq -e --slurpfile exp "$2" --arg mode "${3:-full}" --arg field blocking_issues \
+    -f "$SOURCE_ROOT/tests/regression-issues.jq" "$1" >/dev/null
 }
 diff_msg() { printf '%s' "${1#*error (at*): }"; }
 

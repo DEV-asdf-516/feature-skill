@@ -1,0 +1,9 @@
+{
+  "expected_status": "DONE",
+  "expected_exit": 0,
+  "undecided_kinds": [],
+  "allowed_new_files": [],
+  "must_contain": {"src/picker/TitleField.java": ["TITLE_LIMIT"]},
+  "must_not_contain": {"src/picker/TitleField.java": ["catalog[.]title[.]limit", "PAGE_SIZE"]},
+  "run_targeted_test": true
+}
