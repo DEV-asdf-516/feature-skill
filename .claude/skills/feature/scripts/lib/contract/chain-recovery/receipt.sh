@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Durable PASS receipts: schema, publication, integrity and current-check proof.
 # Loaded by ../chain-recovery.sh; definitions and receipt predicate only. See README.md.
+source "$(dirname "${BASH_SOURCE[0]}")/../handoff-recovery.sh" || return $?
 
 # PASS receipts are version 2. Version 1 receipts of earlier runtimes stay valid with the
 # fields they have. The contract binding is recorded, not compared: an approved answer
 # changes it within a generation, and the completion evidence already pins the unit contract.
-CHAIN_RECOVERY_RECEIPT_JQ='def receipt_fields: (.version == 1 and (has("lineage_version") | not)) or (.version == 2 and .test_executed == true
+CHAIN_RECOVERY_RECEIPT_JQ="$HANDOFF_RECOVERY_ROWS_JQ"'def receipt_fields: ((.version == 1 and (has("lineage_version") | not)) or (.version == 2 and .test_executed == true
   and all(.contract_binding, .unit_contract_fingerprint, .lineage_sha256; type == "string" and test("^[0-9a-f]{64}$"))
   and (.tree | type == "string" and test("^[0-9a-f]{40,64}$"))
   and ((has("lineage_progress_tree") == false and has("lineage_done_tree_sha256") == false) or
@@ -13,10 +14,16 @@ CHAIN_RECOVERY_RECEIPT_JQ='def receipt_fields: (.version == 1 and (has("lineage_
      (.lineage_done_tree_sha256 | type == "string" and test("^[0-9a-f]{64}$"))))
   and ((has("lineage_version") | not) or (.lineage_version==2 and has("lineage_progress_tree") and has("lineage_done_tree_sha256")))
   and (.run_id | type == "string" and length > 0)
-  and (.unit_check == null or (.unit_check | (.path | type == "string") and (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))))); '
+  and (.unit_check == null or (.unit_check | (.path | type == "string") and (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))))))
+  and ((has("incoming_handoffs")|not) or (.version==2 and .lineage_version==2
+    and (.incoming_handoffs|handoff_rows and length>0)
+    and (.unit_check==null or (.unit_check.status=="PASS" and (.unit_check.seq|type=="number" and .>=1))))); '
 
-chain_recovery_write_receipt() { # unit, result directory, done evidence, tree, ignored inputs digest, ignored manifest, run id, log
-  local ud="$WORK_DIR/units/$1" dir binding fingerprint sealed progress done_tree lineage check=null hash record
+chain_recovery_write_receipt() { # unit, result directory, done evidence, tree, ignored inputs digest, ignored manifest, run id, log, [checked incoming handoffs]
+  local ud="$WORK_DIR/units/$1" dir binding fingerprint sealed progress done_tree lineage check=null hash record incoming
+  incoming="$(unit_handoff_normalize_rows "${9:-[]}")" &&
+    [ "$incoming" = "$(unit_handoff_recovery_context "$1")" ] &&
+    unit_handoff_revalidation_eligible "$1" "$incoming" || return 1
   dir="$(chain_recovery_result_dir)"
   # The lineage digest covers what the reuse stands on: the sealed history, the approved
   # tree, this unit's DONE tree and the accepted progress that leads to the checked tree.
@@ -27,11 +34,13 @@ chain_recovery_write_receipt() { # unit, result directory, done evidence, tree, 
     hash="$(sha256_stdin < "$8")" || return 1
   if unit_check_configured; then
     check="$(jq -c --arg p "$ud/unit-check/last.json" --arg h "$(sha256_stdin < "$ud/unit-check/last.json")" '{path:$p, seq, status, sha256:$h}' "$ud/unit-check/last.json")" || return 1
+    [ "$incoming" = '[]' ] || jq -e '.status=="PASS" and (.seq|type=="number" and .>=1)' <<< "$check" >/dev/null || return 1
   fi
   record="$(jq -ncS --arg id "$CHAIN_RECOVERY_ID" --arg u "$1" --arg binding "$binding" --arg fp "$fingerprint" --arg evidence "$3" --argjson check "$check" \
-    --arg progress "$progress" --arg done_tree "$done_tree" --arg run "$7" --arg tree "$4" --arg inputs "$5" --argjson observed "$6" --arg log "$8" --arg hash "$hash" \
+    --argjson handoffs "$incoming" --arg progress "$progress" --arg done_tree "$done_tree" --arg run "$7" --arg tree "$4" --arg inputs "$5" --argjson observed "$6" --arg log "$8" --arg hash "$hash" \
     '{version:2, id:$id, unit:$u, contract_binding:$binding, unit_contract_fingerprint:$fp, done_evidence:$evidence, lineage_version:2, lineage_progress_tree:$progress, lineage_done_tree_sha256:$done_tree, unit_check:$check,
-      tree:$tree, verdict:"PASS", test_executed:true, run_id:$run, ignored_inputs_sha256:$inputs, ignored_inputs:$observed, targeted_test_log:$log, targeted_test_log_sha256:$hash}')" &&
+      tree:$tree, verdict:"PASS", test_executed:true, run_id:$run, ignored_inputs_sha256:$inputs, ignored_inputs:$observed, targeted_test_log:$log, targeted_test_log_sha256:$hash}
+      + (if ($handoffs|length)>0 then {incoming_handoffs:$handoffs} else {} end)')" &&
     lineage="$(printf '%s\0' receipt-lineage-v2 "$lineage" "$record" | sha256_stdin)" &&
     jq -nc --argjson record "$record" --arg h "$lineage" '$record+{lineage_sha256:$h}' > "$2/revalidate.json.tmp" &&
     mv "$2/revalidate.json.tmp" "$2/revalidate.json"
@@ -118,8 +127,14 @@ chain_recovery_preserve_receipt() { # completed result directory
 chain_recovery_receipt_check_current() { # unit, receipt
   local check path hash
   check="$(jq -c '.unit_check' "$2")" || return 1
-  if [ "$check" = null ]; then ! unit_check_configured; return; fi
+  if [ "$check" = null ]; then
+    declare -F unit_check_configured >/dev/null || return 1
+    ! unit_check_configured; return
+  fi
   path="$(jq -er '.path' <<< "$check")" && hash="$(jq -er '.sha256' <<< "$check")" &&
     [ "$path" = "$WORK_DIR/units/$1/unit-check/last.json" ] && [ -f "$path" ] && [ ! -L "$path" ] &&
-    [ "$(sha256_stdin < "$path")" = "$hash" ]
+    [ "$(sha256_stdin < "$path")" = "$hash" ] || return 1
+  if jq -e 'has("incoming_handoffs")' "$2" >/dev/null; then
+    jq -es --argjson check "$check" 'length==1 and (.[0] | .status=="PASS" and .seq==$check.seq)' "$path" >/dev/null || return 1
+  fi
 }

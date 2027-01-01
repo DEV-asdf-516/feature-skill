@@ -187,6 +187,7 @@ while :; do
         fi
         break
       done
+      unit_handoffs_settled || stop_need_user UNIT_HANDOFF_PENDING "후속 unit에 넘긴 기능의 완료 확인이 없습니다. source/receiver unit 계약과 done.json의 handoffs/completed_handoffs를 확인하십시오. 코드·검사·기록을 임의로 삭제하지 않았습니다."
       # 모든 unit 완료 → unit 별 워커 결과를 전체 review 입력(worker-result.json)으로 합친다. 최종 품질 승인은 여기가 아니라 전체 review/verify 다.
       { for unit_id in $(unit_ids); do cat "$WORK_DIR/units/$unit_id/worker-result.json"; done; } \
         | jq -s '{status:"DONE", undecided:[], delegated_choices:(map(.delegated_choices[])), tests:(map(.tests[])), context_updates:{upsert:[],remove:[]}}' > "$WORKER_RESULT.tmp" \

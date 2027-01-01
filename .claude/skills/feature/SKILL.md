@@ -25,7 +25,7 @@ bash <skill_dir>/scripts/feature-run.sh --feature <id>
 
 1. **exit 3 NEED_DOCS**. `DESIGN_MISSING`은 `references/phase0-design.md`에 따라 사용자 원문 request.txt와 설계 초안을 만든다. `IMPL_DOCS_MISSING`은 `references/impl-docs.md`와 `references/phase0-design.md`를 따른다. 같은 명령에 `--contract-draft`를 붙여 받은 초안에 구현·방식·unit을 더한다. 초안 준비 뒤 원래 명령을 다시 실행한다.
 2. **exit 42 NATIVE_AGENT_REQUIRED**. 경고 없는 PREPARED 또는 유효한 NEXT_NATIVE 알림의 지시대로 Agent 또는 SendMessage에 dispatch 한 줄을 정확히 한 번 그대로 넘긴다. 다른 모델·격리·재전송·결과 요약 전달 금지. 정상 자동 재개 중에는 알림을 기다린다. 폴링·수동 재실행 금지. 별도 대기 명령, 수동 모드, 오류·거부·경고, 다른 state, `NATIVE_*` 또는 `SESSION_CLI_MISMATCH`는 `references/native-agent.md`를 따른다. Agent 발화로 통과를 판정하지 않는다.
-3. **exit 0 DONE**. `references/done-finalize.md`에 따라 변경·검증·비용을 보고하고 사용자에게 원본 반영을 묻는다. **finalize·커밋·푸시·유료 실모델 회귀는 각각 명시적 승인이 필요하다.** 승인 시에만 원본에서 같은 명령에 `--finalize`를 붙인다. 반영 결과·커밋 요청과 미승인 수용 `USER_ACCEPTED_UNAPPROVED`도 그 문서를 따른다. 미승인 수용을 DONE으로 보고하지 않는다.
+3. **exit 0 DONE**. 제품 수동 인수는 `references/product-acceptance.md`에서 코드 검증과 구분한다. `references/done-finalize.md`에 따라 변경·검증·비용을 보고하고 사용자에게 원본 반영을 묻는다. **finalize·커밋·푸시·유료 실모델 회귀는 각각 명시적 승인이 필요하다.** 승인 시에만 원본에서 같은 명령에 `--finalize`를 붙인다. 반영 결과·커밋 요청과 미승인 수용 `USER_ACCEPTED_UNAPPROVED`도 그 문서를 따른다. 미승인 수용을 DONE으로 보고하지 않는다.
 
 ## 계약 경계
 

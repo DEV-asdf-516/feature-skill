@@ -180,7 +180,7 @@ LAUNCH_ENV_JSON="$(jq -cn --arg pr "${FEATURE_PROJECT_ROOT-}" --arg prs "${FEATU
 # SKILL.md 는 압축 뒤에도 남는 짧은 진입 문서이고 상세 절차·계약 원문은 references/ 에 있다. 하나라도 없으면 오케스트레이터가 이전 세션 기억이나
 # 요약만으로 진행하게 되므로, 어떤 단계(부트스트랩·finalize 포함)도 시작하기 전에 거부한다. 목록은 버전 조립(lib/release.sh)이 SKILL.md 에서 뽑아 검사하는 것과 같아야 한다
 # (tests/install-smoke.sh 가 SKILL.md 언급 = references/ 실제 파일 = 이 목록을 대조한다).
-SKILL_REFERENCE_FILES="phase0-design.md impl-docs.md exit-states-resume.md done-finalize.md pipeline-contracts.md native-agent.md codex-app-server.md pitfalls.md"
+SKILL_REFERENCE_FILES="phase0-design.md impl-docs.md exit-states-resume.md done-finalize.md product-acceptance.md pipeline-contracts.md native-agent.md codex-app-server.md pitfalls.md"
 missing_refs=""
 for ref_name in $SKILL_REFERENCE_FILES; do
   [ -s "$SKILL_DIR/references/$ref_name" ] || missing_refs="$missing_refs references/$ref_name"
@@ -232,7 +232,7 @@ CHAIN_RECOVERY_PLAN=""; CHAIN_RECOVERY_ID=""; CHAIN_RECOVERY_GAP_VALIDATED=""
 STAGE=preflight
 # 런타임 계약 표식: 이 스크립트가 전제하는 런타임 본문(scripts/lib/) 세대. 같은 scripts/ 의 scripts/lib/runtime.sh 값과 대조해 서로 다른 버전의 scripts/ 가 섞인 설치를
 # 모델 호출 전에 멈춘다. scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION 과 함께 올린다.
-REQUIRED_RUNTIME_CONTRACT_VERSION=5
+REQUIRED_RUNTIME_CONTRACT_VERSION=6
 [ "${FEATURE_RUNTIME_CONTRACT_VERSION:-}" = "$REQUIRED_RUNTIME_CONTRACT_VERSION" ] \
   || env_error "런타임 계약 표식(scripts/lib/runtime.sh 의 FEATURE_RUNTIME_CONTRACT_VERSION=${FEATURE_RUNTIME_CONTRACT_VERSION:-없음})이 이 스크립트가 요구하는 값($REQUIRED_RUNTIME_CONTRACT_VERSION)과 다르다 — scripts/ 가 서로 다른 버전이다(혼합 설치). $(runtime_repair_hint)"
 require_role_bins DESIGNER VALIDATOR WORKER REVIEWER FIXER jq uuidgen envsubst git || env_error "역할별 CLI 확인 실패"

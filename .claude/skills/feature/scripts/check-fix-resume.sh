@@ -72,11 +72,11 @@ check_fix_pending_resolve() {
     [ -z "$violations" ] \
       || stop_need_user SCOPE_VIOLATION "빠른 검사 수정 턴($tag) 재개 검사: 그 턴의 호출 전 tree 이후 feature-scope 밖 경로가 바뀌어 있다($(printf '%s' "$violations" | paste -sd, -)) — 리뷰로 넘기지 않는다(모델 호출 0회). 워커 과잉 변경이면 되돌릴지 범위를 넓힐지 사용자가 결정, 다른 세션 변경이면 보존. 자동 원복 금지. 범위 밖 변경이 정리되면 재실행 시 이 턴의 결과로 이어간다"
   fi
-  # 결과 계약은 run_worker 와 같은 두 검사다(구조 + undecided paths 가 실재/범위 안) — 지어낸 경로의 미결정으로 체크포인트를 만들지 않는다
+  # 재개 수용도 run_worker 와 같은 결과 계약을 확인한다(구조·undecided paths·handoff 문맥) — unit 밖 수정 턴에서 handoff 를 발행하거나 ACK 할 수 없다.
   if worker_result_valid "$result"; then
     path_violations="$(worker_undecided_path_violations "$result")" || env_error "undecided paths 검사 실패: $result"
     after="$(cat "$after_file")"
-    if [ -z "$path_violations" ]; then
+    if [ -z "$path_violations" ] && worker_handoff_context_valid "$result" ""; then
       case "$(jq -r '.status' "$result")" in
         DONE)
           log "직전 빠른 검사 수정 턴($tag)의 유효한 DONE 결과 확인 — 범위 안 변경, 워커 재호출 없이 끝난 턴으로 확정하고 검사부터 다시 한다"

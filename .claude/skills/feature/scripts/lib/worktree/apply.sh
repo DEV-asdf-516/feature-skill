@@ -79,7 +79,7 @@ feature_finalize_resume() { # id record
   local id="$1" rec="$2" before merge feat cur p ob mb cb targets applied="" pending="" other="" rc=0
   before="$(jq -r '.source_before_tree // empty' "$rec")"; merge="$(jq -r '.merge_tree // empty' "$rec")"; feat="$(jq -r '.feature_tree // empty' "$rec")"
   [ -n "$before" ] && [ -n "$merge" ] && [ -n "$feat" ] || { echo "[FAIL] 반영 기록($rec)에 O/R/F tree 가 없다 — 실제 상태를 대조할 수 없다. 사람이 확인" >&2; return 1; }
-  feature_worktree_validate_finalize || return 1
+  feature_worktree_validate_finalize "$rec" || return 1
   [ "$FINALIZE_FEATURE_TREE" = "$feat" ] \
     || { echo "[FAIL] 반영 도중 끊긴 기록($rec)의 피처 tree(${feat:0:12})와 지금 worktree(${FINALIZE_FEATURE_TREE:0:12})가 다르다 — 이어서 반영하지 않는다. 사람이 확인" >&2; return 1; }
   cur="$FINALIZE_SOURCE_TREE"
@@ -117,6 +117,12 @@ feature_finalize_resume() { # id record
     [ -z "$applied" ] || printf '%s' "$applied" | sed 's/^/    반영됨: /'
     [ -z "$pending" ] || printf '%s' "$pending" | sed 's/^/    남은 경로: /'
     return 0
+  fi
+  # Only a genuinely receipt-less legacy transaction may receive the explicit
+  # LEGACY_UNVERIFIED label. Never replace an existing archived receipt.
+  if { [ "$cur" = "$merge" ] || { [ "$cur" != "$before" ] && [ -z "$other" ]; }; } &&
+     jq -e '.product_acceptance == null' "$rec" >/dev/null; then
+    feature_finalize_record "$(jq -r .status "$rec")" ".product_acceptance=$FINALIZE_PRODUCT_ACCEPTANCE" || return 1
   fi
   if [ "$cur" = "$merge" ]; then
     echo "[finalize] 이전 반영이 원본에 끝까지 들어가 있다(원본 = merge tree ${merge:0:12}, 기록 $rec) — delta 를 다시 적용하지 않고 기록·정리만 잇는다"

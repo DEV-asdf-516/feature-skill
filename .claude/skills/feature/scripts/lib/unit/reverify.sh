@@ -24,6 +24,8 @@ unit_test_command_require() { # unit-id argv[0]
   esac
 }
 unit_reverify_confirmed() { # unit-id unit-dir
+  # A text-only contract approval does not approve newly missing implementation.
+  unit_handoff_checkpoint_valid "$1" || return 1
   local id="$1" ud="$2" ts cur tfp test_arg test_cmd test_timeout test_limit test_n test_log test_t0 test_rc check_rc=0 failed="" v meta approval_hash spec_hash recovery_reason done_hash requires_worker=false
   local test_argv=() unset_env=()
   ts="$(date '+%Y%m%d-%H%M%S')"

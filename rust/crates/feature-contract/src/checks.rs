@@ -536,6 +536,7 @@ fn journal_command(args: &[OsString]) -> Result<Vec<u8>, Failure> {
 
 // Declared after the m! macro so the derived outputs can use it.
 mod check;
+mod coverage;
 pub(crate) mod derive;
 mod diff;
 mod files;

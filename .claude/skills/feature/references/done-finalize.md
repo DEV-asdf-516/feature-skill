@@ -1,5 +1,10 @@
 # Phase 2 — DONE 보고 · finalize · 커밋 경계
 
+
+## 제품 수동 인수는 별도
+
+`DONE`과 리뷰 APPROVED는 제품의 수동 검수 완료가 아니다. MANUAL AC가 있으면 finalize에 정확한 후보의 관측 증거 또는 명시적 사용자 보류 receipt(`--product-acceptance <JSON>`)가 필요하다. 보류는 `DEFERRED`로 남기며 합격으로 보고하지 않는다. 형식과 상태 의미는 [product-acceptance.md](product-acceptance.md)를 따른다. 기존 `user_acceptance`는 리뷰 미승인 예외 수용이며 이 제품 인수와 다른 값이다.
+
 > feature 스킬 참조 문서(`SKILL.md` 에서 분리한 원문). 읽는 시점: 러너가 exit 0(`DONE`) 으로 돌아온 직후, `--finalize` 를 실행하기 직전과 그 결과(exit 0/1/2)를 처리할 때, 사용자가 커밋을 요청했을 때.
 
 ## 승인 후 정상 반영

@@ -321,6 +321,17 @@ bad2 'ignore 된 파일 MODIFY' '.implementation.points[0].changes[0].path = "lo
 bad2 '뒤 unit 이 만드는 파일 MODIFY' '.implementation.points[0].changes[0].path = "src/gen/later.txt"' "$(diag2 CHANGE_OPERATION_MISMATCH $C0/operation IMP-001 src/gen/later.txt 01-core)"
 pass "B1: DELETE·operation 누락·비 canonical·root 의 MODIFY/DELETE·CREATE/MODIFY 불일치(ignore 된 파일·뒤 unit 생성 포함) → 규칙·레코드·경로·unit 진단, 모델 0회, 정본·state·합의·소스 불변"
 
+# Trace coverage also blocks at the user-facing runner before validator/worker calls.
+bad2 '무관한 IMP 를 검사하는 AC' '.implementation.tests[1].implementation_refs = ["IMP-001"]' "$(diag2 TRACE_AC_DISCONNECTED /design/acceptance/1/design_refs/0 AC-002)"
+jq '.implementation.points[1].design_refs = ["DES-001"] | .units[1].dependency_refs = ["DES-002"]' "$TMP/base2.json" > "$TMP/case.json"
+put2 "$TMP/case.json"; : > "$MOCK_LOG"
+expect2 'B1 dependency-only DES' 3 CONTRACT_DRAFT_INVALID
+jq -e '[.diagnostics[].rule] | sort == ["TRACE_AC_DISCONNECTED","TRACE_DES_NO_IMPLEMENTATION"]' "$AW/contract-draft.rejection.json" >/dev/null \
+  || fail "B1: missing owner 진단이 다름: $(jq -c .diagnostics "$AW/contract-draft.rejection.json")"
+[ ! -s "$MOCK_LOG" ] || fail "B1: trace 거부 전에 모델이 불림: $(calls)"
+unchanged2 'B1 trace rejection'
+pass "B1 trace: dependency-only DES·무관한 TST 거부, 모델 0회, 정본·state·합의·소스 불변"
+
 # ===== B2. 올바른 초안 — 같은 호출 수 =====
 want_calls='validator|validator|worker 01-core|worker 02-more|reviewer'
 : > "$MOCK_LOG"; put2 "$TMP/base2.json"

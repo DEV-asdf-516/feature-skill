@@ -157,8 +157,11 @@ chain_recovery_text_failure() { # unit dir, approval hash, prior done hash, firs
 }
 
 chain_recovery_try_text_approval() { # 0 reused, 1 worker path, 2 neither; always records a verdict
-  local id="$1" ud="$WORK_DIR/units/$1" dest approval before rec n target tree row path prior inputs observed run rc=0
+  local id="$1" ud="$WORK_DIR/units/$1" dest approval before rec n target tree row path prior inputs observed run incoming rc=0
   local out=(chain_recovery_decide "$1" text-only)
+  unit_handoff_checkpoint_valid "$id" && incoming="$(unit_handoff_recovery_context "$id")" || {
+    "${out[@]}" RERUN_REQUIRED HANDOFF_IMPLEMENTATION_REQUIRED false '' "$ud/done.json"; return;
+  }
   read -r approval before < <(jq -er --arg id "$id" '
     .units[] | select(.id==$id and .text_approval!=null) | [.text_approval,.prior_done] | @tsv' <<< "$CHAIN_RECOVERY_PLAN") ||
     { "${out[@]}" RERUN_REQUIRED NO_TEXT_APPROVAL false '' "$(chain_recovery_result_dir)/plan.json"; return; }
@@ -221,8 +224,11 @@ chain_recovery_try_text_approval() { # 0 reused, 1 worker path, 2 neither; alway
     [ -f "$path" ] && [ ! -L "$path" ] &&
     prior="$(chain_recovery_done_evidence "$id")" ||
     { "${out[@]}" BLOCKED_UNSAFE EVIDENCE_MISMATCH true '' "$ud/targeted-test.history.jsonl"; return; }
+  [ "$incoming" = "$(unit_handoff_recovery_context "$id")" ] || {
+    "${out[@]}" BLOCKED_UNSAFE SOURCE_CHANGED_DURING_CHECK true '' "$ud/done.json"; return;
+  }
   run="${path##*/}"
-  chain_recovery_write_receipt "$id" "$dest" "$prior" "$tree" "$inputs" "$observed" "${run%.log}" "$path" ||
+  chain_recovery_write_receipt "$id" "$dest" "$prior" "$tree" "$inputs" "$observed" "${run%.log}" "$path" "$incoming" ||
     { "${out[@]}" RETRY_CHECK RECORD_FAILED true '' "$dest/revalidate.json"; return; }
   "${out[@]}" REVALIDATED_PASS CHECKS_PASSED true PASS "$dest/revalidate.json" "$path"
 }

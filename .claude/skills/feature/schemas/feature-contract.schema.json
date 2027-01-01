@@ -99,7 +99,11 @@
         "statement": { "$ref": "#/$defs/text" },
         "basis_refs": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^(REQ|SRC|UD)-[0-9]{3,}$" } },
         "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
-        "user_decision_refs": { "$ref": "#/$defs/ud_refs" }
+        "user_decision_refs": { "$ref": "#/$defs/ud_refs" },
+        "user_action_ref": {
+          "$ref": "#/$defs/ud_id",
+          "description": "Explicit user-owned execution outside agent implementation, authorized by this design-scope user decision. All acceptance criteria for this DES must be MANUAL. This does not mark the action completed."
+        }
       }
     },
     "acceptance": {

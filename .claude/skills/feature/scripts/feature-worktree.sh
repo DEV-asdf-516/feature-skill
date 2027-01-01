@@ -268,6 +268,7 @@ feature_worktree_locate_existing() { # id [branch-override] [path-override]
   return 0
 }
 
+source "$(dirname "${BASH_SOURCE[0]}")/lib/worktree/product-acceptance.sh" || return $?
 source "$(dirname "${BASH_SOURCE[0]}")/lib/worktree/archive.sh" || return $?
 source "$(dirname "${BASH_SOURCE[0]}")/lib/worktree/merge.sh" || return $?
 source "$(dirname "${BASH_SOURCE[0]}")/lib/worktree/verify.sh" || return $?

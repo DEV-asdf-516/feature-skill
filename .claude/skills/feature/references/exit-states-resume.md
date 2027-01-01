@@ -544,6 +544,15 @@ unit 완료 확정 직전 또는 review/verify/DONE 진입 직전에, 완료 체
 
 `implementation-units.json`(projection)이 워커 진입 시 확정한 `implementation-units.lock.json` 과 다르거나 정본에서 다시 만든 projection 과 다르거나 unit 워커 호출 중 바뀜. 자동 복구 없음. 의도한 분할 변경이면 초안으로 정본의 `units` 절을 고쳐 수용한 뒤 사용자가 lock 을 치우고 재실행(impl 재합의 → 새 lock, closure 가 그대로인 unit 의 완료 체크포인트는 유지), 아니면 원본을 lock 과 같게 되돌린다
 
+### `UNIT_HANDOFF_PENDING` — exit 2 `NEED_USER`
+
+후속 unit으로 넘긴 동작의 현재 완료 증거가 없거나 서로 맞지 않는다. 러너는 코드와 기존 결과를 보존하고, 미확인 unit의 `done.json` 작성 또는 전체 리뷰 진입을 막는다.
+
+- detail에 나온 source/receiver unit과 정본의 DES·IMP 소유자, `handoffs`·`incoming_handoffs`·`completed_handoffs`, 실제 targeted test 결과를 대조한다. key와 DONE 기록을 손으로 만들어 통과시키거나 기존 기록을 삭제하지 않는다.
+- 담당 IMP나 검증 경로가 정본에 없다면 DOC_GAP을 기존 계약 변경 절차로 해결한다. 승인된 범위 밖의 새 담당이나 구현을 인계 메모만으로 추가하지 않는다.
+- 이미 구현 확인을 받은 동일 인계에서 선행 구현만 바뀌었다면 승인된 사슬 복구의 실제 targeted 재검증으로 증거를 갱신할 수 있다. 새 인계·바뀐 인계·누락된 구현 확인은 수신 워커의 구현 턴이 필요하다. 기존 복구의 승인·비용 범위와 재실행 안내를 따른다.
+- 수신 구현과 현재 계약에 결속된 검사·인계 증거가 갖춰진 뒤 같은 명령으로 재개한다. 아무것도 고치지 않은 반복 실행은 완료 근거를 만들지 않는다. 구조 검사와 코드·동작의 의미 검토는 별개다(`pipeline-contracts.md`의 후속 구현 인계).
+
 ### `UNIT_SCOPE_VIOLATION` — exit 2 `NEED_USER`
 
 unit 워커가 전체 범위 안이지만 현재 unit 의 scope 밖 경로를 바꿈(`detail` 에 경로). 원복하지 않고 멈춘다 — 과잉 구현이라 되돌릴지, 분할이 잘못돼 정본의 `units`·changes 를 초안으로 고칠지(impl 재합의) 사용자가 정한다. 다음 unit 으로 가지 않는다

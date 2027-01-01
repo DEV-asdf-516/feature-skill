@@ -2,7 +2,7 @@
 # Non-destructive unit recovery entry point. Callers keep sourcing this path.
 # Function bodies live in chain-recovery/ by state responsibility; see its README.md.
 # Load the complete shared namespace on every source, as the original file did.
-# Only definitions and the two existing JQ predicates are loaded; no recovery action.
+# Only definitions and three JQ predicates are loaded; no recovery action.
 # Resolve siblings from this entry, never from cwd/current runtime (features are pinned).
 
 source "$(dirname "${BASH_SOURCE[0]}")/chain-recovery/evidence.sh" || return $?

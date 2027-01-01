@@ -136,6 +136,7 @@ pub(super) fn refs_of(rec: &JsValue) -> Vec<(JsString, JsString)> {
         "source_refs",
         "user_decision_refs",
         "user_decision_ref",
+        "user_action_ref",
         "supersedes",
         "adds",
         "requirement_refs",

@@ -24,7 +24,7 @@
 
 # finalize 전 검증. 원본·worktree 를 바꾸지 않는다. 결과: FINALIZE_BASE_TREE(B) FINALIZE_FEATURE_TREE(F) FINALIZE_SOURCE_TREE(O)
 feature_worktree_validate_finalize() {
-  local src="$FEATURE_SOURCE_ROOT" wt="$FEATURE_ROOT" src_common wt_common dirty status ua_why
+  local src="$FEATURE_SOURCE_ROOT" wt="$FEATURE_ROOT" src_common wt_common dirty status ua_why resume_record="${1:-}" reused=""
   [ -d "$src" ] || { echo "[FAIL] 원본 working tree 없음: $src" >&2; return 1; }
   src_common="$(cd "$src" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd -P)" || { echo "[FAIL] 원본 $src 가 git working tree 가 아님" >&2; return 1; }
   wt_common="$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
@@ -59,6 +59,9 @@ feature_worktree_validate_finalize() {
     (cd "$wt" && verify_approved_fingerprint >/dev/null) \
       || { echo "[FAIL] 승인 지문이 유효하지 않음 — DONE 이후 worktree 가 바뀌었다. 사용자 승인 뒤 feature-run.sh --feature $(jq -r .feature "$FEATURE_META") --reapprove 로 재리뷰·verify(유료 리뷰어 호출)를 거친 뒤 finalize" >&2; return 1; }
   fi
+  (cd "$wt" && unit_handoff_finalize_valid) || {
+    echo "[FAIL] 후속 구현 인계가 현재 코드 증거와 맞지 않음 — unit 재검증 또는 수신 구현 뒤에 finalize" >&2; return 1;
+  }
   FINALIZE_BASE_TREE="$(jq -r 'if (.bootstrap_tree // "") != "" then .bootstrap_tree elif .mode == "new" and (.snapshot_tree // "") != "" then .snapshot_tree else "" end' "$FEATURE_META")"
   [ -n "$FINALIZE_BASE_TREE" ] \
     || { echo "[FAIL] feature.json(version $(jq -r .version "$FEATURE_META"), mode $(jq -r .mode "$FEATURE_META"))에 finalize 기준선(bootstrap_tree)이 없다 — 이 worktree 가 처음 가진 tree 를 추측하지 않는다. 결과는 사람이 직접 옮긴다(worktree·브랜치 유지)" >&2; return 1; }
@@ -71,14 +74,32 @@ feature_worktree_validate_finalize() {
   if [ "${FINALIZE_MODE:-approved}" = unapproved ] && [ "$FINALIZE_FEATURE_TREE" != "$(jq -r '.tree' "$wt/$USER_ACCEPTANCE")" ]; then
     echo "[FAIL] 반영할 피처 tree(${FINALIZE_FEATURE_TREE:0:12})가 수용·검사한 tree($(jq -r '.tree' "$wt/$USER_ACCEPTANCE" | cut -c1-12))와 다르다 — 검사 뒤 worktree 가 바뀌었다. 반영하지 않는다" >&2; return 1
   fi
-  mkdir -p "$src/$WORK_DIR" || return 1
   FINALIZE_SOURCE_TREE="$(cd "$src" && snapshot_worktree_tree)" || { echo "[FAIL] 원본 snapshot 실패" >&2; return 1; }
+  if [ -n "$resume_record" ] && { [ "$FINALIZE_SOURCE_TREE" != "$(jq -r .source_before_tree "$resume_record")" ] ||
+      [ "$FINALIZE_SOURCE_TREE" = "$(jq -r .merge_tree "$resume_record")" ]; }; then
+    FINALIZE_PRODUCT_ACCEPTANCE="$(product_acceptance_resume_validate "$wt" "$FINALIZE_FEATURE_TREE" "$resume_record" "${PRODUCT_ACCEPTANCE_INPUT:-}")" || return 1
+  elif [ "${FINALIZE_PLAN_ONLY:-0}" = 1 ] && [ -z "${PRODUCT_ACCEPTANCE_INPUT:-}" ]; then
+    FINALIZE_PRODUCT_ACCEPTANCE="$(product_acceptance_context "$wt")" || return 1
+  elif [ -z "${PRODUCT_ACCEPTANCE_INPUT:-}" ] && [ -n "${FINALIZE_REUSE_PRODUCT_RECEIPT:-}" ]; then
+    FINALIZE_PRODUCT_ACCEPTANCE="$(product_acceptance_validate "$wt" "$FINALIZE_FEATURE_TREE" /dev/stdin <<< "$FINALIZE_REUSE_PRODUCT_RECEIPT")" || return 1
+  elif [ -n "$resume_record" ] && [ -z "${PRODUCT_ACCEPTANCE_INPUT:-}" ] && jq -e '.product_acceptance.version==1' "$resume_record" >/dev/null 2>&1; then
+    # O is unchanged: a new transaction may reuse the old receipt, but its evidence
+    # must still be present in the live worktree for the new archive.
+    reused="$(product_acceptance_resume_validate "$wt" "$FINALIZE_FEATURE_TREE" "$resume_record" "")" || return 1
+    reused="$(product_acceptance_receipt_input <<< "$reused")" || return 1
+    FINALIZE_PRODUCT_ACCEPTANCE="$(product_acceptance_validate "$wt" "$FINALIZE_FEATURE_TREE" /dev/stdin <<< "$reused")" || return 1
+    FINALIZE_REUSE_PRODUCT_RECEIPT="$reused"
+  else
+    FINALIZE_PRODUCT_ACCEPTANCE="$(product_acceptance_validate "$wt" "$FINALIZE_FEATURE_TREE" "${PRODUCT_ACCEPTANCE_INPUT:-}")" || return 1
+  fi
+  echo "[PRODUCT_ACCEPTANCE] $(jq -r .status <<< "$FINALIZE_PRODUCT_ACCEPTANCE") — 코드 승인과 별도, 적용 대상 feature tree의 기록"
+  mkdir -p "$src/$WORK_DIR" || return 1
   return 0
 }
 
 # 전체 흐름. 반환 0 FINALIZED / already finalized, 2 FINALIZE_CONFLICT 또는 APPLIED_CLEANUP_INCOMPLETE(사용자 확인 필요), 1 거부·오류(원본·worktree 불변)
 feature_worktree_finalize() { # id [branch-override] [path-override]
-  local id="$1" rc=0 vrc=0 rec="" rec_status="" rec_created="" src now_tree after_tree
+  local id="$1" rc=0 vrc=0 rec="" rec_status="" rec_created="" src now_tree after_tree FINALIZE_REUSE_PRODUCT_RECEIPT=""
   if feature_worktree_locate_existing "$id" "${2:-}" "${3:-}"; then :; else rc=$?; fi
   src="$(git rev-parse --show-toplevel)" || return 1
   # ---------- worktree 없음: 성공 기록이 있으면 already finalized, 없으면 거부(새 worktree 를 만들지 않는다) ----------

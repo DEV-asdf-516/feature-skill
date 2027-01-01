@@ -292,7 +292,7 @@ unit_recovery_records_present() {
   [ -e "$WORK_DIR/recovery/approved" ] || [ -L "$WORK_DIR/recovery/approved" ] ||
     [ -e "$WORK_DIR/recovery/obligations" ] || [ -L "$WORK_DIR/recovery/obligations" ]
 }
-unit_done_valid() { # unit-id [record] — record: 복구 코드가 완료 기록 자체의 유효성만 물을 때(해제된 세대의 재검증 의무는 보지 않는다)
+unit_done_contract_valid() { # unit-id [record] — record: 복구 코드가 완료 기록 자체의 유효성만 물을 때(해제된 세대의 재검증 의무는 보지 않는다)
   local done="$WORK_DIR/units/$1/done.json" st
   if [ -n "${CHAIN_RECOVERY_PLAN:-}" ]; then
     chain_recovery_unit_admissible "$1" || return 1
@@ -312,11 +312,17 @@ unit_done_valid() { # unit-id [record] — record: 복구 코드가 완료 기�
     *) return 1;;
   esac
 }
+# Incoming obligations are part of reuse, while recovery can still inspect the
+# intrinsic old completion to decide whether targeted revalidation is possible.
+unit_done_valid() {
+  unit_done_contract_valid "$@" || return 1
+  [ "${2:-}" = record ] || unit_handoff_checkpoint_valid "$1"
+}
 # 한 번의 읽기 전용 검사 안에서만 사용한다. 모델·검사·상태 쓰기를 넘어서 캐시하지 않는다.
 # 모든 대상이 CURRENT인 경우만 성공하며, 이전 런타임·손상·drift·복구는 원래 판정으로 돌린다.
 unit_checkpoint_batch() ( # preflight | all | prefix [stop-before-id] → 검증한 unit id 한 줄씩
   set -o pipefail
-  local mode="$1" stop="${2:-}" order id dir manifest specs hashes
+  local mode="$1" stop="${2:-}" order id dir manifest specs hashes handoff_rc=0
   local files=() ids=() opts=()
   [ -z "${CHAIN_RECOVERY_PLAN:-}" ] && ! unit_recovery_records_present || return 1
   [ -f "$UNITS_MANIFEST_LOCK" ] && [ -f "$CONTRACT_FILE" ] || return 1
@@ -365,12 +371,24 @@ unit_checkpoint_batch() ( # preflight | all | prefix [stop-before-id] → 검증
                 $done[0].unit_contract_fingerprint==$meta[0].fingerprint)))]
         | length==$n and all
       end' "${files[@]}" >/dev/null || return 1
+  if [ "$mode" != preflight ]; then
+    # Keep the no-handoff batched path batched. Re-read on each call, never
+    # cache graph absence across a worker/check boundary.
+    jq -es 'any(.[]; has("handoffs") or has("completed_handoffs") or has("incoming_handoffs"))' "${files[@]}" >/dev/null || handoff_rc=$?
+    case "$handoff_rc" in
+      0) for id in "${ids[@]}"; do unit_handoff_checkpoint_valid "$id" || return 1; done;;
+      1) ;;
+      *) return 1;;
+    esac
+  fi
   printf '%s\n' "${ids[@]}"
 )
 
 all_units_done() {
-  unit_checkpoint_batch all >/dev/null 2>&1 && return 0
-  local id; for id in $(unit_ids); do unit_done_valid "$id" || return 1; done
+  if ! unit_checkpoint_batch all >/dev/null 2>&1; then
+    local id; for id in $(unit_ids); do unit_done_valid "$id" || return 1; done
+  fi
+  unit_handoffs_settled
 }
 
 # ---------- unit 간 rolling implementation context ----------
@@ -451,3 +469,6 @@ impl_context_delta() { # base-context-json-text
   jq -nc --arg bs "$(printf '%s' "$1" | sha256_stdin)" --arg ts "$(printf '%s' "$(cat "$IMPL_CONTEXT_FILE")" | sha256_stdin)" --argjson a "$added" --argjson u "$updates" \
     '{base_sha:$bs, target_sha:$ts, added_units:$a, updates:$u}'
 }
+
+# Structured cross-unit obligations share the unit checkpoint lifecycle.
+source "$(dirname "${BASH_SOURCE[0]}")/handoff.sh"

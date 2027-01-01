@@ -67,6 +67,10 @@ unit_fixture() {
   unit_contract_current() { UC_LOCAL="$(cat "$ud/current")"; UC_GLOBAL=G; UC_DIR="$ud"; }
   unit_contract_fingerprint_of() { printf '%s:%s\n' "$1" "$2"; }
   unit_contract_text_only() { :; }
+  # This fixture isolates reverify. Production handoff checkpoint semantics are
+  # tested by smoke-unit-handoffs.sh; control only that boundary here.
+  fixture_handoff_rc=0
+  unit_handoff_checkpoint_valid() { [ "$1" = u ] || return 1; return "$fixture_handoff_rc"; }
   unit_check_run() { :; }
   unit_verify_last_n() { if [ -e "$ud/targeted-test-01.log" ]; then echo 1; else echo 0; fi; }
   unit_spec_hash() { echo spec; }
@@ -75,6 +79,33 @@ unit_fixture() {
   unit_contract_write_baseline() { jq -n --arg f "$UC_LOCAL:$UC_GLOBAL" '{fingerprint:$f}' > "$ud/contract.json"; }
   write_state() { :; }
 }
+check_reverify_no_handoff() (
+  unit_fixture state-reverify-handoff-free
+  action="printf checked > $ud/test-ran"
+  unit_reverify_confirmed u "$ud" || return 1
+  [ "$(cat "$ud/test-ran")" = checked ] && [ ! -e "$ud/reverify.json" ] &&
+    [ -f "$ud/contract.json" ] && [ ! -e "$ud/worker-rerun-owed.json" ] &&
+    jq -e '.fingerprint=="B:G"' "$ud/contract.json" >/dev/null &&
+    jq -e '.unit_contract_fingerprint=="B:G" and .contract_determinations[0].decision=="unaffected_text_only"' "$ud/done.json" >/dev/null &&
+    jq -se 'length==1 and .[0].status=="PASS" and (.[0].requires_worker|not)' "$ud/targeted-test.history.jsonl" >/dev/null &&
+    compgen -G "$ud/reverify.used.*.json" >/dev/null
+)
+check_reverify_blocked_handoff() (
+  unit_fixture state-reverify-handoff-blocked
+  fixture_handoff_rc=1
+  action="printf unexpected > $ud/test-ran"
+  local before_done before_approval rc
+  before_done="$(sha256_stdin < "$ud/done.json")"
+  before_approval="$(sha256_stdin < "$ud/reverify.json")"
+  set +e; (unit_reverify_confirmed u "$ud"); rc=$?; set -e
+  [ "$rc" = 1 ] &&
+    [ "$(sha256_stdin < "$ud/done.json")" = "$before_done" ] &&
+    [ "$(sha256_stdin < "$ud/reverify.json")" = "$before_approval" ] &&
+    [ ! -e "$ud/test-ran" ] && [ ! -e "$ud/targeted-test-01.log" ] &&
+    [ ! -e "$ud/targeted-test.history.jsonl" ] && [ ! -e "$ud/contract.json" ] &&
+    [ ! -e "$ud/worker-rerun-owed.json" ] && [ ! -e "$WORK_DIR/stop" ] &&
+    ! compgen -G "$ud/reverify.used.*.json" >/dev/null
+)
 check_reverify_change() (
   unit_fixture state3
   action="echo C > $ud/current"
@@ -244,7 +275,7 @@ check_write_state_large_history() (
   STATE="$T/state-large/fresh.json"; write_state worker RUNNING "" "" && jq -e '(.history | length) == 1' "$STATE" >/dev/null
 )
 fail=0
-cases="index env reverify_change reverify_write_failure gap failed_resume affected_supersedes continuation_env env_key_name resubmitted_approval invalid_reverify_command nonidentifier_env ignored_exec_bit baseline_notice_shape usage_observed_counts write_state_large_history"
+cases="index env reverify_no_handoff reverify_blocked_handoff reverify_change reverify_write_failure gap failed_resume affected_supersedes continuation_env env_key_name resubmitted_approval invalid_reverify_command nonidentifier_env ignored_exec_bit baseline_notice_shape usage_observed_counts write_state_large_history"
 for case_name in ${TEST_FEATURE008_CASES:-$cases}; do
   if "check_$case_name"; then printf 'PASS %s\n' "$case_name"; else printf 'FAIL %s\n' "$case_name"; fail=$((fail+1)); fi
 done

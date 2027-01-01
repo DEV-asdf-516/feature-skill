@@ -32,7 +32,7 @@ doc_gap_worker_run_start() { # identity before_tree result_path
 doc_gap_worker_run_done() { # after_tree
   local result sha
   result="$(doc_gap_field '.worker_run.result // ""')"
-  worker_result_valid "$result" && jq -e '.status=="DONE"' "$result" >/dev/null 2>&1 || return 1
+  worker_result_valid "$result" && worker_handoff_context_valid "$result" "" && jq -e '.status=="DONE"' "$result" >/dev/null 2>&1 || return 1
   sha="$(sha256_stdin < "$result")" || return 1
   jq --arg a "$1" --arg s "$sha" --arg now "$(date '+%FT%T%z')" \
     '.worker_run += {state:"DONE", after_tree:$a, result_sha256:$s, finished_at:$now} | .updated_at=$now' \
@@ -63,7 +63,7 @@ doc_gap_worker_run_verdict() { # identity cur_tree
     DONE)
       [ "$before" = "$(doc_gap_field '.source_tree')" ] || { printf '기록된 호출 전 tree(%s)가 체크포인트 source tree 와 다르다' "$before"; return 12; }
       [ "$cur_tree" = "$after" ] || { printf '%s' "$after"; return 11; }
-      worker_result_valid "$result" && jq -e '.status=="DONE"' "$result" >/dev/null 2>&1 && [ "$cur_sha" = "$(doc_gap_field '.worker_run.result_sha256 // ""')" ] \
+      worker_result_valid "$result" && worker_handoff_context_valid "$result" "" && jq -e '.status=="DONE"' "$result" >/dev/null 2>&1 && [ "$cur_sha" = "$(doc_gap_field '.worker_run.result_sha256 // ""')" ] \
         || { printf '결과 파일(%s)이 완료 기록 당시와 다르거나 유효한 DONE 이 아니다' "$result"; return 12; }
       return 10;;
     STARTED)
@@ -112,7 +112,7 @@ doc_gap_review_entry_verdict() { # identity cur_tree
     printf '완료 기록된 review-gap 워커 실행의 식별자가 지금의 리뷰 내용·미결정·사용자 결정·계약과 다르다'; return 12
   fi
   if [ -n "$result" ] && [ -f "$result" ]; then cur_sha="$(sha256_stdin < "$result")" || { printf '결과 파일 해시 계산 실패'; return 12; }; fi
-  worker_result_valid "$result" && jq -e '.status=="DONE"' "$result" >/dev/null 2>&1 && [ "$cur_sha" = "$(doc_gap_field '.worker_run.result_sha256 // ""')" ] \
+  worker_result_valid "$result" && worker_handoff_context_valid "$result" "" && jq -e '.status=="DONE"' "$result" >/dev/null 2>&1 && [ "$cur_sha" = "$(doc_gap_field '.worker_run.result_sha256 // ""')" ] \
     || { printf '결과 파일(%s)이 완료 기록 당시와 다르거나 유효한 DONE 이 아니다' "$result"; return 12; }
   if ! doc_gap_review_progressed; then
     [ "$cur_tree" = "$after" ] || { printf '%s' "$after"; return 11; }

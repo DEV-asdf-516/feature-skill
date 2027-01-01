@@ -110,15 +110,16 @@ feature_finalize_archive() {
   git -C "$src" diff-tree -r -p --binary --no-renames "$FINALIZE_BASE_TREE" "$FINALIZE_FEATURE_TREE" > "$dir/feature.patch" \
     || { echo "[FAIL] feature.patch 기록 실패" >&2; return 1; }
   cp -R "$FEATURE_ROOT/$WORK_DIR" "$dir/agent-work" || { echo "[FAIL] worktree .agent-work 보존 실패" >&2; return 1; }
+  product_acceptance_archive_check "$dir" "${FINALIZE_PRODUCT_ACCEPTANCE:-null}" || return 1
   FINALIZE_ARCHIVE_DIR="$dir"; FINALIZE_RECORD="$dir/finalize.json"
   jq -n --argjson version "$FEATURE_FINALIZE_VERSION" --arg feature "$id" --arg branch "$FEATURE_BRANCH" --arg worktree "$FEATURE_ROOT" \
      --arg source_root "$src" --arg main_root "$FEATURE_MAIN_ROOT" --arg head "$(git -C "$src" rev-parse HEAD 2>/dev/null || true)" \
      --arg created "$(jq -r '.created_at // empty' "$FEATURE_META")" \
      --arg base "$FINALIZE_BASE_TREE" --arg feat "$FINALIZE_FEATURE_TREE" --arg src_tree "$FINALIZE_SOURCE_TREE" --arg merge "${FINALIZE_MERGE_TREE:-}" \
      --argjson conflicts "$conflicts_json" --arg now "$(date '+%FT%T%z')" --arg approval "$(feature_finalize_approval_kind)" \
-     --argjson acceptance "$(feature_finalize_acceptance_json)" --argjson merge_verification "${FINALIZE_MERGE_VERIFY:-null}" --argjson runtime "$runtime" \
+     --argjson product_acceptance "${FINALIZE_PRODUCT_ACCEPTANCE:-null}" --argjson acceptance "$(feature_finalize_acceptance_json)" --argjson merge_verification "${FINALIZE_MERGE_VERIFY:-null}" --argjson runtime "$runtime" \
      '{version:$version, feature:$feature, branch:$branch, worktree:$worktree, source_root:$source_root, main_root:$main_root, head:$head,
-       approval:$approval, acceptance:$acceptance, merge_verification:$merge_verification,
+       approval:$approval, acceptance:$acceptance, product_acceptance:$product_acceptance, merge_verification:$merge_verification,
        bootstrap_created_at:$created, base_tree:$base, feature_tree:$feat, source_before_tree:$src_tree,
        merge_tree:(if $merge=="" then null else $merge end), source_after_tree:null, conflict_files:$conflicts,
        status:"PENDING", cleanup:{worktree_removed:false, branch_deleted:false, error:null}, finalized_at:null, updated_at:$now}

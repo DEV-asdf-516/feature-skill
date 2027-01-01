@@ -308,6 +308,7 @@ for mode in plain strict; do
   for form in absolute basename; do
     cwd="$TMP/empty"; entry="$CR/chain-recovery.sh"
     [ "$form" != basename ] || { cwd="$CR"; entry=chain-recovery.sh; }
+    for seed in clean foreign; do
     ( cd "$cwd" && bash --noprofile --norc -c '
       [ "$2" != strict ] || set -euo pipefail
       # 결속 버전 바깥을 가리켜도 entry 의 형제 모듈만 읽어야 한다.
@@ -316,37 +317,49 @@ for mode in plain strict; do
       trap ":" USR1
       before_pwd=$PWD; before_flags=$-; before_args=$(printf "%s\n" "$@")
       before_traps=$(trap -p); before_umask=$(umask)
-      before_vars=""; after_vars=""; defs=""; receipt=""; scope=""
-      before_vars=$(compgen -A variable | LC_ALL=C sort)
+      before_vars=""; after_vars=""; defs=""; receipt=""; scope=""; handoff=""; foreign_def=""
+      if [ "$3" = foreign ]; then
+        unit_handoff_revalidation_eligible() { return 77; }
+        foreign_def=$(declare -f unit_handoff_revalidation_eligible)
+        HANDOFF_RECOVERY_ROWS_JQ=FOREIGN_RUNTIME
+      fi
+      before_vars=$(compgen -A variable | grep -v -E "^(CHAIN_RECOVERY_(RECEIPT|IN_SCOPE)_JQ|HANDOFF_RECOVERY_ROWS_JQ)$" | LC_ALL=C sort)
       source "$1"
-      after_vars=$(compgen -A variable | grep -v -E "^CHAIN_RECOVERY_(RECEIPT|IN_SCOPE)_JQ$" | LC_ALL=C sort)
+      after_vars=$(compgen -A variable | grep -v -E "^(CHAIN_RECOVERY_(RECEIPT|IN_SCOPE)_JQ|HANDOFF_RECOVERY_ROWS_JQ)$" | LC_ALL=C sort)
       [ "$before_vars" = "$after_vars" ] || exit 1
       for f in contract_binding plan seal activate gap_publish_finish decide accept_worker start_late \
           lineage_proven revalidate discarded_request status cancel_if_requested receipt_integrity write_receipt; do
         declare -F "chain_recovery_$f" >/dev/null || exit 1
       done
-      defs=$(declare -f); receipt=$CHAIN_RECOVERY_RECEIPT_JQ; scope=$CHAIN_RECOVERY_IN_SCOPE_JQ
+      declare -F unit_handoff_revalidation_eligible >/dev/null || exit 1
+      [ "$(declare -f unit_handoff_revalidation_eligible)" != "$foreign_def" ] &&
+        [ "$HANDOFF_RECOVERY_ROWS_JQ" != FOREIGN_RUNTIME ] || exit 1
+      case "$CHAIN_RECOVERY_RECEIPT_JQ" in "$HANDOFF_RECOVERY_ROWS_JQ"*) ;; *) exit 1;; esac
+      defs=$(declare -f); receipt=$CHAIN_RECOVERY_RECEIPT_JQ; scope=$CHAIN_RECOVERY_IN_SCOPE_JQ; handoff=$HANDOFF_RECOVERY_ROWS_JQ
       # 읽었다는 전역 플래그로 건너뛰지 않고 종전 정의를 매번 복원한다.
       chain_recovery_status() { return 77; }
-      CHAIN_RECOVERY_RECEIPT_JQ=changed; CHAIN_RECOVERY_IN_SCOPE_JQ=changed
+      unit_handoff_revalidation_eligible() { return 77; }
+      CHAIN_RECOVERY_RECEIPT_JQ=changed; CHAIN_RECOVERY_IN_SCOPE_JQ=changed; HANDOFF_RECOVERY_ROWS_JQ=changed
       source "$1"
       [ "$defs" = "$(declare -f)" ] && [ "$receipt" = "$CHAIN_RECOVERY_RECEIPT_JQ" ] \
-        && [ "$scope" = "$CHAIN_RECOVERY_IN_SCOPE_JQ" ] || exit 1
+        && [ "$scope" = "$CHAIN_RECOVERY_IN_SCOPE_JQ" ] && [ "$handoff" = "$HANDOFF_RECOVERY_ROWS_JQ" ] || exit 1
       [ "$before_pwd" = "$PWD" ] && [ "$before_flags" = "$-" ] \
         && [ "$before_args" = "$(printf "%s\n" "$@")" ] && [ "$before_traps" = "$(trap -p)" ] \
         && [ "$before_umask" = "$(umask)" ] || exit 1
-    ' _ "$entry" "$mode" 'argument with spaces' ) > "$TMP/out" 2> "$TMP/err"; rc=$?
+    ' _ "$entry" "$mode" "$seed" 'argument with spaces' ) > "$TMP/out" 2> "$TMP/err"; rc=$?
     [ "$rc" -eq 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] \
-      || { cat "$TMP/out" "$TMP/err"; fail "L11: 사슬 복구 $mode/$form source·재source의 정의·호출자 상태가 달라짐(rc $rc)"; }
+      || { cat "$TMP/out" "$TMP/err"; fail "L11: 사슬 복구 $mode/$form/$seed source·재source의 정의·호출자 상태가 달라짐(rc $rc)"; }
+    done
   done
 done
 [ -z "$(ls -A "$TMP/empty")" ] || fail "L11: source 가 현재 디렉터리에 파일을 만듦"
 # 완전하지 않은 배치는 마지막 모듈이 성공했다고 로드 성공으로 바꾸지 않는다.
-for missing in evidence receipt; do
-  mv "$CR/chain-recovery/$missing.sh" "$TMP/$missing.keep"
-  bash -c 'source "$1"' _ "$CR/chain-recovery.sh" > "$TMP/out" 2> "$TMP/err"; rc=$?
-  mv "$TMP/$missing.keep" "$CR/chain-recovery/$missing.sh"
-  [ "$rc" -ne 0 ] && grep -qF "/chain-recovery/$missing.sh" "$TMP/err" \
+for missing in chain-recovery/evidence.sh chain-recovery/receipt.sh handoff-recovery.sh; do
+  mv "$CR/$missing" "$TMP/${missing##*/}.keep"
+  # A foreign function/constant must not hide a missing sibling.
+  bash -c 'unit_handoff_revalidation_eligible() { return 77; }; HANDOFF_RECOVERY_ROWS_JQ=FOREIGN_RUNTIME; source "$1"' _ "$CR/chain-recovery.sh" > "$TMP/out" 2> "$TMP/err"; rc=$?
+  mv "$TMP/${missing##*/}.keep" "$CR/$missing"
+  [ "$rc" -ne 0 ] && grep -qF "/$missing" "$TMP/err" \
     || fail "L11: 빠진 모듈을 성공으로 처리함(rc $rc)"
 done
 pass "L11: 사슬 복구 진입점의 경로 결속·무출력·호출자 상태·반복 source·불완전 배치 실패"

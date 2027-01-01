@@ -109,7 +109,8 @@ run_unit() { # unit-id
     mv "$unit_dir/reverify.json" "$unit_dir/reverify.used.$(date '+%Y%m%d-%H%M%S').json" || env_error "unit $id: 남아 있는 재검증 표식 소비 실패"
   fi
   # 해제된 복구 세대의 재검증 의무가 남은 unit 은 후속 복구 계획에서만 완료로 돌아간다
-  local obligated=0
+  local obligated=0 handoff_pending=0
+  if [ -f "$unit_dir/done.json" ] && ! unit_handoff_checkpoint_valid "$id"; then handoff_pending=1; fi
   if [ -z "${CHAIN_RECOVERY_PLAN:-}" ] && [ -f "$unit_dir/done.json" ] && unit_recovery_records_present; then
     source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
     if chain_recovery_unit_obligated "$id"; then obligated=1; fi
@@ -125,7 +126,7 @@ run_unit() { # unit-id
     if [ "$seen" -eq 1 ] && [ -f "$WORK_DIR/units/$u/done.json" ]; then later="$later$u "; fi
     [ "$u" != "$id" ] || seen=1
   done
-  if { [ -n "$later" ] || [ "$obligated" = 1 ]; } && [ -z "${CHAIN_RECOVERY_PLAN:-}" ]; then
+  if { [ -n "$later" ] || [ "$obligated" = 1 ] || [ "$handoff_pending" = 1 ]; } && [ -z "${CHAIN_RECOVERY_PLAN:-}" ]; then
     local recovery_plan recovery_id recovery_flag plan_rc=0 recovery_why=""
     source "$SKILL_DIR/scripts/lib/contract/chain-recovery.sh"
     recovery_plan="$(chain_recovery_plan)" || plan_rc=$?

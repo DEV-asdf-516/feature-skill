@@ -50,8 +50,9 @@ pub(super) fn edit_at(
 
 /// The version-1 contract schema: the file without the fields, definitions and conditions that only version 2 has.
 pub(super) fn version_one_view(root: &JsValue) -> JsValue {
-    let dropped: [&[&str]; 5] = [
+    let dropped: [&[&str]; 6] = [
         &["$defs", "change_ref"],
+        &["$defs", "design_contract", "properties", "user_action_ref"],
         &["$defs", "change", "properties", "operation"],
         &["$defs", "decision", "properties", "change_refs"],
         &["$defs", "decision", "if"],

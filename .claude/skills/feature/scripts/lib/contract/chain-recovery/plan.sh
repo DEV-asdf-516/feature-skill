@@ -269,6 +269,9 @@ chain_recovery_build_plan() { # ''|successor|release
         mode=revalidate
         if [ "$affected" = 1 ]; then later=1; reason=EARLIER_UNIT_CHANGES
         elif jq -e --arg u "$id" 'any(.[]; .units | index($u) != null)' <<< "$obligations" >/dev/null; then reason=RELEASE_OBLIGATION
+        elif ! unit_handoff_checkpoint_valid "$id"; then
+          reason=HANDOFF_EVIDENCE_CHANGED
+          if ! unit_handoff_revalidation_eligible "$id"; then mode=rerun; affected=1; reason=HANDOFF_IMPLEMENTATION_REQUIRED; fi
         elif [ -n "${CHAIN_RECOVERY_PLAN:-}" ] && ! unit_done_valid "$id"; then reason=COMPLETION_NOT_ADMISSIBLE
         else mode=preserve; reason=COMPLETION_CURRENT; fi
       else

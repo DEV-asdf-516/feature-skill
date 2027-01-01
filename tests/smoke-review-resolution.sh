@@ -675,7 +675,7 @@ grep -q 'SKILL REFERENCE\] USER_ACCEPTED_UNAPPROVED' "$TMP/run.log" || fail "13(
 # §15.4: 사후 보고서가 리뷰·검증·수용·반영을 나눠 적는다(DONE·승인됨이라고 쓰지 않는다)
 jq -e '.version == 4 and .status == "USER_ACCEPTED_UNAPPROVED" and .outcome.review_status == "NOT_APPROVED" and .outcome.verification_status == "PASS"
   and .outcome.user_acceptance == "ACCEPT_CURRENT" and .outcome.apply_status == "NOT_APPLIED" and ([.outcome.unresolved_issues[].id] == ["R-01","R-02"])
-  and .outcome.summary == "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 미반영"' .agent-work/post-run-report.json >/dev/null \
+  and .outcome.summary == "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 미반영 / 제품 수동 인수 NOT_REQUIRED" and .outcome.product_acceptance.status == "NOT_REQUIRED" and .outcome.product_acceptance.accepted == false' .agent-work/post-run-report.json >/dev/null \
   || fail "13(d): 사후 보고서가 수용 종료를 구분하지 않음: $(jq -c '{version,status,outcome}' .agent-work/post-run-report.json 2>/dev/null)"
 # (e) 종료 뒤: 옵션 없는 재실행·재승인·새 리뷰 시도·결정 재제출 모두 모델 0회, 상태 바이트 불변
 done13() { cat .agent-work/run-state.json .agent-work/user-acceptance.json .agent-work/review-escalation-resume.json .agent-work/review-resolutions.jsonl .agent-work/review-impl.json | shasum -a 256; }
@@ -775,7 +775,7 @@ AFTER14="$(src14)"
 rc="$(run_runner --feature "$F14" --apply-unapproved --accept-merge "$MERGE14")"; [ "$rc" -eq 0 ] && grep -q 'already applied' "$TMP/run.log" || fail "14(f): 재실행이 already applied 가 아님 ($rc)"
 rc="$(run_runner --feature "$F14" --finalize)"; [ "$rc" -eq 1 ] || fail "14(f): 미승인 반영 뒤 정상 finalize 가 거부되지 않음 ($rc)"
 rc="$(run_runner --feature "$F14")"; [ "$rc" -eq 0 ] && grep -q '사용자 수용으로 끝난 피처' "$TMP/run.log" || fail "14(f): 옵션 없는 재실행이 종료 상태가 아님 ($rc)"
-jq -e '.outcome.apply_status == "APPLIED_UNAPPROVED" and .outcome.summary == "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 반영 완료" and (.outcome.apply_record | type) == "string"' "$WT14/.agent-work/post-run-report.json" >/dev/null \
+jq -e '.outcome.apply_status == "APPLIED_UNAPPROVED" and .outcome.summary == "검사 통과 / 리뷰 미승인 / 사용자 예외 수용 / 원본 반영 완료 / 제품 수동 인수 NOT_REQUIRED" and .outcome.product_acceptance.status == "NOT_REQUIRED" and .outcome.product_acceptance.accepted == false and (.outcome.apply_record | type) == "string"' "$WT14/.agent-work/post-run-report.json" >/dev/null \
   || fail "14(f): 반영 뒤 재실행이 사후 보고서의 반영 상태를 갱신하지 않음: $(jq -c .outcome "$WT14/.agent-work/post-run-report.json" 2>/dev/null)"
 [ "$(src14)" = "$AFTER14" ] && [ "$(raw14)" = "$IDX14" ] && [ "$(archives14)" = 1 ] || fail "14(f): 재실행이 원본·index 를 바꾸거나 archive 를 더 만듦"
 no_models "14(f)"

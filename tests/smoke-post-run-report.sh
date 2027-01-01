@@ -28,6 +28,7 @@ REPORT=.agent-work/post-run-report.json
 [ -f "$REPORT" ] || fail "D1: DONE 뒤 보고서가 없음"
 jq -e --arg fp "$(cat .agent-work/approved.fingerprint)" '.version==4 and .status=="DONE" and .source_fingerprint==$fp and (.generated_at|type)=="string"
   and .outcome.review_status=="APPROVED" and .outcome.user_acceptance=="NOT_APPLICABLE" and .source_acceptance=="ABSENT"
+  and .outcome.product_acceptance.status=="NOT_REQUIRED" and (.outcome.product_acceptance.accepted|not) and (.source_product_acceptance|type)=="string"
   and (.cost_summary|type)=="object" and (.verification_summary|type)=="object" and (.failure_analysis|type)=="array" and (.rule_candidates|type)=="array"' "$REPORT" >/dev/null \
   || fail "D1: 보고서 구조 불일치: $(jq -c 'keys' "$REPORT")"
 grep -q '사후 분석 보고서: .agent-work/post-run-report.json' "$TMP/run.log" || fail "D1: 로그에 보고서 경로가 없음"

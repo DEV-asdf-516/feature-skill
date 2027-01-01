@@ -175,6 +175,41 @@
         "remove"
       ],
       "additionalProperties": false
+    },
+    "handoffs": {
+      "type": "array",
+      "description": "Required behavior owned by a later unit, not implementation completed by this worker. Use [] if none.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "design_ref": {
+            "type": "string",
+            "pattern": "^DES-[0-9]{3,}$"
+          },
+          "implementation_ref": {
+            "type": "string",
+            "pattern": "^IMP-[0-9]{3,}$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "design_ref",
+          "implementation_ref",
+          "reason"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "completed_handoffs": {
+      "type": "array",
+      "description": "Exact incoming handoff keys implemented and checked in this turn. Use [] if none.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
     }
   },
   "required": [
@@ -182,7 +217,9 @@
     "undecided",
     "delegated_choices",
     "tests",
-    "context_updates"
+    "context_updates",
+    "handoffs",
+    "completed_handoffs"
   ],
   "additionalProperties": false
 }

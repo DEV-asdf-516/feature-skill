@@ -60,7 +60,7 @@ chain_recovery_decide_failure() { # unit, mode, directory of a verified revalida
 }
 
 chain_recovery_revalidate() { # unit ID, [mode]; 0 reused, 1 approved rerun, 2 neither (callers do not continue); always records a verdict
-  local id="$1" mode="${2:-initial}" ud="$WORK_DIR/units/$1" dest prior tree n argv0 arg timeout check_rc=0 pending receipt nonce inputs observed rc=0
+  local id="$1" mode="${2:-initial}" ud="$WORK_DIR/units/$1" dest prior tree n argv0 arg timeout check_rc=0 pending receipt nonce inputs observed rc=0 incoming
   local argv=() unset_env=() output="" result="" out=(chain_recovery_decide "$1" "${2:-initial}")
   dest="$(chain_recovery_result_dir)/results/$id"
   [ "$mode" = initial ] || dest="$dest/$mode"
@@ -76,6 +76,13 @@ chain_recovery_revalidate() { # unit ID, [mode]; 0 reused, 1 approved rerun, 2 n
       { "${out[@]}" BLOCKED_UNSAFE EVIDENCE_MISMATCH false '' "$ud/done.json" "$(chain_recovery_result_dir)/plan.json"; return; };;
   esac
   ! observed="$(chain_recovery_verdict_link "$id" "$mode")" || { "${out[@]}" BLOCKED_UNSAFE RECORD_SYMLINKED false '' "$observed"; return; }
+  # New/removed/changed declarations (or a missing original ACK) require an
+  # implementation turn. Only a changed source binding of an already ACKed
+  # declaration may renew through the ordinary deterministic revalidation.
+  incoming="$(unit_handoff_recovery_context "$id")" ||
+    { "${out[@]}" BLOCKED_UNSAFE HANDOFF_EVIDENCE_INVALID false '' "$ud/done.json"; return; }
+  unit_handoff_revalidation_eligible "$id" "$incoming" ||
+    { "${out[@]}" RERUN_REQUIRED HANDOFF_IMPLEMENTATION_REQUIRED false '' "$ud/done.json"; return; }
   tree="$(snapshot_worktree_tree)" && observed="$(chain_recovery_live_ignored_manifest "$id")" &&
     inputs="$(printf '%s' "$observed" | sha256_stdin)" || { "${out[@]}" RETRY_CHECK GIT_EXEC_ERROR false ''; return; }
   if [ -e "$dest/revalidate-failed.json" ] || [ -L "$dest/revalidate-failed.json" ]; then
@@ -126,7 +133,8 @@ chain_recovery_revalidate() { # unit ID, [mode]; 0 reused, 1 approved rerun, 2 n
       "${out[@]}" RETRY_CHECK LEGACY_RECEIPT_UNVERIFIED true '' "$receipt"
       return
     fi
-    chain_recovery_receipt_check_current "$id" "$receipt" ||
+    chain_recovery_receipt_check_current "$id" "$receipt" &&
+      unit_handoff_receipt_current "$id" "$receipt" "$incoming" ||
       { "${out[@]}" BLOCKED_UNSAFE RECEIPT_MISMATCH true '' "$receipt"; return; }
     rm -f -- "$pending" || { "${out[@]}" RETRY_CHECK RECORD_FAILED true '' "$pending"; return; }
     "${out[@]}" REVALIDATED_PASS CHECKS_PASSED true PASS "$receipt" "$persisted_log"
@@ -144,7 +152,8 @@ chain_recovery_revalidate() { # unit ID, [mode]; 0 reused, 1 approved rerun, 2 n
   # final-provisional children) reads its existing receipt before writing it.
   if [ -f "$receipt" ]; then
     if ! chain_recovery_receipt_legacy "$receipt" &&
-       chain_recovery_late_pass_receipt "$id" "$receipt" "$tree" "$inputs" "$prior"; then
+       chain_recovery_late_pass_receipt "$id" "$receipt" "$tree" "$inputs" "$prior" &&
+       unit_handoff_receipt_current "$id" "$receipt" "$incoming"; then
       chain_recovery_inputs_current "$CHAIN_RECOVERY_PLAN" && chain_recovery_receipt_check_current "$id" "$receipt" ||
         { "${out[@]}" BLOCKED_UNSAFE RECEIPT_MISMATCH false '' "$receipt"; return; }
       # Rebuild the in-memory decision, but preserve an identical durable PASS.
@@ -216,7 +225,9 @@ chain_recovery_revalidate() { # unit ID, [mode]; 0 reused, 1 approved rerun, 2 n
     chain_recovery_decide_failure "$id" "$mode" "$dest" "$output"
     return
   fi
-  chain_recovery_write_receipt "$id" "$dest" "$prior" "$tree" "$inputs" "$observed" "$nonce" "$output" &&
+  [ "$incoming" = "$(unit_handoff_recovery_context "$id")" ] ||
+    { "${out[@]}" BLOCKED_UNSAFE HANDOFF_CHANGED_DURING_CHECK true '' "$ud/done.json"; return; }
+  chain_recovery_write_receipt "$id" "$dest" "$prior" "$tree" "$inputs" "$observed" "$nonce" "$output" "$incoming" &&
     rm -f -- "$pending" || { "${out[@]}" RETRY_CHECK RECORD_FAILED true '' "$dest/revalidate.json"; return; }
   "${out[@]}" REVALIDATED_PASS CHECKS_PASSED true PASS "$dest/revalidate.json" "$output" || return "$?"
   log "unit $id: 복구 완료 증거 보존, 현 계약·targeted test 재검증 통과(재검증에서 새 워커 없음)"
@@ -246,7 +257,8 @@ chain_recovery_finish_units() { # 0 finished, 3 continue the unit loop, 2 stop w
       prior="$(chain_recovery_done_evidence "$id")" && chain_recovery_receipt_integrity "$id" "$rec" "$prior" &&
         tested="$(jq -er '.tree | select(type=="string" and test("^[0-9a-f]{40,64}$"))' "$rec")" ||
         { chain_recovery_stop_at "$id" "$mode" 1 RECEIPT_MISMATCH "$rec"; return 2; }
-      if ! chain_recovery_receipt_legacy "$rec" && [ "$tested" = "$tree" ] && jq -e --arg i "$inputs" '.ignored_inputs_sha256 == $i' "$rec" >/dev/null; then continue; fi
+      if ! chain_recovery_receipt_legacy "$rec" && [ "$tested" = "$tree" ] && jq -e --arg i "$inputs" '.ignored_inputs_sha256 == $i' "$rec" >/dev/null &&
+        unit_handoff_receipt_current "$id" "$rec"; then continue; fi
       mode="final-provisional-$tree-$inputs"
     else
       tested="$(worker_unit_done_tree "$id")" || { chain_recovery_stop_at "$id" "$mode" 1 DONE_INVALID "$WORK_DIR/units/$id/done-tree.json"; return 2; }

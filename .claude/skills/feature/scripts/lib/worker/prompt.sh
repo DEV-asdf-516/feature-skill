@@ -4,7 +4,7 @@
 worker_render_prompt() {
   # REVIEW_FILE / GAP_CONTEXT 는 review-gap 호출(worker-review-gap.md)에서 호출자가 채운다. [Modified] unit 워커 턴(worker-unit.md)에서는
   # 이 unit 의 해결된 미결정(doc-gap-resume.json ↔ 원장 USER_DECISION, gap key 연결)만 GAP_CONTEXT 로 들어가고 그 외(정상 최초 호출)는 빈 문자열이다.
-  local unit_turn="" changed_contract="" uc_rc=0
+  local unit_turn="" changed_contract="" uc_rc=0 unit_handoff_block=""
   if [ -n "$unit_dir" ]; then
     rm -f "$unit_dir/resolved-gaps.json"
     if [ "$tag" = worker ]; then
@@ -38,6 +38,13 @@ worker_render_prompt() {
     unit_contract="[UNIT CONTRACT]
 $unit_contract
 [/UNIT CONTRACT]"
+    local incoming_handoffs
+    incoming_handoffs="$(unit_incoming_handoffs "$unit_id")" || env_error "unit $unit_id: incoming handoff 구성 실패"
+    unit_handoff_block="
+[INCOMING HANDOFFS]
+$incoming_handoffs
+[/INCOMING HANDOFFS]
+For DONE, implement and check every incoming key and list it in completed_handoffs. A manual acceptance is not permission to omit implementation. If an upstream behavior is absent from your IMP contract, report DOC_GAP instead of silently dropping it. Report any remaining cross-unit behavior in handoffs with design_ref, implementation_ref and reason; the target must already belong to a later unit and realize the same DES with acceptance coverage. This does not transfer work owned by your current IMP or permit out-of-scope writes. Otherwise use handoffs:[] and completed_handoffs:[]."
     unit_scope_block="[UNIT SCOPE] $(jq -c '.scope' "$unit_dir/unit.json")" || env_error "unit $unit_id: [UNIT SCOPE] 구성 실패"
   else
     # unit 없는 워커 턴(verify 수정·검사 수정·리뷰 gap): 전체 IMPL 계약 + scope=design·impl 결정 TOON 한 번([FEATURE CONTRACT], 설계 4.12)
@@ -59,7 +66,7 @@ $feature_contract
   reuse_rules="$(< "$SKILL_DIR/prompts/role-rules/worker-reuse.md")" && [ -n "${reuse_rules//[[:space:]]/}" ] \
     || env_error "워커 재사용 지시를 읽을 수 없음: $SKILL_DIR/prompts/role-rules/worker-reuse.md"
   prompt="$(REUSE_RULES="$reuse_rules" WORKER_RULES="$worker_rules" REFERENCE_CODE="$reference_code" ROLE_RULES="$role_rules" WORK_DIR="$WORK_DIR" TEST_CMD="$TEST_CMD" TEST_LOG="${TEST_LOG:-}" \
-    UNIT_CONTRACT="$unit_contract" UNIT_SCOPE="$unit_scope_block" FEATURE_CONTRACT="$feature_contract" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
+    UNIT_CONTRACT="$unit_contract$unit_handoff_block" UNIT_SCOPE="$unit_scope_block" FEATURE_CONTRACT="$feature_contract" UNIT_ID="$unit_id" IMPL_CONTEXT="$impl_context" REVIEW_FILE="${REVIEW_FILE:-}" GAP_CONTEXT="$gap_context" \
     UNIT_TURN="$unit_turn" CHANGED_CONTRACT="$changed_contract" CHECK_PLAN="$check_plan" RECOVERY_LATER_CHANGES="$later_changes" \
     render_prompt "$SKILL_DIR/prompts/$prompt_file" "$prompt_vars")" \
     || env_error "워커 프롬프트 렌더링 실패"

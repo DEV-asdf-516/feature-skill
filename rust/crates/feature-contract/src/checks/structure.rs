@@ -1,5 +1,5 @@
 //! The structural rules that only version-2 contracts have (change operations, change_refs of decisions,
-//! unit ownership of DELEGATED decisions) and the rule that decides which version a candidate must use.
+//! unit ownership of DELEGATED decisions, behavior/test connectivity) and the version transition rule.
 
 use super::*;
 
@@ -44,6 +44,7 @@ pub(super) fn structure_diags(
     let imp_owners = owners(units, "implementation_refs");
     let mut out = operation_diags(c, o, units, &imp_owners, found)?;
     out.extend(decision_diags(c, units, &imp_owners, journal));
+    out.extend(coverage::coverage_diags(c, journal));
     Ok(out)
 }
 

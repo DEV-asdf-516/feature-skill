@@ -34,7 +34,8 @@
 # 27: 탐색 범위를 고정된 한 단계(직접 호출부·피호출부)에서 '계약의 구체적 주장을 확인하는 데 필요한 만큼'으로 바꾸고 같은 호출 안의 중복 설명을 정리했다.
 #     impl 단계에는 contract-evidence.json(참고 검색 결과)의 경로를 알린다. 입장 조건·category·스키마 필드·라운드는 그대로(schema_version 만 27).
 # 28: 신규 내부 메서드의 작명 재량과 명시적 검증 대상의 범위를 구현 합의에서 구분한다.
-VALIDATOR_CONTRACT_VERSION=28
+# 29: 활성 요구 동작의 IMP 소유·검증 경로와 실제 의미를 독립 대조한다. MANUAL은 구현 생략 권한이 아니다.
+VALIDATOR_CONTRACT_VERSION=29
 
 # --- 리뷰어 계약 버전 ---
 # 리뷰어 프롬프트·수정자 프롬프트·impl-review 스키마·impl-review-loop 의 연계 검사 중 하나라도 바뀌면 올린다.
@@ -57,7 +58,8 @@ VALIDATOR_CONTRACT_VERSION=28
 # 22: 리뷰어 읽기 범위도 같은 목적 기준으로 바꿨다(입장 조건은 그대로). [REFERENCE CODE] 블록이 상한을 넘으면 리뷰 diff 가 바꾼 파일과 직전 리뷰 issue 가 가리킨 파일의 블록에 본문 자리를 먼저 준다.
 # 23: 내부 메서드의 동등한 표현과 계약상 이름·작명 규칙 위반을 구분한다.
 # 24: 첫 전체 리뷰에서 unit 경계를 넘어 같은 규칙의 중복, 집계 책임, 검증 결과의 전달을 대조한다.
-REVIEWER_CONTRACT_VERSION=24
+# 25: upstream 요구부터 실제 동작을 대조하고 인계 확인과 수동 검증 대기를 구현 완료와 구별한다.
+REVIEWER_CONTRACT_VERSION=25
 # 루프 검사기(impl-review-loop.sh validate_review_output + 아래 review_fix_ref_* )의 버전 — 리뷰어 계약 버전과 목적이 다르다.
 #   REVIEWER_CONTRACT_VERSION : 리뷰어에게 주는 지시(프롬프트·스키마). 바뀌면 저장된 출력은 옛 계약의 것 → 새 리뷰.
 #   REVIEW_CHECKER_VERSION    : 같은 지시에 대한 러너의 결정론적 검사. 검사기만 고쳤으면 이것만 올린다 → 저장된 출력(무효 기록 **과 승인 캐시 모두**)을
@@ -104,7 +106,8 @@ REVIEW_CHECKPOINT_VERSION=5
 # 5: Rust 런타임 전환 — 계약 명령(feature_contract)이 설치된 bin/feature-contract 를 검증(scripts/lib/runtime-artifact.sh, bootstrap 의 런타임 모듈) 뒤 실행하고,
 #    러너 G0 의 Node·vendored codec 검사가 RUNTIME_ARTIFACT_INVALID 하나로 바뀌었다. Codex App Server 런타임도 bin/feature-codex-app-server 로 실행하고
 #    사전 검사가 같은 검증을 한다. 계약·지문 버전과 출력 바이트는 그대로다.
-FEATURE_RUNTIME_CONTRACT_VERSION=5
+# 6: 구조화 unit handoff의 현재 계약·수신 확인과 독립 제품 인수 receipt를 완료/최종 반영 경계에서 검증한다.
+FEATURE_RUNTIME_CONTRACT_VERSION=6
 
 # --- 저장소 상대 경로 공용 규칙 (jq 정의) ---
 # feature-scope / implementation-units 의 scope 경로, 워커 undecided[].paths, DOC_GAP 체크포인트의 paths 가 전부 이 정의를 쓴다(두 번째 경로 검사기를 만들지 않는다).

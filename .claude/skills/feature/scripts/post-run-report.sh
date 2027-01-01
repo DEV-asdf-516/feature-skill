@@ -29,6 +29,7 @@
 # =============================================================
 
 POST_RUN_REPORT="$WORK_DIR/post-run-report.json"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/worktree/product-acceptance.sh" || return $?
 POST_RUN_REPORT_VERSION=4      # 4: status 에 USER_ACCEPTED_UNAPPROVED, outcome, source_acceptance
 
 _prr_jsonl() { # file... → JSON 객체로 읽히는 줄만 모은 배열. 읽지 못한 줄은 버리는 것이 아니라 _prr_corrupt 가 따로 센다(없는 파일 = 미관측)
@@ -165,9 +166,13 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
   local baseline_notice bn
   baseline_notice="$(_prr_baseline_notice)" || return 1
   bn="$(jq -cS '.' <<< "$baseline_notice" | sha256_stdin)" || return 1
+  local pa pa_sha pa_archive=""
+  [ "$status" != USER_ACCEPTED_UNAPPROVED ] || pa_archive="$(jq -r 'if .apply_status=="APPLIED_UNAPPROVED" then .apply_record // "" else "" end' <<< "$ua_json")"
+  pa="$(product_acceptance_report "$PWD" "$pa_archive")" || pa='{"status":"INVALID","accepted":false,"note":"제품 인수 계약을 읽지 못함"}'
+  pa_sha="$(sha256_stdin <<< "$pa")" || return 1
   # 수용 기록(user-acceptance.json — 반영 뒤 apply_status 가 바뀐다)의 지문도 재사용 조건이다
-  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" --arg nu "$nu" --arg su "$su" --arg bn "$bn" \
-       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu and (.source_native_usage // "ABSENT")==$nu and (.source_usage // "ABSENT")==$su and (.source_baseline_notice // "ABSENT")==$bn' "$POST_RUN_REPORT" >/dev/null 2>&1; then
+  if [ -f "$POST_RUN_REPORT" ] && jq -e --argjson v "$POST_RUN_REPORT_VERSION" --arg fp "$fp" --arg rs "$rs" --arg ua "$ua" --arg st "$status" --arg pu "$pu" --arg nu "$nu" --arg su "$su" --arg bn "$bn" --arg pa_sha "$pa_sha" \
+       '.version==$v and .status==$st and (.source_fingerprint // "")==$fp and (.source_reapprovals // "ABSENT")==$rs and (.source_acceptance // "ABSENT")==$ua and (.source_parent_usage // "ABSENT")==$pu and (.source_native_usage // "ABSENT")==$nu and (.source_usage // "ABSENT")==$su and (.source_baseline_notice // "ABSENT")==$bn and .source_product_acceptance==$pa_sha' "$POST_RUN_REPORT" >/dev/null 2>&1; then
     return 0
   fi
   done_at="$(jq -r '.updated_at // ""' "$state")" || return 1
@@ -235,7 +240,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
     --argjson signatures "$signatures" --argjson corrupt "$corrupt" --argjson anomalies "${anomalies:-0}" --arg run_status "$status" --arg ua "$ua" --argjson ua_json "$ua_json" --argjson origin "$origin_changes" --argjson reapprovals "$reapprovals" --slurpfile state "$state" --slurpfile ws "$journal" \
     --argjson unit_check_on "$(unit_check_configured && echo true || echo false)" --argjson fast_check_on "$(fast_check_configured && echo true || echo false)" \
     --argjson risk_on "$(risk_verify_configured && echo true || echo false)" --argjson parent "$parent_sum" --argjson pcol "$pcol" --argjson opt_settings "$opt_settings" \
-    --argjson tool_output "$tool_output" --argjson baseline_notice "$baseline_notice" "$USAGE_JQ_DEFS"'
+    --argjson tool_output "$tool_output" --argjson baseline_notice "$baseline_notice" --argjson pa "$pa" --arg pa_sha "$pa_sha" "$USAGE_JQ_DEFS"'
     # 비용 지표는 usage_summary 와 같은 정의다: reported = Σ cost_usd(provider 보고), estimated = Σ estimated_cost_usd(가격표 환산), 둘 다 null 인 행은 unknown(0 달러 아님)
     def cost(rows): {
       invocations: (rows | length),
@@ -281,7 +286,7 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
     | ($hist | map(select(.status=="NEED_USER")) | group_by(.reason) | map({reason: .[0].reason, count: length})) as $need_user
     | {
         version: $v, status: $run_status,
-        outcome: (if $run_status == "DONE" then
+        outcome: ((if $run_status == "DONE" then
             {review_status: "APPROVED", verification_status: "PASS", user_acceptance: "NOT_APPLICABLE", apply_status: "NOT_APPLIED",
              unresolved_issues: [], summary: "리뷰 승인 / 최종 검사 통과 / 원본 미반영(finalize 전)",
              apply_status_note: "보고서는 DONE 시점에 만든다 — 원본 반영 결과는 finalize 출력과 <원본>/.agent-work/archive/worktree/<id>/*/finalize.json 이 기준이다"}
@@ -292,7 +297,8 @@ post_run_report_write() { # 성공하면 0(새로 만들었으면 한 줄 요약
                apply_record: ($ua_json.apply_record // null), escalation_id: $ua_json.escalation_id,
                unresolved_issues: [($ua_json.unresolved_issues // [])[] | {id, category, required_outcome, code_refs}],
                summary: "검사 \(if ($ua_json.verification.status // "") == "PASS" then "통과" else ($ua_json.verification.status // "미확인") end) / 리뷰 미승인 / 사용자 예외 수용 / \(if $ap == "APPLIED_UNAPPROVED" then "원본 반영 완료" else "원본 미반영" end)"}
-          end),
+          end) + {product_acceptance:$pa} | .summary += " / 제품 수동 인수 \($pa.status)"),
+        source_product_acceptance:$pa_sha,
         source_fingerprint: (if $fp == "" then null else $fp end),
         source_reapprovals: $rs,
         source_acceptance: $ua,

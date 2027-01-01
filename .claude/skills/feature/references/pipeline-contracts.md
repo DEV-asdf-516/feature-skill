@@ -79,6 +79,20 @@ unit 마다 CLI 를 다시 부르는 것은 러너이고(Feature 당 프로세�
   — DONE/UNDECIDED 모두) 뒤에만 true 가 되며, "아직 세션 미생성"(false + 원장 없음)과 "수용된 세션 소실"(true + 원장 없음)을 구별해 소실·그리고 원장 존재+미결속 불일치는 전부 fail-closed 로 멈춘다(자동 fresh 금지). 예전 fresh-워커 실행이 남은 피처는 묵시적으로 마이그레이션하지 않는다(`WORKER_SESSION_MISSING`
   — `--new` 또는 사용자가 `worker-session.migrate` 마커로 명시). `run_worker` 의 장치(워커 규칙·[REFERENCE CODE]·스키마·index 지문·기준선 가드·before/after tree·manifest 불변·write-set 검사·DONE/UNDECIDED 모순 검사)는 unit 호출에 그대로 쓰이고, 전체 범위 검사 뒤에 **같은 함수로 unit scope 검사**를 한 번 더 한다(`UNIT_SCOPE_VIOLATION`, 원복 없음).
   unit 사이에 리뷰어·수정자·검증자를 부르지 않는다.
+- **후속 구현 인계.** 워커의 `handoffs`는 아직 필요한 동작을 `design_ref`·후속 `implementation_ref`·`reason`으로 보고한다.
+  정본에 같은 DES를 구현하는 후속 IMP 소유자와 그 동작의 검증 경로가 이미 있어야 한다.
+  현재 IMP 책임을 빼거나 범위를 늘리는 허가가 아니며, 담당 IMP가 없으면 DOC_GAP이다.
+  수신 워커는 `[INCOMING HANDOFFS]`의 정확한 key를 `completed_handoffs`에 반환한다.
+  key는 출처와 인계 내용, 관련 source IMP 계약과 완료 tree의 해당 파일 내용·모드에 결속된다.
+  완료 시각·세대나 무관한 경로 변경은 key를 바꾸지 않는다.
+  양쪽 `done.json`은 각 unit 계약 지문과 targeted test PASS에 결속된다.
+  인계 내용이 바뀌거나 수신 체크포인트가 stale/누락이면 예전 확인으로 완료되지 않는다.
+  동일 인계의 선행 구현만 바뀐 경우 기존 승인 복구 경로에서 실제 targeted 재검증 PASS 영수증으로 갱신할 수 있다.
+  새 인계나 누락된 구현 확인은 수신 워커가 처리한다.
+  worker→test-fix 결과를 합쳐 보존하며, 재개·복구도 DONE 기록 직전에 같은 검사를 거친다.
+  모든 인계가 닫혀야 전체 리뷰로 간다.
+  예전 결과에 필드가 없으면 인계를 만들어내지 않지만, 새로 받은 인계를 필드 생략으로 닫을 수는 없다.
+  이 구조 검사는 실제 구현 의미의 증명이 아니므로 리뷰어는 코드와 동작을 대조한다.
 - **재결속 뒤의 세션.** 저널의 지문이 재결속의 이전 버전 템플릿·결과 스키마로 계산한 값과 같으면 불일치로 멈추지 않는다. 다음 워커 호출 직전에 세션 기록과 저널 사본을 `.gen<N>` 으로 보관하고, `worker-handoff.json` 을 써서 새 세대를 연다. 그 밖의 지문 차이와 없는 이전 버전 디렉터리는 종전대로 멈춘다.
 - **워커 템플릿의 고정 역할 지시 분리.** 워커 템플릿(`worker-unit.md`·`worker-unit-fix.md`·`worker-fix.md`·`worker-review-gap.md`·`worker-check-fix.md`)은 첫 작업 문단·호출마다 다른 블록(unit 계약·범위·문맥·[UNIT TURN]·[CHANGED CONTRACT]·gap·검사 계획·실패 로그·[FEATURE CONTRACT]·리뷰 파일)·출력 계약 문단만 남기고
   `${REFERENCE_CODE}` 바로 뒤의 `${ROLE_RULES}` 자리에 `prompts/role-rules/<같은 이름>` 을 렌더링해 싣는다. 역할 지시 파일은 나머지 문단을 원문·원래 순서 그대로 담고, 끝에 읽기 지침 문단(먼저 `grep -n`·Glob 으로 위치를 찾고 필요한 범위만 읽기, 작거나 전체 의미가 필요할 때만 통째로,

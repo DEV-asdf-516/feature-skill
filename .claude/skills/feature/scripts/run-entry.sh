@@ -8,7 +8,7 @@
 # ---------- 인자 ----------
 NEW=0; ARCHIVE_AS=""; BRANCH=""; WORKTREE=""; FEATURE_ID=""; FINALIZE=0; NEW_REVIEW_ATTEMPT=0; CONTRACT_IMPACT=0; REAPPROVE=0; REVIEW_RESOLUTION_INPUT=""; CONTRACT_READONLY=""; REPLACE_DRAFT=0; DRAFT_FROM_CANDIDATE=""; RECORD_DECISION_INPUT=""
 APPLY_UNAPPROVED=0; APPLY_PLAN=0; ACCEPT_MERGE=""; RESOLVE_CONFLICTS=""; FINALIZE_DIAGNOSE=0; DIAGNOSE_ARCHIVE=""; COST_REPORT=0; COST_REPORT_JSON=0; CONTRACT_CHANGE_APPLY=""; SUPERSEDE_DOC_GAP=0; SUPERSEDE_DOC_GAP_TARGET=""; CONTRACT_CHANGE_HOLD=0; CONTRACT_CHANGE_RESTORE=""
-APPLY_DECISION=0
+APPLY_DECISION=0; PRODUCT_ACCEPTANCE_INPUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=1;;
@@ -17,6 +17,9 @@ while [ $# -gt 0 ]; do
     --worktree) WORKTREE="$2"; shift;;
     --feature) FEATURE_ID="$2"; shift;;
     --finalize) FINALIZE=1;;
+    --product-acceptance)
+      [ -z "$PRODUCT_ACCEPTANCE_INPUT" ] && [ -f "${2:-}" ] || { echo "[FAIL] --product-acceptance 는 기존 JSON 파일 하나를 받는다" >&2; exit 1; }
+      PRODUCT_ACCEPTANCE_INPUT="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"; shift;;
     --new-review-attempt) NEW_REVIEW_ATTEMPT=1;;
     --contract-impact) CONTRACT_IMPACT=1;;
     --runner-approval) ;; # The main-session hook leaves the exact token for the runner.
@@ -59,6 +62,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$PRODUCT_ACCEPTANCE_INPUT" ]; then
+  [ "$FINALIZE$APPLY_UNAPPROVED" = 10 ] || [ "$FINALIZE$APPLY_UNAPPROVED" = 01 ] || { echo "[FAIL] --product-acceptance 는 --finalize 또는 --apply-unapproved 에만 쓴다" >&2; exit 1; }
+fi
 # --contract-impact --json: stdout 에는 계획 JSON 하나만 낸다 — 나머지 출력(부트스트랩·로그)은 stderr 로 돌리고 계획은 원래 stdout(fd 3)으로 낸다
 if [ "$CONTRACT_IMPACT" = 1 ] && [ "$COST_REPORT_JSON" = 1 ]; then exec 3>&1 1>&2; fi
 # native 자동 재개 인자 — 수동 재실행과 같은 피처·브랜치·worktree 를 연다. worktree 는 지금 디렉터리 기준으로 고정한다(재개는 LAUNCH_ROOT 에서 뜬다).
@@ -247,6 +253,7 @@ fi
 # 종료 코드: 0 APPLIED_UNAPPROVED(또는 이미 반영)·계획 출력  2 충돌·병합 결과 미검증(사용자 결정 필요)  1 거부·오류(원본·worktree 불변)
 if [ "$APPLY_UNAPPROVED" = 1 ]; then
   source "$SKILL_DIR/scripts/feature-worktree.sh"
+  source "$SKILL_DIR/scripts/fast-check.sh"
   exec </dev/null
   FINALIZE_MODE=unapproved; FINALIZE_PLAN_ONLY="$APPLY_PLAN"; FINALIZE_ACCEPT_MERGE="$ACCEPT_MERGE"; FINALIZE_RESOLVE_CONFLICTS="$RESOLVE_CONFLICTS"
   FEATURE_RESULT_NO_PERSIST="$APPLY_PLAN"

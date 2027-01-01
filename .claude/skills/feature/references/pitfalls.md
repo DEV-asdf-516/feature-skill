@@ -61,14 +61,13 @@
 - 읽기 전용 역할의 `-o` 결과 출처를 파일 해시·mtime 으로 추정하지 않는다. 호출 전용 임시 `-o` 를 쓰고 쓸 수 있을 때만 정식 위치로 옮긴다.
 - 함수를 `if recheck` 처럼 조건으로 부르면 그 호출 트리에서 `set -e` 가 꺼진다. 항상 0 을 돌려주는 검사는 일반 문장으로 부른다.
 - 사용자 결정으로 goal 의 요구 일부를 빼거나 대체하면, 첫 설계 실행 전에 초안의 `request.amendments`(대체하는 원 요구·범위·유지되는 것 — `supersedes`·`excluded_subjects`)를 scope=design 결정과 함께 쓴다. 해석을 REQ 문장에만 적으면 설계 검증자가 막는다.
-- `evidence.path` 는 저장소 루트 기준 상대 경로로 쓰고 `start_line`·`end_line` 을 분리한다. 셀프 호스팅 시 스킬 내부 파일도 `.claude/skills/feature/scripts/…` 로 인용한다.
-- gitignore 된 파일(`node_modules/`·스파이크 결과 등)은 `evidence.path` 의 근거로 쓸 수 없다. 그런 사실은 `reason` 이나 문장에 적는다.
+- 근거 경로·줄 범위(`start_line`·`end_line`)와 gitignore 제외 규칙은 `impl-docs.md` 의 evidence 규칙을 따른다. 셀프 호스팅 시 스킬 내부 파일도 저장소 상대 경로 `.claude/skills/feature/scripts/…` 로 인용한다.
 - 테스트 결정에 "기존 기대값은 이 목록일 때만 바꾼다"를 둘 때는 REQUIRED 결정(문구·동작·적용 backend)이 깨는 기존 단언까지 목록에 미리 넣는다. 빠지면 워커가 맞게 구현하고도 `UNDECIDED` 로 멈춘다.
 - 모든 unit 이 끝난 뒤의 리뷰 gap(`REVIEW_DOC_GAP`) 답은 완료 unit 이 참조하는 approach 절에 gap 태그를 달아 고쳐도 그 unit 들이 다시 돈다. gap 태그를 단 새 approach 절로 더하고 `--contract-impact` 요약이 "워커 재실행 unit 없음"인지 확인한다.
 - 그렇게 더한 DEC 가 완료 unit closure 에 들어가면 그 unit 의 완료는 gap 해결 지문(`resolved_impl_fingerprint`)이 현재 impl 합의 지문과 같을 때만 유효하다(`unit_contract_drift_covered`). 그 뒤 impl 계약을 조금이라도 바꾸면(그 DEC 문구 손질 포함) 그 unit 이 stale, 뒤 unit 은 `UNIT_CHECKPOINT_CHAIN_STALE` 이다. 리뷰 gap DEC 는 다시 고칠 일 없는 문구로 쓰고, 그 뒤 리뷰 교착의 CONTRACT_CHANGE 는 그 unit 부터 재실행하는 비용으로 알린다.
 - 뒤 unit 이 같은 파일을 고쳤다는 이유만으로 사슬 복구가 멈추지 않는다. 계보가 이어지면 검사만, 이어지지 않으면 그 unit 만 다시 돈다. 이 경우에 "보존할 수 없음"으로 멈추면 이전 런타임에 결속된 피처다 — 취소·재개를 반복하지 말고 재결속한다.
 - 복구 세대가 같은 정지만 되풀이하면 `--contract-impact --json` 의 `verdict` 부터 본다. `REPLAN_REQUIRED` 는 재실행이나 취소로 풀리지 않는다. 후속 계획이나 해제 계획의 ID 를 승인받아야 한다. `RETRY_CHECK` 는 반대로 새 승인이 필요 없다.
-- 처리되지 않은 native 워커 요청이 남은 채 재합의가 필요한 계약 변경을 수용시키면 러너는 `NATIVE_PENDING_CONTRACT_STALE` 로 멈춘다(요청 dispatch·재합의 0회). 계약 변경 전에 남은 요청이 있는지 보고, 멈췄으면 `exit-states-resume.md` 의 같은 절대로 사용자 결정 뒤 그 요청을 `discard` 하고 재실행한다.
+- `NATIVE_PENDING_CONTRACT_STALE` 로 이미 멈췄으면(새 요청 dispatch·재합의 0회) `exit-states-resume.md` 의 같은 절대로 사용자 결정 뒤 남은 요청을 `discard` 하고 재실행한다.
 - 이 피처가 고칠 문서는 `SPEC_DOCUMENT` 출처로 쓰지 않는다. 초안 수용이 `CHANGE_REQUEST_SOURCE` 로 알리면 `impl-docs.md` 대로 출처를 분리하거나 그 문서 수정을 finalize 뒤로 미룬다.
 - 초안의 수용 여부와 영향은 `feature-run.sh --feature <id> --contract-impact` 의 마지막 "미수용 초안 기준" 절에서 확인한다. `feature-contract check`·`ownership` 을 따로 부르면 러너가 사용하는 기준선·gap 입력이 빠져 판정이 달라질 수 있다.
 - 계약 버전 규칙은 `pipeline-contracts.md`, 결정의 참조 확산은 `impl-docs.md` 4번, 답을 기다리는 동안 바뀐 소스는 `exit-states-resume.md` 의 `DOC_GAP_SOURCE_CHANGED` 절을 본다.
@@ -77,6 +76,12 @@
   완료된 unit 이 있으면 `--record-decision` 이 출력하는 다음 단계에도 이 절차가 나온다. 묶지 않고 돌리면 그 결정이 전역 입력이 되어 완료 unit 전부가 `UNIT_CONTRACT_IMPACT_REQUIRED` 로 멈춘다. 이미 멈췄으면 계약을 다시 고치지 말고(Round 1 부터 재합의한다) 영향 확정을 받는다.
 - 모든 unit 이 끝나고 리뷰 수정이나 손 수정이 들어간 뒤에 계약 변경으로 새 unit 을 붙이기 전에, 마지막 unit 의 워커 컨텍스트(`usage.jsonl` 의 `context_peak`)가 세션 교체 기준을 넘었는지 본다.
   넘었으면 새 unit 을 시작할 때 세션을 교체하는데, 이관 기준 tree 가 마지막 unit 의 완료 시점이라 지금 작업 트리와 달라 `WORKER_SESSION_MISMATCH` 로 멈춘다. `--new` 로 처음부터 하지 않는다. detail 이 보여 주는 바뀐 경로를 사용자가 승인하면 승인 값으로 완료 unit 을 유지한 채 이어 간다(`exit-states-resume.md` 의 그 절).
+- 워커 요청이 dispatch 된 뒤 결과가 수용되기 전(`DISPATCHED`·`RESULT_READY`)에는 원장에 결정을 붙이거나 초안을 두지 않는다. 계약 변경 계획(`CONTRACT_CHANGE_APPROVAL_REQUIRED`)으로 멈출 것 같지만, 실제로는 impl 합의가 무효가 되어 `NATIVE_PENDING_CONTRACT_STALE` 로 그 워커 결과를 버려야 했다(feature_002 unit 01 — 결과 폐기, 작업 트리 원복, `discard`, 재합의). 새 결정은 러너가 `NEED_USER` 등으로 멈춰 처리 중인 native 요청이 없을 때 붙인다.
+- 한 unit 의 DOC_GAP 여러 개가 그 unit IMP 의 changes 밖 경로를 각각 걸면 `--apply-decision` 은 `DECISION_INPUT_INVALID`(`cannot identify one contract record. record_ref candidates: .`)로 거부된다. `scope_extension` 은 답 하나에만 둘 수 있는데(`decision/scope.sh`), 대상 IMP 판정은 답마다 자기 답의 확장만 뺀 경로로 한다(`decision/targets.jq` `gap_target`). 후보가 비어 `record_ref` 로도 못 고른다. 이때는 답을 고쳐 다시 내지 않고 수동 경로로 간다(feature_002 unit 09, 10). 순서는 다음과 같다.
+  1. `.agent-work/doc-gap-scope-extension.json` 에 모든 확장 경로를 한 gap key 로 쓴다.
+  2. 같은 목록을 그 key 의 답에만 넣어 `--record-decision` 으로 기록한다.
+  3. `--contract-draft` 초안에 gap key 마다 REQUIRED DEC 를 하나씩 더한다. 형식은 러너가 만드는 것(`decision/render.jq` `gap`)과 같다.
+  4. 확장 경로의 `change_refs` 는 확장 key 의 DEC 에만 둔다. 다른 DEC 에 두면 `DECISION_CHANGE_REF_OUT_OF_SCOPE` 다. `--contract-impact` 의 '미수용 초안 기준' 절로 확인한 뒤 일반 실행한다.
 
 ## 5. 러너 사본과 셀프 호스팅
 
@@ -129,8 +134,7 @@
 
 ## 9. 구현 문서와 worker 환경
 
-- 기준선에 포맷 위반이 있으면 구현 계약 확정 전에 확인한다. 이번 피처에서 수정할 위반 경로는 사용자와 확인해 해당 IMP 의 changes 에 넣고, 범위 밖 포맷 변경은 워커에게 맡기지 않는다.
-- 계약 작성 계획은 활성 검사와 선언된 정책 경로만 보인다. 변경 범위의 기존 파일에 이미 있는 기준선 위반은 구현 계약 확정 전에 직접 확인하고, 필요한 검사 정책 변경은 사용자와 확인해 해당 IMP 와 적용 순서에 포함한다.
+- 계약 작성 계획은 활성 검사와 선언된 정책 경로만 보여 준다. 구현 계약 확정 전에 변경 범위 기존 파일의 기준선 위반을 직접 확인한다. 이번 수정 경로와 필요한 검사 정책 변경은 사용자와 확인해 해당 IMP 의 changes·적용 순서에 포함하고, 범위 밖 포맷 변경은 워커에게 맡기지 않는다.
 - 공용 타입에 필수 필드를 더하면 worktree 에서 임시로 넣고 컴파일러(`tsc --noEmit` 등)로 깨지는 파일을 모두 모아 범위에 넣는다. grep 은 보조다.
 - 메서드 설명·삭제 예정 표시 등 불필요한 주석을 구현 계약에 요구하지 않는다. 필요한 주석은 프로젝트 conventions 와 실제 주석 검사 규칙을 따른다.
 - 셸이 필요한 `targeted_test` 는 argv 계약에 맞춰 unit 진입 전에 실행 가능한 스크립트를 호출한다. `pipefail` 아래에서는 `head` 로 출력을 끊지 말고 명령 종료 코드와 출력 검사를 분리한다(EPIPE). 선택적으로 생성되는 파일은 존재하는 경로만 도구에 넘긴다.
@@ -142,7 +146,7 @@
 - 복구용 diff 는 `reviews/impl-attempt-NN/fix-diff-round-NN.patch` 이고 `git apply -R` 로 역적용한다. 워커가 남긴 범위 밖 변경은 되돌리지 말고 보고한다.
 - codex 검증 turn 이 공백 퇴화로 끝나면(`CODEX_APP_SERVER_OUTPUT_DEGENERATE`, 감시가 못 잡는 퇴화는 `max_output_tokens` 의 `TURN_FAILED`) 재실행 전에 jsonl 앞부분에서 깨지기 전에 쓴 이슈를 읽는다. 실제 문서 실수면 직접 확인해 고치고, 재실행은 AskUserQuestion 허락 뒤 한 번만 한다.
 - 테스트가 프레임워크의 자동 파일 생성(예: 스키마 변경을 마이그레이션 파일로 저장하는 기능)을 일으키는지 구현 문서 단계에서 확인해 테스트 하네스 인자로 끈다. 늦게 발견하면 워커가 못 지우는 부산물이 범위 안에 남아 gap 과 `DOC_GAP_SOURCE_CHANGED` 로 번진다.
-- 승인 시안이 있는 UI 는 approach 에 요소 사이 간격을 빠짐없이 적는다. 상태에 따라 나타나는 요소(실패 문구 등)와 그 아래 줄의 관계가 비어 있으면, 리뷰어는 세로 띠만 보고 "겹침"으로 판정하고 수정자는 시안 배치를 바꿔 승인까지 간다. 리뷰 중 이런 수정이 나오면 DONE 뒤 실제 화면을 찍어 시안과 비교해 사용자에게 묻는다.
+- 승인 시안이 있는 UI 는 상태에 따라 나타나는 요소(실패 문구 등)가 주변 배치에 미치는 영향을 설계·검수에 남긴다. 리뷰어가 실제 화면 없이 "겹침"으로 판단해 수정자가 승인 시안 배치를 바꾼 사례가 있다. 실제 대상 화면을 시안과 비교하고, MANUAL AC 는 `product-acceptance.md` 에 따라 정확한 후보의 관측 증거와 필요한 사용자 판단을 남긴다.
 - 결과 파일을 만드는 스크립트 unit 의 `targeted_test` 는 파일이 비어 있지 않은지만 보지 말고 알려진 값 하나 이상(예: 시나리오별 호출 수가 0 이 아님)을 단언한다. 존재만 보면 수정자가 실행하지 않고 고친 집계 결함이 최종 검증까지 통과한다.
 - 기준 구현과의 parity 를 요구하는 계약은 그 구현의 실제 동작을 실행해 확인한 뒤 쓴다. 확인 안 한 서술(예: "JS 는 이 입력을 U+FFFD 로 쓴다")이 REQUIRED 결정에 들어가면 리뷰가 attempt 마다 같은 이슈를 다시 낸다.
 - REQUIRED 결정에 "모두 예산 안에 끝내고 join 한다" 같은 절대 문구를 쓸 때는 사용자 공간에서 보장할 수 없는 경우(커널 안에서 막힌 write 등)를 예외로 함께 적는다. 빠지면 FIX 로 닫을 수 없는 리뷰 이슈가 교착까지 간다.
@@ -153,7 +157,7 @@
 
 ## 10. finalize 와 동시 피처
 
-- 설계가 DONE 뒤 finalize 전 실측을 정했으면 worktree 를 건드리지 않고 사본에서 잰다. 기준선은 `git archive <bootstrap tree>`, 수정 후는 worktree 를 `.git`·의존성 폴더·`.agent-work` 를 빼고 rsync 한다. 측정 전후 worktree 의 `git status --porcelain` 과 `git diff` 해시가 같은지 보고, 결과는 `.agent-work/notes.md` 에 적는다.
+- 설계가 DONE 뒤 finalize 전 실측을 정했으면 worktree 를 건드리지 않고 사본에서 잰다. 기준선은 `git archive <bootstrap tree>`, 수정 후는 worktree 를 `.git`·의존성 폴더·`.agent-work` 를 빼고 rsync 한다. 측정 전후 worktree 의 `git status --porcelain` 과 `git diff` 해시가 같은지 보고 결과를 `.agent-work/notes.md` 에 적되, MANUAL AC 실측은 `product-acceptance.md` 의 후보 결속 관측 증거와 receipt 로 제출한다.
 - 같은 저장소에 다른 피처 worktree 가 진행 중이면 finalize 질문에 반영 순서와 feature-scope.json 범위 겹침을 함께 묻는다.
 - 원본 스킬(embedded)로 도는 피처가 둘 이상이면 하나를 finalize 하는 순간 다른 피처의 러너 스크립트·프롬프트·`config.sh` 가 바뀐다. 워커 프롬프트 변경은 `WORKER_SESSION_MISMATCH`, config 덮어쓰기는 `CHANGE_ME` 거부로 나타났다(feature_008 finalize → feature_009). 진행 중인 피처가 끝난 뒤 finalize 하거나 피처마다 러너 사본을 쓴다. 이미 겹쳤으면 지문 입력 파일만 피처 시작 시점으로 잠시 되돌리고(백업 보관) 그 피처의 finalize 전에 복원한다 — 복원하지 않으면 병합 검사가 그 임시 값 때문에 실패한다.
 - DONE 이후 변경의 재승인은 `done-finalize.md`, Advisor 가 섞인 요청의 사용량은 저장소의 `docs/telemetry.md` 를 본다.

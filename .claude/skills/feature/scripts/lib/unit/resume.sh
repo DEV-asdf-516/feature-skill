@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # 기록된 워커 결과를 재사용할 수 있는지 판정한다.
 
+# 구조적으로 유효한 DONE 도 현행 unit 의 handoff 문맥에 맞아야 재사용할 수 있다.
+unit_resume_handoff_guard() { # unit-id result-json
+  worker_handoff_context_valid "$2" "$1" && return 0
+  [ -z "${CHAIN_RECOVERY_PLAN:-}" ] || chain_recovery_stop_verdict "$1" 1 WORKER_OUTCOME_UNCERTAIN "$2"
+  stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $1: 직전 DONE 결과($2)가 현재 handoff 의무와 일치하지 않는다(WORKER_HANDOFF_INVALID) — 테스트-only 재개·자동 재호출·자동 원복 없음. 결과와 현행 송신/수신 의무를 확인하라"
+}
+
 unit_find_resume_point() {
   # ---------- 재개 판정: 대화 진도가 아니라 결과 JSON + 실제 tree ----------
   # 직전 시도의 마지막 결과(worker → test-fix-NN 순)가 유효한 DONE 이고 그 after-tree 가 현재 tree 와 같으면
@@ -105,6 +112,7 @@ unit_find_resume_point() {
         stop_need_user WORKER_OUTCOME_UNCERTAIN "unit $id: 현재 복구 세대가 수용한 결과인지 확인할 수 없습니다. 예전 결과를 완료 처리하거나 같은 워커를 자동 재호출하지 않았습니다."
       }
       if [ -f "$unit_dir/worker-rerun-owed.json" ] && unit_worker_contract_current "$id" "$unit_dir"; then
+        unit_resume_handoff_guard "$id" "$unit_dir/$latest-result.json"
         mv "$unit_dir/worker-rerun-owed.json" "$unit_dir/worker-rerun-owed.used.$(date '+%Y%m%d-%H%M%S').json" ||
           env_error "unit $id: 수용된 복구 워커의 재실행 의무 기록 실패"
       fi
@@ -112,6 +120,8 @@ unit_find_resume_point() {
     if [ -f "$unit_dir/worker-rerun-owed.json" ]; then
       log "unit $id: 확정 재검증이 실패해 워커 재실행이 남아 있다($(jq -r '.reason // "-"' "$unit_dir/worker-rerun-owed.json" 2>/dev/null)) — 테스트-only 재개 금지, 워커 턴부터"
     elif unit_worker_contract_current "$id" "$unit_dir"; then
+      # 최신 DONE 자체가 현행 수신 의무를 확인해야 한다. 이전 worker ACK 와 합쳐 누락한 test-fix ACK 를 채우지 않는다.
+      unit_resume_handoff_guard "$id" "$unit_dir/$latest-result.json"
       resume_tag="$latest"
     else
       log "unit $id: 직전 결과($latest)의 tree 는 일치하지만 워커가 받은 계약과 현재 계약이 다르다${UC_WHY:+ ($UC_WHY)} — 테스트-only 재개 금지, 워커 턴부터"

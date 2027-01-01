@@ -12,13 +12,18 @@ worker_check_result() {
   # 트리 변경이 없으면 기존 실행 실패(재실행 허용). 유효 결과 + rc≠0 의 CLI_EXIT_STATUS_MISMATCH 복구는 그대로다. 자동 원복·재호출·세션 교체 없음.
   # undecided[].paths: 구조(worker_result_valid)가 맞아도 가리키는 파일이 실재하지 않고 이 피처가 만들 수 있는 곳도 아니면 지어낸 경로다 — 그 경로로 gap 을 unit 에
   # 연결하지 않는다(체크포인트를 쓰지 않고 같은 '결과 무효' 경로로 멈춘다: 트리 변경 없으면 실행 실패, 있으면 WORKER_OUTCOME_UNCERTAIN). 자동 재호출 없음.
-  local worker_cli path_violations=""; worker_cli="$(role_cli WORKER)"
+  local worker_cli path_violations="" handoff_violations=""; worker_cli="$(role_cli WORKER)"
   if worker_result_valid "$result"; then
     path_violations="$(worker_undecided_path_violations "$result")" || env_error "undecided paths 검사 실패: $result"
   fi
-  if ! worker_result_valid "$result" || [ -n "$path_violations" ]; then
+  if worker_result_valid "$result"; then
+    handoff_violations="$(worker_handoff_context_violations "$result" "${unit_id:-}")" || env_error "worker handoff 검사 실패: $result"
+  fi
+  if ! worker_result_valid "$result" || [ -n "$path_violations" ] || [ -n "$handoff_violations" ]; then
     local why="${result_diag:-}"
-    if [ -n "$path_violations" ]; then
+    if [ -n "$handoff_violations" ]; then
+      why="WORKER_HANDOFF_INVALID($(printf '%s' "$handoff_violations" | paste -sd';' -))"
+    elif [ -n "$path_violations" ]; then
       why="WORKER_UNDECIDED_PATHS_INVALID($(printf '%s' "$path_violations" | paste -sd';' -)) — undecided[].paths 는 그 미결정이 걸린 실제 저장소 상대 파일 경로여야 한다"
     elif [ -z "$why" ]; then
       if [ -s "$result" ]; then why="WORKER_RESULT_SCHEMA_INVALID"; else why="WORKER_RESULT_MISSING"; fi

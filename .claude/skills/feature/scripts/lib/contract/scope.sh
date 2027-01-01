@@ -136,8 +136,24 @@ cli_anomaly_count() { if [ -f "$CLI_ANOMALY_LOG" ]; then grep -c . "$CLI_ANOMALY
 #   undecided 항목의 paths: 비어 있지 않은 배열, 항목마다 저장소 상대 파일 경로(plain_file_path — 절대경로·".."·선행 "./"·빈 값·glob·디렉터리 표기 거부), 중복 없음.
 #     location 은 사람에게 보여 주는 자유 문자열이고 unit 연결 판정에는 paths 만 쓴다. 파일 실재·신규 파일 허용 범위는 worker_undecided_path_violations 가 따로 본다
 #     (이 함수는 저장된 결과의 재검증에도 쓰이므로 작업 트리 상태에 의존하지 않는다).
+worker_handoffs_shape_valid() {
+  jq -e '
+    def text: type == "string" and test("[^[:space:]]");
+    ((has("handoffs") | not) or (.handoffs | type == "array"))
+    and all((.handoffs // [])[];
+      type == "object" and ((keys - ["design_ref","implementation_ref","reason"]) | length) == 0
+      and (.design_ref | type == "string" and test("^DES-[0-9]{3,}$"))
+      and (.implementation_ref | type == "string" and test("^IMP-[0-9]{3,}$")) and (.reason | text))
+    and (((.handoffs // []) | map([.design_ref,.implementation_ref]) | length) ==
+         ((.handoffs // []) | map([.design_ref,.implementation_ref]) | unique | length))
+    and ((has("completed_handoffs") | not) or (.completed_handoffs | type == "array"))
+    and all((.completed_handoffs // [])[]; text)
+    and (((.completed_handoffs // []) | length) == ((.completed_handoffs // []) | unique | length))' "$1" >/dev/null 2>&1
+}
+
 worker_result_valid() { # result.json
   [ -s "$1" ] || return 1
+  worker_handoffs_shape_valid "$1" || return 1
   jq -e "$JQ_PATH_DEFS"'
     type=="object"
     and (.status=="DONE" or .status=="UNDECIDED")
